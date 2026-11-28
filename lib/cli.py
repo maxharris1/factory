@@ -2504,7 +2504,8 @@ def _harness_report(argv: list[str]) -> int:
         print(f"orch harness-report: {database}: {why}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps([asdict(row) for row in rows], indent=2))
+        payload = [{k: v for k, v in asdict(row).items() if k != "members"} for row in rows]
+        print(json.dumps(payload, indent=2))
     else:
         print(harness_report.render(rows))
     return 0

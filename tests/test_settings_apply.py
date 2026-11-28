@@ -30,6 +30,7 @@ from tests import test_remote_start as remote
 from tests import test_waiter
 from tests.pool_helpers import poller_adopts
 from tests.procs import alive
+from tests.test_harness_report import Db
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1455,3 +1456,54 @@ def test_parse_request_refuses_unhashable_target() -> None:
     body = json.dumps({"target": []}).encode("utf-8")
     with pytest.raises(settings_apply.BadRequest, match="^bad-target$"):
         settings_apply.parse_request(body, "request-0001-abcdefghij")
+
+
+def _main_with_routing_request(tmp_path: Path, *, spool: Path | None = None) -> tuple[Box, Path, int]:
+    box = Box(tmp_path)
+    db = Db(box.state / "orch.db").path
+    box.routing("save", expect=None, value=ROUTING_SPLIT)
+    orch = _orch_yml(tmp_path, spool or box.spool)
+    code = settings_apply.main(["apply", "--state", str(box.state), "--orch", str(orch)],
+                               environ={"HOME": str(tmp_path)}, clock=lambda: NOW)
+    return box, db, code
+
+
+def _routing_live_row(db: Path) -> tuple | None:
+    with closing(sqlite3.connect(db)) as connection:
+        return connection.execute("SELECT since, computed_at FROM routing_live").fetchone()
+
+
+def test_the_cli_refreshes_routing_live_after_its_pass(tmp_path: Path, capsys) -> None:
+    box, db, code = _main_with_routing_request(tmp_path)
+
+    assert code == 0, capsys.readouterr().err
+    (line,) = box.audit()
+    assert line["result"] == "applied"
+    assert _routing_live_row(db) == (NOW - 7 * 86400, NOW)
+
+
+def test_a_refresh_that_raises_changes_neither_exit_status_nor_audit(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    def refresh(db, *, now):
+        raise RuntimeError(TOKEN)
+
+    monkeypatch.setattr(routing_settings, "refresh_observed", refresh)
+    box, db, code = _main_with_routing_request(tmp_path)
+
+    out = capsys.readouterr()
+    assert code == 0
+    (line,) = box.audit()
+    assert out.out == f'settings: {line["id"]} applied routing.save "defaults" -> "v1"\n'
+    assert out.err == "settings apply: routing live: RuntimeError\n"
+    audit = (box.state / settings_apply.AUDIT_NAME).read_text()
+    for text in (audit, out.out, out.err):
+        assert TOKEN not in text
+
+
+def test_a_spool_error_still_refreshes(tmp_path: Path, capsys) -> None:
+    _, db, code = _main_with_routing_request(tmp_path, spool=tmp_path / "absent")
+
+    assert code == 1
+    assert "spool unreadable" in capsys.readouterr().err
+    assert _routing_live_row(db) == (NOW - 7 * 86400, NOW)

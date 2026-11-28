@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -10,6 +11,7 @@ from typing import get_args
 
 import pytest
 
+from lib import harness_report
 from lib.role_router import (
     BuildShare,
     Candidate,
@@ -36,9 +38,12 @@ from lib.routing_settings import (
     ensure_table,
     label,
     live_table,
+    observed,
     parse_override,
     recorded_outcome,
+    refresh_observed,
 )
+from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
 
 SHIPPED = central_routing()
 
@@ -939,4 +944,184 @@ def test_recorded_outcome_raises_on_missing_db_without_creating_file(tmp_path):
     missing = tmp_path / "absent.db"
     with pytest.raises(sqlite3.OperationalError):
         recorded_outcome(missing, "req-1")
+    assert not missing.exists()
+
+
+WEEK = 7 * 86400
+NOW = WEEK + 100.0
+IDLE = {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []}
+
+
+def _row(harness, model, tickets, risk_high, plan_first):
+    return {"harness": harness, "model": model, "tickets": tickets, "risk_high": risk_high, "plan_first": plan_first}
+
+
+SEEDED = {
+    "build": {"tickets": 3, "risk_high": 1, "plan_first": 2, "overlap": 0,
+              "rows": [_row("codex", "gpt-5", 2, 0, 2), _row("gemini", "gemini-3", 1, 1, 0)]},
+    "review": {"tickets": 3, "risk_high": 1, "plan_first": 2, "overlap": 0,
+               "rows": [_row("claude", "claude-opus", 2, 0, 2), _row("codex", "gpt-5", 1, 1, 0)]},
+}
+
+
+def test_observed_reduces_the_claude_codex_and_gemini_jobs(tmp_path, monkeypatch):
+    db = Db(tmp_path / "orch.db")
+    _seed_claude_codex_and_gemini(db)
+    calls = []
+    report = harness_report.rows
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return report(*args, **kwargs)
+
+    monkeypatch.setattr(harness_report, "rows", spy)
+
+    assert observed(db.path, now=NOW) == SEEDED
+    assert calls == [((db.path,), {"since": NOW - WEEK})]
+
+
+def test_a_ticket_under_two_harnesses_counts_in_each_row_and_in_overlap(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="high", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "claude", at=NOW, risk="high", model="claude-opus")
+
+    assert observed(db.path, now=NOW) == {
+        "build": {"tickets": 1, "risk_high": 1, "plan_first": 0, "overlap": 1,
+                  "rows": [_row("claude", "claude-opus", 1, 1, 0), _row("codex", "gpt-5", 1, 1, 0)]},
+        "review": IDLE,
+    }
+
+
+def test_a_ticket_under_two_risks_counts_once_in_its_row(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="low", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "codex", at=NOW, risk="high", model="gpt-5")
+
+    assert observed(db.path, now=NOW)["build"] == {
+        "tickets": 1, "risk_high": 1, "plan_first": 0, "overlap": 0, "rows": [_row("codex", "gpt-5", 1, 1, 0)],
+    }
+
+
+def test_role_counts_are_distinct_tickets_when_one_ticket_spans_two_harnesses(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-plan", "1", "plan", "claude", at=NOW, risk="high")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="high", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "claude", at=NOW, risk="high", model="claude-opus")
+    db.job("t2-build", "2", "build", "codex", at=NOW, risk="low", model="gpt-5")
+
+    assert observed(db.path, now=NOW)["build"] == {
+        "tickets": 2, "risk_high": 1, "plan_first": 1, "overlap": 1,
+        "rows": [_row("claude", "claude-opus", 1, 1, 1), _row("codex", "gpt-5", 2, 1, 1)],
+    }
+
+
+def test_row_counts_are_distinct_tickets_when_another_harness_raises_the_role_count(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="low", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "codex", at=NOW, risk="high", model="gpt-5")
+    db.job("t2-build", "2", "build", "claude", at=NOW, risk="low", model="claude-opus")
+
+    assert observed(db.path, now=NOW)["build"] == {
+        "tickets": 2, "risk_high": 1, "plan_first": 0, "overlap": 0,
+        "rows": [_row("claude", "claude-opus", 1, 0, 0), _row("codex", "gpt-5", 1, 1, 0)],
+    }
+
+
+def test_an_empty_window_and_a_build_only_window(tmp_path):
+    empty = Db(tmp_path / "empty.db")
+    assert observed(empty.path, now=NOW) == {"build": IDLE, "review": IDLE}
+
+    built = Db(tmp_path / "built.db")
+    built.job("old-build", "9", "build", "gemini", at=NOW - WEEK - 1, model="gemini-3")
+    built.job("t1-build", "1", "build", "codex", at=NOW, risk="high", model="gpt-5")
+    built.job("t2-build", "2", "build", "codex", at=NOW, model="gpt-5")
+    built.job("t3-build", "3", "build", "codex", at=NOW)
+    assert observed(built.path, now=NOW) == {
+        "build": {"tickets": 3, "risk_high": 1, "plan_first": 0, "overlap": 0,
+                  "rows": [_row("codex", None, 1, 0, 0), _row("codex", "gpt-5", 2, 1, 0)]},
+        "review": IDLE,
+    }
+
+
+def _stored(db: Path) -> tuple:
+    with closing(sqlite3.connect(db)) as connection:
+        return connection.execute("SELECT id, since, computed_at, shares FROM routing_live").fetchone()
+
+
+def _store(db: Path, computed_at: object) -> None:
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute(
+            "CREATE TABLE routing_live (id INTEGER PRIMARY KEY CHECK (id = 1), since REAL NOT NULL,"
+            " computed_at REAL NOT NULL, shares TEXT NOT NULL)"
+        )
+        connection.execute("INSERT INTO routing_live VALUES (1, 0, ?, '{}')", (computed_at,))
+        connection.commit()
+
+
+def _traced(monkeypatch) -> list[str]:
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    return statements
+
+
+def _no_report(*args, **kwargs):
+    raise AssertionError("the harness report must not run")
+
+
+def test_the_refresh_reads_jobs_only_through_the_harness_report(tmp_path, monkeypatch):
+    db = Db(tmp_path / "orch.db")
+    _seed_claude_codex_and_gemini(db)
+    captured = harness_report.rows(db.path, since=NOW - WEEK)
+    with closing(sqlite3.connect(db.path)) as connection:
+        connection.execute("DROP TABLE jobs")
+    monkeypatch.setattr(harness_report, "rows", lambda *args, **kwargs: captured)
+    statements = _traced(monkeypatch)
+
+    assert refresh_observed(db.path, now=NOW) is True
+    assert json.loads(_stored(db.path)[3]) == SEEDED
+    assert statements and not any("jobs" in statement for statement in statements)
+
+
+def test_a_fresh_row_returns_after_one_select(tmp_path, monkeypatch):
+    db = Db(tmp_path / "orch.db")
+    assert refresh_observed(db.path, now=NOW - 14 * 60) is True
+    monkeypatch.setattr(harness_report, "rows", _no_report)
+    statements = _traced(monkeypatch)
+
+    assert refresh_observed(db.path, now=NOW) is False
+    assert statements == ["SELECT computed_at FROM routing_live WHERE id = 1"]
+
+
+def test_a_16_minute_old_row_is_recomputed(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    assert refresh_observed(db.path, now=NOW - 16 * 60) is True
+    _seed_claude_codex_and_gemini(db)
+
+    assert refresh_observed(db.path, now=NOW) is True
+    row_id, since, computed_at, shares = _stored(db.path)
+    assert (row_id, since, computed_at, json.loads(shares)) == (1, NOW - WEEK, NOW, SEEDED)
+
+
+@pytest.mark.parametrize(
+    ("computed_at", "written"),
+    [("not a stamp", True), (NOW + 60, True), ("1970-01-08T00:00:40", False)],
+)
+def test_an_unreadable_or_future_stamp_is_due_and_a_datetime_string_is_read(tmp_path, computed_at, written):
+    db = Db(tmp_path / "orch.db")
+    _store(db.path, computed_at)
+
+    assert refresh_observed(db.path, now=NOW) is written
+    assert (_stored(db.path)[2] == NOW) is written
+
+
+def test_a_missing_db_file_is_not_created(tmp_path):
+    missing = tmp_path / "absent.db"
+    assert refresh_observed(missing, now=NOW) is False
     assert not missing.exists()

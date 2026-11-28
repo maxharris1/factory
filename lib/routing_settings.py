@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
 
-from lib import epoch
+from lib import epoch, harness_report
 from lib.dashboard_config import is_approver
 from lib.role_router import (
     KNOWN_HARNESSES,
@@ -72,6 +72,20 @@ Version = int | None
 Action = Literal["save", "reset"]
 ACTIONS: tuple[Action, ...] = get_args(Action)
 _OTHER_ACTOR = "(other)"
+OBSERVED_WINDOW = 7 * 86400
+OBSERVED_FRESH = 900
+OBSERVED_STALE = 3600
+_OBSERVED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routing_live (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    since REAL NOT NULL,
+    computed_at REAL NOT NULL,
+    shares TEXT NOT NULL
+)
+"""
+_OBSERVED_STAMP = "SELECT computed_at FROM routing_live WHERE id = 1"
+_OBSERVED_KEYS = frozenset({"tickets", "risk_high", "plan_first", "overlap", "rows"})
+_OBSERVED_ROW_KEYS = frozenset({"harness", "model", "tickets", "risk_high", "plan_first"})
 
 
 def label(version: Version) -> str:
@@ -310,7 +324,63 @@ def _routing(path: Path) -> tuple[str, RoutingConfig | None]:
     return ("invalid", None) if config is None else ("ok", config)
 
 
-def editor(connection: sqlite3.Connection, routing_path: Path) -> dict:
+def _count(value: object, cap: int | None = None) -> bool:
+    return type(value) is int and value >= 0 and (cap is None or value <= cap)
+
+
+def _observed_row_ok(row: object) -> bool:
+    return (
+        isinstance(row, dict) and set(row) == _OBSERVED_ROW_KEYS
+        and isinstance(row["harness"], str) and (row["model"] is None or isinstance(row["model"], str))
+        and _count(row["tickets"]) and row["tickets"] >= 1
+        and _count(row["risk_high"], row["tickets"]) and _count(row["plan_first"], row["tickets"])
+    )
+
+
+def _observed_role_ok(role: object) -> bool:
+    if not isinstance(role, dict) or set(role) != _OBSERVED_KEYS or not isinstance(role["rows"], list):
+        return False
+    rows = role["rows"]
+    if not all(map(_observed_row_ok, rows)) or len({(row["harness"], row["model"]) for row in rows}) != len(rows):
+        return False
+    keys = ("tickets", "risk_high", "plan_first")
+    if not _count(role["overlap"]) or not all(_count(role[key]) for key in keys):
+        return False
+    return role["overlap"] == sum(row["tickets"] for row in rows) - role["tickets"] and all(
+        max((row[key] for row in rows), default=0) <= role[key] <= min(role["tickets"], sum(row[key] for row in rows))
+        and sum(row[key] for row in rows) - role[key] <= role["overlap"]
+        for key in keys
+    )
+
+
+def _observed_roles(raw: object) -> dict | None:
+    try:
+        roles = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(roles, dict) or set(roles) != set(ROLES) or not all(map(_observed_role_ok, roles.values())):
+        return None
+    return roles
+
+
+def _observed_state(connection: sqlite3.Connection, now: float) -> dict:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_live'"
+    ).fetchone()
+    row = None
+    if exists:
+        row = connection.execute("SELECT since, computed_at, shares FROM routing_live WHERE id = 1").fetchone()
+    if row is None:
+        return {"state": "missing", "since": None, "computed_at": None, "roles": None}
+    since, computed_at, roles = epoch.cell(row[0]), epoch.cell(row[1]), _observed_roles(row[2])
+    if since is None or computed_at is None or since > computed_at or roles is None:
+        return {"state": "invalid", "since": None, "computed_at": None, "roles": None}
+    if now - computed_at > OBSERVED_STALE:
+        return {"state": "stale", "since": since, "computed_at": computed_at, "roles": None}
+    return {"state": "ok", "since": since, "computed_at": computed_at, "roles": roles}
+
+
+def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) -> dict:
     exists = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_audit'"
     ).fetchone()
@@ -339,7 +409,60 @@ def editor(connection: sqlite3.Connection, routing_path: Path) -> dict:
             }
             for row_id, at, actor, action, result, error, previous, new in audit
         ],
+        "live": _observed_state(connection, now),
     }
+
+
+def observed(db: Path, *, now: float) -> dict:
+    report = harness_report.rows(db, since=now - OBSERVED_WINDOW)
+    return {role: _observed_role([row for row in report if row.role == role]) for role in ROLES}
+
+
+def _distinct(report: list[harness_report.Row]) -> dict:
+    return {
+        "tickets": len(frozenset().union(*(row.members for row in report))),
+        "risk_high": len(frozenset().union(*(row.members for row in report if row.risk == "high"))),
+        "plan_first": len(frozenset().union(*(row.members for row in report if row.plan_first))),
+    }
+
+
+def _observed_role(report: list[harness_report.Row]) -> dict:
+    groups: dict[tuple[str, str | None], list[harness_report.Row]] = {}
+    for row in report:
+        groups.setdefault((row.harness, row.model), []).append(row)
+    rows = [{"harness": harness, "model": model, **_distinct(group)} for (harness, model), group in groups.items()]
+    role = _distinct(report)
+    return {**role, "overlap": sum(row["tickets"] for row in rows) - role["tickets"], "rows": rows}
+
+
+def _observed_stamp(db: Path) -> float | None:
+    uri = f"{db.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)) as connection:
+        try:
+            row = connection.execute(_OBSERVED_STAMP).fetchone()
+        except sqlite3.OperationalError as error:
+            if not str(error).startswith("no such table"):
+                raise
+            return None
+    return None if row is None else epoch.cell(row[0])
+
+
+def refresh_observed(db: Path, *, now: float) -> bool:
+    if not db.is_file():
+        return False
+    stamp = _observed_stamp(db)
+    if stamp is not None and 0 <= now - stamp < OBSERVED_FRESH:
+        return False
+    shares = json.dumps(observed(db, now=now), separators=(",", ":"))
+    with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(_OBSERVED_SCHEMA)
+        connection.execute(
+            "INSERT OR REPLACE INTO routing_live (id, since, computed_at, shares) VALUES (1, ?, ?, ?)",
+            (now - OBSERVED_WINDOW, now, shares),
+        )
+        connection.execute("COMMIT")
+    return True
 
 
 @dataclass(frozen=True)

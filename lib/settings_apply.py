@@ -50,6 +50,11 @@ not seen:
   through `lib/routing_settings.py` against `config/routing.yml` and `orch.db`
   without reading or writing `machines.yml`, taking the claim lock, or
   restarting services.
+* After every pass, failed or not and still under the lock,
+  `routing_settings.refresh_observed` rewrites the one-row `routing_live`
+  table in `orch.db` with the last 7 days of build and review shares from the
+  harness report once that row is 15 minutes old, and a failed refresh is one
+  stderr line that changes neither the exit status nor the audit.
 * Every outcome is one AuditEntry line in `<state>/settings-audit.jsonl`. An
   id already there is never applied again, so a pass is safe to repeat.
 """
@@ -1169,6 +1174,13 @@ def spool_for(config: SettingsConfig, push: object) -> Spool:
     return LocalSpool(Path(config.spool))
 
 
+def _refresh_observed(db: Path, now: float) -> None:
+    try:
+        routing_settings.refresh_observed(db, now=now)
+    except Exception as exc:
+        print(f"settings apply: routing live: {type(exc).__name__}", file=sys.stderr)
+
+
 def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
          clock: Callable[[], float] = time.time) -> int:
     environ = os.environ if environ is None else environ
@@ -1218,6 +1230,8 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
         except OSError as exc:
             print(f"settings apply: {type(exc).__name__}", file=sys.stderr)
             return 1
+        finally:
+            _refresh_observed(db, clock())
     for entry in entries:
         print(describe(entry))
     return 1 if any(entry.result == FAILED for entry in entries) else 0

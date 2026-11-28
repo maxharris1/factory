@@ -938,7 +938,7 @@ def collect_snapshot(
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
-        routing_editor = routing_settings.editor(connection, routing_path)
+        routing_editor = routing_settings.editor(connection, routing_path, now=now)
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc

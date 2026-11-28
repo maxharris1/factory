@@ -705,6 +705,10 @@ def _body(table: str) -> list[list[str]]:
     return [re.split(r" {2,}", line.strip()) for line in lines[1:]]
 
 
+def _json(row: Row) -> dict:
+    return {k: v for k, v in asdict(row).items() if k != "members"}
+
+
 def test_harness_report_prints_the_json_rows_as_a_table(
     db: Db, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -714,7 +718,7 @@ def test_harness_report_prints_the_json_rows_as_a_table(
     code, out = _report(capsys, "--db", str(db.path), "--json")
     assert code == 0
     rows = json.loads(out)
-    assert rows == [asdict(row) for row in harness_report.rows(db.path)]
+    assert rows == [_json(row) for row in harness_report.rows(db.path)]
 
     code, table = _report(capsys, "--db", str(db.path))
     assert code == 0
@@ -760,7 +764,7 @@ def test_harness_report_filters_by_since_and_repo(
 
     _, out = _report(capsys, "--db", str(db.path), "--json", "--since", "1970-01-01T00:03:20Z")
     assert json.loads(out) == [
-        asdict(row) for row in harness_report.rows(db.path, since=200)
+        _json(row) for row in harness_report.rows(db.path, since=200)
     ]
     assert {(r["role"], r["harness"]) for r in json.loads(out)} == {
         ("plan", "claude"), ("build", "codex"), ("build", "gemini"),
