@@ -74,6 +74,7 @@ ACTIONS: tuple[Action, ...] = get_args(Action)
 _OTHER_ACTOR = "(other)"
 OBSERVED_WINDOW = 7 * 86400
 OBSERVED_FRESH = 900
+OBSERVED_STALE = 3600
 _OBSERVED_SCHEMA = """
 CREATE TABLE IF NOT EXISTS routing_live (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -83,6 +84,8 @@ CREATE TABLE IF NOT EXISTS routing_live (
 )
 """
 _OBSERVED_STAMP = "SELECT computed_at FROM routing_live WHERE id = 1"
+_OBSERVED_KEYS = frozenset({"tickets", "risk_high", "plan_first", "overlap", "rows"})
+_OBSERVED_ROW_KEYS = frozenset({"harness", "model", "tickets", "risk_high", "plan_first"})
 
 
 def label(version: Version) -> str:
@@ -321,7 +324,63 @@ def _routing(path: Path) -> tuple[str, RoutingConfig | None]:
     return ("invalid", None) if config is None else ("ok", config)
 
 
-def editor(connection: sqlite3.Connection, routing_path: Path) -> dict:
+def _count(value: object, cap: int | None = None) -> bool:
+    return type(value) is int and value >= 0 and (cap is None or value <= cap)
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= _TEXT_MAX
+
+
+def _observed_row_ok(row: object, tickets: int) -> bool:
+    return (
+        isinstance(row, dict) and set(row) == _OBSERVED_ROW_KEYS
+        and _text(row["harness"]) and (row["model"] is None or _text(row["model"]))
+        and _count(row["tickets"], tickets) and row["tickets"] >= 1
+        and _count(row["risk_high"], row["tickets"]) and _count(row["plan_first"], row["tickets"])
+    )
+
+
+def _observed_role_ok(role: object) -> bool:
+    if not isinstance(role, dict) or set(role) != _OBSERVED_KEYS or not isinstance(role["rows"], list):
+        return False
+    tickets, rows = role["tickets"], role["rows"]
+    return (
+        _count(tickets) and _count(role["overlap"])
+        and _count(role["risk_high"], tickets) and _count(role["plan_first"], tickets)
+        and (not rows) == (tickets == 0) and all(_observed_row_ok(row, tickets) for row in rows)
+        and len({(row["harness"], row["model"]) for row in rows}) == len(rows)
+    )
+
+
+def _observed_roles(raw: object) -> dict | None:
+    try:
+        roles = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(roles, dict) or set(roles) != set(ROLES) or not all(map(_observed_role_ok, roles.values())):
+        return None
+    return roles
+
+
+def _observed_state(connection: sqlite3.Connection, now: float) -> dict:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_live'"
+    ).fetchone()
+    row = None
+    if exists:
+        row = connection.execute("SELECT since, computed_at, shares FROM routing_live WHERE id = 1").fetchone()
+    if row is None:
+        return {"state": "missing", "since": None, "computed_at": None, "roles": None}
+    since, computed_at, roles = epoch.cell(row[0]), epoch.cell(row[1]), _observed_roles(row[2])
+    if since is None or computed_at is None or since > computed_at or roles is None:
+        return {"state": "invalid", "since": None, "computed_at": None, "roles": None}
+    if now - computed_at > OBSERVED_STALE:
+        return {"state": "stale", "since": since, "computed_at": computed_at, "roles": None}
+    return {"state": "ok", "since": since, "computed_at": computed_at, "roles": roles}
+
+
+def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) -> dict:
     exists = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_audit'"
     ).fetchone()
@@ -350,6 +409,7 @@ def editor(connection: sqlite3.Connection, routing_path: Path) -> dict:
             }
             for row_id, at, actor, action, result, error, previous, new in audit
         ],
+        "live": _observed_state(connection, now),
     }
 
 

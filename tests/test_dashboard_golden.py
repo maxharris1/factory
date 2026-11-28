@@ -67,6 +67,7 @@ ROUTING_EDITOR = {
              "build": {"model": None, "listed": False, "on": False, "share": 25, "flag": "unlisted"},
              "review": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None}},
         ],
+        "live": {"state": "missing", "since": None, "computed_at": None, "roles": None},
     },
 }
 VARIANTS = {"snapshot": _snapshot, "held_more_than_running": _held_more_than_running}

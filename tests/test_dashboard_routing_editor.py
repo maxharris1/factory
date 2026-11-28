@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from lib import harness_report
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import app_css
 from lib.dashboard_pages import routing_editor
@@ -16,7 +17,7 @@ from lib.dashboard_static import read_asset
 from lib.pstack_pin import ROOT
 from lib.role_router import load_routing_yml
 from lib.routing_settings import REASONS as CODES
-from lib.routing_settings import change, ensure_table
+from lib.routing_settings import change, ensure_table, observed, refresh_observed
 from tests.test_dashboard import NOW, seeded
 from tests.test_dashboard_golden import ROUTING_EDITOR
 from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
@@ -89,6 +90,16 @@ SHIPPED_DEFAULT_ROWS = [
 ]
 
 
+WEEK = 7 * 86400
+MISSING_LIVE = {"state": "missing", "since": None, "computed_at": None, "roles": None}
+IDLE = {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []}
+BUILD_ONLY = {
+    "build": {"tickets": 2, "risk_high": 1, "plan_first": 0, "overlap": 0, "rows": [
+        {"harness": "codex", "model": "gpt-5", "tickets": 2, "risk_high": 1, "plan_first": 0}]},
+    "review": IDLE,
+}
+
+
 def test_defaults_list_every_editable_harness(tmp_path):
     db, log = seeded(tmp_path)
     assert _editor(db, log) == {
@@ -98,6 +109,7 @@ def test_defaults_list_every_editable_harness(tmp_path):
         "saved_at": None,
         "rows": SHIPPED_DEFAULT_ROWS,
         "audit": [],
+        "live": MISSING_LIVE,
     }
 
 
@@ -648,3 +660,80 @@ def test_a_change_with_an_unreadable_time_shows_a_dash(tmp_path):
     feed = _drawn(db, log, _yml(tmp_path)).split('<ul class="feed">')[1]
     assert feed.endswith('<span class="when">—</span></li></ul></section>')
     assert "ago" not in feed
+
+
+def _store_live(db, *, shares=BUILD_ONLY, since=NOW - WEEK, computed_at=NOW - 60):
+    assert refresh_observed(db, now=NOW - 60)
+    text = shares if isinstance(shares, str) else json.dumps(shares)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE routing_live SET since = ?, computed_at = ?, shares = ?", (since, computed_at, text))
+    connection.close()
+
+
+def test_live_is_missing_without_a_table_or_a_row(tmp_path):
+    db, log = seeded(tmp_path)
+    assert _editor(db, log)["live"] == MISSING_LIVE
+
+    assert refresh_observed(db, now=NOW)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM routing_live")
+    connection.close()
+    assert _editor(db, log)["live"] == MISSING_LIVE
+
+
+def _with(role, **changes):
+    return {**BUILD_ONLY, role: {**BUILD_ONLY[role], **changes}}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"shares": "not json"},
+        {"shares": {"build": BUILD_ONLY["build"]}},
+        {"shares": _with("review", extra=0)},
+        {"shares": _with("build", tickets=2.0)},
+        {"shares": _with("build", risk_high=3)},
+        {"computed_at": "not a stamp"},
+        {"shares": _with("build", overlap=True)},
+        {"shares": _with("build", rows=BUILD_ONLY["build"]["rows"] * 2)},
+        {"shares": _with("build", rows=[])},
+        {"shares": _with("build", rows=[{**BUILD_ONLY["build"]["rows"][0], "harness": "x" * 81}])},
+        {"since": NOW},
+    ],
+    ids=["not-json", "missing-role", "extra-key", "float-count", "risk-above-tickets", "unreadable-stamp",
+         "bool-count", "duplicate-row", "no-rows-for-tickets", "long-harness", "since-after-computed"],
+)
+def test_live_is_invalid_for_a_malformed_row(tmp_path, stored):
+    db, log = seeded(tmp_path)
+    _store_live(db, **stored)
+    assert _editor(db, log)["live"] == {"state": "invalid", "since": None, "computed_at": None, "roles": None}
+
+
+def test_live_is_stale_after_an_hour(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, computed_at=NOW - 3601)
+    assert _editor(db, log)["live"] == {
+        "state": "stale", "since": NOW - WEEK, "computed_at": NOW - 3601, "roles": None,
+    }
+
+
+def test_live_is_ok_and_the_snapshot_never_calls_the_harness_report(tmp_path, monkeypatch):
+    db, log = seeded(tmp_path)
+    assert refresh_observed(db, now=NOW - 60)
+    roles = observed(db, now=NOW - 60)
+
+    def no_report(*args, **kwargs):
+        raise AssertionError("the snapshot must not run the harness report")
+
+    monkeypatch.setattr(harness_report, "rows", no_report)
+    assert _editor(db, log, tmp_path / "absent.yml")["live"] == {
+        "state": "ok", "since": NOW - 60 - WEEK, "computed_at": NOW - 60, "roles": roles,
+    }
+
+
+def test_an_idle_role_is_ok_with_zero_tickets(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, computed_at=NOW + 5)
+    live = _editor(db, log)["live"]
+    assert (live["state"], live["roles"]) == ("ok", BUILD_ONLY)
+    assert live["roles"]["review"] == IDLE
