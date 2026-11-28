@@ -328,15 +328,11 @@ def _count(value: object, cap: int | None = None) -> bool:
     return type(value) is int and value >= 0 and (cap is None or value <= cap)
 
 
-def _text(value: object) -> bool:
-    return isinstance(value, str) and len(value) <= _TEXT_MAX
-
-
-def _observed_row_ok(row: object, tickets: int) -> bool:
+def _observed_row_ok(row: object) -> bool:
     return (
         isinstance(row, dict) and set(row) == _OBSERVED_ROW_KEYS
-        and _text(row["harness"]) and (row["model"] is None or _text(row["model"]))
-        and _count(row["tickets"], tickets) and row["tickets"] >= 1
+        and isinstance(row["harness"], str) and (row["model"] is None or isinstance(row["model"], str))
+        and _count(row["tickets"]) and row["tickets"] >= 1
         and _count(row["risk_high"], row["tickets"]) and _count(row["plan_first"], row["tickets"])
     )
 
@@ -344,12 +340,16 @@ def _observed_row_ok(row: object, tickets: int) -> bool:
 def _observed_role_ok(role: object) -> bool:
     if not isinstance(role, dict) or set(role) != _OBSERVED_KEYS or not isinstance(role["rows"], list):
         return False
-    tickets, rows = role["tickets"], role["rows"]
+    rows = role["rows"]
+    if not all(map(_observed_row_ok, rows)) or len({(row["harness"], row["model"]) for row in rows}) != len(rows):
+        return False
     return (
-        _count(tickets) and _count(role["overlap"])
-        and _count(role["risk_high"], tickets) and _count(role["plan_first"], tickets)
-        and (not rows) == (tickets == 0) and all(_observed_row_ok(row, tickets) for row in rows)
-        and len({(row["harness"], row["model"]) for row in rows}) == len(rows)
+        all(
+            _count(role[key], sum(row[key] for row in rows)) and all(row[key] <= role[key] for row in rows)
+            for key in ("tickets", "risk_high", "plan_first")
+        )
+        and role["risk_high"] <= role["tickets"] and role["plan_first"] <= role["tickets"]
+        and _count(role["overlap"]) and role["overlap"] == sum(row["tickets"] for row in rows) - role["tickets"]
     )
 
 
@@ -418,28 +418,21 @@ def observed(db: Path, *, now: float) -> dict:
     return {role: _observed_role([row for row in report if row.role == role]) for role in ROLES}
 
 
-def _observed_role(report: list[harness_report.Row]) -> dict:
-    tickets = report[0].share.of if report else 0
-    sums: dict[tuple[str, str | None], list[int]] = {}
-    for row in report:
-        counts = sums.setdefault((row.harness, row.model), [0, 0, 0])
-        counts[0] += row.tickets
-        counts[1] += row.tickets if row.risk == "high" else 0
-        counts[2] += row.tickets if row.plan_first else 0
-    rows = []
-    for (harness, model), (count, high, planned) in sums.items():
-        capped = min(count, tickets)
-        rows.append({
-            "harness": harness, "model": model, "tickets": capped,
-            "risk_high": min(high, capped), "plan_first": min(planned, capped),
-        })
+def _distinct(report: list[harness_report.Row]) -> dict:
     return {
-        "tickets": tickets,
-        "risk_high": min(sum(row["risk_high"] for row in rows), tickets),
-        "plan_first": min(sum(row["plan_first"] for row in rows), tickets),
-        "overlap": sum(counts[0] for counts in sums.values()) - tickets,
-        "rows": rows,
+        "tickets": len(frozenset().union(*(row.members for row in report))),
+        "risk_high": len(frozenset().union(*(row.members for row in report if row.risk == "high"))),
+        "plan_first": len(frozenset().union(*(row.members for row in report if row.plan_first))),
     }
+
+
+def _observed_role(report: list[harness_report.Row]) -> dict:
+    groups: dict[tuple[str, str | None], list[harness_report.Row]] = {}
+    for row in report:
+        groups.setdefault((row.harness, row.model), []).append(row)
+    rows = [{"harness": harness, "model": model, **_distinct(group)} for (harness, model), group in groups.items()]
+    role = _distinct(report)
+    return {**role, "overlap": sum(row["tickets"] for row in rows) - role["tickets"], "rows": rows}
 
 
 def _observed_stamp(db: Path) -> float | None:

@@ -992,13 +992,38 @@ def test_a_ticket_under_two_harnesses_counts_in_each_row_and_in_overlap(tmp_path
     }
 
 
-def test_a_ticket_under_two_risks_is_capped_at_the_role_count(tmp_path):
+def test_a_ticket_under_two_risks_counts_once_in_its_row(tmp_path):
     db = Db(tmp_path / "orch.db")
     db.job("t1-build", "1", "build", "codex", at=NOW, risk="low", model="gpt-5")
     db.job("t1-fix", "1", "fix", "codex", at=NOW, risk="high", model="gpt-5")
 
     assert observed(db.path, now=NOW)["build"] == {
-        "tickets": 1, "risk_high": 1, "plan_first": 0, "overlap": 1, "rows": [_row("codex", "gpt-5", 1, 1, 0)],
+        "tickets": 1, "risk_high": 1, "plan_first": 0, "overlap": 0, "rows": [_row("codex", "gpt-5", 1, 1, 0)],
+    }
+
+
+def test_role_counts_are_distinct_tickets_when_one_ticket_spans_two_harnesses(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-plan", "1", "plan", "claude", at=NOW, risk="high")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="high", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "claude", at=NOW, risk="high", model="claude-opus")
+    db.job("t2-build", "2", "build", "codex", at=NOW, risk="low", model="gpt-5")
+
+    assert observed(db.path, now=NOW)["build"] == {
+        "tickets": 2, "risk_high": 1, "plan_first": 1, "overlap": 1,
+        "rows": [_row("claude", "claude-opus", 1, 1, 1), _row("codex", "gpt-5", 2, 1, 1)],
+    }
+
+
+def test_row_counts_are_distinct_tickets_when_another_harness_raises_the_role_count(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="low", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "codex", at=NOW, risk="high", model="gpt-5")
+    db.job("t2-build", "2", "build", "claude", at=NOW, risk="low", model="claude-opus")
+
+    assert observed(db.path, now=NOW)["build"] == {
+        "tickets": 2, "risk_high": 1, "plan_first": 0, "overlap": 0,
+        "rows": [_row("claude", "claude-opus", 1, 0, 0), _row("codex", "gpt-5", 1, 1, 0)],
     }
 
 

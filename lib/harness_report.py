@@ -5,7 +5,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -56,6 +56,7 @@ class Row:
     tokens_cached: Measure
     tokens_out: Measure
     cost_usd: Measure
+    members: frozenset[Ticket] = field(default=frozenset(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -227,6 +228,7 @@ def rows(db: Path, *, since: float | None = None, repo: str | None = None) -> li
                 tokens_cached=_mean([tokens[1] for tokens in measured]),
                 tokens_out=_mean([tokens[2] for tokens in measured]),
                 cost_usd=_mean([run.cost_usd for run in runs if run.cost_usd is not None]),
+                members=frozenset(tickets),
             )
         )
     return sorted(report, key=_order)

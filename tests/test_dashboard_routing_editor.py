@@ -697,16 +697,41 @@ def _with(role, **changes):
         {"shares": _with("build", overlap=True)},
         {"shares": _with("build", rows=BUILD_ONLY["build"]["rows"] * 2)},
         {"shares": _with("build", rows=[])},
-        {"shares": _with("build", rows=[{**BUILD_ONLY["build"]["rows"][0], "harness": "x" * 81}])},
+        {"shares": _with("build", rows=[{**BUILD_ONLY["build"]["rows"][0], "harness": 7}])},
+        {"shares": _with("build", rows=[{**BUILD_ONLY["build"]["rows"][0], "model": ["gpt-5"]}])},
         {"since": NOW},
+        {"shares": _with("build", tickets=12, risk_high=10)},
+        {"shares": _with("build", tickets=1, overlap=1)},
+        {"shares": _with("build", risk_high=2)},
+        {"shares": _with("build", risk_high=0)},
+        {"shares": _with("build", plan_first=1)},
+        {"shares": _with("build", overlap=1)},
     ],
     ids=["not-json", "missing-role", "extra-key", "float-count", "risk-above-tickets", "unreadable-stamp",
-         "bool-count", "duplicate-row", "no-rows-for-tickets", "long-harness", "since-after-computed"],
+         "bool-count", "duplicate-row", "no-rows-for-tickets", "number-harness", "list-model",
+         "since-after-computed", "totals-above-rows", "row-above-tickets", "risk-above-rows", "row-above-risk",
+         "plan-above-rows", "overlap-off-rows"],
 )
 def test_live_is_invalid_for_a_malformed_row(tmp_path, stored):
     db, log = seeded(tmp_path)
     _store_live(db, **stored)
     assert _editor(db, log)["live"] == {"state": "invalid", "since": None, "computed_at": None, "roles": None}
+
+
+def test_live_is_ok_for_a_model_name_the_harness_report_accepts(tmp_path):
+    db, log = seeded(tmp_path)
+    model = "m" * 128
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = 'd-claude-build-1'",
+            (json.dumps({"routing": {"builder_model": model}}),),
+        )
+    connection.close()
+    assert refresh_observed(db, now=NOW)
+
+    live = _editor(db, log)["live"]
+    assert live["state"] == "ok"
+    assert model in {row["model"] for row in live["roles"]["build"]["rows"]}
 
 
 def test_live_is_stale_after_an_hour(tmp_path):
