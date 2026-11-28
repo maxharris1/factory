@@ -37,10 +37,22 @@ VISUAL_QA = {
         {"lane": 1, "path_parts": ["qa-1/01-landing.png"], "scenario": "landing", "result": "verified"},
         {"lane": 1, "path_parts": ["qa-1/walkthrough.webm"], "kind": "video", "result": "failed"}]},
 }
+SAVED_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
+FLAT_LINE = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
 ROUTING_EDITOR = {
     "generated_at_epoch": 1_800_000_000.0,
     "routing_editor": {
-        "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0, "audit": [],
+        "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0,
+        "audit": [
+            {"id": 5, "at": 1_799_999_955.0, "actor": "sam", "action": "save", "result": "refused",
+             "error": "build-total", "previous": SAVED_LINE, "new": "refused"},
+            {"id": 4, "at": 1_799_999_700.0, "actor": "max", "action": "save", "result": "applied",
+             "error": None, "previous": "defaults", "new": SAVED_LINE},
+            {"id": 3, "at": 1_799_992_380.0, "actor": "max", "action": "reset", "result": "applied",
+             "error": None, "previous": FLAT_LINE, "new": "defaults"},
+            {"id": 2, "at": 1_799_899_200.0, "actor": "max", "action": "save", "result": "applied",
+             "error": None, "previous": "defaults", "new": FLAT_LINE},
+        ],
         "rows": [
             {"harness": "claude", "difficulty": "hard",
              "build": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},

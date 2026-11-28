@@ -15,6 +15,7 @@ from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_static import read_asset
 from lib.pstack_pin import ROOT
 from lib.role_router import load_routing_yml
+from lib.routing_settings import REASONS as CODES
 from lib.routing_settings import change, ensure_table
 from tests.test_dashboard import NOW, seeded
 from tests.test_dashboard_golden import ROUTING_EDITOR
@@ -190,30 +191,37 @@ def test_a_harness_the_table_dropped_from_both_roles_keeps_its_row(tmp_path):
     )
 
 
-def test_audit_lists_two_saves_a_refusal_and_a_reset_newest_first(tmp_path):
-    db, log = seeded(tmp_path)
-    yml = _yml(tmp_path)
-    flat = {
-        "claude": {"difficulty": "any", "build": 50, "review": 25},
-        "codex": {"difficulty": "any", "build": 25, "review": 50},
-        "gemini": {"difficulty": "any", "build": 25, "review": 25},
-    }
-    first = _save(db, yml, "req-1", flat, expect=None, actor="max", now=NOW - 400)
+FLAT = {
+    "claude": {"difficulty": "any", "build": 50, "review": 25},
+    "codex": {"difficulty": "any", "build": 25, "review": 50},
+    "gemini": {"difficulty": "any", "build": 25, "review": 25},
+}
+FLAT_LINE = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
+
+
+def _four_changes(db, yml):
+    first = _save(db, yml, "req-1", FLAT, expect=None, actor="max", now=NOW - 400)
     second = _save(db, yml, "req-2", OVERRIDE, expect=first.row, actor="max", now=NOW - 300)
     bad = {**OVERRIDE, "claude": {"difficulty": "hard", "build": 60, "review": 50}}
     refused = _save(db, yml, "req-3", bad, expect=second.row, actor="sam", now=NOW - 200)
     reset = _reset(db, yml, "req-4", expect=second.row, actor="max", now=NOW - 100)
     assert refused.result == "refused" and reset.result == "applied"
-    flat_line = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
+    return first, second, refused, reset
+
+
+def test_audit_lists_two_saves_a_refusal_and_a_reset_newest_first(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    first, second, refused, reset = _four_changes(db, yml)
     assert _editor(db, log, yml)["audit"] == [
         {"id": reset.row, "at": NOW - 100, "actor": "max", "action": "reset", "result": "applied",
          "error": None, "previous": OVERRIDE_LINE, "new": "defaults"},
         {"id": refused.row, "at": NOW - 200, "actor": "sam", "action": "save", "result": "refused",
          "error": "build-total", "previous": OVERRIDE_LINE, "new": "refused"},
         {"id": second.row, "at": NOW - 300, "actor": "max", "action": "save", "result": "applied",
-         "error": None, "previous": flat_line, "new": OVERRIDE_LINE},
+         "error": None, "previous": FLAT_LINE, "new": OVERRIDE_LINE},
         {"id": first.row, "at": NOW - 400, "actor": "max", "action": "save", "result": "applied",
-         "error": None, "previous": "defaults", "new": flat_line},
+         "error": None, "previous": "defaults", "new": FLAT_LINE},
     ]
 
 
@@ -320,7 +328,9 @@ NOTES = (
     "A change applies to the next ticket routed for the first time; a ticket already routed keeps its route.",
     "The guards and the cross-family review rule still apply to whichever harness is drawn.",
 )
-NOTES_HTML = '<ul class="re-notes">' + "".join(f"<li>{note}</li>" for note in NOTES) + "</ul></section>"
+NOTES_HTML = '<ul class="re-notes">' + "".join(f"<li>{note}</li>" for note in NOTES) + "</ul>"
+SUB_HTML = '<h3 class="re-sub">Recent changes</h3>'
+NO_CHANGES_HTML = SUB_HTML + '<p class="empty">No change has been saved or refused yet</p></section>'
 SAVED_SOURCE = (
     '<p class="re-source"><span class="chip ok">saved version {version}</span>'
     '<span class="re-by">by max</span><span class="when">5m 00s ago</span></p>'
@@ -379,6 +389,7 @@ def test_the_panel_draws_the_tracked_defaults(tmp_path):
         + _total("review", 25, rest=True)
         + "<td></td></tr></tfoot></table></div>"
         + NOTES_HTML
+        + NO_CHANGES_HTML
     )
     assert [part.split('"')[0] for part in html.split('data-harness="')[1:]] == ["claude", "codex", "cursor", "gemini"]
 
@@ -436,7 +447,11 @@ def test_the_panel_holds_no_control(tmp_path):
     yml = _yml(tmp_path)
     defaults = _drawn(db, log, yml)
     _save(db, yml, "req-1", OVERRIDE, expect=None)
-    for html in (defaults, _drawn(db, log, yml), _drawn(db, log, tmp_path / "absent.yml")):
+    (tmp_path / "four").mkdir()
+    four_db, four_log = seeded(tmp_path / "four")
+    _four_changes(four_db, yml)
+    renders = (defaults, _drawn(db, log, yml), _drawn(db, log, tmp_path / "absent.yml"), _drawn(four_db, four_log, yml))
+    for html in renders:
         for tag in ("<form", "<button", "<input", "<select", "<textarea"):
             assert tag not in html
 
@@ -452,7 +467,8 @@ def test_a_saver_with_markup_is_drawn_as_text(tmp_path):
         )
     html = _drawn(db, log, _yml(tmp_path))
     assert '<span class="re-by">by &lt;b&gt;max&lt;/b&gt;</span>' in html
-    assert "<b>" not in html
+    assert "<b>&lt;b&gt;max&lt;/b&gt;</b>" in html
+    assert html.count("<b>") == 1
 
 
 @pytest.mark.parametrize("note", NOTES)
@@ -490,7 +506,12 @@ def test_a_missing_or_invalid_routing_yml_shows_that_state(tmp_path, content, se
     if content is not None:
         path.write_text(content, encoding="utf-8")
     html = _drawn(db, log, path)
-    assert SAVED_SOURCE.format(version=saved.row) + f'<p class="empty">{sentence}</p>' + NOTES_HTML in html
+    assert (
+        SAVED_SOURCE.format(version=saved.row) + f'<p class="empty">{sentence}</p>' + NOTES_HTML
+        + SUB_HTML + '<ul class="feed">'
+        + _change_html(saved.row, "max", "save", "applied", f"defaults → {OVERRIDE_LINE}", "5m 00s ago")
+        + "</ul></section>"
+    ) in html
     assert "<table" not in html and "re-scroll" not in html
 
 
@@ -521,21 +542,20 @@ def test_only_the_table_has_a_minimum_width_and_its_box_scrolls():
     assert rules[".re-scroll"] == "overflow-x:auto"
     assert [selector for selector, body in _rules(routing_editor.CSS) if "min-width" in body] == [".re-table"]
     assert "overflow-wrap:anywhere" in rules[".re-source"]
+    assert rules["#routing-editor .feed li"] == "overflow-wrap:anywhere"
 
 
 @needs_chrome
 def test_a_375px_page_does_not_scroll_sideways(tmp_path, browser):
     db, log = seeded(tmp_path)
     saver = "x" * 80
-    with sqlite3.connect(db) as connection:
-        ensure_table(connection)
-        connection.execute(
-            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
-            " VALUES (?, ?, 'save', 'req-0', 'applied', NULL, 'defaults', ?)",
-            (NOW - 300, saver, json.dumps(OVERRIDE)),
-        )
+    reason = "y" * 80
+    _insert(db, NOW - 300, saver, "applied", None, new=json.dumps(OVERRIDE))
+    _insert(db, NOW - 200, "sam", "refused", reason, new="refused")
     html = _drawn(db, log, _yml(tmp_path))
     assert f'<span class="re-by">by {saver}</span>' in html
+    assert f"<b>{saver}</b>" in html
+    assert f'<span class="what">{reason}</span>' in html
     browser.open(
         f'<!doctype html><style>{app_css()}{routing_editor.CSS}</style>'
         f'<a id="link" class="link live"></a><main>{html}</main>',
@@ -544,6 +564,13 @@ def test_a_375px_page_does_not_scroll_sideways(tmp_path, browser):
     assert browser.eval("document.documentElement.scrollWidth") == 375
     box = browser.eval("(function (b) { return [b.scrollWidth, b.clientWidth]; })(document.querySelector('.re-scroll'))")
     assert box[0] > box[1]
+    edges = browser.eval(
+        "(function (panel) { return [panel.getBoundingClientRect().right].concat("
+        "Array.from(panel.querySelectorAll('.feed li > *'), function (e) { return e.getBoundingClientRect().right; }));"
+        " })(document.getElementById('routing-editor'))"
+    )
+    assert len(edges) == 13
+    assert all(right <= edges[0] for right in edges[1:])
 
 
 def test_the_golden_fixture_has_the_keys_of_a_real_value(tmp_path):
@@ -557,3 +584,67 @@ def test_the_golden_fixture_has_the_keys_of_a_real_value(tmp_path):
         assert row.keys() == real["rows"][0].keys()
         for role in ("build", "review"):
             assert row[role].keys() == real["rows"][0][role].keys()
+    assert len(fixture["audit"]) == 4
+    for change_row in fixture["audit"]:
+        assert change_row.keys() == real["audit"][0].keys()
+
+
+def _insert(db, at, actor, result, error, *, new="defaults"):
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        count = connection.execute("SELECT COUNT(*) FROM routing_audit").fetchone()[0]
+        connection.execute(
+            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+            " VALUES (?, ?, 'save', ?, ?, ?, 'defaults', ?)",
+            (at, actor, f"req-{count}", result, error, new),
+        )
+
+
+def _change_html(row_id, actor, action, result, what, when):
+    tone = {"applied": "ok", "refused": "bad"}[result]
+    return (
+        f'<li><span class="re-id">#{row_id}</span><b>{actor}</b><span>{action}</span>'
+        f'<span class="chip {tone}">{result}</span><span class="what">{what}</span>'
+        f'<span class="when">{when}</span></li>'
+    )
+
+
+def test_the_panel_lists_four_changes_newest_first(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    first, second, refused, reset = _four_changes(db, yml)
+    html = _drawn(db, log, yml)
+    assert html[html.index('<h3 class="re-sub">'):] == (
+        '<h3 class="re-sub">Recent changes</h3><ul class="feed">'
+        + _change_html(reset.row, "max", "reset", "applied", f"{OVERRIDE_LINE} → defaults", "1m 40s ago")
+        + _change_html(refused.row, "sam", "save", "refused", "the build shares do not total 100", "3m 20s ago")
+        + _change_html(second.row, "max", "save", "applied", f"{FLAT_LINE} → {OVERRIDE_LINE}", "5m 00s ago")
+        + _change_html(first.row, "max", "save", "applied", f"defaults → {FLAT_LINE}", "6m 40s ago")
+        + "</ul></section>"
+    )
+
+
+def test_the_panel_says_when_no_change_has_been_recorded(tmp_path):
+    db, log = seeded(tmp_path)
+    assert _drawn(db, log).endswith(NOTES_HTML + NO_CHANGES_HTML)
+
+
+def test_the_reason_words_cover_the_collector_codes():
+    assert set(routing_editor.REASONS) == {*CODES, "changed"}
+    assert all(isinstance(words, str) and words for words in routing_editor.REASONS.values())
+
+
+def test_an_unknown_reason_is_drawn_as_written_and_escaped(tmp_path):
+    db, log = seeded(tmp_path)
+    _insert(db, NOW - 60, "sam", "refused", "<b>nope", new="refused")
+    html = _drawn(db, log, _yml(tmp_path))
+    assert '<span class="what">&lt;b&gt;nope</span>' in html
+    assert "<b>nope" not in html
+
+
+def test_a_change_with_an_unreadable_time_shows_a_dash(tmp_path):
+    db, log = seeded(tmp_path)
+    _insert(db, "not a time", "max", "applied", None, new=json.dumps(OVERRIDE))
+    feed = _drawn(db, log, _yml(tmp_path)).split('<ul class="feed">')[1]
+    assert feed.endswith('<span class="when">—</span></li></ul></section>')
+    assert "ago" not in feed
