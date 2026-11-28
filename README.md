@@ -308,8 +308,9 @@ the job's worker. On Linux the script refuses (exit 125, nothing run) a device
 without `/proc` and a `grep -z`, makes `<workdir_root>/jobs/<job-id>`, records
 the worker's process group and boot id (sshd starts the command in its own
 session) in `.orch-worker.pid` there, and execs the command with `ORCH_JOB_ID`,
-`ORCH_JOB_BOT`, `ORCH_JOB_DEVICE` and `ORCH_JOB_WORKDIR` (not `ORCH_DB`: the
-database stays on the box, and the bot runs `orch job done` there); ssh exits
+`ORCH_JOB_BOT`, `ORCH_TEST_SUITE_MAX`, `ORCH_JOB_DEVICE` and `ORCH_JOB_WORKDIR`
+(not `ORCH_DB`: the database stays on the box, and the bot runs `orch job done`
+there); ssh exits
 with the command's status. The record is never removed. The heartbeat stays
 local and beats while ssh runs; SIGTERM and SIGHUP go to ssh.
 The command runs under the bot's login shell (`bash -lc 'exec "$@"'`), so the
@@ -2094,6 +2095,22 @@ credential, cookie or token. A scheduled Grok Bot routine that calls
 `orch usage record` is a separate step that needs Max's approval. This
 ticket does not create it.
 
+To refresh every subscription at once, run:
+
+```sh
+bin/orch usage refresh [--db PATH] [--machines PATH] [--json]
+```
+
+It runs the account doctor, then reads usage for each signed-in Claude,
+Codex and Gemini pair with the scripts a job's start uses, and stores the
+readings. It creates no job row. It prints one line per account and device
+pair: the sign-in status, the 5-hour and 7-day percentages, and `read now`,
+the reading's age and source, or why the pair was not read. A count line
+follows, and `--json` prints the pairs as a list. Cursor is not read and
+stays on `orch usage record`. The command reads no credential file and
+signs nothing in. "Usage refresh" in [docs/ACCOUNTS.md](docs/ACCOUNTS.md)
+has the details.
+
 **Pages.** Every page shares one bar: links to the pages (Lanes, Jobs,
 Activity, Efficiency, in that order), the link state
 (`LIVE`, `STALE SNAPSHOT` after 3 minutes, `LINK LOST` when fetches fail)
@@ -2361,10 +2378,13 @@ claiming a job, a heartbeat, a job finishing, the poller recording a
 verdict) and the end of every poll cycle start `orch dashboard push --once
 --status-only --last-cycle <time>`: a fresh snapshot, of which only
 `status.json` is sent, through the same temp-name upload and one `ssh ... mv`
-rename, so a reader never sees a half-written file. Pushes start at most
-once a second and never while the previous one is still running; a change
-that arrives meanwhile is pushed as soon as both allow, so the last change
-is never dropped. An empty `-wal` counts as none, so the push child's own
+rename, so a reader never sees a half-written file. No push starts while
+the previous one is still running, nor until 5 seconds after the later of
+its start and the watcher tick that saw it end, so even a slow push is
+followed by 5 idle seconds. The watcher settles a finished push on every
+tick, so a change after a quiet spell goes out on the tick that sees it. A
+change that arrives meanwhile is pushed as soon as all of this allows, so
+the last change is never dropped. An empty `-wal` counts as none, so the push child's own
 read-only snapshot never looks like a change. The full set (the four pages
 too) still goes out on the first cycle and then after every cycle, or every
 `every_minutes`. A failed start is one redacted line at most once a
@@ -2760,7 +2780,9 @@ placeholder the overlay fills is no longer reported.
 [`config/machines.local.example.yml`](config/machines.local.example.yml)
 show the keys the box sets: the Linear project id, `trusted_linear_users`,
 `linear_webhook` `path` and `public_url`, a project's `ready_starts_review`,
-and a device's `slot_max` and `enabled`.
+and a device's `slot_max`, `enabled` and `test_suite_max`. The tracked
+`machines.yml` refuses `test_suite_max`, since it is per host. It defaults
+to 1, and `orch job run` passes it to the job as `ORCH_TEST_SUITE_MAX`.
 
 Migration on the box (Factory, once, after merge):
 

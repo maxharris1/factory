@@ -8,20 +8,30 @@ file: the CLI or the rollout reader runs as the account and only its stdout
 comes back. Every reading is stored through `usage_readings.store` in one
 transaction, under its own account and device, with JOB_ID and the
 harness's bot user.
+
+Before its first ssh call `run` stamps its `now` into the one-row
+`usage_refresh` table, kept as a maximum, and commits. `due(connection,
+now)` is true when no pass has started or when `now` falls in a later
+SLOT_SECONDS slot of the wall clock than the stored start. `poll_pass` is
+the poller's sign-in entry. It runs `run` or `account_doctor.run`, as the
+device monitor decided, then `signin_wake.announce` even when the pass
+raised.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
-from lib import account_doctor, harnesses, usage_probe, usage_readings
+from lib import account_doctor, harnesses, signin_wake, usage_probe, usage_readings
 from lib.machines_yml import MachinesConfig
+from lib.queue import Job, SQLiteJobQueue
 from lib.remote import ByteTransport
 from lib.usage_probe import ProbeFailed
 from lib.usage_readings import NOT_TRACKED, SOURCES, Reading
@@ -29,6 +39,17 @@ from lib.usage_readings import NOT_TRACKED, SOURCES, Reading
 JOB_ID = "orch-usage-refresh"
 DEADLINE_SECONDS = 30.0
 NO_READING = "no reading in the reply"
+TABLE = "usage_refresh"
+SLOT_SECONDS = 30 * 60
+
+_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {TABLE} (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    started_at REAL NOT NULL
+)
+"""
+_STAMP = (f"INSERT INTO {TABLE} (id, started_at) VALUES (1, ?) "
+          "ON CONFLICT(id) DO UPDATE SET started_at = MAX(started_at, excluded.started_at)")
 
 Outcome = Literal["read", "signed-out", "mismatch", "unreachable", "not tracked", "probe failed"]
 
@@ -99,6 +120,12 @@ def _not_read(row: account_doctor.SignIn, harness: str) -> Result | None:
     return None
 
 
+def due(connection: sqlite3.Connection, now: float) -> bool:
+    connection.execute(_SCHEMA)
+    row = connection.execute(f"SELECT started_at FROM {TABLE}").fetchone()
+    return row is None or now // SLOT_SECONDS > row[0] // SLOT_SECONDS
+
+
 def run(
     connection: sqlite3.Connection,
     config: MachinesConfig,
@@ -106,6 +133,9 @@ def run(
     now: float,
     repo: str | None,
 ) -> list[Result]:
+    connection.execute(_SCHEMA)
+    connection.execute(_STAMP, (now,))
+    connection.commit()
     rows = account_doctor.run(connection, config, transport, now, repo)
     results: dict[tuple[str, str], Result] = {}
     pairs: list[_Pair] = []
@@ -163,3 +193,65 @@ def run(
         connection.execute("ROLLBACK")
         raise
     return [results[row.account, row.device] for row in rows]
+
+
+def poll_pass(
+    queue: SQLiteJobQueue,
+    transport: ByteTransport,
+    repo: str | None,
+    config: MachinesConfig,
+    now: float,
+    usage: bool,
+) -> list[Job]:
+    try:
+        with contextlib.closing(queue.connect()) as connection:
+            (run if usage else account_doctor.run)(connection, config, transport, now, repo)
+    finally:
+        wakes = signin_wake.announce(queue, config, repo)
+    return wakes
+
+
+@dataclass(frozen=True)
+class PairUsage:
+    account: str
+    device: str
+    harness: str
+    status: account_doctor.Status
+    outcome: Outcome
+    detail: str
+    five_hour: float | None
+    seven_day: float | None
+    reading_age: int | None
+    source: str | None
+
+
+def report(results: list[Result], rows: list[usage_readings.StoredRow], now: float) -> list[PairUsage]:
+    by_pair: dict[tuple[str, str], list[usage_readings.StoredRow]] = {}
+    for row in rows:
+        by_pair.setdefault((str(row.account), str(row.device)), []).append(row)
+    pairs = []
+    for result in results:
+        own_or_recorded = by_pair.get((result.account, result.device)) or by_pair.get(
+            (result.account, usage_readings.EXTERNAL_DEVICE), []
+        )
+        found = [(row, reading) for row in own_or_recorded if (reading := row.reading()) is not None]
+        used = {
+            reading.window: reading.used
+            for _, reading in found
+            if usage_readings.window_state(reading, now, result.harness) == "ok"
+        }
+        newest = max(found, key=lambda pair: pair[1].observed_at, default=None)
+        status = result.outcome if result.outcome in get_args(account_doctor.Status) else "ok"
+        pairs.append(PairUsage(
+            result.account,
+            result.device,
+            result.harness,
+            status,
+            result.outcome,
+            result.detail,
+            used.get("five_hour"),
+            used.get("seven_day"),
+            None if newest is None else int(now - newest[1].observed_at),
+            None if newest is None else SOURCES.get(str(newest[0].harness)),
+        ))
+    return pairs

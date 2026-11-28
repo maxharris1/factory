@@ -14,7 +14,8 @@ dashboard:
                                        #   omitted, it pushes after every cycle
     live: true                         # ssh only, optional (default false):
                                        #   also push status.json whenever
-                                       #   orch.db changes, about once a second
+                                       #   orch.db changes, at most every 5 s
+                                       #   and 5 s after each push ends
     qa_budget_gib: 5                   # ssh only, optional: past this many GiB
                                        #   of QA evidence on the PC, the oldest
                                        #   closed tickets' runs are removed;
@@ -113,7 +114,19 @@ class DashboardConfig:
 
 
 def is_bot_login(login: str) -> bool:
-    return login.endswith("[bot]") or login.casefold() in BOT_LOGINS
+    folded = login.casefold()
+    return folded.endswith("[bot]") or folded in BOT_LOGINS
+
+
+def is_approver(login: str, approver: str) -> bool:
+    return (
+        isinstance(login, str)
+        and isinstance(approver, str)
+        and GITHUB_LOGIN.fullmatch(approver) is not None
+        and GITHUB_LOGIN.fullmatch(login) is not None
+        and not is_bot_login(login)
+        and login.casefold() == approver.casefold()
+    )
 
 
 def in_range(value: object) -> bool:

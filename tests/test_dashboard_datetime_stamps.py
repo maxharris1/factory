@@ -1,4 +1,5 @@
 import ast
+import json
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -12,6 +13,8 @@ from lib import (
     qa_evidence_push, telemetry,
 )
 from lib.dashboard import HANDED_OFF_EXTERNALLY, _age, _read_db, collect_snapshot
+from lib.role_router import central_routing
+from lib.routing_settings import change, live_table
 from tests.job_times_support import storing_bad_times
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_accounts import world
@@ -576,6 +579,41 @@ def test_a_snapshot_is_the_same_when_every_timestamp_column_holds_a_datetime_str
         "lane_account_limits.until", "device_slots.placed_at", "jobs.created_at", "jobs.last_activity_at",
     } <= set(converted)
     assert collect_snapshot(db, log, now=NOW, machines_path=machines) == as_epochs
+
+
+def test_routing_audit_stores_at_as_a_number_and_reads_the_same_as_a_datetime_string(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    config = central_routing()
+    value = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50},
+        "codex": {"difficulty": "any", "build": 25, "review": 50},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+    }
+    first = change(
+        db, config, request_id="req-1", actor="max", approver="max", action="save", expect=None, value=value, now=STAMP_EPOCH
+    )
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT typeof(at), at FROM routing_audit").fetchall() == [("real", STAMP_EPOCH)]
+        table = live_table(connection, config)
+    assert _all_as_datetime_strings(db) == ["routing_audit.at"]
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT at FROM routing_audit").fetchall() == [(STAMP,)]
+        assert live_table(connection, config) == table
+    assert change(db, config, request_id="req-1", actor="max", approver="max", action="reset", expect=1, now=STAMP_EPOCH) == first
+    value["claude"]["build"], value["codex"]["build"] = 25, 50
+    after = change(
+        db, config, request_id="req-2", actor="max", approver="max", action="save", expect=1, value=value, now=STAMP_EPOCH + 60
+    )
+    assert (after.result, after.error, after.previous, after.new) == ("applied", None, 1, after.row)
+    with sqlite3.connect(db) as connection:
+        rows = connection.execute("SELECT id, action, typeof(at), at, previous, new FROM routing_audit ORDER BY id").fetchall()
+        live = live_table(connection, config)
+    assert [row[:4] for row in rows] == [(first.row, "save", "text", STAMP), (after.row, "save", "real", STAMP_EPOCH + 60)]
+    assert rows[1][4] == rows[0][5]
+    stored = json.loads(rows[1][5])
+    assert {harness: block["build"] for harness, block in stored.items()} == {"claude": 25, "codex": 50, "gemini": 25}
+    assert live.version == after.row
+    assert {share.harness: share.share for share in live.build} == {"claude": 0.25, "codex": 0.5, "gemini": 0.25}
 
 
 def test_a_snapshot_is_the_same_when_some_rows_of_each_timestamp_column_hold_datetime_strings(

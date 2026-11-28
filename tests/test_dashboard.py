@@ -647,6 +647,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "usage",  # subscription headroom per bot account (#151)
         "accounts",
         "routing",
+        "routing_editor",
         "ticket_records",
     }
     assert snapshot["feeder"] is None  # no backlog feeder has run on this database
@@ -2149,4 +2150,5 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
             "host": "pc",
             "factory_revision": ["d" * 16, "d" * 16, "d" * 8],
         },
+        "suite_wait_seconds": None,
     }]]
