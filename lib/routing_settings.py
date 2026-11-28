@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -15,6 +17,7 @@ from lib.role_router import (
     RoutingConfig,
     ShareTable,
     central_pool,
+    defaults_table,
     family_for,
 )
 
@@ -35,6 +38,22 @@ REASONS: tuple[Reason, ...] = get_args(Reason)
 _TOTALS: dict[DrawRole, Reason] = {"build": "build-total", "review": "review-total"}
 _BLOCK_KEYS = frozenset({"difficulty", *ROLES})
 _ROLE_POOLS = {role: tuple(slot for slot in ROLE_SLOTS if slot.split(":")[0] == role) for role in ROLES}
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routing_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('save', 'reset')),
+    request_id TEXT NOT NULL UNIQUE,
+    result TEXT NOT NULL CHECK (result IN ('applied', 'refused')),
+    error TEXT,
+    previous TEXT NOT NULL,
+    new TEXT NOT NULL,
+    CHECK ((result = 'refused') = (error IS NOT NULL)),
+    CHECK ((result = 'refused') = (new = 'refused'))
+)
+"""
+_LIVE_QUERY = "SELECT id, action, new FROM routing_audit WHERE result = 'applied' ORDER BY id DESC LIMIT 1"
 
 
 @dataclass(frozen=True)
@@ -104,7 +123,7 @@ def parse_override(value: object, config: RoutingConfig) -> Override:
     raise OverrideRefused(reason)
 
 
-def _parse(value: object, config: RoutingConfig) -> Override:
+def _parse_shape(value: object) -> Mapping[str, HarnessSetting]:
     if not isinstance(value, dict):
         raise OverrideRefused("bad-shape")
     pairs = list(value.items())
@@ -119,28 +138,73 @@ def _parse(value: object, config: RoutingConfig) -> Override:
         raise OverrideRefused("unknown-difficulty")
     if any(type(b[r]) is not int or not 0 <= b[r] <= 100 for b in blocks.values() for r in ROLES if r in b):
         raise OverrideRefused("bad-share")
+    rank = {h: i for i, h in enumerate(KNOWN_HARNESSES)}
+    ordered = sorted(blocks.items(), key=lambda item: rank.get(item[0], len(rank)))
+    return MappingProxyType({
+        h: HarnessSetting(b["difficulty"], b.get("build"), b.get("review")) for h, b in ordered
+    })
+
+
+def _seats(config: RoutingConfig) -> dict[DrawRole, frozenset[str]]:
     rows = editable_harnesses(config)
-    seats = {role: frozenset(row.harness for row in rows if getattr(row, role)) for role in ROLES}
-    if any(h not in seats[r] for h, b in blocks.items() for r in ROLES if r in b):
+    return {role: frozenset(row.harness for row in rows if getattr(row, role)) for role in ROLES}
+
+
+def _on(settings: Mapping[str, HarnessSetting]) -> dict[DrawRole, frozenset[str]]:
+    return {role: frozenset(h for h, s in settings.items() if getattr(s, role) is not None) for role in ROLES}
+
+
+def _parse(value: object, config: RoutingConfig) -> Override:
+    settings = _parse_shape(value)
+    seats = _seats(config)
+    on = _on(settings)
+    if any(not on[role] <= seats[role] for role in ROLES):
         raise OverrideRefused("unknown-harness")
-    on = {role: frozenset(h for h, b in blocks.items() if role in b) for role in ROLES}
     pools = [(role, central_pool(config, slot)) for role in ROLES for slot in _ROLE_POOLS[role]]
     if any(pool and {c.harness for c in pool}.isdisjoint(on[role]) for role, pool in pools):
         raise OverrideRefused("empty-pool")
     for role in ROLES:
-        if seats[role] and sum(b[role] for b in blocks.values() if role in b) != 100:
+        if seats[role] and sum(getattr(s, role) for s in settings.values() if getattr(s, role) is not None) != 100:
             raise OverrideRefused(_TOTALS[role])
     review_pool = central_pool(config, "review")
     reviewers = {family_for(c.harness, c.model)[0] for c in review_pool if c.harness in on["review"]}
-    builders = {h for h, b in blocks.items() if b.get("build", 0) > 0}
+    builders = {h for h, s in settings.items() if (s.build or 0) > 0}
     built = {family_for(c.harness, c.model)[0] for r, p in pools if r == "build" for c in p if c.harness in builders}
     if review_pool and any(not reviewers - {f} for f in built):
         raise OverrideRefused("no-cross-family-reviewer")
-    rank = {h: i for i, h in enumerate(KNOWN_HARNESSES)}
-    ordered = sorted(blocks.items(), key=lambda item: rank.get(item[0], len(rank)))
-    settings = {h: HarnessSetting(b["difficulty"], b.get("build"), b.get("review")) for h, b in ordered}
+    return Override(settings, build_off=seats["build"] - on["build"], review_off=seats["review"] - on["review"])
+
+
+def ensure_table(connection: sqlite3.Connection) -> None:
+    connection.execute(_SCHEMA)
+
+
+def _live(connection: sqlite3.Connection) -> tuple[int, Mapping[str, HarnessSetting]] | None:
+    row = connection.execute(_LIVE_QUERY).fetchone()
+    if row is None:
+        return None
+    row_id, action, raw = row
+    if action != "save" or not isinstance(raw, str):
+        return None
+    try:
+        settings = _parse_shape(json.loads(raw))
+    except (ValueError, RecursionError):
+        return None
+    return row_id, settings
+
+
+def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTable:
+    try:
+        live = _live(connection)
+    except sqlite3.Error:
+        return defaults_table(config)
+    if live is None:
+        return defaults_table(config)
+    version, settings = live
+    seats = _seats(config)
+    on = _on(settings)
     return Override(
-        MappingProxyType(settings),
+        settings,
         build_off=seats["build"] - on["build"],
         review_off=seats["review"] - on["review"],
-    )
+    ).table(version=version)
