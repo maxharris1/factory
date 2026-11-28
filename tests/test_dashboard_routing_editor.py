@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -936,15 +935,15 @@ def test_an_empty_window_says_no_ticket_ran_for_both_roles(tmp_path):
     )
 
 
-def _seeded_jobs() -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-        jobs = Db(Path(tmp) / "orch.db")
-        _seed_claude_codex_and_gemini(jobs)
-        return observed(jobs.path, now=WEEK + 100)
+def _seeded_jobs(tmp_path: Path) -> dict:
+    (tmp_path / "jobs").mkdir(parents=True)
+    jobs = Db(tmp_path / "jobs" / "orch.db")
+    _seed_claude_codex_and_gemini(jobs)
+    return observed(jobs.path, now=WEEK + 100)
 
 
 def test_the_live_block_draws_seeded_claude_codex_and_gemini_jobs(tmp_path):
-    drawn = _live_drawn(tmp_path, {"shares": _seeded_jobs(), **ONE_MINUTE})
+    drawn = _live_drawn(tmp_path, {"shares": _seeded_jobs(tmp_path), **ONE_MINUTE})
     assert drawn == _live_block(
         _live_role(
             "build", (3, 1, 2),
@@ -1046,7 +1045,7 @@ def test_a_missing_routing_yml_marks_every_target_unknown_and_draws_no_zero_line
 def test_a_seat_the_table_dropped_is_not_available_and_draws_only_what_ran(tmp_path):
     yml = _yml(tmp_path, drop=(("gemini", "build"),))
     db, log = seeded(tmp_path / "ran")
-    _store_live(db, shares=_seeded_jobs(), **ONE_MINUTE)
+    _store_live(db, shares=_seeded_jobs(tmp_path), **ONE_MINUTE)
     ran = _build_body(_drawn(db, log, yml))
     assert ran.endswith(
         _line("gemini-3", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "gemini", NOT_AVAILABLE) + "</tbody>"
@@ -1170,7 +1169,7 @@ def _live_no_yml(tmp_path):
 
 def _seat_na(tmp_path):
     db, log = seeded(tmp_path)
-    _store_live(db, shares=_seeded_jobs(), **ONE_MINUTE)
+    _store_live(db, shares=_seeded_jobs(tmp_path), **ONE_MINUTE)
     return _snapshot(db, log, _yml(tmp_path, drop=(("gemini", "build"),)))
 
 
@@ -1180,7 +1179,7 @@ CASES = {
     "live": _live({"shares": BOTH_ROLES, **ONE_MINUTE}), "one_role": _live(NO_DATA_CASES["one_role"]),
     "empty_window": _live(NO_DATA_CASES["empty_window"]), "live_invalid": _live(NO_DATA_CASES["invalid"]),
     "live_stale": _live(NO_DATA_CASES["stale"]),
-    "seeded_jobs": lambda tmp_path: _live({"shares": _seeded_jobs(), **ONE_MINUTE})(tmp_path),
+    "seeded_jobs": lambda tmp_path: _live({"shares": _seeded_jobs(tmp_path), **ONE_MINUTE})(tmp_path),
     "two_models": _live({"shares": TWO_MODELS, **ONE_MINUTE}), "unlisted": _live({"shares": UNLISTED, **ONE_MINUTE}),
     "live_saved": _live_saved, "live_no_yml": _live_no_yml, "seat_na": _seat_na,
     **{name: _live({"shares": _rounding(count, total), **ONE_MINUTE}) for name, (count, total, _) in ROUNDING.items()},
