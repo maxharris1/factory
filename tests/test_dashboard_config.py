@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard_config import parse_dashboard
+from lib.dashboard_config import is_approver, is_bot_login, parse_dashboard
 from lib.load import Finding
 from tests.test_dashboard_push import BASE_ORCH, TARGET, run_orch
 
@@ -62,3 +62,67 @@ def test_check_config_refuses_a_bad_qa_budget(tmp_path: Path, push: str, message
     result = run_orch("check-config", "--orch", str(path))
     assert result.returncode != 0
     assert f"dashboard.push.{message}" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("login", "expected"),
+    [
+        ("claude-bot", True),
+        ("grok", True),
+        ("CLAUDE-BOT", True),
+        ("dependabot[bot]", True),
+        ("max[BOT]", True),
+        ("maxharris1", False),
+        ("MaxHarris1", False),
+    ],
+)
+def test_is_bot_login_matches_known_bots_and_bot_suffix_case_insensitively(
+    login: str, expected: bool
+) -> None:
+    assert is_bot_login(login) is expected
+
+
+@pytest.mark.parametrize(
+    ("login", "approver"),
+    [
+        ("maxharris1", "maxharris1"),
+        ("MaxHarris1", "maxharris1"),
+        ("maxharris1", "MaxHarris1"),
+    ],
+)
+def test_is_approver_accepts_the_configured_human_login_case_insensitively(
+    login: str, approver: str
+) -> None:
+    assert is_approver(login, approver) is True
+
+
+@pytest.mark.parametrize(
+    ("login", "approver"),
+    [
+        ("someone-else", "maxharris1"),
+        ("claude-bot", "maxharris1"),
+        ("grok", "maxharris1"),
+        ("CLAUDE-BOT", "maxharris1"),
+        ("max[bot]", "max"),
+        ("max[BOT]", "max"),
+        ("max[bot]", "max[bot]"),
+        ("max[BOT]", "max[BOT]"),
+        ("claude-bot", "claude-bot"),
+        ("CLAUDE-BOT", "claude-bot"),
+        ("grok", "grok"),
+        ("", "maxharris1"),
+        ("maxharris1", ""),
+        (" maxharris1", "maxharris1"),
+        ("maxharris1", "maxharris1 "),
+        (None, "maxharris1"),
+        ("maxharris1", None),
+        (123, "maxharris1"),
+        ("maxharris1", 123),
+        ("ß", "ss"),
+        ("ss", "ß"),
+    ],
+)
+def test_is_approver_refuses_bots_mismatches_and_invalid_inputs(
+    login: object, approver: object
+) -> None:
+    assert is_approver(login, approver) is False
