@@ -12,11 +12,11 @@ GOLDEN = {
     "system.SCRIPT_LOG": "3ceb2a2103e9acb749ccd6b817bcdca1f0dc47842f6fd2c6b14c047c03a0548b",
     "system.SCRIPT_HEALTH": "3d0bbddf094e7caaba8887cb17183942d34282cf925c7dfc34df2a83af847f8d",
     "system.SCRIPT_COMPONENTS": "bc8d14f54bb5d024ae9c09abb84630b467bc1382f63be67f63badadea71fb9fb",
-    "seeded/main": "404c4f8d746e4cfe933ce6a9cfb6c405b4778092b4cb63e71f4f15619165153c",
+    "seeded/main": "972d2fbfd7839c1dd28a164a449034a06cf1f9fc308f6fa56f8d8f1caf885e56",
     "seeded/chrome": "77f522df0b5fa92f16d56490a6cb7425c8c014c50aaa78630b1cb6c299ecb550",
-    "hostile/main": "404c4f8d746e4cfe933ce6a9cfb6c405b4778092b4cb63e71f4f15619165153c",
+    "hostile/main": "972d2fbfd7839c1dd28a164a449034a06cf1f9fc308f6fa56f8d8f1caf885e56",
     "hostile/chrome": "6a43b4821e2eff1a55a69bb5a60ecb9343ef86a136ea2329f0d9c613612ee51d",
-    "empty/main": "c3e0d9c25aabec27753d9d9a8bf1cf72b07c0b0150084cc01304f5a757bb49c8",
+    "empty/main": "627a4f189ca56f2623b5d6e118246490bbf0c3c5e2402d6334cdb4b2978e23cb",
     "empty/chrome": "f561cb34eeb711043ec196e6fa8e93a7fb34f7592acef2af0218b3de0ba27c3f",
 }
 
