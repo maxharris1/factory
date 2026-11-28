@@ -804,6 +804,10 @@ def _panel(tmp_path, snapshot, render) -> str:
     return _run_page(tmp_path, snapshot, "health", ["routing-editor"])["html"]["routing-editor"]
 
 
+def _with_note(server: str) -> str:
+    return re.sub(r'(<p class="re-source">.*?</p>)', lambda m: m[1] + READ_ONLY_NOTE, server, count=1)
+
+
 def _defaults(tmp_path):
     return _snapshot(*seeded(tmp_path))
 
@@ -863,7 +867,7 @@ def test_server_and_script_draw_the_same_panel(tmp_path, case, render):
     snapshot = CASES[case](tmp_path / "db")
     server = _panel(tmp_path, snapshot, "server")
     assert server == _routing_editor(snapshot).split(">", 1)[1].rsplit("<", 1)[0]
-    assert _panel(tmp_path, snapshot, render) == server
+    assert _panel(tmp_path, snapshot, render) == (server if render == "server" else _with_note(server))
 
 
 def test_the_system_page_mounts_the_panel_directly_after_role_routing(tmp_path):
@@ -895,8 +899,8 @@ def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_pat
     out = run_harness(tmp_path, _grab_harness(), page_script(first.get("statechart")), first, "health",
                       ["routing-editor"], actions)
     before, after = (step["grab"] for step in out["steps"] if "grab" in step)
-    assert before == _panel(tmp_path, first, "server")
-    assert after == _panel(tmp_path, second, "server") != before
+    assert before == _with_note(_panel(tmp_path, first, "server"))
+    assert after == _with_note(_panel(tmp_path, second, "server")) != before
     scroll = next(step["scroll"] for step in out["steps"] if "where" in step)
     assert ["re-scroll", 0, 137, True] in scroll
     for html in (before, after):
@@ -921,6 +925,7 @@ KEPT = re.compile(
     r'|<div class="re-form">.*?</div>'
 )
 SAVE = {"attr": {"data-op": "save"}}
+READ_ONLY_NOTE = '<p class="re-readonly">read-only: sign-in is not available here</p>'
 DISCARD = {"attr": {"data-op": "discard"}}
 
 
@@ -971,15 +976,16 @@ def _two_polls(tmp_path):
 
 
 @needs_node
+@pytest.mark.parametrize("case", ["saved", "missing"])
 @pytest.mark.parametrize("session", [None, {"signed_in": False}], ids=["no-sign-in", "signed-out"])
-def test_signed_out_the_panel_is_the_server_render_with_no_control(tmp_path, session):
-    snapshot = _saved(tmp_path / "db")
+def test_signed_out_the_panel_is_the_server_render_with_the_read_only_note_and_no_control(tmp_path, session, case):
+    snapshot = CASES[case](tmp_path / "db")
     out = _drive(tmp_path, snapshot, session=session, ids=("settings", "routing-editor"))
     html = out["html"]["routing-editor"]
-    assert html == _panel(tmp_path, snapshot, "server")
+    assert html == _with_note(_panel(tmp_path, snapshot, "server"))
+    assert html.count(READ_ONLY_NOTE) == 1
+    assert "read-only: sign-in is not available here" in out["text"]["routing-editor"]
     assert not re.search(r"<(input|select|button)\b", html)
-    if session is None:
-        assert "read-only: sign-in is not available here" in out["text"]["settings"]
 
 
 @needs_node
@@ -1074,7 +1080,20 @@ def test_a_difficulty_change_alone_enables_save_until_it_is_put_back(tmp_path):
 
 
 @needs_node
-@pytest.mark.parametrize("typed", ["abc", "150", "5.5"])
+@pytest.mark.parametrize("typed", ["50", "50.0", "50.00", "5e1", " 50 "])
+def test_a_whole_percentage_in_any_number_form_counts_toward_the_total(tmp_path, typed):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_diff("claude"), value="any"), _set(_ctl("claude", "build"), value=typed),
+        ["read", _total_of("build")], ["read", _total_of("review")], ["read", SAVE],
+    ])
+    build, review, save = _reads(out)
+    assert (build["text"], build["cls"]) == ("draft 100%", "re-sum")
+    assert (review["text"], review["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] is False
+
+
+@needs_node
+@pytest.mark.parametrize("typed", ["abc", "150", "5.5", "1e3", "-5", "0x32", "Infinity"])
 def test_a_share_that_is_not_a_whole_percentage_blocks_save(tmp_path, typed):
     out = _drive(tmp_path, _saved(tmp_path / "db"), [
         _set(_ctl("claude", "build"), value=typed), ["read", _total_of("build")], ["read", SAVE],
