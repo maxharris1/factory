@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when
+from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when, duration
 from lib.dashboard_pages.settings import READ_ONLY
 from lib.dashboard_static import read_asset
 
@@ -42,11 +42,25 @@ REASONS = {
     "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
     "changed": "another change was saved first",
 }
+LIVE = {
+    "TITLE": "live distribution",
+    "TONES": {"ok": "ok", "missing": "muted", "invalid": "warn", "stale": "warn"},
+    "WINDOW": "window ",
+    "COMPUTED": "computed ",
+    "HEAD": ("harness", "target", "model", "tickets", "risk-high", "plan-first"),
+    "COUNTS": ("tickets", "risk_high", "plan_first"),
+    "IDLE": "no data: no ticket ran in the window",
+    "STATES": {
+        "missing": "no data: the live numbers have not been computed yet",
+        "invalid": "no data: the stored live numbers could not be read",
+        "stale": "no data: the live numbers are stale",
+    },
+}
 SCRIPT = read_asset("js/routing_editor.js").replace("__ROUTING_EDITOR__", json.dumps(
     {
         "TITLE": TITLE, "ROLES": ROLES, "DIFFICULTY": DIFFICULTY, "SEATS": SEATS, "FLAGS": FLAGS, "STATES": STATES,
         "NO_MODEL": NO_MODEL, "LIST_ORDER": LIST_ORDER, "REST": REST, "NOTES": NOTES, "SUB": SUB,
-        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS, "READ_ONLY": READ_ONLY,
+        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS, "READ_ONLY": READ_ONLY, "LIVE": LIVE,
     },
     separators=(",", ":"),
 ))
@@ -117,6 +131,33 @@ def _change(change: dict, now: float) -> str:
     )
 
 
+def _live_role(role: str, counts: dict) -> str:
+    if counts["tickets"]:
+        cells = "".join(f"<td>{counts[key]}</td>" for key in LIVE["COUNTS"])
+    else:
+        cells = f'<td colspan="3">{LIVE["IDLE"]}</td>'
+    head = f'<th scope="rowgroup" colspan="3">{role}</th>'
+    return f'<tbody data-role="{role}"><tr class="re-role">{head}{cells}</tr></tbody>'
+
+
+def _live_table(roles: dict) -> str:
+    head = "".join(f"<th>{name}</th>" for name in LIVE["HEAD"])
+    body = "".join(_live_role(role, roles[role]) for role in ROLES)
+    return (
+        f'<div class="re-live-scroll"><table class="re-live-table"><thead><tr>{head}</tr></thead>{body}</table></div>'
+    )
+
+
+def _live(live: dict, now: float) -> str:
+    state = live["state"]
+    source = _chip(LIVE["TITLE"], LIVE["TONES"][state])
+    if live["computed_at"] is not None:
+        window = _span(None, LIVE["WINDOW"] + duration(live["computed_at"] - live["since"]))
+        source += window + _when(now - live["computed_at"], LIVE["COMPUTED"], " ago")
+    body = _live_table(live["roles"]) if state == "ok" else f'<p class="empty">{LIVE["STATES"][state]}</p>'
+    return f'<div class="re-live"><p class="re-source">{source}</p>{body}</div>'
+
+
 def _routing_editor(snapshot: dict) -> str:
     editor = snapshot["routing_editor"]
     state = editor["state"]
@@ -124,5 +165,6 @@ def _routing_editor(snapshot: dict) -> str:
     now = snapshot["generated_at_epoch"]
     notes = "".join(f"<li>{_e(note)}</li>" for note in NOTES)
     changes = _feed(editor["audit"], NO_CHANGES, lambda change: _change(change, now))
-    inner = f'{_source(editor, now)}{body}<ul class="re-notes">{notes}</ul><h3 class="re-sub">{SUB}</h3>{changes}'
+    live = _live(editor["live"], now)
+    inner = f'{_source(editor, now)}{body}{live}<ul class="re-notes">{notes}</ul><h3 class="re-sub">{SUB}</h3>{changes}'
     return _panel("routing-editor", TITLE, inner)

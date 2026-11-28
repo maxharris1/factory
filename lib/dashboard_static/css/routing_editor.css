@@ -11,6 +11,11 @@
 .re-share{font-variant-numeric:tabular-nums}
 .re-total.warn .re-share{color:var(--warn)}
 .re-table tfoot th,.re-table tfoot td{border-bottom:0}
+.re-live{margin:12px 0 0}
+.re-live-scroll{overflow-x:auto}
+.re-live-table{margin:0}
+.re-live-table td{font:12px/1.5 var(--mono);color:var(--text-2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.re-role th{color:var(--text);white-space:nowrap}
 .re-notes{margin:12px 0 0;padding-left:20px;max-width:720px;font-size:12px;color:var(--muted)}
 .re-sub{margin:16px 0 4px;font:11px/1.3 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .re-id{font:12px/1.5 var(--mono);color:var(--muted)}
