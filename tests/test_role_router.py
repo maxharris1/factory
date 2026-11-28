@@ -1107,6 +1107,25 @@ def test_a_gemini_built_review_keeps_its_unexcluded_chance_and_loses_to_same_fam
     assert review(ticket, guards, "openai") == review(ticket, guards)
 
 
+@pytest.mark.parametrize("ticket", range(1, 41))
+def test_a_versioned_draw_never_records_a_harness_outside_the_pool(ticket: int) -> None:
+    table = ShareTable(
+        build=(BuildShare("claude", 0.4), BuildShare("cursor", 0.2), BuildShare("codex", 0.2), BuildShare("gemini", 0.2)),
+        version=1,
+    )
+    drawn = draw("build", _ticket(ticket), table, _TWO_POOL, {}, shares={})
+    assert drawn.harness in {"claude", "gemini"}
+    assert drawn.model is not None
+
+
+def test_a_versioned_table_with_no_entry_in_the_pool_draws_nothing_and_reads_no_guard() -> None:
+    def lookup(harness: str) -> GuardFacts:
+        raise AssertionError(harness)
+
+    table = ShareTable(build=(BuildShare("cursor", 1.0),), version=1)
+    assert draw("build", _ticket(3), table, (Candidate("claude", "claude-opus-5-5"),), lookup, shares={}) is None
+
+
 def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     assert defaults_table(cfg) == ShareTable(

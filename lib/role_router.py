@@ -672,8 +672,6 @@ def draw(
     builder_family: str | None = None,
 ) -> Draw | None:
     entries = table.build if role == "build" else table.review
-    if not entries:
-        return None
     review_family = _pool_families(pool)
     same_family = builder_family is not None and all(review_family(e.harness) == builder_family for e in entries)
     if role == "build":
@@ -682,6 +680,9 @@ def draw(
         made = build is not None and build.skipped_reason is None
         taken = build_chances(table, ticket, [c.harness for c in build_pool]) if made else {}
         chances = review_chances(table, taken, None if same_family else builder_family, build_pool, pool)
+    entries = tuple(e for e in entries if e.harness in chances)
+    if not entries:
+        return None
     seed = f"{ticket.repo.lower()}#{ticket.ticket}:{role}"
     value = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big") / 2**64
     edge = 0.0
