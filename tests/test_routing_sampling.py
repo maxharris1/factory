@@ -916,7 +916,7 @@ _HARD_SKIPS = {
 def test_a_drawn_non_gemini_builder_skipped_by_a_guard_routes_to_another_candidate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drawn: str, builder: str, reason: str
 ) -> None:
-    _build_shares(monkeypatch, (drawn,))
+    _build_shares(monkeypatch, (drawn, builder))
     dispatcher, queue = setup(tmp_path)
     _HARD_SKIPS[reason](dispatcher, queue, drawn)
 
@@ -929,11 +929,11 @@ def test_a_drawn_non_gemini_builder_skipped_by_a_guard_routes_to_another_candida
     assert family_for(routing["reviewer"], None)[0] != family_for(builder, None)[0]
 
 
-@pytest.mark.parametrize("drawn", ["claude", "codex"])
+@pytest.mark.parametrize(("drawn", "other"), [("claude", "codex"), ("codex", "claude")])
 def test_a_healthy_signed_in_claude_or_codex_draw_is_picked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drawn: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drawn: str, other: str
 ) -> None:
-    _build_shares(monkeypatch, (drawn,))
+    _build_shares(monkeypatch, (drawn, other))
     dispatcher, queue = setup(tmp_path)
 
     dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
