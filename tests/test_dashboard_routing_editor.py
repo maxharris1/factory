@@ -804,10 +804,6 @@ def _panel(tmp_path, snapshot, render) -> str:
     return _run_page(tmp_path, snapshot, "health", ["routing-editor"])["html"]["routing-editor"]
 
 
-def _with_note(server: str) -> str:
-    return re.sub(r'(<p class="re-source">.*?</p>)', lambda m: m[1] + READ_ONLY_NOTE, server, count=1)
-
-
 def _defaults(tmp_path):
     return _snapshot(*seeded(tmp_path))
 
@@ -867,7 +863,7 @@ def test_server_and_script_draw_the_same_panel(tmp_path, case, render):
     snapshot = CASES[case](tmp_path / "db")
     server = _panel(tmp_path, snapshot, "server")
     assert server == _routing_editor(snapshot).split(">", 1)[1].rsplit("<", 1)[0]
-    assert _panel(tmp_path, snapshot, render) == (server if render == "server" else _with_note(server))
+    assert _panel(tmp_path, snapshot, render) == server
 
 
 def test_the_system_page_mounts_the_panel_directly_after_role_routing(tmp_path):
@@ -899,8 +895,8 @@ def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_pat
     out = run_harness(tmp_path, _grab_harness(), page_script(first.get("statechart")), first, "health",
                       ["routing-editor"], actions)
     before, after = (step["grab"] for step in out["steps"] if "grab" in step)
-    assert before == _with_note(_panel(tmp_path, first, "server"))
-    assert after == _with_note(_panel(tmp_path, second, "server")) != before
+    assert before == _panel(tmp_path, first, "server")
+    assert after == _panel(tmp_path, second, "server") != before
     scroll = next(step["scroll"] for step in out["steps"] if "where" in step)
     assert ["re-scroll", 0, 137, True] in scroll
     for html in (before, after):
@@ -919,6 +915,8 @@ READ_ACTION = (
     "        text: node.textContent, cls: node.className, connected: node.isConnected}});\n"
     "    } else if (kind === 'fetched') {\n"
     "      steps.push({fetched: fetched.slice()});\n"
+    "    } else if (kind === 'page') {\n"
+    "      steps.push({page: body.children.map(c => c.attrs.id ? '#' + c.attrs.id : c.html())});\n"
 )
 KEPT = re.compile(
     r'<span class="re-edit">.*?</span>|<select[^>]*>.*?</select>|<span class="re-sum[^"]*">[^<]*</span>'
@@ -975,17 +973,30 @@ def _two_polls(tmp_path):
     return first, _snapshot(db, log, yml, at=POLLED_AT + 5)
 
 
+def _pages(out) -> list[list[str]]:
+    return [step["page"] for step in out["steps"] if "page" in step]
+
+
 @needs_node
 @pytest.mark.parametrize("case", ["saved", "missing"])
 @pytest.mark.parametrize("session", [None, {"signed_in": False}], ids=["no-sign-in", "signed-out"])
-def test_signed_out_the_panel_is_the_server_render_with_the_read_only_note_and_no_control(tmp_path, session, case):
+def test_signed_out_the_panel_is_the_server_render_and_the_read_only_note_sits_before_it(tmp_path, session, case):
     snapshot = CASES[case](tmp_path / "db")
-    out = _drive(tmp_path, snapshot, session=session, ids=("settings", "routing-editor"))
+    actions = [["page", None], ["poll", snapshot], ["page", None]]
+    out = _drive(tmp_path, snapshot, actions, session=session, ids=("settings", "routing-editor"))
     html = out["html"]["routing-editor"]
-    assert html == _with_note(_panel(tmp_path, snapshot, "server"))
-    assert html.count(READ_ONLY_NOTE) == 1
-    assert "read-only: sign-in is not available here" in out["text"]["routing-editor"]
+    assert html == _panel(tmp_path, snapshot, "server")
     assert not re.search(r"<(input|select|button)\b", html)
+    for page in _pages(out):
+        assert page == ["#settings", READ_ONLY_NOTE, "#routing-editor"]
+
+
+@needs_node
+def test_signed_in_there_is_no_read_only_note(tmp_path):
+    snapshot = _saved(tmp_path / "db")
+    out = _drive(tmp_path, snapshot, [["page", None]], ids=("settings", "routing-editor"))
+    assert _pages(out) == [["#settings", "#routing-editor"]]
+    assert "re-readonly" not in out["html"]["routing-editor"]
 
 
 @needs_node

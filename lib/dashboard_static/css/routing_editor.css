@@ -1,6 +1,6 @@
 #routing-editor{grid-column:1/-1}
 .re-source{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:0 0 8px;font:12px/1.5 var(--mono);color:var(--text-2);overflow-wrap:anywhere}
-.re-readonly{margin:0 0 8px;font:12px/1.5 var(--mono);color:var(--muted)}
+.re-readonly{grid-column:1/-1;margin:0;font:12px/1.5 var(--mono);color:var(--muted)}
 .re-scroll{overflow-x:auto}
 .re-table{min-width:560px;margin:0}
 .re-table tbody th,.re-table tfoot th{color:var(--text);white-space:nowrap}
