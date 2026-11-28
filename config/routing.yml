@@ -38,7 +38,7 @@ roles:
 
   plan:
     - harness: claude
-      model: claude-fable-5-2
+      model: claude-opus-5-5
       effort: high
     - harness: codex
       model: gpt-6.2-astra
@@ -174,7 +174,7 @@ budget_overrides:
         effort: xhigh
     plan:
       - harness: claude
-        model: claude-fable-5-2
+        model: claude-opus-5-5
         effort: max
       - harness: codex
         model: gpt-6.2-astra
