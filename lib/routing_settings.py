@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
 
-from lib import epoch
+from lib import epoch, harness_report
 from lib.dashboard_config import is_approver
 from lib.role_router import (
     KNOWN_HARNESSES,
@@ -72,6 +72,7 @@ Version = int | None
 Action = Literal["save", "reset"]
 ACTIONS: tuple[Action, ...] = get_args(Action)
 _OTHER_ACTOR = "(other)"
+OBSERVED_WINDOW = 7 * 86400
 
 
 def label(version: Version) -> str:
@@ -339,6 +340,35 @@ def editor(connection: sqlite3.Connection, routing_path: Path) -> dict:
             }
             for row_id, at, actor, action, result, error, previous, new in audit
         ],
+    }
+
+
+def observed(db: Path, *, now: float) -> dict:
+    report = harness_report.rows(db, since=now - OBSERVED_WINDOW)
+    return {role: _observed_role([row for row in report if row.role == role]) for role in ROLES}
+
+
+def _observed_role(report: list[harness_report.Row]) -> dict:
+    tickets = report[0].share.of if report else 0
+    sums: dict[tuple[str, str | None], list[int]] = {}
+    for row in report:
+        counts = sums.setdefault((row.harness, row.model), [0, 0, 0])
+        counts[0] += row.tickets
+        counts[1] += row.tickets if row.risk == "high" else 0
+        counts[2] += row.tickets if row.plan_first else 0
+    rows = []
+    for (harness, model), (count, high, planned) in sums.items():
+        capped = min(count, tickets)
+        rows.append({
+            "harness": harness, "model": model, "tickets": capped,
+            "risk_high": min(high, capped), "plan_first": min(planned, capped),
+        })
+    return {
+        "tickets": tickets,
+        "risk_high": min(sum(row["risk_high"] for row in rows), tickets),
+        "plan_first": min(sum(row["plan_first"] for row in rows), tickets),
+        "overlap": sum(counts[0] for counts in sums.values()) - tickets,
+        "rows": rows,
     }
 
 

@@ -10,6 +10,7 @@ from typing import get_args
 
 import pytest
 
+from lib import harness_report
 from lib.role_router import (
     BuildShare,
     Candidate,
@@ -36,9 +37,11 @@ from lib.routing_settings import (
     ensure_table,
     label,
     live_table,
+    observed,
     parse_override,
     recorded_outcome,
 )
+from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
 
 SHIPPED = central_routing()
 
@@ -940,3 +943,74 @@ def test_recorded_outcome_raises_on_missing_db_without_creating_file(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         recorded_outcome(missing, "req-1")
     assert not missing.exists()
+
+
+WEEK = 7 * 86400
+NOW = WEEK + 100.0
+IDLE = {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []}
+
+
+def _row(harness, model, tickets, risk_high, plan_first):
+    return {"harness": harness, "model": model, "tickets": tickets, "risk_high": risk_high, "plan_first": plan_first}
+
+
+SEEDED = {
+    "build": {"tickets": 3, "risk_high": 1, "plan_first": 2, "overlap": 0,
+              "rows": [_row("codex", "gpt-5", 2, 0, 2), _row("gemini", "gemini-3", 1, 1, 0)]},
+    "review": {"tickets": 3, "risk_high": 1, "plan_first": 2, "overlap": 0,
+               "rows": [_row("claude", "claude-opus", 2, 0, 2), _row("codex", "gpt-5", 1, 1, 0)]},
+}
+
+
+def test_observed_reduces_the_claude_codex_and_gemini_jobs(tmp_path, monkeypatch):
+    db = Db(tmp_path / "orch.db")
+    _seed_claude_codex_and_gemini(db)
+    calls = []
+    report = harness_report.rows
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return report(*args, **kwargs)
+
+    monkeypatch.setattr(harness_report, "rows", spy)
+
+    assert observed(db.path, now=NOW) == SEEDED
+    assert calls == [((db.path,), {"since": NOW - WEEK})]
+
+
+def test_a_ticket_under_two_harnesses_counts_in_each_row_and_in_overlap(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="high", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "claude", at=NOW, risk="high", model="claude-opus")
+
+    assert observed(db.path, now=NOW) == {
+        "build": {"tickets": 1, "risk_high": 1, "plan_first": 0, "overlap": 1,
+                  "rows": [_row("claude", "claude-opus", 1, 1, 0), _row("codex", "gpt-5", 1, 1, 0)]},
+        "review": IDLE,
+    }
+
+
+def test_a_ticket_under_two_risks_is_capped_at_the_role_count(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    db.job("t1-build", "1", "build", "codex", at=NOW, risk="low", model="gpt-5")
+    db.job("t1-fix", "1", "fix", "codex", at=NOW, risk="high", model="gpt-5")
+
+    assert observed(db.path, now=NOW)["build"] == {
+        "tickets": 1, "risk_high": 1, "plan_first": 0, "overlap": 1, "rows": [_row("codex", "gpt-5", 1, 1, 0)],
+    }
+
+
+def test_an_empty_window_and_a_build_only_window(tmp_path):
+    empty = Db(tmp_path / "empty.db")
+    assert observed(empty.path, now=NOW) == {"build": IDLE, "review": IDLE}
+
+    built = Db(tmp_path / "built.db")
+    built.job("old-build", "9", "build", "gemini", at=NOW - WEEK - 1, model="gemini-3")
+    built.job("t1-build", "1", "build", "codex", at=NOW, risk="high", model="gpt-5")
+    built.job("t2-build", "2", "build", "codex", at=NOW, model="gpt-5")
+    built.job("t3-build", "3", "build", "codex", at=NOW)
+    assert observed(built.path, now=NOW) == {
+        "build": {"tickets": 3, "risk_high": 1, "plan_first": 0, "overlap": 0,
+                  "rows": [_row("codex", None, 1, 0, 0), _row("codex", "gpt-5", 2, 1, 0)]},
+        "review": IDLE,
+    }
