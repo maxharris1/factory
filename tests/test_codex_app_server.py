@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import unguarded_env
 from lib import codex_app_server
 
 SOURCE = Path(codex_app_server.__file__).read_text(encoding="utf-8")
@@ -214,18 +215,16 @@ def test_the_driver_is_stdlib_only_and_opens_no_file() -> None:
             assert name not in ("open", "fdopen"), ast.unparse(node)
 
 
-def _live() -> bool:
-    import conftest
-
-    flag = conftest._live_state_env.get("ORCH_LIVE_USAGE", os.environ.get("ORCH_LIVE_USAGE"))
-    return flag == "1" and shutil.which("codex") is not None
+LIVE = unguarded_env()
 
 
-@pytest.mark.skipif(not _live(), reason="set ORCH_LIVE_USAGE=1 with codex on PATH to ask the real server")
+@pytest.mark.skipif(LIVE.get("ORCH_LIVE_USAGE") != "1" or shutil.which("codex", path=LIVE.get("PATH")) is None,
+                    reason="set ORCH_LIVE_USAGE=1 with codex on PATH to ask the real server")
 def test_the_live_server_answers_one_line_the_contract_allows(tmp_path: Path) -> None:
     run = subprocess.run([sys.executable, "-I", "-S", "-c", SOURCE], capture_output=True,
-                         env=dict(os.environ), cwd=tmp_path, timeout=30)
+                         env=LIVE, cwd=tmp_path, timeout=30)
 
+    assert b"tests: real codex is disabled" not in run.stderr, run.stderr
     assert run.returncode == 0
     outcome = printed(run)
     limits = outcome["rateLimits"]
@@ -238,3 +237,38 @@ def test_the_live_server_answers_one_line_the_contract_allows(tmp_path: Path) ->
         for window in limits.values():
             assert window and set(window) <= set(codex_app_server.WINDOW_KEYS)
             assert all(type(value) in (int, float) and math.isfinite(value) for value in window.values())
+
+
+MARKER_CODEX = r'''
+import json
+import os
+import sys
+
+with open(os.environ["MARKER_LOG"], "w") as log:
+    json.dump({name: os.environ.get(name) for name in ("HOME", "XDG_CONFIG_HOME")}, log)
+'''
+
+
+@pytest.mark.parametrize("workers", [["-p", "no:xdist"], ["-n", "1"]])
+def test_the_live_test_runs_the_callers_codex_with_the_callers_home(tmp_path: Path, workers: list[str]) -> None:
+    folder = fake_bin(tmp_path, install=False)
+    (folder / "codex").write_text(f"#!{sys.executable}\n{MARKER_CODEX}", encoding="utf-8")
+    (folder / "codex").chmod(0o755)
+    home = tmp_path / "home"
+    env = {
+        **{name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")},
+        "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "ORCH_LIVE_USAGE": "1",
+        "MARKER_LOG": str(tmp_path / "marker.json"),
+    }
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *workers, "-rs",
+         f"{Path(__file__).resolve()}::test_the_live_server_answers_one_line_the_contract_allows"],
+        capture_output=True, env=env, cwd=Path(__file__).resolve().parents[1], timeout=120)
+
+    assert run.returncode == 0, run.stdout.decode()[-2000:]
+    assert b"1 passed" in run.stdout, run.stdout.decode()[-2000:]
+    assert json.loads((tmp_path / "marker.json").read_text(encoding="utf-8")) == {
+        "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
