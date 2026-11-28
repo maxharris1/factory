@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import pwd
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 import yaml
 
-from lib import heal, live_settings, settings_apply
+from lib import heal, live_settings, role_router, routing_settings, settings_apply
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
@@ -86,12 +88,16 @@ def holding(running: dict[str, int]):
     return lock
 
 
+_OMIT = object()
+
+
 class Box:
     def __init__(self, tmp_path: Path, *, running: dict[str, int] | None = None,
-                 codes: list[int] | None = None, environ: dict[str, str] | None = None):
+                 codes: list[int] | None = None, environ: dict[str, str] | None = None,
+                 db: Path | None = None, routing: Path | None = None):
         self.tmp = tmp_path
         self.machines = tmp_path / "checkout" / "machines.yml"
-        self.machines.parent.mkdir()
+        self.machines.parent.mkdir(parents=True)
         self.machines.write_text(MACHINES, encoding="utf-8")
         self.original = self.machines.read_bytes()
         self.state = tmp_path / "state"
@@ -101,11 +107,13 @@ class Box:
         self.spool.mkdir()
         self.spool.chmod(0o755)
         self.runner = Runner(codes)
+        self.db = db
+        extra = {} if routing is None else {"routing": routing}
         self.applier = Applier(
             machines=self.machines, state_dir=self.state, deploy=self.deploy,
             approver="maxharris1", environ=environ or {}, restart=ALL[:3],
             pending=("waiter-cursor-bot",), claims=holding(running or {}),
-            run=self.runner, clock=lambda: NOW,
+            run=self.runner, clock=lambda: NOW, db=db, **extra,
         )
         self.count = 0
 
@@ -115,6 +123,24 @@ class Box:
         rid = f"request-{self.count:04d}-abcdefghij"
         body = {"id": rid, "actor": actor, "requested_at": "2026-11-17T10:00:00Z",
                 "device": device, "field": field, "expect": expect, "value": value, **extra}
+        path = self.spool / f"{rid}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        path.chmod(0o644)
+        return rid
+
+    def routing(self, op: str = "save", *, expect: object = None, value: object = _OMIT,
+                actor: str = "maxharris1", omit: tuple[str, ...] = (), **extra) -> str:
+        self.count += 1
+        rid = f"request-{self.count:04d}-abcdefghij"
+        body: dict[str, object] = {
+            "id": rid, "actor": actor, "requested_at": "2026-11-17T10:00:00Z",
+            "target": "routing", "op": op, "expect": expect,
+        }
+        if value is not _OMIT:
+            body["value"] = value
+        body.update(extra)
+        for key in omit:
+            body.pop(key, None)
         path = self.spool / f"{rid}.json"
         path.write_text(json.dumps(body), encoding="utf-8")
         path.chmod(0o644)
@@ -968,3 +994,373 @@ def test_an_invalid_machines_yml_widens_nothing_until_the_poller_adopts_a_valid_
     monitor.reload()
     claimed = waiter.claim("claude")
     assert claimed is not None and claimed[1].device == "pc"
+
+
+ROUTING_SPLIT = {
+    "claude": {"difficulty": "hard", "build": 50, "review": 50},
+    "codex": {"difficulty": "any", "build": 25, "review": 50},
+    "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+}
+CANONICAL_ROUTING_SPLIT = (
+    '{"claude":{"build":50,"difficulty":"hard","review":50},'
+    '"codex":{"build":25,"difficulty":"any","review":50},'
+    '"gemini":{"build":25,"difficulty":"easy","review":0}}'
+)
+OTHER_ROUTING = {
+    "claude": {"difficulty": "any", "build": 100, "review": 0},
+    "codex": {"difficulty": "any", "build": 0, "review": 100},
+}
+
+
+def _orch_db(tmp_path: Path) -> Path:
+    db = tmp_path / "orch.db"
+    sqlite3.connect(db).close()
+    return db
+
+
+def _routing_audit(db: Path) -> list[tuple]:
+    with closing(sqlite3.connect(db)) as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_audit'"
+        ).fetchone()
+        if not exists:
+            return []
+        return connection.execute("SELECT * FROM routing_audit ORDER BY id").fetchall()
+
+
+def _routing_live(db: Path) -> role_router.ShareTable:
+    config = role_router.central_routing()
+    assert config is not None
+    with closing(sqlite3.connect(db)) as connection:
+        return routing_settings.live_table(connection, config)
+
+
+def _routing_box_v1(tmp_path: Path) -> tuple[Box, Path]:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("save", expect=None, value=ROUTING_SPLIT)
+    (entry,) = box.run()
+    assert entry.result == "applied", entry
+    return box, db
+
+
+def test_routing_save_and_reset_apply_without_machines_lock_or_restart(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.machines.unlink()
+
+    @contextmanager
+    def forbid_claims():
+        raise AssertionError("routing requests must not take the claim lock")
+        yield
+
+    box.applier = dataclasses.replace(box.applier, claims=forbid_claims)
+    config = role_router.central_routing()
+    assert config is not None
+
+    save_id = box.routing("save", expect=None, value=ROUTING_SPLIT)
+    (save_entry,) = box.run()
+    assert _routing_live(db) == routing_settings.parse_override(ROUTING_SPLIT, config).table(version=1)
+    assert settings_apply.describe(save_entry) == f'settings: {save_id} applied routing.save "defaults" -> "v1"'
+
+    reset_id = box.routing("reset", expect=1)
+    (reset_entry,) = box.run()
+    assert _routing_live(db) == role_router.defaults_table(config)
+    assert settings_apply.describe(reset_entry) == f'settings: {reset_id} applied routing.reset "v1" -> "defaults"'
+
+    assert box.audit() == [
+        {
+            "id": save_id, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+            "applied_at": heal.stamp(NOW), "device": None, "field": "save",
+            "previous": "defaults", "new": "v1", "result": "applied", "error": None,
+            "backup": None, "restarted": [], "pending": [], "version": None,
+            "target": "routing", "account": None,
+        },
+        {
+            "id": reset_id, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+            "applied_at": heal.stamp(NOW), "device": None, "field": "reset",
+            "previous": "v1", "new": "defaults", "result": "applied", "error": None,
+            "backup": None, "restarted": [], "pending": [], "version": None,
+            "target": "routing", "account": None,
+        },
+    ]
+    assert _routing_audit(db) == [
+        (1, NOW, "maxharris1", "save", save_id, "applied", None, "defaults", CANONICAL_ROUTING_SPLIT),
+        (2, NOW, "maxharris1", "reset", reset_id, "applied", None, CANONICAL_ROUTING_SPLIT, "defaults"),
+    ]
+    assert box.runner.calls == []
+    assert box.backups() == []
+
+
+def test_routing_refuses_missing_and_invalid_config_without_writing_db(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    missing = tmp_path / "missing-routing.yml"
+    box = Box(tmp_path / "missing", db=db, routing=missing)
+    rid_missing = box.routing("save", expect=None, value=ROUTING_SPLIT)
+    (entry_missing,) = box.run()
+    assert (entry_missing.result, entry_missing.error, entry_missing.actor,
+            entry_missing.previous, entry_missing.new, entry_missing.target) == (
+        "refused", "no-routing-config", None, None, None, "routing"
+    )
+    assert not missing.exists()
+    assert _routing_audit(db) == []
+    assert box.audit()[0]["id"] == rid_missing
+
+    invalid = tmp_path / "invalid-routing.yml"
+    invalid.write_text("budget: bogus\n", encoding="utf-8")
+    box_invalid = Box(tmp_path / "invalid", db=db, routing=invalid)
+    rid_invalid = box_invalid.routing("save", expect=None, value=ROUTING_SPLIT)
+    (entry_invalid,) = box_invalid.run()
+    assert (entry_invalid.result, entry_invalid.error, entry_invalid.actor,
+            entry_invalid.previous, entry_invalid.new, entry_invalid.target) == (
+        "refused", "no-routing-config", None, None, None, "routing"
+    )
+    assert _routing_audit(db) == []
+    assert box_invalid.audit()[0]["id"] == rid_invalid
+
+
+def test_routing_refuses_missing_db_without_creating_it_and_fails_on_corrupt_db(tmp_path: Path) -> None:
+    missing_db = tmp_path / "missing.db"
+    box_missing = Box(tmp_path / "missing", db=missing_db)
+    box_missing.routing("save", expect=None, value=ROUTING_SPLIT)
+    (entry_missing,) = box_missing.run()
+    assert (entry_missing.result, entry_missing.error, entry_missing.actor,
+            entry_missing.previous, entry_missing.new, entry_missing.target) == (
+        "refused", "no-orch-db", None, None, None, "routing"
+    )
+    assert not missing_db.exists()
+
+    box_none = Box(tmp_path / "none")
+    box_none.routing("save", expect=None, value=ROUTING_SPLIT)
+    (entry_none,) = box_none.run()
+    assert (entry_none.result, entry_none.error, entry_none.actor, entry_none.target) == (
+        "refused", "no-orch-db", None, "routing"
+    )
+
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not a sqlite database\x00\xff")
+    box_corrupt = Box(tmp_path / "corrupt", db=corrupt_db)
+    box_corrupt.routing("save", expect=None, value=ROUTING_SPLIT)
+    (entry_corrupt,) = box_corrupt.run()
+    assert (entry_corrupt.result, entry_corrupt.error, entry_corrupt.actor,
+            entry_corrupt.previous, entry_corrupt.new, entry_corrupt.target) == (
+        "failed", "routing-db", None, None, None, "routing"
+    )
+
+
+@pytest.mark.parametrize("op", ["save", "reset"])
+@pytest.mark.parametrize("actor", ["someone-else", "claude-bot", "maxharris1[bot]"])
+def test_routing_refuses_non_approver_and_bot_logins(tmp_path: Path, op: str, actor: str) -> None:
+    box, db = _routing_box_v1(tmp_path)
+    config = role_router.central_routing()
+    assert config is not None
+    expected_live = routing_settings.parse_override(ROUTING_SPLIT, config).table(version=1)
+
+    if op == "save":
+        rid = box.routing("save", expect=1, value=OTHER_ROUTING, actor=actor)
+    else:
+        rid = box.routing("reset", expect=1, actor=actor)
+    (entry,) = box.run()
+
+    assert _routing_live(db) == expected_live
+    assert _routing_audit(db)[1] == (
+        2, NOW, "(other)", op, rid, "refused", "not-approver", CANONICAL_ROUTING_SPLIT, "refused"
+    )
+    assert box.audit()[1] == {
+        "id": rid, "actor": "(other)", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": op,
+        "previous": "v1", "new": "v1", "result": "refused", "error": "not-approver",
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "routing", "account": None,
+    }
+    assert entry.result == "refused" and entry.error == "not-approver"
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "reason"),
+    [
+        ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}}, "build-total"),
+        ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 60, "review": 50}}, "build-total"),
+        ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 50, "review": 50, "qa": 10}}, "unknown-role"),
+        ({**ROUTING_SPLIT, "grok": {"difficulty": "any", "build": 0}}, "unknown-harness"),
+    ],
+    ids=["90-split", "110-split", "unknown-role", "unknown-harness"],
+)
+def test_routing_refuses_invalid_override_and_keeps_live_table(
+    tmp_path: Path, bad_value: dict, reason: str
+) -> None:
+    box, db = _routing_box_v1(tmp_path)
+    config = role_router.central_routing()
+    assert config is not None
+    expected_live = routing_settings.parse_override(ROUTING_SPLIT, config).table(version=1)
+
+    rid = box.routing("save", expect=1, value=bad_value)
+    (entry,) = box.run()
+
+    assert _routing_live(db) == expected_live
+    assert _routing_audit(db)[1] == (
+        2, NOW, "maxharris1", "save", rid, "refused", reason, CANONICAL_ROUTING_SPLIT, "refused"
+    )
+    assert box.audit()[1] == {
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": "save",
+        "previous": "v1", "new": "v1", "result": "refused", "error": reason,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "routing", "account": None,
+    }
+    assert entry.result == "refused" and entry.error == reason
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"op": "save", "expect": None, "value": ROUTING_SPLIT, "extra": 1}, "bad-keys"),
+        ({"op": "reset", "expect": None, "value": ROUTING_SPLIT}, "bad-keys"),
+        ({"op": "save", "value": ROUTING_SPLIT, "omit": ("expect",)}, "bad-keys"),
+        ({"op": "save", "expect": None}, "bad-keys"),
+        ({"op": "delete", "expect": None}, "bad-op"),
+        ({"op": "delete", "expect": None, "value": ROUTING_SPLIT}, "bad-op"),
+    ],
+    ids=["extra-key", "reset-with-value", "save-without-expect", "save-without-value", "bad-op-6", "bad-op-7"],
+)
+def test_routing_refuses_wrong_key_sets_and_unknown_ops(
+    tmp_path: Path, kwargs: dict, error: str
+) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    rid = box.routing(**kwargs)
+
+    (entry,) = box.run()
+
+    assert (entry.id, entry.result, entry.error) == (rid, "refused", error)
+    assert box.audit() == [
+        {
+            "id": rid, "actor": None, "requested_at": None, "applied_at": heal.stamp(NOW),
+            "device": None, "field": None, "previous": None, "new": None,
+            "result": "refused", "error": error, "backup": None,
+            "restarted": [], "pending": [], "version": None,
+            "target": None, "account": None,
+        }
+    ]
+    assert _routing_audit(db) == []
+
+
+def test_routing_never_leaks_a_token_into_either_audit_log(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("save", expect=None, value=ROUTING_SPLIT, actor=TOKEN)
+    box.routing("save", expect=None, value={**ROUTING_SPLIT, "claude": {**ROUTING_SPLIT["claude"], TOKEN: 1}})
+    box.routing("save", expect=None, value={**ROUTING_SPLIT, TOKEN: {"difficulty": "any", "build": 0}})
+    box.routing("save", expect=None, value=TOKEN)
+    box.routing("save", expect=None, value=ROUTING_SPLIT, extra=TOKEN)
+    box.routing("save", expect=None, value=ROUTING_SPLIT, **{TOKEN: 1})
+    entries = box.run()
+    assert [(e.result, e.error) for e in entries] == [
+        ("refused", "not-approver"),
+        ("refused", "unknown-role"),
+        ("refused", "unknown-harness"),
+        ("refused", "bad-shape"),
+        ("refused", "bad-keys"),
+        ("refused", "bad-keys"),
+    ]
+
+    missing_cfg = Box(tmp_path / "no-cfg", db=db, routing=tmp_path / "absent.yml")
+    missing_cfg.routing("save", expect=None, value=ROUTING_SPLIT, actor=TOKEN)
+    missing_cfg.run()
+
+    missing_db = Box(tmp_path / "no-db", db=tmp_path / "absent.db")
+    missing_db.routing("save", expect=None, value=ROUTING_SPLIT, actor=TOKEN)
+    missing_db.run()
+
+    for current in (box, missing_cfg, missing_db):
+        raw = (current.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
+        assert TOKEN not in raw
+    rows = _routing_audit(db)
+    assert len(rows) == 4
+    for row in rows:
+        for cell in row:
+            assert TOKEN not in str(cell)
+
+
+def test_routing_second_pass_is_a_no_op(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("save", expect=None, value=ROUTING_SPLIT)
+    box.routing("save", expect=1, value=OTHER_ROUTING, actor="someone-else")
+    assert [e.result for e in box.run()] == ["applied", "refused"]
+
+    audit_text = (box.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
+    db_rows = _routing_audit(db)
+
+    assert box.run() == []
+    assert (box.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8") == audit_text
+    assert _routing_audit(db) == db_rows
+
+
+@pytest.mark.parametrize(
+    ("actor", "value", "expected"),
+    [
+        ("maxharris1", ROUTING_SPLIT, ("maxharris1", "applied", "defaults", "v1", None)),
+        ("someone-else", ROUTING_SPLIT, ("(other)", "refused", "defaults", "defaults", "not-approver")),
+        ("maxharris1", {**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}},
+         ("maxharris1", "refused", "defaults", "defaults", "build-total")),
+    ],
+    ids=["applied-save", "refused-non-approver", "refused-bad-split"],
+)
+def test_routing_replay_after_crash_before_append_audit_writes_no_second_row(
+    tmp_path: Path, monkeypatch, actor: str, value: dict, expected: tuple
+) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    rid = box.routing("save", expect=None, value=value, actor=actor)
+
+    real_append = settings_apply.append_audit
+
+    def fail_once(path, entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(settings_apply, "append_audit", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        box.run()
+
+    rows_after_crash = _routing_audit(db)
+    assert len(rows_after_crash) == 1
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+
+    monkeypatch.setattr(settings_apply, "append_audit", real_append)
+    (entry,) = box.run()
+
+    assert _routing_audit(db) == rows_after_crash
+    exp_actor, exp_result, exp_prev, exp_new, exp_error = expected
+    assert (entry.id, entry.actor, entry.result, entry.previous, entry.new, entry.error, entry.target) == (
+        rid, exp_actor, exp_result, exp_prev, exp_new, exp_error, "routing"
+    )
+    assert box.audit() == [
+        {
+            "id": rid, "actor": exp_actor, "requested_at": "2026-11-17T10:00:00Z",
+            "applied_at": heal.stamp(NOW), "device": None, "field": "save",
+            "previous": exp_prev, "new": exp_new, "result": exp_result, "error": exp_error,
+            "backup": None, "restarted": [], "pending": [], "version": None,
+            "target": "routing", "account": None,
+        }
+    ]
+
+
+def test_routing_apply_leaves_tracked_routing_yml_byte_identical(tmp_path: Path) -> None:
+    tracked = ROOT / "config" / "routing.yml"
+    before = hashlib.sha256(tracked.read_bytes()).hexdigest()
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("save", expect=None, value=ROUTING_SPLIT)
+    box.routing("reset", expect=1)
+
+    entries = box.run()
+
+    assert [e.result for e in entries] == ["applied", "applied"]
+    assert hashlib.sha256(tracked.read_bytes()).hexdigest() == before
+
+
+def test_parse_request_refuses_unhashable_target() -> None:
+    body = json.dumps({"target": []}).encode("utf-8")
+    with pytest.raises(settings_apply.BadRequest, match="^bad-target$"):
+        settings_apply.parse_request(body, "request-0001-abcdefghij")
