@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 from dataclasses import replace
 from types import MappingProxyType
 
@@ -24,6 +26,8 @@ from lib.routing_settings import (
     OverrideRefused,
     Seat,
     editable_harnesses,
+    ensure_table,
+    live_table,
     parse_override,
 )
 
@@ -375,3 +379,209 @@ def test_cross_family_is_checked_last():
 def test_an_inherited_review_skips_the_cross_family_check():
     roles = MappingProxyType({**SHIPPED.roles, "review": "inherit"})
     parse_override({"claude": _block(build=100)}, replace(SHIPPED, roles=roles))
+
+
+@pytest.fixture
+def db():
+    connection = sqlite3.connect(":memory:")
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def _insert(
+    connection: sqlite3.Connection,
+    *,
+    at: float = 100.0,
+    actor: str = "max",
+    action: str = "save",
+    request_id: str = "req-1",
+    result: str = "applied",
+    error: str | None = None,
+    previous: str = "defaults",
+    new: object = None,
+) -> int:
+    if new is None:
+        new = json.dumps(SPLIT) if result == "applied" else "refused"
+    cursor = connection.execute(
+        "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (at, actor, action, request_id, result, error, previous, new),
+    )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
+
+
+def test_ensure_table_creates_routing_audit_with_expected_columns(db):
+    ensure_table(db)
+    assert db.execute("PRAGMA table_info(routing_audit)").fetchall() == [
+        (0, "id", "INTEGER", 0, None, 1),
+        (1, "at", "REAL", 1, None, 0),
+        (2, "actor", "TEXT", 1, None, 0),
+        (3, "action", "TEXT", 1, None, 0),
+        (4, "request_id", "TEXT", 1, None, 0),
+        (5, "result", "TEXT", 1, None, 0),
+        (6, "error", "TEXT", 0, None, 0),
+        (7, "previous", "TEXT", 1, None, 0),
+        (8, "new", "TEXT", 1, None, 0),
+    ]
+
+
+def test_routing_audit_autoincrement_does_not_reuse_a_deleted_id(db):
+    ensure_table(db)
+    first = _insert(db, request_id="req-1")
+    assert first == 1
+    db.execute("DELETE FROM routing_audit WHERE id = ?", (first,))
+    second = _insert(db, request_id="req-2")
+    assert second == 2
+
+
+def test_ensure_table_is_idempotent(db):
+    ensure_table(db)
+    _insert(db, request_id="req-1")
+    schema_before = db.execute("SELECT sql FROM sqlite_master WHERE name = 'routing_audit'").fetchone()
+    rows_before = db.execute("SELECT * FROM routing_audit").fetchall()
+    ensure_table(db)
+    assert db.execute("SELECT sql FROM sqlite_master WHERE name = 'routing_audit'").fetchone() == schema_before
+    assert db.execute("SELECT * FROM routing_audit").fetchall() == rows_before
+
+
+def test_routing_audit_refuses_duplicate_request_id(db):
+    ensure_table(db)
+    _insert(db, request_id="dup")
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(db, request_id="dup")
+
+
+AUDIT_REFUSED_INSERTS = [
+    ("bad-action", {"action": "delete"}),
+    ("bad-result", {"result": "pending"}),
+    ("applied-with-error", {"result": "applied", "error": "bad-shape"}),
+    ("refused-without-error", {"result": "refused", "error": None, "new": "refused"}),
+    ("refused-with-non-refused-new", {"result": "refused", "error": "bad-shape", "new": "{}"}),
+    ("applied-with-refused-new", {"result": "applied", "error": None, "new": "refused"}),
+]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [fields for _, fields in AUDIT_REFUSED_INSERTS],
+    ids=[name for name, _ in AUDIT_REFUSED_INSERTS],
+)
+def test_routing_audit_refuses_invalid_rows(db, fields):
+    ensure_table(db)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(db, **fields)
+
+
+def test_live_table_reads_the_newest_applied_save_by_id(db):
+    other = {
+        "claude": {"difficulty": "any", "build": 100, "review": 0},
+        "codex": {"difficulty": "any", "build": 0, "review": 100},
+    }
+    ensure_table(db)
+    _insert(db, at=500.0, request_id="req-1", new=json.dumps(other))
+    live_id = _insert(db, at=100.0, request_id="req-2", new=json.dumps(SPLIT))
+    _insert(db, at=900.0, request_id="req-3", result="refused", error="bad-shape")
+    assert live_table(db, SHIPPED) == parse_override(SPLIT, SHIPPED).table(version=live_id)
+
+
+def test_live_table_returns_defaults_when_newest_applied_row_is_a_reset(db):
+    ensure_table(db)
+    _insert(db, request_id="req-1", new=json.dumps(SPLIT))
+    _insert(db, request_id="req-2", action="reset", previous=json.dumps(SPLIT), new="defaults")
+    assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
+
+
+def test_live_table_returns_defaults_when_table_has_no_applied_row(db):
+    ensure_table(db)
+    assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
+    _insert(db, request_id="req-1", result="refused", error="bad-shape")
+    assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
+
+
+def test_live_table_returns_defaults_without_creating_tables_when_table_is_missing(db):
+    assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
+    assert db.execute("SELECT name FROM sqlite_master").fetchall() == []
+
+
+def test_live_table_reads_on_a_read_only_connection_inside_a_transaction(tmp_path):
+    db_path = tmp_path / "orch.db"
+    writer = sqlite3.connect(db_path)
+    try:
+        ensure_table(writer)
+        live_id = _insert(writer, request_id="req-1", new=json.dumps(SPLIT))
+        writer.commit()
+    finally:
+        writer.close()
+
+    reader = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, isolation_level=None)
+    try:
+        reader.execute("PRAGMA query_only = ON")
+        reader.execute("BEGIN")
+        assert reader.in_transaction
+        assert live_table(reader, SHIPPED) == parse_override(SPLIT, SHIPPED).table(version=live_id)
+        assert reader.in_transaction
+    finally:
+        reader.close()
+
+
+def test_live_table_returns_defaults_for_a_non_sqlite_file(tmp_path):
+    bad_path = tmp_path / "corrupt.db"
+    bad_path.write_bytes(b"not a sqlite database\x00\xff")
+    conn = sqlite3.connect(bad_path)
+    try:
+        assert live_table(conn, SHIPPED) == defaults_table(SHIPPED)
+    finally:
+        conn.close()
+
+
+MALFORMED_NEW = [
+    ("cut-off-json", '{"claude":'),
+    ("json-string", '"hello"'),
+    ("unknown-role", '{"claude":{"difficulty":"any","build":100,"qa":10}}'),
+    ("unknown-difficulty", '{"claude":{"difficulty":"medium","build":100}}'),
+    ("bad-share", '{"claude":{"difficulty":"any","build":101}}'),
+    ("number", 42),
+    ("raw-blob", b"\x80\x81"),
+    ("utf8-json-blob", json.dumps(SPLIT).encode()),
+]
+
+
+@pytest.mark.parametrize("bad_new", [v for _, v in MALFORMED_NEW], ids=[k for k, _ in MALFORMED_NEW])
+def test_live_table_returns_defaults_when_newest_applied_new_is_malformed(db, bad_new):
+    ensure_table(db)
+    _insert(db, request_id="req-1", new=json.dumps(SPLIT))
+    _insert(db, request_id="req-2", new=bad_new)
+    assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
+
+
+def test_live_table_keeps_cursor_entries_when_read_at_small_budget(db):
+    with_cursor = {
+        "claude": {"difficulty": "hard", "build": 40, "review": 40},
+        "codex": {"difficulty": "any", "build": 20, "review": 40},
+        "cursor": {"difficulty": "any", "build": 20, "review": 20},
+        "gemini": {"difficulty": "easy", "build": 20, "review": 0},
+    }
+    ensure_table(db)
+    live_id = _insert(db, request_id="req-1", new=json.dumps(with_cursor))
+    table = live_table(db, replace(SHIPPED, budget="small"))
+    assert table.version == live_id
+    assert BuildShare("cursor", 0.2, "any") in table.build
+    assert ReviewShare("cursor", 0.2) in table.review
+    assert table.build_off == frozenset()
+    assert table.review_off == frozenset()
+
+
+def test_live_table_marks_cursor_off_when_omitted_at_shipped_budget(db):
+    ensure_table(db)
+    live_id = _insert(db, request_id="req-1", new=json.dumps(SPLIT))
+    table = live_table(db, SHIPPED)
+    assert table.version == live_id
+    assert table.build_off == frozenset({"cursor"})
+    assert table.review_off == frozenset({"cursor"})
+    unlimited = live_table(db, replace(SHIPPED, budget="unlimited"))
+    assert unlimited.version == live_id
+    assert unlimited.build_off == frozenset({"cursor"})
+    assert unlimited.review_off == frozenset()
