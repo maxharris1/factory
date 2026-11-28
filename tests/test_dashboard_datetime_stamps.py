@@ -12,6 +12,8 @@ from lib import (
     qa_evidence_push, telemetry,
 )
 from lib.dashboard import HANDED_OFF_EXTERNALLY, _age, _read_db, collect_snapshot
+from lib.role_router import central_routing
+from lib.routing_settings import change, live_table
 from tests.job_times_support import storing_bad_times
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_accounts import world
@@ -576,6 +578,27 @@ def test_a_snapshot_is_the_same_when_every_timestamp_column_holds_a_datetime_str
         "lane_account_limits.until", "device_slots.placed_at", "jobs.created_at", "jobs.last_activity_at",
     } <= set(converted)
     assert collect_snapshot(db, log, now=NOW, machines_path=machines) == as_epochs
+
+
+def test_routing_audit_stores_at_as_a_number_and_reads_the_same_as_a_datetime_string(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    config = central_routing()
+    value = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50},
+        "codex": {"difficulty": "any", "build": 25, "review": 50},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+    }
+    first = change(db, config, request_id="req-1", actor="max", action="save", expect=None, value=value, now=STAMP_EPOCH)
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT typeof(at), at FROM routing_audit").fetchall() == [("real", STAMP_EPOCH)]
+        table = live_table(connection, config)
+    assert _all_as_datetime_strings(db) == ["routing_audit.at"]
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT at FROM routing_audit").fetchall() == [(STAMP,)]
+        assert live_table(connection, config) == table
+    assert change(db, config, request_id="req-1", actor="max", action="reset", expect=1, now=STAMP_EPOCH) == first
+    after = change(db, config, request_id="req-2", actor="max", action="reset", expect=1, now=STAMP_EPOCH + 60)
+    assert (after.result, after.previous, after.new) == ("applied", 1, None)
 
 
 def test_a_snapshot_is_the_same_when_some_rows_of_each_timestamp_column_hold_datetime_strings(
