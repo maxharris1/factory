@@ -26,6 +26,7 @@ from lib.role_router import (
     HarnessShares,
     HeadroomReading,
     ReviewShare,
+    RoutingConfig,
     RoutingError,
     Sample,
     ShareTable,
@@ -33,6 +34,7 @@ from lib.role_router import (
     TicketFacts,
     apply_argv_flags,
     build_chances,
+    central_pool,
     central_routing,
     defaults_table,
     draw,
@@ -798,7 +800,11 @@ _SHARES = HarnessShares(build=0.25, review=0.25)
 def _gemini(
     role: str, ticket: TicketFacts, shares: HarnessShares, guards: GuardFacts = GuardFacts(), *, build: Draw | None = None
 ) -> Draw:
-    return draw(role, ticket, shares, guards, build=build)
+    table = defaults_table(RoutingConfig(budget="medium", roles={}, shares={"gemini": shares}))
+    pool = (Candidate("gemini"),)
+    drawn = draw(role, ticket, table, pool, {"gemini": guards}, shares={"gemini": shares}, build=build, build_pool=pool)
+    assert drawn is not None
+    return drawn
 
 
 def _draws(
@@ -1004,6 +1010,101 @@ def test_builds_in_flight_do_not_hold_a_review_draw() -> None:
     assert review.skipped_reason is None
     assert review.picked
     assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
+
+
+_TWO = ShareTable(
+    build=(BuildShare("claude", 0.3), BuildShare("gemini", 0.4)),
+    review=(ReviewShare("claude", 0.3), ReviewShare("gemini", 0.4)),
+    build_off=frozenset({"codex"}),
+    review_off=frozenset({"cursor"}),
+)
+_TWO_POOL = (Candidate("claude", "claude-opus-5-5"), Candidate("gemini", "gemini-4-neon"))
+
+
+def _two(role: str, ticket: TicketFacts, guards=None, table: ShareTable = _TWO) -> Draw | None:
+    return draw(role, ticket, table, _TWO_POOL, {} if guards is None else guards, shares={}, build_pool=_TWO_POOL)
+
+
+@pytest.mark.parametrize(("role", "off"), [("build", {"codex"}), ("review", {"cursor"})])
+def test_the_draw_walks_the_table_ranges_and_records_the_last_entry_past_them(role: str, off: set[str]) -> None:
+    drawn = [_two(role, _ticket(n)) for n in range(1, 100)]
+    first = next(d for d in drawn if d.draw < 0.3)
+    second = next(d for d in drawn if 0.3 <= d.draw < 0.7)
+    missed = next(d for d in drawn if d.draw >= 0.7)
+    assert [(d.harness, d.picked, d.share, d.model) for d in (first, second, missed)] == [
+        ("claude", True, 0.3, "claude-opus-5-5"),
+        ("gemini", True, 0.4, "gemini-4-neon"),
+        ("gemini", False, 0.4, "gemini-4-neon"),
+    ]
+    assert [d.chance for d in (first, second, missed)] == pytest.approx([0.3, 0.4, 0.4])
+    assert all(d.shares_version == "defaults" and d.off == off and d.skipped_reason is None for d in drawn)
+    assert _two(role, _ticket(1), table=replace(_TWO, version=5)).shares_version == 5
+
+
+@pytest.mark.parametrize("role", ["build", "review"])
+@pytest.mark.parametrize(
+    ("guards", "reason"),
+    [
+        (GuardFacts(refused=True), "refused"),
+        (GuardFacts(signed_out=True), "signed-out"),
+        (GuardFacts(usage_held=True), "usage-held"),
+        (GuardFacts(readings=_LOW, builds_in_flight=5), None),
+    ],
+)
+def test_a_drawn_claude_is_skipped_by_its_own_guards_and_not_by_untracked_ones(
+    role: str, guards: GuardFacts, reason: str | None
+) -> None:
+    table = ShareTable(build=(BuildShare("claude", 1.0),), review=(ReviewShare("claude", 1.0),))
+    drawn = _two(role, _ticket(3), {"claude": guards}, table)
+    assert (drawn.harness, drawn.picked, drawn.skipped_reason) == ("claude", reason is None, reason)
+
+
+def test_a_missed_draw_asks_the_guard_lookup_for_the_recorded_harness_once() -> None:
+    asked: list[str] = []
+
+    def lookup(harness: str) -> GuardFacts:
+        asked.append(harness)
+        return GuardFacts(usage_held=True)
+
+    ticket = next(t for t in map(_ticket, range(1, 100)) if _two("build", t).draw >= 0.7)
+    missed = _two("build", ticket, lookup)
+    assert (missed.harness, missed.picked, missed.skipped_reason) == ("gemini", False, "usage-held")
+    assert asked == ["gemini"]
+
+
+def test_a_role_with_no_table_entry_draws_nothing_and_reads_no_guard() -> None:
+    def lookup(harness: str) -> GuardFacts:
+        raise AssertionError(harness)
+
+    assert _two("review", _ticket(3), lookup, ShareTable(build=(BuildShare("gemini", 0.25, "hard"),))) is None
+
+
+@pytest.mark.parametrize(("guards", "reason"), [(GuardFacts(), "same-family"), (GuardFacts(usage_held=True), "usage-held")])
+def test_a_gemini_built_review_keeps_its_unexcluded_chance_and_loses_to_same_family(
+    guards: GuardFacts, reason: str
+) -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    table = defaults_table(cfg)
+    build_pool, review_pool = central_pool(cfg, "build"), central_pool(cfg, "review")
+
+    def review(ticket: TicketFacts, guards: GuardFacts = GuardFacts(), builder_family: str | None = None) -> Draw:
+        made = draw("build", ticket, table, build_pool, {}, shares=cfg.shares)
+        return draw(
+            "review",
+            ticket,
+            table,
+            review_pool,
+            {"gemini": guards},
+            shares=cfg.shares,
+            build=made,
+            build_pool=build_pool,
+            builder_family=builder_family,
+        )
+
+    ticket = next(t for t in _synthetic_tickets() if review(t).picked)
+    landed = review(ticket)
+    assert review(ticket, guards, "google") == replace(landed, picked=False, skipped_reason=reason)
+    assert review(ticket, guards, "openai") == review(ticket, guards)
 
 
 def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
