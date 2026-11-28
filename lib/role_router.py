@@ -497,6 +497,7 @@ def resolve_slot(
     A picked `drawn` moves its harness to the front of a `routing.yml` pool.
     A review draw whose harness shares the builder's family is recorded as
     lost with reason `same-family`, unless a guard already skipped it.
+    A drawn harness refused, signed out or usage-held is passed over like a blocked one.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -518,6 +519,8 @@ def resolve_slot(
     applied = drawn
     if drawn is not None and excluded_family is not None and family_for(drawn.harness, None)[0] == excluded_family:
         applied = replace(drawn, picked=False, skipped_reason=drawn.skipped_reason or "same-family")
+    if applied is not None and applied.skipped_reason in _HARD_SKIP_REASONS:
+        blocked |= {applied.harness}
     if source == "routing.yml" and applied is not None and applied.picked:
         pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
 
@@ -608,6 +611,7 @@ class GuardFacts:
 
 SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
 DrawRole = Literal["build", "review"]
+_HARD_SKIP_REASONS: frozenset[SkipReason] = frozenset({"refused", "signed-out", "usage-held"})
 
 
 @dataclass(frozen=True)

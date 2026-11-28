@@ -1649,3 +1649,10 @@ def test_the_worst_case_sample_fits_inline_in_job_detail() -> None:
     raw = sample_json(Sample(build=build, review=review))
     assert len(json.dumps(raw, separators=(",", ":"))) < job_detail.INLINE_LIMIT
     assert len(json.dumps(raw)) < job_detail.INLINE_LIMIT
+
+
+@pytest.mark.parametrize(("reason", "harness"), [("signed-out", "codex"), ("low-headroom", "claude")])
+def test_a_hard_skipped_drawn_harness_is_passed_over_and_a_soft_skip_is_not(reason: str, harness: str) -> None:
+    drawn = replace(_gemini_draw("build", False, reason), harness="claude")
+    slot = resolve_slot("build", routing=_DRAW_ROUTING, drawn=drawn)
+    assert (slot.harness, slot.draw) == (harness, drawn)
