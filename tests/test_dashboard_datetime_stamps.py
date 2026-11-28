@@ -1,4 +1,5 @@
 import ast
+import json
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -597,8 +598,18 @@ def test_routing_audit_stores_at_as_a_number_and_reads_the_same_as_a_datetime_st
         assert connection.execute("SELECT at FROM routing_audit").fetchall() == [(STAMP,)]
         assert live_table(connection, config) == table
     assert change(db, config, request_id="req-1", actor="max", action="reset", expect=1, now=STAMP_EPOCH) == first
-    after = change(db, config, request_id="req-2", actor="max", action="reset", expect=1, now=STAMP_EPOCH + 60)
-    assert (after.result, after.previous, after.new) == ("applied", 1, None)
+    value["claude"]["build"], value["codex"]["build"] = 25, 50
+    after = change(db, config, request_id="req-2", actor="max", action="save", expect=1, value=value, now=STAMP_EPOCH + 60)
+    assert (after.result, after.error, after.previous, after.new) == ("applied", None, 1, after.row)
+    with sqlite3.connect(db) as connection:
+        rows = connection.execute("SELECT id, action, typeof(at), at, previous, new FROM routing_audit ORDER BY id").fetchall()
+        live = live_table(connection, config)
+    assert [row[:4] for row in rows] == [(first.row, "save", "text", STAMP), (after.row, "save", "real", STAMP_EPOCH + 60)]
+    assert rows[1][4] == rows[0][5]
+    stored = json.loads(rows[1][5])
+    assert {harness: block["build"] for harness, block in stored.items()} == {"claude": 25, "codex": 50, "gemini": 25}
+    assert live.version == after.row
+    assert {share.harness: share.share for share in live.build} == {"claude": 0.25, "codex": 0.5, "gemini": 0.25}
 
 
 def test_a_snapshot_is_the_same_when_some_rows_of_each_timestamp_column_hold_datetime_strings(
