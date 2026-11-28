@@ -685,6 +685,14 @@ def _with(role, **changes):
     return {**BUILD_ONLY, role: {**BUILD_ONLY[role], **changes}}
 
 
+def _split(key, total, overlap, rows):
+    build = {"tickets": 2 - overlap, "risk_high": 0, "plan_first": 0, key: total, "overlap": overlap, "rows": [
+        {"harness": "claude", "model": "claude-opus", "tickets": 1, "risk_high": 0, "plan_first": 0, key: rows[0]},
+        {"harness": "codex", "model": "gpt-5", "tickets": 1, "risk_high": 0, "plan_first": 0, key: rows[1]},
+    ]}
+    return {**BUILD_ONLY, "build": build}
+
+
 @pytest.mark.parametrize(
     "stored",
     [
@@ -692,6 +700,7 @@ def _with(role, **changes):
         {"shares": {"build": BUILD_ONLY["build"]}},
         {"shares": _with("review", extra=0)},
         {"shares": _with("build", tickets=2.0)},
+        {"shares": _with("build", tickets="2")},
         {"shares": _with("build", risk_high=3)},
         {"computed_at": "not a stamp"},
         {"shares": _with("build", overlap=True)},
@@ -706,16 +715,27 @@ def _with(role, **changes):
         {"shares": _with("build", risk_high=0)},
         {"shares": _with("build", plan_first=1)},
         {"shares": _with("build", overlap=1)},
+        {"shares": _split("risk_high", 1, 0, (1, 1))},
+        {"shares": _split("plan_first", 1, 0, (1, 1))},
     ],
-    ids=["not-json", "missing-role", "extra-key", "float-count", "risk-above-tickets", "unreadable-stamp",
+    ids=["not-json", "missing-role", "extra-key", "float-count", "string-count", "risk-above-tickets", "unreadable-stamp",
          "bool-count", "duplicate-row", "no-rows-for-tickets", "number-harness", "list-model",
          "since-after-computed", "totals-above-rows", "row-above-tickets", "risk-above-rows", "row-above-risk",
-         "plan-above-rows", "overlap-off-rows"],
+         "plan-above-rows", "overlap-off-rows", "risk-overlap-above-overlap", "plan-overlap-above-overlap"],
 )
 def test_live_is_invalid_for_a_malformed_row(tmp_path, stored):
     db, log = seeded(tmp_path)
     _store_live(db, **stored)
     assert _editor(db, log)["live"] == {"state": "invalid", "since": None, "computed_at": None, "roles": None}
+
+
+@pytest.mark.parametrize("key", ["risk_high", "plan_first"])
+@pytest.mark.parametrize(("total", "overlap", "rows"), [(1, 1, (1, 1)), (1, 1, (1, 0)), (2, 0, (1, 1))])
+def test_live_is_ok_when_shared_flagged_tickets_fit_the_overlap(tmp_path, key, total, overlap, rows):
+    db, log = seeded(tmp_path)
+    shares = _split(key, total, overlap, rows)
+    _store_live(db, shares=shares)
+    assert _editor(db, log)["live"]["roles"] == shares
 
 
 def test_live_is_ok_for_a_model_name_the_harness_report_accepts(tmp_path):

@@ -343,13 +343,13 @@ def _observed_role_ok(role: object) -> bool:
     rows = role["rows"]
     if not all(map(_observed_row_ok, rows)) or len({(row["harness"], row["model"]) for row in rows}) != len(rows):
         return False
-    return (
-        all(
-            _count(role[key], sum(row[key] for row in rows)) and all(row[key] <= role[key] for row in rows)
-            for key in ("tickets", "risk_high", "plan_first")
-        )
-        and role["risk_high"] <= role["tickets"] and role["plan_first"] <= role["tickets"]
-        and _count(role["overlap"]) and role["overlap"] == sum(row["tickets"] for row in rows) - role["tickets"]
+    keys = ("tickets", "risk_high", "plan_first")
+    if not _count(role["overlap"]) or not all(_count(role[key]) for key in keys):
+        return False
+    return role["overlap"] == sum(row["tickets"] for row in rows) - role["tickets"] and all(
+        max((row[key] for row in rows), default=0) <= role[key] <= min(role["tickets"], sum(row[key] for row in rows))
+        and sum(row[key] for row in rows) - role[key] <= role["overlap"]
+        for key in keys
     )
 
 
