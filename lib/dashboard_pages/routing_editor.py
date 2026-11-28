@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when, duration
+from lib.dashboard_pages.efficiency import _half_up
 from lib.dashboard_pages.settings import READ_ONLY
 from lib.dashboard_static import read_asset
 
@@ -50,6 +51,10 @@ LIVE = {
     "HEAD": ("harness", "target", "model", "tickets", "risk-high", "plan-first"),
     "COUNTS": ("tickets", "risk_high", "plan_first"),
     "IDLE": "no data: no ticket ran in the window",
+    "UNKNOWN": "unknown",
+    "NOT_RECORDED": "not recorded",
+    "OF": " of ",
+    "BOTH": "a ticket run by two harnesses or models counts in both lines",
     "STATES": {
         "missing": "no data: the live numbers have not been computed yet",
         "invalid": "no data: the stored live numbers could not be read",
@@ -131,30 +136,83 @@ def _change(change: dict, now: float) -> str:
     )
 
 
-def _live_role(role: str, counts: dict) -> str:
+def _live_pct(count: int, total: int) -> int | None:
+    if count == 0:
+        return None
+    return 100 if count == total else min(99, max(1, _half_up(100 * count / total)))
+
+
+def _live_cell(count: int, total: int) -> str:
+    pct = _live_pct(count, total)
+    share = "" if pct is None else _share(pct)
+    return f'<td>{share}{_span("re-of", str(count) + LIVE["OF"] + str(total))}</td>'
+
+
+def _live_target(editor: dict, seat: dict | None) -> str:
+    if editor["state"] != "ok":
+        return _span("muted", LIVE["UNKNOWN"])
+    if seat is None or not seat["listed"]:
+        return _span("muted", SEATS["na"][0])
+    if not seat["on"]:
+        return _span("muted", SEATS["off"][0])
+    return _span("muted", LIST_ORDER) if seat["share"] is None else _share(seat["share"])
+
+
+def _live_groups(editor: dict, role: str, counts: dict) -> list:
+    totals = [counts[key] for key in LIVE["COUNTS"]]
+    ran = counts["rows"]
+    seats = {row["harness"]: row[role] for row in editor["rows"]}
+    groups = []
+    for harness in dict.fromkeys([*seats, *(row["harness"] for row in ran)]):
+        seat = seats.get(harness)
+        lines = [
+            (row["model"], [(row[key], total) for key, total in zip(LIVE["COUNTS"], totals)])
+            for row in ran if row["harness"] == harness
+        ]
+        if not lines and seat["listed"]:
+            lines = [(seat["model"] or NO_MODEL, [(0, total) for total in totals])]
+        if lines:
+            groups.append((harness, _live_target(editor, seat), lines))
+    return groups
+
+
+def _live_line(head: str, model: str | None, cells: list) -> str:
+    name = _span("muted", LIVE["NOT_RECORDED"]) if model is None else _span("re-model", model)
+    return f"<tr>{head}<td>{name}</td>" + "".join(_live_cell(count, total) for count, total in cells) + "</tr>"
+
+
+def _live_role(editor: dict, role: str, counts: dict) -> str:
+    lines = ""
     if counts["tickets"]:
         cells = "".join(f"<td>{counts[key]}</td>" for key in LIVE["COUNTS"])
+        for harness, target, group in _live_groups(editor, role, counts):
+            span = len(group)
+            head = f'<th scope="row" rowspan="{span}">{_e(harness)}</th><td rowspan="{span}">{target}</td>'
+            lines += "".join(_live_line(head if i == 0 else "", *line) for i, line in enumerate(group))
     else:
         cells = f'<td colspan="3">{LIVE["IDLE"]}</td>'
     head = f'<th scope="rowgroup" colspan="3">{role}</th>'
-    return f'<tbody data-role="{role}"><tr class="re-role">{head}{cells}</tr></tbody>'
+    return f'<tbody data-role="{role}"><tr class="re-role">{head}{cells}</tr>{lines}</tbody>'
 
 
-def _live_table(roles: dict) -> str:
+def _live_table(editor: dict) -> str:
     head = "".join(f"<th>{name}</th>" for name in LIVE["HEAD"])
-    body = "".join(_live_role(role, roles[role]) for role in ROLES)
+    body = "".join(_live_role(editor, role, editor["live"]["roles"][role]) for role in ROLES)
     return (
         f'<div class="re-live-scroll"><table class="re-live-table"><thead><tr>{head}</tr></thead>{body}</table></div>'
     )
 
 
-def _live(live: dict, now: float) -> str:
+def _live(editor: dict, now: float) -> str:
+    live = editor["live"]
     state = live["state"]
     source = _chip(LIVE["TITLE"], LIVE["TONES"][state])
     if live["computed_at"] is not None:
         window = _span(None, LIVE["WINDOW"] + duration(live["computed_at"] - live["since"]))
         source += window + _when(now - live["computed_at"], LIVE["COMPUTED"], " ago")
-    body = _live_table(live["roles"]) if state == "ok" else f'<p class="empty">{LIVE["STATES"][state]}</p>'
+    if state == "ok":
+        source += _span("muted", LIVE["BOTH"])
+    body = _live_table(editor) if state == "ok" else f'<p class="empty">{LIVE["STATES"][state]}</p>'
     return f'<div class="re-live"><p class="re-source">{source}</p>{body}</div>'
 
 
@@ -165,6 +223,6 @@ def _routing_editor(snapshot: dict) -> str:
     now = snapshot["generated_at_epoch"]
     notes = "".join(f"<li>{_e(note)}</li>" for note in NOTES)
     changes = _feed(editor["audit"], NO_CHANGES, lambda change: _change(change, now))
-    live = _live(editor["live"], now)
+    live = _live(editor, now)
     inner = f'{_source(editor, now)}{body}{live}<ul class="re-notes">{notes}</ul><h3 class="re-sub">{SUB}</h3>{changes}'
     return _panel("routing-editor", TITLE, inner)
