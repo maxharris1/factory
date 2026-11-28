@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from lib.dashboard_pages.common import _chip, _e, _panel, _span, _when
+from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/routing_editor.css")
@@ -24,6 +24,21 @@ NOTES = (
     "A change applies to the next ticket routed for the first time; a ticket already routed keeps its route.",
     "The guards and the cross-family review rule still apply to whichever harness is drawn.",
 )
+SUB = "Recent changes"
+NO_CHANGES = "No change has been saved or refused yet"
+TONES = {"applied": "ok", "refused": "bad"}
+REASONS = {
+    "bad-shape": "the change was not a set of harness settings",
+    "unknown-role": "a harness setting names something other than build, review or difficulty",
+    "unknown-difficulty": "a difficulty is not hard, any or easy",
+    "bad-share": "a share is not a whole number from 0 to 100",
+    "unknown-harness": "a harness is unknown or has no seat for a role it was given",
+    "empty-pool": "a routing pool would have no harness on",
+    "build-total": "the build shares do not total 100",
+    "review-total": "the review shares do not total 100",
+    "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
+    "changed": "another change was saved first",
+}
 
 
 def _kind(seat: dict) -> str:
@@ -69,18 +84,34 @@ def _table(editor: dict) -> str:
     )
 
 
+def _ago(at: float | None, now: float) -> str:
+    return _span("when", None) if at is None else _when(now - at, suffix=" ago")
+
+
 def _source(editor: dict, now: float) -> str:
-    version, saved_by, saved_at = editor["version"], editor["saved_by"], editor["saved_at"]
+    version, saved_by = editor["version"], editor["saved_by"]
     if version is None:
         return f'<p class="re-source">{_chip("tracked defaults")}</p>'
-    when = _span("when", None) if saved_at is None else _when(now - saved_at, suffix=" ago")
-    return f'<p class="re-source">{_chip(f"saved version {version}", "ok")}{_span("re-by", "by " + saved_by)}{when}</p>'
+    by = _span("re-by", "by " + saved_by)
+    return f'<p class="re-source">{_chip(f"saved version {version}", "ok")}{by}{_ago(editor["saved_at"], now)}</p>'
+
+
+def _change(change: dict, now: float) -> str:
+    error = change["error"]
+    what = f'{change["previous"]} → {change["new"]}' if error is None else REASONS.get(error, error)
+    row_id = _span("re-id", f"#{change['id']}")
+    return (
+        f'{row_id}{_b(change["actor"])}{_span(None, change["action"])}'
+        f'{_chip(change["result"], TONES.get(change["result"], "muted"))}{_span("what", what)}{_ago(change["at"], now)}'
+    )
 
 
 def _routing_editor(snapshot: dict) -> str:
     editor = snapshot["routing_editor"]
     state = editor["state"]
     body = _table(editor) if state == "ok" else f'<p class="empty">{STATES[state]}</p>'
+    now = snapshot["generated_at_epoch"]
     notes = "".join(f"<li>{_e(note)}</li>" for note in NOTES)
-    inner = f'{_source(editor, snapshot["generated_at_epoch"])}{body}<ul class="re-notes">{notes}</ul>'
+    changes = _feed(editor["audit"], NO_CHANGES, lambda change: _change(change, now))
+    inner = f'{_source(editor, now)}{body}<ul class="re-notes">{notes}</ul><h3 class="re-sub">{SUB}</h3>{changes}'
     return _panel("routing-editor", TITLE, inner)
