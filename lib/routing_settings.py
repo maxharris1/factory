@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
 
+from lib import epoch
 from lib.dashboard_config import is_approver
 from lib.role_router import (
     KNOWN_HARNESSES,
@@ -22,6 +23,7 @@ from lib.role_router import (
     central_pool,
     defaults_table,
     family_for,
+    parse_routing_yml,
 )
 
 ROLES: tuple[DrawRole, ...] = get_args(DrawRole)
@@ -64,6 +66,8 @@ _INSERT = (
     "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 )
+_AUDIT_QUERY = "SELECT id, at, actor, action, result, error, previous, new FROM routing_audit ORDER BY id DESC LIMIT 10"
+_TEXT_MAX = 80
 Version = int | None
 Action = Literal["save", "reset"]
 ACTIONS: tuple[Action, ...] = get_args(Action)
@@ -219,6 +223,10 @@ def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTa
         live = _live(connection)
     except sqlite3.Error:
         return defaults_table(config)
+    return _table(live, config)
+
+
+def _table(live: Live, config: RoutingConfig) -> ShareTable:
     if live is None:
         return defaults_table(config)
     version, settings = live
@@ -229,6 +237,109 @@ def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTa
         build_off=seats["build"] - on["build"],
         review_off=seats["review"] - on["review"],
     ).table(version=version)
+
+
+def _omit_if_long(value: object) -> str:
+    text = str(value)
+    return "[long value omitted]" if len(text) > _TEXT_MAX else text
+
+
+def _summary(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "unreadable"
+    if raw in ("defaults", "refused"):
+        return raw
+    try:
+        settings = _parse_shape(json.loads(raw))
+    except (ValueError, RecursionError):
+        return "unreadable"
+    parts = []
+    for role in ROLES:
+        entries = [
+            f"{h} {getattr(s, role)}" + (f" {s.difficulty}" if role == "build" and s.difficulty != "any" else "")
+            for h, s in settings.items()
+            if h in KNOWN_HARNESSES and getattr(s, role) is not None
+        ]
+        if entries:
+            parts.append(f"{role}: {', '.join(entries)}")
+    return "; ".join(parts) or "empty"
+
+
+def _flag(settings: Mapping[str, HarnessSetting] | None, harness: str, seat: Seat | None, role: DrawRole) -> str | None:
+    if settings is None:
+        return None
+    if seat is None:
+        setting = settings.get(harness)
+        return "unlisted" if setting is not None and getattr(setting, role) is not None else None
+    return None if harness in settings else "unmentioned"
+
+
+def _rows(live: Live, config: RoutingConfig) -> list[dict]:
+    table = _table(live, config)
+    seats = {row.harness: row for row in editable_harnesses(config)}
+    settings = None if live is None else live[1]
+    entries = {role: {e.harness: e for e in getattr(table, role)} for role in ROLES}
+    rows = []
+    for harness in KNOWN_HARNESSES:
+        if harness not in seats and (settings is None or harness not in settings):
+            continue
+        build = entries["build"].get(harness)
+        if settings is not None and harness in settings:
+            difficulty = settings[harness].difficulty
+        else:
+            difficulty = build.difficulty if build is not None else "any"
+        row = {"harness": harness, "difficulty": difficulty}
+        for role in ROLES:
+            seat = getattr(seats[harness], role) if harness in seats else None
+            entry = entries[role].get(harness)
+            row[role] = {
+                "model": seat.model if seat is not None else None,
+                "listed": seat is not None,
+                "on": seat is not None and harness not in getattr(table, f"{role}_off"),
+                "share": None if entry is None else round(entry.share * 100),
+                "flag": _flag(settings, harness, seat, role),
+            }
+        rows.append(row)
+    return rows
+
+
+def _routing(path: Path) -> tuple[str, RoutingConfig | None]:
+    if not path.is_file():
+        return "missing", None
+    config, _ = parse_routing_yml(path.read_text(encoding="utf-8"))
+    return ("invalid", None) if config is None else ("ok", config)
+
+
+def editor(connection: sqlite3.Connection, routing_path: Path) -> dict:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_audit'"
+    ).fetchone()
+    live = _live(connection) if exists else None
+    saved = None
+    if live is not None:
+        saved = connection.execute("SELECT actor, at FROM routing_audit WHERE id = ?", (live[0],)).fetchone()
+    audit = connection.execute(_AUDIT_QUERY).fetchall() if exists else []
+    state, config = _routing(routing_path)
+    return {
+        "state": state,
+        "version": _version(live),
+        "saved_by": None if saved is None else _omit_if_long(saved[0]),
+        "saved_at": None if saved is None else epoch.cell(saved[1]),
+        "rows": [] if config is None else _rows(live, config),
+        "audit": [
+            {
+                "id": row_id,
+                "at": epoch.cell(at),
+                "actor": _omit_if_long(actor),
+                "action": _omit_if_long(action),
+                "result": _omit_if_long(result),
+                "error": None if error is None else _omit_if_long(error),
+                "previous": _summary(previous),
+                "new": _summary(new),
+            }
+            for row_id, at, actor, action, result, error, previous, new in audit
+        ],
+    }
 
 
 @dataclass(frozen=True)
