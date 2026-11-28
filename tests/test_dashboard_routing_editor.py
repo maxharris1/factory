@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -8,11 +9,16 @@ import pytest
 import yaml
 
 from lib.dashboard import collect_snapshot
+from lib.dashboard_page import app_css
+from lib.dashboard_pages import routing_editor
 from lib.dashboard_pages.routing_editor import _routing_editor
+from lib.dashboard_static import read_asset
 from lib.pstack_pin import ROOT
 from lib.role_router import load_routing_yml
 from lib.routing_settings import change, ensure_table
 from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard_golden import ROUTING_EDITOR
+from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
 
 SHIPPED_YML = ROOT / "config" / "routing.yml"
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -496,3 +502,58 @@ def test_the_table_sits_alone_in_its_scroll_box(tmp_path):
     assert inside.startswith('<table class="re-table">') and inside.endswith("</table>")
     assert inside.count("<table") == 1
     assert after.startswith('<ul class="re-notes">')
+
+
+def _rules(css):
+    return [tuple(line[:-1].split("{", 1)) for line in css.splitlines()]
+
+
+def test_the_css_names_only_existing_colour_tokens():
+    defined = set(re.findall(r"(--[\w-]+):", read_asset("css/common_base.css")))
+    used = set(re.findall(r"var\((--[\w-]+)\)", routing_editor.CSS))
+    assert used and used <= defined
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", routing_editor.CSS)
+    assert all(line.startswith(("#routing-editor", ".re-")) for line in routing_editor.CSS.splitlines())
+
+
+def test_only_the_table_has_a_minimum_width_and_its_box_scrolls():
+    rules = dict(_rules(routing_editor.CSS))
+    assert rules[".re-scroll"] == "overflow-x:auto"
+    assert [selector for selector, body in _rules(routing_editor.CSS) if "min-width" in body] == [".re-table"]
+    assert "overflow-wrap:anywhere" in rules[".re-source"]
+
+
+@needs_chrome
+def test_a_375px_page_does_not_scroll_sideways(tmp_path, browser):
+    db, log = seeded(tmp_path)
+    saver = "x" * 80
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        connection.execute(
+            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+            " VALUES (?, ?, 'save', 'req-0', 'applied', NULL, 'defaults', ?)",
+            (NOW - 300, saver, json.dumps(OVERRIDE)),
+        )
+    html = _drawn(db, log, _yml(tmp_path))
+    assert f'<span class="re-by">by {saver}</span>' in html
+    browser.open(
+        f'<!doctype html><style>{app_css()}{routing_editor.CSS}</style>'
+        f'<a id="link" class="link live"></a><main>{html}</main>',
+        375,
+    )
+    assert browser.eval("document.documentElement.scrollWidth") == 375
+    box = browser.eval("(function (b) { return [b.scrollWidth, b.clientWidth]; })(document.querySelector('.re-scroll'))")
+    assert box[0] > box[1]
+
+
+def test_the_golden_fixture_has_the_keys_of_a_real_value(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    real = _editor(db, log, yml)
+    fixture = ROUTING_EDITOR["routing_editor"]
+    assert fixture.keys() == real.keys()
+    for row in fixture["rows"]:
+        assert row.keys() == real["rows"][0].keys()
+        for role in ("build", "review"):
+            assert row[role].keys() == real["rows"][0][role].keys()
