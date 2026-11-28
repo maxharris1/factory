@@ -164,3 +164,33 @@ def test_a_deferred_first_observation_keeps_its_start_time(
     board.poll()
 
     assert len(ci_silent(board)) == 1
+
+
+def test_a_deferred_new_head_replaces_the_old_heads_flag(
+    tmp_path: Path, slept: list[float]
+) -> None:
+    old, new = "a" * 40, "b" * 40
+    board = board_with(tmp_path, on=False)
+    on_base(board, "dev")
+    pr = built_with_ci_pending(board, old)
+    board.ready(pr, pr.head)
+    board.poll()
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert len(ci_silent(board)) == 1
+    pr.push(new, ci="pending")
+    board.ready(pr, new)
+    watch = board.dispatcher._watch_ci_silence
+    lock_during_watch(board)
+
+    board.poll()
+
+    assert len(watch_misses(board)) == 1
+    board.dispatcher._watch_ci_silence = watch
+    for _ in range(2):
+        board.now[0] += CI_SILENT_SECONDS
+        board.poll()
+
+        assert ci_silent(board) == [
+            ("42", f"no check run or status on {new[:12]} after 10 minutes on CI base dev")
+        ]

@@ -24,6 +24,7 @@ from lib.dispatch.constants import (
     CI_WAIT_REASONS,
     HARNESS_WORK,
     LOCAL_GATE_WAITING,
+    SHIP_ERROR_LIMIT,
     TERMINAL_STATES,
     UNANNOUNCED_AFTER_CAP,
     CIHold,
@@ -529,10 +530,11 @@ class ReadyMixin:
             row = connection.execute(
                 "SELECT head, since FROM ci_silence WHERE repo = ? AND ticket_id = ?", key
             ).fetchone()
-            flagged = connection.execute(
-                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+            flag = connection.execute(
+                "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
                 (*key, CI_SILENT_REASON),
-            ).fetchone() is not None
+            ).fetchone()
+        have_flag = flag["detail"] if flag is not None else None
         have_row = (row["head"], row["since"]) if row is not None else None
         pending = self.ci_silence_pending.pop(key, None)
         want_row = None
@@ -553,8 +555,8 @@ class ReadyMixin:
             want_flag = (
                 f"no check run or status on {head[:12]} after "
                 f"{CI_SILENT_SECONDS / 60:.0f} minutes {where}"
-            )
-        if have_row == want_row and flagged == (want_flag is not None):
+            )[:SHIP_ERROR_LIMIT]
+        if have_row == want_row and have_flag == want_flag:
             return
 
         def work(connection: sqlite3.Connection) -> None:
@@ -569,12 +571,13 @@ class ReadyMixin:
                     """,
                     (*key, *want_row),
                 )
-            if want_flag is None:
-                connection.execute(
-                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                    (*key, CI_SILENT_REASON),
-                )
-            else:
+            if have_flag == want_flag:
+                return
+            connection.execute(
+                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, CI_SILENT_REASON),
+            )
+            if want_flag is not None:
                 self._flag_attention_once(
                     connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
                 )
