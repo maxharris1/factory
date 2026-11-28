@@ -166,12 +166,19 @@ def test_a_deferred_first_observation_keeps_its_start_time(
     assert len(ci_silent(board)) == 1
 
 
+@pytest.mark.parametrize(
+    ("ci_branches", "where"),
+    [
+        (("dev", "main"), "on CI base dev"),
+        (None, "on base dev (factory.md sets no ci.branches)"),
+    ],
+)
 def test_a_deferred_new_head_replaces_the_old_heads_flag(
-    tmp_path: Path, slept: list[float]
+    tmp_path: Path, slept: list[float], ci_branches: tuple[str, ...] | None, where: str
 ) -> None:
     old, new = "a" * 40, "b" * 40
     board = board_with(tmp_path, on=False)
-    on_base(board, "dev")
+    on_base(board, "dev", ci_branches=ci_branches)
     pr = built_with_ci_pending(board, old)
     board.ready(pr, pr.head)
     board.poll()
@@ -192,5 +199,5 @@ def test_a_deferred_new_head_replaces_the_old_heads_flag(
         board.poll()
 
         assert ci_silent(board) == [
-            ("42", f"no check run or status on {new[:12]} after 10 minutes on CI base dev")
+            ("42", f"no check run or status on {new[:12]} after 10 minutes {where}")
         ]
