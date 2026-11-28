@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import sqlite3
@@ -32,6 +33,7 @@ from lib.queue import RECIPIENTS, Job
 from lib.role_router import (
     Candidate,
     Draw,
+    DrawRole,
     GuardFacts,
     KNOWN_HARNESSES,
     RoutingConfig,
@@ -40,10 +42,12 @@ from lib.role_router import (
     TicketFacts,
     build_role_for_ticket_type,
     central_routing,
+    defaults_table,
     draw,
+    family_for,
     parse_sample,
     resolve_slot,
-    slot_source,
+    slot_pool,
 )
 from lib.schema import HARNESSES
 from lib.ticket_type import ticket_type_of
@@ -427,25 +431,27 @@ def _router_picks(
     central = central_routing()
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
-    roles = [role for role, only in (("build", builder_only), ("review", reviewer_only)) if only is None]
-    draws: dict[str, Draw | None] = {}
-    if sample is not None:
-        draws = {role: getattr(sample, role) for role in roles}
-    elif guards is not None and central is not None:
-        slots = {"build": build_role, "review": "review"}
-        drawing = [
-            role
-            for role in roles
-            if central.share("gemini", role) > 0
-            and not (role == "build" and built_outside)
-            and slot_source(slots[role], routing=central, factory=base) == "routing.yml"
-        ]
-        if drawing:
-            facts, guard_facts = _ticket_facts(ticket), guards()
-            for role in drawing:
-                draws[role] = draw(
-                    role, facts, central.shares["gemini"], guard_facts, build=draws.get("build")
-                )
+    table = defaults_table(central) if guards is not None and central is not None else None
+    facts = functools.cache(lambda: _ticket_facts(ticket))
+    gemini = functools.cache(lambda: guards())
+
+    def drawn(role: DrawRole, slot: str, only: str | None, **builder) -> Draw | None:
+        if only is not None:
+            return None
+        if sample is not None:
+            return getattr(sample, role)
+        pool, source = slot_pool(slot, routing=central, factory=base)
+        if table is None or source != "routing.yml" or (role == "build" and built_outside):
+            return None
+        return draw(
+            role,
+            facts(),
+            table,
+            pool,
+            lambda harness: gemini() if harness == "gemini" else GuardFacts(),
+            shares=central.shares,
+            **builder,
+        )
 
     def pick(
         role: str,
@@ -474,16 +480,22 @@ def _router_picks(
             return Candidate(only, base_model if only == base_harness else None), None
         return Candidate(slot.harness, slot.model, slot.effort), slot.draw
 
-    builder, build_draw = pick(
-        build_role, builder_only, base.builder_harness, base.builder_model, drawn=draws.get("build")
-    )
+    made = drawn("build", build_role, builder_only)
+    builder, build_draw = pick(build_role, builder_only, base.builder_harness, base.builder_model, drawn=made)
     reviewer, review_draw = pick(
         "review",
         reviewer_only,
         base.reviewer_harness,
         base.reviewer_model,
         built_by=(builder.harness, builder.model),
-        drawn=draws.get("review"),
+        drawn=drawn(
+            "review",
+            "review",
+            reviewer_only,
+            build=made,
+            build_pool=slot_pool(build_role, routing=central, factory=base)[0],
+            builder_family=family_for(builder.harness, builder.model)[0],
+        ),
     )
     return RouterPicks(
         builder,

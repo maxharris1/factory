@@ -22,6 +22,7 @@ from lib.role_router import (
     HeadroomReading,
     Sample,
     TicketFacts,
+    central_pool,
     central_routing,
     sample_json,
 )
@@ -818,3 +819,13 @@ def test_a_gemini_drawn_build_keeps_its_plan_and_fix_on_gemini_with_another_fami
     assert reviewed["reviewer"] in {"claude", "codex"}
     assert planned["sample"]["build"]["picked"] is True
     assert built["sample"] == reviewed["sample"] == fixed["sample"] == planned["sample"]
+
+
+def test_a_fresh_draw_stores_the_gemini_model_of_each_roles_pool(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    sample = _routing(queue, "build")["sample"]
+    for role in ("build", "review"):
+        model = next(c.model for c in central_pool(central_routing(), role) if c.harness == "gemini")
+        assert (sample[role]["model"], sample[role]["shares_version"], sample[role]["off"]) == (model, "defaults", [])
