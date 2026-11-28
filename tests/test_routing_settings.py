@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -23,8 +25,10 @@ from lib.routing_settings import (
     ROLES,
     HarnessRow,
     HarnessSetting,
+    Outcome,
     OverrideRefused,
     Seat,
+    change,
     editable_harnesses,
     ensure_table,
     live_table,
@@ -585,3 +589,159 @@ def test_live_table_marks_cursor_off_when_omitted_at_shipped_budget(db):
     assert unlimited.version == live_id
     assert unlimited.build_off == frozenset({"cursor"})
     assert unlimited.review_off == frozenset()
+
+
+REPO = Path(__file__).resolve().parents[1]
+CANONICAL_SPLIT = (
+    '{"claude":{"build":50,"difficulty":"hard","review":50},'
+    '"codex":{"build":25,"difficulty":"any","review":50},'
+    '"gemini":{"build":25,"difficulty":"easy","review":0}}'
+)
+OTHER = {
+    "claude": {"difficulty": "any", "build": 100, "review": 0},
+    "codex": {"difficulty": "any", "build": 0, "review": 100},
+}
+CANONICAL_OTHER = (
+    '{"claude":{"build":100,"difficulty":"any","review":0},'
+    '"codex":{"build":0,"difficulty":"any","review":100}}'
+)
+TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+
+def _save(db, request_id, value, *, expect, actor="max", now=1000.0):
+    return change(db, SHIPPED, request_id=request_id, actor=actor, action="save", expect=expect, value=value, now=now)
+
+
+def _reset(db, request_id, *, expect, actor="max", now=1000.0):
+    return change(db, SHIPPED, request_id=request_id, actor=actor, action="reset", expect=expect, now=now)
+
+
+def _audit(db):
+    with sqlite3.connect(db) as connection:
+        return connection.execute("SELECT * FROM routing_audit ORDER BY id").fetchall()
+
+
+def _live_at(db):
+    with sqlite3.connect(db) as connection:
+        return live_table(connection, SHIPPED)
+
+
+def test_two_saves_and_a_reset_append_three_applied_rows(tmp_path):
+    db = tmp_path / "orch.db"
+    assert not db.exists()
+    first = _save(db, "req-1", SPLIT, expect=None, actor="max", now=1000.5)
+    second = _save(db, "req-2", OTHER, expect=1, actor="ana", now=2000.0)
+    reset = _reset(db, "req-3", expect=2, actor="max", now=3000.25)
+    assert (first, second, reset) == (
+        Outcome(1, "applied", None, None, 1),
+        Outcome(2, "applied", None, 1, 2),
+        Outcome(3, "applied", None, 2, None),
+    )
+    assert _audit(db) == [
+        (1, 1000.5, "max", "save", "req-1", "applied", None, "defaults", CANONICAL_SPLIT),
+        (2, 2000.0, "ana", "save", "req-2", "applied", None, CANONICAL_SPLIT, CANONICAL_OTHER),
+        (3, 3000.25, "max", "reset", "req-3", "applied", None, CANONICAL_OTHER, "defaults"),
+    ]
+    assert _live_at(db) == defaults_table(SHIPPED)
+
+
+def test_a_change_runs_in_one_immediate_transaction(tmp_path, monkeypatch):
+    db = tmp_path / "orch.db"
+    _save(db, "req-1", SPLIT, expect=None)
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    _save(db, "req-2", OTHER, expect=1)
+    words = [statement.strip().split()[0].upper() for statement in statements]
+    assert statements[0] == "BEGIN IMMEDIATE"
+    assert statements[-1] == "COMMIT"
+    assert words.count("INSERT") == 1
+    assert [w for w in words if w in {"BEGIN", "COMMIT", "ROLLBACK", "END", "SAVEPOINT", "RELEASE"}] == ["BEGIN", "COMMIT"]
+
+
+def test_a_stored_value_is_the_canonical_json_of_the_parsed_override(tmp_path):
+    db = tmp_path / "orch.db"
+    reordered = {h: dict(reversed(SPLIT[h].items())) for h in reversed(SPLIT)}
+    reordered[TOKEN] = {"difficulty": "any"}
+    with_cursor = {**reordered, "cursor": {"difficulty": "easy"}}
+    assert _save(db, "req-1", SPLIT, expect=None).result == "applied"
+    assert _save(db, "req-2", reordered, expect=1).result == "applied"
+    assert _save(db, "req-3", with_cursor, expect=2).result == "applied"
+    rows = _audit(db)
+    assert [row[8] for row in rows] == [
+        CANONICAL_SPLIT,
+        CANONICAL_SPLIT,
+        CANONICAL_SPLIT.replace('"gemini"', '"cursor":{"difficulty":"easy"},"gemini"'),
+    ]
+    assert not any(TOKEN in str(cell) for row in rows for cell in row)
+
+
+@pytest.mark.parametrize("action", ["save", "reset"])
+@pytest.mark.parametrize("expect", [None, 2, True, "1"], ids=["none", "two", "true", "string"])
+def test_a_stale_expect_is_refused_as_changed(tmp_path, action, expect):
+    db = tmp_path / "orch.db"
+    _save(db, "req-1", SPLIT, expect=None)
+    value = {**SPLIT, TOKEN: {"difficulty": "any"}} if action == "save" else None
+    outcome = change(db, SHIPPED, request_id="req-2", actor="max", action=action, expect=expect, value=value, now=2000.0)
+    assert outcome == Outcome(2, "refused", "changed", 1, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
+    rows = _audit(db)
+    assert rows[1] == (2, 2000.0, "max", action, "req-2", "refused", "changed", CANONICAL_SPLIT, "refused")
+    assert not any(TOKEN in str(cell) for row in rows for cell in row)
+
+
+def test_a_90_split_is_refused_and_its_value_is_not_stored(tmp_path):
+    db = tmp_path / "orch.db"
+    _save(db, "req-1", SPLIT, expect=None)
+    ninety = {**SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}, TOKEN: {"difficulty": "any"}}
+    outcome = _save(db, "req-2", ninety, expect=1, now=2000.0)
+    assert outcome == Outcome(2, "refused", "build-total", 1, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
+    rows = _audit(db)
+    assert rows[1] == (2, 2000.0, "max", "save", "req-2", "refused", "build-total", CANONICAL_SPLIT, "refused")
+    assert not any(TOKEN in str(cell) for row in rows for cell in row)
+
+
+def test_a_save_from_the_defaults_is_applied_over_a_malformed_newest_row(tmp_path):
+    db = tmp_path / "orch.db"
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        _insert(connection, request_id="req-1", new=json.dumps(SPLIT))
+        _insert(connection, request_id="req-2", new='{"claude":')
+    outcome = _save(db, "req-3", OTHER, expect=None)
+    assert outcome == Outcome(3, "applied", None, None, 3)
+    assert _audit(db)[2][7:] == ("defaults", CANONICAL_OTHER)
+    assert _live_at(db) == parse_override(OTHER, SHIPPED).table(version=3)
+
+
+def test_a_replayed_request_writes_nothing_and_returns_the_first_outcome(tmp_path):
+    db = tmp_path / "orch.db"
+    applied = _save(db, "req-1", SPLIT, expect=None)
+    refused = _save(db, "req-2", OTHER, expect=None)
+    _save(db, "req-3", OTHER, expect=1)
+    rows = _audit(db)
+    assert (applied, refused) == (Outcome(1, "applied", None, None, 1), Outcome(2, "refused", "changed", 1, 1))
+    assert len(rows) == 3
+    assert _save(db, "req-1", SPLIT, expect=None) == applied
+    assert _save(db, "req-1", OTHER, expect=3) == applied
+    assert _reset(db, "req-1", expect=3) == applied
+    assert _save(db, "req-2", OTHER, expect=None) == refused
+    assert _save(db, "req-2", OTHER, expect=3) == refused
+    assert _audit(db) == rows
+
+
+def test_tracked_routing_yml_is_byte_identical_after_a_save_and_a_reset(tmp_path):
+    db = tmp_path / "orch.db"
+    tracked = REPO / "config" / "routing.yml"
+    before = hashlib.sha256(tracked.read_bytes()).hexdigest()
+    _save(db, "req-1", SPLIT, expect=None)
+    assert hashlib.sha256(tracked.read_bytes()).hexdigest() == before
+    _reset(db, "req-2", expect=1)
+    assert hashlib.sha256(tracked.read_bytes()).hexdigest() == before
+    assert [row[5] for row in _audit(db)] == ["applied", "applied"]
