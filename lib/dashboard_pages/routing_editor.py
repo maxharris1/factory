@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from lib.dashboard_pages.common import _chip, _e, _panel, _span, _when
+from lib.dashboard_static import read_asset
+
+CSS = read_asset("css/routing_editor.css")
 
 TITLE = "Routing shares"
 ROLES = ("build", "review")
