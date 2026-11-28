@@ -73,6 +73,16 @@ Action = Literal["save", "reset"]
 ACTIONS: tuple[Action, ...] = get_args(Action)
 _OTHER_ACTOR = "(other)"
 OBSERVED_WINDOW = 7 * 86400
+OBSERVED_FRESH = 900
+_OBSERVED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routing_live (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    since REAL NOT NULL,
+    computed_at REAL NOT NULL,
+    shares TEXT NOT NULL
+)
+"""
+_OBSERVED_STAMP = "SELECT computed_at FROM routing_live WHERE id = 1"
 
 
 def label(version: Version) -> str:
@@ -370,6 +380,36 @@ def _observed_role(report: list[harness_report.Row]) -> dict:
         "overlap": sum(counts[0] for counts in sums.values()) - tickets,
         "rows": rows,
     }
+
+
+def _observed_stamp(db: Path) -> float | None:
+    uri = f"{db.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)) as connection:
+        try:
+            row = connection.execute(_OBSERVED_STAMP).fetchone()
+        except sqlite3.OperationalError as error:
+            if not str(error).startswith("no such table"):
+                raise
+            return None
+    return None if row is None else epoch.cell(row[0])
+
+
+def refresh_observed(db: Path, *, now: float) -> bool:
+    if not db.is_file():
+        return False
+    stamp = _observed_stamp(db)
+    if stamp is not None and 0 <= now - stamp < OBSERVED_FRESH:
+        return False
+    shares = json.dumps(observed(db, now=now), separators=(",", ":"))
+    with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(_OBSERVED_SCHEMA)
+        connection.execute(
+            "INSERT OR REPLACE INTO routing_live (id, since, computed_at, shares) VALUES (1, ?, ?, ?)",
+            (now - OBSERVED_WINDOW, now, shares),
+        )
+        connection.execute("COMMIT")
+    return True
 
 
 @dataclass(frozen=True)

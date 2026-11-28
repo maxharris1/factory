@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -40,6 +41,7 @@ from lib.routing_settings import (
     observed,
     parse_override,
     recorded_outcome,
+    refresh_observed,
 )
 from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
 
@@ -1014,3 +1016,87 @@ def test_an_empty_window_and_a_build_only_window(tmp_path):
                   "rows": [_row("codex", None, 1, 0, 0), _row("codex", "gpt-5", 2, 1, 0)]},
         "review": IDLE,
     }
+
+
+def _stored(db: Path) -> tuple:
+    with closing(sqlite3.connect(db)) as connection:
+        return connection.execute("SELECT id, since, computed_at, shares FROM routing_live").fetchone()
+
+
+def _store(db: Path, computed_at: object) -> None:
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute(
+            "CREATE TABLE routing_live (id INTEGER PRIMARY KEY CHECK (id = 1), since REAL NOT NULL,"
+            " computed_at REAL NOT NULL, shares TEXT NOT NULL)"
+        )
+        connection.execute("INSERT INTO routing_live VALUES (1, 0, ?, '{}')", (computed_at,))
+        connection.commit()
+
+
+def _traced(monkeypatch) -> list[str]:
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    return statements
+
+
+def _no_report(*args, **kwargs):
+    raise AssertionError("the harness report must not run")
+
+
+def test_the_refresh_reads_jobs_only_through_the_harness_report(tmp_path, monkeypatch):
+    db = Db(tmp_path / "orch.db")
+    _seed_claude_codex_and_gemini(db)
+    captured = harness_report.rows(db.path, since=NOW - WEEK)
+    with closing(sqlite3.connect(db.path)) as connection:
+        connection.execute("DROP TABLE jobs")
+    monkeypatch.setattr(harness_report, "rows", lambda *args, **kwargs: captured)
+    statements = _traced(monkeypatch)
+
+    assert refresh_observed(db.path, now=NOW) is True
+    assert json.loads(_stored(db.path)[3]) == SEEDED
+    assert statements and not any("jobs" in statement for statement in statements)
+
+
+def test_a_fresh_row_returns_after_one_select(tmp_path, monkeypatch):
+    db = Db(tmp_path / "orch.db")
+    assert refresh_observed(db.path, now=NOW - 14 * 60) is True
+    monkeypatch.setattr(harness_report, "rows", _no_report)
+    statements = _traced(monkeypatch)
+
+    assert refresh_observed(db.path, now=NOW) is False
+    assert statements == ["SELECT computed_at FROM routing_live WHERE id = 1"]
+
+
+def test_a_16_minute_old_row_is_recomputed(tmp_path):
+    db = Db(tmp_path / "orch.db")
+    assert refresh_observed(db.path, now=NOW - 16 * 60) is True
+    _seed_claude_codex_and_gemini(db)
+
+    assert refresh_observed(db.path, now=NOW) is True
+    row_id, since, computed_at, shares = _stored(db.path)
+    assert (row_id, since, computed_at, json.loads(shares)) == (1, NOW - WEEK, NOW, SEEDED)
+
+
+@pytest.mark.parametrize(
+    ("computed_at", "written"),
+    [("not a stamp", True), (NOW + 60, True), ("1970-01-08T00:00:40", False)],
+)
+def test_an_unreadable_or_future_stamp_is_due_and_a_datetime_string_is_read(tmp_path, computed_at, written):
+    db = Db(tmp_path / "orch.db")
+    _store(db.path, computed_at)
+
+    assert refresh_observed(db.path, now=NOW) is written
+    assert (_stored(db.path)[2] == NOW) is written
+
+
+def test_a_missing_db_file_is_not_created(tmp_path):
+    missing = tmp_path / "absent.db"
+    assert refresh_observed(missing, now=NOW) is False
+    assert not missing.exists()
