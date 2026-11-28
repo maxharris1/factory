@@ -17,6 +17,7 @@ from lib.pstack_pin import ROOT
 from lib.role_router import load_routing_yml
 from lib.routing_settings import change, ensure_table
 from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard_golden import ROUTING_EDITOR
 from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
 
 SHIPPED_YML = ROOT / "config" / "routing.yml"
@@ -543,3 +544,16 @@ def test_a_375px_page_does_not_scroll_sideways(tmp_path, browser):
     assert browser.eval("document.documentElement.scrollWidth") == 375
     box = browser.eval("(function (b) { return [b.scrollWidth, b.clientWidth]; })(document.querySelector('.re-scroll'))")
     assert box[0] > box[1]
+
+
+def test_the_golden_fixture_has_the_keys_of_a_real_value(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    real = _editor(db, log, yml)
+    fixture = ROUTING_EDITOR["routing_editor"]
+    assert fixture.keys() == real.keys()
+    for row in fixture["rows"]:
+        assert row.keys() == real["rows"][0].keys()
+        for role in ("build", "review"):
+            assert row[role].keys() == real["rows"][0][role].keys()

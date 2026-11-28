@@ -13,7 +13,7 @@ import pytest
 
 from lib.dashboard import RECORDS
 from lib.dashboard_pages import (
-    activity, cockpit, counts, efficiency, evals, lanes, routing, settings, system, tickets,
+    activity, cockpit, counts, efficiency, evals, lanes, routing, routing_editor, settings, system, tickets,
 )
 from lib.dashboard_pages import ticket_detail as td
 from lib.dashboard_pages.common import ticket_address
@@ -36,6 +36,26 @@ VISUAL_QA = {
     "visual_qa": {"run": ["0123456789abcdef", "0123456789abcdef"], "media": [
         {"lane": 1, "path_parts": ["qa-1/01-landing.png"], "scenario": "landing", "result": "verified"},
         {"lane": 1, "path_parts": ["qa-1/walkthrough.webm"], "kind": "video", "result": "failed"}]},
+}
+ROUTING_EDITOR = {
+    "generated_at_epoch": 1_800_000_000.0,
+    "routing_editor": {
+        "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0, "audit": [],
+        "rows": [
+            {"harness": "claude", "difficulty": "hard",
+             "build": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},
+             "review": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None}},
+            {"harness": "codex", "difficulty": "any",
+             "build": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 25, "flag": None},
+             "review": {"model": "gpt-6.2-sol", "listed": True, "on": True, "share": 50, "flag": None}},
+            {"harness": "cursor", "difficulty": "any",
+             "build": {"model": "claude-opus-4-6", "listed": True, "on": False, "share": None, "flag": "unmentioned"},
+             "review": {"model": "gpt-5.4", "listed": True, "on": False, "share": None, "flag": "unmentioned"}},
+            {"harness": "gemini", "difficulty": "easy",
+             "build": {"model": None, "listed": False, "on": False, "share": 25, "flag": "unlisted"},
+             "review": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None}},
+        ],
+    },
 }
 VARIANTS = {"snapshot": _snapshot, "held_more_than_running": _held_more_than_running}
 
@@ -72,10 +92,12 @@ PANELS: dict[str, Callable[[dict], str]] = {
     **{name: panel for section, draw in SECTIONS.items() for name, panel in section_panels(section, draw).items()},
     "ticket_cockpit_html": lambda c: cockpit.ticket_cockpit_html({**c["asking"], "questions": [QUESTION]}),
     "ticket_cockpit_html.visual-qa": lambda c: cockpit.ticket_cockpit_html({**c["asking"], **VISUAL_QA}),
+    "_routing_editor": lambda c: routing_editor._routing_editor(ROUTING_EDITOR),
 }
 
 NET_NEW = (
     "lib/dashboard_pages/counts.py", "lib/dashboard_static/css/counts.css", "lib/dashboard_static/js/counts.js",
+    "lib/dashboard_pages/routing_editor.py", "lib/dashboard_static/css/routing_editor.css",
 )
 COPIED = (*NET_NEW, "config/routing.yml", "lib/role_router.py", "lib/dashboard_pages/cockpit.py")
 
@@ -90,13 +112,15 @@ README = f"""# Dashboard leaf panel goldens
 
 Server-rendered HTML of every leaf panel, one block per fixture variant. The 35 unsuffixed goldens were rendered
 from main {SOURCE}; the `.<kind>` and `.visual-qa` goldens from main {EXTENDED}. Run with this harness and the
-checked-in `config/routing.yml`, both commits render all 52 goldens byte for byte.
+checked-in `config/routing.yml`, both commits render all {len(PANELS)} goldens byte for byte.
 
 Each ticket page section is pinned for every ticket kind whose page shows it: running `{RUNNING}`, shipped
 `{SHIPPED}` (added by `_with_shipped`), stopped `{STOPPED}`, queued `{QUEUED}` and idle `{ASKING}`.
 `<section>.html` holds the first of those kinds that shows the section and `<section>.<kind>.html` each other one.
 `ticket_cockpit_html` renders waiting-max `{ASKING}` with one open question added, and
 `ticket_cockpit_html.visual-qa` the same ticket waiting on a visual QA review.
+`_routing_editor.html` draws this harness's own `ROUTING_EDITOR` fixture, the same under both variants, because
+neither commit's snapshot has a `routing_editor` key.
 
 Regenerate from the checked-out code:
 
@@ -160,7 +184,7 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
 
 
 def test_the_golden_files_are_exactly_the_leaf_panels(rendered: dict[str, str]) -> None:
-    assert len(PANELS) == 52
+    assert len(PANELS) == 53
     assert {path.stem for path in GOLDEN.glob("*.html")} == set(PANELS)
 
 
