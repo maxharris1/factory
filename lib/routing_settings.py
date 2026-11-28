@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
 
+from lib.dashboard_config import is_approver
 from lib.role_router import (
     KNOWN_HARNESSES,
     ROLE_SLOTS,
@@ -65,6 +66,12 @@ _INSERT = (
 )
 Version = int | None
 Action = Literal["save", "reset"]
+ACTIONS: tuple[Action, ...] = get_args(Action)
+_OTHER_ACTOR = "(other)"
+
+
+def label(version: Version) -> str:
+    return "defaults" if version is None else f"v{version}"
 
 
 @dataclass(frozen=True)
@@ -231,6 +238,23 @@ class Outcome:
     error: str | None
     previous: Version
     new: Version
+    actor: str
+
+
+@dataclass(frozen=True)
+class _Decision:
+    actor: str
+    result: Literal["applied", "refused"]
+    error: str | None
+    new: str
+
+    @classmethod
+    def applied(cls, actor: str, new: str) -> _Decision:
+        return cls(actor=actor, result="applied", error=None, new=new)
+
+    @classmethod
+    def refused(cls, actor: str, error: str) -> _Decision:
+        return cls(actor=actor, result="refused", error=error, new="refused")
 
 
 def _version(live: Live) -> Version:
@@ -251,24 +275,35 @@ def _canonical(settings: Mapping[str, HarnessSetting]) -> str:
 
 def _outcome(connection: sqlite3.Connection, request_id: str) -> Outcome | None:
     found = connection.execute(
-        "SELECT id, result, error FROM routing_audit WHERE request_id = ?", (request_id,)
+        "SELECT id, actor, result, error FROM routing_audit WHERE request_id = ?", (request_id,)
     ).fetchone()
     if found is None:
         return None
-    row, result, error = found
-    return Outcome(row, result, error, _version(_live(connection, row - 1)), _version(_live(connection, row)))
+    row, actor, result, error = found
+    return Outcome(row, result, error, _version(_live(connection, row - 1)), _version(_live(connection, row)), actor)
 
 
-def _decide(live: Live, config: RoutingConfig, action: Action, expect: Version, value: object) -> tuple[str | None, str]:
+def _decide(
+    live: Live,
+    config: RoutingConfig,
+    *,
+    actor: str,
+    approver: str,
+    action: Action,
+    expect: Version,
+    value: object,
+) -> _Decision:
+    if not is_approver(actor, approver):
+        return _Decision.refused(_OTHER_ACTOR, "not-approver")
     version = _version(live)
     if type(expect) is not type(version) or expect != version:
-        return "changed", "refused"
+        return _Decision.refused(approver, "changed")
     if action == "reset":
-        return None, "defaults"
+        return _Decision.applied(approver, "defaults")
     try:
-        return None, _canonical(parse_override(value, config).settings)
+        return _Decision.applied(approver, _canonical(parse_override(value, config).settings))
     except OverrideRefused as refused:
-        return refused.reason, "refused"
+        return _Decision.refused(approver, refused.reason)
 
 
 def change(
@@ -277,6 +312,7 @@ def change(
     *,
     request_id: str,
     actor: str,
+    approver: str,
     action: Action,
     expect: Version,
     value: object = None,
@@ -288,10 +324,20 @@ def change(
         outcome = _outcome(connection, request_id)
         if outcome is None:
             live = _live(connection)
-            error, new = _decide(live, config, action, expect, value)
+            decision = _decide(
+                live,
+                config,
+                actor=actor,
+                approver=approver,
+                action=action,
+                expect=expect,
+                value=value,
+            )
             previous = "defaults" if live is None else _canonical(live[1])
-            result = "applied" if error is None else "refused"
-            connection.execute(_INSERT, (now, actor, action, request_id, result, error, previous, new))
+            connection.execute(
+                _INSERT,
+                (now, decision.actor, action, request_id, decision.result, decision.error, previous, decision.new),
+            )
             outcome = _outcome(connection, request_id)
         connection.execute("COMMIT")
         return outcome
