@@ -345,6 +345,38 @@ NOTES = (
 )
 NOTES_HTML = '<ul class="re-notes">' + "".join(f"<li>{note}</li>" for note in NOTES) + "</ul>"
 SUB_HTML = '<h3 class="re-sub">Recent changes</h3>'
+LIVE_HEAD = "<thead><tr>" + "".join(
+    f"<th>{name}</th>" for name in ("harness", "target", "model", "tickets", "risk-high", "plan-first")
+) + "</tr></thead>"
+WINDOW_HTML = '<span>window 7d 0h</span><span class="when">computed 1m 00s ago</span>'
+
+
+def _live_source(tone, window=""):
+    return f'<p class="re-source"><span class="chip {tone}">live distribution</span>{window}</p>'
+
+
+def _no_data(tone, sentence, window=""):
+    return f'<div class="re-live">{_live_source(tone, window)}<p class="empty">no data: {sentence}</p></div>'
+
+
+def _live_role(role, counts):
+    cells = (
+        '<td colspan="3">no data: no ticket ran in the window</td>' if counts is None
+        else "".join(f"<td>{count}</td>" for count in counts)
+    )
+    head = f'<th scope="rowgroup" colspan="3">{role}</th>'
+    return f'<tbody data-role="{role}"><tr class="re-role">{head}{cells}</tr></tbody>'
+
+
+def _live_block(build, review):
+    return (
+        f'<div class="re-live">{_live_source("ok", WINDOW_HTML)}'
+        f'<div class="re-live-scroll"><table class="re-live-table">{LIVE_HEAD}'
+        f'{_live_role("build", build)}{_live_role("review", review)}</table></div></div>'
+    )
+
+
+MISSING_BLOCK = _no_data("muted", "the live numbers have not been computed yet")
 NO_CHANGES_HTML = SUB_HTML + '<p class="empty">No change has been saved or refused yet</p></section>'
 SAVED_SOURCE = (
     '<p class="re-source"><span class="chip ok">saved version {version}</span>'
@@ -403,6 +435,7 @@ def test_the_panel_draws_the_tracked_defaults(tmp_path):
         + _total("build", 25, rest=True)
         + _total("review", 25, rest=True)
         + "<td></td></tr></tfoot></table></div>"
+        + MISSING_BLOCK
         + NOTES_HTML
         + NO_CHANGES_HTML
     )
@@ -522,7 +555,7 @@ def test_a_missing_or_invalid_routing_yml_shows_that_state(tmp_path, content, se
         path.write_text(content, encoding="utf-8")
     html = _drawn(db, log, path)
     assert (
-        SAVED_SOURCE.format(version=saved.row) + f'<p class="empty">{sentence}</p>' + NOTES_HTML
+        SAVED_SOURCE.format(version=saved.row) + f'<p class="empty">{sentence}</p>' + MISSING_BLOCK + NOTES_HTML
         + SUB_HTML + '<ul class="feed">'
         + _change_html(saved.row, "max", "save", "applied", f"defaults → {OVERRIDE_LINE}", "5m 00s ago")
         + "</ul></section>"
@@ -537,7 +570,7 @@ def test_the_table_sits_alone_in_its_scroll_box(tmp_path):
     inside, after = html.split('<div class="re-scroll">')[1].split("</div>", 1)
     assert inside.startswith('<table class="re-table">') and inside.endswith("</table>")
     assert inside.count("<table") == 1
-    assert after.startswith('<ul class="re-notes">')
+    assert after.startswith(MISSING_BLOCK + '<ul class="re-notes">')
 
 
 def _rules(css):
@@ -787,6 +820,72 @@ def test_an_idle_role_is_ok_with_zero_tickets(tmp_path):
     assert live["roles"]["review"] == IDLE
 
 
+BOTH_ROLES = {
+    "build": {"tickets": 3, "risk_high": 1, "plan_first": 2, "overlap": 0, "rows": [
+        {"harness": "codex", "model": "gpt-5", "tickets": 2, "risk_high": 1, "plan_first": 1},
+        {"harness": "claude", "model": "claude-opus", "tickets": 1, "risk_high": 0, "plan_first": 1}]},
+    "review": {"tickets": 2, "risk_high": 1, "plan_first": 1, "overlap": 0, "rows": [
+        {"harness": "claude", "model": "claude-opus", "tickets": 2, "risk_high": 1, "plan_first": 1}]},
+}
+EMPTY_WINDOW = {"build": IDLE, "review": IDLE}
+ONE_MINUTE = {"since": NOW - 60 - WEEK, "computed_at": NOW - 60}
+STALE = {"since": NOW - 3601 - WEEK, "computed_at": NOW - 3601}
+NO_DATA_CASES = {
+    "empty_window": {"shares": EMPTY_WINDOW, **ONE_MINUTE},
+    "one_role": {"shares": BUILD_ONLY, **ONE_MINUTE},
+    "missing": None,
+    "invalid": {"shares": "not json"},
+    "stale": STALE,
+}
+
+
+def _live_drawn(tmp_path, stored) -> str:
+    db, log = seeded(tmp_path)
+    if stored is not None:
+        _store_live(db, **stored)
+    html = _drawn(db, log)
+    return html[html.index('<div class="re-live">'):html.index('<ul class="re-notes">')]
+
+
+def test_the_live_block_states_the_window_the_age_and_each_role_total(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    html = _drawn(db, log)
+    assert "</tfoot></table></div>" + _live_block((3, 1, 2), (2, 1, 1)) + '<ul class="re-notes">' in html
+
+
+def test_a_one_role_window_says_no_ticket_ran_for_the_idle_role(tmp_path):
+    assert _live_drawn(tmp_path, NO_DATA_CASES["one_role"]) == _live_block((2, 1, 0), None)
+
+
+def test_an_empty_window_says_no_ticket_ran_for_both_roles(tmp_path):
+    assert _live_drawn(tmp_path, NO_DATA_CASES["empty_window"]) == _live_block(None, None)
+
+
+@pytest.mark.parametrize(
+    ("case", "block"),
+    [
+        ("missing", MISSING_BLOCK),
+        ("invalid", _no_data("warn", "the stored live numbers could not be read")),
+        ("stale", _no_data(
+            "warn", "the live numbers are stale",
+            '<span>window 7d 0h</span><span class="when">computed 1h 00m ago</span>',
+        )),
+    ],
+)
+def test_a_missing_invalid_or_stale_live_row_draws_no_table(tmp_path, case, block):
+    drawn = _live_drawn(tmp_path, NO_DATA_CASES[case])
+    assert drawn == block
+    assert "re-live-table" not in drawn
+
+
+@pytest.mark.parametrize("case", NO_DATA_CASES)
+def test_no_live_case_prints_a_zero_percent(tmp_path, case):
+    drawn = _live_drawn(tmp_path, NO_DATA_CASES[case])
+    assert drawn.startswith('<div class="re-live">')
+    assert ">0%<" not in drawn
+
+
 BOTH = ["server", pytest.param("script", marks=needs_node)]
 POLLED_AT = NOW + 3
 
@@ -849,9 +948,21 @@ def _hostile(tmp_path):
     return _snapshot(db, log, _yml(tmp_path))
 
 
+def _live(stored):
+    def build(tmp_path):
+        db, log = seeded(tmp_path)
+        if stored is not None:
+            _store_live(db, **stored)
+        return _snapshot(db, log)
+    return build
+
+
 CASES = {
     "defaults": _defaults, "saved": _saved, "flagged": _flagged, "missing": _missing,
     "invalid": _invalid, "changes": _changes, "hostile": _hostile,
+    "live": _live({"shares": BOTH_ROLES, **ONE_MINUTE}), "one_role": _live(NO_DATA_CASES["one_role"]),
+    "empty_window": _live(NO_DATA_CASES["empty_window"]), "live_invalid": _live(NO_DATA_CASES["invalid"]),
+    "live_stale": _live(NO_DATA_CASES["stale"]),
 }
 
 
@@ -900,3 +1011,27 @@ def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_pat
     for html in (before, after):
         assert '<table class="re-table">' in html
         assert not re.search(r"<(form|button|input|select|textarea)\b", html)
+
+
+@needs_node
+def test_the_compute_age_counts_up_in_the_script(tmp_path):
+    snapshot = CASES["live"](tmp_path / "db")
+    assert '<span class="when">computed 1m 03s ago</span>' in _panel(tmp_path, snapshot, "server")
+    later = _run_page(tmp_path, snapshot, "health", ["routing-editor"], actions=[["advance", 5]])
+    assert '<span class="when">computed 1m 08s ago</span>' in later["html"]["routing-editor"]
+
+
+@needs_node
+def test_a_poll_redraws_a_missing_live_row_as_the_live_block(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    first = _snapshot(db, log)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    second = _snapshot(db, log, at=POLLED_AT + 5)
+    actions = [["grab", "routing-editor"], ["poll", second], ["grab", "routing-editor"]]
+    out = run_harness(tmp_path, _grab_harness(), page_script(first.get("statechart")), first, "health",
+                      ["routing-editor"], actions)
+    before, after = (step["grab"] for step in out["steps"] if "grab" in step)
+    assert before == _panel(tmp_path, first, "server")
+    assert after == _panel(tmp_path, second, "server") != before
+    assert MISSING_BLOCK in before and MISSING_BLOCK not in after
+    assert '<table class="re-live-table">' in after
