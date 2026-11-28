@@ -589,7 +589,9 @@ def test_routing_audit_stores_at_as_a_number_and_reads_the_same_as_a_datetime_st
         "codex": {"difficulty": "any", "build": 25, "review": 50},
         "gemini": {"difficulty": "easy", "build": 25, "review": 0},
     }
-    first = change(db, config, request_id="req-1", actor="max", action="save", expect=None, value=value, now=STAMP_EPOCH)
+    first = change(
+        db, config, request_id="req-1", actor="max", approver="max", action="save", expect=None, value=value, now=STAMP_EPOCH
+    )
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT typeof(at), at FROM routing_audit").fetchall() == [("real", STAMP_EPOCH)]
         table = live_table(connection, config)
@@ -597,9 +599,11 @@ def test_routing_audit_stores_at_as_a_number_and_reads_the_same_as_a_datetime_st
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT at FROM routing_audit").fetchall() == [(STAMP,)]
         assert live_table(connection, config) == table
-    assert change(db, config, request_id="req-1", actor="max", action="reset", expect=1, now=STAMP_EPOCH) == first
+    assert change(db, config, request_id="req-1", actor="max", approver="max", action="reset", expect=1, now=STAMP_EPOCH) == first
     value["claude"]["build"], value["codex"]["build"] = 25, 50
-    after = change(db, config, request_id="req-2", actor="max", action="save", expect=1, value=value, now=STAMP_EPOCH + 60)
+    after = change(
+        db, config, request_id="req-2", actor="max", approver="max", action="save", expect=1, value=value, now=STAMP_EPOCH + 60
+    )
     assert (after.result, after.error, after.previous, after.new) == ("applied", None, 1, after.row)
     with sqlite3.connect(db) as connection:
         rows = connection.execute("SELECT id, action, typeof(at), at, previous, new FROM routing_audit ORDER BY id").fetchall()

@@ -113,7 +113,19 @@ class DashboardConfig:
 
 
 def is_bot_login(login: str) -> bool:
-    return login.endswith("[bot]") or login.casefold() in BOT_LOGINS
+    folded = login.casefold()
+    return folded.endswith("[bot]") or folded in BOT_LOGINS
+
+
+def is_approver(login: str, approver: str) -> bool:
+    return (
+        isinstance(login, str)
+        and isinstance(approver, str)
+        and GITHUB_LOGIN.fullmatch(approver) is not None
+        and GITHUB_LOGIN.fullmatch(login) is not None
+        and not is_bot_login(login)
+        and login.casefold() == approver.casefold()
+    )
 
 
 def in_range(value: object) -> bool:

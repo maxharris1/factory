@@ -85,7 +85,7 @@ from lib import (
     self_deploy,
 )
 from lib.config_overlay import overlay_path, read_overlay
-from lib.dashboard_config import SettingsConfig, is_bot_login
+from lib.dashboard_config import SettingsConfig, is_approver
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
@@ -601,7 +601,7 @@ class Held:
 
 
 def approve(request: SettingsRequest | AccountRequest | PairRequest, approver: str) -> None:
-    if request.actor.casefold() != approver.casefold() or is_bot_login(request.actor):
+    if not is_approver(request.actor, approver):
         raise Refused("not-approver")
 
 

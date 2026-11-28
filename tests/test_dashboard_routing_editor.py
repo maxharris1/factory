@@ -50,12 +50,22 @@ def _config(path: Path):
 
 def _save(db, yml, request_id, value, *, expect, actor="max", now=NOW - 300):
     return change(
-        db, _config(yml), request_id=request_id, actor=actor, action="save", expect=expect, value=value, now=now
+        db,
+        _config(yml),
+        request_id=request_id,
+        actor=actor,
+        approver=actor,
+        action="save",
+        expect=expect,
+        value=value,
+        now=now,
     )
 
 
 def _reset(db, yml, request_id, *, expect, actor="max", now=NOW - 100):
-    return change(db, _config(yml), request_id=request_id, actor=actor, action="reset", expect=expect, now=now)
+    return change(
+        db, _config(yml), request_id=request_id, actor=actor, approver=actor, action="reset", expect=expect, now=now
+    )
 
 
 def _editor(db, log, yml=None) -> dict:

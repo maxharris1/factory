@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
+from typing import get_args
 
 import pytest
 
@@ -20,9 +21,11 @@ from lib.role_router import (
     defaults_table,
 )
 from lib.routing_settings import (
+    ACTIONS,
     DIFFICULTIES,
     REASONS,
     ROLES,
+    Action,
     HarnessRow,
     HarnessSetting,
     Outcome,
@@ -31,6 +34,7 @@ from lib.routing_settings import (
     change,
     editable_harnesses,
     ensure_table,
+    label,
     live_table,
     parse_override,
 )
@@ -608,12 +612,31 @@ CANONICAL_OTHER = (
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
-def _save(db, request_id, value, *, expect, actor="max", now=1000.0):
-    return change(db, SHIPPED, request_id=request_id, actor=actor, action="save", expect=expect, value=value, now=now)
+def _save(db, request_id, value, *, expect, actor="max", approver="max", now=1000.0):
+    return change(
+        db,
+        SHIPPED,
+        request_id=request_id,
+        actor=actor,
+        approver=approver,
+        action="save",
+        expect=expect,
+        value=value,
+        now=now,
+    )
 
 
-def _reset(db, request_id, *, expect, actor="max", now=1000.0):
-    return change(db, SHIPPED, request_id=request_id, actor=actor, action="reset", expect=expect, now=now)
+def _reset(db, request_id, *, expect, actor="max", approver="max", now=1000.0):
+    return change(
+        db,
+        SHIPPED,
+        request_id=request_id,
+        actor=actor,
+        approver=approver,
+        action="reset",
+        expect=expect,
+        now=now,
+    )
 
 
 def _audit(db):
@@ -630,16 +653,16 @@ def test_two_saves_and_a_reset_append_three_applied_rows(tmp_path):
     db = tmp_path / "orch.db"
     assert not db.exists()
     first = _save(db, "req-1", SPLIT, expect=None, actor="max", now=1000.5)
-    second = _save(db, "req-2", OTHER, expect=1, actor="ana", now=2000.0)
+    second = _save(db, "req-2", OTHER, expect=1, actor="Max", now=2000.0)
     reset = _reset(db, "req-3", expect=2, actor="max", now=3000.25)
     assert (first, second, reset) == (
-        Outcome(1, "applied", None, None, 1),
-        Outcome(2, "applied", None, 1, 2),
-        Outcome(3, "applied", None, 2, None),
+        Outcome(1, "applied", None, None, 1, "max"),
+        Outcome(2, "applied", None, 1, 2, "max"),
+        Outcome(3, "applied", None, 2, None, "max"),
     )
     assert _audit(db) == [
         (1, 1000.5, "max", "save", "req-1", "applied", None, "defaults", CANONICAL_SPLIT),
-        (2, 2000.0, "ana", "save", "req-2", "applied", None, CANONICAL_SPLIT, CANONICAL_OTHER),
+        (2, 2000.0, "max", "save", "req-2", "applied", None, CANONICAL_SPLIT, CANONICAL_OTHER),
         (3, 3000.25, "max", "reset", "req-3", "applied", None, CANONICAL_OTHER, "defaults"),
     ]
     assert _live_at(db) == defaults_table(SHIPPED)
@@ -688,8 +711,18 @@ def test_a_stale_expect_is_refused_as_changed(tmp_path, action, expect):
     db = tmp_path / "orch.db"
     _save(db, "req-1", SPLIT, expect=None)
     value = {**SPLIT, TOKEN: {"difficulty": "any"}} if action == "save" else None
-    outcome = change(db, SHIPPED, request_id="req-2", actor="max", action=action, expect=expect, value=value, now=2000.0)
-    assert outcome == Outcome(2, "refused", "changed", 1, 1)
+    outcome = change(
+        db,
+        SHIPPED,
+        request_id="req-2",
+        actor="max",
+        approver="max",
+        action=action,
+        expect=expect,
+        value=value,
+        now=2000.0,
+    )
+    assert outcome == Outcome(2, "refused", "changed", 1, 1, "max")
     assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     rows = _audit(db)
     assert rows[1] == (2, 2000.0, "max", action, "req-2", "refused", "changed", CANONICAL_SPLIT, "refused")
@@ -701,7 +734,7 @@ def test_a_90_split_is_refused_and_its_value_is_not_stored(tmp_path):
     _save(db, "req-1", SPLIT, expect=None)
     ninety = {**SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}, TOKEN: {"difficulty": "any"}}
     outcome = _save(db, "req-2", ninety, expect=1, now=2000.0)
-    assert outcome == Outcome(2, "refused", "build-total", 1, 1)
+    assert outcome == Outcome(2, "refused", "build-total", 1, 1, "max")
     assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     rows = _audit(db)
     assert rows[1] == (2, 2000.0, "max", "save", "req-2", "refused", "build-total", CANONICAL_SPLIT, "refused")
@@ -715,7 +748,7 @@ def test_a_save_from_the_defaults_is_applied_over_a_malformed_newest_row(tmp_pat
         _insert(connection, request_id="req-1", new=json.dumps(SPLIT))
         _insert(connection, request_id="req-2", new='{"claude":')
     outcome = _save(db, "req-3", OTHER, expect=None)
-    assert outcome == Outcome(3, "applied", None, None, 3)
+    assert outcome == Outcome(3, "applied", None, None, 3, "max")
     assert _audit(db)[2][7:] == ("defaults", CANONICAL_OTHER)
     assert _live_at(db) == parse_override(OTHER, SHIPPED).table(version=3)
 
@@ -726,7 +759,10 @@ def test_a_replayed_request_writes_nothing_and_returns_the_first_outcome(tmp_pat
     refused = _save(db, "req-2", OTHER, expect=None)
     _save(db, "req-3", OTHER, expect=1)
     rows = _audit(db)
-    assert (applied, refused) == (Outcome(1, "applied", None, None, 1), Outcome(2, "refused", "changed", 1, 1))
+    assert (applied, refused) == (
+        Outcome(1, "applied", None, None, 1, "max"),
+        Outcome(2, "refused", "changed", 1, 1, "max"),
+    )
     assert len(rows) == 3
     assert _save(db, "req-1", SPLIT, expect=None) == applied
     assert _save(db, "req-1", OTHER, expect=3) == applied
@@ -745,3 +781,117 @@ def test_tracked_routing_yml_is_byte_identical_after_a_save_and_a_reset(tmp_path
     _reset(db, "req-2", expect=1)
     assert hashlib.sha256(tracked.read_bytes()).hexdigest() == before
     assert [row[5] for row in _audit(db)] == ["applied", "applied"]
+
+
+UNAPPROVED = [
+    ("other-login", "someone-else", "max"),
+    ("claude-bot", "claude-bot", "max"),
+    ("grok", "grok", "max"),
+    ("bot-suffix", "max[bot]", "max"),
+    ("upper-bot-suffix", "max[BOT]", "max"),
+    ("bot-approver", "claude-bot", "claude-bot"),
+]
+
+
+@pytest.mark.parametrize("action", ["save", "reset"])
+@pytest.mark.parametrize(
+    ("actor", "approver"),
+    [(actor, approver) for _, actor, approver in UNAPPROVED],
+    ids=[name for name, _, _ in UNAPPROVED],
+)
+def test_a_change_by_anyone_but_the_approver_is_refused(tmp_path, action, actor, approver):
+    db = tmp_path / "orch.db"
+    _save(db, "req-1", SPLIT, expect=None)
+    outcome = change(
+        db,
+        SHIPPED,
+        request_id="req-2",
+        actor=actor,
+        approver=approver,
+        action=action,
+        expect=1,
+        value=OTHER if action == "save" else None,
+        now=2000.0,
+    )
+    assert outcome == Outcome(2, "refused", "not-approver", 1, 1, "(other)")
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
+    assert _audit(db)[1] == (
+        2,
+        2000.0,
+        "(other)",
+        action,
+        "req-2",
+        "refused",
+        "not-approver",
+        CANONICAL_SPLIT,
+        "refused",
+    )
+
+
+def test_change_requires_approver_as_a_keyword_argument(tmp_path):
+    db = tmp_path / "orch.db"
+    with pytest.raises(TypeError):
+        change(db, SHIPPED, request_id="req-1", actor="max", action="reset", expect=None, now=1000.0)
+
+
+def test_not_approver_precedes_stale_expect_and_invalid_value(tmp_path):
+    db = tmp_path / "orch.db"
+    _save(db, "req-1", SPLIT, expect=None)
+    ninety = {**SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}}
+    first = _save(db, "req-2", ninety, expect=None, actor="someone-else", now=2000.0)
+    second = _save(db, "req-3", _ExplodingItems(SPLIT), expect=None, actor="claude-bot", now=3000.0)
+    assert first == Outcome(2, "refused", "not-approver", 1, 1, "(other)")
+    assert second == Outcome(3, "refused", "not-approver", 1, 1, "(other)")
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
+    assert _audit(db)[1:] == [
+        (2, 2000.0, "(other)", "save", "req-2", "refused", "not-approver", CANONICAL_SPLIT, "refused"),
+        (3, 3000.0, "(other)", "save", "req-3", "refused", "not-approver", CANONICAL_SPLIT, "refused"),
+    ]
+
+
+def test_replayed_request_returns_stored_outcome_for_any_actor(tmp_path):
+    db = tmp_path / "orch.db"
+    applied = _save(db, "req-1", SPLIT, expect=None)
+    refused = _save(db, "req-2", OTHER, expect=1, actor="someone-else", now=2000.0)
+    assert applied == Outcome(1, "applied", None, None, 1, "max")
+    assert refused == Outcome(2, "refused", "not-approver", 1, 1, "(other)")
+    rows = _audit(db)
+    assert len(rows) == 2
+    assert _save(db, "req-2", OTHER, expect=1, actor="max", now=3000.0) == refused
+    assert _save(db, "req-1", OTHER, expect=1, actor="someone-else", now=4000.0) == applied
+    assert _reset(db, "req-1", expect=1, actor="claude-bot", now=5000.0) == applied
+    assert _audit(db) == rows
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
+
+
+def test_unapproved_call_never_leaks_tokens_into_routing_audit(tmp_path):
+    db = tmp_path / "orch.db"
+    _save(db, "req-1", SPLIT, expect=None)
+    token_plain = TOKEN.replace("_", "")[:39]
+    secrets = (TOKEN, token_plain)
+    index = 2
+    for secret in secrets:
+        values = (
+            {secret: {"difficulty": "any", "build": 100}},
+            _with("claude", difficulty="hard", build=50, review=50, **{secret: 1}),
+            _with("claude", difficulty=secret, build=50, review=50),
+            _with("claude", difficulty="hard", build=secret, review=50),
+        )
+        for value in values:
+            outcome = _save(db, f"req-{index}", value, expect=1, actor=secret, now=1000.0 + index)
+            assert (outcome.actor, outcome.result, outcome.error) == ("(other)", "refused", "not-approver")
+            index += 1
+        outcome = _reset(db, f"req-{index}", expect=1, actor=secret, now=1000.0 + index)
+        assert (outcome.actor, outcome.result, outcome.error) == ("(other)", "refused", "not-approver")
+        index += 1
+    rows = _audit(db)
+    assert len(rows) == index - 1
+    assert not any(secret in str(cell) for row in rows for cell in row for secret in secrets)
+
+
+def test_actions_and_version_label():
+    assert ACTIONS == ("save", "reset")
+    assert ACTIONS == get_args(Action)
+    assert label(None) == "defaults"
+    assert label(1) == "v1"
+    assert label(42) == "v42"
