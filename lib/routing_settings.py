@@ -180,7 +180,7 @@ def _parse(value: object, config: RoutingConfig) -> Override:
     settings = _parse_shape(value)
     seats = _seats(config)
     on = _on(settings)
-    if any(not on[role] <= seats[role] for role in ROLES):
+    if any(h not in KNOWN_HARNESSES for h in settings) or any(not on[role] <= seats[role] for role in ROLES):
         raise OverrideRefused("unknown-harness")
     pools = [(role, central_pool(config, slot)) for role in ROLES for slot in _ROLE_POOLS[role]]
     if any(pool and {c.harness for c in pool}.isdisjoint(on[role]) for role, pool in pools):
@@ -392,6 +392,16 @@ def _outcome(connection: sqlite3.Connection, request_id: str) -> Outcome | None:
         return None
     row, actor, result, error = found
     return Outcome(row, result, error, _version(_live(connection, row - 1)), _version(_live(connection, row)), actor)
+
+
+def recorded_outcome(db: Path, request_id: str) -> Outcome | None:
+    uri = f"{db.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)) as connection:
+        connection.execute("BEGIN")
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_audit'"
+        ).fetchone()
+        return _outcome(connection, request_id) if exists else None
 
 
 def _decide(

@@ -37,6 +37,7 @@ from lib.routing_settings import (
     label,
     live_table,
     parse_override,
+    recorded_outcome,
 )
 
 SHIPPED = central_routing()
@@ -192,6 +193,8 @@ REFUSALS = [
     ("bad-share", _with("claude", difficulty="hard", build=101, review=50)),
     ("bad-share", _with("claude", difficulty="hard", build=-1, review=50)),
     ("unknown-harness", {**SPLIT, "grok": {"difficulty": "any", "build": 0}}),
+    ("unknown-harness", {**SPLIT, "unknown-harness": {"difficulty": "any"}}),
+    ("unknown-harness", {**SPLIT, "grok": {"difficulty": "easy"}}),
     ("build-total", _with("claude", difficulty="hard", build=40, review=50)),
     ("build-total", _with("claude", difficulty="hard", build=60, review=50)),
     ("review-total", _with("claude", difficulty="hard", build=50, review=40)),
@@ -217,9 +220,9 @@ def test_a_review_share_for_cursor_is_refused_when_unlimited():
 
 
 def test_a_block_with_no_role_key_is_accepted_for_an_unlisted_harness():
-    override = parse_override({**SPLIT, "grok": {"difficulty": "easy"}}, SHIPPED)
-    assert override.settings["grok"] == HarnessSetting("easy", None, None)
-    assert "grok" not in override.build_off | override.review_off
+    override = parse_override({**SPLIT, "cursor": {"difficulty": "easy"}}, replace(SHIPPED, budget="small"))
+    assert override.settings["cursor"] == HarnessSetting("easy", None, None)
+    assert "cursor" not in override.build_off | override.review_off
 
 
 NEIGHBOURS = [
@@ -691,16 +694,18 @@ def test_a_change_runs_in_one_immediate_transaction(tmp_path, monkeypatch):
 def test_a_stored_value_is_the_canonical_json_of_the_parsed_override(tmp_path):
     db = tmp_path / "orch.db"
     reordered = {h: dict(reversed(SPLIT[h].items())) for h in reversed(SPLIT)}
-    reordered[TOKEN] = {"difficulty": "any"}
     with_cursor = {**reordered, "cursor": {"difficulty": "easy"}}
     assert _save(db, "req-1", SPLIT, expect=None).result == "applied"
     assert _save(db, "req-2", reordered, expect=1).result == "applied"
     assert _save(db, "req-3", with_cursor, expect=2).result == "applied"
+    refused = _save(db, "req-4", {**reordered, TOKEN: {"difficulty": "any"}}, expect=3)
+    assert refused == Outcome(4, "refused", "unknown-harness", 3, 3, "max")
     rows = _audit(db)
     assert [row[8] for row in rows] == [
         CANONICAL_SPLIT,
         CANONICAL_SPLIT,
         CANONICAL_SPLIT.replace('"gemini"', '"cursor":{"difficulty":"easy"},"gemini"'),
+        "refused",
     ]
     assert not any(TOKEN in str(cell) for row in rows for cell in row)
 
@@ -732,12 +737,15 @@ def test_a_stale_expect_is_refused_as_changed(tmp_path, action, expect):
 def test_a_90_split_is_refused_and_its_value_is_not_stored(tmp_path):
     db = tmp_path / "orch.db"
     _save(db, "req-1", SPLIT, expect=None)
-    ninety = {**SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}, TOKEN: {"difficulty": "any"}}
+    ninety = {**SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}}
     outcome = _save(db, "req-2", ninety, expect=1, now=2000.0)
     assert outcome == Outcome(2, "refused", "build-total", 1, 1, "max")
+    unknown = _save(db, "req-3", {**SPLIT, TOKEN: {"difficulty": "any"}}, expect=1, now=3000.0)
+    assert unknown == Outcome(3, "refused", "unknown-harness", 1, 1, "max")
     assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     rows = _audit(db)
     assert rows[1] == (2, 2000.0, "max", "save", "req-2", "refused", "build-total", CANONICAL_SPLIT, "refused")
+    assert rows[2] == (3, 3000.0, "max", "save", "req-3", "refused", "unknown-harness", CANONICAL_SPLIT, "refused")
     assert not any(TOKEN in str(cell) for row in rows for cell in row)
 
 
@@ -895,3 +903,40 @@ def test_actions_and_version_label():
     assert label(None) == "defaults"
     assert label(1) == "v1"
     assert label(42) == "v42"
+
+
+def test_recorded_outcome_reads_empty_db_without_creating_table(tmp_path):
+    db = tmp_path / "orch.db"
+    sqlite3.connect(db).close()
+    assert recorded_outcome(db, "req-1") is None
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT name FROM sqlite_master").fetchall() == []
+
+
+def test_recorded_outcome_returns_stored_outcomes_even_after_later_rows(tmp_path):
+    db = tmp_path / "orch.db"
+    applied = _save(db, "req-1", SPLIT, expect=None)
+    refused_actor = _save(db, "req-2", OTHER, expect=1, actor="someone-else", now=2000.0)
+    refused_split = _save(
+        db,
+        "req-3",
+        {**SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}},
+        expect=1,
+        now=3000.0,
+    )
+    reset = _reset(db, "req-4", expect=1, now=4000.0)
+    later = _save(db, "req-5", OTHER, expect=None, now=5000.0)
+
+    assert recorded_outcome(db, "req-1") == applied
+    assert recorded_outcome(db, "req-2") == refused_actor
+    assert recorded_outcome(db, "req-3") == refused_split
+    assert recorded_outcome(db, "req-4") == reset
+    assert recorded_outcome(db, "req-5") == later
+    assert recorded_outcome(db, "req-missing") is None
+
+
+def test_recorded_outcome_raises_on_missing_db_without_creating_file(tmp_path):
+    missing = tmp_path / "absent.db"
+    with pytest.raises(sqlite3.OperationalError):
+        recorded_outcome(missing, "req-1")
+    assert not missing.exists()
