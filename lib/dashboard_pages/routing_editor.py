@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when, duration
+from lib.dashboard_pages.settings import READ_ONLY
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/routing_editor.css")
@@ -59,7 +60,7 @@ SCRIPT = read_asset("js/routing_editor.js").replace("__ROUTING_EDITOR__", json.d
     {
         "TITLE": TITLE, "ROLES": ROLES, "DIFFICULTY": DIFFICULTY, "SEATS": SEATS, "FLAGS": FLAGS, "STATES": STATES,
         "NO_MODEL": NO_MODEL, "LIST_ORDER": LIST_ORDER, "REST": REST, "NOTES": NOTES, "SUB": SUB,
-        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS, "LIVE": LIVE,
+        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS, "READ_ONLY": READ_ONLY, "LIVE": LIVE,
     },
     separators=(",", ":"),
 ))
