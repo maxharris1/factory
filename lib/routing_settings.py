@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
 
@@ -53,7 +55,16 @@ CREATE TABLE IF NOT EXISTS routing_audit (
     CHECK ((result = 'refused') = (new = 'refused'))
 )
 """
-_LIVE_QUERY = "SELECT id, action, new FROM routing_audit WHERE result = 'applied' ORDER BY id DESC LIMIT 1"
+_LIVE_QUERY = (
+    "SELECT id, action, new FROM routing_audit WHERE result = 'applied'"
+    " AND (:through IS NULL OR id <= :through) ORDER BY id DESC LIMIT 1"
+)
+_INSERT = (
+    "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+Version = int | None
+Action = Literal["save", "reset"]
 
 
 @dataclass(frozen=True)
@@ -179,8 +190,11 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(_SCHEMA)
 
 
-def _live(connection: sqlite3.Connection) -> tuple[int, Mapping[str, HarnessSetting]] | None:
-    row = connection.execute(_LIVE_QUERY).fetchone()
+Live = tuple[int, Mapping[str, HarnessSetting]] | None
+
+
+def _live(connection: sqlite3.Connection, through: int | None = None) -> Live:
+    row = connection.execute(_LIVE_QUERY, {"through": through}).fetchone()
     if row is None:
         return None
     row_id, action, raw = row
@@ -208,3 +222,76 @@ def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTa
         build_off=seats["build"] - on["build"],
         review_off=seats["review"] - on["review"],
     ).table(version=version)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    row: int
+    result: Literal["applied", "refused"]
+    error: str | None
+    previous: Version
+    new: Version
+
+
+def _version(live: Live) -> Version:
+    return None if live is None else live[0]
+
+
+def _canonical(settings: Mapping[str, HarnessSetting]) -> str:
+    return json.dumps(
+        {
+            harness: {"difficulty": s.difficulty, **{r: getattr(s, r) for r in ROLES if getattr(s, r) is not None}}
+            for harness, s in settings.items()
+            if harness in KNOWN_HARNESSES
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _outcome(connection: sqlite3.Connection, request_id: str) -> Outcome | None:
+    found = connection.execute(
+        "SELECT id, result, error FROM routing_audit WHERE request_id = ?", (request_id,)
+    ).fetchone()
+    if found is None:
+        return None
+    row, result, error = found
+    return Outcome(row, result, error, _version(_live(connection, row - 1)), _version(_live(connection, row)))
+
+
+def _decide(live: Live, config: RoutingConfig, action: Action, expect: Version, value: object) -> tuple[str | None, str]:
+    version = _version(live)
+    if type(expect) is not type(version) or expect != version:
+        return "changed", "refused"
+    if action == "reset":
+        return None, "defaults"
+    try:
+        return None, _canonical(parse_override(value, config).settings)
+    except OverrideRefused as refused:
+        return refused.reason, "refused"
+
+
+def change(
+    db: Path,
+    config: RoutingConfig,
+    *,
+    request_id: str,
+    actor: str,
+    action: Action,
+    expect: Version,
+    value: object = None,
+    now: float,
+) -> Outcome:
+    with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        ensure_table(connection)
+        outcome = _outcome(connection, request_id)
+        if outcome is None:
+            live = _live(connection)
+            error, new = _decide(live, config, action, expect, value)
+            previous = "defaults" if live is None else _canonical(live[1])
+            result = "applied" if error is None else "refused"
+            connection.execute(_INSERT, (now, actor, action, request_id, result, error, previous, new))
+            outcome = _outcome(connection, request_id)
+        connection.execute("COMMIT")
+        return outcome
