@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -23,18 +22,32 @@ def slept(monkeypatch) -> list[float]:
     return calls
 
 
-def lock_during_watch(board) -> None:
+def lock_during_watch(board) -> list[str]:
     watch = board.dispatcher._watch_ci_silence
+    connect = board.dispatcher._connect
+    statements: list[str] = []
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(statements.append)
+        return connection
 
     def locked(ticket) -> None:
         lock = hold_lock(board.queue.path)
+        board.dispatcher._connect = traced
         try:
             watch(ticket)
         finally:
+            del board.dispatcher._connect
             lock.execute("ROLLBACK")
             lock.close()
 
     board.dispatcher._watch_ci_silence = locked
+    return statements
+
+
+def writes(statements: list[str]) -> list[str]:
+    return [sql for sql in statements if not sql.lstrip().upper().startswith("SELECT")]
 
 
 def watch_errors(board) -> list[str]:
@@ -89,11 +102,13 @@ def test_a_flagged_ticket_writes_only_when_ci_reports(
     board.poll()
     assert len(ci_silent(board)) == 1
     watch = board.dispatcher._watch_ci_silence
-    lock_during_watch(board)
+    statements = lock_during_watch(board)
 
     for _ in range(2):
         board.poll()
 
+    assert statements
+    assert writes(statements) == []
     assert watch_misses(board) == []
     assert slept == []
     assert len(ci_silent(board)) == 1
@@ -117,10 +132,35 @@ def test_a_never_silent_ticket_takes_no_write_lock(
     board = board_with(tmp_path, on=False)
     on_base(board, "dev")
     built_with_ci_pending(board, sha(1))
+    statements = lock_during_watch(board)
+
+    board.poll()
+
+    assert statements
+    assert writes(statements) == []
+    assert watch_errors(board) == []
+    assert watch_misses(board) == []
+    assert slept == []
+
+
+def test_a_deferred_first_observation_keeps_its_start_time(
+    tmp_path: Path, slept: list[float]
+) -> None:
+    board = board_with(tmp_path, on=False)
+    on_base(board, "dev")
+    pr = built_with_ci_pending(board, sha(1))
+    board.ready(pr, pr.head)
+    start = board.now[0]
+    watch = board.dispatcher._watch_ci_silence
     lock_during_watch(board)
 
     board.poll()
 
-    assert watch_errors(board) == []
-    assert watch_misses(board) == []
-    assert slept == []
+    assert len(watch_misses(board)) == 1
+    board.dispatcher._watch_ci_silence = watch
+    board.now[0] = start + 20
+    board.poll()
+    board.now[0] = start + CI_SILENT_SECONDS
+    board.poll()
+
+    assert len(ci_silent(board)) == 1

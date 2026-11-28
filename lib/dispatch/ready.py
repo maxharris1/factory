@@ -534,9 +534,14 @@ class ReadyMixin:
                 (*key, CI_SILENT_REASON),
             ).fetchone() is not None
         have_row = (row["head"], row["since"]) if row is not None else None
+        pending = self.ci_silence_pending.pop(key, None)
         want_row = None
         if silent:
-            since = row["since"] if row is not None and row["head"] == head else now
+            since = now
+            if row is not None and row["head"] == head:
+                since = row["since"]
+            elif pending is not None and pending[0] == head:
+                since = pending[1]
             want_row = (head, since)
         want_flag = None
         if want_row is not None and now - want_row[1] >= CI_SILENT_SECONDS:
@@ -574,7 +579,11 @@ class ReadyMixin:
                     connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
                 )
 
-        bookkeeping_write(self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger)
+        written = bookkeeping_write(
+            self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger
+        )
+        if not written and want_row is not None:
+            self.ci_silence_pending[key] = want_row
 
     def _ci_stale_state(self, ticket: TrackedTicket) -> str | None:
         if self._review_context(ticket)[0] in TERMINAL_STATES:
