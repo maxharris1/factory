@@ -111,6 +111,7 @@ PANELS: dict[str, Callable[[dict], str]] = {
 NET_NEW = (
     "lib/dashboard_pages/counts.py", "lib/dashboard_static/css/counts.css", "lib/dashboard_static/js/counts.js",
     "lib/dashboard_pages/routing_editor.py", "lib/dashboard_static/css/routing_editor.css",
+    "lib/dashboard_static/js/routing_editor.js",
 )
 COPIED = (*NET_NEW, "config/routing.yml", "lib/role_router.py", "lib/dashboard_pages/cockpit.py")
 

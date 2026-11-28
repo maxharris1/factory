@@ -9,8 +9,8 @@ import pytest
 import yaml
 
 from lib import harness_report
-from lib.dashboard import collect_snapshot
-from lib.dashboard_page import app_css
+from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard_page import app_css, page_script
 from lib.dashboard_pages import routing_editor
 from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_static import read_asset
@@ -19,8 +19,11 @@ from lib.role_router import load_routing_yml
 from lib.routing_settings import REASONS as CODES
 from lib.routing_settings import change, ensure_table, observed, refresh_observed
 from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard_efficiency import _inner
 from tests.test_dashboard_golden import ROUTING_EDITOR
+from tests.test_dashboard_layout import _run_page, needs_node, run_harness
 from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
+from tests.test_dashboard_shell import _place_harness
 
 SHIPPED_YML = ROOT / "config" / "routing.yml"
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -782,3 +785,118 @@ def test_an_idle_role_is_ok_with_zero_tickets(tmp_path):
     live = _editor(db, log)["live"]
     assert (live["state"], live["roles"]) == ("ok", BUILD_ONLY)
     assert live["roles"]["review"] == IDLE
+
+
+BOTH = ["server", pytest.param("script", marks=needs_node)]
+POLLED_AT = NOW + 3
+
+
+def _snapshot(db, log, yml=None, *, at=POLLED_AT) -> dict:
+    kwargs = {} if yml is None else {"routing_path": yml}
+    return collect_snapshot(db, log, now=at, **kwargs)
+
+
+def _panel(tmp_path, snapshot, render) -> str:
+    if render == "server":
+        return _inner(render_pages(snapshot)["health.html"], "routing-editor")
+    return _run_page(tmp_path, snapshot, "health", ["routing-editor"])["html"]["routing-editor"]
+
+
+def _defaults(tmp_path):
+    return _snapshot(*seeded(tmp_path))
+
+
+def _saved(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    return _snapshot(db, log, yml)
+
+
+def _flagged(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
+    _save(db, before, "req-1", OVERRIDE, expect=None)
+    return _snapshot(db, log, _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml"))
+
+
+def _missing(tmp_path):
+    db, log = seeded(tmp_path)
+    _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None)
+    return _snapshot(db, log, tmp_path / "absent.yml")
+
+
+def _invalid(tmp_path):
+    db, log = seeded(tmp_path)
+    _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None)
+    broken = tmp_path / "broken.yml"
+    broken.write_text("budget: [not, a, budget]\n", encoding="utf-8")
+    return _snapshot(db, log, broken)
+
+
+def _changes(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _four_changes(db, yml)
+    return _snapshot(db, log, yml)
+
+
+def _hostile(tmp_path):
+    db, log = seeded(tmp_path)
+    _insert(db, NOW - 300, "<b>max</b>", "applied", None, new=json.dumps(OVERRIDE))
+    _insert(db, NOW - 60, "sam", "refused", "<b>nope", new="refused")
+    _insert(db, "not a time", "max", "applied", None, new=json.dumps(OVERRIDE))
+    return _snapshot(db, log, _yml(tmp_path))
+
+
+CASES = {
+    "defaults": _defaults, "saved": _saved, "flagged": _flagged, "missing": _missing,
+    "invalid": _invalid, "changes": _changes, "hostile": _hostile,
+}
+
+
+@pytest.mark.parametrize("render", BOTH)
+@pytest.mark.parametrize("case", CASES)
+def test_server_and_script_draw_the_same_panel(tmp_path, case, render):
+    snapshot = CASES[case](tmp_path / "db")
+    server = _panel(tmp_path, snapshot, "server")
+    assert server == _routing_editor(snapshot).split(">", 1)[1].rsplit("<", 1)[0]
+    assert _panel(tmp_path, snapshot, render) == server
+
+
+def test_the_system_page_mounts_the_panel_directly_after_role_routing(tmp_path):
+    pages = render_pages(_defaults(tmp_path))
+    html = re.sub(r"<script>.*?</script>", "", pages["health.html"], flags=re.S)
+    mounts = re.findall(r'<section class="panel[^"]*" id="([^"]+)"', html)
+    assert mounts[mounts.index("routing"):][:3] == ["routing", "routing-editor", "rules"]
+    assert [name for name, page in pages.items() if 'id="routing-editor"' in page] == ["health.html"]
+
+
+def _grab_harness() -> str:
+    return _place_harness().replace(
+        "    } else if (kind === 'put') {",
+        "    } else if (kind === 'grab') {\n"
+        "      steps.push({grab: ids[arg].children.map(c => c.html()).join('')});\n"
+        "    } else if (kind === 'put') {",
+    )
+
+
+@needs_node
+def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first = _snapshot(db, log, yml)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    second = _snapshot(db, log, yml, at=POLLED_AT + 5)
+    box = {"in": "routing-editor", "cls": "re-scroll", "top": 137}
+    actions = [["grab", "routing-editor"], ["put", box], ["poll", second], ["grab", "routing-editor"], ["where", None]]
+    out = run_harness(tmp_path, _grab_harness(), page_script(first.get("statechart")), first, "health",
+                      ["routing-editor"], actions)
+    before, after = (step["grab"] for step in out["steps"] if "grab" in step)
+    assert before == _panel(tmp_path, first, "server")
+    assert after == _panel(tmp_path, second, "server") != before
+    scroll = next(step["scroll"] for step in out["steps"] if "where" in step)
+    assert ["re-scroll", 0, 137, True] in scroll
+    for html in (before, after):
+        assert '<table class="re-table">' in html
+        assert not re.search(r"<(form|button|input|select|textarea)\b", html)

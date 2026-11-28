@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when
 from lib.dashboard_static import read_asset
 
@@ -39,6 +41,14 @@ REASONS = {
     "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
     "changed": "another change was saved first",
 }
+SCRIPT = read_asset("js/routing_editor.js").replace("__ROUTING_EDITOR__", json.dumps(
+    {
+        "TITLE": TITLE, "ROLES": ROLES, "DIFFICULTY": DIFFICULTY, "SEATS": SEATS, "FLAGS": FLAGS, "STATES": STATES,
+        "NO_MODEL": NO_MODEL, "LIST_ORDER": LIST_ORDER, "REST": REST, "NOTES": NOTES, "SUB": SUB,
+        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS,
+    },
+    separators=(",", ":"),
+))
 
 
 def _kind(seat: dict) -> str:
