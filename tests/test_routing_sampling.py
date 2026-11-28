@@ -942,3 +942,64 @@ def test_a_healthy_signed_in_claude_or_codex_draw_is_picked(
     build = routing["sample"]["build"]
     assert (build["harness"], build["skipped_reason"], build["picked"]) == (drawn, None, True)
     assert routing["builder"] == drawn
+
+
+def _skipped(role: str, harness: str, reason: str) -> Draw:
+    return replace(_draw(role, picked=False), harness=harness, skipped_reason=reason)
+
+
+def test_a_fresh_review_draw_on_a_usage_held_gemini_still_falls_back_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _shares(monkeypatch, build=0.0, review=1.0)
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.refused_harnesses = frozenset({"codex", "cursor"})
+    _limit(queue, "gemini", "gemini-default")
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    routing = _routing(queue, "build")
+    assert routing["sample"]["review"]["skipped_reason"] == "usage-held"
+    assert (routing["builder"], routing["reviewer"]) == ("claude", "gemini")
+    with queue.connect() as connection:
+        assert connection.execute("SELECT stuck FROM ticket_state").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("reason", ["signed-out", "usage-held"])
+def test_a_replayed_transient_review_skip_keeps_its_harness_as_the_re_pick_fallback(
+    tmp_path: Path, guard_reads: list[GuardFacts], reason: str
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.refused_harnesses = frozenset({"codex", "cursor"})
+    sample = Sample(build=_draw("build", picked=False), review=_skipped("review", "gemini", reason))
+    _seed_route(
+        queue,
+        {"builder": "claude", "builder_model": "claude-opus-5-5", "reviewer": "codex", "sample": sample_json(sample)},
+    )
+    go = comment("go-1", _go(), author="grok-login")
+
+    routed = dispatcher._routed(ticket(go, factory_config=ROUTED))
+    again = _route_go(routed, {"kind": "go", "state": "building"}, dispatcher.refused_harnesses)
+
+    assert routed.factory.reviewer_harness == "gemini"
+    assert again is not None and again.factory.reviewer_harness == "gemini"
+    assert guard_reads == []
+
+
+@pytest.mark.parametrize("reason", ["refused", "signed-out", "usage-held"])
+def test_an_unnamed_go_replay_under_a_factory_md_build_pin_ignores_the_stored_skip(
+    tmp_path: Path, reason: str
+) -> None:
+    pinned = replace(factory(), routing=FactoryRouting(budget="medium", slots={"build": (("claude", None, None),)}))
+    dispatcher, queue = setup(tmp_path)
+    sample = Sample(build=_skipped("build", "claude", reason), review=None)
+    _seed_route(
+        queue,
+        {"builder": "claude", "builder_model": "claude-opus-5-5", "reviewer": "codex", "sample": sample_json(sample)},
+    )
+    go = comment("go-1", _go(), author="grok-login")
+
+    routed = dispatcher._routed(ticket(go, factory_config=pinned))
+    again = _route_go(routed, {"kind": "go", "state": "building"})
+
+    assert again is not None and again.factory.builder_harness == "claude"
