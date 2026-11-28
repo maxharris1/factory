@@ -795,13 +795,19 @@ def _synthetic_tickets(count: int = 2000) -> list[TicketFacts]:
 _SHARES = HarnessShares(build=0.25, review=0.25)
 
 
+def _gemini(
+    role: str, ticket: TicketFacts, shares: HarnessShares, guards: GuardFacts = GuardFacts(), *, build: Draw | None = None
+) -> Draw:
+    return draw(role, ticket, shares, guards, build=build)
+
+
 def _draws(
     tickets: list[TicketFacts], guards: GuardFacts = GuardFacts()
 ) -> list[tuple[Draw, Draw]]:
     pairs = []
     for ticket in tickets:
-        build = draw("build", ticket, _SHARES, guards)
-        pairs.append((build, draw("review", ticket, _SHARES, guards, build=build)))
+        build = _gemini("build", ticket, _SHARES, guards)
+        pairs.append((build, _gemini("review", ticket, _SHARES, guards, build=build)))
     return pairs
 
 
@@ -812,13 +818,13 @@ def _review_load(pairs: list[tuple[Draw, Draw]]) -> float:
 def test_the_draw_is_a_pure_function_of_repo_ticket_and_role() -> None:
     ticket = _ticket(1851)
     expected = int.from_bytes(hashlib.sha256(b"maxharris1/factory#1851:build").digest()[:8], "big") / 2**64
-    first = draw("build", ticket, _SHARES)
+    first = _gemini("build", ticket, _SHARES)
     assert first.seed == "maxharris1/factory#1851:build"
     assert first.draw == expected
     assert first.harness == "gemini"
-    assert draw("build", replace(ticket, repo="maxharris1/factory"), _SHARES) == first
-    assert draw("review", ticket, _SHARES).seed == "maxharris1/factory#1851:review"
-    assert draw("review", ticket, _SHARES).draw != first.draw
+    assert _gemini("build", replace(ticket, repo="maxharris1/factory"), _SHARES) == first
+    assert _gemini("review", ticket, _SHARES).seed == "maxharris1/factory#1851:review"
+    assert _gemini("review", ticket, _SHARES).draw != first.draw
 
 
 def test_gemini_takes_a_quarter_of_builds_and_of_the_whole_review_load() -> None:
@@ -828,6 +834,42 @@ def test_gemini_takes_a_quarter_of_builds_and_of_the_whole_review_load() -> None
     build_share = sum(build.picked for build, _ in pairs) / len(pairs)
     assert 0.20 <= build_share <= 0.30
     assert 0.20 <= _review_load(pairs) <= 0.30
+
+
+def _draw_fields(drawn: Draw) -> tuple:
+    return (drawn.harness, drawn.draw, drawn.share, drawn.chance, drawn.picked, drawn.skipped_reason)
+
+
+def test_main_records_these_draws_for_the_synthetic_tickets() -> None:
+    cfg, _ = load_routing_yml()
+    pairs = []
+    builders = []
+    for ticket in _synthetic_tickets():
+        build = _gemini("build", ticket, _SHARES, GuardFacts())
+        builder = resolve_slot("build", routing=cfg, drawn=build)
+        review = _gemini("review", ticket, _SHARES, GuardFacts(), build=build)
+        reviewer = resolve_slot("review", routing=cfg, built_by=(builder.harness, builder.model), drawn=review)
+        pairs.append((_draw_fields(builder.draw), _draw_fields(reviewer.draw)))
+        builders.append(builder.harness)
+    digest = hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
+    assert digest == "99fe102c9bad7cb2911720227be820aecca13e0762ceeb3d37c5a93d38dc88b4"
+    assert pairs[0] == (
+        ("gemini", 0.19843802863927995, 0.25, 0.4, True, None),
+        ("gemini", 0.43270637118805133, 0.25, 0.4166666666666667, False, "same-family"),
+    )
+    assert pairs[1] == (
+        ("gemini", 0.5365697164274735, 0.25, 0.4, False, None),
+        ("gemini", 0.9017076267773627, 0.25, 0.4166666666666667, False, None),
+    )
+    assert pairs[2] == (
+        ("gemini", 0.2998017786236139, 0.25, 0.4, True, None),
+        ("gemini", 0.04044766134413603, 0.25, 0.4166666666666667, False, "same-family"),
+    )
+    assert pairs[8] == (
+        ("gemini", 0.6083530406474339, 0.25, 0.35, False, None),
+        ("gemini", 0.1102792201120518, 0.25, 0.3846153846153846, True, None),
+    )
+    assert builders.count("gemini") == 494
 
 
 def test_reference_mean_weight_is_the_mean_weight_of_the_reference_mix() -> None:
@@ -852,7 +894,7 @@ def test_reference_mean_weight_is_the_mean_weight_of_the_reference_mix() -> None
 def test_ticket_weight_scores_risk_plan_first_touches_and_type(facts: dict, weight: float) -> None:
     ticket = _ticket(1, **facts)
     assert ticket.weight == weight
-    assert draw("build", ticket, _SHARES).chance == pytest.approx(0.25 * weight / REFERENCE_MEAN_WEIGHT)
+    assert _gemini("build", ticket, _SHARES).chance == pytest.approx(0.25 * weight / REFERENCE_MEAN_WEIGHT)
 
 
 def test_hard_tickets_draw_gemini_builds_more_often_than_easy_ones() -> None:
@@ -869,16 +911,16 @@ def test_hard_tickets_draw_gemini_builds_more_often_than_easy_ones() -> None:
 
 def test_review_chance_corrects_for_this_tickets_build_chance() -> None:
     ticket = _ticket(7, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
-    build = draw("build", ticket, HarnessShares(build=0.5, review=0.25))
+    build = _gemini("build", ticket, HarnessShares(build=0.5, review=0.25))
     assert build.chance == pytest.approx(0.8)
-    review = draw("review", ticket, HarnessShares(build=0.5, review=0.25), build=build)
+    review = _gemini("review", ticket, HarnessShares(build=0.5, review=0.25), build=build)
     assert review.chance == pytest.approx(1.0)
-    lost = draw("build", ticket, _SHARES)
+    lost = _gemini("build", ticket, _SHARES)
     assert not lost.picked
-    assert draw("review", ticket, _SHARES, build=lost).chance == pytest.approx(0.25 / (1 - 0.4))
-    assert draw("review", ticket, _SHARES).chance == 0.25
-    held = draw("build", ticket, _SHARES, GuardFacts(builds_in_flight=2))
-    assert draw("review", ticket, _SHARES, build=held).chance == 0.25
+    assert _gemini("review", ticket, _SHARES, build=lost).chance == pytest.approx(0.25 / (1 - 0.4))
+    assert _gemini("review", ticket, _SHARES).chance == 0.25
+    held = _gemini("build", ticket, _SHARES, GuardFacts(builds_in_flight=2))
+    assert _gemini("review", ticket, _SHARES, build=held).chance == 0.25
 
 
 def test_gemini_keeps_a_quarter_of_reviews_when_build_draws_are_skipped() -> None:
@@ -922,9 +964,9 @@ _LOW = (HeadroomReading("five_hour", 0.1, 100.0),)
 def test_a_guard_skips_the_draw_in_order_and_still_records_it(guards: GuardFacts, reason: str) -> None:
     ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
     shares = HarnessShares(build=0.625, review=0.25)
-    open_draw = draw("build", ticket, shares)
+    open_draw = _gemini("build", ticket, shares)
     assert open_draw.picked and open_draw.skipped_reason is None
-    skipped = draw("build", ticket, shares, guards)
+    skipped = _gemini("build", ticket, shares, guards)
     assert skipped == replace(open_draw, picked=False, skipped_reason=reason)
 
 
@@ -943,25 +985,25 @@ def test_a_guard_skips_the_draw_in_order_and_still_records_it(guards: GuardFacts
 )
 def test_no_reading_or_a_fresh_reading_at_the_floor_proceeds(readings: tuple[HeadroomReading, ...]) -> None:
     ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
-    result = draw("build", ticket, HarnessShares(build=0.625), GuardFacts(readings=readings))
+    result = _gemini("build", ticket, HarnessShares(build=0.625), GuardFacts(readings=readings))
     assert result.skipped_reason is None
     assert result.picked
 
 
 def test_a_low_seven_day_reading_holds_a_review_draw_beside_a_healthy_five_hour_one() -> None:
     readings = (HeadroomReading("five_hour", 0.8, 100.0), HeadroomReading("seven_day", 0.04, 100.0))
-    review = draw("review", _ticket(3), HarnessShares(review=1.0), GuardFacts(readings=readings))
+    review = _gemini("review", _ticket(3), HarnessShares(review=1.0), GuardFacts(readings=readings))
     assert review.skipped_reason == "low-headroom"
     assert not review.picked
 
 
 def test_builds_in_flight_do_not_hold_a_review_draw() -> None:
     ticket = _ticket(3)
-    shares = HarnessShares(review=1.0, max_builds_in_flight=2)
-    review = draw("review", ticket, shares, GuardFacts(builds_in_flight=5))
+    shares = HarnessShares(build=0.25, review=1.0, max_builds_in_flight=2)
+    review = _gemini("review", ticket, shares, GuardFacts(builds_in_flight=5))
     assert review.skipped_reason is None
     assert review.picked
-    assert draw("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
+    assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
 
 
 def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
@@ -1022,7 +1064,7 @@ def test_the_defaults_table_gives_gemini_exactly_todays_build_chance() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     table = defaults_table(cfg)
     for ticket in _synthetic_tickets():
-        assert build_chances(table, ticket, _THREE)["gemini"] == draw("build", ticket, cfg.shares["gemini"]).chance
+        assert build_chances(table, ticket, _THREE)["gemini"] == _gemini("build", ticket, cfg.shares["gemini"]).chance
 
 
 def test_a_versioned_table_drops_harnesses_outside_the_pool_and_rescales_the_rest() -> None:
@@ -1040,7 +1082,7 @@ def test_the_defaults_table_is_never_filtered_or_rescaled_by_the_pool() -> None:
     table = defaults_table(cfg)
     pool = [c.harness for c in cfg.roles["build:feature"]]
     for ticket in _synthetic_tickets(200):
-        today = draw("build", ticket, cfg.shares["gemini"]).chance
+        today = _gemini("build", ticket, cfg.shares["gemini"]).chance
         assert build_chances(table, ticket, pool) == {"gemini": today}
         assert build_chances(table, ticket, {"claude", "codex"}) == {"gemini": today}
 
@@ -1056,7 +1098,7 @@ def _pick(chances: dict[str, float], value: float, fallback: str) -> str:
 
 def _build_picks(table: ShareTable) -> list[tuple[TicketFacts, str]]:
     return [
-        (t, _pick(build_chances(table, t, _THREE), draw("build", t, HarnessShares()).draw, _THREE[0]))
+        (t, _pick(build_chances(table, t, _THREE), _gemini("build", t, _SHARES).draw, _THREE[0]))
         for t in _synthetic_tickets()
     ]
 
@@ -1094,10 +1136,10 @@ def test_the_defaults_table_gives_gemini_exactly_todays_review_chance() -> None:
     table = defaults_table(cfg)
     shares = cfg.shares["gemini"]
     for ticket in _synthetic_tickets():
-        build = draw("build", ticket, shares)
-        today = draw("review", ticket, shares, build=build).chance
+        build = _gemini("build", ticket, shares)
+        today = _gemini("review", ticket, shares, build=build).chance
         assert review_chances(table, build_chances(table, ticket, _THREE), "anthropic", *_POOLS)["gemini"] == today
-        assert review_chances(table, {}, "anthropic", *_POOLS)["gemini"] == draw("review", ticket, shares).chance == 0.25
+        assert review_chances(table, {}, "anthropic", *_POOLS)["gemini"] == _gemini("review", ticket, shares).chance == 0.25
 
 
 def test_a_reviewer_in_the_builders_family_gets_no_review_chance() -> None:
@@ -1152,11 +1194,11 @@ def test_picks_from_review_chances_meet_each_reviewer_share_of_all_reviews() -> 
     reviewers = []
     for ticket in _synthetic_tickets():
         built = build_chances(build_table, ticket, _THREE)
-        builder = _pick(built, draw("build", ticket, HarnessShares()).draw, _THREE[0])
+        builder = _pick(built, _gemini("build", ticket, _SHARES).draw, _THREE[0])
         family = family_for(builder, None)[0]
         fallback = next(h for h in review_pool if family_for(h, None)[0] != family)
         chances = review_chances(review_table, built, family, *_POOLS)
-        reviewers.append(_pick(chances, draw("review", ticket, HarnessShares()).draw, fallback))
+        reviewers.append(_pick(chances, _gemini("review", ticket, _SHARES).draw, fallback))
     for harness, target in {"codex": 0.5, "claude": 0.25, "gemini": 0.25}.items():
         assert abs(reviewers.count(harness) / len(reviewers) - target) <= 0.06
 
@@ -1312,8 +1354,8 @@ def _sample_ticket(**facts) -> TicketFacts:
 
 def _sample(*roles: str) -> Sample:
     ticket = _sample_ticket()
-    build = draw("build", ticket, _SHARES)
-    review = draw("review", ticket, _SHARES, build=build)
+    build = _gemini("build", ticket, _SHARES)
+    review = _gemini("review", ticket, _SHARES, build=build)
     return Sample(**{role: {"build": build, "review": review}[role] for role in roles})
 
 
@@ -1391,8 +1433,8 @@ def test_sample_entries_carry_exactly_the_draw_fields_and_build_hardness() -> No
 
 def test_only_a_build_draw_carries_hardness() -> None:
     ticket = _sample_ticket()
-    assert draw("review", ticket, _SHARES).hardness is None
-    assert draw("build", ticket, _SHARES).hardness.touches == 2
+    assert _gemini("review", ticket, _SHARES).hardness is None
+    assert _gemini("build", ticket, _SHARES).hardness.touches == 2
 
 
 def _valid_raw() -> dict:
@@ -1482,8 +1524,8 @@ def test_the_worst_case_sample_fits_inline_in_job_detail() -> None:
     pools = [*routing.roles.values(), *(p for o in routing.budget_overrides.values() for p in o.values())]
     model = max((c.model or "" for pool in pools if pool != "inherit" for c in pool), key=len)
     added = {"model": model, "shares_version": 9_999_999, "off": frozenset(KNOWN_HARNESSES)}
-    build = replace(draw("build", ticket, shares), picked=False, skipped_reason=longest, **added)
-    review = replace(draw("review", ticket, shares, build=build), picked=False, skipped_reason=longest, **added)
+    build = replace(_gemini("build", ticket, shares), picked=False, skipped_reason=longest, **added)
+    review = replace(_gemini("review", ticket, shares, build=build), picked=False, skipped_reason=longest, **added)
     raw = sample_json(Sample(build=build, review=review))
     assert len(json.dumps(raw, separators=(",", ":"))) < job_detail.INLINE_LIMIT
     assert len(json.dumps(raw)) < job_detail.INLINE_LIMIT
