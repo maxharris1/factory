@@ -783,6 +783,8 @@ class Node {
         if (on) self.classList.add(c); else self.classList.remove(c); return on; },
       contains: (c) => self.className.split(' ').includes(c)}; }
   appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
+  insertBefore(child, ref) { if (child.parentNode) child.parentNode.removeChild(child);
+    this.children.splice(this.children.indexOf(ref), 0, child); child.parentNode = this; return child; }
   removeChild(child) { this.children = this.children.filter(c => c !== child); child.parentNode = null; return child; }
   replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });
     this.children = kids; kids.forEach(c => { c.parentNode = this; }); this._text = ''; }

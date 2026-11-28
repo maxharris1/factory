@@ -23,6 +23,8 @@ from tests.test_dashboard_efficiency import _inner
 from tests.test_dashboard_golden import ROUTING_EDITOR
 from tests.test_dashboard_layout import _run_page, needs_node, run_harness
 from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
+from tests.test_dashboard_settings import SIGNED_IN
+from tests.test_dashboard_settings_accounts import SCOPED_PICK, SET_ACTION
 from tests.test_dashboard_shell import _place_harness
 from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
 
@@ -1256,6 +1258,251 @@ def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_pat
     for html in (before, after):
         assert '<table class="re-table">' in html
         assert not re.search(r"<(form|button|input|select|textarea)\b", html)
+
+
+FETCH = "global.fetch = (url, opts) => {\n"
+STATUS_FETCH = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
+ACT_KEY = "    } else if (kind === 'key') {\n"
+READ_ACTION = (
+    "    } else if (kind === 'read') {\n"
+    "      const node = pick(arg);\n"
+    "      if (!node) throw new Error('nothing to read: ' + JSON.stringify(arg));\n"
+    "      steps.push({read: {value: node.value, checked: node.checked, disabled: node.disabled,\n"
+    "        text: node.textContent, cls: node.className, connected: node.isConnected}});\n"
+    "    } else if (kind === 'fetched') {\n"
+    "      steps.push({fetched: fetched.slice()});\n"
+    "    } else if (kind === 'page') {\n"
+    "      steps.push({page: body.children.map(c => c.attrs.id ? '#' + c.attrs.id : c.html())});\n"
+)
+KEPT = re.compile(
+    r'<span class="re-edit">.*?</span>|<select[^>]*>.*?</select>|<span class="re-sum[^"]*">[^<]*</span>'
+    r'|<div class="re-form">.*?</div>'
+)
+SAVE = {"attr": {"data-op": "save"}}
+READ_ONLY_NOTE = '<p class="re-readonly">read-only: sign-in is not available here</p>'
+DISCARD = {"attr": {"data-op": "discard"}}
+
+
+def _editor_harness(session: dict | None) -> str:
+    harness = _grab_harness()
+    for needle in (FETCH, STATUS_FETCH, ACT_KEY, SCOPED_PICK[0]):
+        assert needle in harness
+    stub = "" if session is None else (
+        "  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
+        f"    Promise.resolve({json.dumps(session)})}});\n"
+    )
+    return (harness.replace(FETCH, "const fetched = [];\n" + FETCH + "  fetched.push(url);\n")
+            .replace(STATUS_FETCH, stub + STATUS_FETCH)
+            .replace(ACT_KEY, SET_ACTION + READ_ACTION + ACT_KEY).replace(*SCOPED_PICK))
+
+
+def _drive(tmp_path, snapshot, actions=(), *, session=SIGNED_IN, ids=("routing-editor",)) -> dict:
+    return run_harness(tmp_path / "run", _editor_harness(session), page_script(snapshot.get("statechart")), snapshot,
+                       "health", list(ids), list(actions))
+
+
+def _ctl(harness, role, what="percent"):
+    return {"attr": {"aria-label": f"{harness} {role} {what}"}}
+
+
+def _diff(harness):
+    return {"attr": {"aria-label": f"{harness} difficulty"}}
+
+
+def _set(spec, **props):
+    return ["set", {"pick": spec, "props": props}]
+
+
+def _total_of(role):
+    return {"within": {"cls": "re-total", "attr": {"data-role": role}}, "cls": "re-sum"}
+
+
+def _reads(out) -> list[dict]:
+    return [step["read"] for step in out["steps"] if "read" in step]
+
+
+def _two_polls(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first = _snapshot(db, log, yml)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    return first, _snapshot(db, log, yml, at=POLLED_AT + 5)
+
+
+def _pages(out) -> list[list[str]]:
+    return [step["page"] for step in out["steps"] if "page" in step]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["saved", "missing"])
+@pytest.mark.parametrize("session", [None, {"signed_in": False}], ids=["no-sign-in", "signed-out"])
+def test_signed_out_the_panel_is_the_server_render_and_the_read_only_note_sits_before_it(tmp_path, session, case):
+    snapshot = CASES[case](tmp_path / "db")
+    actions = [["page", None], ["poll", snapshot], ["page", None]]
+    out = _drive(tmp_path, snapshot, actions, session=session, ids=("settings", "routing-editor"))
+    html = out["html"]["routing-editor"]
+    assert html == _panel(tmp_path, snapshot, "server")
+    assert not re.search(r"<(input|select|button)\b", html)
+    for page in _pages(out):
+        assert page == ["#settings", READ_ONLY_NOTE, "#routing-editor"]
+
+
+@needs_node
+def test_signed_in_there_is_no_read_only_note(tmp_path):
+    snapshot = _saved(tmp_path / "db")
+    out = _drive(tmp_path, snapshot, [["page", None]], ids=("settings", "routing-editor"))
+    assert _pages(out) == [["#settings", "#routing-editor"]]
+    assert "re-readonly" not in out["html"]["routing-editor"]
+
+
+@needs_node
+def test_signed_in_each_listed_seat_has_a_toggle_and_a_percentage(tmp_path):
+    snapshot = _flagged(tmp_path / "db")
+    html = _drive(tmp_path, snapshot)["html"]["routing-editor"]
+    assert KEPT.sub("", html) == _panel(tmp_path, snapshot, "server")
+    listed = [(h, r) for h in ("claude", "codex", "cursor") for r in ("build", "review")] + [("gemini", "review")]
+    for harness, role in listed:
+        assert html.count(f'aria-label="{harness} {role} on"') == 1
+        assert html.count(f'<input class="re-pct" type="number" min="0" max="100" step="1" '
+                          f'aria-label="{harness} {role} percent">') == 1
+    assert html.count('type="checkbox"') == html.count('class="re-pct"') == len(listed)
+    assert "gemini build" not in html
+    options = '<option value="hard">prefer hard</option><option value="any">any</option><option value="easy">prefer easy</option>'
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        assert f'<select aria-label="{harness} difficulty">{options}</select>' in html
+    assert '<button type="button" data-op="save">Save</button><button type="button" data-op="discard">Discard</button>' in html
+
+
+@needs_node
+def test_the_controls_start_from_the_live_values(tmp_path):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        ["read", _ctl("claude", "build", "on")], ["read", _ctl("claude", "build")],
+        ["read", _ctl("cursor", "build", "on")], ["read", _ctl("cursor", "build")],
+        ["read", _diff("claude")], ["read", _diff("gemini")],
+        ["read", _ctl("gemini", "review")], ["read", _total_of("build")], ["read", SAVE], ["read", DISCARD],
+    ])
+    on, pct, cursor_on, cursor_pct, claude_diff, gemini_diff, gemini_review, total, save, discard = _reads(out)
+    assert (on["checked"], pct["value"], pct["disabled"]) == (True, "50", False)
+    assert (cursor_on["checked"], cursor_pct["value"], cursor_pct["disabled"]) == (False, "", True)
+    assert (claude_diff["value"], gemini_diff["value"], gemini_review["value"]) == ("hard", "easy", "0")
+    assert (total["text"], total["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] and discard["disabled"]
+
+
+@needs_node
+def test_a_poll_keeps_a_typed_value_its_focus_and_the_scroll(tmp_path):
+    first, second = _two_polls(tmp_path)
+    box = {"in": "routing-editor", "cls": "re-scroll", "top": 137}
+    typed = {"in": "routing-editor", "attr": {"aria-label": "claude build percent"}, "focus": True}
+    out = _drive(tmp_path, first, [["put", typed], _set(_ctl("claude", "build"), value="40"), ["put", box],
+                                   ["poll", second], ["where", None], ["read", _ctl("claude", "build")]])
+    where = next(step for step in out["steps"] if "where" in step)
+    assert where["where"]["same"] and where["where"]["connected"]
+    assert ["re-scroll", 0, 137, True] in where["scroll"]
+    assert _reads(out)[0]["value"] == "40" and _reads(out)[0]["connected"]
+    assert "saved version 1" in out["html"]["routing-editor"]
+
+
+@needs_node
+def test_turning_a_role_off_clears_and_disables_its_percentage(tmp_path):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("claude", "build", "on"), checked=False), ["read", _ctl("claude", "build")],
+        ["read", _total_of("build")], ["read", SAVE],
+    ])
+    pct, total, save = _reads(out)
+    assert (pct["value"], pct["disabled"]) == ("", True)
+    assert (total["text"], total["cls"]) == ("draft 50%", "re-sum warn")
+    assert save["disabled"]
+
+
+@needs_node
+@pytest.mark.parametrize(("build", "total", "warn"), [("50", 100, False), ("40", 90, True), ("60", 110, True)])
+def test_the_build_total_gates_save(tmp_path, build, total, warn):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("claude", "review"), value="40"), _set(_ctl("codex", "review"), value="60"),
+        _set(_ctl("claude", "build"), value=build), ["read", _total_of("build")], ["read", _total_of("review")],
+        ["read", SAVE], ["read", DISCARD],
+    ])
+    build_total, review_total, save, discard = _reads(out)
+    assert build_total["text"] == f"draft {total}%"
+    assert build_total["cls"] == ("re-sum warn" if warn else "re-sum")
+    assert (review_total["text"], review_total["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] is warn and discard["disabled"] is False
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["saved", "defaults"])
+def test_save_is_disabled_on_an_unchanged_form(tmp_path, case):
+    out = _drive(tmp_path, CASES[case](tmp_path / "db"), [["read", SAVE], ["read", DISCARD]])
+    assert all(read["disabled"] for read in _reads(out))
+
+
+@needs_node
+def test_a_difficulty_change_alone_enables_save_until_it_is_put_back(tmp_path):
+    difficulty = _diff("claude")
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(difficulty, value="any"), ["read", SAVE], _set(difficulty, value="hard"), ["read", SAVE],
+    ])
+    assert [read["disabled"] for read in _reads(out)] == [False, True]
+
+
+@needs_node
+@pytest.mark.parametrize("typed", ["50", "50.0", "50.00", "5e1", " 50 "])
+def test_a_whole_percentage_in_any_number_form_counts_toward_the_total(tmp_path, typed):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_diff("claude"), value="any"), _set(_ctl("claude", "build"), value=typed),
+        ["read", _total_of("build")], ["read", _total_of("review")], ["read", SAVE],
+    ])
+    build, review, save = _reads(out)
+    assert (build["text"], build["cls"]) == ("draft 100%", "re-sum")
+    assert (review["text"], review["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] is False
+
+
+@needs_node
+@pytest.mark.parametrize("typed", ["abc", "150", "5.5", "1e3", "-5", "0x32", "Infinity"])
+def test_a_share_that_is_not_a_whole_percentage_blocks_save(tmp_path, typed):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("claude", "build"), value=typed), ["read", _total_of("build")], ["read", SAVE],
+    ])
+    total, save = _reads(out)
+    assert total["cls"] == "re-sum warn" and save["disabled"]
+
+
+@needs_node
+def test_a_clean_form_follows_a_new_saved_version(tmp_path):
+    first, second = _two_polls(tmp_path)
+    out = _drive(tmp_path, first, [
+        ["read", _ctl("claude", "build")], ["poll", second], ["read", _ctl("claude", "build")],
+        ["read", _diff("claude")], ["read", _ctl("cursor", "build", "on")],
+    ])
+    before, after, difficulty, cursor = _reads(out)
+    assert (before["value"], after["value"], difficulty["value"], cursor["checked"]) == ("", "50", "hard", False)
+
+
+@needs_node
+def test_an_edited_form_is_kept_when_live_changes(tmp_path):
+    first, second = _two_polls(tmp_path)
+    out = _drive(tmp_path, first, [
+        _set(_ctl("claude", "build"), value="40"), ["poll", second], ["read", _ctl("claude", "build")],
+        ["read", _ctl("codex", "build")], ["read", _diff("claude")], ["read", DISCARD],
+        ["click", DISCARD], ["read", _ctl("claude", "build")], ["read", _ctl("codex", "build")], ["read", SAVE],
+    ])
+    kept, codex, difficulty, discard, restored, codex_live, save = _reads(out)
+    assert (kept["value"], codex["value"], difficulty["value"], discard["disabled"]) == ("40", "", "any", False)
+    assert (restored["value"], codex_live["value"], save["disabled"]) == ("50", "25", True)
+
+
+@needs_node
+def test_editing_and_clicking_save_and_discard_posts_nothing(tmp_path):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("cursor", "build", "on"), checked=True), _set(_ctl("cursor", "build"), value="10"),
+        _set(_ctl("claude", "build"), value="40"), _set(_diff("claude"), value="easy"),
+        ["read", SAVE], ["click", SAVE], ["click", DISCARD], ["fetched", None],
+    ])
+    assert _reads(out)[0]["disabled"] is False
+    fetched = next(step["fetched"] for step in out["steps"] if "fetched" in step)
+    assert "/api/session" in fetched and set(fetched) == {"/api/session", "status.json"}
 
 
 @needs_node
