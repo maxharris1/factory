@@ -647,6 +647,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "usage",  # subscription headroom per bot account (#151)
         "accounts",
         "routing",
+        "routing_editor",
         "ticket_records",
     }
     assert snapshot["feeder"] is None  # no backlog feeder has run on this database
