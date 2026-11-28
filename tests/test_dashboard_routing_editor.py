@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from lib.dashboard import collect_snapshot
+from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.pstack_pin import ROOT
 from lib.role_router import load_routing_yml
 from lib.routing_settings import change, ensure_table
@@ -304,3 +305,194 @@ def test_an_unreadable_live_value_reads_as_the_defaults(tmp_path, planted):
     editor = _editor(db, log, _yml(tmp_path))
     assert (editor["version"], editor["rows"]) == (None, SHIPPED_DEFAULT_ROWS)
     assert editor["audit"][0]["new"] == "unreadable"
+
+
+NOTES = (
+    "A fix or a re-build follows the build route stored on its ticket, not these shares.",
+    "A plan runs on the harness that builds its ticket.",
+    "Only a repo whose factory.md has a routing: block uses these shares.",
+    "A change applies to the next ticket routed for the first time; a ticket already routed keeps its route.",
+    "The guards and the cross-family review rule still apply to whichever harness is drawn.",
+)
+NOTES_HTML = '<ul class="re-notes">' + "".join(f"<li>{note}</li>" for note in NOTES) + "</ul></section>"
+SAVED_SOURCE = (
+    '<p class="re-source"><span class="chip ok">saved version {version}</span>'
+    '<span class="re-by">by max</span><span class="when">5m 00s ago</span></p>'
+)
+
+
+def _drawn(db, log, yml=None) -> str:
+    kwargs = {} if yml is None else {"routing_path": yml}
+    snapshot = collect_snapshot(db, log, now=NOW, **kwargs)
+    return _routing_editor({key: snapshot[key] for key in ("routing_editor", "generated_at_epoch")})
+
+
+def _share(share):
+    return f'<span class="re-share">{share}%</span>'
+
+
+def _seat(kind, role, model=None, *, chip="", share="", flag=""):
+    word, tone = {"on": ("on", "ok"), "off": ("off", "muted"), "na": ("not available", "muted")}[kind]
+    model_html = "" if model is None else f'<span class="re-model">{model}</span>'
+    flag_html = f'<span class="chip warn">{flag}</span>' if flag else ""
+    return (
+        f'<td class="re-seat {kind}" data-role="{role}">{model_html}'
+        f'<span class="chip {tone}">{word}</span>{share}{flag_html}</td>'
+    )
+
+
+def _total(role, share, *, rest=False, warn=False):
+    cls = "re-total warn" if warn else "re-total"
+    tail = '<span class="muted">rest by list order</span>' if rest else ""
+    return f'<td class="{cls}" data-role="{role}">{_share(share)}{tail}</td>'
+
+
+LIST_ORDER = '<span class="muted">list order</span>'
+
+
+def test_the_panel_draws_the_tracked_defaults(tmp_path):
+    db, log = seeded(tmp_path)
+    html = _drawn(db, log)
+    assert html.startswith(
+        '<section class="panel" id="routing-editor" aria-label="Routing shares"><h2><span>Routing shares</span></h2>'
+        '<p class="re-source"><span class="chip muted">tracked defaults</span></p>'
+        '<div class="re-scroll"><table class="re-table"><thead><tr><th>harness</th><th>build</th><th>review</th>'
+        "<th>difficulty</th></tr></thead><tbody>"
+        '<tr data-harness="claude"><th scope="row">claude</th>'
+        + _seat("on", "build", "claude-opus-5-5", share=LIST_ORDER)
+        + _seat("on", "review", "claude-opus-5-5", share=LIST_ORDER)
+        + '<td class="re-diff">any</td></tr>'
+    )
+    assert html.endswith(
+        '<tr data-harness="gemini"><th scope="row">gemini</th>'
+        + _seat("on", "build", "gemini-4-neon", share=_share(25))
+        + _seat("on", "review", "gemini-4-neon", share=_share(25))
+        + '<td class="re-diff">prefer hard</td></tr></tbody>'
+        '<tfoot><tr><th scope="row">total</th>'
+        + _total("build", 25, rest=True)
+        + _total("review", 25, rest=True)
+        + "<td></td></tr></tfoot></table></div>"
+        + NOTES_HTML
+    )
+    assert [part.split('"')[0] for part in html.split('data-harness="')[1:]] == ["claude", "codex", "cursor", "gemini"]
+
+
+def test_the_panel_draws_a_saved_override_with_its_version_saver_and_age(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    html = _drawn(db, log, yml)
+    assert SAVED_SOURCE.format(version=saved.row) + '<div class="re-scroll">' in html
+    assert (
+        '<tr data-harness="claude"><th scope="row">claude</th>'
+        + _seat("on", "build", "claude-opus-5-5", share=_share(50))
+        + _seat("on", "review", "claude-opus-5-5", share=_share(50))
+        + '<td class="re-diff">prefer hard</td></tr>'
+    ) in html
+    assert (
+        _seat("on", "review", "gemini-4-neon", share=_share(0)) + '<td class="re-diff">prefer easy</td></tr>'
+    ) in html
+    assert _total("build", 100) + _total("review", 100) + "<td></td></tr></tfoot>" in html
+    assert "list order" not in html
+    assert "warn" not in html.split("<tfoot>")[1]
+
+
+def test_a_role_the_table_does_not_list_is_not_available(tmp_path):
+    db, log = seeded(tmp_path)
+    html = _drawn(db, log, _yml(tmp_path, drop=(("cursor", "review"),)))
+    assert (
+        _seat("on", "build", "claude-opus-4-6", share=LIST_ORDER)
+        + '<td class="re-seat na" data-role="review"><span class="chip muted">not available</span></td>'
+        + '<td class="re-diff">any</td></tr>'
+    ) in html
+
+
+def test_a_listed_seat_with_no_model_reads_as_the_harness_default(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    table = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    for pool in table["roles"].values():
+        for candidate in pool:
+            if candidate["harness"] == "codex":
+                candidate.pop("model", None)
+    yml.write_text(yaml.safe_dump(table), encoding="utf-8")
+    html = _drawn(db, log, yml)
+    assert (
+        '<tr data-harness="codex"><th scope="row">codex</th>'
+        + _seat("on", "build", "harness default", share=LIST_ORDER)
+        + _seat("on", "review", "harness default", share=LIST_ORDER)
+        + '<td class="re-diff">any</td></tr>'
+    ) in html
+
+
+def test_the_panel_holds_no_control(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    defaults = _drawn(db, log, yml)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    for html in (defaults, _drawn(db, log, yml), _drawn(db, log, tmp_path / "absent.yml")):
+        for tag in ("<form", "<button", "<input", "<select", "<textarea"):
+            assert tag not in html
+
+
+def test_a_saver_with_markup_is_drawn_as_text(tmp_path):
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        connection.execute(
+            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+            " VALUES (?, '<b>max</b>', 'save', 'req-0', 'applied', NULL, 'defaults', ?)",
+            (NOW - 300, json.dumps(OVERRIDE)),
+        )
+    html = _drawn(db, log, _yml(tmp_path))
+    assert '<span class="re-by">by &lt;b&gt;max&lt;/b&gt;</span>' in html
+    assert "<b>" not in html
+
+
+@pytest.mark.parametrize("note", NOTES)
+def test_the_panel_states_each_fixed_note(tmp_path, note):
+    db, log = seeded(tmp_path)
+    for html in (_drawn(db, log), _drawn(db, log, tmp_path / "absent.yml")):
+        assert html.count(f"<li>{note}</li>") == 1
+        assert html.count("<li>") == 5
+
+
+def test_a_flagged_seat_shows_its_flag(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
+    assert _save(db, before, "req-1", OVERRIDE, expect=None).result == "applied"
+    html = _drawn(db, log, _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml"))
+    assert _seat("off", "build", "claude-opus-4-6", flag="not in the saved override") in html
+    assert (
+        '<tr data-harness="gemini"><th scope="row">gemini</th>'
+        + _seat("na", "build", share=_share(25), flag="no longer in routing.yml")
+    ) in html
+    assert _total("build", 75, warn=True) + _total("review", 100) + "<td></td></tr></tfoot>" in html
+
+
+@pytest.mark.parametrize(
+    ("content", "sentence"),
+    [
+        (None, "config/routing.yml not found"),
+        ("budget: [not, a, budget]\n", "config/routing.yml is invalid; Role routing lists the errors"),
+    ],
+)
+def test_a_missing_or_invalid_routing_yml_shows_that_state(tmp_path, content, sentence):
+    db, log = seeded(tmp_path)
+    saved = _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None)
+    path = tmp_path / "state.yml"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    html = _drawn(db, log, path)
+    assert SAVED_SOURCE.format(version=saved.row) + f'<p class="empty">{sentence}</p>' + NOTES_HTML in html
+    assert "<table" not in html and "re-scroll" not in html
+
+
+def test_the_table_sits_alone_in_its_scroll_box(tmp_path):
+    db, log = seeded(tmp_path)
+    html = _drawn(db, log)
+    assert html.count('<div class="re-scroll">') == 1
+    inside, after = html.split('<div class="re-scroll">')[1].split("</div>", 1)
+    assert inside.startswith('<table class="re-table">') and inside.endswith("</table>")
+    assert inside.count("<table") == 1
+    assert after.startswith('<ul class="re-notes">')
