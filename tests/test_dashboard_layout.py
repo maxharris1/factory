@@ -437,7 +437,7 @@ def test_system_page_draws_devices_accounts_and_routing_after_the_log(tmp_path: 
     html = _pages(tmp_path)["health.html"]
     assert _main_children(html) == [
         "broken", "components", "versions", ("sys-row", ["health", "log"]), "settings",
-        "accounts", "routing", "rules", "waiters",
+        "accounts", "routing", "routing-editor", "rules", "waiters",
     ]
     ids = re.findall(r'\bid="([^"]+)"', _no_script(html))
     assert len(ids) == len(set(ids)), sorted(i for i in ids if ids.count(i) > 1)
@@ -629,7 +629,8 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
         "unknown")
 
     def ran(job: str, action: str, recipient: str, number: str = "unknown") -> list[dict]:
-        return [{"job": job, "action": action, "recipient": recipient, "exposure": {**unknown, "round": number}}]
+        return [{"job": job, "action": action, "recipient": recipient, "exposure": {**unknown, "round": number},
+                 "suite_wait_seconds": None}]
     assert job["flow"] == {
         "state": "review",
         "path": ["intake", "building", "review", "fixing", "review"],
@@ -782,6 +783,8 @@ class Node {
         if (on) self.classList.add(c); else self.classList.remove(c); return on; },
       contains: (c) => self.className.split(' ').includes(c)}; }
   appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
+  insertBefore(child, ref) { if (child.parentNode) child.parentNode.removeChild(child);
+    this.children.splice(this.children.indexOf(ref), 0, child); child.parentNode = this; return child; }
   removeChild(child) { this.children = this.children.filter(c => c !== child); child.parentNode = null; return child; }
   replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });
     this.children = kids; kids.forEach(c => { c.parentNode = this; }); this._text = ''; }

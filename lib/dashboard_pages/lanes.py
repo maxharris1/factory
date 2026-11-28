@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+from typing import NamedTuple
 
 from lib.dashboard_pages.activity import _health_link
 from lib.dashboard_pages.common import (
@@ -53,16 +54,41 @@ _BAD = "#f7768e"
 INTAKE_GROUP = {
     "error": "trouble",
     "refused-intake": "trouble",
-    "waiting-blocked": "waiting",
-    "waiting-capacity": "waiting",
+    "waiting-blocked": "blocked",
+    "waiting-capacity": "next",
 }
 FED_TODAY_SECONDS = 86400
+
+INTAKE = {
+    "rows": 4,
+    "columns": [
+        {"key": "next", "label": "Next in line", "more": "more", "empty": "no ticket is waiting for capacity"},
+        {"key": "blocked", "label": "Waiting on a blocker or files",
+         "empty": "no ticket is waiting on a blocker or files",
+         "groups": 4, "chips": 6, "none": "no blocker named", "count": "{n} waiting",
+         "spread": "{n} more, spread over {m} other blockers",
+         "spread_one": "{n} more, spread over {m} other blocker"},
+        {"key": "fed", "label": "Fed today", "more": "more today", "empty": "no ticket was fed today"},
+    ],
+}
+
+FUNNEL = [
+    {"key": "eligible", "label": "Labelled ready"},
+    {"key": "waiting", "label": "Waiting", "parts": [
+        {"key": "waiting_blocked", "cls": "fb-blocked", "label": "on a blocker or files"},
+        {"key": "waiting_capacity", "cls": "fb-capacity", "label": "for capacity"},
+    ]},
+    {"key": "waiting_capacity", "label": "Next in line"},
+    {"key": "fed_today", "label": "Fed today"},
+    {"key": "fed", "label": "Into the factory", "href": "#counts"},
+]
 
 
 def lanes_table() -> dict:
     return {"tiles": TILE_STATE, "glyph": GLYPH_ORDER, "speed": QUEUE_SPEED,
             "queue_tint": QUEUE_TINT, "belt_tint": BELT_TINT,
-            "intake_group": INTAKE_GROUP, "fed_today": FED_TODAY_SECONDS}
+            "intake_group": INTAKE_GROUP, "fed_today": FED_TODAY_SECONDS, "funnel": FUNNEL,
+            "intake": INTAKE}
 
 
 def queue_speed(age: object) -> float:
@@ -402,12 +428,10 @@ _FEEDER_STATE = {
 }
 
 
-def _linear_webhook(snapshot: dict) -> str:
-    """Linear webhook health (#56), Intake's first line; only when a listener or
-    webhook-mode poller has run on this database."""
+def _linear_webhook(snapshot: dict) -> tuple[str | None, str]:
     webhook = snapshot["poller"].get("linear_webhook")
     if webhook is None:
-        return ""
+        return None, ""
     if webhook["last_received_age_seconds"] is not None:
         received = f'{duration(webhook["last_received_age_seconds"])} ago' + (
             f' ({webhook["last_event"]})' if webhook["last_event"] else ""
@@ -416,42 +440,52 @@ def _linear_webhook(snapshot: dict) -> str:
         received = "never (listener has not started)"
     else:
         received = "never"
-    extra = f'<p class="bad">warning: {_e(webhook["warning"])}</p>' if webhook["warning"] is not None else ""
+    notes = f'<p class="bad">warning: {_e(webhook["warning"])}</p>' if webhook["warning"] is not None else ""
     if webhook.get("note") is not None:
-        extra += f'<p class="muted">{_e(webhook["note"])}</p>'
-    return (
-        '<div class="irow" id="linear-webhook"><span class="ilabel">Linear webhook</span>'
-        f'<span class="itext">last received {_e(received)} · dirty queue {_e(webhook["dirty"])}</span>'
-        f"{extra}</div>"
-    )
+        notes += f'<p class="muted">{_e(webhook["note"])}</p>'
+    return f"Linear webhook · last received {received} · dirty queue {webhook['dirty']}", notes
 
 
-def intake_groups(items: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
-    groups: dict[str, list[dict]] = {"trouble": [], "waiting": [], "fed": []}
+class IntakeGroups(NamedTuple):
+    trouble: list[dict]
+    next: list[dict]
+    blocked: list[dict]
+    fed: list[dict]
+
+
+def intake_groups(items: list[dict]) -> IntakeGroups:
+    groups: dict[str, list[dict]] = {"trouble": [], "next": [], "blocked": [], "fed": []}
     for item in items:
         age = item.get("fed_age_seconds")
         group = INTAKE_GROUP.get(item["state"]) or ("fed" if age is not None and age < FED_TODAY_SECONDS else None)
         if group:
             groups[group].append(item)
-    return groups["trouble"], groups["waiting"], groups["fed"]
+    groups["fed"].sort(key=lambda item: item["fed_age_seconds"])
+    return IntakeGroups(**groups)
 
 
 def _feeder(snapshot: dict) -> str:
-    """The backlog feeder (#85), Intake's second line and its meter; only once a feeder has run."""
-    from lib.dashboard_pages.shell import px_strip
-
     feeder = snapshot.get("feeder")
     if not feeder:
         return ""
-    meter = px_strip("intake-meter", effect="meter", tint="#9ece6a", used=feeder["fed"],
-                     slots=max(1, feeder["eligible"]), seed=24, height=8, still=True)
-    return (
-        '<div class="irow" id="feeder"><span class="ilabel">Feeder</span>'
-        f'<span class="itext">eligible {_e(feeder["eligible"])} · fed {_e(feeder["fed"])} · '
-        f'waiting for capacity {_e(feeder["waiting_capacity"])} · '
-        f'waiting on blockers or files {_e(feeder.get("waiting_blocked", 0))}</span></div>'
-        f'<div class="imeter" aria-hidden="true">{meter}</div>'
-    )
+    numbers = {**feeder, "fed_today": len(intake_groups(feeder["items"]).fed)}
+    stages = []
+    for stage in FUNNEL:
+        parts = [(part, numbers.get(part["key"], 0)) for part in stage.get("parts", [])]
+        count = sum(n for _, n in parts) if parts else numbers.get(stage["key"], 0)
+        body = f'<span class="flabel">{_e(stage["label"])}</span><b class="fnum">{_e(count)}</b>'
+        if parts:
+            body += (
+                '<span class="fbar" aria-hidden="true">'
+                + "".join(f'<i class="{part["cls"]}" style="flex-grow:{_e(n)}"></i>' for part, n in parts)
+                + '</span><span class="fsplit">'
+                + "".join(f'<span>{_e(n)} {_e(part["label"])}</span>' for part, n in parts)
+                + "</span>"
+            )
+        if "href" in stage:
+            body = f'<a href="{_e(stage["href"])}">{body}</a>'
+        stages.append(f'<li class="fstage">{body}</li>')
+    return f'<ol class="funnel" id="feeder">{"".join(stages)}</ol>'
 
 
 def _tier_chip(item: dict) -> str:
@@ -461,10 +495,18 @@ def _tier_chip(item: dict) -> str:
     return _chip(f"tier {tier}" + ("" if own == tier else f" (own {'none' if own is None else own})"), "accent")
 
 
-def _intake_row(item: dict, cls: str = "what", tail: str = "") -> str:
-    state = item.get("reason") or _FEEDER_STATE.get(item["state"], item["state"])
-    ticket = f"{_short(item['repo'])}#{item['issue']}"
-    return f'<li>{_span("ticket", ticket)}{_tier_chip(item)}{_span(cls, state)}{tail}</li>'
+def _intake_ticket(item: dict) -> str:
+    return _span("ticket", f"{_short(item['repo'])}#{item['issue']}")
+
+
+def _intake_what(item: dict) -> str:
+    return _span("what", item.get("reason") or _FEEDER_STATE.get(item["state"], item["state"]))
+
+
+def _intake_row(item: dict, tail: str = "") -> str:
+    title = item.get("title")
+    title_html = f'<span class="ititle" title="{_e(title)}">{_e(title)}</span>' if title else ""
+    return f"<li>{_intake_ticket(item)}{title_html}{_tier_chip(item)}{_intake_what(item)}{tail}</li>"
 
 
 def _fed_row(item: dict) -> str:
@@ -472,33 +514,86 @@ def _fed_row(item: dict) -> str:
     return _intake_row(item, tail=pr + _when(item["fed_age_seconds"], prefix="fed ", suffix=" ago"))
 
 
+def _intake_rows(col: dict, items: list[dict], draw=_intake_row) -> str:
+    rows = INTAKE["rows"]
+    more = f'<p class="more">+{len(items) - rows} {_e(col["more"])}</p>' if items[rows:] else ""
+    return f'<ul class="feed">{"".join(draw(x) for x in items[:rows])}</ul>{more}'
+
+
+def _fed_rows(col: dict, items: list[dict]) -> str:
+    return _intake_rows(col, items, _fed_row)
+
+
+class BlockerGroups(NamedTuple):
+    drawn: list[tuple[str | None, list[dict]]]
+    more: int
+    others: int
+
+
+def _blocker_refs(item: dict) -> list[str | None]:
+    refs = list(dict.fromkeys(entry["ref"] for entry in item.get("blocked_by") or []))
+    return refs or [None]
+
+
+def blocker_groups(items: list[dict], limit: int) -> BlockerGroups:
+    groups: dict[str | None, list[dict]] = {}
+    for item in items:
+        for ref in _blocker_refs(item):
+            groups.setdefault(ref, []).append(item)
+    drawn = sorted(groups.items(), key=lambda group: -len(group[1]))[:limit]
+    shown = {ref for ref, _ in drawn}
+    left = [refs for refs in map(_blocker_refs, items) if not shown.intersection(refs)]
+    return BlockerGroups(drawn, len(left), len({ref for refs in left for ref in refs}))
+
+
+def _fill(text: str, n: int, m: int = 0) -> str:
+    return text.replace("{n}", str(n)).replace("{m}", str(m))
+
+
+def _blocker_chip(item: dict) -> str:
+    hover = " · ".join(text for text in (item.get("title"), item.get("reason")) if text)
+    title = f' title="{_e(hover)}"' if hover else ""
+    return f'<span class="chip muted"{title}>{_e(_short(item["repo"]))}#{_e(item["issue"])}</span>'
+
+
+def _blocked_groups(col: dict, items: list[dict]) -> str:
+    groups = blocker_groups(items, col["groups"])
+    chips = col["chips"]
+    blocks = []
+    for ref, members in groups.drawn:
+        head = _span("ticket", col["none"] if ref is None else _short(ref))
+        head += _span("what", _fill(col["count"], len(members)))
+        rest = _span("what", f"+{len(members) - chips}") if members[chips:] else ""
+        row = "".join(_blocker_chip(x) for x in members[:chips])
+        blocks.append(f'<div class="iblock"><div class="ihead">{head}</div><div class="ichips">{row}{rest}</div></div>')
+    spread = col["spread_one"] if groups.others == 1 else col["spread"]
+    more = f'<p class="more">{_e(_fill(spread, groups.more, groups.others))}</p>' if groups.more else ""
+    return "".join(blocks) + more
+
+
+_INTAKE_BODY = {"next": _intake_rows, "blocked": _blocked_groups, "fed": _fed_rows}
+
+
+def _intake_column(col: dict, items: list[dict]) -> str:
+    body = _INTAKE_BODY[col["key"]](col, items) if items else f'<p class="empty">{_e(col["empty"])}</p>'
+    return f'<div class="icol"><div class="igroup">{_e(col["label"])}</div>{body}</div>'
+
+
 def _intake(snapshot: dict) -> str:
     feeder = snapshot.get("feeder")
-    lines = _linear_webhook(snapshot) + _feeder(snapshot)
-    if not lines:
-        return _panel("intake", "Intake", '<div class="intake"><p class="empty">no listener or feeder has run</p></div>')
-    inner = f'<div class="intake">{lines}</div>'
+    line, notes = _linear_webhook(snapshot)
+
+    def panel(inner: str) -> str:
+        return _panel("intake", "Intake", inner, count=line, count_id="linear-webhook")
+
     if not feeder:
-        return _panel("intake", "Intake", inner)
-    trouble, waiting, fed = intake_groups(feeder["items"])
-    if trouble:
-        inner += f'<ul class="feed">{"".join(_intake_row(x, "what bad") for x in trouble)}</ul>'
-    if waiting:
-        inner += (
-            f'<div class="igroup">{len(waiting)} waiting</div>'
-            f'<ul class="feed">{"".join(_intake_row(x) for x in waiting[:3])}</ul>'
-        )
-    if waiting[3:]:
-        inner += (
-            f"<details><summary>{len(waiting) - 3} more</summary>"
-            f'<ul class="feed">{"".join(_intake_row(x) for x in waiting[3:])}</ul></details>'
-        )
-    if fed:
-        inner += (
-            f"<details><summary>{len(fed)} fed today</summary>"
-            f'<ul class="fed-more">{"".join(_fed_row(x) for x in fed)}</ul></details>'
-        )
-    return _panel("intake", "Intake", inner, count=f"{len(waiting)} waiting · {len(fed)} fed today")
+        empty = "no feeder has run" if line else "no listener or feeder has run"
+        return panel(f'<div class="intake">{notes}<p class="empty">{empty}</p></div>')
+    groups = intake_groups(feeder["items"])
+    entries = "".join(f"<li>{_intake_ticket(x)}{_intake_what(x)}</li>" for x in groups.trouble)
+    trouble_html = f'<ul class="itrouble">{entries}</ul>' if groups.trouble else ""
+    columns = "".join(_intake_column(col, getattr(groups, col["key"])) for col in INTAKE["columns"])
+    return panel(f'<div class="intake">{notes}{_feeder(snapshot)}{trouble_html}</div><div class="icols">{columns}</div>')
 
 
 def lanes_script(script: str) -> str:

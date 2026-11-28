@@ -6,31 +6,47 @@ import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
-from lib import cli
+from lib import cli, job_detail
 from lib.factory_md import FactoryConfig, parse_factory_md, trust_front_matter_changed
 from lib.orchestrate import RouteError, RouteRequest, choose_route
 from lib.pstack_pin import ROOT
 from lib.role_router import (
     BUDGETS,
+    KNOWN_HARNESSES,
     REFERENCE_MEAN_WEIGHT,
     ROUTING_PATH,
+    BuildShare,
+    Candidate,
     Draw,
     GuardFacts,
     HarnessShares,
     HeadroomReading,
+    ReviewShare,
     RoutingError,
+    Sample,
+    ShareTable,
+    SkipReason,
     TicketFacts,
     apply_argv_flags,
+    build_chances,
+    central_routing,
+    defaults_table,
     draw,
     family_for,
     load_routing_yml,
     parse_routing_yml,
+    parse_sample,
     resolve_pair,
     resolve_slot,
+    review_chances,
     routing_argv_for_detail,
+    sample_json,
+    slot_pool,
+    slot_source,
 )
 from tests.test_dispatcher import factory
 
@@ -76,6 +92,10 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
         "helper:fast",
     ):
         assert slot in cfg.roles
+    assert cfg.shares == {
+        "gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=2)
+    }
+    assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
 
 
 def test_role_slot_selection_across_ticket_types() -> None:
@@ -96,11 +116,11 @@ def test_role_slot_selection_across_ticket_types() -> None:
 @pytest.mark.parametrize(
     ("built_by", "excluded_family", "expected_harness", "expected_family"),
     [
-        (("claude", "claude-opus-4-6"), "anthropic", "gemini", "google"),
-        (("codex", "gpt-5.4"), "openai", "gemini", "google"),
+        (("claude", "claude-opus-4-6"), "anthropic", "codex", "openai"),
+        (("codex", "gpt-5.4"), "openai", "claude", "anthropic"),
         (("gemini", "gemini-2.5-pro"), "google", "codex", "openai"),
-        (("cursor", "claude-sonnet-4-6"), "anthropic", "gemini", "google"),
-        (("cursor", "gpt-5.4"), "openai", "gemini", "google"),
+        (("cursor", "claude-sonnet-4-6"), "anthropic", "codex", "openai"),
+        (("cursor", "gpt-5.4"), "openai", "claude", "anthropic"),
         (("cursor", "gemini-2.5-pro"), "google", "codex", "openai"),
     ],
 )
@@ -233,8 +253,8 @@ def test_orchestrate_choose_route_integrates_role_router() -> None:
         "openai",
     )
     assert (decision.reviewer_harness, decision.reviewer_family) == (
-        "gemini",
-        "google",
+        "claude",
+        "anthropic",
     )
     assert decision.builder_family != decision.reviewer_family
 
@@ -775,13 +795,19 @@ def _synthetic_tickets(count: int = 2000) -> list[TicketFacts]:
 _SHARES = HarnessShares(build=0.25, review=0.25)
 
 
+def _gemini(
+    role: str, ticket: TicketFacts, shares: HarnessShares, guards: GuardFacts = GuardFacts(), *, build: Draw | None = None
+) -> Draw:
+    return draw(role, ticket, shares, guards, build=build)
+
+
 def _draws(
     tickets: list[TicketFacts], guards: GuardFacts = GuardFacts()
 ) -> list[tuple[Draw, Draw]]:
     pairs = []
     for ticket in tickets:
-        build = draw("build", ticket, _SHARES, guards)
-        pairs.append((build, draw("review", ticket, _SHARES, guards, build=build)))
+        build = _gemini("build", ticket, _SHARES, guards)
+        pairs.append((build, _gemini("review", ticket, _SHARES, guards, build=build)))
     return pairs
 
 
@@ -792,13 +818,13 @@ def _review_load(pairs: list[tuple[Draw, Draw]]) -> float:
 def test_the_draw_is_a_pure_function_of_repo_ticket_and_role() -> None:
     ticket = _ticket(1851)
     expected = int.from_bytes(hashlib.sha256(b"maxharris1/factory#1851:build").digest()[:8], "big") / 2**64
-    first = draw("build", ticket, _SHARES)
+    first = _gemini("build", ticket, _SHARES)
     assert first.seed == "maxharris1/factory#1851:build"
     assert first.draw == expected
     assert first.harness == "gemini"
-    assert draw("build", replace(ticket, repo="maxharris1/factory"), _SHARES) == first
-    assert draw("review", ticket, _SHARES).seed == "maxharris1/factory#1851:review"
-    assert draw("review", ticket, _SHARES).draw != first.draw
+    assert _gemini("build", replace(ticket, repo="maxharris1/factory"), _SHARES) == first
+    assert _gemini("review", ticket, _SHARES).seed == "maxharris1/factory#1851:review"
+    assert _gemini("review", ticket, _SHARES).draw != first.draw
 
 
 def test_gemini_takes_a_quarter_of_builds_and_of_the_whole_review_load() -> None:
@@ -808,6 +834,42 @@ def test_gemini_takes_a_quarter_of_builds_and_of_the_whole_review_load() -> None
     build_share = sum(build.picked for build, _ in pairs) / len(pairs)
     assert 0.20 <= build_share <= 0.30
     assert 0.20 <= _review_load(pairs) <= 0.30
+
+
+def _draw_fields(drawn: Draw) -> tuple:
+    return (drawn.harness, drawn.draw, drawn.share, drawn.chance, drawn.picked, drawn.skipped_reason)
+
+
+def test_main_records_these_draws_for_the_synthetic_tickets() -> None:
+    cfg, _ = load_routing_yml()
+    pairs = []
+    builders = []
+    for ticket in _synthetic_tickets():
+        build = _gemini("build", ticket, _SHARES, GuardFacts())
+        builder = resolve_slot("build", routing=cfg, drawn=build)
+        review = _gemini("review", ticket, _SHARES, GuardFacts(), build=build)
+        reviewer = resolve_slot("review", routing=cfg, built_by=(builder.harness, builder.model), drawn=review)
+        pairs.append((_draw_fields(builder.draw), _draw_fields(reviewer.draw)))
+        builders.append(builder.harness)
+    digest = hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
+    assert digest == "99fe102c9bad7cb2911720227be820aecca13e0762ceeb3d37c5a93d38dc88b4"
+    assert pairs[0] == (
+        ("gemini", 0.19843802863927995, 0.25, 0.4, True, None),
+        ("gemini", 0.43270637118805133, 0.25, 0.4166666666666667, False, "same-family"),
+    )
+    assert pairs[1] == (
+        ("gemini", 0.5365697164274735, 0.25, 0.4, False, None),
+        ("gemini", 0.9017076267773627, 0.25, 0.4166666666666667, False, None),
+    )
+    assert pairs[2] == (
+        ("gemini", 0.2998017786236139, 0.25, 0.4, True, None),
+        ("gemini", 0.04044766134413603, 0.25, 0.4166666666666667, False, "same-family"),
+    )
+    assert pairs[8] == (
+        ("gemini", 0.6083530406474339, 0.25, 0.35, False, None),
+        ("gemini", 0.1102792201120518, 0.25, 0.3846153846153846, True, None),
+    )
+    assert builders.count("gemini") == 494
 
 
 def test_reference_mean_weight_is_the_mean_weight_of_the_reference_mix() -> None:
@@ -832,7 +894,7 @@ def test_reference_mean_weight_is_the_mean_weight_of_the_reference_mix() -> None
 def test_ticket_weight_scores_risk_plan_first_touches_and_type(facts: dict, weight: float) -> None:
     ticket = _ticket(1, **facts)
     assert ticket.weight == weight
-    assert draw("build", ticket, _SHARES).chance == pytest.approx(0.25 * weight / REFERENCE_MEAN_WEIGHT)
+    assert _gemini("build", ticket, _SHARES).chance == pytest.approx(0.25 * weight / REFERENCE_MEAN_WEIGHT)
 
 
 def test_hard_tickets_draw_gemini_builds_more_often_than_easy_ones() -> None:
@@ -849,16 +911,16 @@ def test_hard_tickets_draw_gemini_builds_more_often_than_easy_ones() -> None:
 
 def test_review_chance_corrects_for_this_tickets_build_chance() -> None:
     ticket = _ticket(7, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
-    build = draw("build", ticket, HarnessShares(build=0.5, review=0.25))
+    build = _gemini("build", ticket, HarnessShares(build=0.5, review=0.25))
     assert build.chance == pytest.approx(0.8)
-    review = draw("review", ticket, HarnessShares(build=0.5, review=0.25), build=build)
+    review = _gemini("review", ticket, HarnessShares(build=0.5, review=0.25), build=build)
     assert review.chance == pytest.approx(1.0)
-    lost = draw("build", ticket, _SHARES)
+    lost = _gemini("build", ticket, _SHARES)
     assert not lost.picked
-    assert draw("review", ticket, _SHARES, build=lost).chance == pytest.approx(0.25 / (1 - 0.4))
-    assert draw("review", ticket, _SHARES).chance == 0.25
-    held = draw("build", ticket, _SHARES, GuardFacts(builds_in_flight=2))
-    assert draw("review", ticket, _SHARES, build=held).chance == 0.25
+    assert _gemini("review", ticket, _SHARES, build=lost).chance == pytest.approx(0.25 / (1 - 0.4))
+    assert _gemini("review", ticket, _SHARES).chance == 0.25
+    held = _gemini("build", ticket, _SHARES, GuardFacts(builds_in_flight=2))
+    assert _gemini("review", ticket, _SHARES, build=held).chance == 0.25
 
 
 def test_gemini_keeps_a_quarter_of_reviews_when_build_draws_are_skipped() -> None:
@@ -902,9 +964,9 @@ _LOW = (HeadroomReading("five_hour", 0.1, 100.0),)
 def test_a_guard_skips_the_draw_in_order_and_still_records_it(guards: GuardFacts, reason: str) -> None:
     ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
     shares = HarnessShares(build=0.625, review=0.25)
-    open_draw = draw("build", ticket, shares)
+    open_draw = _gemini("build", ticket, shares)
     assert open_draw.picked and open_draw.skipped_reason is None
-    skipped = draw("build", ticket, shares, guards)
+    skipped = _gemini("build", ticket, shares, guards)
     assert skipped == replace(open_draw, picked=False, skipped_reason=reason)
 
 
@@ -923,22 +985,547 @@ def test_a_guard_skips_the_draw_in_order_and_still_records_it(guards: GuardFacts
 )
 def test_no_reading_or_a_fresh_reading_at_the_floor_proceeds(readings: tuple[HeadroomReading, ...]) -> None:
     ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
-    result = draw("build", ticket, HarnessShares(build=0.625), GuardFacts(readings=readings))
+    result = _gemini("build", ticket, HarnessShares(build=0.625), GuardFacts(readings=readings))
     assert result.skipped_reason is None
     assert result.picked
 
 
 def test_a_low_seven_day_reading_holds_a_review_draw_beside_a_healthy_five_hour_one() -> None:
     readings = (HeadroomReading("five_hour", 0.8, 100.0), HeadroomReading("seven_day", 0.04, 100.0))
-    review = draw("review", _ticket(3), HarnessShares(review=1.0), GuardFacts(readings=readings))
+    review = _gemini("review", _ticket(3), HarnessShares(review=1.0), GuardFacts(readings=readings))
     assert review.skipped_reason == "low-headroom"
     assert not review.picked
 
 
 def test_builds_in_flight_do_not_hold_a_review_draw() -> None:
     ticket = _ticket(3)
-    shares = HarnessShares(review=1.0, max_builds_in_flight=2)
-    review = draw("review", ticket, shares, GuardFacts(builds_in_flight=5))
+    shares = HarnessShares(build=0.25, review=1.0, max_builds_in_flight=2)
+    review = _gemini("review", ticket, shares, GuardFacts(builds_in_flight=5))
     assert review.skipped_reason is None
     assert review.picked
-    assert draw("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
+    assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
+
+
+def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    assert defaults_table(cfg) == ShareTable(
+        build=(BuildShare("gemini", 0.25, "hard"),), review=(ReviewShare("gemini", 0.25),)
+    )
+    assert defaults_table(cfg).version is None
+    assert defaults_table(cfg).build_off == frozenset() == defaults_table(cfg).review_off
+
+
+def test_a_zero_share_gives_the_defaults_table_no_entry_for_that_role() -> None:
+    review_only, _ = parse_routing_yml(_ROLES_BLOCK + "shares:\n  gemini:\n    build: 0\n    review: 0.25\n")
+    assert defaults_table(review_only) == ShareTable(review=(ReviewShare("gemini", 0.25),))
+    both_off, _ = parse_routing_yml(_ROLES_BLOCK + "shares:\n  gemini:\n    build: 0\n    review: 0\n")
+    assert defaults_table(both_off) == ShareTable()
+    absent, _ = parse_routing_yml(_ROLES_BLOCK)
+    assert defaults_table(absent) == ShareTable()
+
+
+_THREE = ("claude", "codex", "gemini")
+_SHIPPED, _ = load_routing_yml(ROOT / ROUTING_PATH)
+_POOLS = (_SHIPPED.roles["build"], _SHIPPED.roles["review"])
+
+
+def test_an_all_any_table_totalling_one_gives_each_harness_its_share() -> None:
+    table = ShareTable(
+        build=(BuildShare("claude", 0.5), BuildShare("codex", 0.25), BuildShare("gemini", 0.25)), version=1
+    )
+    for ticket in _synthetic_tickets():
+        assert build_chances(table, ticket, _THREE) == pytest.approx({"claude": 0.5, "codex": 0.25, "gemini": 0.25})
+
+
+def test_a_mixed_difficulty_table_totalling_one_gives_chances_totalling_one() -> None:
+    table = ShareTable(
+        build=(BuildShare("claude", 0.3), BuildShare("codex", 0.3, "easy"), BuildShare("gemini", 0.4, "hard")),
+        version=1,
+    )
+    for ticket in _synthetic_tickets():
+        assert sum(build_chances(table, ticket, _THREE).values()) == pytest.approx(1.0)
+
+
+def test_leaning_chances_over_one_are_scaled_to_one_and_leave_any_entries_nothing() -> None:
+    ticket = _ticket(1, "high", True, ("a", "b", "c", "d"), "feature")
+    assert ticket.weight == 2.0
+    table = ShareTable(
+        build=(BuildShare("gemini", 0.7, "hard"), BuildShare("codex", 0.2, "easy"), BuildShare("claude", 0.1)),
+        version=1,
+    )
+    chances = build_chances(table, ticket, _THREE)
+    assert list(chances) == ["gemini", "codex", "claude"]
+    assert chances["claude"] == 0.0
+    assert chances["gemini"] + chances["codex"] == pytest.approx(1.0)
+    assert chances["gemini"] / chances["codex"] == pytest.approx(1.12 / 0.08)
+
+
+def test_the_defaults_table_gives_gemini_exactly_todays_build_chance() -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    table = defaults_table(cfg)
+    for ticket in _synthetic_tickets():
+        assert build_chances(table, ticket, _THREE)["gemini"] == _gemini("build", ticket, cfg.shares["gemini"]).chance
+
+
+def test_a_versioned_table_drops_harnesses_outside_the_pool_and_rescales_the_rest() -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    pool = [c.harness for c in cfg.roles["build:feature"]]
+    assert pool == ["claude", "codex", "gemini"]
+    table = ShareTable(
+        build=(BuildShare("cursor", 0.25), BuildShare("claude", 0.5), BuildShare("codex", 0.25)), version=1
+    )
+    assert build_chances(table, _ticket(1), pool) == pytest.approx({"claude": 2 / 3, "codex": 1 / 3})
+
+
+def test_the_defaults_table_is_never_filtered_or_rescaled_by_the_pool() -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    table = defaults_table(cfg)
+    pool = [c.harness for c in cfg.roles["build:feature"]]
+    for ticket in _synthetic_tickets(200):
+        today = _gemini("build", ticket, cfg.shares["gemini"]).chance
+        assert build_chances(table, ticket, pool) == {"gemini": today}
+        assert build_chances(table, ticket, {"claude", "codex"}) == {"gemini": today}
+
+
+def _pick(chances: dict[str, float], value: float, fallback: str) -> str:
+    edge = 0.0
+    for harness, chance in chances.items():
+        edge += chance
+        if value < edge:
+            return harness
+    return fallback
+
+
+def _build_picks(table: ShareTable) -> list[tuple[TicketFacts, str]]:
+    return [
+        (t, _pick(build_chances(table, t, _THREE), _gemini("build", t, _SHARES).draw, _THREE[0]))
+        for t in _synthetic_tickets()
+    ]
+
+
+def _hard_rate(picks: list[tuple[TicketFacts, str]], harness: str) -> float:
+    group = [h for t, h in picks if t.risk == "high" and t.plan_first]
+    return sum(h == harness for h in group) / len(group)
+
+
+def _easy_rate(picks: list[tuple[TicketFacts, str]], harness: str) -> float:
+    group = [h for t, h in picks if t.risk == "low" and not t.plan_first]
+    return sum(h == harness for h in group) / len(group)
+
+
+@pytest.mark.parametrize("codex_difficulty", ["any", "easy"])
+def test_picks_from_build_chances_meet_each_share_and_lean_by_difficulty(codex_difficulty: str) -> None:
+    table = ShareTable(
+        build=(
+            BuildShare("claude", 0.5),
+            BuildShare("codex", 0.25, codex_difficulty),
+            BuildShare("gemini", 0.25, "hard"),
+        ),
+        version=1,
+    )
+    picks = _build_picks(table)
+    for harness, target in {"claude": 0.5, "codex": 0.25, "gemini": 0.25}.items():
+        assert abs(sum(h == harness for _, h in picks) / len(picks) - target) <= 0.05
+    assert _hard_rate(picks, "gemini") >= 1.5 * _easy_rate(picks, "gemini")
+    if codex_difficulty == "easy":
+        assert _easy_rate(picks, "codex") >= 1.5 * _hard_rate(picks, "codex")
+
+
+def test_the_defaults_table_gives_gemini_exactly_todays_review_chance() -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    table = defaults_table(cfg)
+    shares = cfg.shares["gemini"]
+    for ticket in _synthetic_tickets():
+        build = _gemini("build", ticket, shares)
+        today = _gemini("review", ticket, shares, build=build).chance
+        assert review_chances(table, build_chances(table, ticket, _THREE), "anthropic", *_POOLS)["gemini"] == today
+        assert review_chances(table, {}, "anthropic", *_POOLS)["gemini"] == _gemini("review", ticket, shares).chance == 0.25
+
+
+def test_a_reviewer_in_the_builders_family_gets_no_review_chance() -> None:
+    table = ShareTable(review=(ReviewShare("gemini", 0.25),))
+    assert review_chances(table, {}, "google", *_POOLS) == {"gemini": 0.0}
+
+
+def test_a_cursor_reviewer_takes_its_family_from_the_review_pool_model() -> None:
+    table = ShareTable(
+        review=(
+            ReviewShare("cursor", 0.25),
+            ReviewShare("codex", 0.25),
+            ReviewShare("claude", 0.25),
+            ReviewShare("gemini", 0.25),
+        ),
+        version=1,
+    )
+    built = {"codex": 0.5, "claude": 0.25, "gemini": 0.25}
+    chances = review_chances(table, built, "openai", *_POOLS)
+    assert chances["cursor"] == 0.0 == chances["codex"]
+
+
+def test_a_cursor_builder_counts_toward_its_build_pool_models_family() -> None:
+    table = ShareTable(
+        review=(ReviewShare("claude", 0.25), ReviewShare("codex", 0.25), ReviewShare("gemini", 0.5)), version=1
+    )
+    built = {"claude": 0.25, "cursor": 0.25, "gemini": 0.5}
+    chances = review_chances(table, built, "google", *_POOLS)
+    assert chances["claude"] == 0.5
+    assert chances["codex"] == 0.25
+    assert chances["gemini"] == 0.0
+
+
+def test_review_chances_over_one_are_scaled_to_total_one() -> None:
+    table = ShareTable(
+        review=(ReviewShare("codex", 0.5), ReviewShare("claude", 0.25), ReviewShare("gemini", 0.25)), version=1
+    )
+    chances = review_chances(table, {"claude": 0.5, "codex": 0.25, "gemini": 0.25}, "google", *_POOLS)
+    assert chances["gemini"] == 0.0
+    assert sum(chances.values()) == pytest.approx(1.0)
+    assert chances["codex"] / chances["claude"] == pytest.approx((0.5 / 0.75) / (0.25 / 0.5))
+
+
+def test_picks_from_review_chances_meet_each_reviewer_share_of_all_reviews() -> None:
+    build_table = ShareTable(
+        build=(BuildShare("claude", 0.5), BuildShare("codex", 0.25), BuildShare("gemini", 0.25)), version=1
+    )
+    review_table = ShareTable(
+        review=(ReviewShare("codex", 0.5), ReviewShare("claude", 0.25), ReviewShare("gemini", 0.25)), version=1
+    )
+    review_pool = ("codex", "claude", "gemini")
+    reviewers = []
+    for ticket in _synthetic_tickets():
+        built = build_chances(build_table, ticket, _THREE)
+        builder = _pick(built, _gemini("build", ticket, _SHARES).draw, _THREE[0])
+        family = family_for(builder, None)[0]
+        fallback = next(h for h in review_pool if family_for(h, None)[0] != family)
+        chances = review_chances(review_table, built, family, *_POOLS)
+        reviewers.append(_pick(chances, _gemini("review", ticket, _SHARES).draw, fallback))
+    for harness, target in {"codex": 0.5, "claude": 0.25, "gemini": 0.25}.items():
+        assert abs(reviewers.count(harness) / len(reviewers) - target) <= 0.06
+
+
+_DRAW_ROUTING, _ = parse_routing_yml(
+    "budget: medium\n"
+    "roles:\n"
+    "  build:\n"
+    "    - harness: claude\n"
+    "    - harness: codex\n"
+    "    - harness: gemini\n"
+    "  review:\n"
+    "    - harness: codex\n"
+    "    - harness: claude\n"
+    "    - harness: gemini\n"
+    "    - harness: cursor\n"
+    "      model: gpt-5.4\n"
+    "budget_overrides:\n"
+    "  small:\n"
+    "    review:\n"
+    "      - harness: codex\n"
+    "      - harness: claude\n"
+    "      - harness: gemini\n"
+    "shares:\n"
+    "  gemini:\n"
+    "    build: 0.25\n"
+    "    review: 0.25\n"
+)
+
+
+def _gemini_draw(role: str, picked: bool, skipped_reason: str | None = None) -> Draw:
+    return Draw(
+        role=role,
+        harness="gemini",
+        seed=f"o/r#1:{role}",
+        draw=0.1 if picked or skipped_reason else 0.9,
+        share=0.25,
+        chance=0.3,
+        picked=picked,
+        skipped_reason=skipped_reason,
+    )
+
+
+_UNPICKED = [_gemini_draw("build", False), _gemini_draw("build", False, "low-headroom"), None]
+
+
+def test_a_won_build_draw_puts_gemini_first_in_the_routing_yml_pool() -> None:
+    won = _gemini_draw("build", True)
+    slot = resolve_slot("build", routing=_DRAW_ROUTING, drawn=won)
+    assert (slot.harness, slot.source, slot.draw) == ("gemini", "routing.yml", won)
+
+
+@pytest.mark.parametrize("drawn", _UNPICKED)
+def test_a_lost_skipped_or_absent_build_draw_keeps_the_pool_as_written(drawn: Draw | None) -> None:
+    slot = resolve_slot("build", routing=_DRAW_ROUTING, drawn=drawn)
+    assert (slot.harness, slot.draw) == ("claude", drawn)
+
+
+def test_a_won_review_draw_reorders_the_budget_override_pool() -> None:
+    won = _gemini_draw("review", True)
+    slot = resolve_slot("review", routing=_DRAW_ROUTING, budget="small", built_by=("claude", None), drawn=won)
+    assert (slot.harness, slot.source, slot.draw) == ("gemini", "routing.yml", won)
+
+
+@pytest.mark.parametrize("drawn", [replace(d, role="review") if d else None for d in _UNPICKED])
+def test_an_unpicked_review_draw_keeps_the_budget_override_pool(drawn: Draw | None) -> None:
+    slot = resolve_slot("review", routing=_DRAW_ROUTING, budget="small", built_by=("claude", None), drawn=drawn)
+    assert (slot.harness, slot.draw) == ("codex", drawn)
+
+
+@pytest.mark.parametrize("drawn", [_gemini_draw("build", True), *_UNPICKED])
+def test_a_factory_md_slots_pool_is_never_reordered(drawn: Draw | None) -> None:
+    f_override, findings = parse_factory_md(
+        _factory_md(
+            "routing:\n"
+            "  slots:\n"
+            "    build:\n"
+            "      - harness: claude\n"
+            "      - harness: gemini\n"
+        )
+    )
+    assert f_override is not None and findings == []
+    slot = resolve_slot("build", routing=_DRAW_ROUTING, factory=f_override, drawn=drawn)
+    assert (slot.harness, slot.source, slot.draw) == ("claude", "factory-override", drawn)
+
+
+def test_the_legacy_fallback_ignores_a_won_draw() -> None:
+    legacy = replace(factory(ship="merge"), builder_harness="claude", reviewer_harness="codex")
+    won = _gemini_draw("build", True)
+    slot = resolve_slot("build", routing=None, factory=legacy, drawn=won)
+    assert (slot.harness, slot.source, slot.draw) == ("claude", "factory-fallback", won)
+    review = resolve_slot("review", routing=None, factory=legacy, drawn=replace(won, role="review"))
+    assert (review.harness, review.source) == ("codex", "factory-fallback")
+
+
+def test_slot_pool_gives_the_candidates_and_source_resolve_slot_picks_from() -> None:
+    f_override, findings = parse_factory_md(
+        _factory_md("routing:\n  slots:\n    build:\n      - harness: codex\n        model: gpt-5.4\n")
+    )
+    assert f_override is not None and findings == []
+    legacy = replace(factory(ship="merge"), builder_harness="claude", builder_model="claude-opus-4-6")
+    cases = [
+        ({"routing": _DRAW_ROUTING}, ("claude", "codex", "gemini"), "routing.yml"),
+        ({"routing": _DRAW_ROUTING, "factory": f_override}, ("codex",), "factory-override"),
+        ({"factory": legacy}, ("claude",), "factory-fallback"),
+    ]
+    for kwargs, harnesses, source in cases:
+        pool, got = slot_pool("build", **kwargs)
+        assert (tuple(c.harness for c in pool), got) == (harnesses, source)
+        assert slot_source("build", **kwargs) == got
+        assert resolve_slot("build", **kwargs).harness == harnesses[0]
+    assert slot_pool("build", routing=_DRAW_ROUTING, factory=f_override)[0] == (Candidate("codex", "gpt-5.4"),)
+    pool, source = slot_pool("review", routing=_DRAW_ROUTING, budget="small")
+    assert ([c.harness for c in pool], source) == (["codex", "claude", "gemini"], "routing.yml")
+
+
+@pytest.mark.parametrize("picked", [True, False])
+def test_a_gemini_built_ticket_records_its_review_draw_as_same_family(picked: bool) -> None:
+    drawn = _gemini_draw("review", picked)
+    slot = resolve_slot("review", routing=_DRAW_ROUTING, built_by=("gemini", "gemini-4-neon"), drawn=drawn)
+    assert slot.harness == "codex"
+    assert slot.draw == replace(drawn, picked=False, skipped_reason="same-family")
+
+
+def test_a_guard_reason_outranks_same_family() -> None:
+    drawn = _gemini_draw("review", False, "low-headroom")
+    slot = resolve_slot("review", routing=_DRAW_ROUTING, built_by=("gemini", "gemini-4-neon"), drawn=drawn)
+    assert slot.harness == "codex"
+    assert slot.draw == drawn
+
+
+@pytest.mark.parametrize("built_by", [("claude", "claude-opus-4-6"), ("codex", "gpt-5.4")])
+def test_a_won_review_draw_gives_a_claude_or_codex_build_a_gemini_reviewer(built_by: tuple[str, str]) -> None:
+    won = _gemini_draw("review", True)
+    slot = resolve_slot("review", routing=_DRAW_ROUTING, built_by=built_by, drawn=won)
+    assert (slot.harness, slot.family, slot.draw) == ("gemini", "google", won)
+
+
+def test_a_won_draw_never_lets_gemini_review_a_gemini_build() -> None:
+    with pytest.raises(RoutingError):
+        resolve_slot(
+            "review",
+            routing=_DRAW_ROUTING,
+            built_by=("gemini", "gemini-4-neon"),
+            refused_harnesses=("codex", "claude", "cursor"),
+            drawn=_gemini_draw("review", True),
+        )
+
+
+def _sample_ticket(**facts) -> TicketFacts:
+    return replace(_ticket(1852, plan_first=True, touches=("a", "b", "a"), ticket_type="feature"), **facts)
+
+
+def _sample(*roles: str) -> Sample:
+    ticket = _sample_ticket()
+    build = _gemini("build", ticket, _SHARES)
+    review = _gemini("review", ticket, _SHARES, build=build)
+    return Sample(**{role: {"build": build, "review": review}[role] for role in roles})
+
+
+@pytest.mark.parametrize("roles", [("build", "review"), ("build",), ("review",)])
+def test_a_sample_survives_serialize_and_parse(roles: tuple[str, ...]) -> None:
+    sample = _sample(*roles)
+    assert parse_sample(sample_json(sample)) == sample
+    assert parse_sample(json.loads(json.dumps(sample_json(sample)))) == sample
+
+
+def test_a_same_family_review_draw_survives_the_round_trip() -> None:
+    sample = _sample("build", "review")
+    sample = replace(sample, review=replace(sample.review, picked=False, skipped_reason="same-family"))
+    assert parse_sample(json.loads(json.dumps(sample_json(sample)))) == sample
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        {},
+        {"model": "gemini-4-neon"},
+        {"model": "gpt-6.2-sol", "shares_version": 7, "off": frozenset({"cursor", "claude"})},
+    ],
+)
+def test_model_shares_version_and_off_survive_the_round_trip(added: dict) -> None:
+    sample = _sample("build", "review")
+    sample = Sample(build=replace(sample.build, **added), review=replace(sample.review, **added))
+    assert parse_sample(json.loads(json.dumps(sample_json(sample)))) == sample
+
+
+def test_a_draw_serializes_its_defaults_and_a_sorted_off_list() -> None:
+    sample = _sample("build", "review")
+    raw = sample_json(replace(sample, review=replace(sample.review, off=frozenset({"cursor", "claude"}))))
+    assert (raw["build"]["model"], raw["build"]["shares_version"], raw["build"]["off"]) == (None, "defaults", [])
+    assert raw["review"]["off"] == ["claude", "cursor"]
+
+
+def test_a_stored_entry_without_the_new_keys_parses_as_the_defaults_with_nobody_off() -> None:
+    stored = {
+        "build": {
+            "chance": 0.25, "draw": 0.8345010838285246,
+            "hardness": {"plan_first": False, "risk": "high", "touches": 0, "type": None, "weight": 1.25},
+            "harness": "gemini", "picked": False, "role": "build", "seed": "maxharris1/factory#1955:build",
+            "share": 0.25, "skipped_reason": None,
+        },
+        "review": {
+            "chance": 0.3333333333333333, "draw": 0.6380682478124085, "harness": "gemini", "picked": False,
+            "role": "review", "seed": "maxharris1/factory#1955:review", "share": 0.25, "skipped_reason": None,
+        },
+    }
+    sample = parse_sample(stored)
+    assert sample is not None
+    for d in (sample.build, sample.review):
+        assert (d.model, d.shares_version, d.off) == (None, "defaults", frozenset())
+    assert parse_sample(json.loads(json.dumps(sample_json(sample)))) == sample
+
+
+def test_sample_entries_carry_exactly_the_draw_fields_and_build_hardness() -> None:
+    raw = sample_json(_sample("build", "review"))
+    fields = {
+        "role", "harness", "seed", "draw", "share", "chance", "picked", "skipped_reason",
+        "model", "shares_version", "off",
+    }
+    assert set(raw) == {"build", "review"}
+    assert set(raw["review"]) == fields
+    assert set(raw["build"]) == fields | {"hardness"}
+    assert raw["build"]["hardness"] == {
+        "risk": "high",
+        "plan_first": True,
+        "touches": 2,
+        "type": "feature",
+        "weight": _sample_ticket().weight,
+    }
+
+
+def test_only_a_build_draw_carries_hardness() -> None:
+    ticket = _sample_ticket()
+    assert _gemini("review", ticket, _SHARES).hardness is None
+    assert _gemini("build", ticket, _SHARES).hardness.touches == 2
+
+
+def _valid_raw() -> dict:
+    return json.loads(json.dumps(sample_json(_sample("build", "review"))))
+
+
+def _mutated(path: tuple[str, ...], value: object = ..., drop: bool = False) -> dict:
+    raw = _valid_raw()
+    node = raw
+    for key in path[:-1]:
+        node = node[key]
+    if drop:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        [],
+        "build",
+        {},
+        _mutated(("extra",), {}),
+        _mutated(("build",), []),
+        _mutated(("review", "seed"), drop=True),
+        _mutated(("build", "role"), "review"),
+        _mutated(("review", "harness"), 7),
+        _mutated(("review", "seed"), None),
+        _mutated(("review", "draw"), True),
+        _mutated(("review", "draw"), "0.5"),
+        _mutated(("review", "share"), 10**400),
+        _mutated(("review", "chance"), float("nan")),
+        _mutated(("review", "chance"), float("inf")),
+        _mutated(("review", "picked"), 1),
+        _mutated(("review", "skipped_reason"), "tired"),
+        _mutated(("review", "skipped_reason"), ["refused"]),
+        _mutated(("build", "hardness"), drop=True),
+        _mutated(("build", "hardness"), None),
+        _mutated(("build", "hardness", "touches"), -1),
+        _mutated(("build", "hardness", "touches"), True),
+        _mutated(("build", "hardness", "touches"), 2.0),
+        _mutated(("build", "hardness", "risk"), 3),
+        _mutated(("build", "hardness", "plan_first"), "yes"),
+        _mutated(("build", "hardness", "type"), drop=True),
+        _mutated(("build", "hardness", "weight"), False),
+        _mutated(("build", "hardness", "weight"), float("nan")),
+        _mutated(("review", "model"), 7),
+        _mutated(("review", "model"), ["gpt-6.2-sol"]),
+        _mutated(("review", "shares_version"), None),
+        _mutated(("review", "shares_version"), "v2"),
+        _mutated(("review", "shares_version"), 0),
+        _mutated(("review", "shares_version"), -1),
+        _mutated(("review", "shares_version"), True),
+        _mutated(("review", "shares_version"), 2.0),
+        _mutated(("build", "off"), None),
+        _mutated(("build", "off"), "claude"),
+        _mutated(("build", "off"), {"claude": True}),
+        _mutated(("build", "off"), [""]),
+        _mutated(("build", "off"), ["claude", ""]),
+        _mutated(("build", "off"), ["claude", 7]),
+    ],
+)
+def test_a_malformed_sample_parses_to_none(raw: object) -> None:
+    assert parse_sample(raw) is None
+
+
+def test_extra_keys_inside_an_entry_are_ignored() -> None:
+    raw = _mutated(("review", "note"), "x")
+    assert parse_sample(raw) == _sample("build", "review")
+
+
+def test_the_worst_case_sample_fits_inline_in_job_detail() -> None:
+    longest: SkipReason = max(get_args(SkipReason), key=len)
+    ticket = TicketFacts(
+        repo="o" * 39 + "/" + "r" * 100,
+        ticket=9_999_999,
+        risk="medium",
+        plan_first=True,
+        touches=tuple(f"lib/file_{n}.py" for n in range(40)),
+        ticket_type="refactoring",
+    )
+    shares = HarnessShares(build=0.3333333333333333, review=0.2777777777777778)
+    routing = central_routing()
+    pools = [*routing.roles.values(), *(p for o in routing.budget_overrides.values() for p in o.values())]
+    model = max((c.model or "" for pool in pools if pool != "inherit" for c in pool), key=len)
+    added = {"model": model, "shares_version": 9_999_999, "off": frozenset(KNOWN_HARNESSES)}
+    build = replace(_gemini("build", ticket, shares), picked=False, skipped_reason=longest, **added)
+    review = replace(_gemini("review", ticket, shares, build=build), picked=False, skipped_reason=longest, **added)
+    raw = sample_json(Sample(build=build, review=review))
+    assert len(json.dumps(raw, separators=(",", ":"))) < job_detail.INLINE_LIMIT
+    assert len(json.dumps(raw)) < job_detail.INLINE_LIMIT

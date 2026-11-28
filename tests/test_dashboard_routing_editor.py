@@ -1,0 +1,1529 @@
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+
+import pytest
+import yaml
+
+from lib import harness_report
+from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard_page import app_css, page_script
+from lib.dashboard_pages import routing_editor
+from lib.dashboard_pages.routing_editor import _routing_editor
+from lib.dashboard_static import read_asset
+from lib.pstack_pin import ROOT
+from lib.role_router import load_routing_yml
+from lib.routing_settings import REASONS as CODES
+from lib.routing_settings import _observed_roles, change, ensure_table, observed, refresh_observed
+from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard_efficiency import _inner
+from tests.test_dashboard_golden import ROUTING_EDITOR
+from tests.test_dashboard_layout import _run_page, needs_node, run_harness
+from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
+from tests.test_dashboard_settings import SIGNED_IN
+from tests.test_dashboard_settings_accounts import SCOPED_PICK, SET_ACTION
+from tests.test_dashboard_shell import _place_harness
+from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
+
+SHIPPED_YML = ROOT / "config" / "routing.yml"
+TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+OVERRIDE = {
+    "claude": {"difficulty": "hard", "build": 50, "review": 50},
+    "codex": {"difficulty": "any", "build": 25, "review": 50},
+    "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+}
+OVERRIDE_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
+
+
+def _cell(model, share, *, listed=True, on=True, flag=None):
+    return {"model": model, "listed": listed, "on": on, "share": share, "flag": flag}
+
+
+def _row(harness, difficulty, build, review):
+    return {"harness": harness, "difficulty": difficulty, "build": build, "review": review}
+
+
+def _yml(tmp_path: Path, *, drop: tuple[tuple[str, str], ...] = (), name: str = "routing.yml") -> Path:
+    table = yaml.safe_load(SHIPPED_YML.read_text(encoding="utf-8"))
+    for harness, role in drop:
+        for slot, pool in table["roles"].items():
+            if slot.split(":")[0] == role:
+                table["roles"][slot] = [c for c in pool if c["harness"] != harness]
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(table), encoding="utf-8")
+    return path
+
+
+def _config(path: Path):
+    config, _ = load_routing_yml(path)
+    assert config is not None
+    return config
+
+
+def _save(db, yml, request_id, value, *, expect, actor="max", now=NOW - 300):
+    return change(
+        db,
+        _config(yml),
+        request_id=request_id,
+        actor=actor,
+        approver=actor,
+        action="save",
+        expect=expect,
+        value=value,
+        now=now,
+    )
+
+
+def _reset(db, yml, request_id, *, expect, actor="max", now=NOW - 100):
+    return change(
+        db, _config(yml), request_id=request_id, actor=actor, approver=actor, action="reset", expect=expect, now=now
+    )
+
+
+def _editor(db, log, yml=None) -> dict:
+    kwargs = {} if yml is None else {"routing_path": yml}
+    return collect_snapshot(db, log, now=NOW, **kwargs)["routing_editor"]
+
+
+SHIPPED_DEFAULT_ROWS = [
+    _row("claude", "any", _cell("claude-opus-5-5", None), _cell("claude-opus-5-5", None)),
+    _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-sol", None)),
+    _row("cursor", "any", _cell("claude-opus-4-6", None), _cell("gpt-5.4", None)),
+    _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", 25)),
+]
+
+
+WEEK = 7 * 86400
+MISSING_LIVE = {"state": "missing", "since": None, "computed_at": None, "roles": None}
+IDLE = {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []}
+BUILD_ONLY = {
+    "build": {"tickets": 2, "risk_high": 1, "plan_first": 0, "overlap": 0, "rows": [
+        {"harness": "codex", "model": "gpt-5", "tickets": 2, "risk_high": 1, "plan_first": 0}]},
+    "review": IDLE,
+}
+
+
+def test_defaults_list_every_editable_harness(tmp_path):
+    db, log = seeded(tmp_path)
+    assert _editor(db, log) == {
+        "state": "ok",
+        "version": None,
+        "saved_by": None,
+        "saved_at": None,
+        "rows": SHIPPED_DEFAULT_ROWS,
+        "audit": [],
+        "live": MISSING_LIVE,
+    }
+
+
+def test_a_saved_override_reads_back_with_version_saver_and_shares(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    outcome = _save(db, yml, "req-1", OVERRIDE, expect=None, actor="max")
+    assert outcome.result == "applied"
+    editor = _editor(db, log, yml)
+    assert (editor["state"], editor["version"], editor["saved_by"], editor["saved_at"]) == (
+        "ok", outcome.row, "max", NOW - 300,
+    )
+    assert editor["rows"] == [
+        _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
+        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
+        _row(
+            "cursor", "any",
+            _cell("claude-opus-4-6", None, on=False, flag="unmentioned"),
+            _cell("gpt-5.4", None, on=False, flag="unmentioned"),
+        ),
+        _row("gemini", "easy", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", 0)),
+    ]
+
+
+def test_a_harness_named_without_a_role_is_off_with_no_flag(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    value = {**OVERRIDE, "cursor": {"difficulty": "any"}}
+    assert _save(db, yml, "req-1", value, expect=None).result == "applied"
+    cursor = _editor(db, log, yml)["rows"][2]
+    assert cursor == _row(
+        "cursor", "any", _cell("claude-opus-4-6", None, on=False), _cell("gpt-5.4", None, on=False)
+    )
+
+
+def test_a_reset_reads_as_the_defaults_again(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    assert _reset(db, yml, "req-2", expect=saved.row).result == "applied"
+    editor = _editor(db, log, yml)
+    assert (editor["version"], editor["saved_by"], editor["saved_at"]) == (None, None, None)
+    assert editor["rows"] == SHIPPED_DEFAULT_ROWS
+    assert [row["action"] for row in editor["audit"]] == ["reset", "save"]
+
+
+def test_missing_or_invalid_routing_yml_keeps_the_version_and_drops_the_rows(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    broken = tmp_path / "broken.yml"
+    broken.write_text("budget: [not, a, budget]\n", encoding="utf-8")
+    for path, state in ((tmp_path / "absent.yml", "missing"), (broken, "invalid")):
+        editor = _editor(db, log, path)
+        assert (editor["state"], editor["version"], editor["saved_by"], editor["rows"]) == (
+            state, saved.row, "max", [],
+        )
+        assert [row["id"] for row in editor["audit"]] == [saved.row]
+
+
+def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
+    assert _save(db, before, "req-1", OVERRIDE, expect=None).result == "applied"
+    after = _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml")
+    assert _editor(db, log, after)["rows"] == [
+        _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
+        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
+        _row(
+            "cursor", "any",
+            _cell("claude-opus-4-6", None, on=False, flag="unmentioned"),
+            _cell("gpt-5.4", None, on=False, flag="unmentioned"),
+        ),
+        _row(
+            "gemini", "easy",
+            _cell(None, 25, listed=False, on=False, flag="unlisted"),
+            _cell("gemini-4-neon", 0),
+        ),
+    ]
+
+
+def test_a_harness_the_table_dropped_from_both_roles_keeps_its_row(tmp_path):
+    db, log = seeded(tmp_path)
+    assert _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None).result == "applied"
+    after = _yml(tmp_path, drop=(("gemini", "build"), ("gemini", "review")), name="after.yml")
+    gemini = _editor(db, log, after)["rows"][-1]
+    assert gemini == _row(
+        "gemini", "easy",
+        _cell(None, 25, listed=False, on=False, flag="unlisted"),
+        _cell(None, 0, listed=False, on=False, flag="unlisted"),
+    )
+
+
+FLAT = {
+    "claude": {"difficulty": "any", "build": 50, "review": 25},
+    "codex": {"difficulty": "any", "build": 25, "review": 50},
+    "gemini": {"difficulty": "any", "build": 25, "review": 25},
+}
+FLAT_LINE = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
+
+
+def _four_changes(db, yml):
+    first = _save(db, yml, "req-1", FLAT, expect=None, actor="max", now=NOW - 400)
+    second = _save(db, yml, "req-2", OVERRIDE, expect=first.row, actor="max", now=NOW - 300)
+    bad = {**OVERRIDE, "claude": {"difficulty": "hard", "build": 60, "review": 50}}
+    refused = _save(db, yml, "req-3", bad, expect=second.row, actor="sam", now=NOW - 200)
+    reset = _reset(db, yml, "req-4", expect=second.row, actor="max", now=NOW - 100)
+    assert refused.result == "refused" and reset.result == "applied"
+    return first, second, refused, reset
+
+
+def test_audit_lists_two_saves_a_refusal_and_a_reset_newest_first(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    first, second, refused, reset = _four_changes(db, yml)
+    assert _editor(db, log, yml)["audit"] == [
+        {"id": reset.row, "at": NOW - 100, "actor": "max", "action": "reset", "result": "applied",
+         "error": None, "previous": OVERRIDE_LINE, "new": "defaults"},
+        {"id": refused.row, "at": NOW - 200, "actor": "sam", "action": "save", "result": "refused",
+         "error": "build-total", "previous": OVERRIDE_LINE, "new": "refused"},
+        {"id": second.row, "at": NOW - 300, "actor": "max", "action": "save", "result": "applied",
+         "error": None, "previous": FLAT_LINE, "new": OVERRIDE_LINE},
+        {"id": first.row, "at": NOW - 400, "actor": "max", "action": "save", "result": "applied",
+         "error": None, "previous": "defaults", "new": FLAT_LINE},
+    ]
+
+
+def test_audit_keeps_the_newest_ten(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    expect = None
+    rows = []
+    for n in range(12):
+        outcome = _save(db, yml, f"req-{n}", OVERRIDE, expect=expect, now=NOW - 1000 + n)
+        expect = outcome.row
+        rows.append(outcome.row)
+    assert [row["id"] for row in _editor(db, log, yml)["audit"]] == rows[::-1][:10]
+
+
+def test_a_database_without_the_table_reads_as_defaults(tmp_path):
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'routing_audit'"
+        ).fetchone() is None
+    editor = _editor(db, log, _yml(tmp_path))
+    assert (editor["version"], editor["audit"], editor["rows"]) == (None, [], SHIPPED_DEFAULT_ROWS)
+
+
+def test_routing_audit_is_read_on_the_snapshot_connection_inside_its_transaction(tmp_path, monkeypatch):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    traces: list[tuple[str, list[str]]] = []
+    connect = sqlite3.connect
+
+    def spy(target, *args, **kwargs):
+        connection = connect(target, *args, **kwargs)
+        statements: list[str] = []
+        traces.append((str(target), statements))
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", spy)
+    collect_snapshot(db, log, now=NOW, routing_path=yml)
+    touching = [(target, s) for target, s in traces if any("routing_audit" in line for line in s)]
+    assert len(touching) == 1
+    target, statements = touching[0]
+    assert "mode=ro" in target
+    begin = statements.index("BEGIN")
+    commit = statements.index("COMMIT")
+    reads = [i for i, line in enumerate(statements) if "routing_audit" in line]
+    assert len(reads) >= 2
+    assert all(begin < i < commit for i in reads)
+
+
+def test_a_planted_token_never_reaches_status_json(tmp_path):
+    db, log = seeded(tmp_path)
+    good = json.dumps({"claude": {"difficulty": "any", "build": 100, "review": 100}})
+    planted = json.dumps({TOKEN: {"difficulty": "any", "build": 100}, "claude": {"difficulty": "any", "build": 100}})
+    rows = [
+        ("2027-01-15T07:50:00+00:00", f"max {TOKEN}", "save", "applied", None, "defaults", good),
+        (NOW - 500, "max", "save", "refused", f"bad {TOKEN}", good, "refused"),
+        (NOW - 400, "x" * 200, "save", "applied", None, good, TOKEN),
+        (NOW - 300, "max", "save", "applied", None, TOKEN, planted),
+    ]
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        for n, (at, actor, action, result, error, previous, new) in enumerate(rows):
+            connection.execute(
+                "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (at, actor, action, f"req-{n}", result, error, previous, new),
+            )
+    snapshot = collect_snapshot(db, log, now=NOW, routing_path=_yml(tmp_path))
+    dumped = json.dumps(snapshot)
+    assert TOKEN not in dumped and TOKEN[4:] not in dumped
+    editor = snapshot["routing_editor"]
+    newest, long_actor, refusal, oldest = editor["audit"]
+    assert newest["previous"] == "unreadable"
+    assert newest["new"] == "build: claude 100"
+    assert long_actor["new"] == "unreadable"
+    assert "x" * 81 not in long_actor["actor"]
+    assert refusal["error"] != f"bad {TOKEN}"
+    assert oldest["at"] == NOW - 600
+    assert [row["harness"] for row in editor["rows"]] == ["claude", "codex", "cursor", "gemini"]
+
+
+@pytest.mark.parametrize("planted", [TOKEN, f"{{\"{TOKEN}\": 1}}"])
+def test_an_unreadable_live_value_reads_as_the_defaults(tmp_path, planted):
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        connection.execute(
+            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+            " VALUES (?, 'max', 'save', 'req-0', 'applied', NULL, 'defaults', ?)",
+            (NOW - 10, planted),
+        )
+    editor = _editor(db, log, _yml(tmp_path))
+    assert (editor["version"], editor["rows"]) == (None, SHIPPED_DEFAULT_ROWS)
+    assert editor["audit"][0]["new"] == "unreadable"
+
+
+NOTES = (
+    "A fix or a re-build follows the build route stored on its ticket, not these shares.",
+    "A plan runs on the harness that builds its ticket.",
+    "Only a repo whose factory.md has a routing: block uses these shares.",
+    "A change applies to the next ticket routed for the first time; a ticket already routed keeps its route.",
+    "The guards and the cross-family review rule still apply to whichever harness is drawn.",
+)
+NOTES_HTML = '<ul class="re-notes">' + "".join(f"<li>{note}</li>" for note in NOTES) + "</ul>"
+SUB_HTML = '<h3 class="re-sub">Recent changes</h3>'
+LIVE_HEAD = "<thead><tr>" + "".join(
+    f"<th>{name}</th>" for name in ("harness", "target", "model", "tickets", "risk-high", "plan-first")
+) + "</tr></thead>"
+WINDOW_HTML = '<span>window 7d 0h</span><span class="when">computed 1m 00s ago</span>'
+
+
+def _live_source(tone, window=""):
+    return f'<p class="re-source"><span class="chip {tone}">live distribution</span>{window}</p>'
+
+
+def _no_data(tone, sentence, window=""):
+    return f'<div class="re-live">{_live_source(tone, window)}<p class="empty">no data: {sentence}</p></div>'
+
+
+BOTH_HTML = '<span class="muted">a ticket run by two harnesses or models counts in both lines</span>'
+NOT_AVAILABLE = '<span class="muted">not available</span>'
+OFF = '<span class="muted">off</span>'
+UNKNOWN = '<span class="muted">unknown</span>'
+
+
+def _of(count, total, share=None):
+    return f'<td>{"" if share is None else _share(share)}<span class="re-of">{count} of {total}</span></td>'
+
+
+def _zeros(tickets, risk_high, plan_first):
+    return (_of(0, tickets), _of(0, risk_high), _of(0, plan_first))
+
+
+def _line(model, cells, harness=None, target=None, span=1):
+    model_html = f'<span class="re-model">{model}</span>' if model else '<span class="muted">not recorded</span>'
+    head = f'<th scope="row" rowspan="{span}">{harness}</th><td rowspan="{span}">{target}</td>' if harness else ""
+    return f'<tr>{head}<td>{model_html}</td>{"".join(cells)}</tr>'
+
+
+def _live_role(role, counts, *lines):
+    cells = (
+        '<td colspan="3">no data: no ticket ran in the window</td>' if counts is None
+        else "".join(f"<td>{count}</td>" for count in counts)
+    )
+    head = f'<th scope="rowgroup" colspan="3">{role}</th>'
+    return f'<tbody data-role="{role}"><tr class="re-role">{head}{cells}</tr>{"".join(lines)}</tbody>'
+
+
+def _live_block(build, review):
+    return (
+        f'<div class="re-live">{_live_source("ok", WINDOW_HTML + BOTH_HTML)}'
+        f'<div class="re-live-scroll"><table class="re-live-table">{LIVE_HEAD}{build}{review}</table></div></div>'
+    )
+
+
+MISSING_BLOCK = _no_data("muted", "the live numbers have not been computed yet")
+NO_CHANGES_HTML = SUB_HTML + '<p class="empty">No change has been saved or refused yet</p></section>'
+SAVED_SOURCE = (
+    '<p class="re-source"><span class="chip ok">saved version {version}</span>'
+    '<span class="re-by">by max</span><span class="when">5m 00s ago</span></p>'
+)
+
+
+def _drawn(db, log, yml=None) -> str:
+    kwargs = {} if yml is None else {"routing_path": yml}
+    snapshot = collect_snapshot(db, log, now=NOW, **kwargs)
+    return _routing_editor({key: snapshot[key] for key in ("routing_editor", "generated_at_epoch")})
+
+
+def _share(share):
+    return f'<span class="re-share">{share}%</span>'
+
+
+def _seat(kind, role, model=None, *, chip="", share="", flag=""):
+    word, tone = {"on": ("on", "ok"), "off": ("off", "muted"), "na": ("not available", "muted")}[kind]
+    model_html = "" if model is None else f'<span class="re-model">{model}</span>'
+    flag_html = f'<span class="chip warn">{flag}</span>' if flag else ""
+    return (
+        f'<td class="re-seat {kind}" data-role="{role}">{model_html}'
+        f'<span class="chip {tone}">{word}</span>{share}{flag_html}</td>'
+    )
+
+
+def _total(role, share, *, rest=False, warn=False):
+    cls = "re-total warn" if warn else "re-total"
+    tail = '<span class="muted">rest by list order</span>' if rest else ""
+    return f'<td class="{cls}" data-role="{role}">{_share(share)}{tail}</td>'
+
+
+LIST_ORDER = '<span class="muted">list order</span>'
+
+
+def test_the_panel_draws_the_tracked_defaults(tmp_path):
+    db, log = seeded(tmp_path)
+    html = _drawn(db, log)
+    assert html.startswith(
+        '<section class="panel" id="routing-editor" aria-label="Routing shares"><h2><span>Routing shares</span></h2>'
+        '<p class="re-source"><span class="chip muted">tracked defaults</span></p>'
+        '<div class="re-scroll"><table class="re-table"><thead><tr><th>harness</th><th>build</th><th>review</th>'
+        "<th>difficulty</th></tr></thead><tbody>"
+        '<tr data-harness="claude"><th scope="row">claude</th>'
+        + _seat("on", "build", "claude-opus-5-5", share=LIST_ORDER)
+        + _seat("on", "review", "claude-opus-5-5", share=LIST_ORDER)
+        + '<td class="re-diff">any</td></tr>'
+    )
+    assert html.endswith(
+        '<tr data-harness="gemini"><th scope="row">gemini</th>'
+        + _seat("on", "build", "gemini-4-neon", share=_share(25))
+        + _seat("on", "review", "gemini-4-neon", share=_share(25))
+        + '<td class="re-diff">prefer hard</td></tr></tbody>'
+        '<tfoot><tr><th scope="row">total</th>'
+        + _total("build", 25, rest=True)
+        + _total("review", 25, rest=True)
+        + "<td></td></tr></tfoot></table></div>"
+        + MISSING_BLOCK
+        + NOTES_HTML
+        + NO_CHANGES_HTML
+    )
+    assert [part.split('"')[0] for part in html.split('data-harness="')[1:]] == ["claude", "codex", "cursor", "gemini"]
+
+
+def test_the_panel_draws_a_saved_override_with_its_version_saver_and_age(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    html = _drawn(db, log, yml)
+    assert SAVED_SOURCE.format(version=saved.row) + '<div class="re-scroll">' in html
+    assert (
+        '<tr data-harness="claude"><th scope="row">claude</th>'
+        + _seat("on", "build", "claude-opus-5-5", share=_share(50))
+        + _seat("on", "review", "claude-opus-5-5", share=_share(50))
+        + '<td class="re-diff">prefer hard</td></tr>'
+    ) in html
+    assert (
+        _seat("on", "review", "gemini-4-neon", share=_share(0)) + '<td class="re-diff">prefer easy</td></tr>'
+    ) in html
+    assert _total("build", 100) + _total("review", 100) + "<td></td></tr></tfoot>" in html
+    assert "list order" not in html
+    assert "warn" not in html.split("<tfoot>")[1]
+
+
+def test_a_role_the_table_does_not_list_is_not_available(tmp_path):
+    db, log = seeded(tmp_path)
+    html = _drawn(db, log, _yml(tmp_path, drop=(("cursor", "review"),)))
+    assert (
+        _seat("on", "build", "claude-opus-4-6", share=LIST_ORDER)
+        + '<td class="re-seat na" data-role="review"><span class="chip muted">not available</span></td>'
+        + '<td class="re-diff">any</td></tr>'
+    ) in html
+
+
+def test_a_listed_seat_with_no_model_reads_as_the_harness_default(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    table = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    for pool in table["roles"].values():
+        for candidate in pool:
+            if candidate["harness"] == "codex":
+                candidate.pop("model", None)
+    yml.write_text(yaml.safe_dump(table), encoding="utf-8")
+    html = _drawn(db, log, yml)
+    assert (
+        '<tr data-harness="codex"><th scope="row">codex</th>'
+        + _seat("on", "build", "harness default", share=LIST_ORDER)
+        + _seat("on", "review", "harness default", share=LIST_ORDER)
+        + '<td class="re-diff">any</td></tr>'
+    ) in html
+
+
+def test_the_panel_holds_no_control(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    defaults = _drawn(db, log, yml)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    (tmp_path / "four").mkdir()
+    four_db, four_log = seeded(tmp_path / "four")
+    _four_changes(four_db, yml)
+    renders = (defaults, _drawn(db, log, yml), _drawn(db, log, tmp_path / "absent.yml"), _drawn(four_db, four_log, yml))
+    for html in renders:
+        for tag in ("<form", "<button", "<input", "<select", "<textarea"):
+            assert tag not in html
+
+
+def test_a_saver_with_markup_is_drawn_as_text(tmp_path):
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        connection.execute(
+            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+            " VALUES (?, '<b>max</b>', 'save', 'req-0', 'applied', NULL, 'defaults', ?)",
+            (NOW - 300, json.dumps(OVERRIDE)),
+        )
+    html = _drawn(db, log, _yml(tmp_path))
+    assert '<span class="re-by">by &lt;b&gt;max&lt;/b&gt;</span>' in html
+    assert "<b>&lt;b&gt;max&lt;/b&gt;</b>" in html
+    assert html.count("<b>") == 1
+
+
+@pytest.mark.parametrize("note", NOTES)
+def test_the_panel_states_each_fixed_note(tmp_path, note):
+    db, log = seeded(tmp_path)
+    for html in (_drawn(db, log), _drawn(db, log, tmp_path / "absent.yml")):
+        assert html.count(f"<li>{note}</li>") == 1
+        assert html.count("<li>") == 5
+
+
+def test_a_flagged_seat_shows_its_flag(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
+    assert _save(db, before, "req-1", OVERRIDE, expect=None).result == "applied"
+    html = _drawn(db, log, _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml"))
+    assert _seat("off", "build", "claude-opus-4-6", flag="not in the saved override") in html
+    assert (
+        '<tr data-harness="gemini"><th scope="row">gemini</th>'
+        + _seat("na", "build", share=_share(25), flag="no longer in routing.yml")
+    ) in html
+    assert _total("build", 75, warn=True) + _total("review", 100) + "<td></td></tr></tfoot>" in html
+
+
+@pytest.mark.parametrize(
+    ("content", "sentence"),
+    [
+        (None, "config/routing.yml not found"),
+        ("budget: [not, a, budget]\n", "config/routing.yml is invalid; Role routing lists the errors"),
+    ],
+)
+def test_a_missing_or_invalid_routing_yml_shows_that_state(tmp_path, content, sentence):
+    db, log = seeded(tmp_path)
+    saved = _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None)
+    path = tmp_path / "state.yml"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    html = _drawn(db, log, path)
+    assert (
+        SAVED_SOURCE.format(version=saved.row) + f'<p class="empty">{sentence}</p>' + MISSING_BLOCK + NOTES_HTML
+        + SUB_HTML + '<ul class="feed">'
+        + _change_html(saved.row, "max", "save", "applied", f"defaults → {OVERRIDE_LINE}", "5m 00s ago")
+        + "</ul></section>"
+    ) in html
+    assert "<table" not in html and "re-scroll" not in html
+
+
+def test_the_table_sits_alone_in_its_scroll_box(tmp_path):
+    db, log = seeded(tmp_path)
+    html = _drawn(db, log)
+    assert html.count('<div class="re-scroll">') == 1
+    inside, after = html.split('<div class="re-scroll">')[1].split("</div>", 1)
+    assert inside.startswith('<table class="re-table">') and inside.endswith("</table>")
+    assert inside.count("<table") == 1
+    assert after.startswith(MISSING_BLOCK + '<ul class="re-notes">')
+
+
+def _rules(css):
+    return [tuple(line[:-1].split("{", 1)) for line in css.splitlines()]
+
+
+def test_the_css_names_only_existing_colour_tokens():
+    defined = set(re.findall(r"(--[\w-]+):", read_asset("css/common_base.css")))
+    used = set(re.findall(r"var\((--[\w-]+)\)", routing_editor.CSS))
+    assert used and used <= defined
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", routing_editor.CSS)
+    assert all(line.startswith(("#routing-editor", ".re-")) for line in routing_editor.CSS.splitlines())
+
+
+def test_only_the_table_has_a_minimum_width_and_its_box_scrolls():
+    rules = dict(_rules(routing_editor.CSS))
+    assert rules[".re-scroll"] == "overflow-x:auto"
+    assert [selector for selector, body in _rules(routing_editor.CSS) if "min-width" in body] == [".re-table"]
+    assert "overflow-wrap:anywhere" in rules[".re-source"]
+    assert rules["#routing-editor .feed li"] == "overflow-wrap:anywhere"
+
+
+@needs_chrome
+def test_a_375px_page_does_not_scroll_sideways(tmp_path, browser):
+    db, log = seeded(tmp_path)
+    saver = "x" * 80
+    reason = "y" * 80
+    _insert(db, NOW - 300, saver, "applied", None, new=json.dumps(OVERRIDE))
+    _insert(db, NOW - 200, "sam", "refused", reason, new="refused")
+    html = _drawn(db, log, _yml(tmp_path))
+    assert f'<span class="re-by">by {saver}</span>' in html
+    assert f"<b>{saver}</b>" in html
+    assert f'<span class="what">{reason}</span>' in html
+    browser.open(
+        f'<!doctype html><style>{app_css()}{routing_editor.CSS}</style>'
+        f'<a id="link" class="link live"></a><main>{html}</main>',
+        375,
+    )
+    assert browser.eval("document.documentElement.scrollWidth") == 375
+    box = browser.eval("(function (b) { return [b.scrollWidth, b.clientWidth]; })(document.querySelector('.re-scroll'))")
+    assert box[0] > box[1]
+    edges = browser.eval(
+        "(function (panel) { return [panel.getBoundingClientRect().right].concat("
+        "Array.from(panel.querySelectorAll('.feed li > *'), function (e) { return e.getBoundingClientRect().right; }));"
+        " })(document.getElementById('routing-editor'))"
+    )
+    assert len(edges) == 13
+    assert all(right <= edges[0] for right in edges[1:])
+
+
+@needs_chrome
+def test_a_375px_page_with_live_lines_does_not_scroll_sideways(tmp_path, browser):
+    db, log = seeded(tmp_path)
+    model = "m" * 128
+    _store_live(db, shares=_build(_ran("codex", model, 2, 1), _ran("zeta", None, 1), risk_high=1), **ONE_MINUTE)
+    html = _drawn(db, log)
+    assert f'<span class="re-model">{model}</span>' in html
+    browser.open(
+        f'<!doctype html><style>{app_css()}{routing_editor.CSS}</style>'
+        f'<a id="link" class="link live"></a><main>{html}</main>',
+        375,
+    )
+    assert browser.eval("document.documentElement.scrollWidth") == 375
+    box = browser.eval(
+        "(function (b) { return [b.scrollWidth, b.clientWidth]; })(document.querySelector('.re-live-scroll'))"
+    )
+    assert box[0] > box[1]
+
+
+def test_the_golden_fixture_has_the_keys_of_a_real_value(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    real = _editor(db, log, yml)
+    fixture = ROUTING_EDITOR["routing_editor"]
+    assert fixture.keys() == real.keys()
+    for row in fixture["rows"]:
+        assert row.keys() == real["rows"][0].keys()
+        for role in ("build", "review"):
+            assert row[role].keys() == real["rows"][0][role].keys()
+    assert len(fixture["audit"]) == 4
+    for change_row in fixture["audit"]:
+        assert change_row.keys() == real["audit"][0].keys()
+    live = fixture["live"]
+    assert live["state"] == "ok"
+    assert live.keys() == real["live"].keys()
+    assert _observed_roles(json.dumps(live["roles"])) == live["roles"]
+
+
+def _insert(db, at, actor, result, error, *, new="defaults"):
+    with sqlite3.connect(db) as connection:
+        ensure_table(connection)
+        count = connection.execute("SELECT COUNT(*) FROM routing_audit").fetchone()[0]
+        connection.execute(
+            "INSERT INTO routing_audit (at, actor, action, request_id, result, error, previous, new)"
+            " VALUES (?, ?, 'save', ?, ?, ?, 'defaults', ?)",
+            (at, actor, f"req-{count}", result, error, new),
+        )
+
+
+def _change_html(row_id, actor, action, result, what, when):
+    tone = {"applied": "ok", "refused": "bad"}[result]
+    return (
+        f'<li><span class="re-id">#{row_id}</span><b>{actor}</b><span>{action}</span>'
+        f'<span class="chip {tone}">{result}</span><span class="what">{what}</span>'
+        f'<span class="when">{when}</span></li>'
+    )
+
+
+def test_the_panel_lists_four_changes_newest_first(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    first, second, refused, reset = _four_changes(db, yml)
+    html = _drawn(db, log, yml)
+    assert html[html.index('<h3 class="re-sub">'):] == (
+        '<h3 class="re-sub">Recent changes</h3><ul class="feed">'
+        + _change_html(reset.row, "max", "reset", "applied", f"{OVERRIDE_LINE} → defaults", "1m 40s ago")
+        + _change_html(refused.row, "sam", "save", "refused", "the build shares do not total 100", "3m 20s ago")
+        + _change_html(second.row, "max", "save", "applied", f"{FLAT_LINE} → {OVERRIDE_LINE}", "5m 00s ago")
+        + _change_html(first.row, "max", "save", "applied", f"defaults → {FLAT_LINE}", "6m 40s ago")
+        + "</ul></section>"
+    )
+
+
+def test_the_panel_says_when_no_change_has_been_recorded(tmp_path):
+    db, log = seeded(tmp_path)
+    assert _drawn(db, log).endswith(NOTES_HTML + NO_CHANGES_HTML)
+
+
+def test_the_reason_words_cover_the_collector_codes():
+    assert set(routing_editor.REASONS) == {*CODES, "changed"}
+    assert all(isinstance(words, str) and words for words in routing_editor.REASONS.values())
+
+
+def test_an_unknown_reason_is_drawn_as_written_and_escaped(tmp_path):
+    db, log = seeded(tmp_path)
+    _insert(db, NOW - 60, "sam", "refused", "<b>nope", new="refused")
+    html = _drawn(db, log, _yml(tmp_path))
+    assert '<span class="what">&lt;b&gt;nope</span>' in html
+    assert "<b>nope" not in html
+
+
+def test_a_change_with_an_unreadable_time_shows_a_dash(tmp_path):
+    db, log = seeded(tmp_path)
+    _insert(db, "not a time", "max", "applied", None, new=json.dumps(OVERRIDE))
+    feed = _drawn(db, log, _yml(tmp_path)).split('<ul class="feed">')[1]
+    assert feed.endswith('<span class="when">—</span></li></ul></section>')
+    assert "ago" not in feed
+
+
+def _store_live(db, *, shares=BUILD_ONLY, since=NOW - WEEK, computed_at=NOW - 60):
+    assert refresh_observed(db, now=NOW - 60)
+    text = shares if isinstance(shares, str) else json.dumps(shares)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE routing_live SET since = ?, computed_at = ?, shares = ?", (since, computed_at, text))
+    connection.close()
+
+
+def test_live_is_missing_without_a_table_or_a_row(tmp_path):
+    db, log = seeded(tmp_path)
+    assert _editor(db, log)["live"] == MISSING_LIVE
+
+    assert refresh_observed(db, now=NOW)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM routing_live")
+    connection.close()
+    assert _editor(db, log)["live"] == MISSING_LIVE
+
+
+def _with(role, **changes):
+    return {**BUILD_ONLY, role: {**BUILD_ONLY[role], **changes}}
+
+
+def _split(key, total, overlap, rows):
+    build = {"tickets": 2 - overlap, "risk_high": 0, "plan_first": 0, key: total, "overlap": overlap, "rows": [
+        {"harness": "claude", "model": "claude-opus", "tickets": 1, "risk_high": 0, "plan_first": 0, key: rows[0]},
+        {"harness": "codex", "model": "gpt-5", "tickets": 1, "risk_high": 0, "plan_first": 0, key: rows[1]},
+    ]}
+    return {**BUILD_ONLY, "build": build}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"shares": "not json"},
+        {"shares": {"build": BUILD_ONLY["build"]}},
+        {"shares": _with("review", extra=0)},
+        {"shares": _with("build", tickets=2.0)},
+        {"shares": _with("build", tickets="2")},
+        {"shares": _with("build", risk_high=3)},
+        {"computed_at": "not a stamp"},
+        {"shares": _with("build", overlap=True)},
+        {"shares": _with("build", rows=BUILD_ONLY["build"]["rows"] * 2)},
+        {"shares": _with("build", rows=[])},
+        {"shares": _with("build", rows=[{**BUILD_ONLY["build"]["rows"][0], "harness": 7}])},
+        {"shares": _with("build", rows=[{**BUILD_ONLY["build"]["rows"][0], "model": ["gpt-5"]}])},
+        {"since": NOW},
+        {"shares": _with("build", tickets=12, risk_high=10)},
+        {"shares": _with("build", tickets=1, overlap=1)},
+        {"shares": _with("build", risk_high=2)},
+        {"shares": _with("build", risk_high=0)},
+        {"shares": _with("build", plan_first=1)},
+        {"shares": _with("build", overlap=1)},
+        {"shares": _split("risk_high", 1, 0, (1, 1))},
+        {"shares": _split("plan_first", 1, 0, (1, 1))},
+    ],
+    ids=["not-json", "missing-role", "extra-key", "float-count", "string-count", "risk-above-tickets", "unreadable-stamp",
+         "bool-count", "duplicate-row", "no-rows-for-tickets", "number-harness", "list-model",
+         "since-after-computed", "totals-above-rows", "row-above-tickets", "risk-above-rows", "row-above-risk",
+         "plan-above-rows", "overlap-off-rows", "risk-overlap-above-overlap", "plan-overlap-above-overlap"],
+)
+def test_live_is_invalid_for_a_malformed_row(tmp_path, stored):
+    db, log = seeded(tmp_path)
+    _store_live(db, **stored)
+    assert _editor(db, log)["live"] == {"state": "invalid", "since": None, "computed_at": None, "roles": None}
+
+
+@pytest.mark.parametrize("key", ["risk_high", "plan_first"])
+@pytest.mark.parametrize(("total", "overlap", "rows"), [(1, 1, (1, 1)), (1, 1, (1, 0)), (2, 0, (1, 1))])
+def test_live_is_ok_when_shared_flagged_tickets_fit_the_overlap(tmp_path, key, total, overlap, rows):
+    db, log = seeded(tmp_path)
+    shares = _split(key, total, overlap, rows)
+    _store_live(db, shares=shares)
+    assert _editor(db, log)["live"]["roles"] == shares
+
+
+def test_live_is_ok_for_a_model_name_the_harness_report_accepts(tmp_path):
+    db, log = seeded(tmp_path)
+    model = "m" * 128
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = 'd-claude-build-1'",
+            (json.dumps({"routing": {"builder_model": model}}),),
+        )
+    connection.close()
+    assert refresh_observed(db, now=NOW)
+
+    live = _editor(db, log)["live"]
+    assert live["state"] == "ok"
+    assert model in {row["model"] for row in live["roles"]["build"]["rows"]}
+
+
+def test_live_is_stale_after_an_hour(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, computed_at=NOW - 3601)
+    assert _editor(db, log)["live"] == {
+        "state": "stale", "since": NOW - WEEK, "computed_at": NOW - 3601, "roles": None,
+    }
+
+
+def test_live_is_ok_and_the_snapshot_never_calls_the_harness_report(tmp_path, monkeypatch):
+    db, log = seeded(tmp_path)
+    assert refresh_observed(db, now=NOW - 60)
+    roles = observed(db, now=NOW - 60)
+
+    def no_report(*args, **kwargs):
+        raise AssertionError("the snapshot must not run the harness report")
+
+    monkeypatch.setattr(harness_report, "rows", no_report)
+    assert _editor(db, log, tmp_path / "absent.yml")["live"] == {
+        "state": "ok", "since": NOW - 60 - WEEK, "computed_at": NOW - 60, "roles": roles,
+    }
+
+
+def test_an_idle_role_is_ok_with_zero_tickets(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, computed_at=NOW + 5)
+    live = _editor(db, log)["live"]
+    assert (live["state"], live["roles"]) == ("ok", BUILD_ONLY)
+    assert live["roles"]["review"] == IDLE
+
+
+BOTH_ROLES = {
+    "build": {"tickets": 3, "risk_high": 1, "plan_first": 2, "overlap": 0, "rows": [
+        {"harness": "codex", "model": "gpt-5", "tickets": 2, "risk_high": 1, "plan_first": 1},
+        {"harness": "claude", "model": "claude-opus", "tickets": 1, "risk_high": 0, "plan_first": 1}]},
+    "review": {"tickets": 2, "risk_high": 1, "plan_first": 1, "overlap": 0, "rows": [
+        {"harness": "claude", "model": "claude-opus", "tickets": 2, "risk_high": 1, "plan_first": 1}]},
+}
+EMPTY_WINDOW = {"build": IDLE, "review": IDLE}
+ONE_MINUTE = {"since": NOW - 60 - WEEK, "computed_at": NOW - 60}
+STALE = {"since": NOW - 3601 - WEEK, "computed_at": NOW - 3601}
+NO_DATA_CASES = {
+    "empty_window": {"shares": EMPTY_WINDOW, **ONE_MINUTE},
+    "one_role": {"shares": BUILD_ONLY, **ONE_MINUTE},
+    "missing": None,
+    "invalid": {"shares": "not json"},
+    "stale": STALE,
+}
+
+
+def _live_drawn(tmp_path, stored) -> str:
+    db, log = seeded(tmp_path)
+    if stored is not None:
+        _store_live(db, **stored)
+    html = _drawn(db, log)
+    return html[html.index('<div class="re-live">'):html.index('<ul class="re-notes">')]
+
+
+BOTH_ROLES_BLOCK = _live_block(
+    _live_role(
+        "build", (3, 1, 2),
+        _line("claude-opus", (_of(1, 3, 33), _of(0, 1), _of(1, 2, 50)), "claude", LIST_ORDER),
+        _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(1, 2, 50)), "codex", LIST_ORDER),
+        _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER),
+        _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
+    ),
+    _live_role(
+        "review", (2, 1, 1),
+        _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", LIST_ORDER),
+        _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", LIST_ORDER),
+        _line("gpt-5.4", _zeros(2, 1, 1), "cursor", LIST_ORDER),
+        _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(25)),
+    ),
+)
+
+
+def test_the_live_block_states_the_window_the_age_and_each_role_total(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    html = _drawn(db, log)
+    assert "</tfoot></table></div>" + BOTH_ROLES_BLOCK + '<ul class="re-notes">' in html
+    assert html.count(BOTH_HTML) == 1
+
+
+def test_a_one_role_window_says_no_ticket_ran_for_the_idle_role(tmp_path):
+    assert _live_drawn(tmp_path, NO_DATA_CASES["one_role"]) == _live_block(
+        _live_role(
+            "build", (2, 1, 0),
+            _line("claude-opus-5-5", _zeros(2, 1, 0), "claude", LIST_ORDER),
+            _line("gpt-5", (_of(2, 2, 100), _of(1, 1, 100), _of(0, 0)), "codex", LIST_ORDER),
+            _line("claude-opus-4-6", _zeros(2, 1, 0), "cursor", LIST_ORDER),
+            _line("gemini-4-neon", _zeros(2, 1, 0), "gemini", _share(25)),
+        ),
+        _live_role("review", None),
+    )
+
+
+def test_an_empty_window_says_no_ticket_ran_for_both_roles(tmp_path):
+    assert _live_drawn(tmp_path, NO_DATA_CASES["empty_window"]) == _live_block(
+        _live_role("build", None), _live_role("review", None)
+    )
+
+
+def _seeded_jobs(tmp_path: Path) -> dict:
+    (tmp_path / "jobs").mkdir(parents=True)
+    jobs = Db(tmp_path / "jobs" / "orch.db")
+    _seed_claude_codex_and_gemini(jobs)
+    return observed(jobs.path, now=WEEK + 100)
+
+
+def test_the_live_block_draws_seeded_claude_codex_and_gemini_jobs(tmp_path):
+    drawn = _live_drawn(tmp_path, {"shares": _seeded_jobs(tmp_path), **ONE_MINUTE})
+    assert drawn == _live_block(
+        _live_role(
+            "build", (3, 1, 2),
+            _line("claude-opus-5-5", _zeros(3, 1, 2), "claude", LIST_ORDER),
+            _line("gpt-5", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "codex", LIST_ORDER),
+            _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER),
+            _line("gemini-3", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "gemini", _share(25)),
+        ),
+        _live_role(
+            "review", (3, 1, 2),
+            _line("claude-opus", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "claude", LIST_ORDER),
+            _line("gpt-5", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "codex", LIST_ORDER),
+            _line("gpt-5.4", _zeros(3, 1, 2), "cursor", LIST_ORDER),
+            _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
+        ),
+    )
+    assert (
+        '<tr><th scope="row" rowspan="1">gemini</th><td rowspan="1"><span class="re-share">25%</span></td>'
+        '<td><span class="re-model">gemini-3</span></td>'
+        '<td><span class="re-share">33%</span><span class="re-of">1 of 3</span></td>'
+        '<td><span class="re-share">100%</span><span class="re-of">1 of 1</span></td>'
+        '<td><span class="re-of">0 of 2</span></td></tr>'
+    ) in drawn
+
+
+def _build(*rows, risk_high=0, plan_first=0):
+    tickets = sum(row["tickets"] for row in rows)
+    build = {"tickets": tickets, "risk_high": risk_high, "plan_first": plan_first, "overlap": 0, "rows": list(rows)}
+    return {"build": build, "review": IDLE}
+
+
+def _ran(harness, model, tickets, risk_high=0, plan_first=0):
+    return {"harness": harness, "model": model, "tickets": tickets, "risk_high": risk_high, "plan_first": plan_first}
+
+
+TWO_MODELS = _build(_ran("codex", "gpt-5", 2, 1), _ran("codex", None, 1), risk_high=1)
+UNLISTED = _build(_ran("zeta", "z-1", 1), _ran("gemini", "gemini-3", 1), _ran("alpha", "a-1", 2))
+PROTO = _build(_ran("__proto__", "<b>m</b>", 1))
+
+
+def _build_body(drawn):
+    return drawn[drawn.index('<tbody data-role="build">'):drawn.index('<tbody data-role="review">')]
+
+
+def test_two_models_of_one_harness_share_its_harness_and_target_cells(tmp_path):
+    body = _build_body(_live_drawn(tmp_path, {"shares": TWO_MODELS, **ONE_MINUTE}))
+    assert (
+        _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(0, 0)), "codex", LIST_ORDER, span=2)
+        + _line(None, (_of(1, 3, 33), _of(0, 1), _of(0, 0)))
+        + _line("claude-opus-4-6", _zeros(3, 1, 0), "cursor", LIST_ORDER)
+    ) in body
+
+
+def test_harnesses_the_editor_does_not_list_follow_in_stored_order(tmp_path):
+    body = _build_body(_live_drawn(tmp_path, {"shares": UNLISTED, **ONE_MINUTE}))
+    assert body.endswith(
+        _line("gemini-3", (_of(1, 4, 25), _of(0, 0), _of(0, 0)), "gemini", _share(25))
+        + _line("z-1", (_of(1, 4, 25), _of(0, 0), _of(0, 0)), "zeta", NOT_AVAILABLE)
+        + _line("a-1", (_of(2, 4, 50), _of(0, 0), _of(0, 0)), "alpha", NOT_AVAILABLE)
+        + "</tbody>"
+    )
+
+
+def test_a_saved_override_sets_each_target(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    html = _drawn(db, log, yml)
+    assert _live_role(
+        "build", (3, 1, 2),
+        _line("claude-opus", (_of(1, 3, 33), _of(0, 1), _of(1, 2, 50)), "claude", _share(50)),
+        _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(1, 2, 50)), "codex", _share(25)),
+        _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", OFF),
+        _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
+    ) + _live_role(
+        "review", (2, 1, 1),
+        _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", _share(50)),
+        _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", _share(50)),
+        _line("gpt-5.4", _zeros(2, 1, 1), "cursor", OFF),
+        _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(0)),
+    ) in html
+
+
+def test_a_missing_routing_yml_marks_every_target_unknown_and_draws_no_zero_line(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    html = _drawn(db, log, tmp_path / "absent.yml")
+    assert _live_role(
+        "build", (3, 1, 2),
+        _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(1, 2, 50)), "codex", UNKNOWN),
+        _line("claude-opus", (_of(1, 3, 33), _of(0, 1), _of(1, 2, 50)), "claude", UNKNOWN),
+    ) + _live_role(
+        "review", (2, 1, 1),
+        _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", UNKNOWN),
+    ) in html
+
+
+def test_a_seat_the_table_dropped_is_not_available_and_draws_only_what_ran(tmp_path):
+    yml = _yml(tmp_path, drop=(("gemini", "build"),))
+    db, log = seeded(tmp_path / "ran")
+    _store_live(db, shares=_seeded_jobs(tmp_path), **ONE_MINUTE)
+    ran = _build_body(_drawn(db, log, yml))
+    assert ran.endswith(
+        _line("gemini-3", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "gemini", NOT_AVAILABLE) + "</tbody>"
+    )
+    db, log = seeded(tmp_path / "idle")
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    idle = _build_body(_drawn(db, log, yml))
+    assert ">gemini<" not in idle
+    assert idle.endswith(_line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER) + "</tbody>")
+
+
+ROUNDING = {"round_1_of_8": (1, 8, 13), "round_1_of_300": (1, 300, 1), "round_299_of_300": (299, 300, 99)}
+
+
+def _rounding(count, total):
+    return _build(_ran("codex", "gpt-5", count), _ran("claude", "claude-opus", total - count))
+
+
+@pytest.mark.parametrize(
+    ("case", "block"),
+    [
+        ("missing", MISSING_BLOCK),
+        ("invalid", _no_data("warn", "the stored live numbers could not be read")),
+        ("stale", _no_data(
+            "warn", "the live numbers are stale",
+            '<span>window 7d 0h</span><span class="when">computed 1h 00m ago</span>',
+        )),
+    ],
+)
+def test_a_missing_invalid_or_stale_live_row_draws_no_table(tmp_path, case, block):
+    drawn = _live_drawn(tmp_path, NO_DATA_CASES[case])
+    assert drawn == block
+    assert "re-live-table" not in drawn
+    assert "counts in both lines" not in drawn
+
+
+BOTH = ["server", pytest.param("script", marks=needs_node)]
+POLLED_AT = NOW + 3
+
+
+def _snapshot(db, log, yml=None, *, at=POLLED_AT) -> dict:
+    kwargs = {} if yml is None else {"routing_path": yml}
+    return collect_snapshot(db, log, now=at, **kwargs)
+
+
+def _panel(tmp_path, snapshot, render) -> str:
+    if render == "server":
+        return _inner(render_pages(snapshot)["health.html"], "routing-editor")
+    return _run_page(tmp_path, snapshot, "health", ["routing-editor"])["html"]["routing-editor"]
+
+
+def _defaults(tmp_path):
+    return _snapshot(*seeded(tmp_path))
+
+
+def _saved(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    return _snapshot(db, log, yml)
+
+
+def _flagged(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
+    _save(db, before, "req-1", OVERRIDE, expect=None)
+    return _snapshot(db, log, _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml"))
+
+
+def _missing(tmp_path):
+    db, log = seeded(tmp_path)
+    _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None)
+    return _snapshot(db, log, tmp_path / "absent.yml")
+
+
+def _invalid(tmp_path):
+    db, log = seeded(tmp_path)
+    _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None)
+    broken = tmp_path / "broken.yml"
+    broken.write_text("budget: [not, a, budget]\n", encoding="utf-8")
+    return _snapshot(db, log, broken)
+
+
+def _changes(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _four_changes(db, yml)
+    return _snapshot(db, log, yml)
+
+
+def _hostile(tmp_path):
+    db, log = seeded(tmp_path)
+    _insert(db, NOW - 300, "<b>max</b>", "applied", None, new=json.dumps(OVERRIDE))
+    _insert(db, NOW - 60, "sam", "refused", "<b>nope", new="refused")
+    _insert(db, "not a time", "max", "applied", None, new=json.dumps(OVERRIDE))
+    return _snapshot(db, log, _yml(tmp_path))
+
+
+def _live(stored):
+    def build(tmp_path):
+        db, log = seeded(tmp_path)
+        if stored is not None:
+            _store_live(db, **stored)
+        return _snapshot(db, log)
+    return build
+
+
+def _live_saved(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    return _snapshot(db, log, yml)
+
+
+def _live_no_yml(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    return _snapshot(db, log, tmp_path / "absent.yml")
+
+
+def _seat_na(tmp_path):
+    db, log = seeded(tmp_path)
+    _store_live(db, shares=_seeded_jobs(tmp_path), **ONE_MINUTE)
+    return _snapshot(db, log, _yml(tmp_path, drop=(("gemini", "build"),)))
+
+
+CASES = {
+    "defaults": _defaults, "saved": _saved, "flagged": _flagged, "missing": _missing,
+    "invalid": _invalid, "changes": _changes, "hostile": _hostile,
+    "live": _live({"shares": BOTH_ROLES, **ONE_MINUTE}), "one_role": _live(NO_DATA_CASES["one_role"]),
+    "empty_window": _live(NO_DATA_CASES["empty_window"]), "live_invalid": _live(NO_DATA_CASES["invalid"]),
+    "live_stale": _live(NO_DATA_CASES["stale"]),
+    "seeded_jobs": lambda tmp_path: _live({"shares": _seeded_jobs(tmp_path), **ONE_MINUTE})(tmp_path),
+    "two_models": _live({"shares": TWO_MODELS, **ONE_MINUTE}), "unlisted": _live({"shares": UNLISTED, **ONE_MINUTE}),
+    "live_saved": _live_saved, "live_no_yml": _live_no_yml, "seat_na": _seat_na,
+    **{name: _live({"shares": _rounding(count, total), **ONE_MINUTE}) for name, (count, total, _) in ROUNDING.items()},
+    "proto": _live({"shares": PROTO, **ONE_MINUTE}),
+}
+
+
+@pytest.mark.parametrize("render", BOTH)
+@pytest.mark.parametrize("case", CASES)
+def test_server_and_script_draw_the_same_panel(tmp_path, case, render):
+    snapshot = CASES[case](tmp_path / "db")
+    server = _panel(tmp_path, snapshot, "server")
+    assert server == _routing_editor(snapshot).split(">", 1)[1].rsplit("<", 1)[0]
+    assert _panel(tmp_path, snapshot, render) == server
+
+
+@pytest.mark.parametrize("render", BOTH)
+@pytest.mark.parametrize(("case", "share"), [(name, share) for name, (_, _, share) in ROUNDING.items()])
+def test_a_share_rounds_half_up_and_stays_between_1_and_99(tmp_path, case, share, render):
+    count, total, _ = ROUNDING[case]
+    snapshot = CASES[case](tmp_path / "db")
+    drawn = _panel(tmp_path, snapshot, render)
+    assert f'<td>{_share(share)}<span class="re-of">{count} of {total}</span></td>' in drawn
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_a_harness_named_proto_and_a_model_with_markup_draw_as_text(tmp_path, render):
+    snapshot = CASES["proto"](tmp_path / "db")
+    drawn = _panel(tmp_path, snapshot, render)
+    assert _line("&lt;b&gt;m&lt;/b&gt;", (_of(1, 1, 100), _of(0, 0), _of(0, 0)), "__proto__", NOT_AVAILABLE) in drawn
+    assert "<b>m</b>" not in drawn
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_no_count_cell_prints_a_zero_percent(tmp_path, case):
+    drawn = _routing_editor(CASES[case](tmp_path / "db"))
+    live = drawn[drawn.index('<div class="re-live">'):drawn.index('<ul class="re-notes">')]
+    assert not [cell for cell in re.findall(r"<td>(.*?)</td>", live) if ">0%<" in cell]
+
+
+def test_the_system_page_mounts_the_panel_directly_after_role_routing(tmp_path):
+    pages = render_pages(_defaults(tmp_path))
+    html = re.sub(r"<script>.*?</script>", "", pages["health.html"], flags=re.S)
+    mounts = re.findall(r'<section class="panel[^"]*" id="([^"]+)"', html)
+    assert mounts[mounts.index("routing"):][:3] == ["routing", "routing-editor", "rules"]
+    assert [name for name, page in pages.items() if 'id="routing-editor"' in page] == ["health.html"]
+
+
+def _grab_harness() -> str:
+    return _place_harness().replace(
+        "    } else if (kind === 'put') {",
+        "    } else if (kind === 'grab') {\n"
+        "      steps.push({grab: ids[arg].children.map(c => c.html()).join('')});\n"
+        "    } else if (kind === 'put') {",
+    )
+
+
+@needs_node
+def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first = _snapshot(db, log, yml)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    second = _snapshot(db, log, yml, at=POLLED_AT + 5)
+    box = {"in": "routing-editor", "cls": "re-scroll", "top": 137}
+    actions = [["grab", "routing-editor"], ["put", box], ["poll", second], ["grab", "routing-editor"], ["where", None]]
+    out = run_harness(tmp_path, _grab_harness(), page_script(first.get("statechart")), first, "health",
+                      ["routing-editor"], actions)
+    before, after = (step["grab"] for step in out["steps"] if "grab" in step)
+    assert before == _panel(tmp_path, first, "server")
+    assert after == _panel(tmp_path, second, "server") != before
+    scroll = next(step["scroll"] for step in out["steps"] if "where" in step)
+    assert ["re-scroll", 0, 137, True] in scroll
+    for html in (before, after):
+        assert '<table class="re-table">' in html
+        assert not re.search(r"<(form|button|input|select|textarea)\b", html)
+
+
+FETCH = "global.fetch = (url, opts) => {\n"
+STATUS_FETCH = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
+ACT_KEY = "    } else if (kind === 'key') {\n"
+READ_ACTION = (
+    "    } else if (kind === 'read') {\n"
+    "      const node = pick(arg);\n"
+    "      if (!node) throw new Error('nothing to read: ' + JSON.stringify(arg));\n"
+    "      steps.push({read: {value: node.value, checked: node.checked, disabled: node.disabled,\n"
+    "        text: node.textContent, cls: node.className, connected: node.isConnected}});\n"
+    "    } else if (kind === 'fetched') {\n"
+    "      steps.push({fetched: fetched.slice()});\n"
+    "    } else if (kind === 'page') {\n"
+    "      steps.push({page: body.children.map(c => c.attrs.id ? '#' + c.attrs.id : c.html())});\n"
+)
+KEPT = re.compile(
+    r'<span class="re-edit">.*?</span>|<select[^>]*>.*?</select>|<span class="re-sum[^"]*">[^<]*</span>'
+    r'|<div class="re-form">.*?</div>'
+)
+SAVE = {"attr": {"data-op": "save"}}
+READ_ONLY_NOTE = '<p class="re-readonly">read-only: sign-in is not available here</p>'
+DISCARD = {"attr": {"data-op": "discard"}}
+
+
+def _editor_harness(session: dict | None) -> str:
+    harness = _grab_harness()
+    for needle in (FETCH, STATUS_FETCH, ACT_KEY, SCOPED_PICK[0]):
+        assert needle in harness
+    stub = "" if session is None else (
+        "  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
+        f"    Promise.resolve({json.dumps(session)})}});\n"
+    )
+    return (harness.replace(FETCH, "const fetched = [];\n" + FETCH + "  fetched.push(url);\n")
+            .replace(STATUS_FETCH, stub + STATUS_FETCH)
+            .replace(ACT_KEY, SET_ACTION + READ_ACTION + ACT_KEY).replace(*SCOPED_PICK))
+
+
+def _drive(tmp_path, snapshot, actions=(), *, session=SIGNED_IN, ids=("routing-editor",)) -> dict:
+    return run_harness(tmp_path / "run", _editor_harness(session), page_script(snapshot.get("statechart")), snapshot,
+                       "health", list(ids), list(actions))
+
+
+def _ctl(harness, role, what="percent"):
+    return {"attr": {"aria-label": f"{harness} {role} {what}"}}
+
+
+def _diff(harness):
+    return {"attr": {"aria-label": f"{harness} difficulty"}}
+
+
+def _set(spec, **props):
+    return ["set", {"pick": spec, "props": props}]
+
+
+def _total_of(role):
+    return {"within": {"cls": "re-total", "attr": {"data-role": role}}, "cls": "re-sum"}
+
+
+def _reads(out) -> list[dict]:
+    return [step["read"] for step in out["steps"] if "read" in step]
+
+
+def _two_polls(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first = _snapshot(db, log, yml)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    return first, _snapshot(db, log, yml, at=POLLED_AT + 5)
+
+
+def _pages(out) -> list[list[str]]:
+    return [step["page"] for step in out["steps"] if "page" in step]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["saved", "missing"])
+@pytest.mark.parametrize("session", [None, {"signed_in": False}], ids=["no-sign-in", "signed-out"])
+def test_signed_out_the_panel_is_the_server_render_and_the_read_only_note_sits_before_it(tmp_path, session, case):
+    snapshot = CASES[case](tmp_path / "db")
+    actions = [["page", None], ["poll", snapshot], ["page", None]]
+    out = _drive(tmp_path, snapshot, actions, session=session, ids=("settings", "routing-editor"))
+    html = out["html"]["routing-editor"]
+    assert html == _panel(tmp_path, snapshot, "server")
+    assert not re.search(r"<(input|select|button)\b", html)
+    for page in _pages(out):
+        assert page == ["#settings", READ_ONLY_NOTE, "#routing-editor"]
+
+
+@needs_node
+def test_signed_in_there_is_no_read_only_note(tmp_path):
+    snapshot = _saved(tmp_path / "db")
+    out = _drive(tmp_path, snapshot, [["page", None]], ids=("settings", "routing-editor"))
+    assert _pages(out) == [["#settings", "#routing-editor"]]
+    assert "re-readonly" not in out["html"]["routing-editor"]
+
+
+@needs_node
+def test_signed_in_each_listed_seat_has_a_toggle_and_a_percentage(tmp_path):
+    snapshot = _flagged(tmp_path / "db")
+    html = _drive(tmp_path, snapshot)["html"]["routing-editor"]
+    assert KEPT.sub("", html) == _panel(tmp_path, snapshot, "server")
+    listed = [(h, r) for h in ("claude", "codex", "cursor") for r in ("build", "review")] + [("gemini", "review")]
+    for harness, role in listed:
+        assert html.count(f'aria-label="{harness} {role} on"') == 1
+        assert html.count(f'<input class="re-pct" type="number" min="0" max="100" step="1" '
+                          f'aria-label="{harness} {role} percent">') == 1
+    assert html.count('type="checkbox"') == html.count('class="re-pct"') == len(listed)
+    assert "gemini build" not in html
+    options = '<option value="hard">prefer hard</option><option value="any">any</option><option value="easy">prefer easy</option>'
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        assert f'<select aria-label="{harness} difficulty">{options}</select>' in html
+    assert '<button type="button" data-op="save">Save</button><button type="button" data-op="discard">Discard</button>' in html
+
+
+@needs_node
+def test_the_controls_start_from_the_live_values(tmp_path):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        ["read", _ctl("claude", "build", "on")], ["read", _ctl("claude", "build")],
+        ["read", _ctl("cursor", "build", "on")], ["read", _ctl("cursor", "build")],
+        ["read", _diff("claude")], ["read", _diff("gemini")],
+        ["read", _ctl("gemini", "review")], ["read", _total_of("build")], ["read", SAVE], ["read", DISCARD],
+    ])
+    on, pct, cursor_on, cursor_pct, claude_diff, gemini_diff, gemini_review, total, save, discard = _reads(out)
+    assert (on["checked"], pct["value"], pct["disabled"]) == (True, "50", False)
+    assert (cursor_on["checked"], cursor_pct["value"], cursor_pct["disabled"]) == (False, "", True)
+    assert (claude_diff["value"], gemini_diff["value"], gemini_review["value"]) == ("hard", "easy", "0")
+    assert (total["text"], total["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] and discard["disabled"]
+
+
+@needs_node
+def test_a_poll_keeps_a_typed_value_its_focus_and_the_scroll(tmp_path):
+    first, second = _two_polls(tmp_path)
+    box = {"in": "routing-editor", "cls": "re-scroll", "top": 137}
+    typed = {"in": "routing-editor", "attr": {"aria-label": "claude build percent"}, "focus": True}
+    out = _drive(tmp_path, first, [["put", typed], _set(_ctl("claude", "build"), value="40"), ["put", box],
+                                   ["poll", second], ["where", None], ["read", _ctl("claude", "build")]])
+    where = next(step for step in out["steps"] if "where" in step)
+    assert where["where"]["same"] and where["where"]["connected"]
+    assert ["re-scroll", 0, 137, True] in where["scroll"]
+    assert _reads(out)[0]["value"] == "40" and _reads(out)[0]["connected"]
+    assert "saved version 1" in out["html"]["routing-editor"]
+
+
+@needs_node
+def test_turning_a_role_off_clears_and_disables_its_percentage(tmp_path):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("claude", "build", "on"), checked=False), ["read", _ctl("claude", "build")],
+        ["read", _total_of("build")], ["read", SAVE],
+    ])
+    pct, total, save = _reads(out)
+    assert (pct["value"], pct["disabled"]) == ("", True)
+    assert (total["text"], total["cls"]) == ("draft 50%", "re-sum warn")
+    assert save["disabled"]
+
+
+@needs_node
+@pytest.mark.parametrize(("build", "total", "warn"), [("50", 100, False), ("40", 90, True), ("60", 110, True)])
+def test_the_build_total_gates_save(tmp_path, build, total, warn):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("claude", "review"), value="40"), _set(_ctl("codex", "review"), value="60"),
+        _set(_ctl("claude", "build"), value=build), ["read", _total_of("build")], ["read", _total_of("review")],
+        ["read", SAVE], ["read", DISCARD],
+    ])
+    build_total, review_total, save, discard = _reads(out)
+    assert build_total["text"] == f"draft {total}%"
+    assert build_total["cls"] == ("re-sum warn" if warn else "re-sum")
+    assert (review_total["text"], review_total["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] is warn and discard["disabled"] is False
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["saved", "defaults"])
+def test_save_is_disabled_on_an_unchanged_form(tmp_path, case):
+    out = _drive(tmp_path, CASES[case](tmp_path / "db"), [["read", SAVE], ["read", DISCARD]])
+    assert all(read["disabled"] for read in _reads(out))
+
+
+@needs_node
+def test_a_difficulty_change_alone_enables_save_until_it_is_put_back(tmp_path):
+    difficulty = _diff("claude")
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(difficulty, value="any"), ["read", SAVE], _set(difficulty, value="hard"), ["read", SAVE],
+    ])
+    assert [read["disabled"] for read in _reads(out)] == [False, True]
+
+
+@needs_node
+@pytest.mark.parametrize("typed", ["50", "50.0", "50.00", "5e1", " 50 "])
+def test_a_whole_percentage_in_any_number_form_counts_toward_the_total(tmp_path, typed):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_diff("claude"), value="any"), _set(_ctl("claude", "build"), value=typed),
+        ["read", _total_of("build")], ["read", _total_of("review")], ["read", SAVE],
+    ])
+    build, review, save = _reads(out)
+    assert (build["text"], build["cls"]) == ("draft 100%", "re-sum")
+    assert (review["text"], review["cls"]) == ("draft 100%", "re-sum")
+    assert save["disabled"] is False
+
+
+@needs_node
+@pytest.mark.parametrize("typed", ["abc", "150", "5.5", "1e3", "-5", "0x32", "Infinity"])
+def test_a_share_that_is_not_a_whole_percentage_blocks_save(tmp_path, typed):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("claude", "build"), value=typed), ["read", _total_of("build")], ["read", SAVE],
+    ])
+    total, save = _reads(out)
+    assert total["cls"] == "re-sum warn" and save["disabled"]
+
+
+@needs_node
+def test_a_clean_form_follows_a_new_saved_version(tmp_path):
+    first, second = _two_polls(tmp_path)
+    out = _drive(tmp_path, first, [
+        ["read", _ctl("claude", "build")], ["poll", second], ["read", _ctl("claude", "build")],
+        ["read", _diff("claude")], ["read", _ctl("cursor", "build", "on")],
+    ])
+    before, after, difficulty, cursor = _reads(out)
+    assert (before["value"], after["value"], difficulty["value"], cursor["checked"]) == ("", "50", "hard", False)
+
+
+@needs_node
+def test_an_edited_form_is_kept_when_live_changes(tmp_path):
+    first, second = _two_polls(tmp_path)
+    out = _drive(tmp_path, first, [
+        _set(_ctl("claude", "build"), value="40"), ["poll", second], ["read", _ctl("claude", "build")],
+        ["read", _ctl("codex", "build")], ["read", _diff("claude")], ["read", DISCARD],
+        ["click", DISCARD], ["read", _ctl("claude", "build")], ["read", _ctl("codex", "build")], ["read", SAVE],
+    ])
+    kept, codex, difficulty, discard, restored, codex_live, save = _reads(out)
+    assert (kept["value"], codex["value"], difficulty["value"], discard["disabled"]) == ("40", "", "any", False)
+    assert (restored["value"], codex_live["value"], save["disabled"]) == ("50", "25", True)
+
+
+@needs_node
+def test_editing_and_clicking_save_and_discard_posts_nothing(tmp_path):
+    out = _drive(tmp_path, _saved(tmp_path / "db"), [
+        _set(_ctl("cursor", "build", "on"), checked=True), _set(_ctl("cursor", "build"), value="10"),
+        _set(_ctl("claude", "build"), value="40"), _set(_diff("claude"), value="easy"),
+        ["read", SAVE], ["click", SAVE], ["click", DISCARD], ["fetched", None],
+    ])
+    assert _reads(out)[0]["disabled"] is False
+    fetched = next(step["fetched"] for step in out["steps"] if "fetched" in step)
+    assert "/api/session" in fetched and set(fetched) == {"/api/session", "status.json"}
+
+
+@needs_node
+def test_the_compute_age_counts_up_in_the_script(tmp_path):
+    snapshot = CASES["live"](tmp_path / "db")
+    assert '<span class="when">computed 1m 03s ago</span>' in _panel(tmp_path, snapshot, "server")
+    later = _run_page(tmp_path, snapshot, "health", ["routing-editor"], actions=[["advance", 5]])
+    assert '<span class="when">computed 1m 08s ago</span>' in later["html"]["routing-editor"]
+
+
+@needs_node
+def test_a_poll_redraws_a_missing_live_row_as_the_live_block(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    first = _snapshot(db, log)
+    _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
+    second = _snapshot(db, log, at=POLLED_AT + 5)
+    actions = [["grab", "routing-editor"], ["poll", second], ["grab", "routing-editor"]]
+    out = run_harness(tmp_path, _grab_harness(), page_script(first.get("statechart")), first, "health",
+                      ["routing-editor"], actions)
+    before, after = (step["grab"] for step in out["steps"] if "grab" in step)
+    assert before == _panel(tmp_path, first, "server")
+    assert after == _panel(tmp_path, second, "server") != before
+    assert MISSING_BLOCK in before and MISSING_BLOCK not in after
+    assert '<table class="re-live-table">' in after

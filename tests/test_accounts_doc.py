@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
+import json
 import re
 from functools import cache
 from pathlib import Path
@@ -12,10 +14,15 @@ import sqlite3
 
 import pytest
 
-from lib import account_doctor, account_requests, account_signin, signin_attempt, signin_broker
+from lib import (
+    account_doctor, account_requests, account_signin, device_monitor, signin_attempt, signin_broker, usage_refresh,
+)
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_pages.settings import ADD_HARNESSES
 from lib.machines_yml import Account, Device, MachinesConfig
+from lib.queue import SQLiteJobQueue
+from lib.signin_wake import announce
+from tests.test_account_doctor import NOW, DoctorTransport, poller_config, sign_out_claude_b
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs" / "ACCOUNTS.md"
@@ -34,6 +41,7 @@ DETAILS = (
     account_doctor.NOT_UNDERSTOOD,
     account_doctor.EXIT_NONZERO,
     account_doctor.PARTIAL_LOGIN,
+    account_doctor.CLI_NOT_FOUND,
     account_doctor.NO_IDENTITY,
     account_doctor.TOKEN_AUTH,
     account_doctor.CODEX_API_KEY,
@@ -380,3 +388,67 @@ def test_the_cli_fallback_gives_the_command_every_card_shows() -> None:
     assert [harness for harness, command in rows if command is None] == []
     assert [command for harness, command in rows
             if harness == "cursor" and command not in section] == []
+
+
+DROP_CLAIMS = (
+    "A drop starts when a doctor pass reads a pair `signed-out` for a known reason.",
+    "The drop ends when a pass reads the pair `ok`, or when the pair leaves `machines.yml`.",
+    "The poller wakes Grok once per drop.",
+    "Grok asks Max once to sign in from the dashboard Settings page.",
+    "Neither the doctor nor the wake runs a login or copies one between devices.",
+    "A sign-out from Settings does not wake.",
+    "`orch accounts doctor`, `orch usage refresh`, the sign-in broker, Settings Prepare and Settings Run doctor "
+    "record drops but queue no wake. The poller's next doctor pass announces them.",
+    "A wake that is not delivered within 24 hours fails.",
+)
+
+
+def slug(heading: str) -> str:
+    return re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-")
+
+
+def test_the_doc_says_what_happens_when_a_sign_in_drops(tmp_path: Path) -> None:
+    job_queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: NOW)
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    sign_out_claude_b(transport)
+    with contextlib.closing(job_queue.connect()) as connection:
+        account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    [job] = announce(job_queue, config, "Owner/Factory")
+    anchor = json.loads(job.request.detail or "")["link"].partition("#")[2]
+    headings = [line for line in doc().splitlines()
+                if line.startswith("#") and slug(line.lstrip("#").strip()) == anchor]
+    section = " ".join(doc().partition("\n## When a sign-in drops\n")[2].split("\n## ", 1)[0].split())
+
+    assert headings == ["## When a sign-in drops"]
+    assert [claim for claim in DROP_CLAIMS if claim not in section] == []
+    assert "lib/signin_wake.py" in (device_monitor.__doc__ or "")
+
+
+CADENCE_CLAIMS = (
+    "The poller runs the same pass every {slot} minutes, on its first poll at or after each hour and half hour",
+    "The pass reads each sign-in's status, then the usage of each pair that reads `ok`, and nothing else.",
+    "It runs no sign-in command and copies nothing between devices.",
+    "A pass is due when none has started, or when the clock is in a later {slot}-minute slot than the stored start.",
+    "So a poller restart does not run the pass again in the same slot.",
+    "A run of `orch usage refresh` by hand counts as its slot's pass and does not cancel the next one.",
+    "every {held} minutes while a hold is open",
+    "and {doctor} minutes after its last run.",
+)
+
+
+def test_the_doc_states_the_usage_refresh_cadence() -> None:
+    minutes = {"slot": usage_refresh.SLOT_SECONDS // 60, "held": account_doctor.HELD_INTERVAL_SECONDS // 60,
+               "doctor": account_doctor.INTERVAL_SECONDS // 60}
+    section = " ".join(doc().partition("\n## Usage refresh\n")[2].split("\n## ", 1)[0].split())
+    drops = " ".join(doc().partition("\n## When a sign-in drops\n")[2].split("\n## ", 1)[0].split())
+    paragraph = " ".join((device_monitor.__doc__ or "").partition("Sign-ins.")[2].partition("\n\n")[0].split())
+
+    assert 60 * 60 % usage_refresh.SLOT_SECONDS == 0, "slots fall on the hour"
+    assert [claim for claim in CADENCE_CLAIMS if claim.format(**minutes) not in section] == []
+    assert f"`{usage_refresh.TABLE}`" in section
+    assert ("A dropped sign-in is repaired only by a person signing in, by hand or through the dashboard sign-in."
+            in drops)
+    assert "Max signs in." not in drops
+    assert [name for name in ("usage_refresh.py `due`", "`SLOT_SECONDS`", "`account_doctor.due`",
+                              "`HELD_INTERVAL_SECONDS`", "`INTERVAL_SECONDS`") if name not in paragraph] == []

@@ -46,6 +46,15 @@ not seen:
   harness's logout there instead, refused while the pair holds a running job.
   A signin request is the sign-in broker's (lib/signin_broker.py): the
   applier skips it, untrusted or malformed ones too, and writes no line.
+* A body with `target: "routing"` is a routing save or reset: it applies
+  through `lib/routing_settings.py` against `config/routing.yml` and `orch.db`
+  without reading or writing `machines.yml`, taking the claim lock, or
+  restarting services.
+* After every pass, failed or not and still under the lock,
+  `routing_settings.refresh_observed` rewrites the one-row `routing_live`
+  table in `orch.db` with the last 7 days of build and review shares from the
+  harness report once that row is 15 minutes old, and a failed refresh is one
+  stderr line that changes neither the exit status nor the audit.
 * Every outcome is one AuditEntry line in `<state>/settings-audit.jsonl`. An
   id already there is never applied again, so a pass is safe to repeat.
 """
@@ -82,15 +91,17 @@ from lib import (
     dashboard_push,
     heal,
     live_settings,
+    routing_settings,
     self_deploy,
 )
 from lib.config_overlay import overlay_path, read_overlay
-from lib.dashboard_config import SettingsConfig, is_bot_login
+from lib.dashboard_config import SettingsConfig, is_approver
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.remote import _UNTRACE, PROBE_TIMEOUT_SECONDS, SSH_UNREACHABLE, ByteTransport, SshTransport, _login
+from lib.role_router import ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.wait import OWNING_BOTS
 
 if TYPE_CHECKING:
@@ -113,6 +124,10 @@ SIGNED_OUT = "signed-out"
 REQUEST_NAME = re.compile(r"^([A-Za-z0-9_-]{16,64})\.json$")
 REQUESTED_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 REQUEST_KEYS = frozenset({"id", "actor", "requested_at", "device", "field", "expect", "value"})
+ROUTING_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "expect"})
+ROUTING_OP_KEYS: Mapping[routing_settings.Action, frozenset[str]] = MappingProxyType(
+    {op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS}
+)
 PREPARE_PROG = "orch accounts prepare"
 
 
@@ -142,11 +157,50 @@ class SettingsRequest:
     value: object
 
 
+@dataclass(frozen=True)
+class RoutingRequest:
+    id: str
+    actor: str
+    requested_at: str
+    op: routing_settings.Action
+    expect: object
+    value: object = None
+
+
 class BadRequest(ValueError):
     pass
 
 
-def parse_request(body: bytes, stem: str) -> SettingsRequest | AccountRequest | PairRequest:
+def _parse_routing(data: dict, stem: str) -> RoutingRequest:
+    keys = frozenset(data)
+    op = data.get("op")
+    if isinstance(op, str) and op in ROUTING_OP_KEYS:
+        if keys != ROUTING_OP_KEYS[op]:
+            raise BadRequest("bad-keys")
+    elif keys not in ROUTING_OP_KEYS.values():
+        raise BadRequest("bad-keys")
+    else:
+        raise BadRequest("bad-op")
+    for key in ("id", "actor", "requested_at"):
+        if not isinstance(data[key], str):
+            raise BadRequest(f"bad-{key}")
+    if data["id"] != stem:
+        raise BadRequest("id-not-file-name")
+    if REQUESTED_AT.fullmatch(data["requested_at"]) is None:
+        raise BadRequest("bad-requested_at")
+    return RoutingRequest(
+        id=data["id"],
+        actor=data["actor"],
+        requested_at=data["requested_at"],
+        op=op,
+        expect=data["expect"],
+        value=data.get("value"),
+    )
+
+
+def parse_request(
+    body: bytes, stem: str
+) -> SettingsRequest | AccountRequest | PairRequest | RoutingRequest:
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
     try:
@@ -156,11 +210,13 @@ def parse_request(body: bytes, stem: str) -> SettingsRequest | AccountRequest | 
     if not isinstance(data, dict):
         raise BadRequest("bad-keys")
     if "target" in data:
-        if data["target"] != "account":
-            raise BadRequest("bad-target")
-        from lib import account_settings
+        if data["target"] == "account":
+            from lib import account_settings
 
-        return account_settings.parse(data, stem)
+            return account_settings.parse(data, stem)
+        if data["target"] == "routing":
+            return _parse_routing(data, stem)
+        raise BadRequest("bad-target")
     if set(data) != REQUEST_KEYS:
         raise BadRequest("bad-keys")
     for key in ("id", "actor", "requested_at", "device", "field"):
@@ -601,7 +657,7 @@ class Held:
 
 
 def approve(request: SettingsRequest | AccountRequest | PairRequest, approver: str) -> None:
-    if request.actor.casefold() != approver.casefold() or is_bot_login(request.actor):
+    if not is_approver(request.actor, approver):
         raise Refused("not-approver")
 
 
@@ -699,6 +755,21 @@ def scrubbed_env(environ: Mapping[str, str], orch_config: object) -> dict[str, s
     return {k: v for k, v in environ.items() if k not in webhook.secret_names}
 
 
+def _load_routing(path: Path) -> RoutingConfig | None:
+    try:
+        config, _ = load_routing_yml(path)
+    except (OSError, UnicodeDecodeError):
+        return None
+    return config
+
+
+def _has_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class Applier:
     machines: Path
@@ -714,12 +785,17 @@ class Applier:
     db: Path | None = None
     transport: ByteTransport = field(default_factory=SshTransport)
     repo: str | None = None
+    routing: Path = ROOT / ROUTING_PATH
 
     @property
     def audit_path(self) -> Path:
         return self.state_dir / AUDIT_NAME
 
-    def apply(self, request: SettingsRequest | AccountRequest | PairRequest) -> AuditEntry:
+    def apply(
+        self, request: SettingsRequest | AccountRequest | PairRequest | RoutingRequest
+    ) -> AuditEntry:
+        if isinstance(request, RoutingRequest):
+            return self._apply_routing(request)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -736,6 +812,71 @@ class Applier:
         except sqlite3.Error:
             return self._entry(request, REFUSED, None, "cannot read running jobs")
         return self._restart_all(request, old_bytes, mode, backup, previous, version)
+
+    def _apply_routing(self, request: RoutingRequest) -> AuditEntry:
+        now = self.clock()
+        try:
+            outcome = (
+                routing_settings.recorded_outcome(self.db, request.id)
+                if self.db is not None and _has_file(self.db)
+                else None
+            )
+            if outcome is None:
+                config = _load_routing(self.routing)
+                if config is None:
+                    return self._routing_entry(request, now, actor=None, result=REFUSED,
+                                               error="no-routing-config")
+                if self.db is None or not _has_file(self.db):
+                    return self._routing_entry(request, now, actor=None, result=REFUSED,
+                                               error="no-orch-db")
+                outcome = routing_settings.change(
+                    self.db,
+                    config,
+                    request_id=request.id,
+                    actor=request.actor,
+                    approver=self.approver,
+                    action=request.op,
+                    expect=request.expect,
+                    value=request.value,
+                    now=now,
+                )
+        except sqlite3.Error:
+            return self._routing_entry(request, now, actor=None, result=FAILED,
+                                       error="routing-db")
+        return self._routing_entry(
+            request,
+            now,
+            actor=outcome.actor,
+            result=outcome.result,
+            previous=routing_settings.label(outcome.previous),
+            new=routing_settings.label(outcome.new),
+            error=outcome.error,
+        )
+
+    def _routing_entry(
+        self,
+        request: RoutingRequest,
+        now: float,
+        *,
+        actor: str | None,
+        result: str,
+        previous: str | None = None,
+        new: str | None = None,
+        error: str | None = None,
+    ) -> AuditEntry:
+        return AuditEntry(
+            id=request.id,
+            actor=actor,
+            requested_at=request.requested_at,
+            applied_at=heal.stamp(now),
+            device=None,
+            field=request.op,
+            previous=previous,
+            new=new,
+            result=result,
+            error=error,
+            target="routing",
+        )
 
     def _entry(self, request: SettingsRequest | AccountRequest | PairRequest, result: str,
                previous: object, error: str | None = None, **extra: object) -> AuditEntry:
@@ -1007,6 +1148,8 @@ def describe(entry: AuditEntry) -> str:
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
+    elif entry.target == "routing":
+        subject = "routing"
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")
     if entry.error:
@@ -1029,6 +1172,13 @@ def spool_for(config: SettingsConfig, push: object) -> Spool:
     if getattr(push, "transport", "none") == "ssh":
         return SshSpool(push.host, config.spool, ssh_config=push.ssh_config)
     return LocalSpool(Path(config.spool))
+
+
+def _refresh_observed(db: Path, now: float) -> None:
+    try:
+        routing_settings.refresh_observed(db, now=now)
+    except Exception as exc:
+        print(f"settings apply: routing live: {type(exc).__name__}", file=sys.stderr)
 
 
 def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
@@ -1080,6 +1230,8 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
         except OSError as exc:
             print(f"settings apply: {type(exc).__name__}", file=sys.stderr)
             return 1
+        finally:
+            _refresh_observed(db, clock())
     for entry in entries:
         print(describe(entry))
     return 1 if any(entry.result == FAILED for entry in entries) else 0

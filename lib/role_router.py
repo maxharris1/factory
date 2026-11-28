@@ -20,10 +20,10 @@ import json
 import math
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, get_args
 
 import yaml
 
@@ -123,6 +123,7 @@ class ResolvedSlot:
     family: str
     budget: str
     source: str
+    draw: Draw | None = None
 
 
 def family_for(harness: str, model: str | None) -> tuple[str | None, str | None]:
@@ -371,6 +372,11 @@ def _central_entry(
     return _slot_lookup(routing.roles, role), "roles"
 
 
+def central_pool(config: RoutingConfig, slot: str) -> tuple[Candidate, ...]:
+    entry, _ = _central_entry(config, slot, config.budget)
+    return () if entry is None or entry == "inherit" else entry
+
+
 def role_matrix(path: Path = ROOT / ROUTING_PATH) -> dict:
     if not path.is_file():
         return {"state": "missing", "roles": []}
@@ -420,6 +426,52 @@ def _legacy_fallback(factory: FactoryConfig | None, role: str) -> tuple[Candidat
     return (Candidate(harness=factory.builder_harness, model=factory.builder_model),)
 
 
+def _effective_budget(routing: RoutingConfig | None, factory: FactoryConfig | None, budget: str | None) -> str:
+    effective = (
+        budget
+        or (factory.routing.budget if factory is not None and factory.routing is not None else None)
+        or (routing.budget if routing is not None else None)
+        or "medium"
+    )
+    if effective not in BUDGETS:
+        raise RoutingError(f"unknown budget tier {effective!r}")
+    return effective
+
+
+SlotSource = Literal["factory-override", "routing.yml", "factory-fallback"]
+
+
+def _pool(
+    role: str, routing: RoutingConfig | None, factory: FactoryConfig | None, budget: str
+) -> tuple[tuple[Candidate, ...], SlotSource, bool]:
+    override = _factory_override_entry(factory, role)
+    if override is not None and override != "inherit":
+        return override, "factory-override", False
+    central, central_source = _central_entry(routing, role, budget) if routing is not None else (None, "roles")
+    if central is not None and central != "inherit":
+        return central, "routing.yml", central_source == "roles"
+    return _legacy_fallback(factory, role), "factory-fallback", False
+
+
+def slot_pool(
+    role: str,
+    *,
+    routing: RoutingConfig | None = None,
+    factory: FactoryConfig | None = None,
+    budget: str | None = None,
+) -> tuple[tuple[Candidate, ...], SlotSource]:
+    """The candidates `resolve_slot` would pick `role` from, in list order, and which pool they are."""
+    pool, source, _ = _pool(role, routing, factory, _effective_budget(routing, factory, budget))
+    return pool, source
+
+
+def slot_source(
+    role: str, *, routing: RoutingConfig | None = None, factory: FactoryConfig | None = None
+) -> SlotSource:
+    """Which pool `resolve_slot` would pick `role` from. Only a `routing.yml` pool takes a draw."""
+    return slot_pool(role, routing=routing, factory=factory)[1]
+
+
 def resolve_slot(
     role: str,
     *,
@@ -429,6 +481,7 @@ def resolve_slot(
     built_by: tuple[str, str | None] | None = None,
     refused_harnesses: Collection[str] = (),
     unavailable_harnesses: Collection[str] = (),
+    drawn: Draw | None = None,
 ) -> ResolvedSlot:
     """Resolve the best eligible `(harness, model, effort)` for `role`.
 
@@ -440,17 +493,14 @@ def resolve_slot(
     For `role == "review"` with `built_by` provided, mechanically filters out
     every candidate sharing `built_by`'s model family and fails closed if none
     remains eligible.
+
+    A picked `drawn` moves its harness to the front of a `routing.yml` pool.
+    A review draw whose harness shares the builder's family is recorded as
+    lost with reason `same-family`, unless a guard already skipped it.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
-    effective_budget = (
-        budget
-        or (factory.routing.budget if factory is not None and factory.routing is not None else None)
-        or (routing.budget if routing is not None else None)
-        or "medium"
-    )
-    if effective_budget not in BUDGETS:
-        raise RoutingError(f"unknown budget tier {effective_budget!r}")
+    effective_budget = _effective_budget(routing, factory, budget)
 
     excluded_family: str | None = None
     if role == "review" and built_by is not None:
@@ -463,27 +513,13 @@ def resolve_slot(
 
     blocked = frozenset(refused_harnesses) | frozenset(unavailable_harnesses)
 
-    pool: tuple[Candidate, ...] = ()
-    source = "factory-fallback"
-    clamp_budget = True
+    pool, source, clamp_budget = _pool(role, routing, factory, effective_budget)
 
-    override = _factory_override_entry(factory, role)
-    if override is not None and override != "inherit":
-        pool = override
-        source = "factory-override"
-        clamp_budget = False
-    else:
-        central, central_source = (
-            _central_entry(routing, role, effective_budget) if routing is not None else (None, "roles")
-        )
-        clamp_budget = central_source == "roles"
-        if central is not None and central != "inherit":
-            pool = central
-            source = "routing.yml"
-        else:
-            pool = _legacy_fallback(factory, role)
-            source = "factory-fallback"
-            clamp_budget = False
+    applied = drawn
+    if drawn is not None and excluded_family is not None and family_for(drawn.harness, None)[0] == excluded_family:
+        applied = replace(drawn, picked=False, skipped_reason=drawn.skipped_reason or "same-family")
+    if source == "routing.yml" and applied is not None and applied.picked:
+        pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
 
     for candidate in pool:
         if candidate.harness in blocked:
@@ -504,6 +540,7 @@ def resolve_slot(
             family=fam,
             budget=effective_budget,
             source=source,
+            draw=applied,
         )
 
     reasons: list[str] = []
@@ -536,7 +573,7 @@ REFERENCE_MEAN_WEIGHT = 1.25
 @dataclass(frozen=True)
 class TicketFacts:
     repo: str
-    ticket: int
+    ticket: int | str
     risk: str | None
     plan_first: bool
     touches: tuple[str, ...] = ()
@@ -569,8 +606,17 @@ class GuardFacts:
     builds_in_flight: int = 0
 
 
-SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight"]
+SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
 DrawRole = Literal["build", "review"]
+
+
+@dataclass(frozen=True)
+class Hardness:
+    risk: str | None
+    plan_first: bool
+    touches: int
+    ticket_type: str | None
+    weight: float
 
 
 @dataclass(frozen=True)
@@ -583,6 +629,10 @@ class Draw:
     chance: float
     picked: bool
     skipped_reason: SkipReason | None
+    hardness: Hardness | None = None
+    model: str | None = None
+    shares_version: Literal["defaults"] | int = "defaults"
+    off: frozenset[str] = frozenset()
 
 
 def _low_headroom(guards: GuardFacts, shares: HarnessShares) -> bool:
@@ -632,7 +682,219 @@ def draw(
         chance=chance,
         picked=skipped is None and value < chance,
         skipped_reason=skipped,
+        hardness=(
+            Hardness(ticket.risk, ticket.plan_first, len(set(ticket.touches)), ticket.ticket_type, ticket.weight)
+            if role == "build"
+            else None
+        ),
     )
+
+
+Difficulty = Literal["hard", "any", "easy"]
+
+
+@dataclass(frozen=True)
+class BuildShare:
+    harness: str
+    share: float
+    difficulty: Difficulty = "any"
+
+
+@dataclass(frozen=True)
+class ReviewShare:
+    harness: str
+    share: float
+
+
+@dataclass(frozen=True)
+class ShareTable:
+    build: tuple[BuildShare, ...] = ()
+    review: tuple[ReviewShare, ...] = ()
+    build_off: frozenset[str] = frozenset()
+    review_off: frozenset[str] = frozenset()
+    version: int | None = None
+
+
+def defaults_table(config: RoutingConfig) -> ShareTable:
+    return ShareTable(
+        build=tuple(BuildShare(h, s.build, "hard") for h, s in config.shares.items() if s.build > 0),
+        review=tuple(ReviewShare(h, s.review) for h, s in config.shares.items() if s.review > 0),
+    )
+
+
+def build_chances(table: ShareTable, ticket: TicketFacts, pool: Collection[str]) -> dict[str, float]:
+    entries = table.build
+    if table.version is not None:
+        entries = tuple(e for e in entries if e.harness in pool)
+        total = sum(e.share for e in entries)
+        if total > 0:
+            entries = tuple(replace(e, share=e.share / total) for e in entries)
+    leaning = {
+        e.harness: (
+            e.share * ticket.weight / REFERENCE_MEAN_WEIGHT
+            if e.difficulty == "hard"
+            else e.share * (2.5 - ticket.weight) / REFERENCE_MEAN_WEIGHT
+        )
+        for e in entries
+        if e.difficulty != "any"
+    }
+    leaning_total = sum(leaning.values())
+    spread = [e for e in entries if e.difficulty == "any"]
+    if leaning_total > 1:
+        leaning = {h: c / leaning_total for h, c in leaning.items()}
+        rest = {e.harness: 0.0 for e in spread}
+    else:
+        list_order_share = max(0.0, 1 - sum(e.share for e in entries)) if table.version is None else 0.0
+        denominator = sum(e.share for e in spread) + list_order_share
+        rest = {e.harness: (1 - leaning_total) * e.share / denominator if denominator > 0 else 0.0 for e in spread}
+    return {e.harness: leaning[e.harness] if e.difficulty != "any" else rest[e.harness] for e in entries}
+
+
+def _pool_families(pool: Collection[Candidate]) -> Callable[[str], str | None]:
+    families = {c.harness: family_for(c.harness, c.model)[0] for c in pool}
+    return lambda harness: families[harness] if harness in families else family_for(harness, None)[0]
+
+
+def review_chances(
+    table: ShareTable,
+    build_chances: Mapping[str, float],
+    builder_family: str,
+    build_pool: Collection[Candidate],
+    review_pool: Collection[Candidate],
+) -> dict[str, float]:
+    build_family = _pool_families(build_pool)
+    review_family = _pool_families(review_pool)
+    chances = {}
+    for entry in table.review:
+        family = review_family(entry.harness)
+        if family == builder_family:
+            chances[entry.harness] = 0.0
+            continue
+        taken = (
+            sum(c for h, c in build_chances.items() if build_family(h) == family) if family is not None else 0.0
+        )
+        if taken >= 1:
+            chances[entry.harness] = 1.0 if entry.share > 0 else 0.0
+        else:
+            chances[entry.harness] = min(1.0, entry.share / (1 - taken))
+    total = sum(chances.values())
+    return {h: c / total for h, c in chances.items()} if total > 1 else chances
+
+
+@dataclass(frozen=True)
+class Sample:
+    build: Draw | None = None
+    review: Draw | None = None
+
+
+def _draw_json(d: Draw) -> dict:
+    entry = {
+        "role": d.role,
+        "harness": d.harness,
+        "seed": d.seed,
+        "draw": d.draw,
+        "share": d.share,
+        "chance": d.chance,
+        "picked": d.picked,
+        "skipped_reason": d.skipped_reason,
+        "model": d.model,
+        "shares_version": d.shares_version,
+        "off": sorted(d.off),
+    }
+    if d.hardness is not None:
+        h = d.hardness
+        entry["hardness"] = {
+            "risk": h.risk,
+            "plan_first": h.plan_first,
+            "touches": h.touches,
+            "type": h.ticket_type,
+            "weight": h.weight,
+        }
+    return entry
+
+
+def sample_json(sample: Sample) -> dict:
+    pairs = (("build", sample.build), ("review", sample.review))
+    return {role: _draw_json(d) for role, d in pairs if d is not None}
+
+
+def _number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _optional_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+_SKIP_REASONS = frozenset(get_args(SkipReason))
+_DRAW_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
+    "harness": lambda v: isinstance(v, str),
+    "seed": lambda v: isinstance(v, str),
+    "draw": _number,
+    "share": _number,
+    "chance": _number,
+    "picked": lambda v: isinstance(v, bool),
+    "skipped_reason": lambda v: v is None or (isinstance(v, str) and v in _SKIP_REASONS),
+})
+_ADDED_DRAW_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
+    "model": _optional_str,
+    "shares_version": lambda v: v == "defaults" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1),
+    "off": lambda v: isinstance(v, list) and all(isinstance(h, str) and h for h in v),
+})
+_HARDNESS_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
+    "risk": _optional_str,
+    "plan_first": lambda v: isinstance(v, bool),
+    "touches": lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+    "type": _optional_str,
+    "weight": _number,
+})
+
+
+def _fields_ok(raw: object, fields: Mapping[str, Callable[[object], bool]]) -> bool:
+    return isinstance(raw, dict) and all(key in raw and ok(raw[key]) for key, ok in fields.items())
+
+
+def _parse_draw(role: DrawRole, raw: object) -> Draw | None:
+    if not _fields_ok(raw, _DRAW_FIELDS) or raw.get("role") != role:
+        return None
+    hardness = None
+    if role == "build":
+        h = raw.get("hardness")
+        if not _fields_ok(h, _HARDNESS_FIELDS):
+            return None
+        hardness = Hardness(h["risk"], h["plan_first"], h["touches"], h["type"], float(h["weight"]))
+    added = {key: raw[key] for key in _ADDED_DRAW_FIELDS if key in raw}
+    if not all(_ADDED_DRAW_FIELDS[key](value) for key, value in added.items()):
+        return None
+    if "off" in added:
+        added["off"] = frozenset(added["off"])
+    return Draw(
+        role=role,
+        harness=raw["harness"],
+        seed=raw["seed"],
+        draw=float(raw["draw"]),
+        share=float(raw["share"]),
+        chance=float(raw["chance"]),
+        picked=raw["picked"],
+        skipped_reason=raw["skipped_reason"],
+        hardness=hardness,
+        **added,
+    )
+
+
+def parse_sample(raw: object) -> Sample | None:
+    """The stored sample record, or None when it is malformed."""
+    if not isinstance(raw, dict) or not raw or set(raw) - {"build", "review"}:
+        return None
+    draws = {role: _parse_draw(role, entry) for role, entry in raw.items()}
+    if any(d is None for d in draws.values()):
+        return None
+    return Sample(**draws)
 
 
 def resolve_pair(
@@ -758,6 +1020,16 @@ def apply_argv_flags(
     return [*argv[:idx], *extra, *argv[idx:]]
 
 
+def routed_slot(routing: dict, *, action: object, harness: str) -> tuple[object, object]:
+    """The (model, effort) a job's routing names for the harness that runs it."""
+    side = "reviewer" if action == "review" else "builder"
+    side_harness = routing.get(side)
+    if side_harness is not None and side_harness != harness:
+        return None, None
+    pick = "plan" if action == "plan" and isinstance(routing.get("planner"), str) else side
+    return routing.get(f"{pick}_model"), routing.get(f"{pick}_effort")
+
+
 def routing_argv_for_detail(
     command: Sequence[str],
     *,
@@ -782,14 +1054,7 @@ def routing_argv_for_detail(
     routing = parsed.get("routing")
     if not isinstance(routing, dict):
         return list(command)
-    action = parsed.get("action")
-    side = "reviewer" if action == "review" else "builder"
-    side_harness = routing.get(side)
-    if side_harness is not None and side_harness != harness:
-        return list(command)
-    pick = "plan" if action == "plan" and isinstance(routing.get("planner"), str) else side
-    model = routing.get(f"{pick}_model")
-    effort = routing.get(f"{pick}_effort")
+    model, effort = routed_slot(routing, action=parsed.get("action"), harness=harness)
     if model is None and effort is None:
         return list(command)
     return apply_argv_flags(

@@ -538,8 +538,7 @@ Cursor it runs `cursor-agent status --format json` with `CURSOR_API_KEY` and
 file. It keeps a hash of the Cursor user id, never the email. It prints one line per
 pair, `<account>@<device> <status> <auth method or -> <detail>`. Confirm
 the new account's row on each listed device reads `ok`. The poller runs the
-same check on its first poll, every 30 minutes, and after it adopts a
-changed `machines.yml`.
+same check on its own clocks. "Usage refresh" below gives them.
 
 ## Usage refresh
 
@@ -573,6 +572,25 @@ shows the reading recorded there. The command reads no credential file and
 signs nothing in. Run `orch usage migrate` first. It exits 0 after a pass,
 2 on a refused argument or a missing machines file, and 1 when the
 database cannot be written.
+
+The poller runs the same pass every 30 minutes, on its first poll at or
+after each hour and half hour, so every subscription is read at the same
+time. The pass reads each sign-in's status, then the usage of each pair
+that reads `ok`, and nothing else. It runs no sign-in command and copies
+nothing between devices.
+
+Each pass writes its start time to the one-row table `usage_refresh`
+before its first ssh call, and the table keeps the latest start. A pass is
+due when none has started, or when the clock is in a later 30-minute slot
+than the stored start. So a poller restart does not run the pass again in
+the same slot. A run of `orch usage refresh` by hand counts as its slot's
+pass and does not cancel the next one. A pass that fails is recorded as a
+poll error and runs again in the next slot.
+
+Between passes the poller runs the doctor alone: on its first poll, on the
+poll after a new sign-in hold appears, every 2 minutes while a hold is
+open, after it adopts a changed `machines.yml`, and 30 minutes after its
+last run.
 
 ## Why the account folder, not `claude setup-token`
 
@@ -610,6 +628,7 @@ The Mac's row appears once the Mac lists `claude` in `machines.yml`.
 | `signed-out` | `not logged in` | The status command reports no sign-in. | Run step 2. |
 | `signed-out` | `status reply not understood` | Claude's reply has no `loggedIn`, Codex's first line is unknown, or Cursor's `status` is unknown. | Run the status command as the bot and read its reply. |
 | `signed-out` | `status command exited nonzero` | The reply says signed in, but the command failed, or Cursor's reply is `error`. | Run the status command as the bot and read its error. |
+| `signed-out` | `harness CLI not found` | The status command exited 127, so the CLI is not on the bot's login `PATH`. The doctor records it as a drop. | Install the harness CLI for the bot's login on the device. |
 | `signed-out` | `partly signed in` | Cursor reports `partially-authenticated`. | Run the Cursor login again. |
 | `signed-out` | `sign-in names no org and email` | Claude's `claude.ai` sign-in names no org and email. | Run the Claude login again. |
 | `signed-out` | `auth from a token variable, not the account folder` | Claude's auth method is `oauth_token`, `api_key`, `auth_token` or `apiKeyHelper`. | Follow [Move the Mac's profile token off the default account](#move-the-macs-profile-token-off-the-default-account). |
@@ -636,6 +655,7 @@ its reason is `account-signin`. Its detail is `<status>; run: <step>;
 - `sign in as <login> on <device>: <sign-in command>, then orch accounts doctor`
 - `sign <account> in to its own account as <login> on <device>: <sign-in command>, then orch accounts doctor`
 - `remove the token export from <login>'s login profile on <device>, then orch accounts doctor`
+- `install the <harness> CLI for <login> on <device>, then orch accounts doctor`
 - `fix ssh to <device> for <harness>, then orch accounts doctor`
 
 `<sign-in command>` is the step 2 command for the account's folder, with
@@ -649,3 +669,36 @@ after the account leaves the device's `signed_in_on`. A flag still raised
 keeps its first raise time and takes the new detail. When the checkout's
 `origin` is not a GitHub repo, the doctor writes its rows and raises no
 flags.
+
+## When a sign-in drops
+
+A drop starts when a doctor pass reads a pair `signed-out` for a known reason.
+`status reply not understood` and `status command exited nonzero` do not
+start one. A pair under a sign-in hold that reads anything but `ok` drops
+too, so a held pair that turns `unreachable` counts. The drop ends when a
+pass reads the pair `ok`, or when the pair leaves `machines.yml`. A drop
+read again keeps the time it started.
+
+The poller wakes Grok once per drop. After each of its doctor passes it
+queues one `account-signin` wake for each drop not yet announced, and
+delivers it in the same poll. The wake names the account, the device, the
+harness and the doctor's reading. It says whether jobs are still placed
+there and links to this section. Grok asks Max once to sign in from the
+dashboard Settings page. A pair that stays down is not woken again. Once it
+reads `ok` and then drops again, that is a new drop, and it wakes once more.
+
+Neither the doctor nor the wake runs a login or copies one between devices.
+A dropped sign-in is repaired only by a person signing in, by hand or
+through the dashboard sign-in. The wake goes to the factory's own repo, the
+`origin` of the orch checkout. When that `origin` is not a GitHub repo, no wake goes out.
+
+A sign-out from Settings does not wake. Its doctor pass records the drop as
+already announced. The pair's `account-signin` flag still goes up.
+
+`orch accounts doctor`, `orch usage refresh`, the sign-in broker, Settings
+Prepare and Settings Run doctor record drops but queue no wake. The poller's
+next doctor pass announces them. That pass comes within 2 minutes while a
+sign-in hold is open, and within 30 minutes otherwise.
+
+A wake that is not delivered within 24 hours fails. The poller closes it
+with no retry and no stuck ticket. The `account-signin` flag stays raised.

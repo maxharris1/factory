@@ -202,7 +202,7 @@ import yaml
 
 from lib import account_doctor, attention, epoch, exposure
 from lib import health as component_health
-from lib import live_settings
+from lib import live_settings, routing_settings
 from lib.config_overlay import apply_overlay
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -217,7 +217,7 @@ from lib.dashboard_flow import (
     stop_facts,
 )
 from lib.dashboard_telemetry import attach as attach_telemetry
-from lib.dashboard_telemetry import read_telemetry, ticket_totals
+from lib.dashboard_telemetry import _maybe_count, read_telemetry, ticket_totals
 from lib.dashboard_usage import read_usage
 from lib.dispatch.constants import (
     CI_BASE_RED,
@@ -264,7 +264,7 @@ from lib.qa_cloud import qa_id
 from lib.queue import (
     ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
 )
-from lib.role_router import role_matrix
+from lib.role_router import ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
 from lib import max_actions
 from lib.status import PAUSED_STATES, _hold_approvers
@@ -882,6 +882,7 @@ def collect_snapshot(
     orch: OrchConfig | None = None,
     publish_seconds: float | None = None,
     uptime: component_health.Uptime | None = None,
+    routing_path: Path = ROOT / ROUTING_PATH,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -937,6 +938,7 @@ def collect_snapshot(
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
+        routing_editor = routing_settings.editor(connection, routing_path, now=now)
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -1051,7 +1053,8 @@ def collect_snapshot(
         "rules": rules_and_limits(chart),
         "usage": usage,
         "accounts": accounts,
-        "routing": role_matrix(),
+        "routing": role_matrix(routing_path),
+        "routing_editor": routing_editor,
         RECORDS: records,
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
@@ -2683,7 +2686,7 @@ def _ticket_flows(
         joined = "job_id" in columns
         times = ", ".join(
             f"t.{name} AS {name}" if joined and name in columns else f"NULL AS {name}"
-            for name in ("started_at", "finished_at")
+            for name in ("started_at", "finished_at", "suite_wait_seconds")
         )
         kept = []
         for row in connection.execute(
@@ -2713,6 +2716,7 @@ def _ticket_flows(
                     exposures.get(str(row["id"])),
                     _review_round(_round(rounds.get(row["id"])), qa_rounds.get(str(row["id"]))),
                 ),
+                _maybe_count(row["suite_wait_seconds"]),
             ))
     recorded: dict[tuple[str, str], list[Transition]] = {key: [] for key in keys}
     if "ticket_transitions" in tables:

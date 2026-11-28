@@ -14,7 +14,7 @@ from pathlib import Path
 
 from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, lanes, routing, settings, shell, system,
+    activity, ci, cockpit, common, counts, efficiency, evals, lanes, routing, routing_editor, settings, shell, system,
     ticket_detail, tickets, usage_chip,
 )
 from lib.dashboard_pages.activity import (  # noqa: F401
@@ -63,15 +63,15 @@ FONTS = (
 CSS = "".join((
     common.CSS_BASE, shell.CSS, common.CSS_PANEL, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
     system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
-    activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
+    routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
     shell.CSS_PX,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
     common.SCRIPT_HEAD, shell.SCRIPT, lanes.SCRIPT, ci.SCRIPT, activity.SCRIPT, tickets.SCRIPT_TICKETS, counts.SCRIPT,
     system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT, usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT,
-    common.SCRIPT_GITHUB, cockpit.SCRIPT, ticket_detail.SCRIPT, settings.SCRIPT, common.SCRIPT_TELEMETRY,
-    system.SCRIPT_COMPONENTS,
+    routing_editor.SCRIPT, common.SCRIPT_GITHUB, cockpit.SCRIPT, ticket_detail.SCRIPT, settings.SCRIPT,
+    common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS,
     common.SCRIPT_TAIL,
 ))
 

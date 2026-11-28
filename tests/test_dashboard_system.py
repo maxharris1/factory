@@ -602,7 +602,7 @@ def test_components_count_and_version_drift_follow_the_snapshot(tmp_path: Path, 
     drift = ["drift"] if drawn else []
     waiters = ["no-waiter"] if snapshot["health"]["no_waiter"] else []
     assert _main_order(html) == ["broken", "components", "versions", *drift, "health", "log", "settings", "accounts",
-                                 "routing", "rules", "waiters", *waiters]
+                                 "routing", "routing-editor", "rules", "waiters", *waiters]
     assert re.search(r'<div class="sys-row"><section class="panel" id="health"', html)
     assert _section(html, "health") + _section(html, "log") in html
 
@@ -757,7 +757,7 @@ def test_moved_panels_left_their_old_pages(tmp_path: Path) -> None:
     assert re.search(r"efficiency: \[renderHeadroom, renderBalance, renderEvals, renderTokens, renderRounds, "
                      r"renderSavings, renderJobsLifetime\]", script)
     assert re.search(r"health: \[renderBroken, renderComponents, renderDrift, renderHealth, renderLog, renderSettings, "
-                     r"renderAccounts, renderRouting, renderRules, renderNoWaiter\]", script)
+                     r"renderAccounts, renderRouting, renderRoutingEditor, renderRules, renderNoWaiter\]", script)
     assert re.search(r"evals: \[renderEvals\],\n", script)
     assert re.search(r"settings: \[renderSettings, renderAccounts\]\n", script)
     assert [name for name, html in pages.items() if 'id="routing"' in html] == ["health.html"]

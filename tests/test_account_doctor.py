@@ -14,10 +14,11 @@ from typing import NamedTuple, get_args
 
 import pytest
 
-from lib import account_doctor
+from lib import account_doctor, usage_refresh
 from lib.account_doctor import Probe, SignIn
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
+from lib.dispatch.types import GrokDelivery
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import MachinesConfig
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -797,12 +798,16 @@ class DoctorTransport:
             "pc-codex-bot": framed((0, 0, b"Logged in using ChatGPT\n")),
         }
         self.exchanges: list[str] = []
+        self.reads: list[str] = []
         self.error: Exception | None = None
 
     def run(self, argv: Sequence[str], *, timeout: float) -> int:
         return 0
 
     def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        if "ORCH-ACCOUNTS-BEGIN" not in argv[-1]:
+            self.reads.append(argv[-2])
+            return Exchanged(0, b"", "")
         self.exchanges.append(argv[-2])
         if self.error is not None:
             raise self.error
@@ -826,7 +831,9 @@ class Poller(NamedTuple):
             return attention_rows(connection)
 
 
-def poller(tmp_path: Path, *, sign_ins: bool = True) -> Poller:
+def poller(tmp_path: Path, *, sign_ins: bool = True, grok_delivery: GrokDelivery | None = None) -> Poller:
+    from lib import cli
+
     now = [0.0]
     path = tmp_path / "d.db"
     queue = SQLiteJobQueue(path, clock=lambda: now[0])
@@ -835,13 +842,13 @@ def poller(tmp_path: Path, *, sign_ins: bool = True) -> Poller:
     config = config_of(machines)
     pool = DevicePool(queue, config)
     transport = DoctorTransport()
-    check = functools.partial(account_doctor.check, queue, transport, "Owner/Factory") if sign_ins else None
+    check = functools.partial(usage_refresh.poll_pass, queue, transport, "Owner/Factory") if sign_ins else None
     dispatcher = Dispatcher(
         path,
         queue,
         trusted_logins=TRUSTED_LOGINS,
         review_actions=FakeReviewActions(),
-        grok_delivery=FakeGrokDelivery(),
+        grok_delivery=grok_delivery or FakeGrokDelivery(),
         devices=DeviceMonitor(pool, config, transport, alive=lambda *_: False,
                               machines_path=machines, sign_ins=check),
     )
@@ -886,6 +893,52 @@ def test_doctor_error_is_recorded_and_the_poll_goes_on(tmp_path: Path) -> None:
     probed = len(world.transport.exchanges)
     world.poll(500.0)
     assert len(world.transport.exchanges) == probed
+
+
+def test_the_monitor_runs_the_doctor_alone_between_usage_passes(tmp_path: Path) -> None:
+    world = poller(tmp_path)
+
+    def polled(at: float) -> tuple[int, int]:
+        world.poll(at)
+        return len(world.transport.exchanges), len(world.transport.reads)
+
+    assert polled(0.0) == (2, 3), "the first poll runs the whole pass"
+    assert polled(60.0) == (2, 3), "a quiet poll runs nothing"
+    preflight_hold(world.queue, 70.0)
+    assert polled(80.0) == (4, 3), "a newer hold runs the doctor alone"
+    preflight_hold(world.queue, 70.0)
+    assert polled(80.0 + account_doctor.HELD_INTERVAL_SECONDS) == (6, 3), "so does 120 seconds under a hold"
+    world.machines.write_text(world.machines.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    stamp(world.machines, 10**18)
+    assert polled(300.0) == (8, 3), "and a machines config change"
+    assert polled(float(usage_refresh.SLOT_SECONDS)) == (10, 6), "the next slot runs the whole pass"
+
+
+def test_a_pass_error_is_recorded_and_the_poll_goes_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(_stdout: bytes, _now: float) -> list[object]:
+        raise RuntimeError("usage reply blew up")
+
+    world = poller(tmp_path)
+    sign_out_claude_b(world.transport)
+    monkeypatch.setitem(usage_refresh.READERS, "claude", replace(usage_refresh.READERS["claude"], parse=unreadable))
+    job_id = enqueue(world.queue, "claude", "1", timeout=86_400)
+    world.pool.claim("claude")
+
+    world.poll(400.0)
+    errors = poll_errors(world.queue)
+    assert [repo for repo, _ in errors] == ["devices"]
+    assert "RuntimeError" in errors[0][1]
+    assert state(world.queue, job_id) == "queued"
+    assert (len(world.transport.exchanges), len(world.transport.reads)) == (2, 2)
+    with contextlib.closing(world.queue.connect()) as connection:
+        assert [tuple(row) for row in connection.execute(
+            "SELECT ticket_id FROM jobs WHERE action = 'account-signin'")] == [("claude-b@pc",)]
+
+    world.poll(460.0)
+    assert (len(world.transport.exchanges), len(world.transport.reads)) == (2, 2)
+    world.poll(float(usage_refresh.SLOT_SECONDS))
+    assert (len(world.transport.exchanges), len(world.transport.reads)) == (4, 4)
+    assert len(poll_errors(world.queue)) == 2
 
 
 def test_a_signed_out_pair_raises_one_flag_naming_the_operator_step(tmp_path: Path) -> None:
@@ -1601,3 +1654,87 @@ def test_take_unannounced_skips_a_pair_the_config_does_not_declare(tmp_path: Pat
     assert account_doctor.take_unannounced(connection, config) == [
         account_doctor.Drop("claude-b", "pc", "claude", NOW, TOKEN_READING)]
     assert drops(connection) == [("claude-b", "pc", NOW, 1), ("claude-gone", "pc", NOW - 5, 0)]
+
+
+MISSING_CLI_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    slot_max: 1
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot, gemini: gemini-bot}
+    home: HOME
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 1
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot, gemini: gemini-bot}
+    workdir_root: HOME/work
+    ssh_alias: pc-{bot}
+    factory_root: /srv/factory
+    home: HOME
+"""
+NO_HARNESS_PATH = "/usr/bin:/bin"
+INSTALL_READING = ("signed-out; run: install the claude CLI for claude-bot on pc, then orch accounts doctor; "
+                   "harness CLI not found")
+
+
+class ShellTransport:
+    def __init__(self, home: Path) -> None:
+        self.env = {"HOME": str(home), "PATH": NO_HARNESS_PATH}
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        return 0
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        done = subprocess.run(["/bin/sh", "-c", argv[-1]], env=self.env, capture_output=True, timeout=timeout,
+                              check=False)
+        return Exchanged(done.returncode, done.stdout, done.stderr.decode())
+
+
+def missing_cli_world(tmp_path: Path) -> tuple[MachinesConfig, ShellTransport, dict[str, str]]:
+    home = tmp_path / "home"
+    home.mkdir()
+    path = tmp_path / "missing-cli.yml"
+    path.write_text(MISSING_CLI_MACHINES.replace("HOME", str(home)), encoding="utf-8")
+    return config_of(path), ShellTransport(home), {"HOME": str(home), "PATH": NO_HARNESS_PATH}
+
+
+@pytest.mark.parametrize("where", ["box", "pc"])
+@pytest.mark.parametrize("harness", sorted(get_args(account_doctor.Harness)))
+def test_exit_127_reads_harness_cli_not_found_for_every_harness(tmp_path: Path, harness: str, where: str) -> None:
+    config, transport, environ = missing_cli_world(tmp_path)
+    device = config.device(where)
+    account = device.account_for(harness)
+    if device.local:
+        reading = account_doctor._probe_local(
+            device, harness, account, config.account_home(where, harness, account), environ)
+    else:
+        [reading] = account_doctor.probe(transport, config, device, harness)
+    [row] = account_doctor.judge([reading], NOW)
+    assert (row.account, row.status, row.detail) == (account, "signed-out", "harness CLI not found")
+    assert account_doctor.CLI_NOT_FOUND not in account_doctor._INCONCLUSIVE
+
+
+@pytest.mark.parametrize("where", ["box", "pc"])
+@pytest.mark.parametrize("harness", sorted(get_args(account_doctor.Harness)))
+def test_the_job_preflight_does_not_raise_for_a_missing_cli(tmp_path: Path, harness: str, where: str) -> None:
+    config, transport, environ = missing_cli_world(tmp_path)
+    device = config.device(where)
+    account_doctor.check_login(transport, config, device, harness, device.account_for(harness), environ)
+
+
+def test_a_missing_cli_is_a_drop(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed((0, 0, claude_reply()), (1, 127, b""))
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    assert [(row.account, row.status, row.detail) for row in rows if row.status != "ok"] == [
+        ("claude-b", "signed-out", "harness CLI not found")]
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+    assert account_doctor.take_unannounced(connection, config) == [
+        account_doctor.Drop("claude-b", "pc", "claude", NOW, INSTALL_READING)]
+
+
+def test_the_flag_for_a_missing_cli_says_install(tmp_path: Path) -> None:
+    row = sign_in("claude-b", "signed-out", "harness CLI not found")
+    assert account_doctor.flags([row], {}, flag_config(tmp_path), "Owner/Factory") == {KEY: INSTALL_READING}
