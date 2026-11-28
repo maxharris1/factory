@@ -107,7 +107,6 @@ class Box:
         self.spool.mkdir()
         self.spool.chmod(0o755)
         self.runner = Runner(codes)
-        self.db = db
         extra = {} if routing is None else {"routing": routing}
         self.applier = Applier(
             machines=self.machines, state_dir=self.state, deploy=self.deploy,
@@ -1183,8 +1182,9 @@ def test_routing_refuses_non_approver_and_bot_logins(tmp_path: Path, op: str, ac
         ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 60, "review": 50}}, "build-total"),
         ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 50, "review": 50, "qa": 10}}, "unknown-role"),
         ({**ROUTING_SPLIT, "grok": {"difficulty": "any", "build": 0}}, "unknown-harness"),
+        ({**ROUTING_SPLIT, "unknown-harness": {"difficulty": "any"}}, "unknown-harness"),
     ],
-    ids=["90-split", "110-split", "unknown-role", "unknown-harness"],
+    ids=["90-split", "110-split", "unknown-role", "unknown-harness", "unknown-harness-no-role"],
 )
 def test_routing_refuses_invalid_override_and_keeps_live_table(
     tmp_path: Path, bad_value: dict, reason: str
@@ -1251,6 +1251,7 @@ def test_routing_never_leaks_a_token_into_either_audit_log(tmp_path: Path) -> No
     box.routing("save", expect=None, value=ROUTING_SPLIT, actor=TOKEN)
     box.routing("save", expect=None, value={**ROUTING_SPLIT, "claude": {**ROUTING_SPLIT["claude"], TOKEN: 1}})
     box.routing("save", expect=None, value={**ROUTING_SPLIT, TOKEN: {"difficulty": "any", "build": 0}})
+    box.routing("save", expect=None, value={**ROUTING_SPLIT, TOKEN: {"difficulty": "any"}})
     box.routing("save", expect=None, value=TOKEN)
     box.routing("save", expect=None, value=ROUTING_SPLIT, extra=TOKEN)
     box.routing("save", expect=None, value=ROUTING_SPLIT, **{TOKEN: 1})
@@ -1258,6 +1259,7 @@ def test_routing_never_leaks_a_token_into_either_audit_log(tmp_path: Path) -> No
     assert [(e.result, e.error) for e in entries] == [
         ("refused", "not-approver"),
         ("refused", "unknown-role"),
+        ("refused", "unknown-harness"),
         ("refused", "unknown-harness"),
         ("refused", "bad-shape"),
         ("refused", "bad-keys"),
@@ -1276,7 +1278,7 @@ def test_routing_never_leaks_a_token_into_either_audit_log(tmp_path: Path) -> No
         raw = (current.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
         assert TOKEN not in raw
     rows = _routing_audit(db)
-    assert len(rows) == 4
+    assert len(rows) == 5
     for row in rows:
         for cell in row:
             assert TOKEN not in str(cell)
@@ -1344,6 +1346,95 @@ def test_routing_replay_after_crash_before_append_audit_writes_no_second_row(
             "target": "routing", "account": None,
         }
     ]
+
+
+@pytest.mark.parametrize("outage", ["missing", "invalid"])
+@pytest.mark.parametrize(
+    ("op", "actor", "value", "expected"),
+    [
+        ("save", "maxharris1", ROUTING_SPLIT, ("maxharris1", "applied", "defaults", "v1", None)),
+        ("save", "someone-else", ROUTING_SPLIT, ("(other)", "refused", "defaults", "defaults", "not-approver")),
+        ("save", "maxharris1", {**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}},
+         ("maxharris1", "refused", "defaults", "defaults", "build-total")),
+        ("reset", "maxharris1", _OMIT, ("maxharris1", "applied", "v1", "defaults", None)),
+    ],
+    ids=["applied-save", "refused-non-approver", "refused-bad-split", "applied-reset"],
+)
+def test_routing_replay_after_crash_recovers_stored_outcome_during_config_outage(
+    tmp_path: Path, monkeypatch, outage: str, op: str, actor: str, value: object, expected: tuple
+) -> None:
+    original_routing = (ROOT / "config" / "routing.yml").read_bytes()
+    routing = tmp_path / "routing.yml"
+    routing.write_bytes(original_routing)
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db, routing=routing)
+
+    if op == "reset":
+        box.routing("save", expect=None, value=ROUTING_SPLIT)
+        (seed_entry,) = box.run()
+        assert seed_entry.result == "applied"
+        rid = box.routing("reset", expect=1, actor=actor)
+    else:
+        rid = box.routing("save", expect=None, value=value, actor=actor)
+
+    audit_path = box.state / settings_apply.AUDIT_NAME
+    prior_audit_len = len(box.audit()) if audit_path.exists() else 0
+    prior_db_len = len(_routing_audit(db))
+
+    real_append = settings_apply.append_audit
+
+    def fail_once(path, entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(settings_apply, "append_audit", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        box.run()
+
+    rows_after_crash = _routing_audit(db)
+    assert len(rows_after_crash) == prior_db_len + 1
+    assert (len(box.audit()) if audit_path.exists() else 0) == prior_audit_len
+
+    monkeypatch.setattr(settings_apply, "append_audit", real_append)
+    if outage == "missing":
+        routing.unlink()
+    else:
+        routing.write_text("budget: bogus\n", encoding="utf-8")
+
+    fresh_rid = box.routing("save", expect=None, value=OTHER_ROUTING)
+    recovered, fresh = box.run()
+
+    assert _routing_audit(db) == rows_after_crash
+    exp_actor, exp_result, exp_prev, exp_new, exp_error = expected
+    assert (
+        recovered.id, recovered.actor, recovered.result, recovered.previous,
+        recovered.new, recovered.error, recovered.field, recovered.target,
+    ) == (rid, exp_actor, exp_result, exp_prev, exp_new, exp_error, op, "routing")
+    assert (
+        fresh.id, fresh.actor, fresh.result, fresh.previous,
+        fresh.new, fresh.error, fresh.field, fresh.target,
+    ) == (fresh_rid, None, "refused", None, None, "no-routing-config", "save", "routing")
+    assert box.audit()[prior_audit_len:] == [
+        {
+            "id": rid, "actor": exp_actor, "requested_at": "2026-11-17T10:00:00Z",
+            "applied_at": heal.stamp(NOW), "device": None, "field": op,
+            "previous": exp_prev, "new": exp_new, "result": exp_result, "error": exp_error,
+            "backup": None, "restarted": [], "pending": [], "version": None,
+            "target": "routing", "account": None,
+        },
+        {
+            "id": fresh_rid, "actor": None, "requested_at": "2026-11-17T10:00:00Z",
+            "applied_at": heal.stamp(NOW), "device": None, "field": "save",
+            "previous": None, "new": None, "result": "refused", "error": "no-routing-config",
+            "backup": None, "restarted": [], "pending": [], "version": None,
+            "target": "routing", "account": None,
+        },
+    ]
+
+    routing.write_bytes(original_routing)
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert box.run() == []
+    assert audit_path.read_text(encoding="utf-8") == audit_text
+    assert _routing_audit(db) == rows_after_crash
 
 
 def test_routing_apply_leaves_tracked_routing_yml_byte_identical(tmp_path: Path) -> None:

@@ -810,25 +810,31 @@ class Applier:
 
     def _apply_routing(self, request: RoutingRequest) -> AuditEntry:
         now = self.clock()
-        config = _load_routing(self.routing)
-        if config is None:
-            return self._routing_entry(request, now, actor=None, result=REFUSED,
-                                       error="no-routing-config")
-        if self.db is None or not _has_file(self.db):
-            return self._routing_entry(request, now, actor=None, result=REFUSED,
-                                       error="no-orch-db")
         try:
-            outcome = routing_settings.change(
-                self.db,
-                config,
-                request_id=request.id,
-                actor=request.actor,
-                approver=self.approver,
-                action=request.op,
-                expect=request.expect,
-                value=request.value,
-                now=now,
+            outcome = (
+                routing_settings.recorded_outcome(self.db, request.id)
+                if self.db is not None and _has_file(self.db)
+                else None
             )
+            if outcome is None:
+                config = _load_routing(self.routing)
+                if config is None:
+                    return self._routing_entry(request, now, actor=None, result=REFUSED,
+                                               error="no-routing-config")
+                if self.db is None or not _has_file(self.db):
+                    return self._routing_entry(request, now, actor=None, result=REFUSED,
+                                               error="no-orch-db")
+                outcome = routing_settings.change(
+                    self.db,
+                    config,
+                    request_id=request.id,
+                    actor=request.actor,
+                    approver=self.approver,
+                    action=request.op,
+                    expect=request.expect,
+                    value=request.value,
+                    now=now,
+                )
         except sqlite3.Error:
             return self._routing_entry(request, now, actor=None, result=FAILED,
                                        error="routing-db")
