@@ -67,7 +67,15 @@ ROUTING_EDITOR = {
              "build": {"model": None, "listed": False, "on": False, "share": 25, "flag": "unlisted"},
              "review": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None}},
         ],
-        "live": {"state": "missing", "since": None, "computed_at": None, "roles": None},
+        "live": {"state": "ok", "since": 1_799_395_140.0, "computed_at": 1_799_999_940.0, "roles": {
+            "build": {"tickets": 8, "risk_high": 2, "plan_first": 3, "overlap": 1, "rows": [
+                {"harness": "codex", "model": "gpt-6.2-astra", "tickets": 4, "risk_high": 1, "plan_first": 2},
+                {"harness": "claude", "model": "claude-opus-5-5", "tickets": 2, "risk_high": 0, "plan_first": 1},
+                {"harness": "gemini", "model": "gemini-3", "tickets": 1, "risk_high": 1, "plan_first": 0},
+                {"harness": "grok", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0},
+                {"harness": "claude", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0}]},
+            "review": {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []},
+        }},
     },
 }
 VARIANTS = {"snapshot": _snapshot, "held_more_than_running": _held_more_than_running}
