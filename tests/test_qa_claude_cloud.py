@@ -829,6 +829,45 @@ def test_successful_launch_transcript_is_not_a_trust_prompt() -> None:
     assert not _looks_like_trust_prompt("".join(MEASURED_780_TRANSCRIPT.split()))
 
 
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Quick safety checks for each project you create during setup",
+        "Quick safety check: trust this folder",
+        "Yes, I trust this folder; No, exit",
+    ],
+)
+def test_launch_with_trust_prompt_words_in_the_title_succeeds(tmp_path: Path, title: str) -> None:
+    runner, state_dir = _runner(tmp_path)
+    (state_dir / "mode.json").write_text(json.dumps({"title": title}), encoding="utf-8")
+
+    first = runner.launch(_lane(brief="QA fixture"))
+    again = runner.launch(_lane(brief="QA fixture"))
+
+    assert first.agent_id == "session_01TestClaude0001"
+    assert again == first
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "Created cloud session: Quick safety checks for each project you create during setup\n"
+        "View: https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0\n",
+        "Createdcloudsession:Quicksafetycheck:trustthisfolder\n"
+        "View:https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0\n",
+        json.dumps(
+            {
+                "session_id": "session_01Fy3jwSBohiKjUVSCVbDbid",
+                "url": "https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0",
+                "title": "Quick safety check: Yes, I trust this folder / No, exit",
+            }
+        ),
+    ],
+)
+def test_successful_launch_output_with_trust_words_in_the_title_is_not_a_trust_prompt(output: str) -> None:
+    assert not _looks_like_trust_prompt(output)
+
+
 def test_missing_config_dir_and_missing_binary_raise_expected_errors(tmp_path: Path) -> None:
     source, _ = _source_repo(tmp_path)
     no_cfg = ClaudeCloudRunner(

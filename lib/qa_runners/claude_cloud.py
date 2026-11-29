@@ -198,12 +198,18 @@ _SESSION_NOT_FOUND_PATTERNS = (
     re.compile(r"\bsession(?:\s+[A-Za-z0-9._-]+)?\s+(?:is\s+)?not\s+found\b", re.IGNORECASE),
 )
 
-# Claude Code's PTY renderer can drop spaces, so markers are matched against whitespace-free text.
+
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    return re.compile(r"\s*".join(re.escape(word) for word in phrase.split()), re.IGNORECASE)
+
+
+# Claude Code's PTY renderer can drop the spaces between words, never the letters inside one.
 _TRUST_PROMPT_MARKERS = (
-    ("quicksafetycheck", "trustthisfolder"),
-    ("quicksafetycheck", "projectyoucreated"),
-    ("yes,itrustthisfolder", "no,exit"),
+    (_phrase_pattern("quick safety check"), _phrase_pattern("trust this folder")),
+    (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),
+    (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
 )
+_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session", re.IGNORECASE)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
@@ -231,8 +237,11 @@ def _strip_ansi(text: str) -> str:
 
 
 def _looks_like_trust_prompt(text: str) -> bool:
-    packed = re.sub(r"\s+", "", _strip_ansi(text)).lower()
-    return any(all(marker in packed for marker in group) for group in _TRUST_PROMPT_MARKERS)
+    plain = _strip_ansi(text)
+    if plain.lstrip().startswith("{"):
+        return False
+    before_launch = _CLOUD_SESSION_CREATED.split(plain, maxsplit=1)[0]
+    return any(all(marker.search(before_launch) for marker in group) for group in _TRUST_PROMPT_MARKERS)
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 160) -> str:
