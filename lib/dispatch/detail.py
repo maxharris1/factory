@@ -69,7 +69,7 @@ class DetailMixin:
                 excluded_job_ids=deferred,
             )
         ) is not None:
-            route = self._wake_route(job)
+            route = self.inbox.wake_route(job)
             inbox = route.driver_inbox if route is not None else None
             pull_driver = isinstance(self.grok_delivery, PullDriverDelivery)
             uses_webhook = (not pull_driver) and (inbox is None or route.grok_webhook)
@@ -80,15 +80,15 @@ class DetailMixin:
             try:
                 if pull_driver:
                     logical_key = _grok_logical_key(job)
-                    self._queue_pull_wake(job, logical_key, inbox=inbox)
+                    self.inbox.queue_pull_wake(job, logical_key, inbox=inbox)
                     receipt = self.grok_delivery.deliver(job, logical_key=logical_key)
                 elif inbox is not None and not route.grok_webhook:
-                    self._queue_inbox_post(job, inbox)
+                    self.inbox.queue_post(job, inbox)
                     receipt = f"inbox:{_grok_logical_key(job)}"
                 else:
                     if inbox is not None:
                         try:
-                            self._queue_inbox_post(job, inbox)
+                            self.inbox.queue_post(job, inbox)
                         except Exception as exc:
                             self._record_job_error(job, exc, prefix="driver-inbox:")
                     logical_key = _grok_logical_key(job)

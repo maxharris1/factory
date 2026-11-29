@@ -65,7 +65,6 @@ from lib.dispatch.core import (
 from lib.dispatch.detail import (
     DetailMixin,
 )
-from lib.dispatch.inbox import InboxMixin
 from lib.dispatch.eval_log import (
     EvalLogMixin,
 )
@@ -247,7 +246,6 @@ class Dispatcher(
     RebaseMixin,
     JobsMixin,
     DetailMixin,
-    InboxMixin,
     FollowupsMixin,
     TrackingMixin,
     LinearStatesMixin,
