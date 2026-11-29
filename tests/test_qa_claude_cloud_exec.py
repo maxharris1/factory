@@ -1386,3 +1386,260 @@ def test_launch_real_git_cleans_dirty_submodules_and_in_progress_git_state(tmp_p
 
     _git("-c", "protocol.file.allow=always", "submodule", "update", "--init", cwd=checkout)
     assert (checkout / "lib" / "sub" / "file").read_text(encoding="utf-8") == "sub-v2\n"
+
+
+def test_launch_real_git_cleans_non_utf8_submodule_and_index_flags(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    fake_claude = _write_fake_claude(tmp_path / "bin", state)
+    env = _poisoned_env(home)
+
+    sub = tmp_path / "sub-latin1"
+    _git("init", "-b", "main", sub)
+    (sub / "file").write_text("sub-v1\n", encoding="utf-8")
+    _git("add", ".", cwd=sub)
+    _git("commit", "-m", "sub v1", cwd=sub)
+
+    source, _ = _create_source_repo(tmp_path)
+    (source / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+    (source / "notes.txt").write_text("clean notes\n", encoding="utf-8")
+    _git("add", ".gitignore", "notes.txt", cwd=source)
+    _git("commit", "-m", "add gitignore and notes", cwd=source)
+
+    latin1_rel = b"lib/caf\xe9"
+    add_proc = subprocess.run(
+        [b"git", b"-c", b"protocol.file.allow=always", b"submodule", b"add", os.fsencode(sub), latin1_rel],
+        cwd=os.fsencode(source),
+        env=GIT_ENV,
+        capture_output=True,
+        check=False,
+    )
+    assert add_proc.returncode == 0, add_proc.stderr
+    _git("commit", "-m", "add latin1 submodule", cwd=source)
+    base_sha = _git("rev-parse", "main", cwd=source)
+
+    req = {
+        "op": "launch",
+        "repo": "acme/latin1sub",
+        "base_ref": "main",
+        "remote_url": str(source),
+        "brief": "latin1 submodule clean test",
+        "work_root": str(tmp_path / "work"),
+        "repo_cache": str(tmp_path / "cache"),
+        "lane_id": "lane-latin1-1",
+        "config_dir": str(tmp_path / "cfg"),
+        "claude_binary": str(fake_claude),
+    }
+
+    first = mod.dispatch(req, environ=env, home=home)
+    assert first["ok"] is True
+    checkout = Path(str(first["checkout"]))
+    checkout_bytes = os.fsencode(checkout)
+    sub_bytes = os.path.join(checkout_bytes, latin1_rel)
+    assert _git("rev-parse", "HEAD", cwd=checkout) == base_sha
+
+    init_proc = subprocess.run(
+        [b"git", b"-c", b"protocol.file.allow=always", b"submodule", b"update", b"--init"],
+        cwd=checkout_bytes,
+        env=GIT_ENV,
+        capture_output=True,
+        check=False,
+    )
+    assert init_proc.returncode == 0, init_proc.stderr
+    with open(os.path.join(sub_bytes, b"file"), "wb") as fh:
+        fh.write(b"dirty tracked edit\n")
+    with open(os.path.join(sub_bytes, b"untracked.txt"), "wb") as fh:
+        fh.write(b"dirty untracked\n")
+    with open(os.path.join(sub_bytes, b"stray.ignored"), "wb") as fh:
+        fh.write(b"dirty ignored\n")
+    assert os.path.exists(os.path.join(sub_bytes, b".git"))
+
+    _git("config", "--local", "status.showUntrackedFiles", "no", cwd=checkout)
+    _git("config", "--local", "diff.ignoreSubmodules", "all", cwd=checkout)
+    _git("update-index", "--skip-worktree", "README.md", cwd=checkout)
+    _git("update-index", "--assume-unchanged", "notes.txt", cwd=checkout)
+    (checkout / "README.md").write_text("dirty skip-worktree\n", encoding="utf-8")
+    (checkout / "notes.txt").write_text("dirty assume-unchanged\n", encoding="utf-8")
+
+    second = mod.dispatch({**req, "lane_id": "lane-latin1-2"}, environ=env, home=home)
+    assert second["ok"] is True
+    assert os.path.isdir(sub_bytes) and not os.path.islink(sub_bytes)
+    assert os.listdir(sub_bytes) == []
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "initial\n"
+    assert (checkout / "notes.txt").read_text(encoding="utf-8") == "clean notes\n"
+
+    cfg_proc = subprocess.run(
+        [b"git", b"config", b"--local", b"--name-only", b"--null", b"--get-regexp", b"^submodule\\."],
+        cwd=checkout_bytes,
+        env=GIT_ENV,
+        capture_output=True,
+        check=False,
+    )
+    assert cfg_proc.returncode == 1
+    assert cfg_proc.stdout == b""
+
+    status_proc = subprocess.run(
+        [
+            b"git",
+            b"status",
+            b"--porcelain=v1",
+            b"-z",
+            b"--untracked-files=all",
+            b"--ignored=matching",
+            b"--ignore-submodules=none",
+        ],
+        cwd=checkout_bytes,
+        env=GIT_ENV,
+        capture_output=True,
+        check=False,
+    )
+    assert status_proc.returncode == 0
+    assert status_proc.stdout == b""
+
+    with open(os.path.join(sub_bytes, b"leftover.txt"), "wb") as fh:
+        fh.write(b"uninit stray\n")
+    with open(os.path.join(sub_bytes, b"leftover.ignored"), "wb") as fh:
+        fh.write(b"uninit ignored\n")
+
+    third = mod.dispatch({**req, "lane_id": "lane-latin1-3"}, environ=env, home=home)
+    assert third["ok"] is True
+    assert os.listdir(sub_bytes) == []
+
+
+def test_launch_fails_closed_when_checkout_verification_detects_dirt(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    fake_claude = _write_fake_claude(tmp_path / "bin", state)
+    env = _poisoned_env(home)
+
+    bin_dir = tmp_path / "dirty-git-bin"
+    bin_dir.mkdir()
+    dirty_git = bin_dir / "git"
+    dirty_git.write_text(
+        f"""#!{ISOLATED_PYTHON}
+import json, os, pathlib, sys
+
+state = pathlib.Path({str(state)!r})
+mode_file = state / "dirty_git_mode.json"
+mode = json.loads(mode_file.read_text(encoding="utf-8")) if mode_file.exists() else {{}}
+argv = sys.argv[1:]
+sub = argv[0] if argv else ""
+
+if sub == "clone":
+    dest = pathlib.Path(argv[-1])
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "HEAD").write_text("ref: refs/heads/main\\n", encoding="utf-8")
+    sys.exit(0)
+
+if sub == "init":
+    dest = pathlib.Path(argv[-1])
+    (dest / ".git").mkdir(parents=True, exist_ok=True)
+    sys.exit(0)
+
+if sub == "rev-parse":
+    if "HEAD" in argv:
+        sys.exit(1)
+    if "HEAD^{{commit}}" in argv and mode.get("head_sha"):
+        sys.stdout.write(mode["head_sha"] + "\\n")
+        sys.exit(0)
+    sys.stdout.write("1" * 40 + "\\n")
+    sys.exit(0)
+
+if sub == "ls-files":
+    if mode.get("ls_files_exit"):
+        sys.stderr.write("fatal: index corrupt\\n")
+        sys.exit(int(mode["ls_files_exit"]))
+    if mode.get("nonempty_gitlink"):
+        sys.stdout.buffer.write(b"160000 " + b"2" * 40 + b" 0\\tlib/caf\\xe9\\x00")
+        sys.exit(0)
+    sys.exit(0)
+
+if sub == "clean" and mode.get("plant_in_gitlink"):
+    target = os.path.join(os.fsencode(os.getcwd()), b"lib/caf\\xe9")
+    os.makedirs(target, exist_ok=True)
+    with open(os.path.join(target, b"stuck.txt"), "wb") as fh:
+        fh.write(b"cannot clean\\n")
+    sys.exit(0)
+
+if sub == "status" and mode.get("dirty_status"):
+    sys.stdout.buffer.write(b" M lib/caf\\xe9\\x00")
+    sys.exit(0)
+
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    dirty_git.chmod(0o755)
+
+    base_req = {
+        "op": "launch",
+        "repo": "acme/verify",
+        "base_ref": "main",
+        "remote_url": "https://github.com/acme/verify.git",
+        "brief": "verify cleanliness",
+        "work_root": str(tmp_path / "work"),
+        "repo_cache": str(tmp_path / "cache"),
+        "lane_id": "lane-verify",
+        "claude_binary": str(fake_claude),
+        "git_binary": str(dirty_git),
+    }
+
+    (state / "dirty_git_mode.json").write_text(json.dumps({"dirty_status": True}), encoding="utf-8")
+    dirty_resp = mod.dispatch(base_req, environ=env, home=home)
+    assert dirty_resp["ok"] is False
+    assert dirty_resp["kind"] == "git_error"
+    assert not (state / "calls.jsonl").exists()
+
+    (state / "dirty_git_mode.json").write_text(
+        json.dumps({"nonempty_gitlink": True, "plant_in_gitlink": True}),
+        encoding="utf-8",
+    )
+    gitlink_resp = mod.dispatch(base_req, environ=env, home=home)
+    assert gitlink_resp["ok"] is False
+    assert gitlink_resp["kind"] == "git_error"
+    assert not (state / "calls.jsonl").exists()
+
+    (state / "dirty_git_mode.json").write_text(json.dumps({"ls_files_exit": 128}), encoding="utf-8")
+    ls_resp = mod.dispatch(base_req, environ=env, home=home)
+    assert ls_resp["ok"] is False
+    assert ls_resp["kind"] == "git_error"
+    assert not (state / "calls.jsonl").exists()
+
+    (state / "dirty_git_mode.json").write_text(json.dumps({"head_sha": "2" * 40}), encoding="utf-8")
+    sha_resp = mod.dispatch(base_req, environ=env, home=home)
+    assert sha_resp["ok"] is False
+    assert sha_resp["kind"] == "git_error"
+    assert not (state / "calls.jsonl").exists()
+
+
+def test_stop_unreadable_checkout_fails_even_when_is_dir_returns_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    fake_claude = _write_fake_claude(tmp_path / "bin", state)
+    unreadable_parent = tmp_path / "unreadable-stop-313"
+    unreadable_parent.mkdir()
+    unreadable_parent.chmod(0o000)
+
+    monkeypatch.setattr(Path, "is_dir", lambda _self: False)
+    try:
+        resp = mod.dispatch(
+            {
+                "op": "stop",
+                "agent_id": "session_01XYZ",
+                "claude_binary": str(fake_claude),
+                "checkout": str(unreadable_parent / "checkout"),
+            },
+            environ=_poisoned_env(home),
+            home=home,
+        )
+    finally:
+        unreadable_parent.chmod(stat.S_IRWXU)
+
+    assert resp["ok"] is False
+    assert resp["kind"] == "os_error"

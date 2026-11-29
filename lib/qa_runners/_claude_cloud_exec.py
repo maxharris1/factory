@@ -591,15 +591,22 @@ def _run_pty(
     return subprocess.CompletedProcess(list(argv), proc.returncode, output, "")
 
 
-def _run_git(
+def _git_subcommand(args: Sequence[str | bytes]) -> str:
+    if not args:
+        return ""
+    raw_sub = args[0]
+    return raw_sub.decode("utf-8", errors="replace") if isinstance(raw_sub, bytes) else raw_sub
+
+
+def _run_git_bytes(
     git_binary: str,
-    args: Sequence[str],
+    args: Sequence[str | bytes],
     *,
     cwd: Path | None,
     env: Mapping[str, str],
     timeout: float,
-) -> subprocess.CompletedProcess[str]:
-    subcommand = args[0] if args else ""
+) -> subprocess.CompletedProcess[bytes]:
+    subcommand = _git_subcommand(args)
     try:
         return subprocess.run(
             [git_binary, *args],
@@ -607,9 +614,6 @@ def _run_git(
             env=dict(env),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -627,7 +631,7 @@ def _run_git(
         raise _ExecError("git_os_error", f"git {subcommand} invocation failed: {exc}", subcommand=subcommand) from None
 
 
-def _raise_git_error(subcommand: str, proc: subprocess.CompletedProcess[str]) -> None:
+def _raise_git_error(subcommand: str, proc: subprocess.CompletedProcess[bytes]) -> None:
     stdout = _bounded_text(proc.stdout)
     stderr = _bounded_text(proc.stderr)
     combined = "\n".join(part for part in (stderr, stdout) if part)
@@ -642,35 +646,46 @@ def _raise_git_error(subcommand: str, proc: subprocess.CompletedProcess[str]) ->
     )
 
 
-def _make_tree_writable(path: Path) -> None:
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode):
+def _lstat_if_exists(path: Path | str | bytes) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _stat_if_exists(path: Path) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _make_tree_writable(path: Path | bytes) -> None:
+    st = _lstat_if_exists(path)
+    if st is None or stat.S_ISLNK(st.st_mode):
         return
     if stat.S_ISDIR(st.st_mode):
         os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
-    for root, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
-        root_path = Path(root)
+    for root, dirnames, _filenames in os.walk(path, topdown=True, followlinks=False):
         for name in dirnames:
-            entry = root_path / name
-            entry_st = os.lstat(entry)
-            if stat.S_ISDIR(entry_st.st_mode):
+            entry = os.path.join(root, name)
+            entry_st = _lstat_if_exists(entry)
+            if entry_st is not None and stat.S_ISDIR(entry_st.st_mode):
                 os.chmod(entry, stat.S_IMODE(entry_st.st_mode) | 0o700)
-        for name in filenames:
-            entry = root_path / name
-            entry_st = os.lstat(entry)
-            if stat.S_ISREG(entry_st.st_mode):
-                os.chmod(entry, stat.S_IMODE(entry_st.st_mode) | 0o600)
 
 
-def _remove_path(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.exists():
+def _remove_path(path: Path | bytes) -> None:
+    st = _lstat_if_exists(path)
+    if st is None:
+        return
+    if stat.S_ISDIR(st.st_mode):
         try:
             shutil.rmtree(path)
         except PermissionError:
             _make_tree_writable(path)
             shutil.rmtree(path)
+    else:
+        os.unlink(path)
 
 
 def _clear_checkout_git_state(checkout: Path) -> None:
@@ -679,55 +694,183 @@ def _clear_checkout_git_state(checkout: Path) -> None:
         _remove_path(git_dir / name)
 
 
-def _clear_gitlink_path(checkout: Path, rel: str) -> None:
-    if not rel or rel.startswith("/") or "\x00" in rel:
+def _split_safe_rel_bytes(rel: bytes) -> list[bytes] | None:
+    if not rel or rel.startswith(b"/") or b"\x00" in rel:
+        return None
+    parts = rel.split(b"/")
+    if any(part in (b"", b".", b"..") for part in parts):
+        return None
+    return parts
+
+
+def _list_gitlink_paths(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> list[bytes]:
+    ls_proc = git("ls-files", "--stage", "-z", cwd=checkout)
+    if ls_proc.returncode != 0:
+        _raise_git_error("ls-files", ls_proc)
+    paths: dict[bytes, None] = {}
+    for entry in ls_proc.stdout.split(b"\x00"):
+        if not entry.startswith(b"160000 ") or b"\t" not in entry:
+            continue
+        _, rel = entry.split(b"\t", 1)
+        paths[rel] = None
+    return list(paths)
+
+
+def _clear_gitlink_path(checkout_bytes: bytes, rel: bytes) -> None:
+    parts = _split_safe_rel_bytes(rel)
+    if parts is None:
         return
-    parts = rel.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return
-    current = checkout
+    current = checkout_bytes
     for part in parts[:-1]:
-        current = current / part
-        if current.is_symlink():
-            current.unlink()
+        current = os.path.join(current, part)
+        st = _lstat_if_exists(current)
+        if st is None:
             return
-        if not current.is_dir():
+        if stat.S_ISLNK(st.st_mode):
+            os.unlink(current)
             return
-    target = current / parts[-1]
-    if target.is_symlink():
-        target.unlink()
+        if not stat.S_ISDIR(st.st_mode):
+            return
+        if (st.st_mode & 0o700) != 0o700:
+            os.chmod(current, stat.S_IMODE(st.st_mode) | 0o700)
+    target = os.path.join(current, parts[-1])
+    target_st = _lstat_if_exists(target)
+    if target_st is None:
         return
-    if not target.exists():
+    if not stat.S_ISDIR(target_st.st_mode):
+        os.unlink(target)
         return
-    if not target.is_dir():
-        target.unlink()
-        return
-    st = os.lstat(target)
-    if (st.st_mode & 0o700) != 0o700:
-        os.chmod(target, stat.S_IMODE(st.st_mode) | 0o700)
-    for child in list(target.iterdir()):
-        _remove_path(child)
+    if (target_st.st_mode & 0o700) != 0o700:
+        os.chmod(target, stat.S_IMODE(target_st.st_mode) | 0o700)
+    for child in os.listdir(target):
+        _remove_path(os.path.join(target, child))
 
 
 def _clean_submodules_and_gitlinks(
     checkout: Path,
-    git: Callable[..., subprocess.CompletedProcess[str]],
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> None:
     _remove_path(checkout / ".git" / "modules")
-    cfg_proc = git("config", "--local", "--name-only", "--get-regexp", r"^submodule\.", cwd=checkout)
+    cfg_proc = git(
+        "config",
+        "--local",
+        "--name-only",
+        "--null",
+        "--get-regexp",
+        r"^submodule\.",
+        cwd=checkout,
+    )
+    if cfg_proc.returncode not in (0, 1):
+        _raise_git_error("config", cfg_proc)
     if cfg_proc.returncode == 0 and cfg_proc.stdout:
         sections = dict.fromkeys(
-            line.rsplit(".", 1)[0] for line in cfg_proc.stdout.splitlines() if "." in line
+            entry.rsplit(b".", 1)[0]
+            for entry in cfg_proc.stdout.split(b"\x00")
+            if b"." in entry
         )
         for section in sections:
-            git("config", "--local", "--remove-section", section, cwd=checkout)
-    ls_proc = git("ls-files", "--stage", "-z", cwd=checkout)
-    if ls_proc.returncode == 0 and ls_proc.stdout:
-        for entry in ls_proc.stdout.split("\x00"):
-            if not entry.startswith("160000 ") or "\t" not in entry:
-                continue
-            _, rel = entry.split("\t", 1)
-            _clear_gitlink_path(checkout, rel)
+            rm_proc = git("config", "--local", "--remove-section", section, cwd=checkout)
+            if rm_proc.returncode != 0:
+                _raise_git_error("config", rm_proc)
+    checkout_bytes = os.fsencode(checkout)
+    for rel in _list_gitlink_paths(checkout, git):
+        _clear_gitlink_path(checkout_bytes, rel)
+
+
+def _unset_local_git_config(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+    key: str,
+) -> None:
+    proc = git("config", "--local", "--unset-all", key, cwd=checkout)
+    if proc.returncode not in (0, 5):
+        _raise_git_error("config", proc)
+
+
+def _verify_clean_checkout(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+    *,
+    expected_sha: str,
+) -> None:
+    head_proc = git("rev-parse", "--verify", "HEAD^{commit}", cwd=checkout)
+    if head_proc.returncode != 0:
+        _raise_git_error("rev-parse", head_proc)
+    actual_sha = head_proc.stdout.strip()
+    if actual_sha != expected_sha.encode("ascii"):
+        raise _ExecError(
+            "git_error",
+            f"checkout HEAD mismatch: expected {expected_sha}, got {_bounded_text(actual_sha)}",
+            subcommand="rev-parse",
+        )
+
+    status_proc = git(
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+        cwd=checkout,
+    )
+    if status_proc.returncode != 0:
+        _raise_git_error("status", status_proc)
+    if status_proc.stdout != b"":
+        detail = _sanitize_error_text(_bounded_text(status_proc.stdout.replace(b"\x00", b"\n")))
+        raise _ExecError(
+            "git_error",
+            f"checkout is not clean after reset: {detail}",
+            subcommand="status",
+        )
+
+    checkout_bytes = os.fsencode(checkout)
+    for rel in _list_gitlink_paths(checkout, git):
+        parts = _split_safe_rel_bytes(rel)
+        if parts is None:
+            raise _ExecError(
+                "git_error",
+                f"unsafe gitlink path in checkout: {_bounded_text(rel)}",
+                subcommand="ls-files",
+            )
+        current = checkout_bytes
+        for part in parts[:-1]:
+            current = os.path.join(current, part)
+            st = _lstat_if_exists(current)
+            if st is None:
+                break
+            if stat.S_ISLNK(st.st_mode):
+                raise _ExecError(
+                    "git_error",
+                    f"gitlink ancestor is a symlink: {_bounded_text(rel)}",
+                    subcommand="ls-files",
+                )
+            if not stat.S_ISDIR(st.st_mode):
+                raise _ExecError(
+                    "git_error",
+                    f"gitlink ancestor is not a directory: {_bounded_text(rel)}",
+                    subcommand="ls-files",
+                )
+        else:
+            target = os.path.join(current, parts[-1])
+            target_st = _lstat_if_exists(target)
+            if target_st is not None and (not stat.S_ISDIR(target_st.st_mode) or os.listdir(target)):
+                raise _ExecError(
+                    "git_error",
+                    f"gitlink path is not an empty directory: {_bounded_text(rel)}",
+                    subcommand="ls-files",
+                )
+
+    git_dir = checkout / ".git"
+    for name in _CHECKOUT_GIT_STATE_ENTRIES:
+        if _lstat_if_exists(git_dir / name) is not None:
+            raise _ExecError(
+                "git_error",
+                f"in-progress git state remains in checkout: {name}",
+                subcommand="status",
+            )
 
 
 def _prepare_checkout(
@@ -741,17 +884,28 @@ def _prepare_checkout(
 ) -> Path:
     temp_ref = f"refs/factory-qa/{_lane_stem(req.lane_id)}/base"
 
-    def git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-        return _run_git(req.git_binary, args, cwd=cwd, env=env, timeout=req.git_timeout)
+    def git(*args: str | bytes, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+        return _run_git_bytes(req.git_binary, args, cwd=cwd, env=env, timeout=req.git_timeout)
 
-    def git_ok(*args: str, cwd: Path | None = None) -> str:
+    def git_ok(*args: str | bytes, cwd: Path | None = None) -> str:
         proc = git(*args, cwd=cwd)
         if proc.returncode != 0:
-            _raise_git_error(args[0] if args else "", proc)
-        return (proc.stdout or "").strip()
+            _raise_git_error(_git_subcommand(args), proc)
+        return proc.stdout.decode("utf-8", errors="replace").strip()
 
     with _file_lock(cache_lock):
-        if repo_cache.is_symlink() or not (repo_cache / "HEAD").is_file():
+        cache_st = _lstat_if_exists(repo_cache)
+        head_st = (
+            _lstat_if_exists(repo_cache / "HEAD")
+            if cache_st is not None and stat.S_ISDIR(cache_st.st_mode)
+            else None
+        )
+        if (
+            cache_st is None
+            or not stat.S_ISDIR(cache_st.st_mode)
+            or head_st is None
+            or not stat.S_ISREG(head_st.st_mode)
+        ):
             _remove_path(repo_cache)
             repo_cache.parent.mkdir(parents=True, exist_ok=True)
             git_ok("clone", "--bare", "--", req.remote_url, str(repo_cache))
@@ -763,7 +917,9 @@ def _prepare_checkout(
             if branch_proc.returncode == 0:
                 is_branch = True
             else:
-                combined = "\n".join(part for part in (branch_proc.stderr, branch_proc.stdout) if part)
+                combined = "\n".join(
+                    part for part in (_bounded_text(branch_proc.stderr), _bounded_text(branch_proc.stdout)) if part
+                )
                 if _is_access_denied(combined) or _is_outage(combined) or _is_git_transport_failure(combined):
                     _raise_git_error("fetch", branch_proc)
                 git_ok("fetch", "origin", f"+{req.base_ref}:{temp_ref}", cwd=repo_cache)
@@ -774,7 +930,18 @@ def _prepare_checkout(
 
         try:
             base_sha = git_ok("rev-parse", "--verify", f"{temp_ref}^{{commit}}", cwd=repo_cache)
-            if checkout.is_symlink() or not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink():
+            checkout_st = _lstat_if_exists(checkout)
+            git_dir_st = (
+                _lstat_if_exists(checkout / ".git")
+                if checkout_st is not None and stat.S_ISDIR(checkout_st.st_mode)
+                else None
+            )
+            if (
+                checkout_st is None
+                or not stat.S_ISDIR(checkout_st.st_mode)
+                or git_dir_st is None
+                or not stat.S_ISDIR(git_dir_st.st_mode)
+            ):
                 _remove_path(checkout)
                 checkout.parent.mkdir(parents=True, exist_ok=True)
                 staging = checkout.parent / f".{checkout.name}.init"
@@ -799,10 +966,17 @@ def _prepare_checkout(
                 pass
 
     _clear_checkout_git_state(checkout)
+    _unset_local_git_config(checkout, git, "core.worktree")
     sparse_file = checkout / ".git" / "info" / "sparse-checkout"
-    if sparse_file.is_file():
+    if (
+        _lstat_if_exists(sparse_file) is not None
+        or git("config", "--local", "--get", "core.sparseCheckout", cwd=checkout).returncode == 0
+    ):
         git("sparse-checkout", "disable", cwd=checkout)
         _remove_path(sparse_file)
+    for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+        _unset_local_git_config(checkout, git, key)
+    _remove_path(checkout / ".git" / "index")
     if git("rev-parse", "--verify", "HEAD", cwd=checkout).returncode == 0:
         git_ok("reset", "--hard", "--quiet", "--no-recurse-submodules", "HEAD", cwd=checkout)
     _clean_submodules_and_gitlinks(checkout, git)
@@ -816,6 +990,7 @@ def _prepare_checkout(
     git_ok("reset", "--hard", "--quiet", "--no-recurse-submodules", base_sha, cwd=checkout)
     _clean_submodules_and_gitlinks(checkout, git)
     git_ok("clean", "-ffdx", "-q", cwd=checkout)
+    _verify_clean_checkout(checkout, git, expected_sha=base_sha)
     try:
         return checkout.resolve()
     except (OSError, RuntimeError) as exc:
@@ -1023,7 +1198,8 @@ def _op_stop(req: StopRequest, environ: Mapping[str, str], home: Path) -> dict[s
     cwd: Path | None = None
     if req.checkout is not None:
         resolved_checkout = assert_safe_host_path(req.checkout, home=home)
-        if resolved_checkout.is_dir():
+        st = _stat_if_exists(resolved_checkout)
+        if st is not None and stat.S_ISDIR(st.st_mode):
             cwd = resolved_checkout
 
     stdout, stderr = _run_cli(
