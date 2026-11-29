@@ -542,7 +542,7 @@ class DispatcherBase:
         self, ticket: TrackedTicket, built_by: str | None, *, built_outside: bool = False
     ) -> TrackedTicket:
         if built_by is None and not built_outside:
-            named = self._routed_by_pending_go(ticket)
+            named = self._routed_by_first_go(ticket)
             if named is not None:
                 return named
         try:
@@ -575,8 +575,8 @@ class DispatcherBase:
         unrouted = replace(ticket, factory=ticket.factory_md, factory_md=None, router_picks=None)
         return self._fresh_route(unrouted, None, built_outside=True)
 
-    def _routed_by_pending_go(self, ticket: TrackedTicket) -> TrackedTicket | None:
-        for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
+    def _routed_by_first_go(self, ticket: TrackedTicket) -> TrackedTicket | None:
+        for comment in sorted(ticket.comments, key=_comment_order):
             if comment.edited_at is not None or self._is_handled(ticket, comment.id):
                 continue
             try:
@@ -586,12 +586,13 @@ class DispatcherBase:
             if (
                 fields["kind"] != "go"
                 or fields.get("state") not in ("planning", "building")
-                or not {"builder", "reviewer"} & fields.keys()
                 or not self._trusted(
                     ticket, comment, fields, ORCHESTRATOR, role="orchestrator"
                 )
             ):
                 continue
+            if not {"builder", "reviewer"} & fields.keys():
+                return None
             try:
                 routed = _route_go(ticket, fields, self.refused_harnesses)
             except RoutingError:

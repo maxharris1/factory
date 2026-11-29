@@ -1277,3 +1277,24 @@ def test_a_named_go_reads_no_override_and_takes_no_draw(
 
     assert _routing(queue, "build")[named] == harness
     assert (live_reads, draws) == ([], [])
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_an_unnamed_go_before_a_named_go_draws_from_the_live_shares(tmp_path: Path, reset: bool) -> None:
+    dispatcher, queue = setup(tmp_path)
+    version = _change(tmp_path, "save", None, _override(codex={"build": 100}, gemini={"review": 100}))
+    if reset:
+        version = _change(tmp_path, "reset", version)
+    unnamed = comment("go-1", _go(), author="grok-login", created_at=1)
+    named = comment("go-2", _go("builder=claude "), author="grok-login", created_at=2)
+
+    dispatcher.process(ticket(unnamed, named, factory_config=ROUTED))
+
+    with queue.connect() as connection:
+        builds = connection.execute("SELECT source_comment_id, recipient, detail FROM jobs WHERE action = 'build'").fetchall()
+    assert [(build["source_comment_id"], build["recipient"]) for build in builds] == [
+        ("go-1", "gemini" if reset else "codex")
+    ]
+    sample = json.loads(builds[0]["detail"])["routing"]["sample"]
+    assert sample["build"]["shares_version"] == ("defaults" if reset else version)
+    assert _outcome(queue, "go-2") == "deduped-build"
