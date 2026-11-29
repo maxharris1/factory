@@ -2073,7 +2073,7 @@ def test_ff_ship_head_refuses_a_sha_that_is_not_full_lowercase(
     dispatcher, _queue = setup(tmp_path, actions=actions)
 
     with pytest.raises(ShipError, match="not a 40-character SHA"):
-        dispatcher._ship_head(ticket(head=head), head)
+        dispatcher.holds.ship_head(ticket(head=head), head)
 
     assert actions.fast_forwards == []
     assert actions.branches == {"main": BASE}

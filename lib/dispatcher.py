@@ -130,9 +130,6 @@ from lib.dispatch.helpers import (
     ship_mode,
     trusted_bots,
 )
-from lib.dispatch.holds import (
-    HoldsMixin,
-)
 from lib.dispatch.jobs import (
     JobsMixin,
 )
@@ -239,7 +236,6 @@ class Dispatcher(
     VerdictMixin,
     CapsMixin,
     MergeQueueMixin,
-    HoldsMixin,
     ShipMixin,
     QuestionsMixin,
     PlanMixin,

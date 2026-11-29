@@ -133,7 +133,7 @@ class RetryMixin:
     ) -> tuple[bool, str]:
         if not (
             self._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
-            and self._may_approve_go(comment.author)
+            and self.holds.may_approve_go(comment.author)
         ):
             return True, "rejected-retry-author"
         if not parse_comment(comment.body).body.strip():
