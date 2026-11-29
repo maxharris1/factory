@@ -450,7 +450,6 @@ class QaWorker:
 
     def tick(self) -> None:
         self._recycle()
-        self._delete_closed_runs()
         try:
             self._post_linear()
         except Exception as exc:
@@ -494,10 +493,11 @@ class QaWorker:
                     self._skips_logged.add((run_id, reason))
                     self.log(f"qa recycle {repo}: skipped run {run_id}: {reason}")
 
-    def _delete_closed_runs(self) -> None:
+    def sweep_bucket(self) -> None:
         if self.storage is None:
             return
         closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
+        open_lanes = ", ".join(f"'{state}'" for state in OPEN)
         for repo in self.evidence:
             now = self.queue.now()
             if now < self._bucket_retry_at.get(repo, 0):
@@ -508,7 +508,10 @@ class QaWorker:
                     rows = connection.execute(
                         f"""
                         SELECT r.run_id, j.repo FROM qa_runs r JOIN jobs j ON j.id = r.job_id
-                        WHERE r.repo = ? AND r.bucket_deleted_at IS NULL AND r.state NOT IN ('queued', 'running')
+                        WHERE r.repo = ? AND r.bucket_deleted_at IS NULL AND j.state NOT IN ('queued', 'running')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM qa_lanes l WHERE l.run_id = r.run_id AND l.state IN ({open_lanes})
+                            )
                             AND EXISTS (
                                 SELECT 1 FROM ticket_state s
                                 WHERE lower(s.repo) = r.repo AND s.ticket_id = r.ticket_id

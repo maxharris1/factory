@@ -1601,6 +1601,7 @@ def closed_run(lab: Lab, *, run_id: str, ticket: str, repo: str, runner: str = "
             (run_id, REPO.lower(), ticket, HEAD_A, runner, job_id),
         )
         record_evidence_dir(connection, run_id, folder)
+        connection.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (job_id,))
     name = repo.split("/")[-1]
     for item in (RESULT_NAME, BUNDLE_NAME):
         lab.storage.objects[f"qa/{name}/{run_id}/lane-1/{item}"] = b"x"
@@ -1630,7 +1631,7 @@ def test_ac2_closed_ticket_runs_leave_the_bucket(tmp_path: Path, state: str) -> 
     lab.storage.objects["packs/p1"] = b"pack"
     ticket_state(lab, "41", state)
     ticket_state(lab, "42", "building")
-    lab.tick()
+    lab.worker.sweep_bucket()
 
     assert sorted(lab.storage.objects) == [
         "packs/p1", f"qa/factory/run-42/lane-1/{BUNDLE_NAME}", f"qa/factory/run-42/lane-1/{RESULT_NAME}",
@@ -1643,7 +1644,7 @@ def test_ac2_closed_ticket_runs_leave_the_bucket(tmp_path: Path, state: str) -> 
     ]
 
     listed = list(lab.storage.listed)
-    lab.tick()
+    lab.worker.sweep_bucket()
     assert lab.storage.listed == listed
 
 
@@ -1659,26 +1660,114 @@ def test_ac2_failed_bucket_delete_is_logged_and_never_blocks(tmp_path: Path) -> 
     def bucket_lines() -> list[str]:
         return [line for line in lab.logs if line.startswith("qa bucket")]
 
-    lab.tick()
+    lab.worker.sweep_bucket()
     assert bucket_lines() == [f"qa bucket {REPO.lower()}: run run-41 delete failed: delete qa/factory/run-41/: HTTP 403"]
     assert lab.storage.objects == objects
     assert bucket_deleted(lab) == {"run-41": False}
 
-    lab.tick()
+    lab.worker.sweep_bucket()
     assert len(lab.storage.delete_fail) == 1
     assert len(bucket_lines()) == 1
 
     lab.run.now[0] += 900
-    lab.tick()
+    lab.worker.sweep_bucket()
     assert bucket_lines()[1:] == [f"qa bucket {REPO.lower()}: run run-41 delete failed: ConnectionError"]
     assert [line for line in lab.logs if SIGNATURE in line or STORE in line] == []
     assert lab.storage.objects == objects
 
     lab.run.now[0] += 900
-    lab.tick()
+    lab.worker.sweep_bucket()
     assert bucket_lines()[2:] == [f"qa bucket {REPO.lower()}: deleted run run-41 (2 objects)"]
     assert lab.storage.objects == {}
     assert bucket_deleted(lab) == {"run-41": True}
+
+
+def run_cleanup_row(lab: Lab) -> list[tuple]:
+    return lab.run.rows(
+        "SELECT s.workflow_state, r.state, j.state, r.bucket_deleted_at FROM qa_runs r"
+        " JOIN jobs j ON j.id = r.job_id JOIN ticket_state s ON s.ticket_id = r.ticket_id"
+    )
+
+
+def run_objects(lab: Lab, run: str) -> list[str]:
+    return [key for key in lab.storage.objects if f"/{run}/" in key]
+
+
+def test_ac2_an_abandoned_tickets_finished_run_leaves_the_bucket(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    run = _ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    lab.run.poll()
+    lab.run.thread.base = replace(lab.run.thread.base, closed=True)
+    lab.run.poll()
+    lab.silent.clear()
+    lab.tick(2)
+    lab.run.post("q1", lab.only_comment())
+    for _ in range(3):
+        lab.run.poll()
+        lab.worker.sweep_bucket()
+        lab.tick()
+
+    assert [row[:3] for row in run_cleanup_row(lab)] == [("abandoned", "running", "done")]
+    assert run_cleanup_row(lab)[0][3] is not None
+    assert run_objects(lab, run) == []
+
+
+def test_ac2_a_run_is_swept_only_after_its_lanes_stop(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    run = _ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    _cancel_by_new_head(lab)
+    lab.run.dispatcher.record_terminal(REPO, lab.run.thread.base.ticket_id, "merged")
+    lab.fakes["claude-cloud"].stop_errors.append(ConnectionError("reset"))
+    lab.tick()
+    lab.worker.sweep_bucket()
+
+    assert lab.run.rows("SELECT state, bucket_deleted_at FROM qa_runs WHERE run_id = ?", run) == [("cancelled", None)]
+    assert [row[3] for row in lab.lanes()] == ["running"]
+
+    lab.silent.clear()
+    lab.storage._upload(f"qa/factory/{run}/lane-1")
+    assert run_objects(lab, run) != []
+    for _ in range(3):
+        lab.tick()
+        lab.worker.sweep_bucket()
+
+    assert [row[3] for row in lab.lanes()] == ["cancelled"]
+    assert run_objects(lab, run) == []
+    assert lab.run.rows("SELECT bucket_deleted_at IS NOT NULL FROM qa_runs WHERE run_id = ?", run) == [(1,)]
+
+
+def test_ac2_a_slow_bucket_sweep_never_fails_a_new_qa_job(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    for n in range(20):
+        closed_run(lab, run_id=f"run-old-{n}", ticket=f"old-{n}", repo=REPO)
+        ticket_state(lab, f"old-{n}", "merged")
+    run = _ready_thread(lab)
+    delete_prefix = lab.storage.delete_prefix
+    deleting: list[str] = []
+
+    def slow_delete(prefix: str) -> int:
+        count = delete_prefix(prefix)
+        lab.run.now[0] += 15
+        if not deleting:
+            deleting.append(prefix)
+            lab.worker.tick()
+            deleting.clear()
+        lab.run.dispatcher.reconcile_jobs()
+        return count
+
+    lab.storage.delete_prefix = slow_delete
+    lab.worker.tick()
+    lab.run.dispatcher.reconcile_jobs()
+    lab.worker.sweep_bucket()
+
+    assert len(lab.launched()) == 1
+    assert [key for key in lab.storage.objects if "/run-old-" in key] == []
+    assert lab.run.rows("SELECT j.state, r.reason FROM qa_runs r JOIN jobs j ON j.id = r.job_id WHERE r.run_id = ?", run) \
+        == [("done", None)]
 
 
 @pytest.mark.parametrize("unreadable", [False, True])
