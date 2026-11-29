@@ -1,4 +1,4 @@
-"""The two usage reads that run a process (issue #151).
+"""The usage reads that run a process (issue #151).
 
 * Claude: at each job's start, `orch job run` sends Claude Code's SDK
   control request `get_usage` alone on stdin to
@@ -30,8 +30,7 @@
 * Codex in the usage refresh pass (lib/usage_refresh.py):
   `codex_usage_remote_script` runs lib/codex_app_server.py's own source,
   which asks `codex app-server` for its rate limits with no model turn,
-  with its stderr dropped and its exit status ignored, then the rollout
-  reader for the newest rollout. Both print one line, and the pass keeps
+  then the rollout reader for the newest rollout. Both print one line, and the pass keeps
   the live numbers, falling back to the rollout's. The job-time reads
   above stay on the rollout.
 
