@@ -18,11 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from lib import qa_runners, qa_smoke
+from lib import cli, qa_runners, qa_smoke
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
-from lib.orch_yml import load_orch_yml
+from lib.orch_yml import OrchConfig, load_orch_yml
 from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from lib.qa_runners.claude_cloud import (
@@ -1027,9 +1027,7 @@ def test_config_from_env_reads_documented_host_settings(tmp_path: Path) -> None:
         assert env_name in spec
 
 
-def test_qa_smoke_checks_claude_cloud_runner_and_config_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _smoke_orch(tmp_path: Path) -> Path:
     evidence_root = tmp_path / "evidence"
     evidence_root.mkdir()
     orch = tmp_path / "orch.yml"
@@ -1044,8 +1042,19 @@ def test_qa_smoke_checks_claude_cloud_runner_and_config_dir(
         f"      evidence_root: {evidence_root}\n",
         encoding="utf-8",
     )
-    config, findings = load_orch_yml(orch)
+    return orch
+
+
+def _smoke_config(tmp_path: Path) -> OrchConfig:
+    config, findings = load_orch_yml(_smoke_orch(tmp_path))
     assert findings == []
+    return config
+
+
+def test_qa_smoke_checks_claude_cloud_runner_and_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _smoke_config(tmp_path)
 
     bin_dir = tmp_path / "bin"
     _write_fake_claude(bin_dir, tmp_path / "state")
@@ -1699,7 +1708,7 @@ def test_remote_target_is_none_when_already_the_bot_or_no_claude_harness(tmp_pat
     assert remote_target_from_machines(no_claude, current_user="factory") is None
 
 
-def test_remote_target_is_none_when_orch_host_is_local(tmp_path: Path) -> None:
+def _local_machines(tmp_path: Path) -> MachinesConfig:
     path = tmp_path / "machines.yml"
     path.write_text(
         "orch_host: here\n"
@@ -1713,7 +1722,11 @@ def test_remote_target_is_none_when_orch_host_is_local(tmp_path: Path) -> None:
     )
     cfg, findings = load_machines_yml(path, overlay=False)
     assert cfg is not None, findings
-    assert remote_target_from_machines(cfg, current_user="factory") is None
+    return cfg
+
+
+def test_remote_target_is_none_when_orch_host_is_local(tmp_path: Path) -> None:
+    assert remote_target_from_machines(_local_machines(tmp_path), current_user="factory") is None
 
 
 def test_remote_target_with_placeholder_alias_fails_naming_the_field() -> None:
@@ -2359,3 +2372,118 @@ def test_local_stop_of_a_session_launched_over_ssh_keeps_not_found_retryable(tmp
     with pytest.raises(LaunchFailed, match="not found"):
         runner.stop("session_remote01")
     assert runner.status("session_remote01") == "running"
+
+
+SSH_VERSION = "2.1.400"
+TEST_BOT = "qa-test-bot"
+
+
+def _host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FakeTransport:
+    bin_dir = tmp_path / "bin"
+    _write_fake_claude(bin_dir, tmp_path / "state")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+    config_dir = tmp_path / "claude-config"
+    config_dir.mkdir()
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config_dir))
+    transport = _FakeTransport(reply=_ok_reply(SSH_VERSION))
+    monkeypatch.setattr(claude_cloud, "SshTransport", lambda: transport)
+    return transport
+
+
+def _bot_machines() -> MachinesConfig:
+    device = Device(
+        name="pc",
+        slot_max=10,
+        harnesses={"claude": TEST_BOT},
+        tailscale_name="pc.example.ts.net",
+        workdir_root="/home/{bot}/factory-work",
+        ssh_alias="pc-wsl-{bot}",
+    )
+    return MachinesConfig(devices=(device,), orch_host="pc")
+
+
+def _assert_one_ssh_version(transport: _FakeTransport) -> None:
+    assert len(transport.calls) == 1
+    argv, stdin, _timeout = transport.calls[0]
+    assert argv[0] == "ssh"
+    assert argv[argv.index("-l") + 1] == TEST_BOT
+    assert argv[argv.index("--") + 1] == f"pc-wsl-{TEST_BOT}"
+    assert json.loads(stdin)["op"] == "version"
+
+
+def test_create_for_host_without_machines_pings_locally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = _host_env(tmp_path, monkeypatch)
+
+    assert qa_runners.create_for_host(RUNNER_NAME, None).ping() == "2.1.323"
+    assert transport.calls == []
+
+
+def test_create_for_host_builds_a_runner_without_a_host_factory_like_create(tmp_path: Path) -> None:
+    runner = qa_runners.create_for_host("local-docker", _bot_machines())
+    assert type(runner) is type(qa_runners.create("local-docker"))
+
+
+def test_create_for_host_reaches_the_claude_bot_over_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = _host_env(tmp_path, monkeypatch)
+
+    assert qa_runners.create_for_host(RUNNER_NAME, _bot_machines()).ping() == SSH_VERSION
+    _assert_one_ssh_version(transport)
+
+
+def test_create_for_host_unknown_name_raises_like_create(tmp_path: Path) -> None:
+    with pytest.raises(KeyError) as expected:
+        qa_runners.create("nope")
+    with pytest.raises(KeyError) as actual:
+        qa_runners.create_for_host("nope", _bot_machines())
+    assert actual.value.args == expected.value.args
+
+
+def test_qa_smoke_pings_the_claude_bot_over_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = _host_env(tmp_path, monkeypatch)
+    config = _smoke_config(tmp_path)
+
+    checks = {check.name: check for check in qa_smoke.run(config, "acme/widgets", RUNNER_NAME, _bot_machines())}
+
+    assert all(check.ok for check in checks.values()), checks
+    assert checks["runner"].detail == f"claude-cloud {SSH_VERSION}"
+    _assert_one_ssh_version(transport)
+
+
+def test_qa_smoke_with_a_local_orch_host_pings_locally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = _host_env(tmp_path, monkeypatch)
+    config = _smoke_config(tmp_path)
+
+    checks = {check.name: check for check in qa_smoke.run(config, "acme/widgets", RUNNER_NAME, _local_machines(tmp_path))}
+
+    assert all(check.ok for check in checks.values()), checks
+    assert checks["runner"].detail == "claude-cloud 2.1.323"
+    assert transport.calls == []
+
+
+def test_cli_qa_smoke_builds_the_runner_from_machines_yml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    transport = _host_env(tmp_path, monkeypatch)
+    machines = _bot_machines()
+    monkeypatch.setattr(cli, "_machines_config", lambda path, *, required: machines)
+    argv = ["qa", "smoke", "--repo", "acme/widgets", "--runner", RUNNER_NAME, "--orch", str(_smoke_orch(tmp_path))]
+
+    assert cli.main(argv) == 0, capsys.readouterr()
+    assert f"ok runner: claude-cloud {SSH_VERSION}" in capsys.readouterr().out
+    _assert_one_ssh_version(transport)
+
+
+def test_cli_qa_smoke_reports_an_invalid_machines_yml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    transport = _host_env(tmp_path, monkeypatch)
+
+    def _invalid(path: object, *, required: bool) -> MachinesConfig:
+        raise ValueError("machines.yml: bad\n  device")
+
+    monkeypatch.setattr(cli, "_machines_config", _invalid)
+    argv = ["qa", "smoke", "--repo", "acme/widgets", "--runner", RUNNER_NAME, "--orch", str(_smoke_orch(tmp_path))]
+
+    assert cli.main(argv) == 1
+    assert capsys.readouterr().err.splitlines() == ["orch qa smoke: machines.yml: bad device"]
+    assert transport.calls == []

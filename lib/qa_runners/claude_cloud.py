@@ -22,7 +22,7 @@ issue #780 (recorded in PR #1664):
 - A runner built with a `remote` target (such as `remote_target_from_machines`)
   sends `ping`, `describe`, `launch` and `stop` to that bot's sign-in over the
   build jobs' SSH path by piping one JSON request to the stdlib exec helper run
-  under the login shell. The registered runner passes no target yet.
+  under the login shell.
 """
 
 from __future__ import annotations
@@ -1399,4 +1399,8 @@ class ClaudeCloudRunner:
         return self._cli_version()
 
 
-register(RUNNER_NAME, ClaudeCloudRunner)
+def _for_host(machines: MachinesConfig) -> ClaudeCloudRunner:
+    return ClaudeCloudRunner(remote=lambda: remote_target_from_machines(machines))
+
+
+register(RUNNER_NAME, ClaudeCloudRunner, for_host=_for_host)
