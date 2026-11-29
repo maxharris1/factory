@@ -284,7 +284,7 @@ def test_no_entry_merges_past_an_updating_head_once_finish_line_is_not_merge(
     assert board.state("418")["workflow_state"] == "merge-queue"
 
 
-@pytest.mark.parametrize("head_waits", ["ci-red", "held", "mergeability"])
+@pytest.mark.parametrize("head_waits", ["ci-red", "held-unread", "mergeability"])
 def test_a_head_waiting_on_anything_but_its_update_holds_the_queue(
     tmp_path: Path, head_waits: str
 ) -> None:
@@ -292,13 +292,41 @@ def test_a_head_waiting_on_anything_but_its_update_holds_the_queue(
     head, behind = _queue_of(board, "1", "2")
     if head_waits == "ci-red":
         head.ci[head.head] = "failure"
-    elif head_waits == "held":
-        head.labels = ("factory:hold",)
+    elif head_waits == "held-unread":
+        head.labels = None  # type: ignore[assignment]
     else:
         head.mergeable, head.mergeable_state = None, None
     board.poll()
     assert board.actions.merges == []
     assert board.fresh_reads[-1] == "1"
+    assert board.wakes("awaiting-ok") == []
+
+
+def test_ready_entries_merge_past_a_held_head_even_when_files_overlap(tmp_path: Path) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, first, second = _queue_of(board, "1", "2", "3")
+    for pr in (head, first, second):
+        pr.changed_files = ("shared.py",)
+    head.labels = ("factory:hold",)
+
+    board.poll()
+    assert board.actions.merges == [(True, first.head)]
+    assert board.state("2")["workflow_state"] == "merged"
+    assert board.state("1")["workflow_state"] == "merge-queue"
+    assert board.state("1")["queue_hold_head"] == head.head
+    assert [wake["head"] for wake in board.wakes("awaiting-ok")] == [head.head]
+    assert any("#2 merges ahead of #1, which waits on its hold" in line for line in board.log)
+
+    board.poll()
+    assert board.actions.merges == [(True, first.head), (True, second.head)]
+    assert board.state("3")["workflow_state"] == "merged"
+    assert len(board.wakes("awaiting-ok")) == 1
+
+    head.labels = ()
+    board.poll()
+    assert board.actions.merges == [(True, first.head), (True, second.head), (True, head.head)]
+    assert board.state("1")["workflow_state"] == "merged"
+    assert board.state("1")["queue_hold_head"] is None
 
 
 def test_hold_still_blocks_a_queued_ship_merge(tmp_path: Path) -> None:

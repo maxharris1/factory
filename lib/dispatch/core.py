@@ -32,10 +32,12 @@ from lib.dispatch.helpers import (
     _router_picks,
     trusted_bots,
 )
+from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
+from lib import routing_settings
 from lib.factory_md import family_findings
-from lib.role_router import Candidate, RoutingError
+from lib.role_router import Candidate, RoutingConfig, RoutingError, ShareTable
 from lib.dispatch.types import (
     BaseCheck,
     BaseMismatch,
@@ -132,7 +134,6 @@ class DispatcherBase:
         self.update_classifier = update_classifier
         self.rebase_classifier = rebase_classifier
         self.hold_carry = hold_carry
-        self.qa_diff = qa_diff
         self._hold_carries: dict[tuple[str, str, str, str, tuple[str, ...]], bool] = {}
         self.moved_head = moved_head
         self.stack_bounds = stack_bounds
@@ -172,6 +173,7 @@ class DispatcherBase:
         self._ticket_pass = False
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
+        self.qa = QaCoordinator(queue=queue, connect=self._connect, qa_diff=qa_diff, port=self)
         self._initialize()
         for hook in self.hooks:
             hook.initialize(self)
@@ -540,23 +542,31 @@ class DispatcherBase:
     def _fresh_route(
         self, ticket: TrackedTicket, built_by: str | None, *, built_outside: bool = False
     ) -> TrackedTicket:
+        if built_by is None and not built_outside:
+            named = self._routed_by_first_go(ticket)
+            if named is not None:
+                return named
         try:
             picks = _router_picks(
                 ticket,
                 self.refused_harnesses,
                 builder_only=built_by,
-                guards=self._gemini_guards(ticket) if built_by is None else None,
+                guards=self._guards(ticket) if built_by is None else None,
+                share_table=self._live_share_table,
                 built_outside=built_outside,
             )
         except RoutingError as error:
-            named = self._routed_by_pending_go(ticket)
-            if named is not None:
-                return named
+            if not built_outside and self._pending_outside_ready(ticket):
+                return self._fresh_route(ticket, None, built_outside=True)
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing: {error}",
                 ticket.comments[-1].id if ticket.comments else "",
             ) from error
         return ticket if picks is None else _route_picks(ticket, picks)
+
+    def _live_share_table(self, config: RoutingConfig) -> ShareTable:
+        with self._connect() as connection:
+            return routing_settings.live_table(connection, config)
 
     def _routed_outside_queue(self, ticket: TrackedTicket) -> TrackedTicket:
         """A ticket with no stored route, routed for a build the queue did not
@@ -566,8 +576,8 @@ class DispatcherBase:
         unrouted = replace(ticket, factory=ticket.factory_md, factory_md=None, router_picks=None)
         return self._fresh_route(unrouted, None, built_outside=True)
 
-    def _routed_by_pending_go(self, ticket: TrackedTicket) -> TrackedTicket | None:
-        for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
+    def _routed_by_first_go(self, ticket: TrackedTicket) -> TrackedTicket | None:
+        for comment in sorted(ticket.comments, key=_comment_order):
             if comment.edited_at is not None or self._is_handled(ticket, comment.id):
                 continue
             try:
@@ -577,12 +587,13 @@ class DispatcherBase:
             if (
                 fields["kind"] != "go"
                 or fields.get("state") not in ("planning", "building")
-                or not {"builder", "reviewer"} & fields.keys()
                 or not self._trusted(
                     ticket, comment, fields, ORCHESTRATOR, role="orchestrator"
                 )
             ):
                 continue
+            if not {"builder", "reviewer"} & fields.keys():
+                return None
             try:
                 routed = _route_go(ticket, fields, self.refused_harnesses)
             except RoutingError:
@@ -593,6 +604,23 @@ class DispatcherBase:
             } & self.refused_harnesses:
                 return routed
         return None
+
+    def _pending_outside_ready(self, ticket: TrackedTicket) -> bool:
+        if not ticket.ready_starts_review or self._job_builder_harness(ticket) is not None:
+            return False
+        base = ticket.factory_md or ticket.factory
+        for comment in ticket.comments:
+            if comment.edited_at is not None or self._is_handled(ticket, comment.id):
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if fields["kind"] == "ready" and self._trusted(
+                ticket, comment, fields, f"{base.builder_harness}-bot", role="builder"
+            ):
+                return True
+        return False
 
     def _job_builder_harness(self, ticket: TrackedTicket) -> str | None:
         with self._connect() as connection:

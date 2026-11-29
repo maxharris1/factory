@@ -1,0 +1,1413 @@
+"""Stdlib-only remote exec helper for Claude Code cloud QA runs (#2029).
+
+Usable both as an imported module and as `python3 -I -c <source>` over SSH,
+reading one JSON request on stdin and writing one JSON response on stdout for
+`version`, `launch`, and `stop`. Never writes briefs or upload links to disk,
+and never touches `CLAUDE_CONFIG_DIR` on the filesystem.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import unquote, urlsplit
+
+DEFAULT_CLAUDE_BINARY = "claude"
+DEFAULT_GIT_BINARY = "git"
+DEFAULT_VERSION_TIMEOUT = 15.0
+DEFAULT_LAUNCH_TIMEOUT = 180.0
+DEFAULT_GIT_TIMEOUT = 180.0
+DEFAULT_STOP_TIMEOUT = 30.0
+DEFAULT_STOP_MESSAGE = "stop"
+
+_PTY_ROWS = 40
+_PTY_COLS = 500
+_MAX_OUTPUT_BYTES = 256 * 1024
+_KILL_GRACE_SECONDS = 1.0
+_POST_KILL_WAIT_SECONDS = 0.5
+
+_FORBIDDEN_HOST_SUBPATHS = (
+    Path(".local") / "state" / "factory",
+    Path(".config") / "factory",
+    Path(".ssh"),
+)
+_FORBIDDEN_ABSOLUTE_PREFIXES = (
+    Path("/etc/factory"),
+    Path("/etc/factory-dashboard"),
+)
+
+_SAFE_REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_SAFE_REF = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_SIMPLE_SLUG = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_OPTION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_URL_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.DOTALL)
+_REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
+_SSH_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git"})
+
+_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", re.DOTALL)
+_VIEW_URL = re.compile(r"^[ \t]*View:[ \t]*(https://\S+)", re.MULTILINE)
+_RESUME_ID = re.compile(
+    r"^[ \t]*Resume with:[ \t]*claude[ \t]+--teleport[ \t]+([A-Za-z0-9][A-Za-z0-9._-]{0,127})", re.MULTILINE
+)
+_SESSION_FROM_URL = re.compile(r"/code/(session_[A-Za-z0-9._-]+)")
+_MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
+_VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", re.IGNORECASE)
+_LOCATION_IN_TEXT = re.compile(r"'[^'\n]*/[^'\n]*'|[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+_SECRET_IN_TEXT = re.compile(
+    r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
+    re.IGNORECASE,
+)
+
+_CLI_ENV_ALLOWLIST = frozenset(
+    {
+        "HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "LANG",
+        "LOGNAME",
+        "NODE_EXTRA_CA_CERTS",
+        "NO_PROXY",
+        "PATH",
+        "REQUESTS_CA_BUNDLE",
+        "SHELL",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "TERM",
+        "TMPDIR",
+        "TZ",
+        "USER",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+_FORBIDDEN_CLAUDE_ENV = frozenset(
+    {
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    }
+)
+
+_OUTAGE_PATTERNS = (
+    re.compile(r"\b(?:overloaded_error|api_error|service unavailable|bad gateway|gateway timeout)\b", re.IGNORECASE),
+    re.compile(r"\b(?:internal server error|temporarily unavailable|server error|upstream connect error)\b", re.IGNORECASE),
+    re.compile(r"(?:^|\b)(?:http|status|error:?)\s*(?:500|502|503|504|529)\b", re.IGNORECASE),
+    re.compile(r"the requested url returned error:\s*(?:500|502|503|504|529)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:econnrefused|econnreset|etimedout|enotfound|eai_again|ehostunreach|enetunreach|epipe)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:connection refused|connection reset|connection timed out|could not resolve host(?:name)?|"
+        r"getaddrinfo|fetch failed|network error|socket hang up|tls handshake|tls connection failed|"
+        r"ssl handshake|ssl error|certificate has expired|x509:|request timed out|"
+        r"unable to connect to (?:the )?api|check your internet connection|"
+        r"failed to connect|could not connect|network is unreachable|"
+        r"temporary failure in name resolution|name or service not known|"
+        r"nodename nor servname provided|no route to host|operation timed out|connection closed by|"
+        r"kex_exchange_identification|early eof|remote end hung up unexpectedly|"
+        r"empty reply from server|broken pipe|recv failure|send failure|server returned nothing|"
+        r"transfer closed with outstanding|unexpected eof|couldn't connect to server|"
+        r"failure when receiving data)\b",
+        re.IGNORECASE,
+    ),
+)
+_ACCESS_DENIED_PATTERN = re.compile(
+    r"\b(?:permission denied|authentication failed|repository not found|access denied|"
+    r"could not read (?:username|password)|terminal prompts disabled|host key verification failed)\b",
+    re.IGNORECASE,
+)
+_GIT_TRANSPORT_PATTERN = re.compile(r"unable to access|rpc failed|curl \d+", re.IGNORECASE)
+_HTTP_STATUS = re.compile(
+    r"(?:returned error:\s*|\bresponse(?:\s+code)?(?:\s+|[:=]\s*)|\bHTTP\s+code(?:\s+|[:=]\s*)|\bHTTP(?:/[\d.]+)?\s+)(\d{3})\b",
+    re.IGNORECASE,
+)
+_RETRYABLE_CLIENT_STATUSES = frozenset({408, 429})
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+_CHECKOUT_GIT_STATE_ENTRIES = (
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "AUTO_MERGE",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "BISECT_START",
+    "BISECT_LOG",
+    "BISECT_NAMES",
+    "BISECT_TERMS",
+    "BISECT_RUN",
+    "BISECT_EXPECTED_REV",
+    "BISECT_ANCESTORS_OK",
+    "BISECT_FIRST_PARENT",
+    "modules",
+)
+
+
+class _ExecError(Exception):
+    def __init__(self, kind: str, error: str, **extra: object) -> None:
+        super().__init__(error)
+        self.kind = kind
+        self.error = error
+        self.extra = extra
+
+    def to_response(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "ok": False,
+            "kind": self.kind,
+            "error": _sanitize_error_text(self.error, max_len=512),
+        }
+        for key, value in self.extra.items():
+            if value is not None:
+                payload[key] = value
+        return payload
+
+
+class _TrustPromptDetected(Exception):
+    def __init__(self, output: str) -> None:
+        super().__init__("trust prompt detected")
+        self.output = output
+
+
+@dataclass(frozen=True)
+class VersionRequest:
+    claude_binary: str = DEFAULT_CLAUDE_BINARY
+    config_dir: str | None = None
+    timeout: float = DEFAULT_VERSION_TIMEOUT
+
+
+@dataclass(frozen=True)
+class LaunchRequest:
+    repo: str
+    base_ref: str
+    remote_url: str
+    brief: str
+    work_root: str
+    repo_cache: str
+    lane_id: str
+    config_dir: str | None = None
+    cli_environment: str | None = None
+    model: str | None = None
+    claude_binary: str = DEFAULT_CLAUDE_BINARY
+    git_binary: str = DEFAULT_GIT_BINARY
+    timeout: float = DEFAULT_LAUNCH_TIMEOUT
+    git_timeout: float = DEFAULT_GIT_TIMEOUT
+
+
+@dataclass(frozen=True)
+class StopRequest:
+    agent_id: str
+    stop_message: str = DEFAULT_STOP_MESSAGE
+    claude_binary: str = DEFAULT_CLAUDE_BINARY
+    config_dir: str | None = None
+    checkout: str | None = None
+    timeout: float = DEFAULT_STOP_TIMEOUT
+
+
+def _strip_ansi(text: str) -> str:
+    return _ESCAPE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def launch_payload_error(output: str) -> str | None:
+    plain = _strip_ansi(output).strip()
+    if not plain.startswith("{"):
+        return None
+    try:
+        payload = json.loads(plain)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and payload.get("ok") is False:
+        return str(payload.get("error") or payload.get("message") or output)
+    return None
+
+
+def launch_fields(output: str) -> tuple[str | None, str | None, str]:
+    plain = _strip_ansi(output).strip()
+    machine = "unknown"
+    if plain.startswith("{"):
+        try:
+            data = json.loads(plain)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            sid = data.get("session_id")
+            url = data.get("url")
+            raw_machine = data.get("machine")
+            if isinstance(raw_machine, str) and raw_machine.strip():
+                machine = raw_machine.strip()
+            if isinstance(sid, str) and isinstance(url, str):
+                return sid, url, machine
+
+    view_match = _VIEW_URL.search(plain)
+    resume_match = _RESUME_ID.search(plain)
+    view_url = view_match.group(1).rstrip(".,;)") if view_match else None
+    agent_id = resume_match.group(1) if resume_match else None
+    if agent_id is None and view_url is not None:
+        from_url = _SESSION_FROM_URL.search(view_url)
+        if from_url:
+            agent_id = from_url.group(1)
+    machine_match = _MACHINE_LINE.search(plain)
+    if machine_match:
+        machine = machine_match.group(1)
+    return agent_id, view_url, machine
+
+
+def _looks_like_trust_prompt(text: str) -> bool:
+    low = _strip_ansi(text).lower()
+    if "quick safety check" in low and ("trust this folder" in low or "project you created" in low):
+        return True
+    return "yes, i trust this folder" in low and "no, exit" in low
+
+
+def _sanitize_error_text(text: str, *, max_len: int = 240) -> str:
+    cleaned = _strip_ansi(text.encode("utf-8", errors="replace").decode("utf-8"))
+    cleaned = _URL_IN_TEXT.sub("<url>", cleaned)
+    cleaned = _SECRET_IN_TEXT.sub("<redacted>", cleaned)
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    summary = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    return summary[:max_len]
+
+
+def _message_text(text: str) -> str:
+    return _LOCATION_IN_TEXT.sub("<location>", _strip_ansi(text))
+
+
+def _is_outage(text: str) -> bool:
+    plain = _message_text(text)
+    return any(pattern.search(plain) for pattern in _OUTAGE_PATTERNS)
+
+
+def _is_access_denied(text: str) -> bool:
+    plain = _message_text(text)
+    if _ACCESS_DENIED_PATTERN.search(plain):
+        return True
+    for code in _HTTP_STATUS.findall(plain):
+        status = int(code)
+        if 400 <= status < 500 and status not in _RETRYABLE_CLIENT_STATUSES:
+            return True
+    return False
+
+
+def _is_git_transport_failure(text: str) -> bool:
+    return _GIT_TRANSPORT_PATTERN.search(_message_text(text)) is not None
+
+
+def _bounded_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value[:_MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    return value[:_MAX_OUTPUT_BYTES]
+
+
+def _validate_single_line_str(value: object, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise _ExecError("invalid_request", f"{field_name} must be a string")
+    raw = value.strip()
+    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise _ExecError("invalid_request", f"{field_name} is invalid")
+    return raw
+
+
+def _validate_optional_single_line_str(value: object, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _validate_single_line_str(value, field_name)
+
+
+def _str_or_default(raw: Mapping[str, object], field_name: str, default: str) -> str:
+    value = raw.get(field_name)
+    return default if value is None else _validate_single_line_str(value, field_name)
+
+
+def _validate_timeout(value: object, field_name: str, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _ExecError("invalid_request", f"{field_name} must be a positive number")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise _ExecError("invalid_request", f"{field_name} must be a positive number")
+    return result
+
+
+def build_claude_env(
+    environ: Mapping[str, str],
+    config_dir: str | None = None,
+) -> dict[str, str]:
+    env = {
+        name: value
+        for name, value in environ.items()
+        if (name in _CLI_ENV_ALLOWLIST or name.startswith("LC_"))
+        and name not in _FORBIDDEN_CLAUDE_ENV
+    }
+    if config_dir is not None:
+        env["CLAUDE_CONFIG_DIR"] = _validate_single_line_str(config_dir, "config_dir")
+    return env
+
+
+def _expand_host_path(path: str | Path, *, home: Path) -> Path:
+    text = str(path)
+    if text == "~":
+        return home
+    if text.startswith("~/"):
+        return home / text[2:]
+    if text.startswith("~"):
+        return Path(os.path.expanduser(text))
+    return Path(text)
+
+
+def assert_safe_host_path(path: str | Path, *, home: Path) -> Path:
+    try:
+        resolved = _expand_host_path(path, home=home).resolve()
+        home_resolved = home.resolve()
+        protected = (
+            *((home_resolved / sub).resolve() for sub in _FORBIDDEN_HOST_SUBPATHS),
+            *(prefix.resolve() for prefix in _FORBIDDEN_ABSOLUTE_PREFIXES),
+        )
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot resolve host path: {exc}") from None
+    for item in protected:
+        if resolved == item or item in resolved.parents or resolved in item.parents:
+            raise _ExecError(
+                "protected_path",
+                f"refusing host path that overlaps a protected directory: {item}",
+            )
+    return resolved
+
+
+def _check_remote_url_credentials(url: str) -> None:
+    if url.startswith("-"):
+        raise _ExecError("invalid_request", "remote_url must not start with '-'")
+    if "://" in url:
+        scheme = url.split("://", 1)[0].lower()
+        authority = urlsplit(url).netloc
+        user_allowed = scheme in _SSH_SCHEMES
+    else:
+        authority = url.split("/", 1)[0]
+        user_allowed = True
+    userinfo, at, _host = authority.rpartition("@")
+    if at and (":" in userinfo or not user_allowed):
+        raise _ExecError(
+            "invalid_request",
+            "the git URL carries credentials before '@'; "
+            "remove them and let a git credential helper authenticate",
+        )
+
+
+def _assert_safe_source(url: str, *, home: Path) -> str:
+    _check_remote_url_credentials(url)
+    match = _URL_SCHEME.match(url)
+    if match and match.group(1).lower() in _REMOTE_SCHEMES:
+        return url
+    if match and match.group(1).lower() == "file":
+        decoded = unquote(match.group(2))
+        if "/" not in decoded:
+            raise _ExecError("invalid_request", "unsupported repository source")
+        assert_safe_host_path(Path(decoded[decoded.index("/"):]), home=home)
+        return url
+    first = url.split("/", 1)[0]
+    if match or "::" in first or first.lower().startswith("file:"):
+        raise _ExecError("invalid_request", "unsupported repository source")
+    assert_safe_host_path(url, home=home)
+    return url
+
+
+def _branch_slug(base_ref: str) -> str:
+    if _SIMPLE_SLUG.fullmatch(base_ref) and base_ref not in (".", ".."):
+        return base_ref
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "__", base_ref).strip("._-") or "ref"
+    digest = hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:8]
+    return f"{cleaned[:48]}-{digest}"
+
+
+def _lane_stem(lane_id: str) -> str:
+    return hashlib.sha256(lane_id.encode("utf-8")).hexdigest()[:24]
+
+
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    key = lock_path.resolve()
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        thread_lock = _thread_lock_for(lock_path)
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
+    with thread_lock:
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(str(lock_path), flags, 0o600)
+        except OSError as exc:
+            raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
+        try:
+            handle = os.fdopen(fd, "a+", encoding="utf-8")
+        except OSError as exc:
+            os.close(fd)
+            raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
+        with handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:
+                raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[bytes],
+    *,
+    grace_seconds: float = _KILL_GRACE_SECONDS,
+) -> None:
+    pgid = proc.pid
+    if proc.poll() is not None and not _pgid_alive(pgid):
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if proc.poll() is None:
+            proc.terminate()
+
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        # Poll proc first so a reaped leader no longer keeps os.killpg(pgid, 0) alive.
+        if proc.poll() is not None and not _pgid_alive(pgid):
+            break
+        time.sleep(0.02)
+
+    if proc.poll() is None or _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                proc.kill()
+        kill_deadline = time.monotonic() + _POST_KILL_WAIT_SECONDS
+        while time.monotonic() < kill_deadline:
+            if proc.poll() is not None and not _pgid_alive(pgid):
+                break
+            time.sleep(0.01)
+
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_pty(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    master_fd, slave_fd = pty.openpty()
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", _PTY_ROWS, _PTY_COLS, 0, 0))
+        except OSError:
+            pass
+
+        def _attach_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=str(cwd),
+            env=dict(env),
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            preexec_fn=_attach_ctty,
+        )
+    except Exception:
+        os.close(master_fd)
+        os.close(slave_fd)
+        raise
+
+    os.close(slave_fd)
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    trust_detected = False
+    timed_out = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            exited = proc.poll() is not None
+            poll_wait = min(0.1, remaining) if not exited else min(0.05, remaining)
+            ready, _, _ = select.select([master_fd], [], [], poll_wait)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                if len(buf) < _MAX_OUTPUT_BYTES:
+                    buf.extend(chunk[: _MAX_OUTPUT_BYTES - len(buf)])
+                if _looks_like_trust_prompt(buf.decode("utf-8", errors="replace")):
+                    trust_detected = True
+                    break
+            elif exited:
+                break
+
+        if trust_detected or timed_out:
+            _terminate_process_group(proc)
+        else:
+            remaining = max(0.5, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_group(proc)
+    finally:
+        os.close(master_fd)
+
+    output = buf.decode("utf-8", errors="replace")
+    if trust_detected:
+        raise _TrustPromptDetected(output)
+    if timed_out:
+        raise subprocess.TimeoutExpired(list(argv), timeout, output=output)
+    return subprocess.CompletedProcess(list(argv), proc.returncode, output, "")
+
+
+def _git_subcommand(args: Sequence[str | bytes]) -> str:
+    if not args:
+        return ""
+    raw_sub = args[0]
+    return raw_sub.decode("utf-8", errors="replace") if isinstance(raw_sub, bytes) else raw_sub
+
+
+def _run_git_bytes(
+    git_binary: str,
+    args: Sequence[str | bytes],
+    *,
+    cwd: Path | None,
+    env: Mapping[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    subcommand = _git_subcommand(args)
+    try:
+        return subprocess.run(
+            [git_binary, *args],
+            cwd=None if cwd is None else str(cwd),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise _ExecError("git_not_found", "git binary is not installed", subcommand=subcommand) from None
+    except subprocess.TimeoutExpired as exc:
+        raise _ExecError(
+            "git_timeout",
+            f"git {subcommand} timed out",
+            subcommand=subcommand,
+            stdout=_bounded_text(exc.stdout),
+            stderr=_bounded_text(exc.stderr),
+        ) from None
+    except OSError as exc:
+        raise _ExecError("git_os_error", f"git {subcommand} invocation failed: {exc}", subcommand=subcommand) from None
+
+
+def _raise_git_error(subcommand: str, proc: subprocess.CompletedProcess[bytes]) -> None:
+    stdout = _bounded_text(proc.stdout)
+    stderr = _bounded_text(proc.stderr)
+    combined = "\n".join(part for part in (stderr, stdout) if part)
+    detail = _sanitize_error_text(combined) or f"exit {proc.returncode}"
+    raise _ExecError(
+        "git_error",
+        f"git {subcommand} failed: {detail}",
+        subcommand=subcommand,
+        returncode=proc.returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def _lstat_if_exists(path: Path | str | bytes) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _stat_if_exists(path: Path) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _make_tree_writable(path: Path | bytes) -> None:
+    st = _lstat_if_exists(path)
+    if st is None or stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
+    for root, dirnames, _filenames in os.walk(path, topdown=True, followlinks=False):
+        for name in dirnames:
+            entry = os.path.join(root, name)
+            entry_st = _lstat_if_exists(entry)
+            if entry_st is not None and stat.S_ISDIR(entry_st.st_mode):
+                os.chmod(entry, stat.S_IMODE(entry_st.st_mode) | 0o700)
+
+
+def _remove_path(path: Path | bytes) -> None:
+    st = _lstat_if_exists(path)
+    if st is None:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            _make_tree_writable(path)
+            shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def _clear_checkout_git_state(checkout: Path) -> None:
+    git_dir = checkout / ".git"
+    for name in _CHECKOUT_GIT_STATE_ENTRIES:
+        _remove_path(git_dir / name)
+
+
+def _split_safe_rel_bytes(rel: bytes) -> list[bytes] | None:
+    if not rel or rel.startswith(b"/") or b"\x00" in rel:
+        return None
+    parts = rel.split(b"/")
+    if any(part in (b"", b".", b"..") for part in parts):
+        return None
+    return parts
+
+
+def _list_gitlink_paths(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> list[bytes]:
+    ls_proc = git("ls-files", "--stage", "-z", cwd=checkout)
+    if ls_proc.returncode != 0:
+        _raise_git_error("ls-files", ls_proc)
+    paths: dict[bytes, None] = {}
+    for entry in ls_proc.stdout.split(b"\x00"):
+        if not entry.startswith(b"160000 ") or b"\t" not in entry:
+            continue
+        _, rel = entry.split(b"\t", 1)
+        paths[rel] = None
+    return list(paths)
+
+
+def _clear_gitlink_path(checkout_bytes: bytes, rel: bytes) -> None:
+    parts = _split_safe_rel_bytes(rel)
+    if parts is None:
+        return
+    current = checkout_bytes
+    for part in parts[:-1]:
+        current = os.path.join(current, part)
+        st = _lstat_if_exists(current)
+        if st is None:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            os.unlink(current)
+            return
+        if not stat.S_ISDIR(st.st_mode):
+            return
+        if (st.st_mode & 0o700) != 0o700:
+            os.chmod(current, stat.S_IMODE(st.st_mode) | 0o700)
+    target = os.path.join(current, parts[-1])
+    target_st = _lstat_if_exists(target)
+    if target_st is None:
+        return
+    if not stat.S_ISDIR(target_st.st_mode):
+        os.unlink(target)
+        return
+    if (target_st.st_mode & 0o700) != 0o700:
+        os.chmod(target, stat.S_IMODE(target_st.st_mode) | 0o700)
+    for child in os.listdir(target):
+        _remove_path(os.path.join(target, child))
+
+
+def _clean_submodules_and_gitlinks(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> None:
+    _remove_path(checkout / ".git" / "modules")
+    cfg_proc = git(
+        "config",
+        "--local",
+        "--name-only",
+        "--null",
+        "--get-regexp",
+        r"^submodule\.",
+        cwd=checkout,
+    )
+    if cfg_proc.returncode not in (0, 1):
+        _raise_git_error("config", cfg_proc)
+    if cfg_proc.returncode == 0 and cfg_proc.stdout:
+        sections = dict.fromkeys(
+            entry.rsplit(b".", 1)[0]
+            for entry in cfg_proc.stdout.split(b"\x00")
+            if b"." in entry
+        )
+        for section in sections:
+            rm_proc = git("config", "--local", "--remove-section", section, cwd=checkout)
+            if rm_proc.returncode != 0:
+                _raise_git_error("config", rm_proc)
+    checkout_bytes = os.fsencode(checkout)
+    for rel in _list_gitlink_paths(checkout, git):
+        _clear_gitlink_path(checkout_bytes, rel)
+
+
+def _unset_local_git_config(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+    key: str,
+) -> None:
+    proc = git("config", "--local", "--unset-all", key, cwd=checkout)
+    if proc.returncode not in (0, 5):
+        _raise_git_error("config", proc)
+
+
+def _verify_clean_checkout(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+    *,
+    expected_sha: str,
+) -> None:
+    head_proc = git("rev-parse", "--verify", "HEAD^{commit}", cwd=checkout)
+    if head_proc.returncode != 0:
+        _raise_git_error("rev-parse", head_proc)
+    actual_sha = head_proc.stdout.strip()
+    if actual_sha != expected_sha.encode("ascii"):
+        raise _ExecError(
+            "git_error",
+            f"checkout HEAD mismatch: expected {expected_sha}, got {_bounded_text(actual_sha)}",
+            subcommand="rev-parse",
+        )
+
+    status_proc = git(
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+        cwd=checkout,
+    )
+    if status_proc.returncode != 0:
+        _raise_git_error("status", status_proc)
+    if status_proc.stdout != b"":
+        detail = _sanitize_error_text(_bounded_text(status_proc.stdout.replace(b"\x00", b"\n")))
+        raise _ExecError(
+            "git_error",
+            f"checkout is not clean after reset: {detail}",
+            subcommand="status",
+        )
+
+    checkout_bytes = os.fsencode(checkout)
+    for rel in _list_gitlink_paths(checkout, git):
+        parts = _split_safe_rel_bytes(rel)
+        if parts is None:
+            raise _ExecError(
+                "git_error",
+                f"unsafe gitlink path in checkout: {_bounded_text(rel)}",
+                subcommand="ls-files",
+            )
+        current = checkout_bytes
+        for part in parts[:-1]:
+            current = os.path.join(current, part)
+            st = _lstat_if_exists(current)
+            if st is None:
+                break
+            if stat.S_ISLNK(st.st_mode):
+                raise _ExecError(
+                    "git_error",
+                    f"gitlink ancestor is a symlink: {_bounded_text(rel)}",
+                    subcommand="ls-files",
+                )
+            if not stat.S_ISDIR(st.st_mode):
+                raise _ExecError(
+                    "git_error",
+                    f"gitlink ancestor is not a directory: {_bounded_text(rel)}",
+                    subcommand="ls-files",
+                )
+        else:
+            target = os.path.join(current, parts[-1])
+            target_st = _lstat_if_exists(target)
+            if target_st is not None and (not stat.S_ISDIR(target_st.st_mode) or os.listdir(target)):
+                raise _ExecError(
+                    "git_error",
+                    f"gitlink path is not an empty directory: {_bounded_text(rel)}",
+                    subcommand="ls-files",
+                )
+
+    git_dir = checkout / ".git"
+    for name in _CHECKOUT_GIT_STATE_ENTRIES:
+        if _lstat_if_exists(git_dir / name) is not None:
+            raise _ExecError(
+                "git_error",
+                f"in-progress git state remains in checkout: {name}",
+                subcommand="status",
+            )
+
+
+def _prepare_checkout(
+    req: LaunchRequest,
+    *,
+    checkout: Path,
+    repo_cache: Path,
+    cache_lock: Path,
+    env: Mapping[str, str],
+    home: Path,
+) -> Path:
+    temp_ref = f"refs/factory-qa/{_lane_stem(req.lane_id)}/base"
+
+    def git(*args: str | bytes, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+        return _run_git_bytes(req.git_binary, args, cwd=cwd, env=env, timeout=req.git_timeout)
+
+    def git_ok(*args: str | bytes, cwd: Path | None = None) -> str:
+        proc = git(*args, cwd=cwd)
+        if proc.returncode != 0:
+            _raise_git_error(_git_subcommand(args), proc)
+        return proc.stdout.decode("utf-8", errors="replace").strip()
+
+    with _file_lock(cache_lock):
+        cache_st = _lstat_if_exists(repo_cache)
+        head_st = (
+            _lstat_if_exists(repo_cache / "HEAD")
+            if cache_st is not None and stat.S_ISDIR(cache_st.st_mode)
+            else None
+        )
+        if (
+            cache_st is None
+            or not stat.S_ISDIR(cache_st.st_mode)
+            or head_st is None
+            or not stat.S_ISREG(head_st.st_mode)
+        ):
+            _remove_path(repo_cache)
+            repo_cache.parent.mkdir(parents=True, exist_ok=True)
+            git_ok("clone", "--bare", "--", req.remote_url, str(repo_cache))
+        else:
+            git_ok("remote", "set-url", "origin", "--", req.remote_url, cwd=repo_cache)
+
+        if _SHA.fullmatch(req.base_ref):
+            branch_proc = git("fetch", "origin", f"+refs/heads/{req.base_ref}:{temp_ref}", cwd=repo_cache)
+            if branch_proc.returncode == 0:
+                is_branch = True
+            else:
+                combined = "\n".join(
+                    part for part in (_bounded_text(branch_proc.stderr), _bounded_text(branch_proc.stdout)) if part
+                )
+                if _is_access_denied(combined) or _is_outage(combined) or _is_git_transport_failure(combined):
+                    _raise_git_error("fetch", branch_proc)
+                git_ok("fetch", "origin", f"+{req.base_ref}:{temp_ref}", cwd=repo_cache)
+                is_branch = False
+        else:
+            git_ok("fetch", "origin", f"+refs/heads/{req.base_ref}:{temp_ref}", cwd=repo_cache)
+            is_branch = True
+
+        try:
+            base_sha = git_ok("rev-parse", "--verify", f"{temp_ref}^{{commit}}", cwd=repo_cache)
+            checkout_st = _lstat_if_exists(checkout)
+            git_dir_st = (
+                _lstat_if_exists(checkout / ".git")
+                if checkout_st is not None and stat.S_ISDIR(checkout_st.st_mode)
+                else None
+            )
+            if (
+                checkout_st is None
+                or not stat.S_ISDIR(checkout_st.st_mode)
+                or git_dir_st is None
+                or not stat.S_ISDIR(git_dir_st.st_mode)
+            ):
+                _remove_path(checkout)
+                checkout.parent.mkdir(parents=True, exist_ok=True)
+                staging = checkout.parent / f".{checkout.name}.init"
+                assert_safe_host_path(staging, home=home)
+                _remove_path(staging)
+                git_ok("init", "--quiet", str(staging))
+                staging.rename(checkout)
+            git_ok("config", "remote.origin.url", req.remote_url, cwd=checkout)
+            git_ok("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=checkout)
+            git_ok(
+                "fetch",
+                "--force",
+                "--no-recurse-submodules",
+                str(repo_cache),
+                f"+{temp_ref}:refs/remotes/origin/{req.base_ref}",
+                cwd=checkout,
+            )
+        finally:
+            try:
+                git("update-ref", "-d", temp_ref, cwd=repo_cache)
+            except _ExecError:
+                pass
+
+    _clear_checkout_git_state(checkout)
+    _unset_local_git_config(checkout, git, "core.worktree")
+    sparse_file = checkout / ".git" / "info" / "sparse-checkout"
+    if (
+        _lstat_if_exists(sparse_file) is not None
+        or git("config", "--local", "--get", "core.sparseCheckout", cwd=checkout).returncode == 0
+    ):
+        git("sparse-checkout", "disable", cwd=checkout)
+        _remove_path(sparse_file)
+    for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+        _unset_local_git_config(checkout, git, key)
+    _remove_path(checkout / ".git" / "index")
+    if git("rev-parse", "--verify", "HEAD", cwd=checkout).returncode == 0:
+        git_ok("reset", "--hard", "--quiet", "--no-recurse-submodules", "HEAD", cwd=checkout)
+    _clean_submodules_and_gitlinks(checkout, git)
+    git_ok("clean", "-ffdx", "-q", cwd=checkout)
+    if is_branch:
+        git_ok("checkout", "--quiet", "--no-recurse-submodules", "-B", req.base_ref, base_sha, cwd=checkout)
+        git_ok("config", f"branch.{req.base_ref}.remote", "origin", cwd=checkout)
+        git_ok("config", f"branch.{req.base_ref}.merge", f"refs/heads/{req.base_ref}", cwd=checkout)
+    else:
+        git_ok("checkout", "--quiet", "--no-recurse-submodules", "--detach", base_sha, cwd=checkout)
+    git_ok("reset", "--hard", "--quiet", "--no-recurse-submodules", base_sha, cwd=checkout)
+    _clean_submodules_and_gitlinks(checkout, git)
+    git_ok("clean", "-ffdx", "-q", cwd=checkout)
+    _verify_clean_checkout(checkout, git, expected_sha=base_sha)
+    try:
+        return checkout.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot resolve checkout path: {exc}") from None
+
+
+def _parse_version_request(raw: Mapping[str, object]) -> VersionRequest:
+    return VersionRequest(
+        claude_binary=_str_or_default(raw, "claude_binary", DEFAULT_CLAUDE_BINARY),
+        config_dir=_validate_optional_single_line_str(raw.get("config_dir"), "config_dir"),
+        timeout=_validate_timeout(raw.get("timeout"), "timeout", DEFAULT_VERSION_TIMEOUT),
+    )
+
+
+def _parse_launch_request(raw: Mapping[str, object]) -> LaunchRequest:
+    repo = _validate_single_line_str(raw.get("repo"), "repo")
+    if not _SAFE_REPO.fullmatch(repo) or ".." in repo:
+        raise _ExecError("invalid_request", f"unsafe repository name: {repo!r}")
+
+    base_ref = _validate_single_line_str(raw.get("base_ref"), "base_ref")
+    if not _SAFE_REF.fullmatch(base_ref) or ".." in base_ref or base_ref.startswith("-"):
+        raise _ExecError("invalid_request", f"unsafe base_ref: {base_ref!r}")
+
+    brief_raw = raw.get("brief")
+    if not isinstance(brief_raw, str) or not brief_raw or "\x00" in brief_raw:
+        raise _ExecError("invalid_request", "brief must be a non-empty string without NUL bytes")
+
+    cli_environment = _validate_optional_single_line_str(raw.get("cli_environment"), "cli_environment")
+    if cli_environment is not None and not _SAFE_OPTION_VALUE.fullmatch(cli_environment):
+        raise _ExecError("invalid_request", f"unsafe cli_environment: {cli_environment!r}")
+
+    model = _validate_optional_single_line_str(raw.get("model"), "model")
+    if model is not None and not _SAFE_OPTION_VALUE.fullmatch(model):
+        raise _ExecError("invalid_request", f"unsafe model: {model!r}")
+
+    return LaunchRequest(
+        repo=repo,
+        base_ref=base_ref,
+        remote_url=_validate_single_line_str(raw.get("remote_url"), "remote_url"),
+        brief=brief_raw,
+        work_root=_validate_single_line_str(raw.get("work_root"), "work_root"),
+        repo_cache=_validate_single_line_str(raw.get("repo_cache"), "repo_cache"),
+        lane_id=_validate_single_line_str(raw.get("lane_id"), "lane_id"),
+        config_dir=_validate_optional_single_line_str(raw.get("config_dir"), "config_dir"),
+        cli_environment=cli_environment,
+        model=model,
+        claude_binary=_str_or_default(raw, "claude_binary", DEFAULT_CLAUDE_BINARY),
+        git_binary=_str_or_default(raw, "git_binary", DEFAULT_GIT_BINARY),
+        timeout=_validate_timeout(raw.get("timeout"), "timeout", DEFAULT_LAUNCH_TIMEOUT),
+        git_timeout=_validate_timeout(raw.get("git_timeout"), "git_timeout", DEFAULT_GIT_TIMEOUT),
+    )
+
+
+def _parse_stop_request(raw: Mapping[str, object]) -> StopRequest:
+    agent_id = _validate_single_line_str(raw.get("agent_id"), "agent_id")
+    if not _SAFE_AGENT_ID.fullmatch(agent_id) or ".." in agent_id:
+        raise _ExecError("invalid_request", f"unsafe agent_id: {agent_id!r}")
+
+    stop_msg_raw = raw.get("stop_message")
+    if stop_msg_raw is None:
+        stop_message = DEFAULT_STOP_MESSAGE
+    elif not isinstance(stop_msg_raw, str) or not stop_msg_raw or "\x00" in stop_msg_raw:
+        raise _ExecError("invalid_request", "stop_message is invalid")
+    else:
+        stop_message = stop_msg_raw
+
+    return StopRequest(
+        agent_id=agent_id,
+        stop_message=stop_message,
+        claude_binary=_str_or_default(raw, "claude_binary", DEFAULT_CLAUDE_BINARY),
+        config_dir=_validate_optional_single_line_str(raw.get("config_dir"), "config_dir"),
+        checkout=_validate_optional_single_line_str(raw.get("checkout"), "checkout"),
+        timeout=_validate_timeout(raw.get("timeout"), "timeout", DEFAULT_STOP_TIMEOUT),
+    )
+
+
+def _run_cli(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None,
+    env: Mapping[str, str],
+    timeout: float,
+    label: str,
+) -> tuple[str, str]:
+    try:
+        proc = subprocess.run(
+            list(argv),
+            cwd=None if cwd is None else str(cwd),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise _ExecError("not_found", "claude binary is not installed") from None
+    except subprocess.TimeoutExpired as exc:
+        raise _ExecError(
+            "timeout",
+            f"{label} timed out",
+            stdout=_bounded_text(exc.stdout),
+            stderr=_bounded_text(exc.stderr),
+        ) from None
+    except OSError as exc:
+        raise _ExecError("os_error", f"{label} failed: {exc}") from None
+
+    stdout = _bounded_text(proc.stdout)
+    stderr = _bounded_text(proc.stderr)
+    if proc.returncode != 0:
+        combined = "\n".join(part for part in (stderr, stdout) if part)
+        detail = _sanitize_error_text(combined) or f"exit {proc.returncode}"
+        raise _ExecError(
+            "cli_error",
+            f"{label} failed: {detail}",
+            returncode=proc.returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
+    return stdout, stderr
+
+
+def _op_version(req: VersionRequest, environ: Mapping[str, str], _home: Path) -> dict[str, object]:
+    stdout, stderr = _run_cli(
+        [req.claude_binary, "--version"],
+        cwd=None,
+        env=build_claude_env(environ, req.config_dir),
+        timeout=req.timeout,
+        label="claude --version",
+    )
+    out = _strip_ansi(stdout).strip()
+    match = _VERSION_TOKEN.search(out)
+    version = match.group(1) if match else (out.splitlines()[0].strip() if out else "unknown")
+    return {"ok": True, "returncode": 0, "stdout": stdout, "stderr": stderr, "version": version}
+
+
+def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str | None] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise _ExecError("os_error", f"cannot read launch receipt {path.name}: {exc}") from None
+    fields = ("lane_id", "session_id", "url", "machine", "checkout")
+    if not isinstance(data, dict) or data.get("lane_id") != lane_id:
+        return None
+    if not all(isinstance(data.get(key), str) for key in fields):
+        return None
+    if "config_dir" not in data or not isinstance(data["config_dir"], (str, type(None))):
+        return None
+    return {key: data[key] for key in (*fields, "config_dir")}
+
+
+def _write_launch_receipt(path: Path, receipt: Mapping[str, str | None]) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(tmp), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(dict(receipt), handle)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise _ExecError("os_error", f"cannot write launch receipt {path.name}: {exc}") from None
+
+
+def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> dict[str, object]:
+    work_root = assert_safe_host_path(req.work_root, home=home)
+    stem = _lane_stem(req.lane_id)
+    receipt_path = assert_safe_host_path(work_root / "launches" / f"{stem}.json", home=home)
+    lane_lock = assert_safe_host_path(work_root / "launches" / f"{stem}.lock", home=home)
+    with _file_lock(lane_lock):
+        receipt = _read_launch_receipt(receipt_path, req.lane_id)
+        if receipt is not None:
+            output = json.dumps(
+                {"session_id": receipt["session_id"], "url": receipt["url"], "machine": receipt["machine"]}
+            )
+            return {
+                "ok": True,
+                "returncode": 0,
+                "output": output,
+                "checkout": receipt["checkout"],
+                "config_dir": receipt["config_dir"],
+            }
+        reply = _launch_session(req, environ, home, work_root)
+        launch_output = str(reply["output"])
+        session_id, view_url, machine = launch_fields(launch_output)
+        failed = launch_payload_error(launch_output) is not None or _looks_like_trust_prompt(launch_output)
+        if session_id and view_url and not failed:
+            _write_launch_receipt(
+                receipt_path,
+                {
+                    "lane_id": req.lane_id,
+                    "session_id": session_id,
+                    "url": view_url,
+                    "machine": machine,
+                    "checkout": str(reply["checkout"]),
+                    "config_dir": req.config_dir,
+                },
+            )
+        return {**reply, "config_dir": req.config_dir}
+
+
+def _launch_session(
+    req: LaunchRequest, environ: Mapping[str, str], home: Path, work_root: Path
+) -> dict[str, object]:
+    cache_root = assert_safe_host_path(req.repo_cache, home=home)
+    _assert_safe_source(req.remote_url, home=home)
+    cli_env = build_claude_env(environ, req.config_dir)
+
+    owner, name = req.repo.split("/", 1)
+    repo_cache = cache_root / f"{owner}__{name}.git"
+    assert_safe_host_path(repo_cache, home=home)
+    cache_lock = assert_safe_host_path(cache_root / f"{owner}__{name}.lock", home=home)
+
+    raw_checkout = work_root / "checkouts" / f"{owner}__{name}" / _branch_slug(req.base_ref)
+    assert_safe_host_path(raw_checkout, home=home)
+    checkout_lock = assert_safe_host_path(raw_checkout.parent / f"{raw_checkout.name}.lock", home=home)
+
+    argv = [req.claude_binary]
+    if req.cli_environment:
+        argv.extend(["--environment", req.cli_environment])
+    if req.model:
+        argv.extend(["--model", req.model])
+    argv.extend(["--cloud", req.brief])
+
+    with _file_lock(checkout_lock):
+        checkout = _prepare_checkout(
+            req,
+            checkout=raw_checkout,
+            repo_cache=repo_cache,
+            cache_lock=cache_lock,
+            env=environ,
+            home=home,
+        )
+        try:
+            proc = _run_pty(argv, cwd=checkout, env=cli_env, timeout=req.timeout)
+        except _TrustPromptDetected as exc:
+            raise _ExecError(
+                "trust_prompt",
+                f"claude workspace trust is not accepted for {checkout}",
+                output=exc.output,
+                checkout=str(checkout),
+            ) from None
+        except FileNotFoundError:
+            raise _ExecError("not_found", "claude binary is not installed", checkout=str(checkout)) from None
+        except subprocess.TimeoutExpired as exc:
+            raise _ExecError(
+                "timeout",
+                "claude --cloud launch timed out",
+                output=_bounded_text(exc.output),
+                checkout=str(checkout),
+            ) from None
+        except OSError as exc:
+            raise _ExecError("os_error", f"claude invocation failed: {exc}", checkout=str(checkout)) from None
+
+    output = proc.stdout or ""
+    if proc.returncode != 0:
+        detail = _sanitize_error_text(output) or f"exit {proc.returncode}"
+        raise _ExecError(
+            "cli_error",
+            f"claude --cloud failed: {detail}",
+            returncode=proc.returncode,
+            output=output,
+            checkout=str(checkout),
+        )
+    return {"ok": True, "returncode": 0, "output": output, "checkout": str(checkout)}
+
+
+def _op_stop(req: StopRequest, environ: Mapping[str, str], home: Path) -> dict[str, object]:
+    cwd: Path | None = None
+    if req.checkout is not None:
+        resolved_checkout = assert_safe_host_path(req.checkout, home=home)
+        st = _stat_if_exists(resolved_checkout)
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            cwd = resolved_checkout
+
+    stdout, stderr = _run_cli(
+        [req.claude_binary, "-p", req.stop_message, "--cloud", req.agent_id, "--output-format", "json"],
+        cwd=cwd,
+        env=build_claude_env(environ, req.config_dir),
+        timeout=req.timeout,
+        label="claude stop",
+    )
+    return {"ok": True, "returncode": 0, "stdout": stdout, "stderr": stderr}
+
+
+@dataclass(frozen=True)
+class _OperationSpec:
+    parse: Callable[[Mapping[str, object]], Any]
+    run: Callable[[Any, Mapping[str, str], Path], dict[str, object]]
+
+
+OPERATIONS: dict[str, _OperationSpec] = {
+    "version": _OperationSpec(_parse_version_request, _op_version),
+    "launch": _OperationSpec(_parse_launch_request, _op_launch),
+    "stop": _OperationSpec(_parse_stop_request, _op_stop),
+}
+
+
+def _resolve_home(
+    *,
+    environ: Mapping[str, str] | None,
+    home: Path | str | None,
+) -> Path:
+    try:
+        if home is not None:
+            return Path(home)
+        if environ is not None and environ.get("HOME"):
+            return Path(environ["HOME"])
+        return Path.home()
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot resolve home directory: {exc}") from None
+
+
+def dispatch(
+    request: object,
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | str | None = None,
+) -> dict[str, object]:
+    env = os.environ if environ is None else environ
+    try:
+        resolved_home = _resolve_home(environ=environ, home=home)
+        if not isinstance(request, Mapping):
+            raise _ExecError("invalid_request", "request must be a JSON object")
+        op = request.get("op")
+        if not isinstance(op, str) or op not in OPERATIONS:
+            raise _ExecError("invalid_request", f"unknown op: {op!r}")
+        spec = OPERATIONS[op]
+        return spec.run(spec.parse(request), env, resolved_home)
+    except _ExecError as exc:
+        return exc.to_response()
+    except OSError as exc:
+        return _ExecError("os_error", f"filesystem operation failed: {exc}").to_response()
+
+
+def main(
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | str | None = None,
+) -> int:
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    try:
+        payload = json.loads(in_stream.read())
+    except ValueError:
+        response: dict[str, object] = {
+            "ok": False,
+            "kind": "invalid_request",
+            "error": "request must be a JSON object",
+        }
+    except OSError as exc:
+        response = _ExecError("os_error", f"failed to read request: {exc}").to_response()
+    else:
+        response = dispatch(payload, environ=environ, home=home)
+    out_stream.write(json.dumps(response, allow_nan=False) + "\n")
+    out_stream.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

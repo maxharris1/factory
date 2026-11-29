@@ -434,7 +434,7 @@ class QuestionsMixin:
             f"{comment.id if grant is None else grant.key}"
         )
         if step.action == "qa":
-            self._resume_qa_in_transaction(
+            self.qa.resume_in_transaction(
                 connection, ticket, comment, step.head, step.generation, dedupe_key
             )
         else:

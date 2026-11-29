@@ -72,21 +72,28 @@ def _media_url_of(vqa: dict, item: dict) -> str | None:
     return _safe_qa_url(f"{run_url}/lane-{lane}/{''.join(path_parts)}")
 
 
+def _is_merge_ok_hold(row: dict) -> bool:
+    wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
+    return wait.get("why") in ("awaiting-ok", "visual-qa-review")
+
+
 def _inbox_group(row: dict) -> int:
     wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
     why = wait.get("why") or ""
     return next(
         index for index, group in enumerate(NEEDS_MAX["groups"])
-        if group["why"] in (None, why) and group["state"] in (None, row.get("state"))
+        if (group["why"] in (None, why) and group["state"] in (None, row.get("state")))
+        or (group["key"] == "merge-ok" and why == "awaiting-ok")
     )
 
 
 def inbox_tickets(snapshot: dict) -> list[dict]:
-    """Tracked tickets currently waiting on Max (`waiting-max` or `awaiting-ok`)."""
+    """Tracked tickets currently waiting on Max (`waiting-max`, `awaiting-ok`, or held in `merge-queue`)."""
     items = [
         row
         for row in snapshot.get("tickets") or ()
-        if isinstance(row, dict) and row.get("state") in ("waiting-max", "awaiting-ok")
+        if isinstance(row, dict)
+        and (row.get("state") in ("waiting-max", "awaiting-ok") or _is_merge_ok_hold(row))
     ]
 
     def rank(row: dict) -> tuple[int, str, str]:
@@ -264,7 +271,9 @@ def _needs_max(snapshot: dict) -> str:
 
 def has_ticket_cockpit(ticket: dict | None) -> bool:
     """Whether `ticket.html` should render the inline Needs Max / Visual QA cockpit panel."""
-    if not isinstance(ticket, dict) or ticket.get("state") not in ("waiting-max", "awaiting-ok"):
+    if not isinstance(ticket, dict) or (
+        ticket.get("state") not in ("waiting-max", "awaiting-ok") and not _is_merge_ok_hold(ticket)
+    ):
         return False
     wait = ticket.get("wait") if isinstance(ticket.get("wait"), dict) else {}
     return bool(

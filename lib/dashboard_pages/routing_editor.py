@@ -4,7 +4,7 @@ import json
 
 from lib.dashboard_pages.common import _b, _chip, _e, _feed, _panel, _span, _when, duration
 from lib.dashboard_pages.efficiency import _half_up
-from lib.dashboard_pages.settings import READ_ONLY
+from lib.dashboard_pages.settings import QUEUED, READ_ONLY
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/routing_editor.css")
@@ -43,6 +43,23 @@ REASONS = {
     "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
     "changed": "another change was saved first",
 }
+ERRORS = {
+    "not-approver": "only the approver can change routing shares",
+    "no-routing-config": "config/routing.yml could not be loaded",
+    "no-orch-db": "the orchestrator database is not available",
+    "routing-db": "the routing database could not be updated",
+    "no-session": "your sign-in session expired; sign in again",
+    "csrf": "session token did not match; reload and try again",
+    "origin": "request origin was not allowed",
+    "busy": "too many pending requests; wait a moment and try again",
+    "not-found": "settings endpoint is not enabled here",
+    "not-in-snapshot": "routing editor data was missing from the snapshot",
+    "spool": "could not queue the request on the dashboard host",
+    "bad-op": "unknown routing action",
+    "bad-keys": "request fields were rejected",
+    "bad-value": "request values were rejected",
+    "network": "could not reach the dashboard server",
+}
 LIVE = {
     "TITLE": "live distribution",
     "TONES": {"ok": "ok", "missing": "muted", "invalid": "warn", "stale": "warn"},
@@ -65,7 +82,8 @@ SCRIPT = read_asset("js/routing_editor.js").replace("__ROUTING_EDITOR__", json.d
     {
         "TITLE": TITLE, "ROLES": ROLES, "DIFFICULTY": DIFFICULTY, "SEATS": SEATS, "FLAGS": FLAGS, "STATES": STATES,
         "NO_MODEL": NO_MODEL, "LIST_ORDER": LIST_ORDER, "REST": REST, "NOTES": NOTES, "SUB": SUB,
-        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS, "READ_ONLY": READ_ONLY, "LIVE": LIVE,
+        "NO_CHANGES": NO_CHANGES, "TONES": TONES, "REASONS": REASONS, "ERRORS": ERRORS, "QUEUED": QUEUED,
+        "READ_ONLY": READ_ONLY, "LIVE": LIVE,
     },
     separators=(",", ":"),
 ))
