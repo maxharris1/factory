@@ -17,7 +17,15 @@ WORDS = (
     "ideally for each model type? We can select the allowed roles and percentage distribution across those roles, "
     "all adding up to a hundred."
 )
-AUDITED = (*routing_settings.REASONS, "changed", "not-approver", "no-routing-config", "no-orch-db", "routing-db")
+IN_ROUTING_AUDIT = (*routing_settings.REASONS, "changed", "not-approver")
+SETTINGS_AUDIT_ONLY = ("no-routing-config", "no-orch-db", "routing-db", "bad-keys", "bad-op")
+
+
+def _section(doc: str, heading: str) -> str:
+    start = doc.index(f"\n{heading}\n") + len(heading) + 2
+    rest = doc[start:]
+    ends = [i for i in (rest.find("\n## "), rest.find("\n### ")) if i >= 0]
+    return rest[: min(ends)] if ends else rest
 
 
 def test_the_spec_routing_bullet_records_max_and_the_override_rules() -> None:
@@ -45,15 +53,56 @@ def test_the_decision_file_heads_with_the_decision_words_when_and_source() -> No
 
 
 def test_the_decision_file_states_the_draw_rule_for_several_harnesses() -> None:
-    assert '`sha256("<repo>#<ticket>:<role>")`' in DECISION
-    assert "laid end to end from 0, and the harness whose range holds the value is drawn" in DECISION
-    assert "rescaled to total 100%" in DECISION
-    assert "`share / (1 - c)`" in DECISION
-    assert "A review entry in the builder's family gets no range." in DECISION
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    assert '`sha256("<repo>#<ticket>:<role>")`' in draw
+    assert "laid end to end from 0, and the harness whose range holds the value is drawn" in draw
+    assert "the remaining build shares are rescaled to total 100%" in draw
+    assert "A review entry in the builder's family gets a chance of 0." in draw
+    assert "`min(1, share / (1 - c))`" in draw
+    assert "If the capped review chances total more than 1, each is divided by that total." in draw
+    assert "`share / (1 - c)`, where" not in draw
+
+
+def test_the_decision_file_says_a_review_share_is_capped_by_the_builds_outside_its_family() -> None:
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    assert "its long-run review share is at most the fraction of builds outside its family" in draw
+    assert "80% Claude builds and 80% Claude reviews is valid, but Claude reviews at most about 20%" in draw
+    assert "Claude draws 0.9 and Codex 0.1" in draw
+    assert "When every review entry is in the builder's family, none is excluded" in draw
+    assert "`skipped_reason: same-family`" in draw
+
+
+def test_the_decision_file_says_which_guards_apply_to_which_harnesses() -> None:
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    assert "`refused`, `signed-out` and `usage-held` apply to every drawn harness." in draw
+    assert (
+        "`low-headroom` and `builds-in-flight` apply only to a harness with a `shares.<harness>` block in "
+        "`config/routing.yml`" in draw
+    )
+    assert "a drawn Claude or Codex is never skipped for low headroom or builds in flight" in draw
+
+
+def test_the_decision_file_names_the_save_and_reset_bodies_apart() -> None:
+    where = _section(DECISION, "## Where it lives")
+    assert '`{target: "routing", op: "save", expect, value}`' in where
+    assert '`{target: "routing", op: "reset", expect}` with no `value`' in where
+    assert "{target: \"routing\", op, expect, value}" not in where
+
+
+def test_the_decision_file_says_named_routes_and_factory_md_slots_take_no_draw_and_ignore_toggles() -> None:
+    scope = _section(DECISION, "## Which tickets the shares reach")
+    toggle = _section(DECISION, "## What a toggle does")
+    assert "A `go` that names `builder=` or `reviewer=` reads no override and takes no draw for either side." in scope
+    assert "A side a `factory.md` slot overrides keeps that slot's pool and takes no draw." in scope
+    assert "only a side whose pool comes from `config/routing.yml`" in scope
+    assert "never removes a harness from a `factory.md` slot's pool or from a `go` that names it" in toggle
 
 
 def test_the_decision_file_says_what_a_toggle_does() -> None:
-    assert "Turning a harness off removes it from that role's pool, so it is not a fallback either." in DECISION
+    assert (
+        "Turning a harness off removes it from that role's `config/routing.yml` pool, so it is not a fallback there "
+        "either." in DECISION
+    )
     assert "`empty-pool`" in DECISION
 
 
@@ -71,20 +120,44 @@ def test_the_decision_file_says_what_each_difficulty_does(difficulty: str, effec
     assert effect in line
 
 
-@pytest.mark.parametrize("reason", AUDITED)
-def test_the_decision_file_explains_each_refusal_reason(reason: str) -> None:
-    assert any(line.startswith(f"- `{reason}`: ") for line in DECISION.splitlines())
+@pytest.mark.parametrize("reason", IN_ROUTING_AUDIT)
+def test_the_decision_file_lists_each_routing_audit_refusal_under_routing_audit(reason: str) -> None:
+    listed = _section(DECISION, "### Recorded in `routing_audit` and Recent changes")
+    assert any(line.startswith(f"- `{reason}`: ") for line in listed.splitlines())
+
+
+@pytest.mark.parametrize("reason", SETTINGS_AUDIT_ONLY)
+def test_the_decision_file_lists_each_applier_outcome_under_settings_audit_only(reason: str) -> None:
+    listed = _section(DECISION, "### Recorded only in `settings-audit.jsonl`")
+    assert any(line.startswith(f"- `{reason}`: ") for line in listed.splitlines())
+
+
+def test_the_decision_file_never_promises_a_routing_audit_entry_for_every_refusal() -> None:
+    assert "Every save, reset and refusal adds one entry." not in DECISION
+    assert "Every save or reset that reaches `lib/routing_settings.py` adds one entry" in DECISION
+    only = _section(DECISION, "### Recorded only in `settings-audit.jsonl`")
+    assert "add no `routing_audit` entry and never show in Recent changes" in only
+    assert "A missing `orch.db` is never created." in only
 
 
 def test_the_decision_file_says_what_a_routing_yml_change_does_under_an_override() -> None:
-    assert "Shares are keyed by harness, so a model change in `config/routing.yml` carries through." in DECISION
-    assert f"flags it `{FLAGS['unmentioned']}`" in DECISION
-    assert f"flags it `{FLAGS['unlisted']}`" in DECISION
+    drift = _section(DECISION, "## When `config/routing.yml` changes under a saved override")
+    assert "Shares are keyed by harness, so a model change in `config/routing.yml` carries through." in drift
+    assert f"flags it `{FLAGS['unmentioned']}` only when the override names no setting for that harness" in drift
+    assert "A harness the override names, with no share for the newly listed role, is off with no flag." in drift
+    assert "A builder that leaves the build pool drops out of the build draw" in drift
+    assert "A reviewer that leaves the review pool keeps its review share and its range in the draw" in drift
+    assert "the other review chances are not rescaled" in drift
+    assert drift.count(f"flags it `{FLAGS['unlisted']}`") == 2
+    assert "the others are rescaled, and the panel" not in drift
 
 
 def test_the_decision_file_says_how_to_return_to_the_defaults() -> None:
-    assert "## Returning to the defaults" in DECISION
-    assert "Reset to defaults appends a `reset` entry" in DECISION
+    reset = _section(DECISION, "## Returning to the defaults")
+    assert "Reset to defaults appends a `reset` entry" in reset
+    assert "the tracked shares of the current `config/routing.yml`" in reset
+    assert "every harness listed for a role is on again and the drift flags clear" in reset
+    assert "Nothing ever writes `config/routing.yml`" in reset
     assert "Nothing ever writes `config/routing.yml`." in DECISION
 
 

@@ -197,6 +197,30 @@ def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):
     ]
 
 
+def test_a_role_newly_listed_for_a_harness_the_override_names_is_off_with_no_flag(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("gemini", "review"),), name="before.yml")
+    value = {**OVERRIDE, "gemini": {"difficulty": "easy", "build": 25}}
+    assert _save(db, before, "req-1", value, expect=None).result == "applied"
+    after = _yml(tmp_path, name="after.yml")
+    gemini = _editor(db, log, after)["rows"][-1]
+    assert gemini == _row("gemini", "easy", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", None, on=False))
+
+
+def test_a_reset_under_drift_turns_every_listed_harness_on_and_clears_the_flags(tmp_path):
+    db, log = seeded(tmp_path)
+    before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
+    saved = _save(db, before, "req-1", OVERRIDE, expect=None)
+    after = _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml")
+    assert _reset(db, after, "req-2", expect=saved.row).result == "applied"
+    rows = _editor(db, log, after)["rows"]
+    cells = [row[role] for row in rows for role in ("build", "review")]
+    assert [row["harness"] for row in rows] == ["claude", "codex", "cursor", "gemini"]
+    assert all(cell["flag"] is None for cell in cells)
+    assert all(cell["on"] for cell in cells if cell["listed"])
+    assert rows[-1]["build"] == _cell(None, 25, listed=False, on=False)
+
+
 def test_a_harness_the_table_dropped_from_both_roles_keeps_its_row(tmp_path):
     db, log = seeded(tmp_path)
     assert _save(db, _yml(tmp_path), "req-1", OVERRIDE, expect=None).result == "applied"
