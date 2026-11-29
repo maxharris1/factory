@@ -762,9 +762,11 @@ def resolve_slot(
     A `drawn` shapes a `routing.yml` pool from its stored fields alone. Its
     `off` harnesses leave the pool. A picked draw moves its harness to the
     front. A draw from a versioned table skipped by a guard moves its harness
-    to the back, so it stays a last resort. A review draw whose harness and
-    model share the builder's family is recorded as lost with reason
-    `same-family`, unless a guard already skipped it.
+    to the back, so it stays a last resort. A drawn harness skipped as
+    refused, signed out or usage-held moves to the back too, versioned or not.
+    A review draw whose harness and model share the builder's family is
+    recorded as lost with reason `same-family`, unless a guard already
+    skipped it.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -798,7 +800,9 @@ def resolve_slot(
     if source == "routing.yml" and applied is not None:
         if applied.picked:
             pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
-        elif isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS:
+        elif applied.skipped_reason in _HARD_SKIP_REASONS or (
+            isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS
+        ):
             pool = tuple(sorted(pool, key=lambda c: c.harness == applied.harness))
 
     for candidate in pool:
@@ -891,6 +895,7 @@ class GuardFacts:
 SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
 _GUARD_REASONS = frozenset(get_args(SkipReason)) - {"same-family"}
 DrawRole = Literal["build", "review"]
+_HARD_SKIP_REASONS: frozenset[SkipReason] = frozenset({"refused", "signed-out", "usage-held"})
 
 
 @dataclass(frozen=True)

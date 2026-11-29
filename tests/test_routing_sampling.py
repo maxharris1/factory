@@ -24,6 +24,7 @@ from lib.role_router import (
     TicketFacts,
     central_pool,
     central_routing,
+    family_for,
     sample_json,
 )
 from lib.wait import format_job
@@ -79,23 +80,35 @@ def setup(
 
 
 @pytest.fixture
-def guard_reads(monkeypatch: pytest.MonkeyPatch) -> list[GuardFacts]:
+def _guard_spy(monkeypatch: pytest.MonkeyPatch) -> tuple[list[GuardFacts], list[str]]:
     reads: list[GuardFacts] = []
-    real = Dispatcher._gemini_guards
+    harnesses: list[str] = []
+    real = Dispatcher._guards
 
-    def counted(self: Dispatcher, ticket: object) -> Callable[[], GuardFacts] | None:
+    def counted(self: Dispatcher, ticket: object) -> Callable[[str], GuardFacts] | None:
         reader = real(self, ticket)
         if reader is None:
             return None
 
-        def read() -> GuardFacts:
-            reads.append(reader())
+        def read(harness: str) -> GuardFacts:
+            harnesses.append(harness)
+            reads.append(reader(harness))
             return reads[-1]
 
         return read
 
-    monkeypatch.setattr(Dispatcher, "_gemini_guards", counted)
-    return reads
+    monkeypatch.setattr(Dispatcher, "_guards", counted)
+    return reads, harnesses
+
+
+@pytest.fixture
+def guard_reads(_guard_spy: tuple[list[GuardFacts], list[str]]) -> list[GuardFacts]:
+    return _guard_spy[0]
+
+
+@pytest.fixture
+def guard_harnesses(_guard_spy: tuple[list[GuardFacts], list[str]]) -> list[str]:
+    return _guard_spy[1]
 
 
 def _shares(monkeypatch: pytest.MonkeyPatch, *, build: float, review: float) -> None:
@@ -466,86 +479,96 @@ def test_a_ready_on_a_newer_head_keeps_the_outside_queue_route(
     assert queue.claim(job) is not None
 
 
-GEMINI_A = Account("gemini-a", "gemini")
-GEMINI_B = Account("gemini-b", "gemini", signed_in_on=frozenset({"box"}))
-TWO_GEMINI_ACCOUNTS = MachinesConfig(
-    devices=(replace(BOX, accounts={"gemini": "gemini-a"}),), accounts=(GEMINI_A, GEMINI_B)
-)
-GEMINI_FAR_FROM_THE_PIN = MachinesConfig(
-    devices=(
-        Device("box", 4, {"claude": "claude-bot", "codex": "codex-bot"}, local=True),
-        Device("far", 4, {"gemini": "gemini-bot"}),
+def _two_accounts(harness: str) -> MachinesConfig:
+    return MachinesConfig(
+        devices=(replace(BOX, accounts={harness: f"{harness}-a"}),),
+        accounts=(Account(f"{harness}-a", harness), Account(f"{harness}-b", harness, signed_in_on=frozenset({"box"}))),
     )
-)
 
 
-def _read_usage(queue: SQLiteJobQueue, account: str, used: float) -> None:
+def _far_from_the_pin(harness: str) -> MachinesConfig:
+    return MachinesConfig(
+        devices=(
+            Device("box", 4, {h: bot for h, bot in BOX.harnesses.items() if h != harness}, local=True),
+            Device("far", 4, {harness: f"{harness}-bot"}),
+        )
+    )
+
+
+def _read_usage(queue: SQLiteJobQueue, harness: str, account: str, used: float) -> None:
     with queue.connect() as connection:
         connection.execute(usage_readings.ACCOUNT_READINGS_DDL)
         for window in usage_readings.WINDOWS:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, "gemini", "gemini-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60),
+                (account, "box", window, harness, f"{harness}-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60),
             )
 
 
-def _limit(queue: SQLiteJobQueue, account: str) -> None:
+def _limit(queue: SQLiteJobQueue, harness: str, account: str) -> None:
     with queue.connect() as connection:
         connection.execute(lane_limit.ACCOUNT_DDL)
         connection.execute(
             f"INSERT INTO {lane_limit.ACCOUNT_TABLE}"
             " (account, harness, bot, recipient, limited_at, until, source, job_id)"
-            " VALUES (?, 'gemini', 'gemini-bot', 'gemini', ?, ?, 'event', 'job-limited')",
-            (account, NOW - 60, int(NOW) + 3600),
+            " VALUES (?, ?, ?, ?, ?, ?, 'event', 'job-limited')",
+            (account, harness, f"{harness}-bot", harness, NOW - 60, int(NOW) + 3600),
         )
 
 
-def _lane_limit(queue: SQLiteJobQueue) -> None:
+def _lane_limit(queue: SQLiteJobQueue, harness: str) -> None:
     with queue.connect() as connection:
         connection.execute(lane_limit.DDL)
         connection.execute(
             f"INSERT INTO {lane_limit.TABLE} (recipient, harness, bot, limited_at, until, source, job_id)"
-            " VALUES ('gemini', 'gemini', 'gemini-bot', ?, ?, 'event', 'job-limited')",
-            (NOW - 60, int(NOW) + 3600),
+            " VALUES (?, ?, ?, ?, ?, 'event', 'job-limited')",
+            (harness, harness, f"{harness}-bot", NOW - 60, int(NOW) + 3600),
         )
 
 
-def _sign_in_hold(queue: SQLiteJobQueue) -> None:
+def _sign_in_hold(queue: SQLiteJobQueue, harness: str = "gemini") -> None:
     with queue.connect() as connection:
-        account_doctor.hold(connection, "gemini-default", "box", "runtime", "not logged in", NOW - 60)
+        account_doctor.hold(connection, f"{harness}-default", "box", "runtime", "not logged in", NOW - 60)
 
 
-def _sign_out_lock(queue: SQLiteJobQueue) -> None:
+def _sign_out_lock(queue: SQLiteJobQueue, harness: str) -> None:
     with queue.connect() as connection:
-        assert account_doctor.reserve_pair(connection, "gemini-default", "box", "signout-1", NOW - 60)
+        assert account_doctor.reserve_pair(connection, f"{harness}-default", "box", "signout-1", NOW - 60)
 
 
-def _gemini_job(
-    queue: SQLiteJobQueue, ticket_id: str, action: str, *, repo: str = "owner/repo", state: str = "queued"
+def _job(
+    queue: SQLiteJobQueue,
+    harness: str,
+    ticket_id: str,
+    action: str,
+    *,
+    repo: str = "owner/repo",
+    state: str = "queued",
 ) -> None:
     job = queue.enqueue(
-        JobRequest(repo, ticket_id, action, "gemini", f"go-{ticket_id}-{action}", 5400),
-        dedupe_key=f"gemini:{repo}#{ticket_id}:{action}",
+        JobRequest(repo, ticket_id, action, harness, f"go-{ticket_id}-{action}", 5400),
+        dedupe_key=f"{harness}:{repo}#{ticket_id}:{action}",
     )
     with queue.connect() as connection:
         connection.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, job.id))
 
 
-def _builds_in_flight(queue: SQLiteJobQueue) -> None:
-    _gemini_job(queue, "7", "plan")
-    _gemini_job(queue, "7", "build", state="running")
-    _gemini_job(queue, "8", "fix", state="running")
-    _gemini_job(queue, "9", "review")
-    _gemini_job(queue, "10", "build", state="done")
+def _builds_in_flight(queue: SQLiteJobQueue, harness: str) -> None:
+    _job(queue, harness, "7", "plan")
+    _job(queue, harness, "7", "build", state="running")
+    _job(queue, harness, "8", "fix", state="running")
+    _job(queue, harness, "9", "review")
+    _job(queue, harness, "10", "build", state="done")
 
 
-GEMINI_AT_ONE_JOB = replace(ONE_GEMINI_DEVICE, accounts=(Account("gemini-default", "gemini", max_jobs=1),))
+def _at_one_job(harness: str) -> MachinesConfig:
+    return replace(ONE_GEMINI_DEVICE, accounts=(Account(f"{harness}-default", harness, max_jobs=1),))
 
 
-def _review_at_max_jobs(queue: SQLiteJobQueue) -> None:
-    _gemini_job(queue, "9", "review")
-    assert DevicePool(queue, GEMINI_AT_ONE_JOB).claim("gemini") is not None
-    _read_usage(queue, "gemini-default", 0.9)
+def _review_at_max_jobs(queue: SQLiteJobQueue, harness: str) -> None:
+    _job(queue, harness, "9", "review")
+    assert DevicePool(queue, _at_one_job(harness)).claim(harness) is not None
+    _read_usage(queue, harness, f"{harness}-default", 0.9)
 
 
 def _five_and_seven_day(headroom: float) -> tuple[HeadroomReading, ...]:
@@ -565,58 +588,81 @@ class Seed:
     config: MachinesConfig = ONE_GEMINI_DEVICE
     projects: tuple[Project, ...] = ()
     refused: frozenset[str] = frozenset()
+    harness: str = "gemini"
 
 
-SEEDS = (
-    Seed("open", GuardFacts(), None),
-    Seed("refused", GuardFacts(refused=True), "refused", refused=frozenset({"gemini"})),
-    Seed("sign-in-hold", GuardFacts(signed_out=True), "signed-out", _sign_in_hold),
-    Seed("sign-out-lock", GuardFacts(signed_out=True), "signed-out", _sign_out_lock),
-    Seed(
-        "outside-the-pins",
-        GuardFacts(signed_out=True),
-        "signed-out",
-        config=GEMINI_FAR_FROM_THE_PIN,
-        projects=(Project("owner/repo", devices=frozenset({"box"})),),
-    ),
-    Seed("usage-limit", GuardFacts(usage_held=True), "usage-held", lambda q: _limit(q, "gemini-default")),
-    Seed("lane-wide-limit", GuardFacts(usage_held=True), "usage-held", _lane_limit),
-    Seed("headroom-floor", GuardFacts(usage_held=True), "usage-held", lambda q: _read_usage(q, "gemini-default", 0.97)),
-    Seed(
-        "paused",
-        GuardFacts(usage_held=True),
-        "usage-held",
-        config=replace(ONE_GEMINI_DEVICE, accounts=(Account("gemini-default", "gemini", paused=True),)),
-    ),
-    Seed(
-        "low-headroom",
-        GuardFacts(readings=_five_and_seven_day(0.1)),
-        "low-headroom",
-        lambda q: _read_usage(q, "gemini-default", 0.9),
-    ),
-    Seed(
-        "low-headroom-at-max-jobs",
-        GuardFacts(readings=_five_and_seven_day(0.1)),
-        "low-headroom",
-        _review_at_max_jobs,
-        config=GEMINI_AT_ONE_JOB,
-    ),
-    Seed("builds-in-flight", GuardFacts(builds_in_flight=2), "builds-in-flight", _builds_in_flight),
-    Seed(
-        "one-of-two-accounts-held",
-        GuardFacts(readings=_five_and_seven_day(0.7)),
-        None,
-        lambda q: (_limit(q, "gemini-a"), _read_usage(q, "gemini-b", 0.3)),
-        config=TWO_GEMINI_ACCOUNTS,
-    ),
-    Seed(
-        "most-headroom-of-two-accounts",
-        GuardFacts(readings=_five_and_seven_day(0.2)),
-        None,
-        lambda q: (_read_usage(q, "gemini-a", 0.8), _read_usage(q, "gemini-b", 0.86)),
-        config=TWO_GEMINI_ACCOUNTS,
-    ),
-)
+def seeds(harness: str) -> tuple[Seed, ...]:
+    default = f"{harness}-default"
+    return tuple(
+        replace(seed, harness=harness)
+        for seed in (
+            Seed("open", GuardFacts(), None),
+            Seed("refused", GuardFacts(refused=True), "refused", refused=frozenset({harness})),
+            Seed("sign-in-hold", GuardFacts(signed_out=True), "signed-out", lambda q: _sign_in_hold(q, harness)),
+            Seed("sign-out-lock", GuardFacts(signed_out=True), "signed-out", lambda q: _sign_out_lock(q, harness)),
+            Seed(
+                "outside-the-pins",
+                GuardFacts(signed_out=True),
+                "signed-out",
+                config=_far_from_the_pin(harness),
+                projects=(Project("owner/repo", devices=frozenset({"box"})),),
+            ),
+            Seed("usage-limit", GuardFacts(usage_held=True), "usage-held", lambda q: _limit(q, harness, default)),
+            Seed("lane-wide-limit", GuardFacts(usage_held=True), "usage-held", lambda q: _lane_limit(q, harness)),
+            Seed(
+                "headroom-floor",
+                GuardFacts(usage_held=True),
+                "usage-held",
+                lambda q: _read_usage(q, harness, default, 0.97),
+            ),
+            Seed(
+                "paused",
+                GuardFacts(usage_held=True),
+                "usage-held",
+                config=replace(ONE_GEMINI_DEVICE, accounts=(Account(default, harness, paused=True),)),
+            ),
+            Seed(
+                "low-headroom",
+                GuardFacts(readings=_five_and_seven_day(0.1)),
+                "low-headroom",
+                lambda q: _read_usage(q, harness, default, 0.9),
+            ),
+            Seed(
+                "low-headroom-at-max-jobs",
+                GuardFacts(readings=_five_and_seven_day(0.1)),
+                "low-headroom",
+                lambda q: _review_at_max_jobs(q, harness),
+                config=_at_one_job(harness),
+            ),
+            Seed(
+                "builds-in-flight",
+                GuardFacts(builds_in_flight=2),
+                "builds-in-flight",
+                lambda q: _builds_in_flight(q, harness),
+            ),
+            Seed(
+                "one-of-two-accounts-held",
+                GuardFacts(readings=_five_and_seven_day(0.7)),
+                None,
+                lambda q: (_limit(q, harness, f"{harness}-a"), _read_usage(q, harness, f"{harness}-b", 0.3)),
+                config=_two_accounts(harness),
+            ),
+            Seed(
+                "most-headroom-of-two-accounts",
+                GuardFacts(readings=_five_and_seven_day(0.2)),
+                None,
+                lambda q: (
+                    _read_usage(q, harness, f"{harness}-a", 0.8),
+                    _read_usage(q, harness, f"{harness}-b", 0.86),
+                ),
+                config=_two_accounts(harness),
+            ),
+        )
+    )
+
+
+SEEDS = seeds("gemini")
+READER_SEEDS = seeds("gemini") + seeds("claude")
 
 
 def _seeded(tmp_path: Path, seed: Seed) -> tuple[Dispatcher, SQLiteJobQueue]:
@@ -626,16 +672,14 @@ def _seeded(tmp_path: Path, seed: Seed) -> tuple[Dispatcher, SQLiteJobQueue]:
     return dispatcher, queue
 
 
-@pytest.mark.parametrize("seed", SEEDS, ids=[seed.name for seed in SEEDS])
-def test_the_reader_reads_each_gemini_guard_fact_from_the_database_and_config(
-    tmp_path: Path, seed: Seed
-) -> None:
+@pytest.mark.parametrize("seed", READER_SEEDS, ids=[f"{seed.harness}-{seed.name}" for seed in READER_SEEDS])
+def test_the_reader_reads_each_guard_fact_from_the_database_and_config(tmp_path: Path, seed: Seed) -> None:
     dispatcher, _ = _seeded(tmp_path, seed)
 
-    reader = dispatcher._gemini_guards(ticket(factory_config=ROUTED))
+    reader = dispatcher._guards(ticket(factory_config=ROUTED))
 
     assert reader is not None
-    assert reader() == seed.facts
+    assert reader(seed.harness) == seed.facts
 
 
 @pytest.mark.parametrize("seed", SEEDS, ids=[seed.name for seed in SEEDS])
@@ -660,14 +704,15 @@ def test_a_go_whose_build_draw_would_pick_gemini_records_the_seeded_skip(
     assert (routing["builder"], routing["reviewer"]) == expected
 
 
-def test_builds_in_flight_leave_out_this_tickets_own_gemini_jobs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("harness", ["gemini", "claude"])
+def test_builds_in_flight_leave_out_this_tickets_own_jobs(tmp_path: Path, harness: str) -> None:
     dispatcher, queue = setup(tmp_path)
-    _gemini_job(queue, "42", "build")
-    _gemini_job(queue, "42", "plan", repo="other/repo")
+    _job(queue, harness, "42", "build")
+    _job(queue, harness, "42", "plan", repo="other/repo")
 
-    reader = dispatcher._gemini_guards(ticket(factory_config=ROUTED))
+    reader = dispatcher._guards(ticket(factory_config=ROUTED))
 
-    assert reader is not None and reader() == GuardFacts(builds_in_flight=1)
+    assert reader is not None and reader(harness) == GuardFacts(builds_in_flight=1)
 
 
 def test_a_dispatcher_with_no_machines_config_makes_no_draw(
@@ -676,7 +721,7 @@ def test_a_dispatcher_with_no_machines_config_makes_no_draw(
     _shares(monkeypatch, build=1.0, review=1.0)
     dispatcher, queue = unconfigured_setup(tmp_path)
 
-    assert dispatcher._gemini_guards(ticket(factory_config=ROUTED)) is None
+    assert dispatcher._guards(ticket(factory_config=ROUTED)) is None
     dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
 
     routing = _routing(queue, "build")
@@ -829,3 +874,132 @@ def test_a_fresh_draw_stores_the_gemini_model_of_each_roles_pool(tmp_path: Path)
     for role in ("build", "review"):
         model = next(c.model for c in central_pool(central_routing(), role) if c.harness == "gemini")
         assert (sample[role]["model"], sample[role]["shares_version"], sample[role]["off"]) == (model, "defaults", [])
+
+
+def _build_routing(queue: SQLiteJobQueue, ticket_id: str) -> dict:
+    with queue.connect() as connection:
+        (detail,) = connection.execute(
+            "SELECT detail FROM jobs WHERE ticket_id = ? AND action = 'build'", (ticket_id,)
+        ).fetchone()
+    return json.loads(detail)["routing"]
+
+
+def test_the_shipped_table_reads_only_gemini_guard_facts(
+    tmp_path: Path, guard_harnesses: list[str]
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    ids = [str(number) for number in range(42, 50)]
+
+    for ticket_id in ids:
+        go = comment(f"go-{ticket_id}", _go(), author="grok-login")
+        dispatcher.process(ticket(go, factory_config=ROUTED, ticket_id=ticket_id))
+
+    picked = {_build_routing(queue, ticket_id)["sample"]["build"]["picked"] for ticket_id in ids}
+    assert False in picked
+    assert guard_harnesses and set(guard_harnesses) == {"gemini"}
+
+
+def _build_shares(monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]) -> None:
+    table = replace(central_routing(), shares={h: HarnessShares(build=1.0, review=0.0) for h in order})
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: table)
+
+
+_HARD_SKIPS = {
+    "refused": lambda dispatcher, queue, harness: setattr(dispatcher, "refused_harnesses", frozenset({harness})),
+    "signed-out": lambda dispatcher, queue, harness: _sign_in_hold(queue, harness),
+    "usage-held": lambda dispatcher, queue, harness: _limit(queue, harness, f"{harness}-default"),
+}
+
+
+@pytest.mark.parametrize("reason", sorted(_HARD_SKIPS))
+@pytest.mark.parametrize(("drawn", "builder"), [("claude", "codex"), ("codex", "claude")])
+def test_a_drawn_non_gemini_builder_skipped_by_a_guard_routes_to_another_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drawn: str, builder: str, reason: str
+) -> None:
+    _build_shares(monkeypatch, (drawn, builder))
+    dispatcher, queue = setup(tmp_path)
+    _HARD_SKIPS[reason](dispatcher, queue, drawn)
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    routing = _routing(queue, "build")
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["skipped_reason"], build["picked"]) == (drawn, reason, False)
+    assert routing["builder"] == builder
+    assert family_for(routing["reviewer"], None)[0] != family_for(builder, None)[0]
+
+
+@pytest.mark.parametrize(("drawn", "other"), [("claude", "codex"), ("codex", "claude")])
+def test_a_healthy_signed_in_claude_or_codex_draw_is_picked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drawn: str, other: str
+) -> None:
+    _build_shares(monkeypatch, (drawn, other))
+    dispatcher, queue = setup(tmp_path)
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    routing = _routing(queue, "build")
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["skipped_reason"], build["picked"]) == (drawn, None, True)
+    assert routing["builder"] == drawn
+
+
+def _skipped(role: str, harness: str, reason: str) -> Draw:
+    return replace(_draw(role, picked=False), harness=harness, skipped_reason=reason)
+
+
+def test_a_fresh_review_draw_on_a_usage_held_gemini_still_falls_back_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _shares(monkeypatch, build=0.0, review=1.0)
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.refused_harnesses = frozenset({"codex", "cursor"})
+    _limit(queue, "gemini", "gemini-default")
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    routing = _routing(queue, "build")
+    assert routing["sample"]["review"]["skipped_reason"] == "usage-held"
+    assert (routing["builder"], routing["reviewer"]) == ("claude", "gemini")
+    with queue.connect() as connection:
+        assert connection.execute("SELECT stuck FROM ticket_state").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("reason", ["signed-out", "usage-held"])
+def test_a_replayed_transient_review_skip_keeps_its_harness_as_the_re_pick_fallback(
+    tmp_path: Path, guard_reads: list[GuardFacts], reason: str
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.refused_harnesses = frozenset({"codex", "cursor"})
+    sample = Sample(build=_draw("build", picked=False), review=_skipped("review", "gemini", reason))
+    _seed_route(
+        queue,
+        {"builder": "claude", "builder_model": "claude-opus-5-5", "reviewer": "codex", "sample": sample_json(sample)},
+    )
+    go = comment("go-1", _go(), author="grok-login")
+
+    routed = dispatcher._routed(ticket(go, factory_config=ROUTED))
+    again = _route_go(routed, {"kind": "go", "state": "building"}, dispatcher.refused_harnesses)
+
+    assert routed.factory.reviewer_harness == "gemini"
+    assert again is not None and again.factory.reviewer_harness == "gemini"
+    assert guard_reads == []
+
+
+@pytest.mark.parametrize("reason", ["refused", "signed-out", "usage-held"])
+def test_an_unnamed_go_replay_under_a_factory_md_build_pin_ignores_the_stored_skip(
+    tmp_path: Path, reason: str
+) -> None:
+    pinned = replace(factory(), routing=FactoryRouting(budget="medium", slots={"build": (("claude", None, None),)}))
+    dispatcher, queue = setup(tmp_path)
+    sample = Sample(build=_skipped("build", "claude", reason), review=None)
+    _seed_route(
+        queue,
+        {"builder": "claude", "builder_model": "claude-opus-5-5", "reviewer": "codex", "sample": sample_json(sample)},
+    )
+    go = comment("go-1", _go(), author="grok-login")
+
+    routed = dispatcher._routed(ticket(go, factory_config=pinned))
+    again = _route_go(routed, {"kind": "go", "state": "building"})
+
+    assert again is not None and again.factory.builder_harness == "claude"
