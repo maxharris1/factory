@@ -6,7 +6,7 @@ Sources:
 
 - **Claude, first run:** Claude Bot, on `pc-wsl-claude-bot`, from a clean `maxharris1/factory` `main` checkout at `01a2f63cd7c5a1dead2c82efe0ac40c115080f99`, 8:40 PM to 8:54 PM ET. The temporary checkout was removed afterward. No commits, PRs, or comments were made from that session.
 - **Claude, second run (fresh session for the connector check):** Claude Bot, same host, local CLI `2.1.322`, from a clean `main` checkout at `3789cd3ec3921d37478e4443d289e5b5c1063eb0`, 10:38 PM to 10:43 PM ET. Same cleanup.
-- **Cursor:** the first Cursor data came from Cursor Bot, about 8:39 PM ET on 2026-11-25, through Grok Bot's built-in cloud-agent launcher (a substitute, not the REST API). At 10:44 PM ET that night an unauthenticated probe of `https://api.cursor.com/v1/agents` by Claude Bot returned `401 Invalid User API Key` on every call. Max placed the rotated Cursor API key at 7:41 PM ET on 2026-11-28, and Claude Bot (`claude-bot`) ran the four authenticated REST calls at 7:42 PM ET on 2026-11-28. Each call's command and result is recorded below.
+- **Cursor:** the first Cursor data came from Cursor Bot, about 8:39 PM ET on 2026-11-25, through Grok Bot's built-in cloud-agent launcher (a substitute, not the REST API). At 10:44 PM ET that night an unauthenticated probe of `https://api.cursor.com/v1/agents` by Claude Bot returned `401 Invalid User API Key` on every call. Max placed the rotated Cursor API key at 7:41 PM ET on 2026-11-28, and Claude Bot (`claude-bot`) ran the authenticated REST calls at 8:07 PM ET on 2026-11-28. Each call's exact command and captured output is recorded below.
 
 ## Scripted launch: Claude
 
@@ -142,20 +142,39 @@ This is fire-and-forget: the CLI queues the message and returns at once. It does
 
 ## Scripted launch: Cursor
 
-Two interfaces were exercised. The REST API, which #786 is specified against, was measured with an authenticated key; each of its four calls is recorded with the exact command and what came back. The built-in launcher substitute follows, labeled as such.
+Two interfaces were exercised. The REST API, which #786 is specified against, was measured with an authenticated key; each call below is shown as the exact command that ran, followed by its captured stdout. The built-in launcher substitute follows, labeled as such.
 
 ### REST API, authenticated (2026-11-28)
 
-The four calls ran at 7:42 PM ET on 2026-11-28 from `pc-wsl-claude-bot`, one minute after Max placed the rotated Cursor API key. The key is held in a 0600 env file on the factory host and was loaded into `CURSOR_API_KEY` by name only, never printed. The operator reported the request fields, status codes, ids and timings; the prompt text and the auth flag in the commands below are reconstructed from the 2026-11-25 probe and the documented Basic form, not copied from the run's transcript. An earlier probe of the same endpoints without a key (10:44 PM ET, 2026-11-25) returned `401` and `{"code":"error","message":"Invalid User API Key"}` on every call.
+Claude Bot ran every command in this section, verbatim as shown, on `pc-wsl-claude-bot` on 2026-11-28: calls 1 to 8 between 8:07:46 PM and 8:08:10 PM ET, call 9 at 8:09:30 PM ET. Each shell that ran calls 1 to 8 first loaded the key by name:
+
+```bash
+set -a; . ~/.config/factory/qa-cloud.env; set +a
+```
+
+`~/.config/factory/qa-cloud.env` is a 0600 file whose one line assigns `CURSOR_API_KEY`; Max placed the rotated key there at 7:41 PM ET. The value was never printed, and `grep -cF "$CURSOR_API_KEY"` over every captured output below counted `0`. Each output block is the command's stdout with nothing removed; the last line comes from curl's `-w` format.
+
+An earlier run of the four calls at 7:42 PM ET was reported without its commands or response bodies. This replay supersedes it, and none of its numbers are used in this file.
 
 Cursor's API documentation (https://cursor.com/docs/cloud-agent/api/endpoints, read 2026-11-25), compared with what the calls below showed:
 
-- **Observed:** requests carrying the key are accepted (the exact auth form used in the run was not recorded; the commands below use the documented Basic form). `env` takes `type: cloud` plus `name`, and the `400` for an unknown name points to `env.id` for an environment that has no saved name. The launch returns an agent id with status `ACTIVE` and a run id with status `RUNNING`. `GET /v1/agents/{id}` carries the agent's status and `latestRunId`. Cancel leaves the run `CANCELLED`.
-- **Documented only:** Basic versus Bearer as the accepted auth forms; `env` being mutually exclusive with explicit `repos`; the launch body's exact `{agent, run}` shape (the full body was not recorded); the agent statuses `IDLE` and `ARCHIVED`; reading run status from `GET /v1/agents/{id}/runs/{runId}`, with the states `CREATING`, `WAITING_FOR_BACKGROUND_WORK`, `FINISHED`, `ERROR` and `EXPIRED` besides the observed `RUNNING` and `CANCELLED`; cancelling a terminal run returning `409 run_not_cancellable`.
+- **Observed:** both Basic (`-u "$CURSOR_API_KEY:"`) and Bearer (`Authorization: Bearer $CURSOR_API_KEY`) auth are accepted (calls 4 and 5). `env` takes `type: cloud` plus `name`, and the `400` for an unknown name points to `env.id` and `GET /v1/environments`. The launch returns `{agent, run}`: the agent `ACTIVE` with `latestRunId`, the run `RUNNING`. `GET /v1/agents/{id}` carries the agent status, the resolved `env.id` and `latestRunId`. `GET /v1/agents/{id}/runs/{runId}` carries the run status, `durationMs` and the agent's `result` text. Cancelling a finished run returns `409 run_not_cancellable`.
+- **Documented only:** `env` being mutually exclusive with explicit `repos`; the agent statuses `IDLE` and `ARCHIVED`; the run states `CREATING`, `WAITING_FOR_BACKGROUND_WORK`, `ERROR`, `CANCELLED` and `EXPIRED`. This replay's run reached `FINISHED` before its cancel took effect, so `CANCELLED` was not observed.
 
-`GET /v1/environments` returned `HTTP 200`. Only the `cleffy` and `aut0` environments have saved names; there is no `factory` environment.
+#### 1. `GET /v1/environments`
 
-#### 1. `POST /v1/agents`, named-environment form
+```bash
+curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" https://api.cursor.com/v1/environments
+```
+
+```text
+{"items":[{"id":"b41b4e68-e28a-11f1-8120-06b44be262b7","owner":"personal","repos":[{"url":"https://github.com/maxharris1/nsa-case-navigator"}],"createdAt":"2026-11-17T13:27:58.023Z","updatedAt":"2026-11-17T13:27:58.023Z"},{"id":"0e477120-dca1-11f1-8120-06b44be262b7","owner":"personal","repos":[{"url":"https://github.com/maxharris1/factory"}],"createdAt":"2026-11-10T00:52:51.259Z","updatedAt":"2026-11-10T00:52:51.259Z"},{"id":"fccad849-d7d4-11f1-ba91-f63b1661ac50","owner":"personal","repos":[{"url":"https://github.com/aut0-code/aut0-infrastructure"}],"createdAt":"2026-11-03T22:21:59.936Z","updatedAt":"2026-11-03T22:21:59.936Z"},{"id":"962bdb84-d16d-11f1-89ee-7aa6f0729b11","owner":"personal","repos":[{"url":"https://github.com/maxharris1/tracy-harris-coaching"}],"createdAt":"2026-10-26T18:46:42.627Z","updatedAt":"2026-10-26T18:46:42.627Z"},{"id":"a1dc709d-a8af-11f1-b532-320a589b8025","name":"maxharris1/cleffy","owner":"personal","repos":[{"url":"https://github.com/maxharris1/cleffy"}],"createdAt":"2026-09-04T22:26:11.349Z","updatedAt":"2026-09-05T12:34:44.308Z"},{"id":"d4e3fbc8-a797-11f1-a7d1-d6b4613131ce","owner":"personal","repos":[{"url":"https://github.com/maxharris1/Cleffy"}],"repoFile":{"url":"https://github.com/maxharris1/Cleffy","path":".cursor/environment.json"},"createdAt":"2026-09-03T13:03:17.832Z","updatedAt":"2026-09-03T13:03:17.832Z"},{"id":"00cfc2a7-a44f-11f1-a7d1-d6b4613131ce","owner":"personal","repos":[{"url":"https://github.com/maxharris1/sheet_music_scribbler"}],"repoFile":{"url":"https://github.com/maxharris1/sheet_music_scribbler","path":".cursor/environment.json"},"createdAt":"2026-08-30T08:44:24.811Z","updatedAt":"2026-08-30T08:44:24.811Z"},{"id":"62b40b33-80a9-11f1-ba66-0e7d0216e441","owner":"personal","repos":[{"url":"https://github.com/aut0-code/aut0"}],"repoFile":{"url":"https://github.com/aut0-code/aut0","path":".cursor/environment.json"},"createdAt":"2026-07-16T00:00:41.895Z","updatedAt":"2026-08-11T22:04:18.283Z"},{"id":"b87242fd-7036-11f1-8cbf-12b154d6cb29","name":"aut0-code/aut0","owner":"personal","repos":[{"url":"https://github.com/aut0-code/aut0"}],"repoFile":{"url":"https://github.com/aut0-code/aut0","path":".cursor/environment.json"},"createdAt":"2026-06-25T01:39:35.019Z","updatedAt":"2026-06-25T17:48:10.499Z"},{"id":"62209c3b-6f19-11f1-8cbf-12b154d6cb29","owner":"personal","repos":[],"createdAt":"2026-06-23T15:37:03.633Z","updatedAt":"2026-06-23T15:37:03.633Z"}]}
+HTTP 200 in 0.329228s
+```
+
+Only two environments have a saved `name`: `maxharris1/cleffy` and `aut0-code/aut0`. There is no `factory` name. The `maxharris1/factory` repo has the unnamed environment `0e477120-dca1-11f1-8120-06b44be262b7`.
+
+#### 2. `POST /v1/agents`, named-environment form
 
 ```bash
 curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" -X POST https://api.cursor.com/v1/agents \
@@ -163,12 +182,14 @@ curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_
   -d '{"prompt":{"text":"List the repo top-level files. Read-only: do not edit, commit, push or open PRs."},"env":{"type":"cloud","name":"factory"},"autoCreatePR":false}'
 ```
 
-- Result: `HTTP 400` in 0.33s
-- Message: `No cloud environment named "factory" was found; to select an environment that has no saved name, pass its id as env.id.`
+```text
+{"error":{"code":"validation_error","message":"No cloud environment named \"factory\" was found. To select an environment that has no saved name, pass its id as env.id. GET /v1/environments lists your environments and their ids."}}
+HTTP 400 in 0.287463s
+```
 
-This is a new block for #786: the account has no environment named `factory`.
+This form is blocked for #786: the account has no environment named `factory`.
 
-#### 2. `POST /v1/agents`, explicit-repo form
+#### 3. `POST /v1/agents`, explicit-repo form
 
 ```bash
 curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" -X POST https://api.cursor.com/v1/agents \
@@ -176,48 +197,104 @@ curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_
   -d '{"prompt":{"text":"List the repo top-level files. Read-only: do not edit, commit, push or open PRs."},"repos":[{"url":"https://github.com/maxharris1/factory","startingRef":"main"}],"autoCreatePR":false}'
 ```
 
-- Result: `HTTP 201` in 10.4s
-- Agent: `bc-91b10349-e26c-412f-aac9-001a57ffd6da`, status `ACTIVE`
-- Run: `run-f775d82c-10ad-4742-8f19-db6e3d42c48b`, status `RUNNING`
-- The full response body was not recorded; the fields above are the recorded ones.
+```text
+{"agent":{"id":"bc-bc8d3c67-b58d-434d-b264-66e17d2de561","name":"Repo top-level files","status":"ACTIVE","env":{"type":"cloud"},"repos":[{"url":"https://github.com/maxharris1/factory","startingRef":"main"}],"workOnCurrentBranch":false,"autoCreatePR":false,"openAsCursorGithubApp":false,"url":"https://cursor.com/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561","createdAt":"2026-11-29T01:07:47.901Z","updatedAt":"2026-11-29T01:07:53.645Z","latestRunId":"run-03dbd60f-7858-42b1-b25d-eaecce47dc3b"},"run":{"id":"run-03dbd60f-7858-42b1-b25d-eaecce47dc3b","agentId":"bc-bc8d3c67-b58d-434d-b264-66e17d2de561","status":"RUNNING","createdAt":"2026-11-29T01:07:47.901Z","updatedAt":"2026-11-29T01:07:48.653Z"}}
+HTTP 201 in 7.807085s
+```
 
 This is the form the account accepts.
 
-#### 3. `GET /v1/agents/{id}`, status read
+#### 4. `GET /v1/agents/{id}`, status read, Basic auth
 
-The id is the agent call 2 launched.
+The id is the agent call 3 launched.
 
 ```bash
 curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" \
-  https://api.cursor.com/v1/agents/bc-91b10349-e26c-412f-aac9-001a57ffd6da
+  https://api.cursor.com/v1/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561
 ```
 
-- Result: `HTTP 200` in 0.28s
-- Agent status `ACTIVE`, plus `latestRunId`
-- The environment resolved to the unnamed environment id `0e477120-dca1-11f1-8120-06b44be262b7`.
-- The full response body was not recorded; the fields above are the recorded ones.
+```text
+{"id":"bc-bc8d3c67-b58d-434d-b264-66e17d2de561","name":"Repo top-level files","status":"ACTIVE","env":{"type":"cloud","id":"0e477120-dca1-11f1-8120-06b44be262b7"},"repos":[{"url":"https://github.com/maxharris1/factory"}],"workOnCurrentBranch":false,"autoCreatePR":false,"openAsCursorGithubApp":false,"skipReviewerRequest":false,"url":"https://cursor.com/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561","createdAt":"2026-11-29T01:07:47.901Z","updatedAt":"2026-11-29T01:08:01.342Z","latestRunId":"run-03dbd60f-7858-42b1-b25d-eaecce47dc3b"}
+HTTP 200 in 0.393523s
+```
 
-#### 4. `POST /v1/agents/{id}/runs/{runId}/cancel`
+#### 5. `GET /v1/agents/{id}`, status read, Bearer auth
 
-The agent and run ids are the ones call 2 returned.
+```bash
+curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -H "Authorization: Bearer $CURSOR_API_KEY" \
+  https://api.cursor.com/v1/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561
+```
+
+```text
+{"id":"bc-bc8d3c67-b58d-434d-b264-66e17d2de561","name":"Repo top-level files","status":"ACTIVE","env":{"type":"cloud","id":"0e477120-dca1-11f1-8120-06b44be262b7"},"repos":[{"url":"https://github.com/maxharris1/factory"}],"workOnCurrentBranch":false,"autoCreatePR":false,"openAsCursorGithubApp":false,"skipReviewerRequest":false,"url":"https://cursor.com/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561","createdAt":"2026-11-29T01:07:47.901Z","updatedAt":"2026-11-29T01:08:01.342Z","latestRunId":"run-03dbd60f-7858-42b1-b25d-eaecce47dc3b"}
+HTTP 200 in 0.367582s
+```
+
+Same body as call 4: Bearer is accepted too.
+
+#### 6. `POST /v1/agents/{id}/runs/{runId}/cancel`
+
+The agent and run ids are the ones call 3 returned.
 
 ```bash
 curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" -X POST \
-  https://api.cursor.com/v1/agents/bc-91b10349-e26c-412f-aac9-001a57ffd6da/runs/run-f775d82c-10ad-4742-8f19-db6e3d42c48b/cancel
+  https://api.cursor.com/v1/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561/runs/run-03dbd60f-7858-42b1-b25d-eaecce47dc3b/cancel
 ```
 
-- Result: `HTTP 200` in 0.28s
-- The full response body was not recorded.
+```text
+{"id":"run-03dbd60f-7858-42b1-b25d-eaecce47dc3b"}
+HTTP 200 in 1.377524s
+```
 
-A follow-up `GET` showed the run `CANCELLED` with `durationMs` `6795`.
+#### 7. `GET /v1/agents/{id}/runs/{runId}`, run status after cancel
 
-#### What the four calls establish
+```bash
+curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" \
+  https://api.cursor.com/v1/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561/runs/run-03dbd60f-7858-42b1-b25d-eaecce47dc3b
+```
 
-- The named-environment form fails with `400` because the account has no environment named `factory`. Only `cleffy` and `aut0` have saved names.
-- The explicit-repo form with `autoCreatePR: false` works: `201` with an agent id and a run id, in about 10.4s.
-- The launch without `env` was resolved automatically to the account's unnamed environment (`0e477120-dca1-11f1-8120-06b44be262b7`), so the runner does not have to name one.
-- Status read and cancel both work, each in about 0.3s. After cancel the run was observed `CANCELLED`, about 7s in (`durationMs` `6795`). `autoCreatePR` was `false`, so no PR was requested.
-- Timeouts for #786: the one measured launch took 10.4s and every other call about 0.3s. The 30s `--max-time` in these commands is the probe's configured deadline, not a measured limit. Size the runner's launch timeout from the 10.4s sample with headroom, and its status and cancel timeouts from the 0.3s ones.
+```text
+{"id":"run-03dbd60f-7858-42b1-b25d-eaecce47dc3b","agentId":"bc-bc8d3c67-b58d-434d-b264-66e17d2de561","status":"FINISHED","createdAt":"2026-11-29T01:07:47.901Z","updatedAt":"2026-11-29T01:08:03.302Z","durationMs":14847,"result":"Top-level entries in `/agent/repos/factory`:\n\n**Directories**\n- `bin`\n- `bots`\n- `config`\n- `deploy`\n- `docs`\n- `examples`\n- `.git`\n- `.github`\n- `grok`\n- `lib`\n- `model`\n- `scripts`\n- `skills`\n- `tests`\n\n**Files**\n- `factory.md`\n- `.gitattributes`\n- `.gitignore`\n- `machines.yml`\n- `orch.yml`\n- `pytest.ini`\n- `README.md`\n- `requirements-dev.txt`\n- `requirements.txt`","git":{"branches":[{"repoUrl":"github.com/maxharris1/factory","branch":"mh/repo-top-level-files-701f"}]}}
+HTTP 200 in 0.660747s
+```
+
+The run is `FINISHED` with the full answer, not `CANCELLED`: it ended about 15s in (`durationMs` `14847`), at about the moment the cancel landed, and the cancel still returned `200`. The reported branch `mh/repo-top-level-files-701f` does not exist on GitHub (`gh api repos/maxharris1/factory/branches/mh/repo-top-level-files-701f` returned `404 Branch not found`), and no PR was opened.
+
+#### 8. Cancel again, on the finished run
+
+```bash
+curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 -u "$CURSOR_API_KEY:" -X POST \
+  https://api.cursor.com/v1/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561/runs/run-03dbd60f-7858-42b1-b25d-eaecce47dc3b/cancel
+```
+
+```text
+{"error":{"code":"run_not_cancellable","message":"Run is already finished"}}
+HTTP 409 in 0.202338s
+```
+
+#### 9. `GET /v1/agents/{id}` without a key
+
+Run at 8:09:30 PM ET in a shell without `CURSOR_API_KEY` and with no `-u` or `Authorization` header.
+
+```bash
+curl -sS -w '\nHTTP %{http_code} in %{time_total}s\n' --max-time 30 \
+  https://api.cursor.com/v1/agents/bc-bc8d3c67-b58d-434d-b264-66e17d2de561
+```
+
+```text
+{"code":"error","message":"Invalid User API Key"}
+HTTP 401 in 0.057295s
+```
+
+The 2026-11-25 probe without a key got the same `401` body on all four calls; its commands are in this file at commit `6d596e47`.
+
+#### What the calls establish
+
+- The named-environment form fails with `400` because the account has no environment named `factory`. Only `maxharris1/cleffy` and `aut0-code/aut0` have saved names.
+- The explicit-repo form with `autoCreatePR: false` works: `201` with an agent id and a run id, in 7.8s. The launch without `env` resolved by itself to the repo's unnamed environment (`0e477120-dca1-11f1-8120-06b44be262b7`), so the runner does not have to name one.
+- Basic and Bearer auth both work. Without a key every call returns `401`.
+- A cancel `200` is not proof of cancellation. Here it returned `200` while the run ended `FINISHED`. The runner has to read `GET /v1/agents/{id}/runs/{runId}` after a cancel and accept `FINISHED` or `CANCELLED` as terminal. A second cancel on a terminal run returns `409 run_not_cancellable`, which the runner should treat as already stopped.
+- Timeouts for #786: the one launch took 7.8s, the cancel 1.4s, and every other call 0.2s to 0.7s. The 30s `--max-time` is the probe's configured deadline, not a measured limit. Size the launch timeout from the 7.8s sample with headroom, and the status and cancel timeouts from the sub-1.5s ones.
 
 ### Substitute: Grok Bot's built-in cloud-agent launcher
 
@@ -326,4 +403,4 @@ What was not verified: whether the launching account has connectors configured i
 ## Findings for #785 and #786
 
 - **#785 (Claude cloud runner):** a scripted launch needs a PTY wrapper, an outer `timeout`, pre-accepted folder trust for the checkout, and a Claude config directory that has completed onboarding. `claude --cloud` with no TTY exits `1`; `-p --cloud` cannot start a new session; an untrusted folder blocks on the trust dialog until the timeout kills it (exit `124`). After trust is in place, `timeout 180s script -qec 'claude --cloud "<task>"' <typescript>` returns a session ID and URL in about 9s and exits, measured twice. Stop is `timeout 60s claude -p "stop" --cloud <id> --output-format json < /dev/null`, which is fire-and-forget: it queues and returns `{ok:true,...}` immediately, and does not wait for a reply or confirm that the session has stopped. A fresh session starts with no claude.ai connectors (`ListConnectors` returned `[]`) and one MCP server, `claude-code-remote`. Tool lists in this file are session replies read through teleport and `/export`, not an observed init schema.
-- **#786 (Cursor cloud runner):** the real authenticated REST results (7:42 PM ET, 2026-11-28) are recorded above with their exact `curl` commands. Build the runner to the explicit-repo form: `POST /v1/agents` with `repos` and `autoCreatePR: false`, which returned `201` in about 10.4s and resolved the account's unnamed environment by itself. Do not rely on `env` name `factory`: it returns `400` because no such environment exists. A named environment would only work for the names that exist, `cleffy` and `aut0`. Status read (`GET /v1/agents/{id}`) returned `200` in about 0.3s with the agent status and `latestRunId`; cancel returned `200` in about 0.3s and a follow-up `GET` showed the run `CANCELLED`. Observed on 2026-11-25 without a key: every call returned `401 {"code":"error","message":"Invalid User API Key"}`, so a missing or rejected key is detectable from the status code. The substitute launcher results are a different interface (no HTTP codes, no `autoCreatePR`, no `runId`, no named-environment form, cancel and completion share `finished`). Do not build the runner to the substitute.
+- **#786 (Cursor cloud runner):** the authenticated REST calls (8:07 PM ET, 2026-11-28) are recorded above, each with the exact `curl` command that ran and its captured output. Load the key from `~/.config/factory/qa-cloud.env` into `CURSOR_API_KEY` and send it as Basic (`-u "$CURSOR_API_KEY:"`) or Bearer; both were accepted. Build the runner to the explicit-repo form: `POST /v1/agents` with `repos` and `autoCreatePR: false`, which returned `201` in 7.8s and resolved the repo's unnamed environment by itself. Do not rely on `env` name `factory`: it returns `400` because no such environment exists. A named environment would only work for the names that exist, `maxharris1/cleffy` and `aut0-code/aut0`. Take the run id from the launch body's `run.id` (or the agent's `latestRunId`). Status read (`GET /v1/agents/{id}`) returned `200` in about 0.4s. Cancel returned `200` in 1.4s, but the run it named ended `FINISHED`, not `CANCELLED`, so the runner must confirm the outcome with `GET /v1/agents/{id}/runs/{runId}` and treat a `409 run_not_cancellable` as already stopped. Without a key (call 9) the API returns `401 {"code":"error","message":"Invalid User API Key"}`, so a missing or rejected key is detectable from the status code. The substitute launcher results are a different interface (no HTTP codes, no `autoCreatePR`, no `runId`, no named-environment form, cancel and completion share `finished`). Do not build the runner to the substitute.

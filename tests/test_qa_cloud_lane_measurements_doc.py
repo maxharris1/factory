@@ -78,3 +78,35 @@ def test_connector_free_launch_is_observed_or_marked_unverified() -> None:
     [body] = [body for name, body in sections().items() if name.endswith("/ Account connectors")]
     observed = any("ListConnectors" in code for _, code, _ in fences(body))
     assert observed or "unverified" in body, "a ListConnectors result from a fresh session, or an unverified label with the failing step"
+
+
+CAPTURED_STATUS = re.compile(r"^HTTP \d{3} in [\d.]+s$")
+
+
+def rest_calls() -> dict[str, str]:
+    return {
+        name: body for name, body in under("REST API, authenticated (2026-11-28)").items()
+        if re.match(r"\d+\. ", name.split(" / ")[-1])
+    }
+
+
+def test_each_authenticated_cursor_call_shows_the_command_that_ran_and_its_captured_output() -> None:
+    calls = rest_calls()
+    assert len(calls) >= 4
+    broken = []
+    for name, body in calls.items():
+        blocks = fences(body)
+        command = next((i for i, (lang, code, _) in enumerate(blocks) if lang == "bash" and "curl" in code and "api.cursor.com" in code), None)
+        if command is None:
+            broken.append((name, "no curl command"))
+            continue
+        output = [code for lang, code, _ in blocks[command + 1:] if lang == "text"]
+        if not output or not CAPTURED_STATUS.match(output[0].rstrip("\n").splitlines()[-1]):
+            broken.append((name, "no captured output ending in the -w status line"))
+    assert broken == []
+
+
+def test_the_cursor_section_does_not_present_reconstructed_commands_or_unrecorded_results() -> None:
+    admissions = re.compile(r"reconstructed|not recorded|not copied", re.I)
+    found = [name for name, body in under("Scripted launch: Cursor").items() if admissions.search(body)]
+    assert found == []
