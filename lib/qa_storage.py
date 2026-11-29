@@ -12,6 +12,8 @@ import hmac
 import json
 import os
 import re
+import urllib.request
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -34,6 +36,10 @@ _MAX_EXPIRES = 7 * 24 * 3600
 _FETCH_EXPIRES = 300
 _FETCH_TIMEOUT = 60
 _CHUNK = 1024 * 1024
+_LIST_CAP = 16 * 1024 * 1024
+_S3_NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_HEADER_SIGNED = "host;x-amz-content-sha256;x-amz-date"
 
 
 class StorageError(Exception):
@@ -46,11 +52,15 @@ def check_id(value: object, what: str) -> str:
     return value
 
 
+def run_prefix(repo: str, run_id: str) -> str:
+    return f"qa/{check_id(repo.split('/')[-1], 'repo name')}/{check_id(run_id, 'run_id')}/"
+
+
 def lane_prefix(repo: str, run_id: str, lane: int) -> str:
-    name = check_id(repo.split("/")[-1], "repo name")
+    prefix = run_prefix(repo, run_id)
     if not isinstance(lane, int) or isinstance(lane, bool) or lane < 1:
         raise ValueError("lane must be a positive integer")
-    return f"qa/{name}/{check_id(run_id, 'run_id')}/lane-{lane}/"
+    return f"{prefix}lane-{lane}/"
 
 
 def pack_key(pack_id: str) -> str:
@@ -88,6 +98,10 @@ class Storage(Protocol):
     def sign_download(self, key: str, expires_s: int) -> DownloadLink: ...
 
     def fetch(self, key: str, dest: Path, max_bytes: int) -> bool: ...
+
+    def list_keys(self, prefix: str) -> list[str]: ...
+
+    def delete_prefix(self, prefix: str) -> int: ...
 
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
@@ -129,25 +143,40 @@ def _signing_key(secret: str, date: str, region: str) -> bytes:
     return key
 
 
+def _canonical_query(params: Mapping[str, str]) -> str:
+    return "&".join(f"{_uri_encode(k, keep_slash=False)}={_uri_encode(v, keep_slash=False)}"
+                    for k, v in sorted(params.items()))
+
+
+def _sign(canonical: str, *, region: str, secret_key: str, amz_date: str) -> str:
+    date = amz_date[:8]
+    to_sign = "\n".join([_ALGORITHM, amz_date, f"{date}/{region}/s3/aws4_request",
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+    return hmac.new(_signing_key(secret_key, date, region), to_sign.encode(),
+                    hashlib.sha256).hexdigest()
+
+
 def _presign_query(*, host: str, encoded_path: str, region: str, access_key: str, secret_key: str,
                    when: datetime, expires_s: int) -> str:
     amz_date = when.strftime("%Y%m%dT%H%M%SZ")
-    date = amz_date[:8]
-    params = {
+    query = _canonical_query({
         "X-Amz-Algorithm": _ALGORITHM,
-        "X-Amz-Credential": f"{access_key}/{date}/{region}/s3/aws4_request",
+        "X-Amz-Credential": f"{access_key}/{amz_date[:8]}/{region}/s3/aws4_request",
         "X-Amz-Date": amz_date,
         "X-Amz-Expires": str(expires_s),
         "X-Amz-SignedHeaders": "host",
-    }
-    query = "&".join(f"{_uri_encode(k, keep_slash=False)}={_uri_encode(v, keep_slash=False)}"
-                     for k, v in sorted(params.items()))
+    })
     canonical = "\n".join(["GET", encoded_path, query, f"host:{host}", "", "host", "UNSIGNED-PAYLOAD"])
-    to_sign = "\n".join([_ALGORITHM, amz_date, f"{date}/{region}/s3/aws4_request",
-                         hashlib.sha256(canonical.encode()).hexdigest()])
-    signature = hmac.new(_signing_key(secret_key, date, region), to_sign.encode(),
-                         hashlib.sha256).hexdigest()
+    signature = _sign(canonical, region=region, secret_key=secret_key, amz_date=amz_date)
     return f"{query}&X-Amz-Signature={signature}"
+
+
+def _header_signature(*, method: str, host: str, encoded_path: str, query: Mapping[str, str],
+                      region: str, secret_key: str, amz_date: str, payload_sha256: str) -> str:
+    canonical = "\n".join([method, encoded_path, _canonical_query(query), f"host:{host}",
+                           f"x-amz-content-sha256:{payload_sha256}", f"x-amz-date:{amz_date}", "",
+                           _HEADER_SIGNED, payload_sha256])
+    return _sign(canonical, region=region, secret_key=secret_key, amz_date=amz_date)
 
 
 def _host(endpoint: str) -> str:
@@ -268,3 +297,67 @@ class S3Storage:
             return False
         raise StorageError(f"fetch {key}: HTTP {failure}" if isinstance(failure, int)
                            else f"fetch {key}: {failure}")
+
+    def list_keys(self, prefix: str) -> list[str]:
+        keys: list[str] = []
+        query = {"list-type": "2", "prefix": prefix}
+        while True:
+            body = self._send("GET", self._encoded_bucket_path, query, f"list {prefix}")
+            if body is None:
+                raise StorageError(f"list {prefix}: HTTP 404")
+            try:
+                root = ET.fromstring(body)
+            except ET.ParseError:
+                root = None
+            if root is None:
+                raise StorageError(f"list {prefix}: bad response")
+            keys += [node.text or "" for node in root.iterfind(f"{_S3_NS}Contents/{_S3_NS}Key")]
+            token = root.findtext(f"{_S3_NS}NextContinuationToken")
+            if root.findtext(f"{_S3_NS}IsTruncated") != "true" or not token:
+                return keys
+            query = {**query, "continuation-token": token}
+
+    def delete_prefix(self, prefix: str) -> int:
+        _check_key(prefix)
+        if not prefix.endswith("/"):
+            raise ValueError("prefix must end with /")
+        deleted = 0
+        for key in self.list_keys(prefix):
+            path = f"{self._encoded_bucket_path}/{_uri_encode(key, keep_slash=True)}"
+            if self._send("DELETE", path, {}, f"delete {key}") is not None:
+                deleted += 1
+        return deleted
+
+    def _send(self, method: str, path: str, query: Mapping[str, str], what: str) -> bytes | None:
+        amz_date = self._now().astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        signature = _header_signature(
+            method=method, host=self._host,
+            encoded_path=_uri_encode(unquote_to_bytes(path), keep_slash=True), query=query,
+            region=self.region, secret_key=self._secret_key, amz_date=amz_date,
+            payload_sha256=_EMPTY_SHA256)
+        credential = f"{self._access_key_id}/{amz_date[:8]}/{self.region}/s3/aws4_request"
+        headers = {
+            "Host": self._host,
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": _EMPTY_SHA256,
+            "Authorization": (f"{_ALGORITHM} Credential={credential}, SignedHeaders={_HEADER_SIGNED}, "
+                              f"Signature={signature}"),
+        }
+        url = f"{self._origin}{path}" + (f"?{_canonical_query(query)}" if query else "")
+        body = b""
+        failure: int | str | None = None
+        try:
+            with self._opener(urllib.request.Request(url, method=method, headers=headers),
+                              timeout=_FETCH_TIMEOUT) as response:
+                body = response.read(_LIST_CAP)
+        except HTTPError as err:
+            failure = err.code
+            err.close()
+        except (OSError, HTTPException):
+            failure = "failed"
+        # Raised outside the handlers: a chained HTTPError would carry the URL.
+        if failure == 404:
+            return None
+        if failure is not None:
+            raise StorageError(f"{what}: HTTP {failure}" if isinstance(failure, int) else f"{what}: {failure}")
+        return body
