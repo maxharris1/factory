@@ -31,6 +31,11 @@
 .re-pct:disabled,.re-form button:disabled{color:var(--muted);border-color:var(--line)}
 .re-sum{font-variant-numeric:tabular-nums}
 .re-sum.warn{color:var(--warn)}
-.re-form{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 0}
+.re-form{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0 0}
 .re-form button{padding:0 12px;cursor:pointer}
+.re-confirm{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;font:12px/1.5 var(--mono);color:var(--warn)}
+.re-confirm button[data-op=confirm-reset]{border-color:var(--warn);color:var(--warn)}
+.re-out{font:12px/1.5 var(--mono);color:var(--muted)}
+.re-out.ok{color:var(--ok)}
+.re-out.bad{color:var(--bad)}
 #routing-editor :is(input,select,button):focus-visible{outline:2px solid var(--brand);outline-offset:2px}

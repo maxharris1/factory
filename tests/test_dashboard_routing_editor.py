@@ -1269,6 +1269,10 @@ READ_ACTION = (
     "      if (!node) throw new Error('nothing to read: ' + JSON.stringify(arg));\n"
     "      steps.push({read: {value: node.value, checked: node.checked, disabled: node.disabled,\n"
     "        text: node.textContent, cls: node.className, connected: node.isConnected}});\n"
+    "    } else if (kind === 'exists') {\n"
+    "      steps.push({exists: !!pick(arg)});\n"
+    "    } else if (kind === 'settle') {\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
     "    } else if (kind === 'fetched') {\n"
     "      steps.push({fetched: fetched.slice()});\n"
     "    } else if (kind === 'page') {\n"
@@ -1281,9 +1285,14 @@ KEPT = re.compile(
 SAVE = {"attr": {"data-op": "save"}}
 READ_ONLY_NOTE = '<p class="re-readonly">read-only: sign-in is not available here</p>'
 DISCARD = {"attr": {"data-op": "discard"}}
+RESET = {"attr": {"data-op": "reset"}}
+CONFIRM_RESET = {"attr": {"data-op": "confirm-reset"}}
+CANCEL_RESET = {"attr": {"data-op": "cancel-reset"}}
+CONFIRM_BOX = {"cls": "re-confirm"}
+OUT = {"cls": "re-out"}
 
 
-def _editor_harness(session: dict | None) -> str:
+def _editor_harness(session: dict | None, replies: list[dict] | None = None) -> str:
     harness = _grab_harness()
     for needle in (FETCH, STATUS_FETCH, ACT_KEY, SCOPED_PICK[0]):
         assert needle in harness
@@ -1291,14 +1300,51 @@ def _editor_harness(session: dict | None) -> str:
         "  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
         f"    Promise.resolve({json.dumps(session)})}});\n"
     )
-    return (harness.replace(FETCH, "const fetched = [];\n" + FETCH + "  fetched.push(url);\n")
+    stub += (
+        "  if (url === '/api/settings') {\n"
+        "    const post = {url, method: opts.method, csrf: opts.headers && opts.headers['X-Factory-CSRF'],\n"
+        "      body: opts.body === undefined ? null : JSON.parse(opts.body)};\n"
+        "    steps.push({post});\n"
+        "    const reply = replies.length ? replies.shift() : {status: 500, body: {error: 'unexpected'}};\n"
+        "    if (reply.network) return Promise.reject(new Error('offline'));\n"
+        "    return Promise.resolve({ok: reply.status >= 200 && reply.status < 300, status: reply.status,\n"
+        "      json: () => Promise.resolve(reply.body)});\n"
+        "  }\n"
+    )
+    init = f"const fetched = [];\nconst replies = {json.dumps(list(replies or []))};\n"
+    return (harness.replace(FETCH, init + FETCH + "  fetched.push(url);\n")
             .replace(STATUS_FETCH, stub + STATUS_FETCH)
             .replace(ACT_KEY, SET_ACTION + READ_ACTION + ACT_KEY).replace(*SCOPED_PICK))
 
 
-def _drive(tmp_path, snapshot, actions=(), *, session=SIGNED_IN, ids=("routing-editor",)) -> dict:
-    return run_harness(tmp_path / "run", _editor_harness(session), page_script(snapshot.get("statechart")), snapshot,
-                       "health", list(ids), list(actions))
+def _drive(tmp_path, snapshot, actions=(), *, session=SIGNED_IN, ids=("routing-editor",), replies=()) -> dict:
+    return run_harness(tmp_path / "run", _editor_harness(session, replies), page_script(snapshot.get("statechart")),
+                       snapshot, "health", list(ids), list(actions))
+
+
+def _posts(out) -> list[dict]:
+    return [step["post"] for step in out["steps"] if "post" in step]
+
+
+def _exists(out) -> list[bool]:
+    return [step["exists"] for step in out["steps"] if "exists" in step]
+
+
+def _result_row(request_id, *, op="save", result="applied", new="v2", previous="v1", error=None, target="routing"):
+    return {
+        "id": request_id, "actor": "maxharris1", "requested_at": "2027-01-15T07:59:00Z",
+        "applied_at": "2027-01-15T08:00:00Z", "device": None, "field": op,
+        "previous": previous, "new": new, "result": result, "error": error,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": target, "account": None,
+    }
+
+
+def _with_results(snapshot, *rows, at=None):
+    copied = json.loads(json.dumps(snapshot))
+    copied["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5 if at is None else at
+    copied["settings"] = {"results": list(rows)}
+    return copied
 
 
 def _ctl(harness, role, what="percent"):
@@ -1338,11 +1384,15 @@ def _pages(out) -> list[list[str]]:
 @pytest.mark.parametrize("session", [None, {"signed_in": False}], ids=["no-sign-in", "signed-out"])
 def test_signed_out_the_panel_is_the_server_render_and_the_read_only_note_sits_before_it(tmp_path, session, case):
     snapshot = CASES[case](tmp_path / "db")
-    actions = [["page", None], ["poll", snapshot], ["page", None]]
+    later = _with_results(snapshot, _result_row("req-1"))
+    actions = [["page", None], ["poll", later], ["page", None], ["fetched", None]]
     out = _drive(tmp_path, snapshot, actions, session=session, ids=("settings", "routing-editor"))
     html = out["html"]["routing-editor"]
-    assert html == _panel(tmp_path, snapshot, "server")
+    assert html == _panel(tmp_path, later, "server")
     assert not re.search(r"<(input|select|button)\b", html)
+    assert _posts(out) == []
+    fetched = next(step["fetched"] for step in out["steps"] if "fetched" in step)
+    assert "/api/settings" not in fetched
     for page in _pages(out):
         assert page == ["#settings", READ_ONLY_NOTE, "#routing-editor"]
 
@@ -1493,16 +1543,380 @@ def test_an_edited_form_is_kept_when_live_changes(tmp_path):
     assert (restored["value"], codex_live["value"], save["disabled"]) == ("50", "25", True)
 
 
+def test_error_words_are_non_empty_plain_strings():
+    expected = {
+        "not-approver", "no-routing-config", "no-orch-db", "routing-db", "no-session", "csrf", "origin",
+        "busy", "not-found", "not-in-snapshot", "spool", "bad-op", "bad-keys", "bad-value", "network",
+    }
+    assert set(routing_editor.REASONS) == {*CODES, "changed"}
+    assert expected <= set(routing_editor.ERRORS)
+    for code, words in routing_editor.ERRORS.items():
+        assert isinstance(words, str) and words and words != code
+
+
 @needs_node
-def test_editing_and_clicking_save_and_discard_posts_nothing(tmp_path):
-    out = _drive(tmp_path, _saved(tmp_path / "db"), [
-        _set(_ctl("cursor", "build", "on"), checked=True), _set(_ctl("cursor", "build"), value="10"),
-        _set(_ctl("claude", "build"), value="40"), _set(_diff("claude"), value="easy"),
-        ["read", SAVE], ["click", SAVE], ["click", DISCARD], ["fetched", None],
-    ])
-    assert _reads(out)[0]["disabled"] is False
-    fetched = next(step["fetched"] for step in out["steps"] if "fetched" in step)
-    assert "/api/session" in fetched and set(fetched) == {"/api/session", "status.json"}
+def test_save_posts_the_override_and_shows_queued(tmp_path):
+    out = _drive(
+        tmp_path,
+        _saved(tmp_path / "db"),
+        [
+            _set(_ctl("cursor", "build", "on"), checked=True),
+            _set(_ctl("cursor", "build"), value="10"),
+            _set(_ctl("claude", "build"), value="40"),
+            _set(_ctl("gemini", "review", "on"), checked=False),
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["click", SAVE],
+            ["settle", None],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-save-1"}}],
+    )
+    posts = _posts(out)
+    assert len(posts) == 1
+    post = posts[0]
+    assert (post["url"], post["method"], post["csrf"]) == ("/api/settings", "POST", SIGNED_IN["csrf"])
+    assert set(post["body"]) == {"target", "op", "expect", "value"}
+    assert post["body"] == {
+        "target": "routing",
+        "op": "save",
+        "expect": 1,
+        "value": {
+            "claude": {"difficulty": "easy", "build": 40, "review": 50},
+            "codex": {"difficulty": "any", "build": 25, "review": 50},
+            "cursor": {"difficulty": "any", "build": 10},
+            "gemini": {"difficulty": "easy", "build": 25},
+        },
+    }
+    status_out, save, discard, reset = _reads(out)
+    assert (status_out["cls"], status_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert save["disabled"] and discard["disabled"] and reset["disabled"]
+
+
+@needs_node
+def test_save_from_tracked_defaults_posts_expect_none(tmp_path):
+    out = _drive(
+        tmp_path,
+        _defaults(tmp_path / "db"),
+        [
+            _set(_ctl("claude", "build"), value="50"),
+            _set(_ctl("codex", "build"), value="25"),
+            _set(_ctl("cursor", "build", "on"), checked=False),
+            _set(_ctl("claude", "review"), value="50"),
+            _set(_ctl("codex", "review"), value="25"),
+            _set(_ctl("cursor", "review", "on"), checked=False),
+            ["click", SAVE],
+            ["settle", None],
+            ["read", OUT],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-first"}}],
+    )
+    (post,) = _posts(out)
+    assert set(post["body"]) == {"target", "op", "expect", "value"}
+    assert post["body"]["expect"] is None
+    assert post["body"]["op"] == "save"
+    assert post["body"]["target"] == "routing"
+    status_out = _reads(out)[0]
+    assert (status_out["cls"], status_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        ({"status": 409, "body": {"error": "changed"}}, "changed"),
+        ({"status": 403, "body": {"error": "not-approver"}}, "not-approver"),
+        ({"status": 429, "body": {"error": "busy"}}, "busy"),
+        ({"status": 400, "body": {"error": "bad-value"}}, "bad-value"),
+        ({"status": 500, "body": {"error": "spool"}}, "spool"),
+        ({"network": True}, "network"),
+        ({"status": 502, "body": {"error": "toString"}}, "toString"),
+    ],
+    ids=["409-changed", "403-not-approver", "429-busy", "400-bad-value", "500-spool", "network", "unknown-proto-key"],
+)
+def test_save_shows_an_error_for_non_202_answers(tmp_path, reply, code):
+    words = {**routing_editor.ERRORS, **routing_editor.REASONS}.get(code, code)
+    out = _drive(
+        tmp_path,
+        _saved(tmp_path / "db"),
+        [
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", SAVE],
+            ["read", DISCARD],
+        ],
+        replies=[reply],
+    )
+    status_out, diff, save, discard = _reads(out)
+    assert (status_out["cls"], status_out["text"]) == ("re-out bad", f"error: {words}")
+    assert diff["value"] == "easy"
+    assert save["disabled"] is False and discard["disabled"] is False
+
+
+@needs_node
+def test_reset_is_disabled_on_tracked_defaults(tmp_path):
+    out = _drive(
+        tmp_path,
+        _defaults(tmp_path / "db"),
+        [["read", RESET], ["click", RESET], ["exists", CONFIRM_BOX]],
+    )
+    assert _reads(out)[0]["disabled"] is True
+    assert _exists(out) == [False]
+    assert _posts(out) == []
+
+
+@needs_node
+def test_reset_declined_posts_nothing(tmp_path):
+    out = _drive(
+        tmp_path,
+        _saved(tmp_path / "db"),
+        [
+            ["exists", CONFIRM_BOX],
+            ["click", RESET],
+            ["exists", CONFIRM_BOX],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["read", CONFIRM_RESET],
+            ["read", CANCEL_RESET],
+            ["click", CANCEL_RESET],
+            ["exists", CONFIRM_BOX],
+            ["read", RESET],
+            ["click", RESET],
+            ["exists", CONFIRM_BOX],
+            _set(_diff("claude"), value="any"),
+            ["exists", CONFIRM_BOX],
+        ],
+    )
+    assert _exists(out) == [False, True, False, True, False]
+    save, discard, reset_while, yes, no, reset_after = _reads(out)
+    assert save["disabled"] and discard["disabled"] and reset_while["disabled"]
+    assert yes["disabled"] is False and no["disabled"] is False
+    assert reset_after["disabled"] is False
+    assert _posts(out) == []
+
+
+@needs_node
+def test_reset_confirmed_posts_and_shows_tracked_defaults(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    assert _reset(db, yml, "req-reset-1", expect=saved.row).result == "applied"
+    after_reset = _with_results(
+        _snapshot(db, log, yml, at=POLLED_AT + 10),
+        _result_row("req-reset-1", op="reset", result="applied", previous="v1", new="defaults"),
+        at=POLLED_AT + 10,
+    )
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_diff("claude"), value="easy"),
+            ["click", RESET],
+            ["click", CONFIRM_RESET],
+            ["settle", None],
+            ["exists", CONFIRM_BOX],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["poll", after_reset],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build")],
+            ["read", _ctl("gemini", "build")],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-reset-1"}}],
+    )
+    (post,) = _posts(out)
+    assert (post["url"], post["method"], post["csrf"]) == ("/api/settings", "POST", SIGNED_IN["csrf"])
+    assert set(post["body"]) == {"target", "op", "expect"}
+    assert post["body"] == {"target": "routing", "op": "reset", "expect": saved.row}
+    assert _exists(out) == [False]
+    queued, q_save, q_discard, q_reset, settled, claude_diff, claude_pct, gemini_pct, a_save, a_discard, a_reset = _reads(out)
+    assert (queued["cls"], queued["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert q_save["disabled"] and q_discard["disabled"] and q_reset["disabled"]
+    assert (settled["cls"], settled["text"]) == ("re-out ok", "applied: tracked defaults")
+    assert (claude_diff["value"], claude_pct["value"], gemini_pct["value"]) == ("any", "", "25")
+    assert a_save["disabled"] and a_discard["disabled"] and a_reset["disabled"]
+
+
+@needs_node
+def test_applied_result_shows_new_version_and_clears_draft(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first_outcome = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    updated = {**OVERRIDE, "claude": {"difficulty": "easy", "build": 40, "review": 50},
+               "codex": {"difficulty": "any", "build": 35, "review": 50}}
+    second_outcome = _save(db, yml, "req-save-2", updated, expect=first_outcome.row)
+    assert second_outcome.result == "applied"
+    after = _with_results(
+        _snapshot(db, log, yml, at=POLLED_AT + 10),
+        _result_row("req-save-2", op="save", result="applied", previous="v1", new=f"v{second_outcome.row}"),
+        at=POLLED_AT + 10,
+    )
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_ctl("claude", "build"), value="40"),
+            _set(_ctl("codex", "build"), value="35"),
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", after],
+            ["read", OUT],
+            ["read", _ctl("claude", "build")],
+            ["read", _ctl("codex", "build")],
+            ["read", _diff("claude")],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-save-2"}}],
+    )
+    settled, claude_pct, codex_pct, claude_diff, save, discard, reset = _reads(out)
+    assert (settled["cls"], settled["text"]) == ("re-out ok", f"applied: saved version {second_outcome.row}")
+    assert (claude_pct["value"], codex_pct["value"], claude_diff["value"]) == ("40", "35", "easy")
+    assert save["disabled"] is True and discard["disabled"] is True and reset["disabled"] is False
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("result", "error", "target", "expected_words"),
+    [
+        ("refused", "no-cross-family-reviewer", "routing",
+         "a builder would have no reviewer from another model family"),
+        ("refused", "no-routing-config", None, None),
+        ("failed", "routing-db", "routing", None),
+    ],
+    ids=["refused-cross-family", "refused-spool-target-null", "failed-routing-db"],
+)
+def test_refused_result_shows_plain_reason_and_keeps_draft(tmp_path, result, error, target, expected_words):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first_outcome = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    other = _save(db, yml, "req-other", FLAT, expect=first_outcome.row)
+    assert other.result == "applied"
+    after = _with_results(
+        _snapshot(db, log, yml, at=POLLED_AT + 10),
+        _result_row("req-refused", op="save", result=result, previous="v1", new=None, error=error, target=target),
+        at=POLLED_AT + 10,
+    )
+    words = expected_words if expected_words is not None else routing_editor.ERRORS[error]
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_ctl("claude", "build"), value="40"),
+            _set(_ctl("codex", "build"), value="35"),
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", after],
+            ["read", OUT],
+            ["read", _ctl("claude", "build")],
+            ["read", _ctl("codex", "build")],
+            ["read", _diff("claude")],
+            ["read", SAVE],
+            ["read", DISCARD],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-refused"}}],
+    )
+    settled, claude_pct, codex_pct, claude_diff, save, discard = _reads(out)
+    assert (settled["cls"], settled["text"]) == ("re-out bad", f"{result}: {words}")
+    assert (claude_pct["value"], codex_pct["value"], claude_diff["value"]) == ("40", "35", "easy")
+    assert save["disabled"] is False and discard["disabled"] is False
+
+
+@needs_node
+def test_unrelated_results_keep_queued_state(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    first_outcome = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    middle = _with_results(
+        first,
+        _result_row("req-other", op="save", result="applied", previous="v1", new="v2"),
+        _result_row("req-mine", op="save", result="pending", previous="v1", new=None),
+        at=POLLED_AT + 5,
+    )
+    updated = {**OVERRIDE, "claude": {"difficulty": "easy", "build": 50, "review": 50}}
+    second_outcome = _save(db, yml, "req-mine", updated, expect=first_outcome.row)
+    final = _with_results(
+        _snapshot(db, log, yml, at=POLLED_AT + 10),
+        _result_row("req-other", op="save", result="applied", previous="v1", new="v2"),
+        _result_row("req-mine", op="save", result="applied", previous="v1", new=f"v{second_outcome.row}"),
+        at=POLLED_AT + 10,
+    )
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", middle],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["poll", final],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-mine"}}],
+    )
+    mid_out, mid_save, mid_discard, mid_reset, fin_out, fin_save, fin_reset = _reads(out)
+    assert (mid_out["cls"], mid_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert mid_save["disabled"] and mid_discard["disabled"] and mid_reset["disabled"]
+    assert (fin_out["cls"], fin_out["text"]) == ("re-out ok", f"applied: saved version {second_outcome.row}")
+    assert fin_save["disabled"] is True and fin_reset["disabled"] is False
+
+
+@needs_node
+def test_no_secret_or_csrf_token_reaches_the_panel_or_posted_bodies(tmp_path):
+    session = {"signed_in": True, "login": "maxharris1", "csrf": TOKEN}
+    first = _saved(tmp_path / "db")
+    after_save = _with_results(first, _result_row("req-s", op="save", result="applied", previous="v1", new="v2"))
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", after_save],
+            ["click", RESET],
+            ["click", CONFIRM_RESET],
+            ["settle", None],
+        ],
+        session=session,
+        replies=[
+            {"status": 202, "body": {"id": "req-s"}},
+            {"status": 202, "body": {"id": "req-r"}},
+        ],
+    )
+    save_post, reset_post = _posts(out)
+    assert set(save_post["body"]) == {"target", "op", "expect", "value"}
+    assert set(reset_post["body"]) == {"target", "op", "expect"}
+    assert save_post["csrf"] == TOKEN and reset_post["csrf"] == TOKEN
+    for leaked in (out["html"]["routing-editor"], json.dumps(save_post["body"]), json.dumps(reset_post["body"])):
+        assert TOKEN not in leaked and TOKEN[4:] not in leaked
 
 
 @needs_node
