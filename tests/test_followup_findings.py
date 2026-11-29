@@ -448,7 +448,7 @@ def two_rounds(tmp_path: Path, actions: FollowupActions):
     dispatcher.process(verdict_ticket("REVISE", 4, (FOLLOWUP_A,)))
     later = verdict_ticket("REVISE", 5, (FOLLOWUP_C,), verdict_id=LATER_ID)
     with queue.connect() as connection:
-        dispatcher._record_followups(connection, later, later.comments[0], 5)
+        dispatcher.followups.record(connection, later, later.comments[0], 5)
         connection.commit()
     return dispatcher, queue, later
 
@@ -599,7 +599,7 @@ def test_a_pending_row_from_before_the_park_files_an_unlabelled_issue(
     dispatcher, queue = at_round(tmp_path, actions, 4)
     approve = verdict_ticket("APPROVE", 4, (FOLLOWUP_A,))
     with queue.connect() as connection:
-        dispatcher._record_followups(connection, approve, approve.comments[0], 4)
+        dispatcher.followups.record(connection, approve, approve.comments[0], 4)
         connection.execute(
             "UPDATE followup_filings SET labels = ?",
             (json.dumps(["factory:ready", "urgent"]),),
