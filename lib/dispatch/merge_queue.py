@@ -392,6 +392,11 @@ class MergeQueueMixin:
             polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
             if polled is not None and _failed_update_may_settle(row, polled):
                 self._settle_failed_update_head(polled)
+            if polled is not None and row["queue_hold_head"] is not None:
+                try:
+                    self._sync_queue_hold(polled, row, polled.current_head, None)
+                except Exception as exc:
+                    self._record_queue_error(row, exc)
         queues: dict[str, list[sqlite3.Row]] = {}
         for row in self._merge_queue_members():
             if str(row["repo"]) not in self._merged_repos:
@@ -464,13 +469,10 @@ class MergeQueueMixin:
         head = ticket.current_head
         wait, held = self._queue_head_wait(ticket, row, head)
         if wait is not None:
-            if held is not None and held.unread is None and head is not None:
-                self._record_queue_hold(ticket, row, head, held)
-                self._log_queue_wait(ticket, head, wait)
-                return "held"
-            if held is None and row["queue_hold_head"] is not None and head != row["queue_hold_head"]:
-                self._clear_queue_hold(ticket)
+            self._sync_queue_hold(ticket, row, head, held)
             self._log_queue_wait(ticket, head, wait)
+            if held is not None and held.unread is None:
+                return "held"
             return "update-or-ci" if _waits_on_update_or_ci(ticket) else None
         if row["queue_hold_head"] is not None:
             self._clear_queue_hold(ticket)
@@ -664,14 +666,7 @@ class MergeQueueMixin:
                     continue
                 wait, held = self._queue_head_wait(ticket, row, current)
                 if wait is not None:
-                    if head_held and held is not None and held.unread is None:
-                        self._record_queue_hold(ticket, row, current, held)
-                    elif (
-                        held is None
-                        and row["queue_hold_head"] is not None
-                        and current != row["queue_hold_head"]
-                    ):
-                        self._clear_queue_hold(ticket)
+                    self._sync_queue_hold(ticket, row, current, held)
                     continue
                 if row["queue_hold_head"] is not None:
                     self._clear_queue_hold(ticket)
@@ -757,23 +752,38 @@ class MergeQueueMixin:
         primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
         return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=())
 
+    def _sync_queue_hold(
+        self,
+        ticket: TrackedTicket,
+        row: sqlite3.Row,
+        head: str | None,
+        held: HoldDecision | None,
+    ) -> None:
+        if held is None:
+            if row["queue_hold_head"] is None or head is None:
+                return
+            held = self._held(ticket, head)
+            if held is None:
+                self._clear_queue_hold(ticket)
+                return
+        if held.unread is None and head is not None:
+            self._record_queue_hold(ticket, row, head, held)
+
     def _queue_hold_wake_key(
         self,
         ticket: TrackedTicket,
         head: str,
         hold: HoldConfig,
         decision: HoldDecision,
-    ) -> str | None:
-        if "label" not in decision.reasons:
-            return None
+    ) -> str:
         wanted = hold.label.casefold()
         labeled = [
             event
             for event in (ticket.label_events or ())
             if event.action == "labeled" and event.label.casefold() == wanted
         ]
-        if not labeled:
-            return None
+        if "label" not in decision.reasons or not labeled:
+            return self._existing_hold_wake_key(ticket, head)
         latest = max(
             labeled,
             key=lambda event: (
@@ -783,6 +793,24 @@ class MergeQueueMixin:
             ),
         )
         return f"{head}:label:{latest.id}"
+
+    def _existing_hold_wake_key(self, ticket: TrackedTicket, head: str) -> str:
+        prefix = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:awaiting-ok:"
+        exact = prefix + head
+        labeled = exact + ":label:"
+        with self._connect() as connection:
+            found = connection.execute(
+                """
+                SELECT dedupe_key FROM jobs
+                WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?
+                UNION ALL
+                SELECT dedupe_key FROM skipped_wakes
+                WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?
+                LIMIT 1
+                """,
+                (exact, len(labeled), labeled) * 2,
+            ).fetchone()
+        return head if found is None else str(found[0])[len(prefix):]
 
     def _record_queue_hold(
         self,

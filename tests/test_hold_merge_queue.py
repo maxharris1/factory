@@ -4,6 +4,8 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from lib.dashboard import collect_snapshot
 from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dispatcher import LabelEvent, TrackedTicket
@@ -350,3 +352,113 @@ def test_behind_held_pr_also_wakes_while_third_pr_merges_past_both(
     assert board.state("1")["queue_hold_head"] == sha(1)
     assert board.state("2")["queue_hold_head"] == sha(2)
     assert sorted(wake["head"] for wake in board.wakes("awaiting-ok")) == sorted([sha(1), sha(2)])
+
+
+def test_a_readable_hold_behind_a_head_waiting_on_ci_is_recorded_and_wakes(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, ship="merge", hold=HoldConfig(approver=APPROVER))
+    pr1, pr2, pr3 = (board.open(n, sha(int(n))) for n in ("1", "2", "3"))
+    for pr in (pr1, pr2, pr3):
+        board.build_and_approve(pr, mergeable=None)
+    for pr in (pr1, pr2, pr3):
+        pr.mergeable, pr.mergeable_state = True, "clean"
+    pr1.ci[pr1.head] = "pending"
+    pr2.labels = ("factory:hold",)
+    pr2.label_events = (relabel(board, "e1"),)
+
+    board.poll()
+
+    assert board.actions.merges == [(True, sha(3))]
+    assert board.state("2")["queue_hold_head"] == sha(2)
+    assert [wake["head"] for wake in board.wakes("awaiting-ok")] == [sha(2)]
+    with board.queue.connect() as connection:
+        hold_row = connection.execute(
+            "SELECT head FROM ship_holds WHERE ticket_id = '2'"
+        ).fetchone()
+    assert hold_row["head"] == sha(2)
+
+    pr2.labels = ()
+    pr2.label_events += (unlabel(board, "e2", APPROVER),)
+    pr2.ci[pr2.head] = "failure"
+    board.poll()
+
+    assert board.state("2")["queue_hold_head"] is None
+    assert board.actions.merges == [(True, sha(3))]
+
+
+@pytest.mark.parametrize("release", ["approver-unlabels", "approver-oks"])
+def test_releasing_a_queue_hold_clears_its_marker_while_ci_still_blocks(
+    tmp_path: Path, release: str
+) -> None:
+    board = Board(tmp_path, ship="merge", hold=HoldConfig(approver=APPROVER))
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr, mergeable=None)
+    pr.mergeable, pr.mergeable_state = True, "clean"
+    pr.labels = ("factory:hold",)
+    pr.label_events = (relabel(board, "e1"),)
+    board.poll()
+    assert board.state("42")["queue_hold_head"] == sha(1)
+
+    if release == "approver-unlabels":
+        pr.labels = ()
+        pr.label_events += (unlabel(board, "e2", APPROVER),)
+        pr.ci[pr.head] = "failure"
+    else:
+        pr.ci[pr.head] = "pending"
+        board.post(pr, "ok-1", OK.format(head=pr.head), APPROVER)
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("42")["queue_hold_head"] is None
+    log_path = tmp_path / "events.jsonl"
+    log_path.write_text("", encoding="utf-8")
+    snap = collect_snapshot(tmp_path / "d.db", log_path, now=board.now[0])
+    row = next(row for row in snap["tickets"] if row["ticket_id"] == "42")
+    assert "ok" not in row["actions"]
+    assert row.get("waiting_on") != APPROVER
+    assert (row.get("wait") or {}).get("why") != "awaiting-ok"
+
+
+def test_removing_the_label_from_a_path_held_head_does_not_wake_again(
+    tmp_path: Path,
+) -> None:
+    board = Board(
+        tmp_path,
+        ship="handoff",
+        finish_line="merge",
+        hold=HoldConfig(approver=APPROVER, paths=(".github/**",)),
+    )
+    board.factory = replace(board.factory, rule_engine="on")
+    board.dispatcher.moved_head = lambda repo, base, ok_head, head: MovedHead(
+        parents=(ok_head, sha(99)),
+        second_parent_on_base=True,
+        remerge_empty=True,
+        paths=frozenset({".github/workflows/ci.yml"}),
+        scan=ScanResult("clean", ()),
+    )
+    pr = board.open("1", sha(1))
+    pr.changed_files = (".github/workflows/ci.yml",)
+    board.build_and_approve(pr, mergeable=None)
+    board.post(pr, "ok-1", OK.format(head=sha(1)), APPROVER)
+    board.poll()
+    pr.conflict()
+    board.poll()
+    board.finish("claude")
+    pr.push(sha(2))
+    board.ready(pr, sha(2))
+    pr.labels = ("factory:hold",)
+    pr.label_events = (relabel(board, "e1"),)
+    board.poll()
+    held = [wake for wake in board.wakes("awaiting-ok") if wake["head"] == sha(2)]
+    assert [wake["reasons"] for wake in held] == [["label", "paths"]]
+
+    pr.labels = ()
+    pr.label_events += (unlabel(board, "e2", APPROVER),)
+    board.poll()
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("1")["queue_hold_head"] == sha(2)
+    held = [wake for wake in board.wakes("awaiting-ok") if wake["head"] == sha(2)]
+    assert len(held) == 1
