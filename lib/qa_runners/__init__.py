@@ -68,23 +68,41 @@ class Runner(Protocol):
         """Returns the runner's version; raises LaunchError when the runner cannot launch."""
 
 
-_REGISTRY: dict[str, Callable[[], Runner]] = {}
+_REGISTRY: dict[str, Callable[..., Runner]] = {}
+_ACCEPTS_ACCOUNT_STATES: set[str] = set()
 
 
-def register(name: str, factory: Callable[[], Runner]) -> None:
+def register(name: str, factory: Callable[..., Runner], *, accepts_account_states: bool = False) -> None:
     _REGISTRY[name] = factory
+    if accepts_account_states:
+        _ACCEPTS_ACCOUNT_STATES.add(name)
+    else:
+        _ACCEPTS_ACCOUNT_STATES.discard(name)
 
 
 def registered() -> tuple[str, ...]:
     return tuple(sorted(_REGISTRY))
 
 
-def create(name: str) -> Runner:
+def create(name: str, account_states: AccountStateReader | None = None) -> Runner:
     try:
-        return _REGISTRY[name]()
+        factory = _REGISTRY[name]
     except KeyError:
         raise KeyError(f"no QA runner named {name!r}") from None
+    if name in _ACCEPTS_ACCOUNT_STATES:
+        return factory(account_states=account_states)
+    return factory()
 
+
+from lib.qa_runners.pool import (  # noqa: E402, F401
+    AccountPool,
+    AccountState,
+    AccountStateReader,
+    AccountTarget,
+    EnvironmentMap,
+    parse_environment_map,
+    pooled_accounts,
+)
 
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: E402, F401
 from lib.qa_runners import local_docker as _local_docker  # noqa: E402, F401
