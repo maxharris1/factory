@@ -1138,6 +1138,23 @@ def test_a_builder_drift_leaving_only_zero_shares_draws_nobody_and_takes_the_lis
     assert routing["builder"] == "codex"
 
 
+def test_a_builder_drift_leaving_only_zero_shares_records_the_last_entrys_guard_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    reviews = {"build": 0, "review": 50}
+    _change(tmp_path, "save", None, _override(claude=reviews, codex=reviews, gemini={"build": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+    _HARD_SKIPS["usage-held"](dispatcher, queue, "codex")
+
+    routing = _new_ticket(dispatcher, queue, "43")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["share"], build["chance"], build["picked"]) == ("codex", 0.0, 0.0, False)
+    assert build["skipped_reason"] == "usage-held"
+    assert routing["builder"] == "claude"
+
+
 def test_a_builder_drift_leaving_no_build_entry_on_queues_the_ticket_stuck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

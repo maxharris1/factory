@@ -85,6 +85,22 @@ def test_the_decision_file_qualifies_the_build_rescaling() -> None:
     assert "the ticket is queued `stuck` with `no eligible candidate for role 'build'`" in drift
 
 
+def test_the_decision_file_says_a_draw_nobody_wins_records_the_last_entrys_skip_reason() -> None:
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    drift = _section(DECISION, "## When `config/routing.yml` changes under a saved override")
+    assert (
+        "A value past every range takes the list order, and `routing.sample` records the last entry as not "
+        "picked, with a `skipped_reason` only when a guard or the cross-family rule supplies one for that entry."
+        in draw
+    )
+    assert (
+        "`routing.sample` records the last remaining entry with its share and chance of 0, not picked, and with "
+        "a `skipped_reason` only when a guard supplies one for that entry, such as `usage-held`, even though the "
+        "ticket builds on another harness." in drift
+    )
+    assert "not picked and with no `skipped_reason`" not in DECISION
+
+
 def test_the_decision_file_says_a_review_share_is_capped_by_the_builds_outside_its_family() -> None:
     draw = _section(DECISION, "## How the draw works with several harnesses")
     assert "its long-run review share is at most the fraction of builds outside its family" in draw
