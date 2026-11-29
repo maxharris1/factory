@@ -19,10 +19,10 @@ issue #780 (recorded in PR #1664):
   (dropping ambient API/OAuth tokens and worker secrets) and never opens, reads,
   or lists files inside that directory. No brief text, upload link, or
   credential is logged or written to disk markers.
-- When machines.yml says the orch host's claude bot is another OS user, `ping`,
-  `describe`, `launch` and `stop` reach that bot's sign-in over the build jobs'
-  SSH path by piping one JSON request to the stdlib exec helper run under the
-  login shell. Lane and session markers stay on the orch host.
+- A runner built with a `remote` target (such as `remote_target_from_machines`)
+  sends `ping`, `describe`, `launch` and `stop` to that bot's sign-in over the
+  build jobs' SSH path by piping one JSON request to the stdlib exec helper run
+  under the login shell. The registered runner passes no target yet.
 """
 
 from __future__ import annotations
@@ -137,12 +137,6 @@ _URL_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.DOTALL)
 _REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
 
 _ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", re.DOTALL)
-_VIEW_URL = re.compile(r"^[ \t]*View:[ \t]*(https://\S+)", re.MULTILINE)
-_RESUME_ID = re.compile(
-    r"^[ \t]*Resume with:[ \t]*claude[ \t]+--teleport[ \t]+([A-Za-z0-9][A-Za-z0-9._-]{0,127})", re.MULTILINE
-)
-_SESSION_FROM_URL = re.compile(r"/code/(session_[A-Za-z0-9._-]+)")
-_MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
 
 _URL_IN_TEXT = re.compile(r"(?:https?|s3)://\S+", re.IGNORECASE)
@@ -608,33 +602,7 @@ def _default_run_pty(
 
 def parse_launch_output(output: str) -> tuple[Launched, str]:
     """Parse session ID, URL, and optional machine from `claude --cloud` output."""
-    plain = _strip_ansi(output).strip()
-    machine = "unknown"
-    if plain.startswith("{"):
-        try:
-            data = json.loads(plain)
-        except ValueError:
-            data = None
-        if isinstance(data, dict):
-            sid = data.get("session_id")
-            url = data.get("url")
-            raw_machine = data.get("machine")
-            if isinstance(raw_machine, str) and raw_machine.strip():
-                machine = raw_machine.strip()
-            if isinstance(sid, str) and isinstance(url, str):
-                return _validated_launched(sid, url), machine
-
-    view_match = _VIEW_URL.search(plain)
-    resume_match = _RESUME_ID.search(plain)
-    url = view_match.group(1).rstrip(".,;)") if view_match else None
-    agent_id = resume_match.group(1) if resume_match else None
-    if agent_id is None and url is not None:
-        from_url = _SESSION_FROM_URL.search(url)
-        if from_url:
-            agent_id = from_url.group(1)
-    machine_match = _MACHINE_LINE.search(plain)
-    if machine_match:
-        machine = machine_match.group(1)
+    agent_id, url, machine = _claude_cloud_exec.launch_fields(output)
     if not agent_id or not url:
         raise LaunchFailed("claude --cloud did not print a session id and view URL")
     return _validated_launched(agent_id, url), machine
@@ -645,7 +613,7 @@ def _validated_launched(agent_id: str, url: str) -> Launched:
         raise LaunchFailed(f"claude --cloud returned an unsafe session id: {agent_id!r}")
     if not url.startswith("https://") or any(ch.isspace() for ch in url):
         raise LaunchFailed("claude --cloud returned an invalid session URL")
-    from_url = _SESSION_FROM_URL.search(url)
+    from_url = _claude_cloud_exec._SESSION_FROM_URL.search(url)
     if from_url and from_url.group(1) != agent_id:
         raise LaunchFailed("claude --cloud session link and session id disagree")
     return Launched(agent_id=agent_id, url=url)
@@ -1304,8 +1272,9 @@ class ClaudeCloudRunner:
                 return
 
             saved_config = saved.get("config_dir")
-            under_launch_account = isinstance(saved_config, str) and bool(saved_config)
             helper = self._helper()
+            same_host = saved.get("host") == (helper.target.label if helper is not None else None)
+            under_launch_account = same_host and isinstance(saved_config, str) and bool(saved_config)
             if helper is None:
                 proc = self._local_stop(agent_id, saved, saved_config if under_launch_account else None)
             else:

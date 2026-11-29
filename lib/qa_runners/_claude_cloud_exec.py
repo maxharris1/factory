@@ -2,8 +2,8 @@
 
 Usable both as an imported module and as `python3 -I -c <source>` over SSH,
 reading one JSON request on stdin and writing one JSON response on stdout for
-`version`, `launch`, and `stop`. Never writes briefs, upload links, or session
-markers to disk, and never touches `CLAUDE_CONFIG_DIR` on the filesystem.
+`version`, `launch`, and `stop`. Never writes briefs or upload links to disk,
+and never touches `CLAUDE_CONFIG_DIR` on the filesystem.
 """
 
 from __future__ import annotations
@@ -68,6 +68,12 @@ _REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"
 _SSH_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git"})
 
 _ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", re.DOTALL)
+_VIEW_URL = re.compile(r"^[ \t]*View:[ \t]*(https://\S+)", re.MULTILINE)
+_RESUME_ID = re.compile(
+    r"^[ \t]*Resume with:[ \t]*claude[ \t]+--teleport[ \t]+([A-Za-z0-9][A-Za-z0-9._-]{0,127})", re.MULTILINE
+)
+_SESSION_FROM_URL = re.compile(r"/code/(session_[A-Za-z0-9._-]+)")
+_MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
 _URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", re.IGNORECASE)
 _LOCATION_IN_TEXT = re.compile(r"'[^'\n]*/[^'\n]*'|[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
@@ -234,6 +240,37 @@ class StopRequest:
 
 def _strip_ansi(text: str) -> str:
     return _ESCAPE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def launch_fields(output: str) -> tuple[str | None, str | None, str]:
+    plain = _strip_ansi(output).strip()
+    machine = "unknown"
+    if plain.startswith("{"):
+        try:
+            data = json.loads(plain)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            sid = data.get("session_id")
+            url = data.get("url")
+            raw_machine = data.get("machine")
+            if isinstance(raw_machine, str) and raw_machine.strip():
+                machine = raw_machine.strip()
+            if isinstance(sid, str) and isinstance(url, str):
+                return sid, url, machine
+
+    view_match = _VIEW_URL.search(plain)
+    resume_match = _RESUME_ID.search(plain)
+    view_url = view_match.group(1).rstrip(".,;)") if view_match else None
+    agent_id = resume_match.group(1) if resume_match else None
+    if agent_id is None and view_url is not None:
+        from_url = _SESSION_FROM_URL.search(view_url)
+        if from_url:
+            agent_id = from_url.group(1)
+    machine_match = _MACHINE_LINE.search(plain)
+    if machine_match:
+        machine = machine_match.group(1)
+    return agent_id, view_url, machine
 
 
 def _looks_like_trust_prompt(text: str) -> bool:
@@ -1129,8 +1166,68 @@ def _op_version(req: VersionRequest, environ: Mapping[str, str], _home: Path) ->
     return {"ok": True, "returncode": 0, "stdout": stdout, "stderr": stderr, "version": version}
 
 
+def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise _ExecError("os_error", f"cannot read launch receipt {path.name}: {exc}") from None
+    fields = ("lane_id", "session_id", "url", "machine", "checkout")
+    if not isinstance(data, dict) or data.get("lane_id") != lane_id:
+        return None
+    if not all(isinstance(data.get(key), str) for key in fields):
+        return None
+    return {key: data[key] for key in fields}
+
+
+def _write_launch_receipt(path: Path, receipt: Mapping[str, str]) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(tmp), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(dict(receipt), handle)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise _ExecError("os_error", f"cannot write launch receipt {path.name}: {exc}") from None
+
+
 def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> dict[str, object]:
     work_root = assert_safe_host_path(req.work_root, home=home)
+    stem = _lane_stem(req.lane_id)
+    receipt_path = assert_safe_host_path(work_root / "launches" / f"{stem}.json", home=home)
+    lane_lock = assert_safe_host_path(work_root / "launches" / f"{stem}.lock", home=home)
+    with _file_lock(lane_lock):
+        receipt = _read_launch_receipt(receipt_path, req.lane_id)
+        if receipt is not None:
+            output = json.dumps(
+                {"session_id": receipt["session_id"], "url": receipt["url"], "machine": receipt["machine"]}
+            )
+            return {"ok": True, "returncode": 0, "output": output, "checkout": receipt["checkout"]}
+        reply = _launch_session(req, environ, home, work_root)
+        session_id, view_url, machine = launch_fields(str(reply["output"]))
+        if session_id and view_url:
+            _write_launch_receipt(
+                receipt_path,
+                {
+                    "lane_id": req.lane_id,
+                    "session_id": session_id,
+                    "url": view_url,
+                    "machine": machine,
+                    "checkout": str(reply["checkout"]),
+                },
+            )
+        return reply
+
+
+def _launch_session(
+    req: LaunchRequest, environ: Mapping[str, str], home: Path, work_root: Path
+) -> dict[str, object]:
     cache_root = assert_safe_host_path(req.repo_cache, home=home)
     _assert_safe_source(req.remote_url, home=home)
     cli_env = build_claude_env(environ, req.config_dir)
