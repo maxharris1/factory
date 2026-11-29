@@ -14,8 +14,9 @@ SOURCE_WORDS = {"roles": "roles", "budget_overrides": "budget override", "inheri
 NOTE = ("The first eligible candidate in each list runs. A roles effort above the budget's ceiling is cut to it; "
         "a budget override runs as written. Each runs line is the model and effort a new job gets once the bot's "
         "waiter-<bot>.yml argv is applied; CLI default means the harness picks. A repository line is a project "
-        "whose factory.md routing replaces the list, as the poller last read it.")
-REPO_WORDS = {"factory-override": "factory.md routing.slots", "factory-fallback": "factory.md fallback"}
+        "whose factory.md routing slots, budget or builder change what its job runs, as the poller last read it.")
+REPO_WORDS = {"factory-override": "factory.md routing.slots", "factory-fallback": "factory.md fallback",
+              "routing.yml": "routing.yml"}
 UNROUTED = ("A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
             "waiter's own values: ")
 
@@ -61,13 +62,19 @@ def _pool(items: list[str]) -> str:
 
 
 def _plan_line(entry: dict) -> str:
+    repo = f"{entry['repo']} · " if "repo" in entry else ""
     if entry["builder"] is None:
-        return f"{entry['build']} falls back to factory.md's builder; its plan pick is not shown"
-    return f"{entry['build']} builds on {entry['builder']}, with no plan candidate on it: the build pick plans"
+        return f"{repo}{entry['build']} falls back to factory.md's builder; its plan pick is not shown"
+    return f"{repo}{entry['build']} builds on {entry['builder']}, with no plan candidate on it: the build pick plans"
+
+
+def _repo_source(entry: dict) -> str:
+    budget = f" at factory.md budget {entry['budget']}" if entry["budget"] else ""
+    return f"{entry['repo']} · {REPO_WORDS[entry['source']]}{budget}: "
 
 
 def _repo(entry: dict) -> str:
-    head = f"{_e(entry['repo'] + ' · ' + REPO_WORDS[entry['source']] + ': ')}{_head(entry)}"
+    head = f"{_e(_repo_source(entry))}{_head(entry)}"
     return f'<div class="rt-repo">{head}{_runs(entry["effective"], _flags(entry))}</div>'
 
 

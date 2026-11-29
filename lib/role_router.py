@@ -509,20 +509,40 @@ def _candidate(rank: int, cand: Candidate, effort: str | None) -> dict:
             "family": family_for(cand.harness, cand.model)[0], "effort": effort, "configured": cand.effort}
 
 
-def _repo_overrides(config: RoutingConfig, role: str, repos: Repos, waiters: Waiters) -> list[dict]:
-    """The repositories whose factory.md routing replaces `role`'s routing.yml pool, and what their job runs."""
+@dataclass(frozen=True)
+class RoutedPool:
+    efforts_run: tuple[tuple[Candidate, str | None], ...]
+    source: SlotSource
+    budget: str
+
+
+def _routed_pool(config: RoutingConfig, role: str, factory: RepoRouting | None) -> RoutedPool:
+    budget = _effective_budget(config, factory, None)
+    pool, source, clamp = _pool(role, config, factory, budget)
+    efforts_run = tuple((cand, _clamp_effort(cand.effort, budget) if clamp else cand.effort) for cand in pool)
+    return RoutedPool(efforts_run, source, budget)
+
+
+def _repo_entry(config: RoutingConfig, repo: str, routed: RoutedPool, rank: int, waiters: Waiters) -> dict:
+    cand, effort = routed.efforts_run[rank - 1]
+    routed_by = "routing.yml" if routed.source == "routing.yml" else FACTORY_MD
+    waiter = waiters.get(WAITER_BOTS[cand.harness])
+    return {"repo": repo, "source": routed.source,
+            "budget": routed.budget if routed.source == "routing.yml" and routed.budget != config.budget else None,
+            "harness": cand.harness, "model": cand.model, "effort": effort, "configured": cand.effort,
+            "effective": _effective(cand.harness, cand.model, effort, waiter, routed_by)}
+
+
+def _repo_lines(config: RoutingConfig, role: str, repos: Repos, waiters: Waiters) -> list[dict]:
+    central = _routed_pool(config, role, None).efforts_run
     found = []
     for repo, facts in repos.items():
         if facts.routing is None:
             continue
-        pool, source = slot_pool(role, routing=config, factory=facts)
-        if source == "routing.yml" or not pool:
+        routed = _routed_pool(config, role, facts)
+        if not routed.efforts_run or (routed.source == "routing.yml" and routed.efforts_run == central):
             continue
-        cand = pool[0]
-        waiter = waiters.get(WAITER_BOTS[cand.harness])
-        found.append({"repo": repo, "source": source, "harness": cand.harness, "model": cand.model,
-                      "effort": cand.effort, "configured": cand.effort,
-                      "effective": _effective(cand.harness, cand.model, cand.effort, waiter, FACTORY_MD)})
+        found.append(_repo_entry(config, repo, routed, 1, waiters))
     return found
 
 
@@ -546,7 +566,7 @@ def _role_row(config: RoutingConfig, role: str, waiters: Waiters, pinned: Mappin
             waiter = waiters.get(WAITER_BOTS[cand["harness"]])
             cand["effective"] = _effective(cand["harness"], cand["model"], cand["effort"], waiter)
         if role != "plan":
-            row["repos"] = _repo_overrides(config, role, repos, waiters)
+            row["repos"] = _repo_lines(config, role, repos, waiters)
     elif launch == ORCHESTRATOR_WAITER:
         row["runs"] = _own(pinned.get(ORCHESTRATOR_BOT), ORCHESTRATOR_WAITER)
     elif launch == FACTORY_MD:
@@ -554,17 +574,40 @@ def _role_row(config: RoutingConfig, role: str, waiters: Waiters, pinned: Mappin
     return row
 
 
-def _plan_on_builders(plan: dict, rows: Mapping[str, dict]) -> None:
+def _plan_picks(config: RoutingConfig, factory: RepoRouting | None) -> tuple[list[dict], RoutedPool]:
     """Which plan candidate each build kind's builder plans on: the first on its harness, else the build pick."""
+    plan = _routed_pool(config, "plan", factory)
     plans = []
     for role in BUILD_ROLES:
-        builds = rows[role]["candidates"]
-        builder = builds[0]["harness"] if builds else None
-        rank = next((cand["rank"] for cand in plan["candidates"] if cand["harness"] == builder), None)
+        builds = _routed_pool(config, role, factory).efforts_run
+        builder = builds[0][0].harness if builds else None
+        rank = next((rank for rank, (cand, _) in enumerate(plan.efforts_run, 1) if cand.harness == builder), None)
         plans.append({"build": role, "builder": builder, "rank": rank})
-    for cand in plan["candidates"]:
+    return plans, plan
+
+
+def _planned(plans: list[dict], plan: RoutedPool) -> list[tuple]:
+    return [(entry["build"], entry["builder"], entry["rank"] and plan.efforts_run[entry["rank"] - 1])
+            for entry in plans]
+
+
+def _plan_on_builders(config: RoutingConfig, row: dict, repos: Repos, waiters: Waiters) -> None:
+    plans, central = _plan_picks(config, None)
+    for cand in row["candidates"]:
         cand["plans_for"] = [entry["build"] for entry in plans if entry["rank"] == cand["rank"]]
-    plan["plans"] = plans
+    row["plans"] = plans
+    row["repos"] = []
+    for repo, facts in repos.items():
+        if facts.routing is None:
+            continue
+        mine, plan = _plan_picks(config, facts)
+        if _planned(mine, plan) == _planned(plans, central):
+            continue
+        for rank in range(1, len(plan.efforts_run) + 1):
+            builds = [entry["build"] for entry in mine if entry["rank"] == rank]
+            if builds:
+                row["repos"].append({**_repo_entry(config, repo, plan, rank, waiters), "plans_for": builds})
+        row["plans"].extend({"repo": repo, **entry} for entry in mine if entry["rank"] is None)
 
 
 def role_matrix(path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None, repos: Repos | None = None) -> dict:
@@ -585,7 +628,7 @@ def role_matrix(path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None
         errors = [f.message for f in findings if f.severity == "error"]
         return {"state": "invalid", "errors": errors, "roles": [], "waiters": status}
     rows = {role: _role_row(config, role, known, pinned, repos or {}) for role in ROLE_SLOTS}
-    _plan_on_builders(rows["plan"], rows)
+    _plan_on_builders(config, rows["plan"], repos or {}, known)
     unrouted = [{"harness": harness, **_own(pinned[bot], f"waiter-{bot}.yml")}
                 for harness, bot in WAITER_BOTS.items() if status.get(bot) == "ok"]
     return {"state": "ok", "budget": config.budget, "ceiling": EFFORT_CEILING_BY_BUDGET[config.budget],

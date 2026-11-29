@@ -609,8 +609,8 @@ def test_panel_says_what_an_inherited_slot_and_an_unrouted_repository_run(tmp_pa
     assert unrouted and _text(unrouted.group(1)) == (
         "A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
         "waiter&#x27;s own values: claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
-    assert ("A repository line is a project whose factory.md routing replaces the list, as the poller last read "
-            "it.") in panel
+    assert ("A repository line is a project whose factory.md routing slots, budget or builder change what its job "
+            "runs, as the poller last read it.") in panel
     assert "rt-unrouted" not in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
 
 
@@ -683,13 +683,99 @@ def test_a_repository_routing_override_shows_what_its_job_launches(
         launched = _launched(tmp_path / "routing.yml", role, factory, PINNED_WAITER)
         assert (found["model"], found["effort"]) == (launched.model, launched.effort), role
     assert _row(matrix, "review")["repos"] == []
-    assert "repos" not in _row(matrix, "plan")
 
 
 def test_a_repository_on_routing_yml_or_without_routing_adds_no_line(tmp_path: Path) -> None:
     repos = {"acme/routed": RepoRouting.of(FACTORY_CONFIG), "acme/plain": RepoRouting.of(_factory())}
     matrix = _matrix(tmp_path, waiters={"claude-bot": PINNED_WAITER}, repos=repos)
     assert all(row.get("repos", []) == [] for row in matrix["roles"])
+
+
+TWO_PLANS = ROUTING.replace("""\
+  plan:
+    - harness: claude
+      model: claude-sonnet-4-6
+""", """\
+  plan:
+    - harness: claude
+      model: claude-sonnet-4-6
+      effort: medium
+    - harness: codex
+      model: gpt-5.4
+      effort: low
+""")
+HAIKU_PLAN = "routing:\n  slots:\n    plan:\n      - harness: claude\n        model: claude-haiku-4-5\n        effort: low\n"
+CODEX_BUILD = ("routing:\n  slots:\n    build:\n      - harness: codex\n        model: gpt-5.4\n        effort: high\n"
+               "    review:\n      - harness: claude\n        model: claude-sonnet-4-6\n        effort: medium\n")
+ROUTED_REPOS = {
+    "budget": (ROUTING, _factory("routing:\n  budget: small\n")),
+    "plan-slot": (TWO_PLANS, _factory(HAIKU_PLAN)),
+    "plan-on-repo-builder": (TWO_PLANS, _factory(CODEX_BUILD)),
+    "build-slot": (ROUTING, _factory(SONNET_SLOT)),
+    "inherit-fallback": (INHERITED_BUILD, _factory("routing:\n  budget: medium\n", SONNET_BUILDER)),
+}
+BOTH_WAITERS = {"claude-bot": ("claude", "-p", "--model", "claude-sonnet-4-6", "--effort", "low"),
+                "codex-bot": ("codex", "exec")}
+
+
+def _job_runs(routing_path: Path, factory, role: str, build_role: str) -> tuple[str | None, str | None]:
+    from lib.dispatch.helpers import _plan_pick
+
+    routing, _ = parse_routing_yml(routing_path.read_text(encoding="utf-8"))
+    builder = resolve_slot(build_role, routing=routing, factory=factory)
+    payload = {"builder": builder.harness, "builder_model": builder.model, "builder_effort": builder.effort}
+    reviewer = resolve_slot("review", routing=routing, factory=factory, built_by=(builder.harness, builder.model))
+    payload |= {"reviewer": reviewer.harness, "reviewer_model": reviewer.model, "reviewer_effort": reviewer.effort}
+    planner = _plan_pick(routing, factory, frozenset(), on=builder.harness)
+    if planner is not None:
+        payload |= {"planner": planner.harness, "plan_model": planner.model, "plan_effort": planner.effort}
+    harness = {"review": reviewer, "plan": planner or builder}.get(role, builder).harness
+    detail = json.dumps({"action": "build" if role.startswith("build") else role,
+                         "routing": {key: value for key, value in payload.items() if value is not None}})
+    runs = exposure.parsed(routing_argv_for_detail(list(BOTH_WAITERS[WAITER_BOTS[harness]]), harness=harness,
+                                                   detail=detail), harness)
+    return tuple(None if value == exposure.UNKNOWN else value for value in (runs.model, runs.effort))
+
+
+def _panel_runs(matrix: dict, role: str, repo: str, build_role: str) -> tuple[str | None, str | None]:
+    row = _row(matrix, role)
+    mine = [entry for entry in row["repos"] if entry["repo"] == repo]
+    if role == "plan":
+        own = mine or any(entry.get("repo") == repo for entry in row["plans"])
+        entry = next((c for c in (mine if own else row["candidates"]) if build_role in c["plans_for"]), None)
+        if entry is None:
+            return _panel_runs(matrix, build_role, repo, build_role)
+    else:
+        entry = mine[0] if mine else row["candidates"][0]
+    return entry["effective"]["model"], entry["effective"]["effort"]
+
+
+@pytest.mark.parametrize(("text", "factory"), ROUTED_REPOS.values(), ids=list(ROUTED_REPOS))
+def test_each_dispatched_role_shows_what_a_repositorys_job_launches(tmp_path: Path, text: str, factory) -> None:
+    matrix = _matrix(tmp_path, text, BOTH_WAITERS, {"acme/widgets": RepoRouting.of(factory)})
+    for build_role in BUILD_ROLES:
+        for role in (build_role, "review", "plan"):
+            assert _panel_runs(matrix, role, "acme/widgets", build_role) == _job_runs(
+                tmp_path / "routing.yml", factory, role, build_role), (role, build_role)
+
+
+def test_a_repository_budget_reports_routing_yml_at_that_budget(tmp_path: Path) -> None:
+    matrix = _matrix(tmp_path, waiters=BOTH_WAITERS, repos={"acme/widgets": RepoRouting.of(_factory(
+        "routing:\n  budget: small\n"))})
+    [entry] = _row(matrix, "build")["repos"]
+    assert (entry["source"], entry["budget"], entry["model"], entry["effort"]) == (
+        "routing.yml", "small", "claude-sonnet-4-6", "high")
+    assert (entry["effective"]["model_source"], entry["effective"]["effort_source"]) == ("routing.yml", "routing.yml")
+
+
+def test_the_plan_row_plans_on_a_repositorys_own_builder(tmp_path: Path) -> None:
+    matrix = _matrix(tmp_path, TWO_PLANS, BOTH_WAITERS, {"acme/widgets": RepoRouting.of(_factory(CODEX_BUILD))})
+    plan = _row(matrix, "plan")
+    assert plan["candidates"][1]["plans_for"] == []
+    [entry] = plan["repos"]
+    assert (entry["repo"], entry["source"], entry["harness"], entry["effort"], entry["plans_for"]) == (
+        "acme/widgets", "routing.yml", "codex", "low", list(BUILD_ROLES))
+    assert entry["effective"]["model"] == "gpt-5.4"
 
 
 QA_BLOCK = """\
@@ -738,6 +824,7 @@ def test_a_script_backed_waiter_is_opaque_not_cli_default(tmp_path: Path, waiter
 
 
 REPO_CASES = {
+    **{name: (text, {"acme/widgets": RepoRouting.of(factory)}) for name, (text, factory) in ROUTED_REPOS.items()},
     "override": (ROUTING, {"acme/widgets": RepoRouting.of(_factory(SONNET_SLOT + QA_BLOCK))}),
     "fallback": (INHERITED_BUILD, {"acme/widgets": RepoRouting.of(_factory("routing: {}\n", SONNET_BUILDER))}),
     "perf": (PERF_ON_CODEX, {}),
