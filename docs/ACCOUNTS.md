@@ -550,8 +550,13 @@ orch usage refresh [--db PATH] [--machines PATH] [--json]
 
 It runs the same doctor pass as `orch accounts doctor`, so it rewrites the
 sign-in rows and raises or clears `account-signin` flags. Then it reads
-usage for each pair the doctor judged `ok`, with the scripts a job's start
-uses: Claude's `get_usage`, the Codex rollout and Gemini's `agy /usage`.
+usage for each pair the doctor judged `ok`: Claude's `get_usage` and
+Gemini's `agy /usage`, as a job's start sends them, and Codex live. For
+Codex it asks `codex app-server` for `account/rateLimits/read`, with no
+model turn, then reads the account's newest rollout. The live numbers win.
+When the live read gives no number, the rollout's reading is stored, and
+`--json` gives the pair source `rollout` and a detail such as
+`live: timed out`. A job's own Codex reads stay on the rollout.
 The reads run in parallel under one 30 second deadline. It stores each
 reading under its own account and device and creates no job row.
 

@@ -27,6 +27,13 @@
   source runs there under `python3 -I -S -c` for the job's thread id and
   prints its rate limits and token totals. On the box the session
   reads it in process on each flush (lib/telemetry.py).
+* Codex in the usage refresh pass (lib/usage_refresh.py):
+  `codex_usage_remote_script` runs lib/codex_app_server.py's own source,
+  which asks `codex app-server` for its rate limits with no model turn,
+  with its stderr dropped and its exit status ignored, then the rollout
+  reader for the newest rollout. Both print one line, and the pass keeps
+  the live numbers, falling back to the rollout's. The job-time reads
+  above stay on the rollout.
 
 Each pass reads every account signed in for the harness on the placed
 device (`account_probes`), the placed account first: one Claude probe
@@ -35,11 +42,11 @@ and, when a Codex run ends, each other account's newest rollout, rate
 limits only (`codex_rollout.newest`). An account without a home is
 skipped with one line. Each reading is kept under its own account.
 
-Nothing here reads a credential: the CLI and the rollout reader run as
-each account, the bot's own login or, for another account,
-CLAUDE_CONFIG_DIR or CODEX_HOME set to its home with its token variables
-dropped by name (`harness_env.account_environ` on the box), and only
-their stdout comes back. The run's proof token and worker tag are never
+Nothing here reads a credential: the CLI, the app-server driver and the
+rollout reader run as each account, the bot's own login or, for another
+account, CLAUDE_CONFIG_DIR or CODEX_HOME set to its home with its token
+variables dropped by name (`harness_env.account_environ` on the box), and
+only their stdout comes back. The run's proof token and worker tag are never
 passed to the probe.
 """
 

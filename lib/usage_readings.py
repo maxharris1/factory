@@ -15,7 +15,13 @@ Sources, chosen by Max (PR #234, 2026-11-14):
 * Codex: the `rate_limits` of the last `token_count` event in that job's
   own session rollout (lib/codex_rollout.py). `parse_codex` maps each of
   `primary` and `secondary` to a window by `window_minutes` (300, 10080),
-  never by position, and keeps `used_percent` and the reset time.
+  never by position, and keeps `used_percent` and the reset time. The
+  usage refresh pass (lib/usage_refresh.py) reads Codex live instead, from
+  `codex app-server`'s `account/rateLimits/read` with no model turn
+  (lib/codex_app_server.py): `parse_codex_live` maps its windows by
+  `windowDurationMins` through the same rule, observed now. When that read
+  gives no number, the pass falls back to the newest rollout. The reads at
+  a job's start and end stay on the rollout.
 * Gemini: the reply to `agy -p /usage --output-format json`, which `orch
   job run` runs once at a gemini job's start (lib/usage_probe.py) with no
   model turn. `parse_agy_usage` keeps only the `Gemini Models` group: its

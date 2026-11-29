@@ -1,10 +1,16 @@
 """One usage refresh pass over every account and device pair (issue #1837).
 
 `run` runs the account doctor (lib/account_doctor.py), then reads usage for
-each pair it judged `ok`, with no job row and no model turn, using the
-scripts lib/usage_probe.py sends at a job's start. The reads run in parallel
+each pair it judged `ok`, with no job row and no model turn. Claude and
+Gemini use the scripts lib/usage_probe.py sends at a job's start. Codex is
+read live from `codex app-server` (lib/codex_app_server.py) and, in the same
+exchange, from its newest rollout: a live number gives source `live`, else
+the rollout's readings give source `rollout` and a detail naming why the
+live read gave none. A job's own Codex reads stay on the rollout. Each
+`Reader.parse` returns the readings, their source and that detail, and `run`
+copies them into its `Result`. The reads run in parallel
 under one DEADLINE_SECONDS deadline, and nothing here reads a credential
-file: the CLI or the rollout reader runs as the account and only its stdout
+file: the CLI or the Codex readers run as the account and only its stdout
 comes back. Every reading is stored through `usage_readings.store` in one
 transaction, under its own account and device, with JOB_ID and the
 harness's bot user.
