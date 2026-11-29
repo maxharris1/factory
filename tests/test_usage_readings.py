@@ -253,7 +253,7 @@ def test_a_codex_reading_without_a_usable_event_time_is_no_observation(stamp: ob
 
 
 APP_SERVER = FIXTURES / "codex-0.172.0-app-server-rate-limits.jsonl"
-LIVE_NOW = 1795840000.0  # 2026-11-27T05:46:40Z, before the fixture's resets
+LIVE_NOW = 1795840000.0
 
 
 def test_parse_codex_live_reads_the_fixture_at_the_time_asked() -> None:
