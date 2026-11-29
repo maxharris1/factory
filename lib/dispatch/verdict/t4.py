@@ -213,7 +213,7 @@ class T4Mixin:
             if held is not None:
                 return held
         with self._connect() as connection:
-            self._record_followups(connection, ticket, comment, reported_round)
+            self.followups.record(connection, ticket, comment, reported_round)
             connection.commit()
         intent_status, replay = self._prepare_ship_intent(
             ticket,

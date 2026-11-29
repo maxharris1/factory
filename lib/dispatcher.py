@@ -65,13 +65,6 @@ from lib.dispatch.core import (
 from lib.dispatch.detail import (
     DetailMixin,
 )
-from lib.dispatch.inbox import InboxMixin
-from lib.dispatch.eval_log import (
-    EvalLogMixin,
-)
-from lib.dispatch.followups import (
-    FollowupsMixin,
-)
 from lib.dispatch.errors_text import (
     _CREDENTIAL_WORD,
     _PLAIN_MESSAGE,
@@ -165,7 +158,6 @@ from lib.dispatch.ship import (
     ReviewShipper,
     ShipMixin,
 )
-from lib.dispatch.linear_states import LinearStatesMixin
 from lib.dispatch.tracking import (
     TrackingMixin,
 )
@@ -245,12 +237,8 @@ class Dispatcher(
     RebaseMixin,
     JobsMixin,
     DetailMixin,
-    InboxMixin,
-    FollowupsMixin,
     TrackingMixin,
-    LinearStatesMixin,
     PollMixin,
-    EvalLogMixin,
     SchemaMixin,
     DispatcherBase,
 ):

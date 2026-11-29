@@ -104,7 +104,7 @@ class CommentsMixin:
                 )
             raise
         self._settle_external_ships(ticket)
-        self._park_followups(ticket)
+        self.followups.park(ticket)
         try:
             self._finish_auto_split(ticket)
         except Exception as exc:

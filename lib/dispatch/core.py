@@ -32,6 +32,10 @@ from lib.dispatch.helpers import (
     _router_picks,
     trusted_bots,
 )
+from lib.dispatch.eval_log import EvalLog
+from lib.dispatch.followups import Followups
+from lib.dispatch.inbox import InboxCoordinator
+from lib.dispatch.linear_states import LinearStates
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
@@ -174,6 +178,10 @@ class DispatcherBase:
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
         self.qa = QaCoordinator(queue=queue, connect=self._connect, qa_diff=qa_diff, port=self)
+        self.inbox = InboxCoordinator(queue=queue, connect=self._connect, port=self)
+        self.eval_log = EvalLog(state_path=state_path, connect=self._connect, port=self)
+        self.followups = Followups(queue=queue, connect=self._connect, port=self)
+        self.linear_states = LinearStates(queue=queue, connect=self._connect, log=log, port=self)
         self._initialize()
         for hook in self.hooks:
             hook.initialize(self)
@@ -740,3 +748,37 @@ class DispatcherBase:
             ).fetchone()
         assert row is not None
         return int(row["generation"])
+
+    def _settle(
+        self,
+        repo: str,
+        ticket_id: str,
+        reason: str,
+        write: Callable[[sqlite3.Connection], bool],
+    ) -> bool:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not write(connection):
+                connection.rollback()
+                return False
+            connection.execute(
+                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ?",
+                (repo, ticket_id),
+            )
+            self._cancel_queued(connection, repo, ticket_id, reason)
+            connection.commit()
+        return True
+
+    def _cancel_queued(
+        self, connection: sqlite3.Connection, repo: str, ticket_id: str, reason: str
+    ) -> None:
+        rows = connection.execute(
+            """
+            SELECT id FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
+            ORDER BY created_at, id
+            """,
+            (repo, ticket_id),
+        ).fetchall()
+        for row in rows:
+            self.queue.cancel(str(row["id"]), reason, connection=connection)
