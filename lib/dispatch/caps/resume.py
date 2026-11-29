@@ -98,7 +98,7 @@ class ResumeMixin:
             if stopped is None:
                 return None
         self._write_state_label(ticket, "review")
-        self._queue_qa(ticket, comment, head=ticket.current_head, review_round=stopped)
+        self.qa.enqueue(ticket, comment, head=ticket.current_head, review_round=stopped)
         return True, "overruled-finding"
 
     def _resume_after_cap(
@@ -390,7 +390,7 @@ class ResumeMixin:
             self._wake_comment_problem(ticket, comment, outcome, outcome)
             return True, outcome
         self._write_state_label(ticket, "review")
-        self._queue_qa(
+        self.qa.enqueue(
             ticket,
             comment,
             head=ticket.current_head,

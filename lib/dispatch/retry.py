@@ -209,7 +209,7 @@ class RetryMixin:
                 and ticket.factory.qa is not None
                 and ticket.current_head is not None
             ):
-                return self._rerun_hold_qa_in_transaction(connection, ticket, comment, row)
+                return self.qa.rerun_hold_in_transaction(connection, ticket, comment, row)
             return self._record_retry(
                 connection, ticket, comment, reason, None, "rejected-retry-not-stuck"
             ), None

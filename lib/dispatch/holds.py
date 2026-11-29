@@ -26,6 +26,7 @@ from lib.dispatch.helpers import (
     ship_mode,
 )
 from lib.dispatch.ok_note import HeldStop, LatestVerdict, no_hold_body, ok_marker, other_head_body
+from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
@@ -66,6 +67,7 @@ def _ok_head(comment: Comment) -> str | None:
 
 @runtime_checkable
 class HoldPort(Protocol):
+    qa: QaCoordinator
     review: ReviewCoordinator
     _merged_repos: set[str]
 
@@ -117,13 +119,6 @@ class HoldPort(Protocol):
 
     def _fresh_issue(self, ticket: TrackedTicket) -> TrackedTicket: ...
 
-    def _held_qa(
-        self,
-        ticket: TrackedTicket,
-        head: str,
-        visual: bool,
-    ) -> dict[str, object] | None: ...
-
     def _held_stop(self, ticket: TrackedTicket) -> tuple[Stop, Comment] | None: ...
 
     def _job_detail(
@@ -161,8 +156,6 @@ class HoldPort(Protocol):
         verdict: Comment,
         stop: Stop,
     ) -> frozenset[str]: ...
-
-    def _visual_qa_hold(self, ticket: TrackedTicket) -> bool: ...
 
     def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
 
@@ -314,7 +307,7 @@ class HoldCoordinator:
             ),
         }
         if ticket.factory.qa is not None:
-            qa = self.port._held_qa(ticket, head, VISUAL_QA_REASON in decision.reasons)
+            qa = self.port.qa.held(ticket, head, VISUAL_QA_REASON in decision.reasons)
             if qa is None:
                 return False, "awaiting-ok"
             detail["qa"] = qa
@@ -568,7 +561,7 @@ class HoldCoordinator:
     ) -> tuple[HoldDecision, bool, bool]:
         hold, approvers = self._effective_hold_and_approvers(ticket)
         allowed_approvers = tuple(login for login in approvers if self.may_approve(login))
-        visual = self.port._visual_qa_hold(ticket)
+        visual = self.port.qa.visual_hold(ticket)
         carry_paths = (*hold.paths, "**") if visual else hold.paths
         waited = False
         coverage_unread = False

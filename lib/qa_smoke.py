@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import qa_evidence, qa_runners
+from lib.machines_yml import MachinesConfig
 from lib.orch_yml import OrchConfig, QaStorage
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
 
@@ -31,6 +32,7 @@ class _Target:
     config: OrchConfig
     repo: str
     runner: str
+    machines: MachinesConfig | None = None
 
     def project(self) -> tuple[str, QaStorage]:
         for project in self.config.projects:
@@ -47,7 +49,7 @@ def _project(target: _Target) -> str:
 
 def _runner(target: _Target) -> str:
     try:
-        version = qa_runners.create(target.runner).ping()
+        version = qa_runners.create_for_host(target.runner, target.machines).ping()
     except (KeyError, qa_runners.LaunchError) as exc:
         raise ValueError(str(exc.args[0]) if exc.args else type(exc).__name__) from None
     return f"{target.runner} {version}"
@@ -116,8 +118,8 @@ _CHECKS: tuple[tuple[str, str | None, Callable[[_Target], str]], ...] = (
 )
 
 
-def run(config: OrchConfig, repo: str, runner: str) -> tuple[Check, ...]:
-    target = _Target(config, repo, runner)
+def run(config: OrchConfig, repo: str, runner: str, machines: MachinesConfig | None = None) -> tuple[Check, ...]:
+    target = _Target(config, repo, runner, machines)
     done: dict[str, Check] = {}
     for name, prerequisite, check in _CHECKS:
         if prerequisite is not None and not done[prerequisite].ok:

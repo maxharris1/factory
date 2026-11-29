@@ -158,25 +158,25 @@ class T4Mixin:
     def _approve_qa(
         self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None
     ) -> tuple[bool, str] | None:
-        match self._qa_gate(ticket, "APPROVE", head):
+        match self.qa.gate(ticket, "APPROVE", head):
             case Wait(outcome):
                 return False, outcome
             case EnsureQa():
-                self._queue_qa(ticket, comment, head=head, review_round=reported_round or 0)
+                self.qa.enqueue(ticket, comment, head=head, review_round=reported_round or 0)
                 return False, "approve-qa-pending"
             case RetryQa():
-                self._retry_qa(ticket, comment, head)
+                self.qa.retry(ticket, comment, head)
                 return False, "approve-qa-env-retry"
             case ParkQa():
-                self._park_qa(ticket, comment, head)
+                self.qa.park(ticket, comment, head)
                 return False, "waiting-max-qa"
             case MaintainSkill(report_id):
-                self._pause_for_qa(ticket, comment, head)
-                self._wake_skill_drift(ticket, report_id, head)
+                self.qa.pause(ticket, comment, head)
+                self.qa.wake_skill_drift(ticket, report_id, head)
                 return False, "waiting-max-qa"
             case FixFromQa(report_id):
-                self._wake_skill_drift(ticket, report_id, head)
-                qa = self._qa_fix(ticket, report_id)
+                self.qa.wake_skill_drift(ticket, report_id, head)
+                qa = self.qa.fix(ticket, report_id)
                 match self._convergence(ticket, comment, reported_round, frozenset(qa.failed)):
                     case Repeated() as repeated:
                         return self._t3_repeat(
