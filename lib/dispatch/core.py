@@ -32,6 +32,7 @@ from lib.dispatch.helpers import (
     _router_picks,
     trusted_bots,
 )
+from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib import routing_settings
@@ -133,7 +134,6 @@ class DispatcherBase:
         self.update_classifier = update_classifier
         self.rebase_classifier = rebase_classifier
         self.hold_carry = hold_carry
-        self.qa_diff = qa_diff
         self._hold_carries: dict[tuple[str, str, str, str, tuple[str, ...]], bool] = {}
         self.moved_head = moved_head
         self.stack_bounds = stack_bounds
@@ -173,6 +173,7 @@ class DispatcherBase:
         self._ticket_pass = False
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
+        self.qa = QaCoordinator(queue=queue, connect=self._connect, qa_diff=qa_diff, port=self)
         self._initialize()
         for hook in self.hooks:
             hook.initialize(self)
