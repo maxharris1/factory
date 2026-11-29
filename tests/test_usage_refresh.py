@@ -387,6 +387,7 @@ def test_orch_usage_refresh_prints_the_pairs_and_creates_no_job_row(world, monke
     assert {key: pairs["claude-b", "far"][key] for key in ("status", "five_hour", "reading_age", "source")} == {
         "status": "signed-out", "five_hour": 0.4, "reading_age": 7200, "source": "get_usage"}
     assert (pairs["cursor-default", "far"]["status"], pairs["cursor-default", "far"]["five_hour"]) == ("ok", None)
+    assert (pairs["codex-default", "far"]["source"], pairs["codex-default", "far"]["reading_age"]) == ("live", 0)
 
 
 def test_orch_usage_refresh_exit_codes(world, tmp_path: Path, monkeypatch) -> None:

@@ -278,6 +278,7 @@ def report(results: list[Result], rows: list[usage_readings.StoredRow], now: flo
         }
         newest = max(found, key=lambda pair: pair[1].observed_at, default=None)
         status = result.outcome if result.outcome in get_args(account_doctor.Status) else "ok"
+        this_pass = result.outcome == "read" and newest is not None and newest[1].observed_at == now
         pairs.append(PairUsage(
             result.account,
             result.device,
@@ -288,6 +289,6 @@ def report(results: list[Result], rows: list[usage_readings.StoredRow], now: flo
             used.get("five_hour"),
             used.get("seven_day"),
             None if newest is None else int(now - newest[1].observed_at),
-            None if newest is None else SOURCES.get(str(newest[0].harness)),
+            result.source if this_pass else None if newest is None else SOURCES.get(str(newest[0].harness)),
         ))
     return pairs

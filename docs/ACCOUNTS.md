@@ -556,7 +556,7 @@ Codex it asks `codex app-server` for `account/rateLimits/read`, with no
 model turn, then reads the account's newest rollout. The live numbers win.
 When the live read gives no number, the rollout's reading is stored, and
 `--json` gives the pair source `rollout` and a detail such as
-`live: timed out`. A job's own Codex reads stay on the rollout.
+`live: timed out`. A live read gives source `live`. A job's own Codex reads stay on the rollout.
 The reads run in parallel under one 30 second deadline. It stores each
 reading under its own account and device and creates no job row.
 
