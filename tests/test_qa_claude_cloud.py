@@ -53,9 +53,10 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "QA",
     "GIT_COMMITTER_EMAIL": "qa@example.invalid",
 }
+PACKED_WORKSPACE = "/home/<user>/.local/share/factory/qa-claude-work/checkouts/maxharris1__factory/main"
 PACKED_TRUST_PROMPT = (
     "\x1b[1mAccessingworkspace:\x1b[0m\r\n"
-    "/home/<user>/.local/share/factory/qa-claude-work/checkouts/maxharris1__factory/main\r\n"
+    f"{PACKED_WORKSPACE}\r\n"
     "\x1b[1mQuicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?\x1b[0m\r\n"
     "1.Yes,Itrustthisfolder\r\n"
     "2.No,exit\r\n"
@@ -168,7 +169,7 @@ if "--cloud" in argv:
     if mode.get("launch_delay"):
         time.sleep(float(mode["launch_delay"]))
     if mode.get("trust_prompt") == "packed":
-        sys.stdout.write({PACKED_TRUST_PROMPT!r})
+        sys.stdout.write({PACKED_TRUST_PROMPT!r}.replace({PACKED_WORKSPACE!r}, os.getcwd()))
         sys.stdout.flush()
         time.sleep(30)
         sys.exit(124)
@@ -811,6 +812,28 @@ def test_packed_trust_prompt_in_pty_fails_fast_before_launch_timeout(tmp_path: P
     started = time.monotonic()
     with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
         runner.launch(_lane())
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        "/home/<user>/.local/share/factory/qa-claude-work/checkouts/acme__createdCloudSession/main",
+        "/home/<user>/.local/share/factory/qa-claude-work/checkouts/acme__created\r\nCloudSession/main",
+        "/home/<user>/.local/share/factory/qa-claude-work/checkouts/acme__widgets/createdCloudSession",
+    ],
+)
+def test_packed_trust_prompt_is_detected_whatever_the_workspace_path_says(workspace: str) -> None:
+    assert _looks_like_trust_prompt(PACKED_TRUST_PROMPT.replace(PACKED_WORKSPACE, workspace))
+
+
+def test_packed_trust_prompt_for_a_checkout_named_like_the_success_message_fails_fast(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path, launch_timeout=15)
+    (state_dir / "mode.json").write_text(json.dumps({"trust_prompt": "packed"}), encoding="utf-8")
+
+    started = time.monotonic()
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+        runner.launch(_lane(repo="acme/createdCloudSession", brief="QA fixture"))
     assert time.monotonic() - started < 10
 
 

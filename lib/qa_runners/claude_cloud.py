@@ -209,7 +209,7 @@ _TRUST_PROMPT_MARKERS = (
     (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),
     (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
 )
-_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session", re.IGNORECASE)
+_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session\s*:", re.IGNORECASE)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
