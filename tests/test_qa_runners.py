@@ -111,6 +111,11 @@ def test_parse_environment_map_reads_account_lists_as_targets() -> None:
         '{"qa": [{"account": "acct-a"}]}',
         '{"qa": [{"account": "acct-a", "target": ""}]}',
         '{"qa": [{"account": "", "target": "t-a"}]}',
+        '{"qa": [{"account": "bad id", "target": "t-a"}]}',
+        '{"qa": [{"account": " acct-a", "target": "t-a"}]}',
+        '{"qa": [{"account": "acct/a", "target": "t-a"}]}',
+        '{"qa": [{"account": "..", "target": "t-a"}]}',
+        '{"qa": [{"account": "%s", "target": "t-a"}]}' % ("a" * 65),
         '{"qa": [{"account": "acct-a", "target": 3}]}',
         '{"qa": ["t-a"]}',
         '{"qa": [{"account": "acct-a", "target": "t-a"}, {"account": "acct-a", "target": "t-b"}]}',
@@ -122,6 +127,14 @@ def test_parse_environment_map_reads_account_lists_as_targets() -> None:
 def test_parse_environment_map_fails_closed_on_malformed_lists(raw: str) -> None:
     with pytest.raises(LaunchFailed):
         parse_environment_map(raw)
+
+
+def test_account_ids_follow_the_machines_config_grammar() -> None:
+    from lib import machines_yml
+    from lib.qa_runners import pool
+
+    assert pool.ACCOUNT_ID.pattern == machines_yml.ACCOUNT_ID.pattern
+    assert parse_environment_map('{"qa": [{"account": "%s", "target": "t-a"}]}' % ("a" * 64))["qa"][0].account == "a" * 64
 
 
 def test_create_passes_account_states_only_to_runners_that_accept_them() -> None:
@@ -279,7 +292,27 @@ def test_pool_without_a_reader_tries_accounts_in_config_order() -> None:
     assert pool.launch(lambda target: target.account) == "acct-a"
 
 
-@pytest.mark.parametrize("targets", [(), (AccountTarget("acct-a", "CURSOR_KEY_A"), AccountTarget("acct-a", "CURSOR_KEY_B"))])
+class EmptyCacheReader(dict[str, AccountState]):
+    def __call__(self, accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        return {"acct-a": AccountState(paused=True), "acct-b": AccountState(score=0.9)}
+
+
+def test_pool_consults_a_reader_that_is_false_valued() -> None:
+    reader = EmptyCacheReader()
+    assert not reader
+
+    assert AccountPool(TWO_ACCOUNTS, reader).launch(lambda target: target.account) == "acct-b"
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [
+        (),
+        (AccountTarget("acct-a", "CURSOR_KEY_A"), AccountTarget("acct-a", "CURSOR_KEY_B")),
+        (AccountTarget("bad id", "CURSOR_KEY_A"),),
+        (AccountTarget("a" * 65, "CURSOR_KEY_A"),),
+    ],
+)
 def test_pool_refuses_no_accounts_or_a_repeated_account(targets: tuple[AccountTarget[str], ...]) -> None:
     with pytest.raises(LaunchFailed):
         AccountPool(targets)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -10,6 +11,8 @@ from lib.qa_runners import LaunchFailed, UsageLimit
 
 T = TypeVar("T")
 R = TypeVar("R")
+
+ACCOUNT_ID = re.compile(r"^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,10 @@ def _nonblank(value: object) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+def _valid_account(value: object) -> bool:
+    return isinstance(value, str) and ACCOUNT_ID.fullmatch(value) is not None
+
+
 def _parse_targets(key: str, entries: list[object]) -> tuple[AccountTarget[str], ...]:
     if not entries:
         raise LaunchFailed(f"QA environment {key!r} lists no accounts")
@@ -48,9 +55,11 @@ def _parse_targets(key: str, entries: list[object]) -> tuple[AccountTarget[str],
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict) or set(entry) != {"account", "target"}:
             raise LaunchFailed(f"QA environment {key!r} entry {index} must have exactly account and target")
-        account, target = _nonblank(entry["account"]), _nonblank(entry["target"])
-        if account is None or target is None:
-            raise LaunchFailed(f"QA environment {key!r} entry {index} needs a non-empty account and target")
+        account, target = entry["account"], _nonblank(entry["target"])
+        if not _valid_account(account):
+            raise LaunchFailed(f"QA environment {key!r} entry {index} has an invalid account id")
+        if target is None:
+            raise LaunchFailed(f"QA environment {key!r} entry {index} needs a non-empty target")
         if any(existing.account == account for existing in targets):
             raise LaunchFailed(f"QA environment {key!r} entry {index} repeats an account")
         targets.append(AccountTarget(account, target))
@@ -101,6 +110,8 @@ class AccountPool(Generic[T]):
     def __init__(self, targets: Sequence[AccountTarget[T]], account_states: AccountStateReader | None = None) -> None:
         if not targets:
             raise LaunchFailed("an account pool needs at least one account")
+        if not all(_valid_account(target.account) for target in targets):
+            raise LaunchFailed("an account pool has an invalid account id")
         if len({target.account for target in targets}) != len(targets):
             raise LaunchFailed("an account pool names an account twice")
         self._targets = tuple(targets)
@@ -108,7 +119,7 @@ class AccountPool(Generic[T]):
 
     def launch(self, attempt: Callable[[AccountTarget[T]], R]) -> R:
         accounts = [target.account for target in self._targets]
-        read = self._account_states(accounts) if self._account_states else {}
+        read = self._account_states(accounts) if self._account_states is not None else {}
         states = {account: read.get(account, AccountState()) for account in accounts}
         limited = any(state.limited for state in states.values())
         ranked = sorted(
