@@ -88,7 +88,7 @@ class T3Mixin:
         if state is None:
             self._wake_comment_problem(ticket, comment, "stale", outcome)
             return True, outcome
-        if state == "capped" and self._wake_capped(ticket, comment):
+        if state == "capped" and self.review.wake_capped(ticket, comment):
             return True, outcome
         self._write_state_label(ticket, state)
         return True, outcome
@@ -149,7 +149,7 @@ class T3Mixin:
                 connection.commit()
                 return "stale-revise", None
             granted = (
-                self._auto_granted_cap_extra(ticket, state, convergence)
+                self.review.auto_granted_cap_extra(ticket, state, convergence)
                 if round_number >= cap and not answers_rebase_review(connection, ticket, round_number)
                 else None
             )
@@ -231,7 +231,7 @@ class T3Mixin:
                 ),
             )
             if granted is not None:
-                self._record_auto_extra(connection, ticket, comment, granted, convergence)
+                self.review.record_auto_extra(connection, ticket, comment, granted, convergence)
             self._record_followups(connection, ticket, comment, round_number)
             connection.commit()
         return outcome, next_state
