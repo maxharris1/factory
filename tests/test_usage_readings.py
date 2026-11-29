@@ -29,7 +29,7 @@ from types import MappingProxyType
 import pytest
 
 from conftest import unguarded_env
-from lib import codex_app_server, codex_rollout, lane_limit, telemetry, usage_probe, usage_readings
+from lib import codex_app_server, codex_rollout, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
 from lib.device_pool import DevicePool
@@ -791,6 +791,57 @@ def test_the_idle_codex_script_reads_the_newest_rollout_under_the_account_home(t
     read = account_home if account == "side" else login_codex
     assert json.loads(out.stdout) == codex_rollout.newest(str(read))
     assert codex_rollout.newest(str(account_home)) != codex_rollout.newest(str(login_codex))
+
+
+FAKE_APP_SERVER = f"""#!{sys.executable}
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, open(os.path.join(here, "seen.json"), "w"))
+sys.stderr.write("ORCH-APP-SERVER-STDERR\\n")
+answer = [json.loads(line) for line in open({str(APP_SERVER)!r})]
+for raw in sys.stdin:
+    method = json.loads(raw).get("method")
+    if method == "initialize":
+        print(json.dumps(answer[0]), flush=True)
+    elif method == "account/rateLimits/read":
+        print("\\n".join(json.dumps(line) for line in answer[1:]), flush=True)
+"""
+
+
+@pytest.mark.parametrize("account", ["side", "login"])
+def test_the_codex_usage_script_runs_the_driver_then_the_rollout_reader_as_the_account(
+    tmp_path: Path, account: str
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "codex").write_text(FAKE_APP_SERVER, encoding="utf-8")
+    (bin_dir / "codex").chmod(0o755)
+    home = _login_home(tmp_path, "codex", bin_dir)
+    login_codex = codex_home(tmp_path, b"".join(ROLLOUT.splitlines(keepends=True)[:3])).rename(home / ".codex")
+    account_home = codex_home(tmp_path)
+
+    script = usage_probe.codex_usage_remote_script(str(account_home) if account == "side" else None)
+    out = _on_the_device(script, home)
+
+    assert (out.returncode, out.stderr) == (0, b"")
+    driven, rollout = [json.loads(line) for line in out.stdout.splitlines()]
+    assert driven == {"rateLimits": {
+        "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1795850000},
+        "secondary": {"usedPercent": 34, "windowDurationMins": 10080, "resetsAt": 1796400000},
+    }}
+    assert rollout == codex_rollout.newest(str(account_home if account == "side" else login_codex))
+    seen = json.loads((bin_dir / "seen.json").read_text(encoding="utf-8"))
+    assert seen["argv"] == ["app-server"]
+    if account == "side":
+        assert seen["env"]["CODEX_HOME"] == str(account_home)
+        assert not set(ACCOUNT_TOKENS["codex"]) & set(seen["env"])
+    else:
+        assert "CODEX_HOME" not in seen["env"]
+        assert {seen["env"][name] for name in ACCOUNT_TOKENS["codex"]} == {TOKEN_VALUE}
+
+
+def test_the_driver_gets_at_most_half_the_refresh_deadline() -> None:
+    assert codex_app_server.DEADLINE_SECONDS <= usage_refresh.DEADLINE_SECONDS / 2
 
 
 def test_the_local_probe_for_a_non_default_account_drops_tokens_and_sets_its_home() -> None:

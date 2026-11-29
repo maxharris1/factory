@@ -54,7 +54,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from lib import codex_rollout, telemetry
+from lib import codex_app_server, codex_rollout, telemetry
 from lib.harness_env import ACCOUNT_ISOLATION
 from lib.harnesses.gemini import UNSET as GEMINI_UNSET
 from lib.job_token import PROOF_ENV
@@ -176,6 +176,17 @@ def codex_remote_script(thread_id: str | None, home: str | None = None) -> str:
     if home is None:
         return _login(f"exec python3 -I -S -c {_positional(1, len(args))}", args)
     return _login(f'exec {_as_account("codex")} python3 -I -S -c {_positional(2, len(args))}', (home, *args))
+
+
+def codex_usage_remote_script(home: str | None = None) -> str:
+    driver = Path(codex_app_server.__file__).read_text(encoding="utf-8")
+    rollout = Path(codex_rollout.__file__).read_text(encoding="utf-8")
+    if home is None:
+        return _login('python3 -I -S -c "$1" 2>/dev/null; exec python3 -I -S -c "$2"', (driver, rollout))
+    account = _as_account("codex")
+    return _login(
+        f'{account} python3 -I -S -c "$2" 2>/dev/null; exec {account} python3 -I -S -c "$3"', (home, driver, rollout)
+    )
 
 
 def _positional(first: int, count: int) -> str:
