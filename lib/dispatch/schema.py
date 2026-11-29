@@ -110,6 +110,7 @@ class SchemaMixin:
                     update_from_head TEXT,
                     update_failed_job TEXT,
                     closed_at REAL,
+                    queue_hold_head TEXT,
                     PRIMARY KEY (repo, ticket_id)
                 )
                 """
@@ -213,6 +214,7 @@ class SchemaMixin:
                     "own_close_head": "TEXT",
                     "own_close_step": "TEXT",
                     "own_close_at": "REAL",
+                    "queue_hold_head": "TEXT",
                 },
             )
             connection.execute(

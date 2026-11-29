@@ -11,13 +11,17 @@ from pathlib import Path
 
 import pytest
 
-from lib.dispatch import eval_log, followups, inbox, linear_states, review
+from lib import job_detail
+from lib.dispatch import eval_log, followups, inbox, linear_states, qa, review
 from lib.dispatch.eval_log import EvalLog, EvalLogPort
 from lib.dispatch.followups import Followups, FollowupsPort
 from lib.dispatch.inbox import InboxCoordinator, InboxPort
 from lib.dispatch.linear_states import LinearStates, LinearStatesPort
+from lib.dispatch.qa import QaCoordinator, QaPort
 from lib.dispatch.review import ReviewCoordinator, ReviewPort
 from lib.dispatcher import Dispatcher
+from lib.update_check import HeadDiff
+from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_dispatcher import VERDICT
 from tests.test_first_cap_grant import rows
 from tests.test_round_grant import fix_keys
@@ -258,7 +262,7 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
 
 
 def test_dispatcher_base_count() -> None:
-    assert len(Dispatcher.__bases__) == 18
+    assert len(Dispatcher.__bases__) == 17
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -305,9 +309,10 @@ def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
 
     owner_classes: dict[str, type] = {
         "Dispatcher": Dispatcher,
+        "QaCoordinator": QaCoordinator,
         **{case.cls.__name__: case.cls for case in COLLABORATORS},
     }
-    collaborator_attrs = {case.attr for case in COLLABORATORS}
+    collaborator_attrs = {"qa", *(case.attr for case in COLLABORATORS)}
     attr_classes = {case.attr: case.cls for case in COLLABORATORS if case.attr != "review"}
     class_attr_ref = re.compile(rf"`({'|'.join(owner_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
     attr_method_ref = re.compile(rf"`({'|'.join(attr_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
@@ -334,3 +339,61 @@ def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
     for case in COLLABORATORS:
         assert f"`{case.cls.__name__}`" in dispatch_readme
         assert f"`{case.port_cls.__name__}`" in dispatch_readme
+
+
+def no_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
+    raise AssertionError("the wiring test reads no diff")
+
+
+def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
+    tmp_path: Path,
+) -> None:
+    dispatcher = Harness(tmp_path, None, qa_diff=no_diff).dispatcher
+    assert type(dispatcher.qa) is QaCoordinator
+    assert dispatcher.qa.port is dispatcher
+    assert dispatcher.qa.qa_diff is no_diff
+    assert QaCoordinator not in Dispatcher.__mro__
+    assert [base for base in Dispatcher.__mro__ if base.__module__ == qa.__name__] == []
+    assert isinstance(dispatcher, QaPort)
+
+    signature = inspect.signature(QaCoordinator.__init__, eval_str=True)
+    fields = list(signature.parameters.values())[1:]
+    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "port"]
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 4
+    assert all(field.annotation is not inspect.Parameter.empty for field in fields)
+    assert signature.parameters["port"].annotation is QaPort
+
+    tree = ast.parse(Path(qa.__file__).read_text())
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    coordinator = classes["QaCoordinator"]
+    port = classes["QaPort"]
+    methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
+    declared = {node.name for node in port.body if isinstance(node, ast.FunctionDef)}
+    assert self_attributes(coordinator) - {field.name for field in fields} - methods == set()
+    assert self_attributes(coordinator, "self.port") == declared
+    outside = [node for node in tree.body if node not in (coordinator, port)]
+    assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_a_revise_under_a_blocking_qa_gate_queues_the_review_fix_with_the_qa_failure(tmp_path: Path) -> None:
+    run = Harness(tmp_path, dataclasses.replace(qa_config(), gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("q1", qa_report(HEAD_A, "FAIL", body="| qa-1 | ac-1 | Failed | https://example.test/run/1 |\n"))
+    run.finish("qa", "q1")
+    run.poll()
+    run.post("v1", verdict(HEAD_A, "REVISE"))
+    run.poll(3)
+
+    assert run.rows("SELECT head, arm, result FROM qa_runs") == [(HEAD_A, "primary", "FAIL")]
+    with run.queue.connect() as connection:
+        [fix] = connection.execute(
+            "SELECT id, recipient, head, source_comment_id, detail FROM jobs WHERE action = 'fix'"
+        ).fetchall()
+        detail = json.loads(job_detail.load_row(connection, fix["id"], fix["detail"]))
+    assert (fix["recipient"], fix["head"], fix["source_comment_id"]) == ("claude", HEAD_A, "v1")
+    assert detail["instruction"] == "comment:v1"
+    assert detail["qa_findings"]["failed"] == ["qa-1"]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("fixing", 1)]

@@ -138,7 +138,7 @@ class CommentsMixin:
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         try:
-            self._qa_follow(self._polled.get(key, ticket))
+            self.qa.follow(self._polled.get(key, ticket))
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
@@ -227,7 +227,7 @@ class CommentsMixin:
                 continue
             if kind == "qa":
                 if ticket.factory.qa is not None:
-                    self._mark_handled(ticket, comment.id, self._qa_record(ticket, comment, fields))
+                    self._mark_handled(ticket, comment.id, self.qa.record(ticket, comment, fields))
                 continue
             if kind not in (
                 "go",
@@ -359,7 +359,7 @@ class CommentsMixin:
             return "rejected-edited"
         if not self.approvals.may_approve(comment.author):
             return "qa-ruling-not-from-approver"
-        return self._qa_ruling(ticket, comment, command)
+        return self.qa.ruling(ticket, comment, command)
 
     def _after_finish(
         self, ticket: TrackedTicket, comment: Comment, fields: Mapping[str, str] | None

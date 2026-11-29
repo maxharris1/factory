@@ -296,6 +296,7 @@ SNAPSHOT = {
         {"name": "pc-wsl-bots", "local": False, "enabled": False, "slot_max": 2, "drain": True},
     ]},
     "settings": {"results": []},
+    "routing_editor": {"version": 3},
 }
 IDENTITIES = {
     MAX_TOKEN: (200, {"login": "maxharris1", "type": "User"}),
@@ -1929,6 +1930,226 @@ def test_the_server_account_rules_match_lib() -> None:
     assert [v for v in candidates if expect_ok(v)] == [v for v in candidates if lib_expect_ok(v)]
     assert server_module.DEFAULT_ACCOUNT_IDS == {
         machines_yml.default_account(harness) for harness in schema.HARNESSES}
+
+
+from lib import role_router, routing_settings  # noqa: E402
+
+ROUTING_VALUE = {
+    "claude": {"difficulty": "hard", "build": 60, "review": 50},
+    "codex": {"difficulty": "any", "build": 40, "review": 50},
+}
+ROUTING_BODIES = {
+    "save": {"target": "routing", "op": "save", "expect": 3, "value": ROUTING_VALUE},
+    "reset": {"target": "routing", "op": "reset", "expect": 3},
+}
+ROUTING_BYTES = {
+    "save": (
+        b'{"actor": "maxharris1", "expect": 3, "id": "recordedRoutingId000000", "op": "save", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "routing", "value": '
+        b'{"claude": {"build": 60, "difficulty": "hard", "review": 50}, '
+        b'"codex": {"build": 40, "difficulty": "any", "review": 50}}}\n'
+    ),
+    "reset": (
+        b'{"actor": "maxharris1", "expect": 3, "id": "recordedRoutingId000000", "op": "reset", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "routing"}\n'
+    ),
+}
+
+
+def routing(client: Client, op: str = "save", **fields):
+    return client.post("/api/settings", {**ROUTING_BODIES[op], **fields})
+
+
+@pytest.mark.parametrize("op", ["save", "reset"])
+def test_the_approver_queues_exactly_the_routing_request(
+    settings_client: Client, spool: Path, monkeypatch, op: str
+) -> None:
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: "recordedRoutingId000000")
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(
+        (2026, 11, 22, 9, 30, 0, 6, 326, 0)))
+    assert routing(settings_client, op) == (202, {"id": "recordedRoutingId000000"})
+    (path,) = spool.iterdir()
+    assert path.name == "recordedRoutingId000000.json"
+    assert path.stat().st_mode & 0o777 == 0o644
+    body = path.read_bytes()
+    assert body == ROUTING_BYTES[op]
+    keys = {"id", "actor", "requested_at", "target", "op", "expect"}
+    assert set(json.loads(body)) == (keys | {"value"} if op == "save" else keys)
+    request = settings_apply.parse_request(body, "recordedRoutingId000000")
+    assert isinstance(request, settings_apply.RoutingRequest)
+    assert (request.op, request.expect, request.value) == (
+        op, 3, ROUTING_VALUE if op == "save" else None)
+
+
+def test_a_routing_post_without_a_session_is_401(settings_client: Client, spool: Path) -> None:
+    settings_client.cookies.pop("factory_session")
+    assert routing(settings_client) == (401, {"error": "no-session"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("csrf", [None, "not-the-csrf"])
+def test_a_routing_post_with_a_wrong_csrf_is_403(
+    settings_client: Client, spool: Path, csrf: str | None
+) -> None:
+    assert settings_client.post("/api/settings", ROUTING_BODIES["save"],
+                                **{"X-Factory-CSRF": csrf}) == (403, {"error": "csrf"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("login", ["someone-else", "claude-bot", "maxharris1[bot]"])
+def test_a_routing_post_from_another_login_is_not_approver(
+    serve_actions, spool: Path, login: str
+) -> None:
+    client = serve_actions(spool=spool)
+    _forge(client, login)
+    assert routing(client) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def test_a_routing_post_from_a_bot_approver_is_refused(serve_actions, spool: Path) -> None:
+    client = serve_actions(spool=spool, approver="claude-bot")
+    _forge(client, "claude-bot")
+    assert routing(client) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def _block(**fields) -> dict:
+    return {"claude": {"difficulty": "any", "build": 100, **fields}}
+
+
+ROUTING_REFUSED = [
+    ("save", {"op": ...}, 400, "bad-op"),
+    ("save", {"op": None}, 400, "bad-op"),
+    ("save", {"op": "apply"}, 400, "bad-op"),
+    ("save", {"op": "Save"}, 400, "bad-op"),
+    ("save", {"op": ["save"]}, 400, "bad-op"),
+    ("reset", {"expect": ...}, 400, "bad-keys"),
+    ("save", {"device": "box"}, 400, "bad-keys"),
+    ("save", {"id": "clientChosenId000000"}, 400, "bad-keys"),
+    ("save", {"actor": "maxharris1"}, 400, "bad-keys"),
+    ("reset", {"value": ROUTING_VALUE}, 400, "bad-keys"),
+    ("save", {"value": ...}, 400, "bad-keys"),
+    ("save", {"expect": True}, 400, "bad-value"),
+    ("save", {"expect": 3.0}, 400, "bad-value"),
+    ("save", {"expect": "3"}, 400, "bad-value"),
+    ("reset", {"expect": True}, 400, "bad-value"),
+    ("save", {"value": [ROUTING_VALUE]}, 400, "bad-value"),
+    ("save", {"value": None}, 400, "bad-value"),
+    ("save", {"value": {f"h{n}": {"difficulty": "any"} for n in range(9)}}, 400, "bad-value"),
+    ("save", {"value": {"": {"difficulty": "any"}}}, 400, "bad-value"),
+    ("save", {"value": {"a" * 33: {"difficulty": "any"}}}, 400, "bad-value"),
+    ("save", {"value": {"Claude Code": {"difficulty": "any"}}}, 400, "bad-value"),
+    ("save", {"value": {"../x": {"difficulty": "any"}}}, 400, "bad-value"),
+    ("save", {"value": {"claude": ["any"]}}, 400, "bad-value"),
+    ("save", {"value": {"claude": {"build": 100}}}, 400, "bad-value"),
+    ("save", {"value": _block(model="opus")}, 400, "bad-value"),
+    ("save", {"value": _block(difficulty="medium")}, 400, "bad-value"),
+    ("save", {"value": _block(difficulty=1)}, 400, "bad-value"),
+    ("save", {"value": _block(build=True)}, 400, "bad-value"),
+    ("save", {"value": _block(build=50.0)}, 400, "bad-value"),
+    ("save", {"value": _block(build="50")}, 400, "bad-value"),
+    ("save", {"value": _block(build=-1)}, 400, "bad-value"),
+    ("save", {"value": _block(review=101)}, 400, "bad-value"),
+    ("save", {"value": _block(review=None)}, 400, "bad-value"),
+    ("save", {"expect": 2}, 409, "changed"),
+    ("save", {"expect": None}, 409, "changed"),
+    ("reset", {"expect": 4}, 409, "changed"),
+]
+
+
+@pytest.mark.parametrize("op,fields,status,code", ROUTING_REFUSED)
+def test_a_bad_routing_envelope_is_refused_and_writes_nothing(
+    settings_client: Client, spool: Path, op, fields, status, code
+) -> None:
+    body = {**ROUTING_BODIES[op], **fields}
+    body = {key: value for key, value in body.items() if value is not ...}
+    assert settings_client.post("/api/settings", body) == (status, {"error": code})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("editor", [..., None, [], {}, {"version": "3"}, {"version": True}])
+@pytest.mark.parametrize("op", ["save", "reset"])
+def test_a_routing_post_without_an_editor_in_the_snapshot_is_404(
+    settings_client: Client, spool: Path, actions_site: Path, editor, op: str
+) -> None:
+    snapshot = {key: value for key, value in SNAPSHOT.items() if key != "routing_editor"}
+    if editor is not ...:
+        snapshot["routing_editor"] = editor
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    assert routing(settings_client, op) == (404, {"error": "not-in-snapshot"})
+    assert list(spool.iterdir()) == []
+
+
+def test_a_ninety_split_from_the_approver_is_spooled(settings_client: Client, spool: Path) -> None:
+    assert "my-harness" not in role_router.KNOWN_HARNESSES
+    value = {"claude": {"difficulty": "hard", "build": 50},
+             "my-harness": {"difficulty": "easy", "build": 40, "review": 100}}
+    status, answer = routing(settings_client, value=value)
+    assert status == 202
+    assert json.loads((spool / f"{answer['id']}.json").read_text())["value"] == value
+
+
+def test_a_reset_against_defaults_is_spooled(
+    settings_client: Client, spool: Path, actions_site: Path
+) -> None:
+    snapshot = {**SNAPSHOT, "routing_editor": {"version": None}}
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    status, answer = routing(settings_client, "reset", expect=None)
+    assert status == 202
+    assert json.loads((spool / f"{answer['id']}.json").read_text())["expect"] is None
+
+
+def test_the_largest_routing_request_fits_the_applier(
+    serve_actions, spool: Path, actions_site: Path
+) -> None:
+    login = "m" * 39
+    version = 2**63 - 1
+    snapshot = {**SNAPSHOT, "routing_editor": {"version": version}}
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    client = serve_actions(spool=spool, approver=login)
+    _forge(client, login)
+    word = max(server_module.ROUTING_DIFFICULTIES, key=len)
+    value = {f"{n}" + "h" * 31: {"difficulty": word, "build": 100, "review": 100}
+             for n in range(server_module.MAX_ROUTING_HARNESSES)}
+    status, answer = routing(client, expect=version, value=value)
+    assert status == 202
+    body = (spool / f"{answer['id']}.json").read_bytes()
+    assert len(body) < settings_apply.MAX_REQUEST_BYTES
+    request = settings_apply.parse_request(body, answer["id"])
+    assert (request.actor, request.expect, request.value) == (login, version, value)
+
+
+def test_the_server_routing_rules_match_lib() -> None:
+    assert server_module.ROUTING_OPS == routing_settings.ACTIONS
+    assert server_module.ROUTING_ROLES == routing_settings.ROLES
+    assert server_module.ROUTING_DIFFICULTIES == routing_settings.DIFFICULTIES
+    assert set(server_module.ROUTING_OP_KEYS) == set(settings_apply.ROUTING_OP_KEYS)
+    for op, keys in server_module.ROUTING_OP_KEYS.items():
+        assert keys | {"id", "actor", "requested_at"} == settings_apply.ROUTING_OP_KEYS[op]
+    assert all(server_module.ROUTING_HARNESS.fullmatch(h) for h in role_router.KNOWN_HARNESSES)
+    assert len(role_router.KNOWN_HARNESSES) <= server_module.MAX_ROUTING_HARNESSES
+    config = role_router.central_routing()
+    assert config is not None
+    for share in [*range(-2, 103), True, False, None, 50.0, "50"]:
+        value = {"codex": {"difficulty": "any", "build": share}}
+        try:
+            routing_settings.parse_override(value, config)
+            lib_refuses = False
+        except routing_settings.OverrideRefused as refused:
+            lib_refuses = refused.reason == "bad-share"
+        assert (not server_module._is_routing_shape(value)) == lib_refuses, share
+
+
+def test_a_routing_spool_file_holds_no_session_secrets(
+    settings_client: Client, spool: Path
+) -> None:
+    status, answer = settings_client.post("/api/settings", ROUTING_BODIES["save"],
+                                          **{"X-Forwarded-For": "203.0.113.77"})
+    assert status == 202
+    text = (spool / f"{answer['id']}.json").read_text(encoding="utf-8")
+    session = settings_client.server.actions.session
+    for secret in (MAX_TOKEN, session.session_id, session.csrf, "127.0.0.1", "203.0.113.77"):
+        assert secret not in text
 
 
 from lib import account_signin  # noqa: E402

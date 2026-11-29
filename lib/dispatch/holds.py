@@ -165,7 +165,7 @@ class HoldsMixin:
             ),
         }
         if ticket.factory.qa is not None:
-            qa = self._held_qa(ticket, head, VISUAL_QA_REASON in decision.reasons)
+            qa = self.qa.held(ticket, head, VISUAL_QA_REASON in decision.reasons)
             if qa is None:
                 return False, "awaiting-ok"
             detail["qa"] = qa
@@ -400,7 +400,7 @@ class HoldsMixin:
     ) -> tuple[HoldDecision, bool, bool]:
         hold, approvers = self._effective_hold_and_approvers(ticket)
         allowed_approvers = tuple(login for login in approvers if self._may_approve(login))
-        visual = self._visual_qa_hold(ticket)
+        visual = self.qa.visual_hold(ticket)
         carry_paths = (*hold.paths, "**") if visual else hold.paths
         waited = False
         coverage_unread = False

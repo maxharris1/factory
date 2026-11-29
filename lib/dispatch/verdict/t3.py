@@ -48,14 +48,14 @@ class T3Mixin:
         if "unsat" in fields:
             return self._t3_unsat(ticket, comment, fields["unsat"], reported_round)
         qa = None
-        match self._qa_gate(ticket, "REVISE", ticket.current_head, since=comment.created_at):
+        match self.qa.gate(ticket, "REVISE", ticket.current_head, since=comment.created_at):
             case Wait(outcome):
                 return False, outcome
             case ReviewFix(report_id, drift_report_id):
                 if drift_report_id is not None:
-                    self._wake_skill_drift(ticket, drift_report_id, ticket.current_head)
+                    self.qa.wake_skill_drift(ticket, drift_report_id, ticket.current_head)
                 if report_id is not None:
-                    qa = self._qa_fix(ticket, report_id)
+                    qa = self.qa.fix(ticket, report_id)
         qa_ids = frozenset(qa.failed) if qa is not None else frozenset()
         match self._convergence(ticket, comment, reported_round, qa_ids):
             case Repeated() as repeated:
