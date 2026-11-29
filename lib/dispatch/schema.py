@@ -764,6 +764,7 @@ class SchemaMixin:
                     "evidence_dir": "TEXT",
                     "visual": "INTEGER NOT NULL DEFAULT 0",
                     "cause": "TEXT CHECK (cause IS NULL OR cause IN ('product', 'drift'))",
+                    "bucket_deleted_at": "REAL",
                 },
             )
             connection.execute(

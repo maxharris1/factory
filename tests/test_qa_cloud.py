@@ -26,7 +26,7 @@ from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     Decision, LaneRow, QaWorker, Stale, audited, decide, newest, plan_slices, qa_id, render_comment, s_id, save_name,
 )
-from lib.qa_evidence import collect, record_evidence_dir, run_dir
+from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.fake import FakeRunner
@@ -1587,6 +1587,98 @@ def test_worker_recycles_each_tick(tmp_path: Path) -> None:
 
     assert not folder.exists()
     assert lines == [f"qa recycle {REPO.lower()}: removed run run-41 for the budget"]
+
+
+def closed_run(lab: Lab, *, run_id: str, ticket: str, repo: str, runner: str = "claude-cloud") -> Path:
+    job_id = lab.enqueue(ticket=ticket, runner=runner, repo=repo)
+    folder = run_dir(lab.root, REPO, ticket, run_id)
+    (folder / "lane-1").mkdir(parents=True)
+    (folder / "lane-1" / MANIFEST_NAME).write_text("{}")
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, ?, ?, 1, 'full', ?, 'primary', ?, 'reported', 1.0)",
+            (run_id, REPO.lower(), ticket, HEAD_A, runner, job_id),
+        )
+        record_evidence_dir(connection, run_id, folder)
+    name = repo.split("/")[-1]
+    for item in (RESULT_NAME, BUNDLE_NAME):
+        lab.storage.objects[f"qa/{name}/{run_id}/lane-1/{item}"] = b"x"
+    return folder / "lane-1" / MANIFEST_NAME
+
+
+def ticket_state(lab: Lab, ticket: str, state: str) -> None:
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)", (REPO, ticket, state)
+        )
+
+
+def bucket_deleted(lab: Lab) -> dict[str, bool]:
+    return {run_id: at is not None for run_id, at in lab.run.rows("SELECT run_id, bucket_deleted_at FROM qa_runs")}
+
+
+@pytest.mark.parametrize("state", ["merged", "done", "abandoned"])
+def test_ac2_closed_ticket_runs_leave_the_bucket(tmp_path: Path, state: str) -> None:
+    lab = Lab(tmp_path)
+    lab.worker.runners = {}
+    manifests = [
+        closed_run(lab, run_id="run-41-a", ticket="41", repo="MaxHarris1/Factory"),
+        closed_run(lab, run_id="run-41-b", ticket="41", repo="MaxHarris1/Factory", runner="cursor-cloud"),
+        closed_run(lab, run_id="run-42", ticket="42", repo=REPO),
+    ]
+    lab.storage.objects["packs/p1"] = b"pack"
+    ticket_state(lab, "41", state)
+    ticket_state(lab, "42", "building")
+    lab.tick()
+
+    assert sorted(lab.storage.objects) == [
+        "packs/p1", f"qa/factory/run-42/lane-1/{BUNDLE_NAME}", f"qa/factory/run-42/lane-1/{RESULT_NAME}",
+    ]
+    assert all(path.exists() for path in manifests)
+    assert bucket_deleted(lab) == {"run-41-a": True, "run-41-b": True, "run-42": False}
+    assert [line for line in lab.logs if line.startswith("qa bucket")] == [
+        f"qa bucket {REPO.lower()}: deleted run run-41-a (2 objects)",
+        f"qa bucket {REPO.lower()}: deleted run run-41-b (2 objects)",
+    ]
+
+    listed = list(lab.storage.listed)
+    lab.tick()
+    assert lab.storage.listed == listed
+
+
+def test_ac2_failed_bucket_delete_is_logged_and_never_blocks(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.worker.runners = {}
+    closed_run(lab, run_id="run-41", ticket="41", repo=REPO)
+    ticket_state(lab, "41", "merged")
+    objects = dict(lab.storage.objects)
+    lab.storage.delete_fail = [StorageError("delete qa/factory/run-41/: HTTP 403"),
+                               ConnectionError(f"{STORE}/x?sig={SIGNATURE}")]
+
+    def bucket_lines() -> list[str]:
+        return [line for line in lab.logs if line.startswith("qa bucket")]
+
+    lab.tick()
+    assert bucket_lines() == [f"qa bucket {REPO.lower()}: run run-41 delete failed: delete qa/factory/run-41/: HTTP 403"]
+    assert lab.storage.objects == objects
+    assert bucket_deleted(lab) == {"run-41": False}
+
+    lab.tick()
+    assert len(lab.storage.delete_fail) == 1
+    assert len(bucket_lines()) == 1
+
+    lab.run.now[0] += 900
+    lab.tick()
+    assert bucket_lines()[1:] == [f"qa bucket {REPO.lower()}: run run-41 delete failed: ConnectionError"]
+    assert [line for line in lab.logs if SIGNATURE in line or STORE in line] == []
+    assert lab.storage.objects == objects
+
+    lab.run.now[0] += 900
+    lab.tick()
+    assert bucket_lines()[2:] == [f"qa bucket {REPO.lower()}: deleted run run-41 (2 objects)"]
+    assert lab.storage.objects == {}
+    assert bucket_deleted(lab) == {"run-41": True}
 
 
 @pytest.mark.parametrize("unreadable", [False, True])
