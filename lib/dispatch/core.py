@@ -32,6 +32,7 @@ from lib.dispatch.helpers import (
     _router_picks,
     trusted_bots,
 )
+from lib.dispatch.eval_log import EvalLog
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
@@ -174,6 +175,7 @@ class DispatcherBase:
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
         self.inbox = InboxCoordinator(queue=queue, connect=self._connect, port=self)
+        self.eval_log = EvalLog(state_path=state_path, connect=self._connect, port=self)
         self._initialize()
         for hook in self.hooks:
             hook.initialize(self)

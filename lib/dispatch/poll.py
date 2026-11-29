@@ -191,7 +191,7 @@ class PollMixin:
             reads = self._record_factory_reads(source)
         with self._phase("ci-pool"):
             self._read_ci_pool(reads)
-        self._export_eval_log()
+        self.eval_log.export()
         self._prune_poll_errors()
         if not self._send_attention(None):
             self.lock_ledger.missed("attention")
