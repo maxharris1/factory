@@ -1515,7 +1515,10 @@ def _visual_qa_for_holds(
         else {}
     )
     for item, key in ticket_rows:
-        if item.get("state") != "awaiting-ok" or key not in holds:
+        queue_held = item.get("state") == "merge-queue" and bool(
+            (wait_facts.get(key) or {}).get("queue_hold_head")
+        )
+        if (item.get("state") != "awaiting-ok" and not queue_held) or key not in holds:
             continue
         hold_reasons = (wait_facts.get(key) or {}).get("hold_reasons") or ""
         if "visual-qa-review" not in {p.strip() for p in hold_reasons.split(",") if p.strip()}:
@@ -2210,14 +2213,18 @@ def _read_db(
                 else None
             )
             stuck = bool(row["stuck"])
-            # Issue #86: who a held PR waits on, only while awaiting-ok.
+            key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
+            facts = wait_facts.get(key, {})
+            queue_held = str(row["workflow_state"]) == "merge-queue" and bool(
+                facts.get("queue_hold_head")
+            )
+            # Issue #86: who a held PR waits on, while awaiting-ok or held in the merge queue.
             approver = (
                 approvers.get((str(row["repo"]), str(row["ticket_id"])))
-                if str(row["workflow_state"]) == "awaiting-ok"
+                if str(row["workflow_state"]) == "awaiting-ok" or queue_held
                 else None
             )
             waiting = {"waiting_on": _clean(approver, 39)} if approver else {}
-            key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
             if approver:
                 waiting_on[key] = waiting["waiting_on"]
             ci_wait = ci_waits.get(key)
@@ -2225,7 +2232,6 @@ def _read_db(
             reason = (
                 _clean(row["stuck_reason"], 200) if row["stuck_reason"] is not None else None
             )
-            facts = wait_facts.get(key, {})
             wait = max_actions.wait_of(
                 str(row["workflow_state"]), stuck,
                 stuck_reason=reason,
@@ -2235,6 +2241,7 @@ def _read_db(
                 approve_comment_id=_comment_id(facts.get("approve_comment_id")),
                 hold_reasons=facts.get("hold_reasons"),
                 stop_comment_id=_comment_id(facts.get("stop_comment_id")),
+                queue_hold_head=facts.get("queue_hold_head"),
             )
             acting = {
                 "wait": wait.as_dict() if wait else None,
@@ -2278,7 +2285,7 @@ def _read_db(
                         "reason": reason,
                     }
                 )
-            if stuck or str(row["workflow_state"]) in PAUSED_STATES:
+            if stuck or str(row["workflow_state"]) in PAUSED_STATES or queue_held:
                 paused.append(
                     {
                         **ref,

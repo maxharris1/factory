@@ -66,6 +66,8 @@ PAUSED_BUILD = {"paused_action": "build"}
     ("questions", True, {"stuck_reason": "job-failed-2"}, {}, ["retry", "close"]),
     ("waiting-external", False, {}, {}, ["close", "hand-off"]),
     ("awaiting-ok", False, {"approve_comment_id": "5"}, {"running": True}, ["ok", "close"]),
+    ("merge-queue", False, {"approve_comment_id": "5", "queue_hold_head": HEAD}, {}, ["ok", "close"]),
+    ("merge-queue", False, {"approve_comment_id": "5"}, {}, []),
     ("fixing", True, {"stuck_reason": "job-failed-2"}, {"running": True}, ["retry", "close"]),
     ("building", False, {}, {}, []),
 ])
