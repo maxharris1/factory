@@ -56,11 +56,33 @@ def test_the_decision_file_states_the_draw_rule_for_several_harnesses() -> None:
     draw = _section(DECISION, "## How the draw works with several harnesses")
     assert '`sha256("<repo>#<ticket>:<role>")`' in draw
     assert "laid end to end from 0, and the harness whose range holds the value is drawn" in draw
-    assert "the remaining build shares are rescaled to total 100%" in draw
+    assert "the remaining build shares are rescaled to total 100% when they total more than 0" in draw
     assert "A review entry in the builder's family gets a chance of 0." in draw
     assert "`min(1, share / (1 - c))`" in draw
     assert "If the capped review chances total more than 1, each is divided by that total." in draw
     assert "`share / (1 - c)`, where" not in draw
+
+
+def test_the_decision_file_says_c_is_zero_without_a_made_build_draw() -> None:
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    assert "`c` is 0 for every family when the ticket has no build draw or a guard skipped the drawn builder" in draw
+    assert "each review chance is then its share, capped at 1" in draw
+
+
+def test_the_decision_file_says_shares_are_targets_not_frequencies() -> None:
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    assert "Saved and tracked shares are targets, not the frequencies the factory reaches." in draw
+
+
+def test_the_decision_file_qualifies_the_build_rescaling() -> None:
+    draw = _section(DECISION, "## How the draw works with several harnesses")
+    drift = _section(DECISION, "## When `config/routing.yml` changes under a saved override")
+    for section in (draw, drift):
+        assert "rescaled to total 100% when they total more than 0" in section
+        assert "rescaled to total 100%." not in section
+    assert "every remaining build chance is 0, nobody wins the draw and the ticket takes the build list order" in drift
+    assert "If no build entry remains, every harness in the build pool is off" in drift
+    assert "the ticket is queued `stuck` with `no eligible candidate for role 'build'`" in drift
 
 
 def test_the_decision_file_says_a_review_share_is_capped_by_the_builds_outside_its_family() -> None:

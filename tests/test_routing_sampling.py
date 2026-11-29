@@ -1123,6 +1123,51 @@ def test_a_builder_dropped_from_routing_yml_leaves_the_build_draw_and_the_others
     assert routing["builder"] == "codex"
 
 
+def test_a_builder_drift_leaving_only_zero_shares_draws_nobody_and_takes_the_list_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(codex={"build": 0}, gemini={"build": 100}, claude={"review": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["share"], build["chance"], build["picked"]) == ("codex", 0.0, 0.0, False)
+    assert build["skipped_reason"] is None
+    assert routing["builder"] == "codex"
+
+
+def test_a_builder_drift_leaving_no_build_entry_on_queues_the_ticket_stuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(gemini={"build": 100}, claude={"review": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    with queue.connect() as connection:
+        jobs = connection.execute("SELECT action, recipient, detail FROM jobs").fetchall()
+    assert [(job["action"], job["recipient"]) for job in jobs] == [("stuck", "grok")]
+    assert "no eligible candidate for role 'build' (toggled off:" in json.loads(jobs[0]["detail"])["detail"]
+
+
+def test_a_guard_skipped_build_draw_leaves_every_review_chance_uncorrected(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    minor = {"build": 10, "review": 10}
+    _change(tmp_path, "save", None, _override(claude={"build": 80, "review": 80}, codex=minor, gemini=minor))
+    _HARD_SKIPS["usage-held"](dispatcher, queue, "claude")
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["skipped_reason"]) == ("claude", "usage-held")
+    assert routing["builder"] == "codex"
+    review = routing["sample"]["review"]
+    assert (review["harness"], review["share"], review["chance"]) == ("claude", 0.8, 0.8)
+
+
 def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
