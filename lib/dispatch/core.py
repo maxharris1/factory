@@ -541,6 +541,10 @@ class DispatcherBase:
     def _fresh_route(
         self, ticket: TrackedTicket, built_by: str | None, *, built_outside: bool = False
     ) -> TrackedTicket:
+        if built_by is None and not built_outside:
+            named = self._routed_by_pending_go(ticket)
+            if named is not None:
+                return named
         try:
             picks = _router_picks(
                 ticket,
@@ -551,9 +555,8 @@ class DispatcherBase:
                 built_outside=built_outside,
             )
         except RoutingError as error:
-            named = self._routed_by_pending_go(ticket)
-            if named is not None:
-                return named
+            if not built_outside and self._pending_outside_ready(ticket):
+                return self._fresh_route(ticket, None, built_outside=True)
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing: {error}",
                 ticket.comments[-1].id if ticket.comments else "",
@@ -599,6 +602,23 @@ class DispatcherBase:
             } & self.refused_harnesses:
                 return routed
         return None
+
+    def _pending_outside_ready(self, ticket: TrackedTicket) -> bool:
+        if not ticket.ready_starts_review or self._job_builder_harness(ticket) is not None:
+            return False
+        base = ticket.factory_md or ticket.factory
+        for comment in ticket.comments:
+            if comment.edited_at is not None or self._is_handled(ticket, comment.id):
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if fields["kind"] == "ready" and self._trusted(
+                ticket, comment, fields, f"{base.builder_harness}-bot", role="builder"
+            ):
+                return True
+        return False
 
     def _job_builder_harness(self, ticket: TrackedTicket) -> str | None:
         with self._connect() as connection:

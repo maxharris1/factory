@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from lib import account_doctor, lane_limit, routing_settings, usage_readings
+from lib.dispatch import helpers
 from lib.dispatch.helpers import _route_go, _ticket_facts
 from lib.dispatch.types import RouteError
 from lib.device_pool import DevicePool
@@ -1201,8 +1202,72 @@ def test_a_legacy_pair_repo_reads_no_override_and_queues_todays_detail(
     assert live_reads == []
 
 
+def _jobs(queue: SQLiteJobQueue) -> list[tuple[str, str]]:
+    with queue.connect() as connection:
+        rows = connection.execute("SELECT action, recipient FROM jobs ORDER BY created_at, rowid").fetchall()
+    return [(row["action"], row["recipient"]) for row in rows]
+
+
+def _without_codex(entry: tuple) -> tuple:
+    return tuple(candidate for candidate in entry if candidate.harness != "codex")
+
+
+def _tracked_build_pool_edited() -> tuple[object, object]:
+    central = central_routing()
+    return replace(central, roles={**central.roles, "build": _without_codex(central.roles["build"])}), ROUTED
+
+
+def _small_build_pool_lacks_codex() -> tuple[object, object]:
+    central = central_routing()
+    small = central.budget_overrides["small"]
+    edited = {**central.budget_overrides, "small": {**small, "build": _without_codex(small["build"])}}
+    return replace(central, budget_overrides=edited), replace(factory(), routing=FactoryRouting(budget="small"))
+
+
+@pytest.mark.parametrize("edited", [_tracked_build_pool_edited, _small_build_pool_lacks_codex])
+def test_a_build_pool_with_no_harness_left_on_by_a_save_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: Callable[[], tuple[object, object]]
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(codex={"build": 100}, gemini={"review": 100}))
+    config, factory_config = edited()
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: config)
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=factory_config))
+
+    assert _jobs(queue) == [("stuck", "grok")]
+
+
+def test_an_outside_ready_starts_review_when_the_saved_build_pool_has_no_eligible_builder(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(gemini={"build": 100}, codex={"review": 100}))
+    dispatcher.refused_harnesses = frozenset({"gemini"})
+
+    dispatcher.process(_outside(_ready_comment()))
+
+    assert _jobs(queue) == [("review", "codex")]
+    assert _outcome(queue, "ready-1") == "queued-review"
+
+
+def test_an_outside_ready_with_no_cross_family_reviewer_left_on_goes_stuck(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _CODEX_BUILDS)
+
+    dispatcher.process(_outside(_ready_comment()))
+
+    with queue.connect() as connection:
+        jobs = connection.execute("SELECT action, recipient, detail FROM jobs").fetchall()
+    assert [(job["action"], job["recipient"]) for job in jobs] == [("stuck", "grok")]
+    assert "no eligible candidate for role 'review'" in json.loads(jobs[0]["detail"])["detail"]
+
+
 @pytest.mark.parametrize(("named", "harness"), [("builder", "claude"), ("reviewer", "gemini")])
-def test_a_go_naming_a_side_routes_as_named_under_a_save(tmp_path: Path, named: str, harness: str) -> None:
+def test_a_named_go_reads_no_override_and_takes_no_draw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_reads: list[object], named: str, harness: str
+) -> None:
+    draws: list[object] = []
+    real = helpers.draw
+    monkeypatch.setattr(helpers, "draw", lambda *args, **kwargs: draws.append(args) or real(*args, **kwargs))
     dispatcher, queue = setup(tmp_path)
     _change(tmp_path, "save", None, _CODEX_BUILDS)
 
@@ -1210,6 +1275,5 @@ def test_a_go_naming_a_side_routes_as_named_under_a_save(tmp_path: Path, named: 
         ticket(comment("go-1", _go(f"{named}={harness} "), author="grok-login"), factory_config=ROUTED)
     )
 
-    routing = _routing(queue, "build")
-    assert routing[named] == harness
-    assert "sample" not in routing
+    assert _routing(queue, "build")[named] == harness
+    assert (live_reads, draws) == ([], [])

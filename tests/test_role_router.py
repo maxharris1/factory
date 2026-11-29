@@ -1126,6 +1126,13 @@ def test_a_versioned_table_with_no_entry_in_the_pool_draws_nothing_and_reads_no_
     assert draw("build", _ticket(3), table, (Candidate("claude", "claude-opus-5-5"),), lookup, shares={}) is None
 
 
+def test_a_saved_table_with_no_entry_in_a_pool_holding_a_toggled_off_harness_fails_closed() -> None:
+    table = ShareTable(build=(BuildShare("codex", 1.0),), build_off=frozenset({"claude"}), version=1)
+    pool = (Candidate("claude", "claude-opus-5-5"), Candidate("grok", None))
+    with pytest.raises(RoutingError, match="toggled off: claude"):
+        draw("build", _ticket(3), table, pool, {}, shares={})
+
+
 def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     assert defaults_table(cfg) == ShareTable(

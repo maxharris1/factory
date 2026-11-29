@@ -970,6 +970,9 @@ def draw(
         chances = review_chances(table, taken, None if same_family else builder_family, build_pool, pool)
     entries = tuple(e for e in entries if e.harness in chances)
     if not entries:
+        toggled = sorted({c.harness for c in pool} & (table.build_off if role == "build" else table.review_off))
+        if toggled:
+            raise RoutingError(f"no eligible candidate for role {role!r} (toggled off: {', '.join(toggled)})")
         return None
     seed = f"{ticket.repo.lower()}#{ticket.ticket}:{role}"
     value = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big") / 2**64
