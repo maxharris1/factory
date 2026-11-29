@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 from typing import Any
 
@@ -118,6 +119,56 @@ RECORDED_UNKNOWN_ENV_RESPONSE: dict[str, dict[str, str]] = {
 }
 
 
+RECORDED_ENV_ID = "0e477120-dca1-11f1-8120-06b44be262b7"
+RECORDED_TIMESTAMP = "2026-11-29T01:07:47.901Z"
+RECORDED_RUN_NOT_CANCELLABLE_RESPONSE: dict[str, dict[str, str]] = {
+    "error": {"code": "run_not_cancellable", "message": "Run is already finished"}
+}
+ALIVE_RUN_STATUSES = frozenset({"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"})
+_NOT_FOUND: dict[str, dict[str, str]] = {"error": {"code": "not_found", "message": "Not found"}}
+_AGENT_PATH = re.compile(r"\A/v1/agents/(?P<agent>[^/]+)\Z")
+_RUN_PATH = re.compile(r"\A/v1/agents/(?P<agent>[^/]+)/runs/(?P<run>[^/]+)(?P<cancel>/cancel)?\Z")
+
+
+@dataclass
+class _FakeAgent:
+    id: str
+    repos: list[dict[str, str]]
+    run_id: str | None
+    run_status: str = "RUNNING"
+
+    def url(self) -> str:
+        return f"https://cursor.com/agents/{self.id}"
+
+    def agent_body(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "id": self.id,
+            "name": "QA lane",
+            "status": "ACTIVE",
+            "env": {"type": "cloud", "id": RECORDED_ENV_ID},
+            "repos": [{"url": repo["url"]} for repo in self.repos],
+            "workOnCurrentBranch": False,
+            "autoCreatePR": False,
+            "openAsCursorGithubApp": False,
+            "skipReviewerRequest": False,
+            "url": self.url(),
+            "createdAt": RECORDED_TIMESTAMP,
+            "updatedAt": RECORDED_TIMESTAMP,
+        }
+        if self.run_id is not None:
+            body["latestRunId"] = self.run_id
+        return body
+
+    def run_body(self) -> dict[str, Any]:
+        return {
+            "id": self.run_id,
+            "agentId": self.id,
+            "status": self.run_status,
+            "createdAt": RECORDED_TIMESTAMP,
+            "updatedAt": RECORDED_TIMESTAMP,
+        }
+
+
 @dataclass(frozen=True)
 class RecordedRequest:
     method: str
@@ -168,6 +219,9 @@ class CursorApiFake:
         self._lock = threading.Lock()
         self._requests: list[RecordedRequest] = []
         self._queue: deque[ScriptedResponse] = deque()
+        self._agents: dict[str, _FakeAgent] = {}
+        self._minted = 0
+        self.cancel_statuses: list[int] = []
         self._stop_event = threading.Event()
         self._server = _QuietThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self._thread = threading.Thread(
@@ -194,6 +248,25 @@ class CursorApiFake:
     def clear_requests(self) -> None:
         with self._lock:
             self._requests.clear()
+
+    def create_agent(self, *, with_run: bool = True, repos: list[dict[str, str]] | None = None) -> str:
+        with self._lock:
+            return self._create_agent_locked(repos or [], with_run=with_run).id
+
+    def latest_run_id(self, agent_id: str) -> str | None:
+        with self._lock:
+            return self._agents[agent_id].run_id
+
+    def set_run_status(self, agent_id: str, status: str) -> None:
+        with self._lock:
+            self._agents[agent_id].run_status = status
+
+    def _create_agent_locked(self, repos: list[dict[str, str]], *, with_run: bool) -> _FakeAgent:
+        self._minted += 1
+        suffix = f"00000000-0000-4000-8000-{self._minted:012d}"
+        agent = _FakeAgent(id=f"bc-{suffix}", repos=repos, run_id=f"run-{suffix}" if with_run else None)
+        self._agents[agent.id] = agent
+        return agent
 
     def queue_response(
         self,
@@ -263,7 +336,39 @@ class CursorApiFake:
             return ScriptedResponse(status=401, body=RECORDED_INVALID_API_KEY_RESPONSE)
         if recorded.method == "GET" and recorded.path == "/v1/environments":
             return ScriptedResponse(status=200, body=RECORDED_ENVIRONMENTS_RESPONSE)
-        return ScriptedResponse(status=404, body={"error": {"code": "not_found", "message": "Not found"}})
+        with self._lock:
+            return self._agent_route(recorded)
+
+    def _agent_route(self, recorded: RecordedRequest) -> ScriptedResponse:
+        if recorded.method == "POST" and recorded.path == "/v1/agents":
+            body = recorded.json_body if isinstance(recorded.json_body, dict) else {}
+            repos = body.get("repos") if isinstance(body.get("repos"), list) else []
+            agent = self._create_agent_locked(repos, with_run=True)
+            launched = {**agent.agent_body(), "env": {"type": "cloud"}, "repos": repos}
+            launched.pop("skipReviewerRequest")
+            return ScriptedResponse(status=201, body={"agent": launched, "run": agent.run_body()})
+        agent_match = _AGENT_PATH.match(recorded.path)
+        if recorded.method == "GET" and agent_match:
+            agent = self._agents.get(agent_match["agent"])
+            if agent is not None:
+                return ScriptedResponse(status=200, body=agent.agent_body())
+        run_match = _RUN_PATH.match(recorded.path)
+        if run_match:
+            agent = self._agents.get(run_match["agent"])
+            if agent is not None and agent.run_id == run_match["run"]:
+                if recorded.method == "GET" and not run_match["cancel"]:
+                    return ScriptedResponse(status=200, body=agent.run_body())
+                if recorded.method == "POST" and run_match["cancel"]:
+                    return self._cancel_locked(agent)
+        return ScriptedResponse(status=404, body=_NOT_FOUND)
+
+    def _cancel_locked(self, agent: _FakeAgent) -> ScriptedResponse:
+        if agent.run_status in ALIVE_RUN_STATUSES:
+            agent.run_status = "CANCELLED"
+            self.cancel_statuses.append(200)
+            return ScriptedResponse(status=200, body={"id": agent.run_id})
+        self.cancel_statuses.append(409)
+        return ScriptedResponse(status=409, body=RECORDED_RUN_NOT_CANCELLABLE_RESPONSE)
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         fake = self

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from lib import qa_runners
-from lib.qa_runners import LaunchError, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import AgentInfo, Lane, LaunchError, LaunchFailed, Launched, RunnerOutage, UsageLimit
 from lib.qa_runners.cursor_cloud import (
     API_VERSION,
     DEFAULT_API_BASE,
@@ -43,18 +43,21 @@ def _make_runner(
     env: dict[str, str] | None = None,
     key_env: str = DEFAULT_KEY_ENV,
     timeout_seconds: float = 2.0,
+    work_root: Path | None = None,
 ) -> CursorCloudRunner:
     config = CursorCloudConfig(
         api_base=api_base,
         key_env=key_env,
         timeout_seconds=timeout_seconds,
+        **({"work_root": work_root} if work_root is not None else {}),
     )
     environ = {key_env: "test-cursor-key"} if env is None else env
     return CursorCloudRunner(config, environ=environ)
 
 
-def test_cursor_cloud_not_yet_registered() -> None:
-    assert RUNNER_NAME not in qa_runners.registered()
+def test_cursor_cloud_is_registered() -> None:
+    assert RUNNER_NAME in qa_runners.registered()
+    assert isinstance(qa_runners.create(RUNNER_NAME), CursorCloudRunner)
 
 
 def test_ping_succeeds_and_returns_api_version() -> None:
@@ -338,3 +341,239 @@ def test_key_is_read_at_call_time() -> None:
         assert "MY_CURSOR_KEY" in str(invalid_exc.value)
         assert "crsr-injected" not in str(invalid_exc.value)
         assert "X-Evil" not in str(invalid_exc.value)
+
+
+BRIEF = "Drive the PR live. SECRET-BRIEF-TEXT-7731"
+
+
+def _lane(**overrides: Any) -> Lane:
+    fields: dict[str, Any] = {
+        "lane_id": "run-1:slice-1:1",
+        "brief": BRIEF,
+        "repo": "maxharris1/factory",
+        "base_ref": "main",
+        "environment_name": "factory",
+        "model": "composer-2",
+    }
+    fields.update(overrides)
+    return Lane(**fields)
+
+
+def _launch_posts(fake: CursorApiFake) -> list[Any]:
+    return [r for r in fake.requests if r.method == "POST" and r.path == "/v1/agents"]
+
+
+def test_launch_sends_brief_repo_base_ref_model_and_no_pr(tmp_path: Path) -> None:
+    with CursorApiFake(expected_key="k-1") as fake:
+        runner = _make_runner(fake.base_url, env={DEFAULT_KEY_ENV: "k-1"}, work_root=tmp_path)
+        launched = runner.launch(_lane())
+
+        [req] = fake.requests
+        assert req.method == "POST"
+        assert req.path == "/v1/agents"
+        assert req.header("Authorization") == "Bearer k-1"
+        assert req.json_body == {
+            "prompt": {"text": BRIEF},
+            "repos": [{"url": "https://github.com/maxharris1/factory", "startingRef": "main"}],
+            "autoCreatePR": False,
+            "model": {"id": "composer-2"},
+        }
+        agent_id = "bc-00000000-0000-4000-8000-000000000001"
+        assert launched == Launched(agent_id, f"https://cursor.com/agents/{agent_id}")
+
+
+def test_launch_omits_model_when_unset(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        runner.launch(_lane(model=None))
+        [req] = fake.requests
+        assert "model" not in req.json_body
+        assert "env" not in req.json_body
+
+
+def test_launch_replays_a_lane_id(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        first = runner.launch(_lane())
+        assert runner.launch(_lane()) == first
+        assert _make_runner(fake.base_url, work_root=tmp_path).launch(_lane()) == first
+        assert len(_launch_posts(fake)) == 1
+
+        markers = list((tmp_path / "lanes").glob("*.json"))
+        assert len(markers) == 1
+        text = markers[0].read_text()
+        assert "SECRET-BRIEF-TEXT" not in text
+        assert "test-cursor-key" not in text
+        assert first.agent_id in text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"repo": "maxharris1"},
+        {"repo": "../factory"},
+        {"repo": "max/fac/tory"},
+        {"repo": "max/fac tory"},
+        {"repo": "max/.."},
+        {"base_ref": "-main"},
+        {"base_ref": "a..b"},
+        {"base_ref": ""},
+        {"base_ref": "main branch"},
+        {"base_ref": "x" * 129},
+    ],
+)
+def test_launch_rejects_unsafe_repo_or_base_ref(tmp_path: Path, overrides: dict[str, str]) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        with pytest.raises(LaunchFailed):
+            runner.launch(_lane(**overrides))
+        assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        ({"agent": {"url": "https://cursor.com/agents/bc-1"}}, "agent.id"),
+        ({"agent": {"id": "../x", "url": "https://cursor.com/agents/bc-1"}}, "agent.id"),
+        ({"agent": {"id": "bc-1"}}, "agent.url"),
+        ({"agent": {"id": "bc-1", "url": "http://cursor.com/agents/bc-1"}}, "agent.url"),
+        ({"run": {}}, "agent.id"),
+    ],
+)
+def test_launch_rejects_a_reply_missing_agent_id_or_url(tmp_path: Path, body: dict[str, Any], field: str) -> None:
+    with CursorApiFake() as fake:
+        fake.queue_response(201, body)
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        with pytest.raises(LaunchFailed, match=field.replace(".", r"\.")):
+            runner.launch(_lane())
+        assert not list((tmp_path / "lanes").glob("*.json"))
+
+
+def test_stop_cancels_the_latest_run(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        agent_id = runner.launch(_lane()).agent_id
+        run_id = fake.latest_run_id(agent_id)
+        assert runner.status(agent_id) == "running"
+
+        assert runner.stop(agent_id) is None
+        cancels = [r for r in fake.requests if r.method == "POST" and r.path.endswith("/cancel")]
+        assert [r.path for r in cancels] == [f"/v1/agents/{agent_id}/runs/{run_id}/cancel"]
+        assert runner.status(agent_id) == "ended"
+
+
+def test_second_stop_on_a_finished_agent_raises_nothing(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        agent_id = runner.launch(_lane()).agent_id
+        fake.set_run_status(agent_id, "FINISHED")
+        fake.clear_requests()
+
+        assert runner.stop(agent_id) is None
+        assert runner.stop(agent_id) is None
+        cancels = [r for r in fake.requests if r.path.endswith("/cancel")]
+        assert len(cancels) == 2
+        assert fake.cancel_statuses == [409, 409]
+
+
+def test_second_stop_after_a_first_stop_raises_nothing(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        agent_id = runner.launch(_lane()).agent_id
+        runner.stop(agent_id)
+        assert runner.stop(agent_id) is None
+        assert fake.cancel_statuses == [200, 409]
+
+
+def test_stop_on_an_agent_with_no_run_sends_no_cancel(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent(with_run=False)
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        assert runner.stop(agent_id) is None
+        assert runner.status(agent_id) == "running"
+        assert not [r for r in fake.requests if r.path.endswith("/cancel")]
+
+
+def test_stop_raises_on_a_409_with_another_code(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.queue_response(200, {"id": agent_id, "latestRunId": fake.latest_run_id(agent_id)})
+        fake.queue_response(409, {"error": {"code": "conflict", "message": "Busy"}})
+        with pytest.raises(LaunchFailed):
+            runner.stop(agent_id)
+
+
+@pytest.mark.parametrize(
+    ("run_status", "expected"),
+    [
+        ("CREATING", "running"),
+        ("RUNNING", "running"),
+        ("WAITING_FOR_BACKGROUND_WORK", "running"),
+        ("FINISHED", "ended"),
+        ("ERROR", "ended"),
+        ("CANCELLED", "ended"),
+        ("EXPIRED", "ended"),
+        ("SOMETHING_NEW", "running"),
+    ],
+)
+def test_status_maps_every_run_state(tmp_path: Path, run_status: str, expected: str) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        fake.set_run_status(agent_id, run_status)
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        assert runner.status(agent_id) == expected
+
+
+@pytest.mark.parametrize("method", ["status", "stop", "describe"])
+@pytest.mark.parametrize("bad_id", ["../v1/environments", "bc-1/runs", "agent-1", ""])
+def test_unsafe_agent_ids_never_reach_a_url(tmp_path: Path, method: str, bad_id: str) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        if method == "describe":
+            assert runner.describe(bad_id) == AgentInfo("unknown", API_VERSION)
+        else:
+            with pytest.raises(LaunchFailed):
+                getattr(runner, method)(bad_id)
+        assert fake.requests == []
+
+
+def test_unsafe_run_id_never_reaches_a_url(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.queue_response(200, {"id": "bc-1", "latestRunId": "../../environments"})
+        with pytest.raises(LaunchFailed):
+            runner.status("bc-1")
+        assert len(fake.requests) == 1
+
+
+def test_describe_returns_the_env_id(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        assert runner.describe(agent_id) == AgentInfo("0e477120-dca1-11f1-8120-06b44be262b7", API_VERSION)
+
+
+def test_describe_swallows_errors_to_unknown(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        assert runner.describe("bc-missing") == AgentInfo("unknown", API_VERSION)
+        fake.queue_response(503, {"error": {"code": "unavailable", "message": "down"}})
+        assert runner.describe("bc-missing") == AgentInfo("unknown", API_VERSION)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(429, UsageLimit), (503, RunnerOutage), (400, LaunchFailed)],
+)
+@pytest.mark.parametrize("method", ["launch", "status", "stop"])
+def test_calls_classify_http_errors(tmp_path: Path, method: str, status: int, expected: type[LaunchError]) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.queue_response(status, {"error": {"code": "x", "message": "no"}})
+        with pytest.raises(expected):
+            if method == "launch":
+                runner.launch(_lane())
+            else:
+                getattr(runner, method)(agent_id)
