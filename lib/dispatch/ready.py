@@ -57,6 +57,7 @@ from lib.dispatch.types import (
     Comment,
     FailedCheck,
     Registration,
+    RouteError,
     TrackedTicket,
     stale_units,
 )
@@ -94,7 +95,11 @@ class ReadyMixin:
         comment: Comment,
         fields: Mapping[str, str],
     ) -> tuple[bool, str]:
-        handled, outcome = self._ready(ticket, comment, fields)
+        try:
+            handled, outcome = self._ready(ticket, comment, fields)
+        except RouteError as error:
+            self._reject_route(ticket, error)
+            return False, "ready-route-rejected"
         self._record_ci_wait(ticket, comment, fields["head"], outcome)
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:

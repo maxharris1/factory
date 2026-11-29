@@ -39,6 +39,7 @@ from lib.role_router import (
     RoutingConfig,
     RoutingError,
     Sample,
+    ShareTable,
     TicketFacts,
     build_role_for_ticket_type,
     central_routing,
@@ -423,6 +424,7 @@ def _router_picks(
     *,
     sample: Sample | None = None,
     guards: Callable[[str], GuardFacts] | None = None,
+    share_table: Callable[[RoutingConfig], ShareTable] = defaults_table,
     built_outside: bool = False,
 ) -> RouterPicks | None:
     base = ticket.factory_md or ticket.factory
@@ -431,7 +433,7 @@ def _router_picks(
     central = central_routing()
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
-    table = defaults_table(central) if guards is not None and central is not None else None
+    table = functools.cache(lambda: share_table(central))
     facts = functools.cache(lambda: _ticket_facts(ticket))
     looked_up = None if guards is None else functools.cache(guards)
 
@@ -441,12 +443,12 @@ def _router_picks(
         if sample is not None:
             return getattr(sample, role)
         pool, source = slot_pool(slot, routing=central, factory=base)
-        if table is None or source != "routing.yml" or (role == "build" and built_outside):
+        if looked_up is None or central is None or source != "routing.yml" or (role == "build" and built_outside):
             return None
         return draw(
             role,
             facts(),
-            table,
+            table(),
             pool,
             looked_up,
             shares=central.shares,
