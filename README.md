@@ -2113,7 +2113,8 @@ app-server` with no model turn, and falls back to the newest rollout when
 that read gives no number. A job's own Codex reads stay on the rollout. It
 creates no job row. It prints one line per account and device pair: the
 sign-in status, the 5-hour and 7-day percentages, and `read now`,
-the reading's age and source, or why the pair was not read. A count line
+the stored reading's age and the source that read it, or why the pair was
+not read. A count line
 follows, and `--json` prints the pairs as a list. Cursor is not read and
 stays on `orch usage record`. The command reads no credential file and
 signs nothing in. "Usage refresh" in [docs/ACCOUNTS.md](docs/ACCOUNTS.md)

@@ -197,7 +197,8 @@ WHERE COALESCE(excluded.source_at, excluded.observed_at) > COALESCE({TABLE}.sour
 """
 
 _ACCOUNT_UPSERT = f"""
-INSERT INTO {TABLE} (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, source, account)
+INSERT INTO {TABLE}
+    (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, source, account)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (harness, bot, device, window) DO UPDATE SET
     used = excluded.used,
