@@ -14,13 +14,19 @@ def _segment(harness: str, views: list[dict], now: float) -> dict:
     fresh = [view for view in views if view["entry"]["headroom"] is not None]
     if not fresh:
         return {"harness": harness, "pct": None}
-    view = min(fresh, key=lambda v: v["entry"]["headroom"])
-    entry = view["entry"]
+    mean = sum(v["entry"]["headroom"] for v in fresh) / len(fresh)
+    if any(v["limit"] for v in fresh):
+        tone = "bad"
+    elif len(fresh) == 1:
+        tone = fresh[0]["tone"]
+    else:
+        tone = efficiency._tone(mean)
+    entry = min(fresh, key=lambda v: v["entry"]["headroom"])["entry"]
     fullest = max((entry[w] for w in efficiency.WINDOWS if entry[w]["state"] == "ok"), key=lambda w: w["used"])
     return {
         "harness": harness,
-        "pct": efficiency._half_up(entry["headroom"] * 100),
-        "tone": "bad" if view["limit"] else view["tone"],
+        "pct": efficiency._half_up(mean * 100),
+        "tone": tone,
         "resets": None if fullest["resets_at"] is None else duration(fullest["resets_at"] - now),
     }
 
@@ -30,7 +36,8 @@ def _line(entry: dict, view: dict | None) -> str:
     if view is None:
         return f"{entry['harness']} {entry['account']}: not tracked{limit}"
     (w5, _), (w7, _) = view["windows"]
-    return f"{entry['harness']} {efficiency._name(entry)}: 5-hour {w5}, 7-day {w7}{limit}"
+    room = "" if entry["headroom"] is None else f"{efficiency._half_up(entry['headroom'] * 100)}% headroom, "
+    return f"{entry['harness']} {efficiency._name(entry)}: {room}5-hour {w5}, 7-day {w7}{limit}"
 
 
 def chip_model(snapshot: dict) -> dict:
@@ -41,9 +48,12 @@ def chip_model(snapshot: dict) -> dict:
     pools: dict[str, list[dict]] = {}
     for view in tracked:
         pools.setdefault(view["entry"]["harness"], []).append(view)
+    segments = [_segment(harness, pool, now) for harness, pool in pools.items()]
+    live = [segment for segment in segments if segment["pct"] is not None]
+    phone = {**min(live, key=lambda s: s["pct"]), "harness": "usage"} if live else {"harness": "usage", "pct": None}
     return {
-        "segments": [_segment(harness, pool, now) for harness, pool in pools.items()],
-        "phone": _segment("usage", tracked, now) if tracked else None,
+        "segments": segments,
+        "phone": phone if segments else None,
         "title": "\n".join(["Subscription headroom", *(_line(e, v) for e, v in zip(accounts, views))]),
     }
 
