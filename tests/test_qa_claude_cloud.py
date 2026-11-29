@@ -2269,6 +2269,57 @@ def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
             assert b"SECRET_SIG_TOKEN" not in text
 
 
+def test_remote_launch_replayed_under_a_new_account_stops_under_the_launch_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    original_account = tmp_path / "original-account"
+    dispatch_reply = transport.exchange
+    lost: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch_reply(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not lost:
+            lost.append(reply)
+            return Exchanged(255, b"", "Connection closed")
+        return reply
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    with pytest.raises(RunnerOutage):
+        _ssh_runner(tmp_path, transport, target=target, config_dir=original_account).launch(_lane())
+    (bot_state / "mode.json").write_text(json.dumps({"session_config_dir": str(original_account)}), encoding="utf-8")
+
+    replayer = _ssh_runner(tmp_path, transport, target=target, config_dir=tmp_path / "new-account")
+    launched = replayer.launch(_lane())
+    replayer.stop(launched.agent_id)
+
+    assert [req["config_dir"] for req in _requests(transport, "stop")] == [str(original_account)]
+    assert replayer.status(launched.agent_id) == "ended"
+
+
+def test_remote_launch_ok_false_payload_is_never_replayed_as_a_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, _bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    sid = "session_01TestClaude0001"
+    failed = json.dumps({"ok": False, "error": "rate limit", "session_id": sid, "url": f"https://claude.ai/code/{sid}"})
+    monkeypatch.setattr(
+        _claude_cloud_exec,
+        "_run_pty",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout=failed, stderr=""),
+    )
+
+    with pytest.raises(UsageLimit):
+        _ssh_runner(tmp_path, transport, target=target).launch(_lane())
+    with pytest.raises(UsageLimit):
+        _ssh_runner(tmp_path, transport, target=target).launch(_lane())
+
+    assert len(_requests(transport, "launch")) == 2
+    assert not list((tmp_path / "work" / "sessions").glob("*.json"))
+
+
 def test_remote_stop_on_another_host_keeps_a_not_found_session_running(tmp_path: Path) -> None:
     old_transport, old_state = _bot_transport(tmp_path, "old")
     new_transport, new_state = _bot_transport(tmp_path, "new")

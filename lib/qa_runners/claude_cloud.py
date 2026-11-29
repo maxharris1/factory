@@ -1147,8 +1147,11 @@ class ClaudeCloudRunner:
             helper = self._helper()
             if helper is None:
                 proc, checkout = self._local_launch(lane, remote_url, cli_environment, resolved_config_dir)
+                launch_config_dir = resolved_config_dir
             else:
-                proc, checkout = self._remote_launch(helper, lane, remote_url, cli_environment, resolved_config_dir)
+                proc, checkout, launch_config_dir = self._remote_launch(
+                    helper, lane, remote_url, cli_environment, resolved_config_dir
+                )
 
             combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
             if _looks_like_trust_prompt(combined):
@@ -1158,15 +1161,9 @@ class ClaudeCloudRunner:
                 )
             if proc.returncode != 0:
                 raise _classify_cli_failure("claude --cloud failed", combined, proc.returncode)
-            stripped = _strip_ansi(combined).strip()
-            if stripped.startswith("{"):
-                try:
-                    payload = json.loads(stripped)
-                except ValueError:
-                    payload = None
-                if isinstance(payload, dict) and payload.get("ok") is False:
-                    err_text = str(payload.get("error") or payload.get("message") or combined)
-                    raise _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
+            err_text = _claude_cloud_exec.launch_payload_error(combined)
+            if err_text is not None:
+                raise _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
 
             launched, machine = parse_launch_output(combined)
             self._persist_markers(
@@ -1174,7 +1171,7 @@ class ClaudeCloudRunner:
                 launched,
                 checkout=checkout,
                 machine=machine,
-                config_dir=resolved_config_dir,
+                config_dir=launch_config_dir,
                 host=None if helper is None else helper.target.label,
             )
             self._by_lane[lane.lane_id] = launched
@@ -1217,7 +1214,7 @@ class ClaudeCloudRunner:
         remote_url: str,
         cli_environment: str | None,
         config_dir: str,
-    ) -> tuple[subprocess.CompletedProcess[str], str]:
+    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
         launch_timeout = self.config.launch_timeout_seconds
         proc, reply = helper.run(
             LaunchRequest(
@@ -1238,7 +1235,8 @@ class ClaudeCloudRunner:
             ),
             timeout=launch_timeout + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS + _SSH_SLACK_SECONDS,
         )
-        return proc, _reply_text(reply, "checkout")
+        launch_config_dir = reply.get("config_dir", config_dir)
+        return proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.

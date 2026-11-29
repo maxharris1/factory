@@ -242,6 +242,19 @@ def _strip_ansi(text: str) -> str:
     return _ESCAPE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
 
 
+def launch_payload_error(output: str) -> str | None:
+    plain = _strip_ansi(output).strip()
+    if not plain.startswith("{"):
+        return None
+    try:
+        payload = json.loads(plain)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and payload.get("ok") is False:
+        return str(payload.get("error") or payload.get("message") or output)
+    return None
+
+
 def launch_fields(output: str) -> tuple[str | None, str | None, str]:
     plain = _strip_ansi(output).strip()
     machine = "unknown"
@@ -1166,7 +1179,7 @@ def _op_version(req: VersionRequest, environ: Mapping[str, str], _home: Path) ->
     return {"ok": True, "returncode": 0, "stdout": stdout, "stderr": stderr, "version": version}
 
 
-def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str] | None:
+def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str | None] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1178,10 +1191,12 @@ def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str] | None:
         return None
     if not all(isinstance(data.get(key), str) for key in fields):
         return None
-    return {key: data[key] for key in fields}
+    if "config_dir" not in data or not isinstance(data["config_dir"], (str, type(None))):
+        return None
+    return {key: data[key] for key in (*fields, "config_dir")}
 
 
-def _write_launch_receipt(path: Path, receipt: Mapping[str, str]) -> None:
+def _write_launch_receipt(path: Path, receipt: Mapping[str, str | None]) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -1208,10 +1223,18 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
             output = json.dumps(
                 {"session_id": receipt["session_id"], "url": receipt["url"], "machine": receipt["machine"]}
             )
-            return {"ok": True, "returncode": 0, "output": output, "checkout": receipt["checkout"]}
+            return {
+                "ok": True,
+                "returncode": 0,
+                "output": output,
+                "checkout": receipt["checkout"],
+                "config_dir": receipt["config_dir"],
+            }
         reply = _launch_session(req, environ, home, work_root)
-        session_id, view_url, machine = launch_fields(str(reply["output"]))
-        if session_id and view_url:
+        launch_output = str(reply["output"])
+        session_id, view_url, machine = launch_fields(launch_output)
+        failed = launch_payload_error(launch_output) is not None or _looks_like_trust_prompt(launch_output)
+        if session_id and view_url and not failed:
             _write_launch_receipt(
                 receipt_path,
                 {
@@ -1220,9 +1243,10 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                     "url": view_url,
                     "machine": machine,
                     "checkout": str(reply["checkout"]),
+                    "config_dir": req.config_dir,
                 },
             )
-        return reply
+        return {**reply, "config_dir": req.config_dir}
 
 
 def _launch_session(
