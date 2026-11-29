@@ -698,7 +698,7 @@ def remote_target_from_machines(
 
 def _helper_script() -> str:
     source = _HELPER_SOURCE.read_text(encoding="utf-8")
-    inner = shlex.quote('exec python3 -I -S -c "$1"')
+    inner = shlex.quote('echo; exec python3 -I -S -c "$1"')
     script = f"exec {LOGIN_SHELL} -lc {inner} {LOGIN_NAME} {shlex.quote(source)}"
     if len(script.encode("utf-8")) > _MAX_HELPER_SCRIPT_BYTES:
         raise LaunchFailed(f"claude exec helper exceeds {_MAX_HELPER_SCRIPT_BYTES} bytes as one ssh argument")

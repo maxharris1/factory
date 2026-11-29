@@ -1893,7 +1893,7 @@ def test_helper_script_runs_the_exec_helper_under_the_login_shell() -> None:
     script = _helper_script()
     assert len(script.encode()) < 120_000
     words = shlex.split(script)
-    assert words[:5] == ["exec", "bash", "-lc", 'exec python3 -I -S -c "$1"', "orch-job"]
+    assert words[:5] == ["exec", "bash", "-lc", 'echo; exec python3 -I -S -c "$1"', "orch-job"]
     assert words[-1] == Path(_claude_cloud_exec.__file__).read_text(encoding="utf-8")
 
 
@@ -1920,3 +1920,29 @@ def test_helper_script_answers_a_version_request_end_to_end(tmp_path: Path) -> N
     reply = json.loads(last)
     assert reply["ok"] is True
     assert reply["version"] == "2.1.323"
+
+
+class _LoginShellTransport:
+    def __init__(self, env: Mapping[str, str]) -> None:
+        self.env = dict(env)
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        raise AssertionError("the helper channel exchanges bytes")
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        proc = subprocess.run(
+            ["/bin/sh", "-c", argv[-1]], input=input, capture_output=True, timeout=timeout, env=self.env, check=False
+        )
+        return Exchanged(proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace"))
+
+
+@pytest.mark.parametrize("profile_output", ["build host", "build host\\n"])
+def test_remote_ping_reads_the_reply_after_unended_login_profile_output(tmp_path: Path, profile_output: str) -> None:
+    bot_home = tmp_path / "bot-home"
+    bot_home.mkdir()
+    (bot_home / ".bash_profile").write_text(f"printf '{profile_output}'\n", encoding="utf-8")
+    bin_dir = tmp_path / "bot-bin"
+    _write_fake_claude(bin_dir, tmp_path / "bot-state")
+    path = f"{bin_dir}:{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin"
+    runner, _config_dir = _remote_runner(tmp_path, _LoginShellTransport({"HOME": str(bot_home), "PATH": path}))
+    assert runner.ping() == "2.1.323"
