@@ -75,7 +75,10 @@ DASHBOARD_DIR. POST /api/settings, from the signed-in approver, checks the
 change against the device row in the served status.json and only writes a
 request file <id>.json into that directory. The orch host applies it
 (`orch settings apply`); this server never touches machines.yml or runs
-anything. Setting the spool without actions is a configuration error, and
+anything. A body with target "routing" ({target, op: "save" or "reset",
+expect, value for a save}) is checked only for its shape and that expect is
+still routing_editor.version in status.json; the orch host judges the shares
+and audits. Setting the spool without actions is a configuration error, and
 without it /api/settings is 404.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
@@ -1463,6 +1466,38 @@ ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
     "signout": lambda p: [p["device"]],
 }
 
+ROUTING_OPS = ("save", "reset")
+ROUTING_ROLES = ("build", "review")
+ROUTING_DIFFICULTIES = ("hard", "any", "easy")
+ROUTING_OP_KEYS = {
+    "save": frozenset({"target", "op", "expect", "value"}),
+    "reset": frozenset({"target", "op", "expect"}),
+}
+ROUTING_HARNESS = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+MAX_ROUTING_HARNESSES = 8
+
+
+def _is_routing_version(value: object) -> bool:
+    return value is None or type(value) is int
+
+
+def _is_share(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 100
+
+
+def _is_routing_block(block: object) -> bool:
+    return (isinstance(block, dict) and "difficulty" in block
+            and set(block) <= {"difficulty", *ROUTING_ROLES}
+            and isinstance(block["difficulty"], str)
+            and block["difficulty"] in ROUTING_DIFFICULTIES
+            and all(_is_share(block[role]) for role in ROUTING_ROLES if role in block))
+
+
+def _is_routing_shape(value: object) -> bool:
+    return (isinstance(value, dict) and len(value) <= MAX_ROUTING_HARNESSES
+            and all(isinstance(name, str) and ROUTING_HARNESS.fullmatch(name)
+                    and _is_routing_block(block) for name, block in value.items()))
+
 
 def is_bot_login(login: str) -> bool:
     return login.endswith("[bot]") or BOT_USER.fullmatch(login.casefold()) is not None
@@ -2140,6 +2175,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         require_approver(actions, session)
         if payload.get("target") == "account":
             return self._account_settings(session, payload)
+        if payload.get("target") == "routing":
+            return self._routing_settings(session, payload)
         field = payload.get("field")
         valid = FIELDS.get(field) if isinstance(field, str) else None
         if valid is None:
@@ -2202,6 +2239,34 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
+        return 202, {"id": request["id"]}, []
+
+    def _routing_settings(self, session: Session, payload: dict):
+        op = payload.get("op")
+        if not isinstance(op, str) or op not in ROUTING_OPS:
+            raise ApiError(400, "bad-op")
+        if set(payload) != ROUTING_OP_KEYS[op]:
+            raise ApiError(400, "bad-keys")
+        expect = payload["expect"]
+        if not _is_routing_version(expect) or (
+            op == "save" and not _is_routing_shape(payload["value"])
+        ):
+            raise ApiError(400, "bad-value")
+        status = read_status(self.server.root_fd)
+        editor = status.get("routing_editor")
+        if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
+            editor["version"]
+        ):
+            raise ApiError(404, "not-in-snapshot")
+        if type(expect) is not type(editor["version"]) or expect != editor["version"]:
+            raise ApiError(409, "changed")
+        request = {
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **payload,
+        }
+        self.server.spool.submit(request, applied_ids(status))
         return 202, {"id": request["id"]}, []
 
     def _account_signin(self, actions: Actions, session: Session | None, payload: dict):

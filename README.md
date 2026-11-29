@@ -2653,7 +2653,14 @@ cannot reach the orch host, and the orch host's credentials stay there:
    not signed in on (404), a `<harness>-default` account (declared or not)
    or an external account (403), or a stale `expect` or existing id (409).
    A `max_jobs` value must be 1-64; its `expect` may be any declared value.
-   [docs/ACCOUNTS.md](docs/ACCOUNTS.md) lists every op and code. Without the
+   [docs/ACCOUNTS.md](docs/ACCOUNTS.md) lists every op and code. A body
+   with `target: "routing"` saves or resets the routing shares:
+   `{target, op: "save"|"reset", expect, value}`, `value` only for a save.
+   The server checks only its shape (400 `bad-op`, `bad-keys` or
+   `bad-value`), that `status.json` has a `routing_editor` (404
+   `not-in-snapshot`) and that `expect` is still its `version` (409
+   `changed`). The orch host judges totals, harness names and pools and
+   keeps the audit. Without the
    variable, `/api/settings` is 404; setting it without
    `DASHBOARD_GITHUB_CLIENT_ID` is a configuration error. At most 20
    requests wait at once.
