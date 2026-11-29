@@ -49,8 +49,10 @@ the job's telemetry row, on the existing heartbeat flush. A reading is keyed
 by account, device and window in `usage_account_readings`, so two accounts
 signed in on one device keep their own, and replaces one only when it
 was written later (`updated_at`). Each row names the source that read
-its numbers (`source`, moved only with them); a NULL source, written by
-older code, is the harness's SOURCES name. `usage_readings`, keyed by harness, bot (the login's
+its numbers (`source`) with the `observed_at` it was written with
+(`source_observed_at`). Older code replaces the numbers and leaves both
+as they were, so a row whose source is NULL or stamped with another
+`observed_at` is the harness's SOURCES name. `usage_readings`, keyed by harness, bot (the login's
 OS user) and device, is the table older binaries read and write: only the
 device's own login account's readings go there too. `stored` reads both
 tables; a `usage_readings` row wins only when written later. Its
@@ -127,6 +129,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     source_at REAL,
     account TEXT,
     source TEXT,
+    source_observed_at REAL,
     PRIMARY KEY (harness, bot, device, window)
 )
 """
@@ -152,11 +155,17 @@ CREATE TABLE IF NOT EXISTS {ACCOUNT_READINGS} (
     absent INTEGER NOT NULL DEFAULT 0,
     source_at REAL,
     source TEXT,
+    source_observed_at REAL,
     PRIMARY KEY (account, device, window)
 )
 """
 
-ADDED_COLUMNS = {"absent": "INTEGER NOT NULL DEFAULT 0", "source_at": "REAL", "source": "TEXT"}
+ADDED_COLUMNS = {
+    "absent": "INTEGER NOT NULL DEFAULT 0",
+    "source_at": "REAL",
+    "source": "TEXT",
+    "source_observed_at": "REAL",
+}
 BACKUP_LABEL = "usage-accounts"
 
 OBSERVATIONS = "usage_observations"
@@ -183,22 +192,8 @@ CREATE TABLE IF NOT EXISTS {ACCOUNT_OBSERVATIONS} (
 """
 
 _UPSERT = f"""
-INSERT INTO {TABLE} (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, source)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (harness, bot, device, window) DO UPDATE SET
-    used = excluded.used,
-    resets_at = excluded.resets_at,
-    observed_at = excluded.observed_at,
-    job_id = excluded.job_id,
-    absent = excluded.absent,
-    source_at = excluded.source_at,
-    source = excluded.source
-WHERE COALESCE(excluded.source_at, excluded.observed_at) > COALESCE({TABLE}.source_at, {TABLE}.observed_at)
-"""
-
-_ACCOUNT_UPSERT = f"""
 INSERT INTO {TABLE}
-    (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, source, account)
+    (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, source, source_observed_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (harness, bot, device, window) DO UPDATE SET
     used = excluded.used,
@@ -208,6 +203,24 @@ ON CONFLICT (harness, bot, device, window) DO UPDATE SET
     absent = excluded.absent,
     source_at = excluded.source_at,
     source = excluded.source,
+    source_observed_at = excluded.source_observed_at
+WHERE COALESCE(excluded.source_at, excluded.observed_at) > COALESCE({TABLE}.source_at, {TABLE}.observed_at)
+"""
+
+_ACCOUNT_UPSERT = f"""
+INSERT INTO {TABLE}
+    (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, source, source_observed_at,
+    account)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (harness, bot, device, window) DO UPDATE SET
+    used = excluded.used,
+    resets_at = excluded.resets_at,
+    observed_at = excluded.observed_at,
+    job_id = excluded.job_id,
+    absent = excluded.absent,
+    source_at = excluded.source_at,
+    source = excluded.source,
+    source_observed_at = excluded.source_observed_at,
     account = excluded.account
 WHERE COALESCE(excluded.source_at, excluded.observed_at) > COALESCE({TABLE}.source_at, {TABLE}.observed_at)
 """
@@ -220,7 +233,8 @@ def updated_at(row: str = "") -> str:
 
 
 _READINGS_COLUMNS = (
-    "account, device, window, harness, bot, used, resets_at, observed_at, job_id, absent, source_at, source"
+    "account, device, window, harness, bot, used, resets_at, observed_at, job_id, absent, source_at, source,"
+    " source_observed_at"
 )
 _READINGS_CONFLICT = f"""
 ON CONFLICT (account, device, window) DO UPDATE SET
@@ -232,11 +246,12 @@ ON CONFLICT (account, device, window) DO UPDATE SET
     job_id = excluded.job_id,
     absent = excluded.absent,
     source_at = excluded.source_at,
-    source = excluded.source
+    source = excluded.source,
+    source_observed_at = excluded.source_observed_at
 WHERE {updated_at("excluded")} > {updated_at(ACCOUNT_READINGS)}
 """
 ACCOUNT_READINGS_UPSERT = f"""
-INSERT INTO {ACCOUNT_READINGS} ({_READINGS_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO {ACCOUNT_READINGS} ({_READINGS_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 {_READINGS_CONFLICT}
 """
 _SEED_READINGS = f"""
@@ -302,7 +317,7 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(OBSERVATIONS_DDL)
     added = [(TABLE, ADDED_COLUMNS)]
     if ACCOUNT_READINGS in tables(connection):
-        added.append((ACCOUNT_READINGS, {"source": ADDED_COLUMNS["source"]}))
+        added.append((ACCOUNT_READINGS, {name: ADDED_COLUMNS[name] for name in ("source", "source_observed_at")}))
     for table, wanted in added:
         columns = _columns(connection, table)
         for name, kind in wanted.items():
@@ -654,7 +669,7 @@ def store(
         connection.execute(statements.observe, (*scope, source_at, absent))
         newest = connection.execute(statements.newest, scope).fetchall()
         connection.execute(statements.prune, (*scope, newest[-1][0]))
-        values = (r.used, r.resets_at, r.observed_at, job_id, absent, source_at, source)
+        values = (r.used, r.resets_at, r.observed_at, job_id, absent, source_at, source, r.observed_at)
         if not keyed:
             connection.execute(_UPSERT, (harness, bot, device, r.window, *values))
         elif own_login:
@@ -710,14 +725,21 @@ class StoredRow:
     absent: object
     source_at: object
     source: object
+    source_observed_at: object
 
     def reading(self) -> Reading | None:
         return from_row(self.window, self.used, self.resets_at, self.observed_at, self.absent)
 
     def source_name(self) -> str | None:
-        if self.source in SOURCE_NAMES:
+        if self.source in SOURCE_NAMES and self.source_observed_at == self.observed_at:
             return str(self.source)
         return SOURCES.get(str(self.harness))
+
+
+def _source_columns(columns: set[str]) -> str:
+    return ", ".join(
+        f"{name if name in columns else 'NULL'} AS {name}" for name in ("source", "source_observed_at")
+    )
 
 
 def stored(
@@ -730,20 +752,20 @@ def stored(
     present = tables(connection)
     parts = []
     if ACCOUNT_READINGS in present:
-        named_by = "source" if "source" in _columns(connection, ACCOUNT_READINGS) else "NULL"
+        named_by = _source_columns(_columns(connection, ACCOUNT_READINGS))
         parts.append(
             "SELECT account, device, harness, bot, window, used, resets_at, observed_at, absent, source_at,"
-            f" {named_by} AS source, 0 AS rank FROM {ACCOUNT_READINGS}"
+            f" {named_by}, 0 AS rank FROM {ACCOUNT_READINGS}"
         )
     if TABLE in present:
         columns = _columns(connection)
         named = ACCOUNT_SQL if "account" in columns else DEFAULT_ACCOUNT_SQL
         absent = "absent" if "absent" in columns else "0"
         source_at = "source_at" if "source_at" in columns else "NULL"
-        named_by = "source" if "source" in columns else "NULL"
+        named_by = _source_columns(columns)
         parts.append(
             f"SELECT {named} AS account, device, harness, bot, window, used, resets_at, observed_at,"
-            f" {absent} AS absent, {source_at} AS source_at, {named_by} AS source, 1 AS rank FROM {TABLE}"
+            f" {absent} AS absent, {source_at} AS source_at, {named_by}, 1 AS rank FROM {TABLE}"
         )
     if not parts:
         return None
@@ -752,7 +774,8 @@ def stored(
     newest = f"MAX({observed}, COALESCE({source}, {observed}))"
     rows = connection.execute(
         f"""
-        SELECT account, device, harness, bot, window, used, resets_at, observed_at, absent, source_at, source FROM (
+        SELECT account, device, harness, bot, window, used, resets_at, observed_at, absent, source_at, source,
+            source_observed_at FROM (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY account, device, window ORDER BY {newest} DESC, rank
             ) AS n

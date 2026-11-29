@@ -562,7 +562,8 @@ When the live read gives no number, the rollout's reading is stored, and
 `live: timed out`. A live read gives source `live`. A job's own Codex reads
 stay on the rollout. Each stored reading keeps the source that read it, and
 the printed and dashboard source is that of the reading shown, so a pass
-that stores nothing newer keeps showing the earlier reading's source.
+that stores nothing newer keeps showing the earlier reading's source. A
+reading an older `orch` binary stored shows its harness's usual source.
 The reads run in parallel under one 30 second deadline. It stores each
 reading under its own account and device and creates no job row.
 

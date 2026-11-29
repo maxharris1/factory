@@ -302,6 +302,56 @@ def test_a_rollout_reading_that_replaces_a_live_one_is_shown_as_rollout(world) -
     assert dashboard_source(world, NOW) == (0.5, "rollout")
 
 
+OLDER_UPSERTS = {
+    usage_readings.TABLE: f"""
+        INSERT INTO {usage_readings.TABLE}
+            (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, account)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (harness, bot, device, window) DO UPDATE SET
+            used = excluded.used, resets_at = excluded.resets_at, observed_at = excluded.observed_at,
+            job_id = excluded.job_id, absent = excluded.absent, source_at = excluded.source_at,
+            account = excluded.account
+        WHERE excluded.source_at > COALESCE({usage_readings.TABLE}.source_at, {usage_readings.TABLE}.observed_at)
+    """,
+    usage_readings.ACCOUNT_READINGS: f"""
+        INSERT INTO {usage_readings.ACCOUNT_READINGS}
+            (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, account)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (account, device, window) DO UPDATE SET
+            harness = excluded.harness, bot = excluded.bot, used = excluded.used, resets_at = excluded.resets_at,
+            observed_at = excluded.observed_at, job_id = excluded.job_id, absent = excluded.absent,
+            source_at = excluded.source_at
+        WHERE excluded.source_at > {usage_readings.updated_at(usage_readings.ACCOUNT_READINGS)}
+    """,
+}
+
+
+@pytest.mark.parametrize("tables", [
+    (usage_readings.TABLE, usage_readings.ACCOUNT_READINGS),
+    (usage_readings.TABLE,),
+    (usage_readings.ACCOUNT_READINGS,),
+])
+def test_a_reading_an_older_writer_replaces_is_shown_by_its_harness_source(world, tables: tuple[str, ...]) -> None:
+    transport = Transport()
+    assert reported(world, transport, NOW).source == "live"
+
+    _, connection, _ = world
+    observed = NOW + 120
+    for table in tables:
+        for window, used in (("five_hour", 0.42), ("seven_day", 0.63)):
+            connection.execute(OLDER_UPSERTS[table], (
+                "codex", "codex-bot", "far", window, used, int(NOW) + 7320, observed, "old-job", 0, observed,
+                "codex-default",
+            ))
+    connection.commit()
+
+    transport.usage["far-codex-bot", None] = Exchanged(1, b"", "")
+    replaced = reported(world, transport, NOW + 180)
+    shown = (replaced.five_hour, replaced.seven_day, replaced.reading_age, replaced.source)
+    assert shown == (0.42, 0.63, 60, "rollout")
+    assert dashboard_source(world, NOW + 180) == (0.42, "rollout")
+
+
 def test_codex_with_no_live_number_and_no_rollout_is_a_failed_probe(world) -> None:
     transport = Transport()
     transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n'

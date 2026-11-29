@@ -51,7 +51,7 @@ def read(queue: SQLiteJobQueue, account: str, used: float, at: float) -> None:
         for window in usage_readings.WINDOWS:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, "claude", "claude-bot", used, int(NOW) + 3600, at, "probe", 0, at, None),
+                (account, "box", window, "claude", "claude-bot", used, int(NOW) + 3600, at, "probe", 0, at, None, None),
             )
 
 
