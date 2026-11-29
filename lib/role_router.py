@@ -406,6 +406,7 @@ _UNKNOWN_RUNS: Mapping[str, str | None] = MappingProxyType(
     {"model": None, "model_source": "unknown", "effort": None, "effort_source": "unknown"})
 BUILD_ROLES: tuple[str, ...] = tuple(role for role in ROLE_SLOTS if role.split(":")[0] == "build")
 RUNNER_DEFAULT = "runner default"
+PICKED_FOR: Mapping[str, str] = MappingProxyType({"plan": "plans_for", "review": "reviews_for"})
 
 
 @dataclass(frozen=True)
@@ -540,9 +541,10 @@ def _repo_lines(config: RoutingConfig, role: str, repos: Repos, waiters: Waiters
         if facts.routing is None:
             continue
         routed = _routed_pool(config, role, facts)
-        if not routed.efforts_run or (routed.source == "routing.yml" and routed.efforts_run == central):
+        rank = _first(routed, _eligible)
+        if rank is None or (routed.source == "routing.yml" and routed.efforts_run == central):
             continue
-        found.append(_repo_entry(config, repo, routed, 1, waiters))
+        found.append(_repo_entry(config, repo, routed, rank, waiters))
     return found
 
 
@@ -565,7 +567,7 @@ def _role_row(config: RoutingConfig, role: str, waiters: Waiters, pinned: Mappin
         for cand in candidates:
             waiter = waiters.get(WAITER_BOTS[cand["harness"]])
             cand["effective"] = _effective(cand["harness"], cand["model"], cand["effort"], waiter)
-        if role != "plan":
+        if role not in PICKED_FOR:
             row["repos"] = _repo_lines(config, role, repos, waiters)
     elif launch == ORCHESTRATOR_WAITER:
         row["runs"] = _own(pinned.get(ORCHESTRATOR_BOT), ORCHESTRATOR_WAITER)
@@ -574,40 +576,72 @@ def _role_row(config: RoutingConfig, role: str, waiters: Waiters, pinned: Mappin
     return row
 
 
-def _plan_picks(config: RoutingConfig, factory: RepoRouting | None) -> tuple[list[dict], RoutedPool]:
-    """Which plan candidate each build kind's builder plans on: the first on its harness, else the build pick."""
-    plan = _routed_pool(config, "plan", factory)
-    plans = []
+def _eligible(cand: Candidate, excluded: str | None = None) -> bool:
+    family, hint = family_for(cand.harness, cand.model)
+    return family is not None and hint in (None, family) and family != excluded
+
+
+def _first(routed: RoutedPool, keep: Callable[[Candidate], bool]) -> int | None:
+    return next((rank for rank, (cand, _) in enumerate(routed.efforts_run, 1) if keep(cand)), None)
+
+
+def _takes(slot: str, builder: Candidate | None) -> Callable[[Candidate], bool]:
+    if slot == "plan":
+        return lambda cand: builder is not None and cand.harness == builder.harness and _eligible(cand)
+    excluded = None if builder is None else family_for(builder.harness, builder.model)[0]
+    return lambda cand: _eligible(cand, excluded)
+
+
+def _picks(config: RoutingConfig, slot: str, factory: RepoRouting | None) -> tuple[list[dict], RoutedPool]:
+    """Which `slot` candidate each build kind's job runs: a plan on its builder's harness, else the build pick
+    plans; a review outside its builder's family."""
+    pool = _routed_pool(config, slot, factory)
+    picks = []
     for role in BUILD_ROLES:
-        builds = _routed_pool(config, role, factory).efforts_run
-        builder = builds[0][0].harness if builds else None
-        rank = next((rank for rank, (cand, _) in enumerate(plan.efforts_run, 1) if cand.harness == builder), None)
-        plans.append({"build": role, "builder": builder, "rank": rank})
-    return plans, plan
+        builds = _routed_pool(config, role, factory)
+        at = _first(builds, _eligible)
+        builder = None if at is None else builds.efforts_run[at - 1][0]
+        picks.append({"build": role, "builder": None if builder is None else builder.harness,
+                      "rank": _first(pool, _takes(slot, builder))})
+    return picks, pool
 
 
-def _planned(plans: list[dict], plan: RoutedPool) -> list[tuple]:
-    return [(entry["build"], entry["builder"], entry["rank"] and plan.efforts_run[entry["rank"] - 1])
-            for entry in plans]
+def _picked(slot: str, picks: list[dict], pool: RoutedPool) -> tuple:
+    """What a `slot` job runs for each build kind. A plan line also names its builder's harness."""
+    return pool.source, [(entry["build"], slot == "plan" and entry["builder"],
+                          entry["rank"] and pool.efforts_run[entry["rank"] - 1]) for entry in picks]
 
 
-def _plan_on_builders(config: RoutingConfig, row: dict, repos: Repos, waiters: Waiters) -> None:
-    plans, central = _plan_picks(config, None)
-    for cand in row["candidates"]:
-        cand["plans_for"] = [entry["build"] for entry in plans if entry["rank"] == cand["rank"]]
-    row["plans"] = plans
-    row["repos"] = []
+def _repo_picks(config: RoutingConfig, slot: str, repos: Repos, waiters: Waiters,
+                central: tuple) -> tuple[list[dict], list[dict]]:
+    """Each repository whose `slot` picks differ from routing.yml's: a line per picked candidate naming the
+    build kinds it runs for, and the build kinds no candidate runs for."""
+    lines, unpicked = [], []
     for repo, facts in repos.items():
         if facts.routing is None:
             continue
-        mine, plan = _plan_picks(config, facts)
-        if _planned(mine, plan) == _planned(plans, central):
+        mine, pool = _picks(config, slot, facts)
+        if _picked(slot, mine, pool) == central:
             continue
-        for rank in range(1, len(plan.efforts_run) + 1):
+        for rank in range(1, len(pool.efforts_run) + 1):
             builds = [entry["build"] for entry in mine if entry["rank"] == rank]
             if builds:
-                row["repos"].append({**_repo_entry(config, repo, plan, rank, waiters), "plans_for": builds})
-        row["plans"].extend({"repo": repo, **entry} for entry in mine if entry["rank"] is None)
+                lines.append({**_repo_entry(config, repo, pool, rank, waiters), PICKED_FOR[slot]: builds})
+        unpicked.extend({"repo": repo, **entry} for entry in mine if entry["rank"] is None)
+    return lines, unpicked
+
+
+def _plan_on_builders(config: RoutingConfig, row: dict, repos: Repos, waiters: Waiters) -> None:
+    plans, central = _picks(config, "plan", None)
+    for cand in row["candidates"]:
+        cand["plans_for"] = [entry["build"] for entry in plans if entry["rank"] == cand["rank"]]
+    row["repos"], unpicked = _repo_picks(config, "plan", repos, waiters, _picked("plan", plans, central))
+    row["plans"] = plans + unpicked
+
+
+def _review_outside_builders(config: RoutingConfig, row: dict, repos: Repos, waiters: Waiters) -> None:
+    reviews, central = _picks(config, "review", None)
+    row["repos"], row["unreviewed"] = _repo_picks(config, "review", repos, waiters, _picked("review", reviews, central))
 
 
 def role_matrix(path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None, repos: Repos | None = None) -> dict:
@@ -629,6 +663,7 @@ def role_matrix(path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None
         return {"state": "invalid", "errors": errors, "roles": [], "waiters": status}
     rows = {role: _role_row(config, role, known, pinned, repos or {}) for role in ROLE_SLOTS}
     _plan_on_builders(config, rows["plan"], repos or {}, known)
+    _review_outside_builders(config, rows["review"], repos or {}, known)
     unrouted = [{"harness": harness, **_own(pinned[bot], f"waiter-{bot}.yml")}
                 for harness, bot in WAITER_BOTS.items() if status.get(bot) == "ok"]
     return {"state": "ok", "budget": config.budget, "ceiling": EFFORT_CEILING_BY_BUDGET[config.budget],

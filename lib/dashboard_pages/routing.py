@@ -45,6 +45,8 @@ def _flags(cand: dict) -> list[str]:
         harness = cand["harness"]
         flags.append(f"plans for {', '.join(cand['plans_for'])}" if cand["plans_for"]
                      else f"skipped: no build kind builds on {harness}")
+    if "reviews_for" in cand:
+        flags.append(f"reviews for {', '.join(cand['reviews_for'])}")
     return flags
 
 
@@ -68,6 +70,11 @@ def _plan_line(entry: dict) -> str:
     return f"{repo}{entry['build']} builds on {entry['builder']}, with no plan candidate on it: the build pick plans"
 
 
+def _unreviewed_line(entry: dict) -> str:
+    return (f"{entry['repo']} · {entry['build']} builds on {entry['builder']}, "
+            "with no review candidate outside its family")
+
+
 def _repo_source(entry: dict) -> str:
     budget = f" at factory.md budget {entry['budget']}" if entry["budget"] else ""
     return f"{entry['repo']} · {REPO_WORDS[entry['source']]}{budget}: "
@@ -87,6 +94,8 @@ def _dispatched(row: dict) -> str:
         pool = _span("muted", f"falls back to factory.md {side}: its model, else the waiter's")
     plans = "".join(f'<div class="rt-plans">{_e(_plan_line(entry))}</div>'
                     for entry in row.get("plans", []) if entry["rank"] is None)
+    plans += "".join(f'<div class="rt-plans">{_e(_unreviewed_line(entry))}</div>'
+                     for entry in row.get("unreviewed", []))
     return pool + plans + "".join(_repo(entry) for entry in row.get("repos", []))
 
 

@@ -12,7 +12,7 @@ GOLDEN = {
     "efficiency.CSS": "159fdfbcc55b166f35d0fc8a141641a773e92ee2a5fae1224a6ae0d777336120",
     "efficiency.SCRIPT": "997f9c391299a200bb1580ccdfe68aa42a3911f30e2e0daba8c8b0d91abc6388",
     "routing.CSS": "dc65b1e85011b72b51cd43220f06e1aec2799f9830be999e5e016f9ccc7fe093",
-    "routing.SCRIPT": "3f20fa24cea83e9e916e47afd6cb4deb920caf1ffe5f835a33fa11a41b966622",
+    "routing.SCRIPT": "212aeedf7a8ccc05c87a19e67af77712086f4a8320bf23a66efa45669a8c2ae0",
     "TELEMETRY_CSS": "649dcbbee7a9591b4dac5c5d49a14247192fb5baffe024921698d935b8437071",
     "__TELEMETRY__": "a36660b73d6a3ff62efe3db3e1e644deb2aa93f51ddf1021c50b9c150f96e114",
     "seeded/main": "59a2d241ad6053216102cff2cdef0ab661a86b9f2512c6646cb3d5d3c70430ef",
