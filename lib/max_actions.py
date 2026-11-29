@@ -128,6 +128,7 @@ def wait_of(
     approve_comment_id: str | None = None,
     hold_reasons: str | None = None,
     stop_comment_id: str | None = None,
+    queue_hold_head: str | None = None,
 ) -> Wait | None:
     """Why a ticket in `state` waits on Max, or None when it does not.
     `parked_outcome` is the plan or review outcome recorded for the comment
@@ -140,6 +141,8 @@ def wait_of(
         reasons = {part.strip() for part in (hold_reasons or "").split(",") if part.strip()}
         if "visual-qa-review" in reasons:
             return Wait("visual-qa-review", approve_comment_id, "visual-qa-review")
+        return Wait("awaiting-ok", approve_comment_id)
+    if state == "merge-queue" and queue_hold_head:
         return Wait("awaiting-ok", approve_comment_id)
     if state in ("capped", "blocked"):
         return Wait(state, stop_comment_id or question_id)
@@ -202,7 +205,8 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
                {"hold.approve_comment_id" if holds else "NULL"} AS approve_comment_id,
                {hold_reasons_col} AS hold_reasons,
                {stop} AS stop_comment_id,
-               {running} AS running
+               {running} AS running,
+               {column("queue_hold_head")} AS queue_hold_head
         FROM ticket_state AS state
         {f'''LEFT JOIN ({parked}) AS parked
           ON parked.repo = state.repo AND parked.ticket_id = state.ticket_id
@@ -218,7 +222,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
             key: None if value is None else str(value)
             for key, value in zip(
                 ("question_id", "stuck_comment_id", "parked", "approve_comment_id",
-                 "hold_reasons", "stop_comment_id", "running"),
+                 "hold_reasons", "stop_comment_id", "running", "queue_hold_head"),
                 tuple(row)[2:],
             )
         }
