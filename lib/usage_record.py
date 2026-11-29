@@ -130,7 +130,9 @@ def store(database: Path, reading: ExternalReading) -> bool:
                 ),
             ).rowcount > 0
             if ACCOUNT_READINGS in tables(connection):
-                values = (reading.used, reading.resets_at, reading.observed_at, EXTERNAL_JOB, 0, reading.observed_at)
+                values = (
+                    reading.used, reading.resets_at, reading.observed_at, EXTERNAL_JOB, 0, reading.observed_at, None
+                )
                 keyed = (reading.account, EXTERNAL_DEVICE, reading.window, reading.harness, reading.account, *values)
                 written = connection.execute(ACCOUNT_READINGS_UPSERT, keyed).rowcount > 0 and written
         except BaseException:

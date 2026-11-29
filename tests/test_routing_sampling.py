@@ -485,7 +485,8 @@ def _read_usage(queue: SQLiteJobQueue, account: str, used: float) -> None:
         for window in usage_readings.WINDOWS:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, "gemini", "gemini-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60),
+                (account, "box", window, "gemini", "gemini-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60,
+                 None),
             )
 
 

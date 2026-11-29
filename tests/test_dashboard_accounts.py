@@ -481,7 +481,7 @@ def test_without_a_reading_the_cursor_reason_points_at_orch_usage_record() -> No
 
 def stored_row(window: str, used: float | None, resets_at: int | None, observed_at: float,
                account: object = "claude-default", device: object = "box") -> StoredRow:
-    return StoredRow(account, device, "claude", "claude-bot", window, used, resets_at, observed_at, 0, None)
+    return StoredRow(account, device, "claude", "claude-bot", window, used, resets_at, observed_at, 0, None, None)
 
 
 DAY = 86_400

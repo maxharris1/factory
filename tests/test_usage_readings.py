@@ -1968,8 +1968,8 @@ def test_the_migration_seeds_the_account_table_without_rebuilding_the_old_one(tm
         ("claude-default", "box", "five_hour", "claude", "claude-bot", 0.4, 0),
         ("codex-default", "pc", "seven_day", "codex", "codex-bot", None, 2),
     ]
-    assert new_sql[0] == old_sql[0].replace(", PRIMARY KEY", ", account TEXT, PRIMARY KEY"), (
-        "only a column is added, no table is rebuilt"
+    assert new_sql[0] == old_sql[0].replace(", PRIMARY KEY", ", source TEXT, account TEXT, PRIMARY KEY"), (
+        "only columns are added, no table is rebuilt"
     )
 
 
