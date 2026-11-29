@@ -29,7 +29,7 @@ from types import MappingProxyType
 import pytest
 
 from conftest import unguarded_env
-from lib import codex_rollout, lane_limit, telemetry, usage_probe, usage_readings
+from lib import codex_app_server, codex_rollout, lane_limit, telemetry, usage_probe, usage_readings
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
 from lib.device_pool import DevicePool
@@ -250,6 +250,40 @@ def test_a_codex_reading_without_a_usable_event_time_is_no_observation(stamp: ob
     found = {"rate_limits": {"primary": {"used_percent": 1, "window_minutes": 300, "resets_at": FIVE_HOUR_RESET}},
              "timestamp": stamp}
     assert parse_codex(found, CAPTURED) == []
+
+
+APP_SERVER = FIXTURES / "codex-0.172.0-app-server-rate-limits.jsonl"
+LIVE_NOW = 1795840000.0  # 2026-11-27T05:46:40Z, before the fixture's resets
+
+
+def test_parse_codex_live_reads_the_fixture_at_the_time_asked() -> None:
+    answer = [json.loads(line) for line in APP_SERVER.read_text(encoding="utf-8").splitlines()]
+    result = next(line["result"] for line in answer if line.get("id") == 2)
+    driven = {"rateLimits": codex_app_server._windows(result["rateLimits"])}
+    read = [
+        Reading("five_hour", 0.12, 1795850000, LIVE_NOW, 0, LIVE_NOW),
+        Reading("seven_day", 0.34, 1796400000, LIVE_NOW, 0, LIVE_NOW),
+    ]
+    assert usage_readings.parse_codex_live(result, LIVE_NOW) == read
+    assert usage_readings.parse_codex_live(driven, LIVE_NOW) == read
+
+    limits = result["rateLimits"]
+    swapped = {"rateLimits": {"primary": limits["secondary"], "secondary": limits["primary"]}}
+    assert usage_readings.parse_codex_live(swapped, LIVE_NOW) == read
+    null_weekly = {"rateLimits": {**limits, "secondary": None}}
+    assert usage_readings.parse_codex_live(null_weekly, LIVE_NOW) == [
+        read[0], Reading("seven_day", None, None, LIVE_NOW, 1, LIVE_NOW)]
+    no_reset = {"rateLimits": {"primary": {"usedPercent": 12, "windowDurationMins": 300},
+                               "secondary": {**limits["secondary"], "resetsAt": 1}}}
+    assert usage_readings.parse_codex_live(no_reset, LIVE_NOW) == [
+        Reading("five_hour", None, None, LIVE_NOW, 0, LIVE_NOW),
+        Reading("seven_day", None, None, LIVE_NOW, 0, LIVE_NOW)]
+    for empty in ({"rateLimits": {}}, {"rateLimits": {"primary": None, "secondary": None}}):
+        assert usage_readings.parse_codex_live(empty, LIVE_NOW) == [
+            Reading("five_hour", None, None, LIVE_NOW, 0, LIVE_NOW),
+            Reading("seven_day", None, None, LIVE_NOW, 0, LIVE_NOW)]
+    for nothing in ({"rateLimits": None, "why": "timed out"}, {}, None, []):
+        assert usage_readings.parse_codex_live(nothing, LIVE_NOW) == []
 
 
 TOKEN_COUNT_NULL = (b'{"timestamp":"2026-11-14T16:26:00.000Z","type":"event_msg","payload":'

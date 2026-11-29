@@ -477,27 +477,57 @@ def parse_codex(found: object, now: float) -> list[Reading]:
     if emitted is None or emitted > now + CLOCK_SKEW_SECONDS:
         return []
     observed = min(emitted, now)
-    limits = found.get("rate_limits")
+
+    def resets(info: dict) -> int | None:
+        resets_at = reset_time(info.get("resets_at"), now)
+        seconds = _number(info.get("resets_in_seconds"))
+        if resets_at is None and seconds is not None and seconds >= 0:
+            resets_at = reset_time(round(emitted + seconds), now)
+        return resets_at
+
+    return _codex_windows(found.get("rate_limits"), "window_minutes", "used_percent", resets, observed, emitted)
+
+
+def parse_codex_live(found: object, now: float) -> list[Reading]:
+    """The windows in one `account/rateLimits/read` answer, observed now.
+
+    `found` is lib/codex_app_server.py's line or the server's own result:
+    `rateLimits.primary` and `secondary` with `usedPercent`,
+    `windowDurationMins` and `resetsAt`. Windows map as in `parse_codex`.
+    No `rateLimits` object (the driver's `why` line) gives nothing."""
+    limits = found.get("rateLimits") if isinstance(found, dict) else None
+    if not isinstance(limits, dict):
+        return []
+    return _codex_windows(
+        limits, "windowDurationMins", "usedPercent", lambda info: reset_time(info.get("resetsAt"), now), now, now
+    )
+
+
+def _codex_windows(
+    limits: object,
+    minutes_key: str,
+    used_key: str,
+    resets: Callable[[dict], int | None],
+    observed: float,
+    source_at: float,
+) -> list[Reading]:
     readings: dict[str, Reading] = {}
     for key in ("primary", "secondary"):
         info = limits.get(key) if isinstance(limits, dict) else None
         if not isinstance(info, dict):
             continue
-        minutes = info.get("window_minutes")
+        minutes = info.get(minutes_key)
         window = CODEX_WINDOW_MINUTES.get(minutes) if type(minutes) is int else None
         if window is None or window in readings:
             continue
-        resets_at = reset_time(info.get("resets_at"), now)
-        seconds = _number(info.get("resets_in_seconds"))
-        if resets_at is None and seconds is not None and seconds >= 0:
-            resets_at = reset_time(round(emitted + seconds), now)
+        resets_at = resets(info)
         readings[window] = (
-            missing(window, observed, 0, emitted)
+            missing(window, observed, 0, source_at)
             if resets_at is None
-            else Reading(window, used_percent(info.get("used_percent")), resets_at, observed, 0, emitted)
+            else Reading(window, used_percent(info.get(used_key)), resets_at, observed, 0, source_at)
         )
     return [
-        readings.get(window) or missing(window, observed, 1 if readings else 0, emitted) for window in WINDOWS
+        readings.get(window) or missing(window, observed, 1 if readings else 0, source_at) for window in WINDOWS
     ]
 
 
