@@ -15,7 +15,14 @@ import sqlite3
 import pytest
 
 from lib import (
-    account_doctor, account_requests, account_signin, device_monitor, signin_attempt, signin_broker, usage_refresh,
+    account_doctor,
+    account_requests,
+    account_signin,
+    device_monitor,
+    signin_attempt,
+    signin_broker,
+    usage_readings,
+    usage_refresh,
 )
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_pages.settings import ADD_HARNESSES
@@ -23,6 +30,8 @@ from lib.machines_yml import Account, Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
 from lib.signin_wake import announce
 from tests.test_account_doctor import NOW, DoctorTransport, poller_config, sign_out_claude_b
+from tests.test_usage_refresh import NOW as REFRESH_NOW
+from tests.test_usage_refresh import live, rollout
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs" / "ACCOUNTS.md"
@@ -452,3 +461,28 @@ def test_the_doc_states_the_usage_refresh_cadence() -> None:
     assert "Max signs in." not in drops
     assert [name for name in ("usage_refresh.py `due`", "`SLOT_SECONDS`", "`account_doctor.due`",
                               "`HELD_INTERVAL_SECONDS`", "`INTERVAL_SECONDS`") if name not in paragraph] == []
+
+
+CODEX_AGE_CLAIMS = (
+    "A Codex number the refresh pass read live is dated at that read, so each refresh makes it fresh again.",
+    "A Codex number from a rollout, a job's own read or the refresh pass's fallback when the live read gives no"
+    " number, is dated by the session event it came from, so it ages even when the device is read again.",
+)
+
+
+def test_the_doc_dates_a_codex_reading_by_how_it_was_read() -> None:
+    def ages(reply: bytes) -> list[int | None]:
+        connection = sqlite3.connect(":memory:")
+        found = []
+        for at in (REFRESH_NOW, REFRESH_NOW + 1800):
+            usage_readings.store(connection, harness="codex", bot="codex-bot", device="far",
+                                 job_id=usage_refresh.JOB_ID, readings=usage_refresh.READERS["codex"].parse(reply, at).readings)
+            found.append(usage_readings.freshness_by_pair(usage_readings.stored(connection) or [], at)[
+                "codex-default", "far"].age)
+        return found
+
+    assert ages(live(30) + rollout(96)) == [0, 0]
+    assert ages(rollout(96)) == [3600, 5400]
+    text = " ".join(doc().split())
+    assert [claim for claim in CODEX_AGE_CLAIMS if claim not in text] == []
+    assert "an idle Codex device ages even when it is read again" not in text

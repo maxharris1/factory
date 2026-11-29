@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, lane_limit, schema, self_deploy, usage_readings, usage_refresh
+from lib import cli, codex_app_server, dashboard_usage, lane_limit, schema, self_deploy, usage_readings, usage_refresh
 from lib.device_pool import DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -62,6 +62,18 @@ def rollout(percent: float) -> bytes:
     return json.dumps({"rate_limits": limits, "timestamp": "2027-01-15T07:00:00Z"}).encode() + b"\n"
 
 
+APP_SERVER = Path(__file__).parent / "fixtures" / "usage" / "codex-0.172.0-app-server-rate-limits.jsonl"
+APP_SERVER_LIMITS = json.loads(APP_SERVER.read_text(encoding="utf-8").splitlines()[-1])["result"]["rateLimits"]
+
+
+def live(percent: float) -> bytes:
+    windows = codex_app_server._windows(APP_SERVER_LIMITS)
+    for window in windows.values():
+        window["usedPercent"] = percent
+        window["resetsAt"] = int(NOW) + 7200
+    return json.dumps({"rateLimits": windows}).encode() + b"\n"
+
+
 def agy_usage(remaining: float) -> bytes:
     buckets = [{"id": f"gemini-{w}", "window": w, "reset_time": RESET, "remaining_fraction": remaining}
                for w in ("5h", "weekly")]
@@ -80,7 +92,7 @@ class Transport:
         self.usage: dict[tuple[str, str | None], bytes | Exchanged] = {
             ("far-claude-bot", None): get_usage(20),
             ("far-claude-bot", "claude-b"): get_usage(40),
-            ("far-codex-bot", None): rollout(30),
+            ("far-codex-bot", None): live(30) + rollout(50),
             ("far-gemini-bot", None): agy_usage(0.9),
         }
         self.reads: list[tuple[str, str, str | None, bytes]] = []
@@ -133,7 +145,7 @@ def test_one_pass_reads_claude_codex_and_gemini_for_the_signed_in_pairs(world) -
     assert {key: (r.outcome, r.source) for key, r in results.items() if r.outcome == "read"} == {
         ("claude-default", "far"): ("read", "get_usage"),
         ("claude-b", "far"): ("read", "get_usage"),
-        ("codex-default", "far"): ("read", "rollout"),
+        ("codex-default", "far"): ("read", "live"),
         ("gemini-default", "far"): ("read", "agy /usage"),
     }
     assert sorted(transport.reads, key=str) == sorted([
@@ -226,6 +238,130 @@ def test_a_failed_probe_fails_only_its_own_pair(world) -> None:
     assert {account for account, _, _ in stored(connection)} == {"claude-default"}
 
 
+def codex_reads(transport: Transport) -> int:
+    return sum(alias == "far-codex-bot" for _, alias, _, _ in transport.reads)
+
+
+@pytest.mark.parametrize(("reply", "why"), [
+    (b"", "no reply"),
+    (b'{"rateLimits": null, "why": "timed out"}\n', "timed out"),
+    (b'{"rateLimits": null, "why": "refused", "code": -32600}\n', "refused"),
+    (b'{"rateLimits": {}}\n', "no number"),
+    (b'{"rateLimits": null, "why": "made up"}\n', "no number"),
+])
+def test_codex_falls_back_to_the_rollout_when_the_live_read_gives_no_number(world, reply: bytes, why: str) -> None:
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = reply + rollout(50)
+    result = refresh(world, transport)["codex-default", "far"]
+
+    assert (result.outcome, result.source, result.detail) == ("read", "rollout", f"live: {why}")
+    _, connection, _ = world
+    assert stored(connection)[("codex-default", "far", "seven_day")][:3] == ("codex", "codex-bot", 0.5)
+    assert codex_reads(transport) == 1
+
+
+def reported(world: tuple[SQLiteJobQueue, sqlite3.Connection, Path], transport: Transport,
+             now: float) -> usage_refresh.PairUsage:
+    _, connection, _ = world
+    results = list(refresh(world, transport, now).values())
+    pairs = usage_refresh.report(results, usage_readings.stored(connection) or [], now)
+    return next(pair for pair in pairs if (pair.account, pair.device) == ("codex-default", "far"))
+
+
+def dashboard_source(world: tuple[SQLiteJobQueue, sqlite3.Connection, Path], now: float) -> tuple[object, object]:
+    _, connection, path = world
+    usage = dashboard_usage.read_usage(connection, now, config_of(path))
+    entry = next(entry for entry in usage["accounts"] if entry["account"] == "codex-default")
+    return entry["five_hour"]["used"], entry["source"]
+
+
+@pytest.mark.parametrize("later", [
+    Exchanged(1, b"", ""),
+    b'{"rateLimits": null, "why": "timed out"}\n' + rollout(96),
+])
+def test_a_live_reading_a_later_pass_keeps_is_still_shown_as_live(world, later: bytes | Exchanged) -> None:
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = live(12) + rollout(96)
+    first = reported(world, transport, NOW)
+    assert (first.five_hour, first.reading_age, first.source) == (0.12, 0, "live")
+    assert dashboard_source(world, NOW) == (0.12, "live")
+
+    transport.usage["far-codex-bot", None] = later
+    kept = reported(world, transport, NOW + 60)
+    assert (kept.five_hour, kept.reading_age, kept.source) == (0.12, 60, "live")
+    assert dashboard_source(world, NOW + 60) == (0.12, "live")
+
+
+def test_a_rollout_reading_that_replaces_a_live_one_is_shown_as_rollout(world) -> None:
+    transport = Transport()
+    assert reported(world, transport, NOW - 7200).source == "live"
+
+    transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n' + rollout(50)
+    replaced = reported(world, transport, NOW)
+    assert (replaced.five_hour, replaced.reading_age, replaced.source) == (0.5, 3600, "rollout")
+    assert dashboard_source(world, NOW) == (0.5, "rollout")
+
+
+OLDER_UPSERTS = {
+    usage_readings.TABLE: f"""
+        INSERT INTO {usage_readings.TABLE}
+            (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, account)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (harness, bot, device, window) DO UPDATE SET
+            used = excluded.used, resets_at = excluded.resets_at, observed_at = excluded.observed_at,
+            job_id = excluded.job_id, absent = excluded.absent, source_at = excluded.source_at,
+            account = excluded.account
+        WHERE excluded.source_at > COALESCE({usage_readings.TABLE}.source_at, {usage_readings.TABLE}.observed_at)
+    """,
+    usage_readings.ACCOUNT_READINGS: f"""
+        INSERT INTO {usage_readings.ACCOUNT_READINGS}
+            (harness, bot, device, window, used, resets_at, observed_at, job_id, absent, source_at, account)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (account, device, window) DO UPDATE SET
+            harness = excluded.harness, bot = excluded.bot, used = excluded.used, resets_at = excluded.resets_at,
+            observed_at = excluded.observed_at, job_id = excluded.job_id, absent = excluded.absent,
+            source_at = excluded.source_at
+        WHERE excluded.source_at > {usage_readings.updated_at(usage_readings.ACCOUNT_READINGS)}
+    """,
+}
+
+
+@pytest.mark.parametrize("tables", [
+    (usage_readings.TABLE, usage_readings.ACCOUNT_READINGS),
+    (usage_readings.TABLE,),
+    (usage_readings.ACCOUNT_READINGS,),
+])
+def test_a_reading_an_older_writer_replaces_is_shown_by_its_harness_source(world, tables: tuple[str, ...]) -> None:
+    transport = Transport()
+    assert reported(world, transport, NOW).source == "live"
+
+    _, connection, _ = world
+    observed = NOW + 120
+    for table in tables:
+        for window, used in (("five_hour", 0.42), ("seven_day", 0.63)):
+            connection.execute(OLDER_UPSERTS[table], (
+                "codex", "codex-bot", "far", window, used, int(NOW) + 7320, observed, "old-job", 0, observed,
+                "codex-default",
+            ))
+    connection.commit()
+
+    transport.usage["far-codex-bot", None] = Exchanged(1, b"", "")
+    replaced = reported(world, transport, NOW + 180)
+    shown = (replaced.five_hour, replaced.seven_day, replaced.reading_age, replaced.source)
+    assert shown == (0.42, 0.63, 60, "rollout")
+    assert dashboard_source(world, NOW + 180) == (0.42, "rollout")
+
+
+def test_codex_with_no_live_number_and_no_rollout_is_a_failed_probe(world) -> None:
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n'
+    result = refresh(world, transport)["codex-default", "far"]
+
+    assert (result.outcome, result.detail) == ("probe failed", f"live: timed out; rollout: {usage_refresh.NO_READING}")
+    _, connection, _ = world
+    assert "codex-default" not in {account for account, _, _ in stored(connection)}
+
+
 def test_a_harness_has_a_reader_or_a_not_tracked_reason() -> None:
     for harness in schema.HARNESSES:
         assert (harness in usage_refresh.READERS) != (harness in usage_readings.NOT_TRACKED), harness
@@ -262,6 +398,27 @@ def test_a_usage_held_account_takes_work_after_a_refresh(world) -> None:
     assert claimed[1].account == "claude-default"
 
 
+def test_a_codex_account_held_at_96_percent_takes_work_after_a_refresh_reads_1_percent(world) -> None:
+    queue, connection, path = world
+    poller_adopts(queue, path)
+    usage_readings.store(
+        connection, harness="codex", bot="codex-bot", device="far", job_id="job-1",
+        readings=usage_readings.parse_codex(json.loads(rollout(96)), NOW), account="codex-default",
+    )
+    connection.commit()
+    queue.enqueue(JobRequest("owner/repo", "t", "build", "codex", "go-t", 600), dedupe_key="codex:t")
+    pool = DevicePool(queue, config_of(path))
+    assert pool.claim("codex") is None
+
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = live(1) + rollout(96)
+    assert refresh(world, transport)["codex-default", "far"].source == "live"
+
+    claimed = pool.claim("codex")
+    assert claimed is not None
+    assert claimed[1].account == "codex-default"
+
+
 def test_a_read_still_running_at_the_deadline_fails_only_its_own_pair(world, monkeypatch) -> None:
     monkeypatch.setattr(usage_refresh, "DEADLINE_SECONDS", 0.2)
     release = threading.Event()
@@ -288,7 +445,7 @@ REFRESHED = [
     "claude-default@pc unreachable 5h - 7d - unreachable: no ssh_alias for claude on pc",
     "claude-default@far ok 5h 20% 7d 20% read now",
     "claude-b@far signed-out 5h 40% 7d 40% 2h old (get_usage); signed-out: not logged in",
-    "codex-default@far ok 5h 30% 7d 30% 1h old (rollout)",
+    "codex-default@far ok 5h 30% 7d 30% read now",
     "cursor-default@far ok 5h - 7d - not tracked: " + usage_readings.NOT_TRACKED["cursor"],
     "gemini-default@far ok 5h - 7d - probe failed: ssh exit 1",
     "6 pairs: 2 read, 1 signed-out, 1 unreachable, 1 not tracked, 1 probe failed",
@@ -322,6 +479,7 @@ def test_orch_usage_refresh_prints_the_pairs_and_creates_no_job_row(world, monke
     assert {key: pairs["claude-b", "far"][key] for key in ("status", "five_hour", "reading_age", "source")} == {
         "status": "signed-out", "five_hour": 0.4, "reading_age": 7200, "source": "get_usage"}
     assert (pairs["cursor-default", "far"]["status"], pairs["cursor-default", "far"]["five_hour"]) == ("ok", None)
+    assert (pairs["codex-default", "far"]["source"], pairs["codex-default", "far"]["reading_age"]) == ("live", 0)
 
 
 def test_orch_usage_refresh_exit_codes(world, tmp_path: Path, monkeypatch) -> None:

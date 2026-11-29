@@ -29,7 +29,7 @@ from types import MappingProxyType
 import pytest
 
 from conftest import unguarded_env
-from lib import codex_rollout, lane_limit, telemetry, usage_probe, usage_readings
+from lib import codex_app_server, codex_rollout, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
 from lib.device_pool import DevicePool
@@ -250,6 +250,40 @@ def test_a_codex_reading_without_a_usable_event_time_is_no_observation(stamp: ob
     found = {"rate_limits": {"primary": {"used_percent": 1, "window_minutes": 300, "resets_at": FIVE_HOUR_RESET}},
              "timestamp": stamp}
     assert parse_codex(found, CAPTURED) == []
+
+
+APP_SERVER = FIXTURES / "codex-0.172.0-app-server-rate-limits.jsonl"
+LIVE_NOW = 1795840000.0
+
+
+def test_parse_codex_live_reads_the_fixture_at_the_time_asked() -> None:
+    answer = [json.loads(line) for line in APP_SERVER.read_text(encoding="utf-8").splitlines()]
+    result = next(line["result"] for line in answer if line.get("id") == 2)
+    driven = {"rateLimits": codex_app_server._windows(result["rateLimits"])}
+    read = [
+        Reading("five_hour", 0.12, 1795850000, LIVE_NOW, 0, LIVE_NOW),
+        Reading("seven_day", 0.34, 1796400000, LIVE_NOW, 0, LIVE_NOW),
+    ]
+    assert usage_readings.parse_codex_live(result, LIVE_NOW) == read
+    assert usage_readings.parse_codex_live(driven, LIVE_NOW) == read
+
+    limits = result["rateLimits"]
+    swapped = {"rateLimits": {"primary": limits["secondary"], "secondary": limits["primary"]}}
+    assert usage_readings.parse_codex_live(swapped, LIVE_NOW) == read
+    null_weekly = {"rateLimits": {**limits, "secondary": None}}
+    assert usage_readings.parse_codex_live(null_weekly, LIVE_NOW) == [
+        read[0], Reading("seven_day", None, None, LIVE_NOW, 1, LIVE_NOW)]
+    no_reset = {"rateLimits": {"primary": {"usedPercent": 12, "windowDurationMins": 300},
+                               "secondary": {**limits["secondary"], "resetsAt": 1}}}
+    assert usage_readings.parse_codex_live(no_reset, LIVE_NOW) == [
+        Reading("five_hour", None, None, LIVE_NOW, 0, LIVE_NOW),
+        Reading("seven_day", None, None, LIVE_NOW, 0, LIVE_NOW)]
+    for empty in ({"rateLimits": {}}, {"rateLimits": {"primary": None, "secondary": None}}):
+        assert usage_readings.parse_codex_live(empty, LIVE_NOW) == [
+            Reading("five_hour", None, None, LIVE_NOW, 0, LIVE_NOW),
+            Reading("seven_day", None, None, LIVE_NOW, 0, LIVE_NOW)]
+    for nothing in ({"rateLimits": None, "why": "timed out"}, {}, None, []):
+        assert usage_readings.parse_codex_live(nothing, LIVE_NOW) == []
 
 
 TOKEN_COUNT_NULL = (b'{"timestamp":"2026-11-14T16:26:00.000Z","type":"event_msg","payload":'
@@ -757,6 +791,57 @@ def test_the_idle_codex_script_reads_the_newest_rollout_under_the_account_home(t
     read = account_home if account == "side" else login_codex
     assert json.loads(out.stdout) == codex_rollout.newest(str(read))
     assert codex_rollout.newest(str(account_home)) != codex_rollout.newest(str(login_codex))
+
+
+FAKE_APP_SERVER = f"""#!{sys.executable}
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, open(os.path.join(here, "seen.json"), "w"))
+sys.stderr.write("ORCH-APP-SERVER-STDERR\\n")
+answer = [json.loads(line) for line in open({str(APP_SERVER)!r})]
+for raw in sys.stdin:
+    method = json.loads(raw).get("method")
+    if method == "initialize":
+        print(json.dumps(answer[0]), flush=True)
+    elif method == "account/rateLimits/read":
+        print("\\n".join(json.dumps(line) for line in answer[1:]), flush=True)
+"""
+
+
+@pytest.mark.parametrize("account", ["side", "login"])
+def test_the_codex_usage_script_runs_the_driver_then_the_rollout_reader_as_the_account(
+    tmp_path: Path, account: str
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "codex").write_text(FAKE_APP_SERVER, encoding="utf-8")
+    (bin_dir / "codex").chmod(0o755)
+    home = _login_home(tmp_path, "codex", bin_dir)
+    login_codex = codex_home(tmp_path, b"".join(ROLLOUT.splitlines(keepends=True)[:3])).rename(home / ".codex")
+    account_home = codex_home(tmp_path)
+
+    script = usage_probe.codex_usage_remote_script(str(account_home) if account == "side" else None)
+    out = _on_the_device(script, home)
+
+    assert (out.returncode, out.stderr) == (0, b"")
+    driven, rollout = [json.loads(line) for line in out.stdout.splitlines()]
+    assert driven == {"rateLimits": {
+        "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1795850000},
+        "secondary": {"usedPercent": 34, "windowDurationMins": 10080, "resetsAt": 1796400000},
+    }}
+    assert rollout == codex_rollout.newest(str(account_home if account == "side" else login_codex))
+    seen = json.loads((bin_dir / "seen.json").read_text(encoding="utf-8"))
+    assert seen["argv"] == ["app-server"]
+    if account == "side":
+        assert seen["env"]["CODEX_HOME"] == str(account_home)
+        assert not set(ACCOUNT_TOKENS["codex"]) & set(seen["env"])
+    else:
+        assert "CODEX_HOME" not in seen["env"]
+        assert {seen["env"][name] for name in ACCOUNT_TOKENS["codex"]} == {TOKEN_VALUE}
+
+
+def test_the_driver_gets_at_most_half_the_refresh_deadline() -> None:
+    assert codex_app_server.DEADLINE_SECONDS <= usage_refresh.DEADLINE_SECONDS / 2
 
 
 def test_the_local_probe_for_a_non_default_account_drops_tokens_and_sets_its_home() -> None:
@@ -1883,9 +1968,8 @@ def test_the_migration_seeds_the_account_table_without_rebuilding_the_old_one(tm
         ("claude-default", "box", "five_hour", "claude", "claude-bot", 0.4, 0),
         ("codex-default", "pc", "seven_day", "codex", "codex-bot", None, 2),
     ]
-    assert new_sql[0] == old_sql[0].replace(", PRIMARY KEY", ", account TEXT, PRIMARY KEY"), (
-        "only a column is added, no table is rebuilt"
-    )
+    added = ", source TEXT, source_observed_at REAL, account TEXT, PRIMARY KEY"
+    assert new_sql[0] == old_sql[0].replace(", PRIMARY KEY", added), "only columns are added, no table is rebuilt"
 
 
 def test_a_second_migrate_run_writes_nothing(tmp_path: Path) -> None:

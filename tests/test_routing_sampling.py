@@ -504,7 +504,8 @@ def _read_usage(queue: SQLiteJobQueue, harness: str, account: str, used: float) 
         for window in usage_readings.WINDOWS:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, harness, f"{harness}-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60),
+                (account, "box", window, harness, f"{harness}-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60,
+                 None, None),
             )
 
 

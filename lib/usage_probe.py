@@ -1,4 +1,4 @@
-"""The two usage reads that run a process (issue #151).
+"""The usage reads that run a process (issue #151).
 
 * Claude: at each job's start, `orch job run` sends Claude Code's SDK
   control request `get_usage` alone on stdin to
@@ -27,6 +27,12 @@
   source runs there under `python3 -I -S -c` for the job's thread id and
   prints its rate limits and token totals. On the box the session
   reads it in process on each flush (lib/telemetry.py).
+* Codex in the usage refresh pass (lib/usage_refresh.py):
+  `codex_usage_remote_script` runs lib/codex_app_server.py's own source,
+  which asks `codex app-server` for its rate limits with no model turn,
+  then the rollout reader for the newest rollout. Both print one line, and the pass keeps
+  the live numbers, falling back to the rollout's. The job-time reads
+  above stay on the rollout.
 
 Each pass reads every account signed in for the harness on the placed
 device (`account_probes`), the placed account first: one Claude probe
@@ -35,11 +41,11 @@ and, when a Codex run ends, each other account's newest rollout, rate
 limits only (`codex_rollout.newest`). An account without a home is
 skipped with one line. Each reading is kept under its own account.
 
-Nothing here reads a credential: the CLI and the rollout reader run as
-each account, the bot's own login or, for another account,
-CLAUDE_CONFIG_DIR or CODEX_HOME set to its home with its token variables
-dropped by name (`harness_env.account_environ` on the box), and only
-their stdout comes back. The run's proof token and worker tag are never
+Nothing here reads a credential: the CLI, the app-server driver and the
+rollout reader run as each account, the bot's own login or, for another
+account, CLAUDE_CONFIG_DIR or CODEX_HOME set to its home with its token
+variables dropped by name (`harness_env.account_environ` on the box), and
+only their stdout comes back. The run's proof token and worker tag are never
 passed to the probe.
 """
 
@@ -54,7 +60,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from lib import codex_rollout, telemetry
+from lib import codex_app_server, codex_rollout, telemetry
 from lib.harness_env import ACCOUNT_ISOLATION
 from lib.harnesses.gemini import UNSET as GEMINI_UNSET
 from lib.job_token import PROOF_ENV
@@ -176,6 +182,17 @@ def codex_remote_script(thread_id: str | None, home: str | None = None) -> str:
     if home is None:
         return _login(f"exec python3 -I -S -c {_positional(1, len(args))}", args)
     return _login(f'exec {_as_account("codex")} python3 -I -S -c {_positional(2, len(args))}', (home, *args))
+
+
+def codex_usage_remote_script(home: str | None = None) -> str:
+    driver = Path(codex_app_server.__file__).read_text(encoding="utf-8")
+    rollout = Path(codex_rollout.__file__).read_text(encoding="utf-8")
+    if home is None:
+        return _login('python3 -I -S -c "$1" 2>/dev/null; exec python3 -I -S -c "$2"', (driver, rollout))
+    account = _as_account("codex")
+    return _login(
+        f'{account} python3 -I -S -c "$2" 2>/dev/null; exec {account} python3 -I -S -c "$3"', (home, driver, rollout)
+    )
 
 
 def _positional(first: int, count: int) -> str:
