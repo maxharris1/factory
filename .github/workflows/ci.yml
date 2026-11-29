@@ -141,7 +141,7 @@ jobs:
     needs: changes
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true')
     runs-on: ${{ contains(fromJSON(needs.changes.outputs.hosted || '[]'), 'macos-pickup') && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64","factory-linux"]') }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       actions: write
     steps:

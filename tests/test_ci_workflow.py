@@ -375,7 +375,13 @@ def test_the_pickup_watchdog_mirrors_the_macos_job_and_fires_before_its_timeout(
     step = _pickup_step()
     pickup_seconds = int(step["env"]["PICKUP_SECONDS"])
     assert pickup_seconds == 600
-    assert pickup["timeout-minutes"] > pickup_seconds / 60 + jobs["macos"]["timeout-minutes"]
+    sibling_timeout = max(
+        job["timeout-minutes"]
+        for name, job in jobs.items()
+        if name not in ("changes", "macos", "macos-pickup")
+    )
+    wait_bound = max(pickup_seconds / 60, sibling_timeout)
+    assert pickup["timeout-minutes"] > wait_bound + jobs["macos"]["timeout-minutes"]
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert "${{" not in step["run"]
 
