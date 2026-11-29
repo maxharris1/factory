@@ -342,7 +342,7 @@ class ShipMixin:
                 # input) keeps the ship waiting; the re-drive is kept.
                 continue
             if ticket.factory.qa is not None and ticket.factory.qa.gate == "block":
-                self._record_unhandled_qa(ticket)
+                self.qa.record_unhandled(ticket)
                 gated = self._approve_qa(
                     ticket,
                     comment,

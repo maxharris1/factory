@@ -1010,7 +1010,7 @@ class JobsMixin:
         # One dispatcher runs T6 at a time: orch poll holds the single-poller
         # flock (lib/cli.py _poll_lock), so these reads and writes do not race.
         if job.request.recipient == QA_RECIPIENT:
-            self._qa_job_failed(job)
+            self.qa.job_failed(job)
             return
         if job.request.action in ("stuck", "account-signin"):
             self.queue.mark_failure_handled(job.id)
