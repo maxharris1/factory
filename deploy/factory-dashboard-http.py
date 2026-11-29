@@ -2066,7 +2066,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if not isinstance(seen, str) or SHA.fullmatch(seen) is None:
             raise ApiError(400, "bad-head")
         row = snapshot_row(self.server.root_fd, target)  # type: ignore[attr-defined]
-        if row.get("state") != "awaiting-ok":
+        wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
+        if row.get("state") != "awaiting-ok" and wait.get("why") not in (
+            "awaiting-ok",
+            "visual-qa-review",
+        ):
             raise ApiError(409, "not-awaiting-ok")
         current = actions.head(session, target)
         if current != seen:

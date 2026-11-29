@@ -1,6 +1,8 @@
 import copy
 import html
+import math
 import re
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -16,24 +18,24 @@ from tests.test_dashboard_efficiency import CLAUDE_ONLY, _accounts_snapshot, _us
 OPEN = '<a class="uchip" id="usage-chip" href="efficiency.html#headroom"'
 HIDDEN = f"{OPEN} hidden></a>"
 CURSOR_ONLY = "devices:\n  - name: box\n    local: true\n    slot_max: 3\n    harnesses:\n      cursor: cursor-bot\n"
-CODEX_A_SEGMENT = (
-    '<span class="uc-seg bad"><span class="uc-name codex">codex</span>'
-    '<span class="uc-bar" aria-hidden="true"><i style="width:10%"></i></span>'
-    '<b>10%</b><span class="uc-reset">30m 00s</span></span>'
+CODEX_SEGMENT = (
+    '<span class="uc-seg warn"><span class="uc-name codex">codex</span>'
+    '<span class="uc-bar" aria-hidden="true"><i style="width:45%"></i></span>'
+    '<b>45%</b><span class="uc-reset">30m 00s</span></span>'
 )
 PHONE = (
-    '<span class="uc-seg uc-phone bad"><span class="uc-name">usage</span>'
-    '<span class="uc-bar" aria-hidden="true"><i style="width:10%"></i></span>'
-    '<b>10%</b><span class="uc-reset">30m 00s</span></span>'
+    '<span class="uc-seg uc-phone warn"><span class="uc-name">usage</span>'
+    '<span class="uc-bar" aria-hidden="true"><i style="width:45%"></i></span>'
+    '<b>45%</b><span class="uc-reset">30m 00s</span></span>'
 )
 STALE_PHONE = '<span class="uc-seg uc-phone stale"><span class="uc-name">usage</span><span class="uc-stale">stale</span></span>'
 STALE_CLAUDE = '<span class="uc-seg stale"><span class="uc-name claude">claude</span><span class="uc-stale">stale</span></span>'
 TITLE = (
     "Subscription headroom\n"
     "claude claude-default: 5-hour no reading, 7-day no reading\n"
-    "codex codex-a: 5-hour 90% used, 7-day 30% used\n"
+    "codex codex-a: 10% headroom, 5-hour 90% used, 7-day 30% used\n"
     "cursor cursor-default: not tracked\n"
-    "codex codex-b: 5-hour 20% used, 7-day 15% used\n"
+    "codex codex-b: 80% headroom, 5-hour 20% used, 7-day 15% used\n"
     "external Cursor Grok Ultra: 5-hour no reading, 7-day no reading"
 )
 
@@ -59,6 +61,18 @@ def _go_stale(entry: dict) -> None:
     for window in efficiency.WINDOWS:
         entry[window]["state"] = "stale"
     entry["headroom"] = None
+
+
+def _go_fresh(entry: dict, now: float, five_hour: float, seven_day: float) -> None:
+    for window, used, ahead in (("five_hour", five_hour, 7200), ("seven_day", seven_day, 3 * 86400)):
+        entry[window] = {**entry[window], "used": used, "resets_at": int(now + ahead), "state": "ok"}
+    entry["state"] = "ok"
+    entry["headroom"] = 1 - max(five_hour, seven_day)
+
+
+def _codex(snapshot: dict) -> dict:
+    [codex] = [s for s in _segments(snapshot) if s["harness"] == "codex"]
+    return codex
 
 
 def test_the_chip_is_one_link_to_the_headroom_panel(tmp_path: Path) -> None:
@@ -97,7 +111,7 @@ def test_one_segment_per_harness_with_a_tracked_account_in_accounts_order(tmp_pa
 
 def test_a_segment_shows_the_name_bar_percent_and_reset(tmp_path: Path) -> None:
     chip = usage_chip._usage_chip(_accounts_snapshot(tmp_path))
-    assert CODEX_A_SEGMENT in chip
+    assert CODEX_SEGMENT in chip
 
 
 @pytest.mark.parametrize(("headroom", "pct"), [(0.125, 13), (0.124, 12)])
@@ -129,20 +143,76 @@ def test_the_css_names_only_existing_colour_tokens() -> None:
     assert not re.search(r"\.uc-name\.(?!claude|codex|cursor)\w", usage_chip.CSS)
 
 
-def test_the_segment_shows_the_account_with_the_lowest_headroom(tmp_path: Path) -> None:
+def _blended(tmp_path: Path) -> dict:
     snapshot = _accounts_snapshot(tmp_path)
-    [codex] = [s for s in _segments(snapshot) if s["harness"] == "codex"]
-    assert (codex["pct"], codex["resets"]) == (10, "30m 00s")
+    _entry(snapshot, "codex-a")["headroom"] = 1.0
+    _entry(snapshot, "codex-b")["headroom"] = 0.4
+    return snapshot
+
+
+def test_the_segment_shows_the_mean_headroom_of_the_providers_fresh_accounts(tmp_path: Path) -> None:
+    snapshot = _blended(tmp_path)
+    assert (_codex(snapshot)["pct"], _codex(snapshot)["tone"]) == (70, "ok")
+    assert '<span class="uc-name codex">codex</span><span class="uc-bar" aria-hidden="true"><i style="width:70%"></i></span><b>70%</b>' in usage_chip._usage_chip(snapshot)
+    lines = _attr(usage_chip._usage_chip(snapshot), "aria-label").split("\n")
+    assert "codex codex-a: 100% headroom, 5-hour 90% used, 7-day 30% used" in lines
+    assert "codex codex-b: 40% headroom, 5-hour 20% used, 7-day 15% used" in lines
+
+
+def test_the_reset_is_the_lowest_headroom_accounts(tmp_path: Path) -> None:
+    snapshot = _accounts_snapshot(tmp_path)
+    assert (_codex(snapshot)["pct"], _codex(snapshot)["resets"]) == (45, "30m 00s")
     _entry(snapshot, "codex-b")["headroom"] = 0.05
-    [codex] = [s for s in _segments(snapshot) if s["harness"] == "codex"]
-    assert (codex["pct"], codex["resets"]) == (5, "2h 30m")
+    assert (_codex(snapshot)["pct"], _codex(snapshot)["resets"]) == (8, "2h 30m")
 
 
 def test_an_account_with_no_fresh_reading_is_skipped(tmp_path: Path) -> None:
     snapshot = _accounts_snapshot(tmp_path)
     _go_stale(_entry(snapshot, "codex-a"))
-    [codex] = [s for s in _segments(snapshot) if s["harness"] == "codex"]
-    assert (codex["pct"], codex["tone"], codex["resets"]) == (80, "ok", "2h 30m")
+    assert (_codex(snapshot)["pct"], _codex(snapshot)["tone"], _codex(snapshot)["resets"]) == (80, "ok", "2h 30m")
+
+
+def _codex_pool(tmp_path: Path, rooms: list[float]) -> dict:
+    snapshot = _accounts_snapshot(tmp_path)
+    accounts = snapshot["usage"]["accounts"]
+    template = _entry(snapshot, "codex-b")
+    accounts.extend({**copy.deepcopy(template), "account": f"codex-{chr(ord('c') + i)}"} for i in range(len(rooms) - 2))
+    for i, room in enumerate(rooms):
+        _entry(snapshot, f"codex-{chr(ord('a') + i)}")["headroom"] = room
+    return snapshot
+
+
+@pytest.mark.parametrize(("rooms", "pct", "tone"), [
+    ([0.01, 0.19, 0.4], 20, "warn"),
+    ([0.05, 0.35], 20, "warn"),
+    ([0.0, 0.01, 0.04, 0.09], 4, "bad"),
+    ([0.04, 0.25], 15, "bad"),
+    ([0.25, 0.75], 50, "ok"),
+])
+def test_the_blended_mean_rounds_half_up_and_meets_tone_thresholds_exactly(tmp_path: Path, rooms, pct, tone) -> None:
+    codex = _codex(_codex_pool(tmp_path, rooms))
+    assert (codex["pct"], codex["tone"]) == (pct, tone)
+
+
+def test_every_two_account_integer_percent_mean_rounds_half_up(tmp_path: Path) -> None:
+    snapshot = _codex_pool(tmp_path, [0.0, 0.0])
+    a, b = _entry(snapshot, "codex-a"), _entry(snapshot, "codex-b")
+    wrong = []
+    for x in range(101):
+        for y in range(x, 101):
+            a["headroom"], b["headroom"] = round(x / 100, 6), round(y / 100, 6)
+            codex = _codex(snapshot)
+            mean = Fraction(x + y, 200)
+            tone = "ok" if mean >= Fraction(1, 2) else "warn" if mean >= Fraction(1, 5) else "bad"
+            expected = (math.floor(mean * 100 + Fraction(1, 2)), tone)
+            if (codex["pct"], codex["tone"]) != expected:
+                wrong.append((x, y, codex["pct"], codex["tone"]))
+    assert wrong == []
+
+
+def test_a_lane_limited_account_makes_the_blended_segment_bad(tmp_path: Path) -> None:
+    snapshot = _accounts_snapshot(tmp_path, limit="codex-b")
+    assert (_codex(snapshot)["pct"], _codex(snapshot)["tone"]) == (45, "bad")
 
 
 def test_a_harness_with_no_fresh_reading_reads_stale(tmp_path: Path) -> None:
@@ -210,7 +280,7 @@ def test_account_names_are_escaped(tmp_path: Path) -> None:
     _entry(snapshot, "codex-a")["label"] = 'a<b"&c'
     chip = usage_chip._usage_chip(snapshot)
     for name in ("title", "aria-label"):
-        assert "codex a&lt;b&quot;&amp;c: 5-hour" in _attr(chip, name)
+        assert "codex a&lt;b&quot;&amp;c: 10% headroom, 5-hour" in _attr(chip, name)
 
 
 def test_an_untracked_accounts_line_keeps_its_limit_label(tmp_path: Path) -> None:
@@ -251,6 +321,30 @@ def test_the_phone_segment_is_the_lowest_harness_labelled_usage(tmp_path: Path) 
     [codex] = [s for s in model["segments"] if s["harness"] == "codex"]
     assert model["phone"] == {**codex, "harness": "usage"}
     assert usage_chip._usage_chip(snapshot).endswith(f"{PHONE}</a>")
+
+
+def _two_providers(tmp_path: Path) -> dict:
+    snapshot = _accounts_snapshot(tmp_path)
+    _go_fresh(_entry(snapshot, "claude-default"), snapshot["generated_at_epoch"], five_hour=0.7, seven_day=0.2)
+    return snapshot
+
+
+def test_the_phone_segment_is_the_lowest_averaged_provider_not_a_mean_of_every_account(tmp_path: Path) -> None:
+    snapshot = _two_providers(tmp_path)
+    model = usage_chip.chip_model(snapshot)
+    assert [(s["harness"], s["pct"]) for s in model["segments"]] == [("claude", 30), ("codex", 45), ("external", None)]
+    assert model["phone"] == {**model["segments"][0], "harness": "usage"}
+    assert model["phone"]["pct"] == 30
+
+
+def _twenty_percent_trio(tmp_path: Path) -> dict:
+    return _codex_pool(tmp_path, [0.01, 0.19, 0.4])
+
+
+def _three_and_a_half_against_claude_at_four(tmp_path: Path) -> dict:
+    snapshot = _codex_pool(tmp_path, [0.0, 0.01, 0.04, 0.09])
+    _go_fresh(_entry(snapshot, "claude-default"), snapshot["generated_at_epoch"], five_hour=0.96, seven_day=0.2)
+    return snapshot
 
 
 def test_the_phone_segment_reads_usage_stale_when_no_harness_is_fresh(tmp_path: Path) -> None:
@@ -345,7 +439,8 @@ def _hostile(tmp_path: Path) -> dict:
 @layout.needs_node
 @pytest.mark.parametrize(("make", "page_key"), [
     (_accounts_snapshot, "main"), (_accounts_snapshot, "settings"), (_limited, "main"), (_codex_stale, "main"),
-    (_untracked, "main"), (_one_window, "main"), (_hostile, "main"),
+    (_untracked, "main"), (_one_window, "main"), (_hostile, "main"), (_blended, "main"), (_two_providers, "main"),
+    (_twenty_percent_trio, "main"), (_three_and_a_half_against_claude_at_four, "main"),
 ])
 def test_the_script_draws_the_chip_the_server_draws(tmp_path: Path, make, page_key: str) -> None:
     snapshot = make(tmp_path / "snap")

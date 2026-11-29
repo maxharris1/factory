@@ -61,6 +61,15 @@ def write_workflow_state(
         if not written:
             return False
         prior = row[0]
+    if prior == "merge-queue" and state != "merge-queue" and "queue_hold_head" not in (also or {}):
+        if any(
+            str(col[1]) == "queue_hold_head"
+            for col in connection.execute("PRAGMA table_info(ticket_state)").fetchall()
+        ):
+            connection.execute(
+                "UPDATE ticket_state SET queue_hold_head = NULL WHERE repo = ? AND ticket_id = ?",
+                key,
+            )
     if state in TERMINAL_STATES:
         connection.execute("DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ?", key)
         connection.execute("DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key)
