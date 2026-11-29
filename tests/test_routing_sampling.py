@@ -6,8 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import account_doctor, lane_limit, usage_readings
+from lib import account_doctor, lane_limit, routing_settings, usage_readings
 from lib.dispatch.helpers import _route_go, _ticket_facts
+from lib.dispatch.types import RouteError
 from lib.device_pool import DevicePool
 from lib.dispatcher import CIResult, Dispatcher
 from lib.factory_md import FactoryRouting
@@ -20,6 +21,7 @@ from lib.role_router import (
     Hardness,
     HarnessShares,
     HeadroomReading,
+    RoutingError,
     Sample,
     TicketFacts,
     central_pool,
@@ -1003,3 +1005,211 @@ def test_an_unnamed_go_replay_under_a_factory_md_build_pin_ignores_the_stored_sk
     again = _route_go(routed, {"kind": "go", "state": "building"})
 
     assert again is not None and again.factory.builder_harness == "claude"
+
+
+_APPROVER = "alice"
+
+
+def _change(tmp_path: Path, action: str, expect: int | None, value: object = None) -> int | None:
+    outcome = routing_settings.change(
+        tmp_path / "d.db",
+        central_routing(),
+        request_id=f"{action}-{expect}-{json.dumps(value, sort_keys=True)}",
+        actor=_APPROVER,
+        approver=_APPROVER,
+        action=action,
+        expect=expect,
+        value=value,
+        now=NOW,
+    )
+    assert (outcome.result, outcome.error) == ("applied", None)
+    return outcome.new
+
+
+def _override(**blocks: dict) -> dict:
+    return {harness: {"difficulty": "any", **block} for harness, block in blocks.items()}
+
+
+_CODEX_BUILDS = _override(codex={"build": 100}, claude={"review": 100})
+
+
+@pytest.fixture
+def live_reads(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    reads: list[object] = []
+    real = routing_settings.live_table
+
+    def counted(connection: object, config: object) -> object:
+        reads.append(real(connection, config))
+        return reads[-1]
+
+    monkeypatch.setattr(routing_settings, "live_table", counted)
+    return reads
+
+
+def _new_ticket(dispatcher: Dispatcher, queue: SQLiteJobQueue, ticket_id: str, config=ROUTED) -> dict:
+    go = comment(f"go-{ticket_id}", _go(), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=config, ticket_id=ticket_id))
+    return _build_routing(queue, ticket_id)
+
+
+def test_a_save_routes_the_next_new_ticket_and_a_reset_restores_the_defaults(
+    tmp_path: Path, guard_harnesses: list[str], live_reads: list[object]
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+
+    version = _change(tmp_path, "save", None, _CODEX_BUILDS)
+    saved = _new_ticket(dispatcher, queue, "42")
+
+    assert (saved["builder"], saved["reviewer"]) == ("codex", "claude")
+    build, review = saved["sample"]["build"], saved["sample"]["review"]
+    assert (build["harness"], build["picked"], build["share"], build["shares_version"]) == ("codex", True, 1.0, version)
+    assert (review["harness"], review["picked"], review["shares_version"]) == ("claude", True, version)
+    assert build["off"] == ["claude", "cursor", "gemini"] and review["off"] == ["codex", "cursor", "gemini"]
+    assert set(guard_harnesses) == {"codex", "claude"}
+    reads = len(live_reads)
+    assert reads >= 1
+
+    assert _change(tmp_path, "reset", version) is None
+    reset = _new_ticket(dispatcher, queue, "43")
+
+    assert len(live_reads) > reads
+    for role in ("build", "review"):
+        drawn = reset["sample"][role]
+        assert (drawn["harness"], drawn["shares_version"], drawn["off"]) == ("gemini", "defaults", [])
+        assert {"seed", "draw", "share", "skipped_reason"} <= drawn.keys()
+        assert drawn["seed"] == f"owner/repo#43:{role}"
+    assert _build_routing(queue, "42") == saved
+
+
+def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
+    tmp_path: Path, guard_reads: list[GuardFacts], live_reads: list[object]
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    ready = _handoff("ready-1", "ready", "gemini", "builder", 3, f"head={HEAD} ")
+    verdict = _handoff(
+        "verdict-1", "verdict", "codex", "reviewer", 4, f"round=1/3 head={HEAD} verdict=REVISE risk=high "
+    )
+    unnamed = comment("go-2", _go(), author="grok-login", created_at=5)
+
+    def poll(*comments: object) -> None:
+        dispatcher.process(ticket(go, *comments, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+
+    poll()
+    stored = _routing(queue, "build")
+    assert (stored["builder"], stored["sample"]["build"]["shares_version"]) == ("gemini", "defaults")
+    _change(tmp_path, "save", None, _CODEX_BUILDS)
+    del live_reads[:]
+    guards = len(guard_reads)
+
+    poll()
+    assert _routing(queue, "build") == stored
+    routed = dispatcher._routed(ticket(go, factory_config=ROUTED))
+    assert routed.router_picks is not None and sample_json(routed.router_picks.sample) == stored["sample"]
+    again = _route_go(routed, {"kind": "go", "state": "building"})
+    assert again is not None and again.router_picks is not None
+    assert (again.factory.builder_harness, again.factory.reviewer_harness) == (stored["builder"], stored["reviewer"])
+    assert sample_json(again.router_picks.sample) == stored["sample"]
+    poll(unnamed)
+    built, _ = _claimed(queue, "gemini", "build", "ready-1")
+    poll(unnamed, ready)
+    reviewed, _ = _claimed(queue, stored["reviewer"], "review", "verdict-1")
+    poll(unnamed, ready, verdict)
+    fixed, _ = _claimed(queue, "gemini", "fix", "fix-1")
+
+    for routing in (built, reviewed, fixed):
+        assert (routing["builder"], routing["reviewer"]) == (stored["builder"], stored["reviewer"])
+        assert routing["sample"] == stored["sample"]
+    assert live_reads == []
+    assert len(guard_reads) == guards
+
+
+@pytest.mark.parametrize("reason", sorted(_HARD_SKIPS))
+@pytest.mark.parametrize(
+    ("drawn", "builder", "override"),
+    [
+        ("claude", "codex", _override(claude={"build": 100}, codex={"build": 0, "review": 50}, gemini={"review": 50})),
+        ("codex", "claude", _override(codex={"build": 100}, claude={"build": 0, "review": 50}, gemini={"review": 50})),
+        ("gemini", "claude", _override(gemini={"build": 100}, claude={"build": 0}, codex={"review": 100})),
+    ],
+    ids=["claude", "codex", "gemini"],
+)
+def test_a_saved_build_share_on_a_guarded_harness_records_the_skip(
+    tmp_path: Path, drawn: str, builder: str, override: dict, reason: str
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    version = _change(tmp_path, "save", None, override)
+    _HARD_SKIPS[reason](dispatcher, queue, drawn)
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["skipped_reason"], build["picked"]) == (drawn, reason, False)
+    assert build["shares_version"] == version
+    assert routing["builder"] == builder
+    assert family_for(routing["reviewer"], None)[0] != family_for(builder, None)[0]
+
+
+_GEMINI_PINNED = replace(
+    factory(), routing=FactoryRouting(budget="medium", slots={"build": (("gemini", "gemini-4-neon", None),)})
+)
+
+
+def test_a_saved_gemini_review_share_loses_to_the_cross_family_rule_on_a_gemini_build(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    version = _change(
+        tmp_path, "save", None, _override(claude={"build": 100}, gemini={"review": 100}, codex={"review": 0})
+    )
+
+    routing = _new_ticket(dispatcher, queue, "42", _GEMINI_PINNED)
+
+    review = routing["sample"]["review"]
+    assert (review["harness"], review["skipped_reason"], review["picked"]) == ("gemini", "same-family", False)
+    assert review["shares_version"] == version
+    assert routing["builder"] == "gemini" and routing["reviewer"] == "codex"
+
+
+def test_a_save_leaving_only_the_builders_family_on_for_review_fails_closed(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(claude={"build": 100}, gemini={"review": 100}))
+
+    with pytest.raises(RouteError) as raised:
+        dispatcher._fresh_route(ticket(factory_config=_GEMINI_PINNED), None)
+
+    assert isinstance(raised.value.__cause__, RoutingError)
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=_GEMINI_PINNED))
+    with queue.connect() as connection:
+        jobs = connection.execute("SELECT action, recipient, detail FROM jobs").fetchall()
+    assert [(job["action"], job["recipient"]) for job in jobs] == [("stuck", "grok")]
+    assert "no eligible candidate for role 'review'" in json.loads(jobs[0]["detail"])["detail"]
+
+
+def test_a_legacy_pair_repo_reads_no_override_and_queues_todays_detail(
+    tmp_path: Path, live_reads: list[object]
+) -> None:
+    today = _queued_build_detail(tmp_path / "today", _go())
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    dispatcher, queue = setup(shared)
+    _change(shared, "save", None, _CODEX_BUILDS)
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login")))
+
+    build = queue.claim("claude")
+    assert build is not None and json.loads(build.request.detail) == today
+    assert "routing" not in today
+    assert live_reads == []
+
+
+@pytest.mark.parametrize(("named", "harness"), [("builder", "claude"), ("reviewer", "gemini")])
+def test_a_go_naming_a_side_routes_as_named_under_a_save(tmp_path: Path, named: str, harness: str) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _CODEX_BUILDS)
+
+    dispatcher.process(
+        ticket(comment("go-1", _go(f"{named}={harness} "), author="grok-login"), factory_config=ROUTED)
+    )
+
+    routing = _routing(queue, "build")
+    assert routing[named] == harness
+    assert "sample" not in routing

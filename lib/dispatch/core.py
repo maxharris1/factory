@@ -34,8 +34,9 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
+from lib import routing_settings
 from lib.factory_md import family_findings
-from lib.role_router import Candidate, RoutingError
+from lib.role_router import Candidate, RoutingConfig, RoutingError, ShareTable
 from lib.dispatch.types import (
     BaseCheck,
     BaseMismatch,
@@ -546,6 +547,7 @@ class DispatcherBase:
                 self.refused_harnesses,
                 builder_only=built_by,
                 guards=self._guards(ticket) if built_by is None else None,
+                share_table=self._live_share_table,
                 built_outside=built_outside,
             )
         except RoutingError as error:
@@ -557,6 +559,10 @@ class DispatcherBase:
                 ticket.comments[-1].id if ticket.comments else "",
             ) from error
         return ticket if picks is None else _route_picks(ticket, picks)
+
+    def _live_share_table(self, config: RoutingConfig) -> ShareTable:
+        with self._connect() as connection:
+            return routing_settings.live_table(connection, config)
 
     def _routed_outside_queue(self, ticket: TrackedTicket) -> TrackedTicket:
         """A ticket with no stored route, routed for a build the queue did not
