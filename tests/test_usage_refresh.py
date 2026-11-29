@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, lane_limit, schema, self_deploy, usage_readings, usage_refresh
+from lib import cli, codex_app_server, lane_limit, schema, self_deploy, usage_readings, usage_refresh
 from lib.device_pool import DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -62,6 +62,18 @@ def rollout(percent: float) -> bytes:
     return json.dumps({"rate_limits": limits, "timestamp": "2027-01-15T07:00:00Z"}).encode() + b"\n"
 
 
+APP_SERVER = Path(__file__).parent / "fixtures" / "usage" / "codex-0.172.0-app-server-rate-limits.jsonl"
+APP_SERVER_LIMITS = json.loads(APP_SERVER.read_text(encoding="utf-8").splitlines()[-1])["result"]["rateLimits"]
+
+
+def live(percent: float) -> bytes:
+    windows = codex_app_server._windows(APP_SERVER_LIMITS)
+    for window in windows.values():
+        window["usedPercent"] = percent
+        window["resetsAt"] = int(NOW) + 7200
+    return json.dumps({"rateLimits": windows}).encode() + b"\n"
+
+
 def agy_usage(remaining: float) -> bytes:
     buckets = [{"id": f"gemini-{w}", "window": w, "reset_time": RESET, "remaining_fraction": remaining}
                for w in ("5h", "weekly")]
@@ -80,7 +92,7 @@ class Transport:
         self.usage: dict[tuple[str, str | None], bytes | Exchanged] = {
             ("far-claude-bot", None): get_usage(20),
             ("far-claude-bot", "claude-b"): get_usage(40),
-            ("far-codex-bot", None): rollout(30),
+            ("far-codex-bot", None): live(30) + rollout(50),
             ("far-gemini-bot", None): agy_usage(0.9),
         }
         self.reads: list[tuple[str, str, str | None, bytes]] = []
@@ -133,7 +145,7 @@ def test_one_pass_reads_claude_codex_and_gemini_for_the_signed_in_pairs(world) -
     assert {key: (r.outcome, r.source) for key, r in results.items() if r.outcome == "read"} == {
         ("claude-default", "far"): ("read", "get_usage"),
         ("claude-b", "far"): ("read", "get_usage"),
-        ("codex-default", "far"): ("read", "rollout"),
+        ("codex-default", "far"): ("read", "live"),
         ("gemini-default", "far"): ("read", "agy /usage"),
     }
     assert sorted(transport.reads, key=str) == sorted([
@@ -226,6 +238,38 @@ def test_a_failed_probe_fails_only_its_own_pair(world) -> None:
     assert {account for account, _, _ in stored(connection)} == {"claude-default"}
 
 
+def codex_reads(transport: Transport) -> int:
+    return sum(alias == "far-codex-bot" for _, alias, _, _ in transport.reads)
+
+
+@pytest.mark.parametrize(("reply", "why"), [
+    (b"", "no reply"),
+    (b'{"rateLimits": null, "why": "timed out"}\n', "timed out"),
+    (b'{"rateLimits": null, "why": "refused", "code": -32600}\n', "refused"),
+    (b'{"rateLimits": {}}\n', "no number"),
+    (b'{"rateLimits": null, "why": "made up"}\n', "no number"),
+])
+def test_codex_falls_back_to_the_rollout_when_the_live_read_gives_no_number(world, reply: bytes, why: str) -> None:
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = reply + rollout(50)
+    result = refresh(world, transport)["codex-default", "far"]
+
+    assert (result.outcome, result.source, result.detail) == ("read", "rollout", f"live: {why}")
+    _, connection, _ = world
+    assert stored(connection)[("codex-default", "far", "seven_day")][:3] == ("codex", "codex-bot", 0.5)
+    assert codex_reads(transport) == 1
+
+
+def test_codex_with_no_live_number_and_no_rollout_is_a_failed_probe(world) -> None:
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n'
+    result = refresh(world, transport)["codex-default", "far"]
+
+    assert (result.outcome, result.detail) == ("probe failed", f"live: timed out; rollout: {usage_refresh.NO_READING}")
+    _, connection, _ = world
+    assert "codex-default" not in {account for account, _, _ in stored(connection)}
+
+
 def test_a_harness_has_a_reader_or_a_not_tracked_reason() -> None:
     for harness in schema.HARNESSES:
         assert (harness in usage_refresh.READERS) != (harness in usage_readings.NOT_TRACKED), harness
@@ -262,6 +306,27 @@ def test_a_usage_held_account_takes_work_after_a_refresh(world) -> None:
     assert claimed[1].account == "claude-default"
 
 
+def test_a_codex_account_held_at_96_percent_takes_work_after_a_refresh_reads_1_percent(world) -> None:
+    queue, connection, path = world
+    poller_adopts(queue, path)
+    usage_readings.store(
+        connection, harness="codex", bot="codex-bot", device="far", job_id="job-1",
+        readings=usage_readings.parse_codex(json.loads(rollout(96)), NOW), account="codex-default",
+    )
+    connection.commit()
+    queue.enqueue(JobRequest("owner/repo", "t", "build", "codex", "go-t", 600), dedupe_key="codex:t")
+    pool = DevicePool(queue, config_of(path))
+    assert pool.claim("codex") is None
+
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = live(1) + rollout(96)
+    assert refresh(world, transport)["codex-default", "far"].source == "live"
+
+    claimed = pool.claim("codex")
+    assert claimed is not None
+    assert claimed[1].account == "codex-default"
+
+
 def test_a_read_still_running_at_the_deadline_fails_only_its_own_pair(world, monkeypatch) -> None:
     monkeypatch.setattr(usage_refresh, "DEADLINE_SECONDS", 0.2)
     release = threading.Event()
@@ -288,7 +353,7 @@ REFRESHED = [
     "claude-default@pc unreachable 5h - 7d - unreachable: no ssh_alias for claude on pc",
     "claude-default@far ok 5h 20% 7d 20% read now",
     "claude-b@far signed-out 5h 40% 7d 40% 2h old (get_usage); signed-out: not logged in",
-    "codex-default@far ok 5h 30% 7d 30% 1h old (rollout)",
+    "codex-default@far ok 5h 30% 7d 30% read now",
     "cursor-default@far ok 5h - 7d - not tracked: " + usage_readings.NOT_TRACKED["cursor"],
     "gemini-default@far ok 5h - 7d - probe failed: ssh exit 1",
     "6 pairs: 2 read, 1 signed-out, 1 unreachable, 1 not tracked, 1 probe failed",
