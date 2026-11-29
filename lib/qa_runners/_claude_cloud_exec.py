@@ -19,6 +19,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -148,6 +149,28 @@ _RETRYABLE_CLIENT_STATUSES = frozenset({408, 429})
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
+_CHECKOUT_GIT_STATE_ENTRIES = (
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "AUTO_MERGE",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "BISECT_START",
+    "BISECT_LOG",
+    "BISECT_NAMES",
+    "BISECT_TERMS",
+    "BISECT_RUN",
+    "BISECT_EXPECTED_REV",
+    "BISECT_ANCESTORS_OK",
+    "BISECT_FIRST_PARENT",
+    "modules",
+)
+
 
 class _ExecError(Exception):
     def __init__(self, kind: str, error: str, **extra: object) -> None:
@@ -221,7 +244,7 @@ def _looks_like_trust_prompt(text: str) -> bool:
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 240) -> str:
-    cleaned = _strip_ansi(text)
+    cleaned = _strip_ansi(text.encode("utf-8", errors="replace").decode("utf-8"))
     cleaned = _URL_IN_TEXT.sub("<url>", cleaned)
     cleaned = _SECRET_IN_TEXT.sub("<redacted>", cleaned)
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
@@ -319,12 +342,15 @@ def _expand_host_path(path: str | Path, *, home: Path) -> Path:
 
 
 def assert_safe_host_path(path: str | Path, *, home: Path) -> Path:
-    resolved = _expand_host_path(path, home=home).resolve()
-    home_resolved = home.resolve()
-    protected = (
-        *((home_resolved / sub).resolve() for sub in _FORBIDDEN_HOST_SUBPATHS),
-        *(prefix.resolve() for prefix in _FORBIDDEN_ABSOLUTE_PREFIXES),
-    )
+    try:
+        resolved = _expand_host_path(path, home=home).resolve()
+        home_resolved = home.resolve()
+        protected = (
+            *((home_resolved / sub).resolve() for sub in _FORBIDDEN_HOST_SUBPATHS),
+            *(prefix.resolve() for prefix in _FORBIDDEN_ABSOLUTE_PREFIXES),
+        )
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot resolve host path: {exc}") from None
     for item in protected:
         if resolved == item or item in resolved.parents or resolved in item.parents:
             raise _ExecError(
@@ -395,20 +421,34 @@ def _thread_lock_for(lock_path: Path) -> threading.Lock:
 
 @contextmanager
 def _file_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    thread_lock = _thread_lock_for(lock_path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        thread_lock = _thread_lock_for(lock_path)
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
     with thread_lock:
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(str(lock_path), flags, 0o600)
         except OSError as exc:
-            raise _ExecError("os_error", f"cannot open lock file {lock_path.name}: {exc}") from None
-        with os.fdopen(fd, "a+", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
+        try:
+            handle = os.fdopen(fd, "a+", encoding="utf-8")
+        except OSError as exc:
+            os.close(fd)
+            raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
+        with handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:
+                raise _ExecError("os_error", f"cannot acquire lock {lock_path.name}: {exc}") from None
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _pgid_alive(pgid: int) -> bool:
@@ -568,6 +608,8 @@ def _run_git(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -600,11 +642,92 @@ def _raise_git_error(subcommand: str, proc: subprocess.CompletedProcess[str]) ->
     )
 
 
+def _make_tree_writable(path: Path) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
+    for root, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        root_path = Path(root)
+        for name in dirnames:
+            entry = root_path / name
+            entry_st = os.lstat(entry)
+            if stat.S_ISDIR(entry_st.st_mode):
+                os.chmod(entry, stat.S_IMODE(entry_st.st_mode) | 0o700)
+        for name in filenames:
+            entry = root_path / name
+            entry_st = os.lstat(entry)
+            if stat.S_ISREG(entry_st.st_mode):
+                os.chmod(entry, stat.S_IMODE(entry_st.st_mode) | 0o600)
+
+
 def _remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.exists():
-        shutil.rmtree(path)
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            _make_tree_writable(path)
+            shutil.rmtree(path)
+
+
+def _clear_checkout_git_state(checkout: Path) -> None:
+    git_dir = checkout / ".git"
+    for name in _CHECKOUT_GIT_STATE_ENTRIES:
+        _remove_path(git_dir / name)
+
+
+def _clear_gitlink_path(checkout: Path, rel: str) -> None:
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        return
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return
+    current = checkout
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            current.unlink()
+            return
+        if not current.is_dir():
+            return
+    target = current / parts[-1]
+    if target.is_symlink():
+        target.unlink()
+        return
+    if not target.exists():
+        return
+    if not target.is_dir():
+        target.unlink()
+        return
+    st = os.lstat(target)
+    if (st.st_mode & 0o700) != 0o700:
+        os.chmod(target, stat.S_IMODE(st.st_mode) | 0o700)
+    for child in list(target.iterdir()):
+        _remove_path(child)
+
+
+def _clean_submodules_and_gitlinks(
+    checkout: Path,
+    git: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    _remove_path(checkout / ".git" / "modules")
+    cfg_proc = git("config", "--local", "--name-only", "--get-regexp", r"^submodule\.", cwd=checkout)
+    if cfg_proc.returncode == 0 and cfg_proc.stdout:
+        sections = dict.fromkeys(
+            line.rsplit(".", 1)[0] for line in cfg_proc.stdout.splitlines() if "." in line
+        )
+        for section in sections:
+            git("config", "--local", "--remove-section", section, cwd=checkout)
+    ls_proc = git("ls-files", "--stage", "-z", cwd=checkout)
+    if ls_proc.returncode == 0 and ls_proc.stdout:
+        for entry in ls_proc.stdout.split("\x00"):
+            if not entry.startswith("160000 ") or "\t" not in entry:
+                continue
+            _, rel = entry.split("\t", 1)
+            _clear_gitlink_path(checkout, rel)
 
 
 def _prepare_checkout(
@@ -651,7 +774,7 @@ def _prepare_checkout(
 
         try:
             base_sha = git_ok("rev-parse", "--verify", f"{temp_ref}^{{commit}}", cwd=repo_cache)
-            if checkout.is_symlink() or not (checkout / ".git").exists():
+            if checkout.is_symlink() or not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink():
                 _remove_path(checkout)
                 checkout.parent.mkdir(parents=True, exist_ok=True)
                 staging = checkout.parent / f".{checkout.name}.init"
@@ -664,6 +787,7 @@ def _prepare_checkout(
             git_ok(
                 "fetch",
                 "--force",
+                "--no-recurse-submodules",
                 str(repo_cache),
                 f"+{temp_ref}:refs/remotes/origin/{req.base_ref}",
                 cwd=checkout,
@@ -674,18 +798,28 @@ def _prepare_checkout(
             except _ExecError:
                 pass
 
+    _clear_checkout_git_state(checkout)
+    sparse_file = checkout / ".git" / "info" / "sparse-checkout"
+    if sparse_file.is_file():
+        git("sparse-checkout", "disable", cwd=checkout)
+        _remove_path(sparse_file)
     if git("rev-parse", "--verify", "HEAD", cwd=checkout).returncode == 0:
-        git_ok("reset", "--hard", "--quiet", "HEAD", cwd=checkout)
+        git_ok("reset", "--hard", "--quiet", "--no-recurse-submodules", "HEAD", cwd=checkout)
+    _clean_submodules_and_gitlinks(checkout, git)
     git_ok("clean", "-ffdx", "-q", cwd=checkout)
     if is_branch:
-        git_ok("checkout", "--quiet", "-B", req.base_ref, base_sha, cwd=checkout)
+        git_ok("checkout", "--quiet", "--no-recurse-submodules", "-B", req.base_ref, base_sha, cwd=checkout)
         git_ok("config", f"branch.{req.base_ref}.remote", "origin", cwd=checkout)
         git_ok("config", f"branch.{req.base_ref}.merge", f"refs/heads/{req.base_ref}", cwd=checkout)
     else:
-        git_ok("checkout", "--quiet", "--detach", base_sha, cwd=checkout)
-    git_ok("reset", "--hard", "--quiet", base_sha, cwd=checkout)
+        git_ok("checkout", "--quiet", "--no-recurse-submodules", "--detach", base_sha, cwd=checkout)
+    git_ok("reset", "--hard", "--quiet", "--no-recurse-submodules", base_sha, cwd=checkout)
+    _clean_submodules_and_gitlinks(checkout, git)
     git_ok("clean", "-ffdx", "-q", cwd=checkout)
-    return checkout.resolve()
+    try:
+        return checkout.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot resolve checkout path: {exc}") from None
 
 
 def _parse_version_request(raw: Mapping[str, object]) -> VersionRequest:
@@ -774,6 +908,8 @@ def _run_cli(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -871,14 +1007,6 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
             raise _ExecError("os_error", f"claude invocation failed: {exc}", checkout=str(checkout)) from None
 
     output = proc.stdout or ""
-    if _looks_like_trust_prompt(output):
-        raise _ExecError(
-            "trust_prompt",
-            f"claude workspace trust is not accepted for {checkout}",
-            output=output,
-            checkout=str(checkout),
-            returncode=proc.returncode,
-        )
     if proc.returncode != 0:
         detail = _sanitize_error_text(output) or f"exit {proc.returncode}"
         raise _ExecError(
@@ -921,6 +1049,21 @@ OPERATIONS: dict[str, _OperationSpec] = {
 }
 
 
+def _resolve_home(
+    *,
+    environ: Mapping[str, str] | None,
+    home: Path | str | None,
+) -> Path:
+    try:
+        if home is not None:
+            return Path(home)
+        if environ is not None and environ.get("HOME"):
+            return Path(environ["HOME"])
+        return Path.home()
+    except (OSError, RuntimeError) as exc:
+        raise _ExecError("os_error", f"cannot resolve home directory: {exc}") from None
+
+
 def dispatch(
     request: object,
     *,
@@ -928,14 +1071,8 @@ def dispatch(
     home: Path | str | None = None,
 ) -> dict[str, object]:
     env = os.environ if environ is None else environ
-    if home is not None:
-        resolved_home = Path(home)
-    elif environ is not None and environ.get("HOME"):
-        resolved_home = Path(environ["HOME"])
-    else:
-        resolved_home = Path.home()
-
     try:
+        resolved_home = _resolve_home(environ=environ, home=home)
         if not isinstance(request, Mapping):
             raise _ExecError("invalid_request", "request must be a JSON object")
         op = request.get("op")
@@ -945,6 +1082,8 @@ def dispatch(
         return spec.run(spec.parse(request), env, resolved_home)
     except _ExecError as exc:
         return exc.to_response()
+    except OSError as exc:
+        return _ExecError("os_error", f"filesystem operation failed: {exc}").to_response()
 
 
 def main(
@@ -964,6 +1103,8 @@ def main(
             "kind": "invalid_request",
             "error": "request must be a JSON object",
         }
+    except OSError as exc:
+        response = _ExecError("os_error", f"failed to read request: {exc}").to_response()
     else:
         response = dispatch(payload, environ=environ, home=home)
     out_stream.write(json.dumps(response, allow_nan=False) + "\n")

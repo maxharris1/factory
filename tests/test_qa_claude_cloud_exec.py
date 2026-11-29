@@ -1121,3 +1121,268 @@ def test_incomplete_bare_cache_is_healed_and_cleanup_error_does_not_mask_primary
     assert err["ok"] is False
     assert err["kind"] == "git_error"
     assert err["subcommand"] == "rev-parse"
+
+
+def test_operational_filesystem_failures_return_structured_json(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    fake_claude = _write_fake_claude(tmp_path / "bin", state)
+    fake_git = _write_fake_git(tmp_path / "bin", state)
+    env = _poisoned_env(home)
+
+    base_launch = {
+        "op": "launch",
+        "repo": "acme/widget",
+        "base_ref": "main",
+        "remote_url": "https://github.com/acme/widget.git",
+        "brief": "fs failure test",
+        "work_root": str(tmp_path / "work"),
+        "repo_cache": str(tmp_path / "cache"),
+        "lane_id": "lane-fs",
+        "claude_binary": str(fake_claude),
+        "git_binary": str(fake_git),
+    }
+
+    work_file = tmp_path / "work-is-file"
+    work_file.write_text("not a dir\n", encoding="utf-8")
+    resp_work_file = _run_isolated({**base_launch, "work_root": str(work_file)}, env=env)
+    assert resp_work_file["ok"] is False
+    assert resp_work_file["kind"] == "os_error"
+
+    cache_file = tmp_path / "cache-is-file"
+    cache_file.write_text("not a dir\n", encoding="utf-8")
+    resp_cache_file = _run_isolated({**base_launch, "repo_cache": str(cache_file)}, env=env)
+    assert resp_cache_file["ok"] is False
+    assert resp_cache_file["kind"] == "os_error"
+
+    loop_a = tmp_path / "loop-a"
+    loop_b = tmp_path / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    resp_loop = _run_isolated({**base_launch, "work_root": str(loop_a)}, env=env)
+    assert resp_loop["ok"] is False
+    assert resp_loop["kind"] == "os_error"
+
+    readonly_work = tmp_path / "readonly-work"
+    readonly_work.mkdir()
+    readonly_work.chmod(0o500)
+    unreadable_stop_parent = tmp_path / "unreadable-stop"
+    unreadable_stop_parent.mkdir()
+    unreadable_stop_parent.chmod(0o000)
+    try:
+        resp_ro = _run_isolated({**base_launch, "work_root": str(readonly_work)}, env=env)
+        assert resp_ro["ok"] is False
+        assert resp_ro["kind"] == "os_error"
+
+        resp_stop_unreadable = _run_isolated(
+            {
+                "op": "stop",
+                "agent_id": "session_01XYZ",
+                "claude_binary": str(fake_claude),
+                "checkout": str(unreadable_stop_parent / "checkout"),
+            },
+            env=env,
+        )
+        assert resp_stop_unreadable["ok"] is False
+        assert resp_stop_unreadable["kind"] == "os_error"
+    finally:
+        readonly_work.chmod(stat.S_IRWXU)
+        unreadable_stop_parent.chmod(stat.S_IRWXU)
+
+    source = HELPER_PATH.read_text(encoding="utf-8")
+    raw_proc = subprocess.run(
+        [ISOLATED_PYTHON, "-I", "-c", source],
+        input=b"\xff\xfe\xfd",
+        capture_output=True,
+        env=env,
+        timeout=30.0,
+        check=False,
+    )
+    assert raw_proc.returncode == 0, f"stderr={raw_proc.stderr!r} stdout={raw_proc.stdout!r}"
+    raw_resp = json.loads(raw_proc.stdout.decode("utf-8").strip())
+    assert raw_resp["ok"] is False
+    assert raw_resp["kind"] == "invalid_request"
+
+
+def test_non_utf8_child_output_returns_structured_json(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**_poisoned_env(home), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+
+    bin_dir = tmp_path / "raw-bin"
+    bin_dir.mkdir()
+    bad_claude = bin_dir / "claude-latin1"
+    bad_claude.write_text(
+        f"#!{ISOLATED_PYTHON}\n"
+        "import sys\n"
+        "sys.stderr.buffer.write(b'error opening caf\\xe9.txt\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    bad_claude.chmod(0o755)
+
+    ver_err = _run_isolated({"op": "version", "claude_binary": str(bad_claude)}, env=env)
+    assert ver_err["ok"] is False
+    assert ver_err["kind"] == "cli_error"
+    assert ver_err["returncode"] == 1
+    assert "\ufffd" in str(ver_err["stderr"])
+
+    stop_err = _run_isolated(
+        {"op": "stop", "agent_id": "session_01XYZ", "claude_binary": str(bad_claude)},
+        env=env,
+    )
+    assert stop_err["ok"] is False
+    assert stop_err["kind"] == "cli_error"
+    assert stop_err["returncode"] == 1
+    assert "\ufffd" in str(stop_err["stderr"])
+
+    bad_git = bin_dir / "git-latin1"
+    bad_git.write_text(
+        f"#!{ISOLATED_PYTHON}\n"
+        "import sys\n"
+        "sys.stderr.buffer.write(b'fatal: bad path caf\\xe9.txt\\n')\n"
+        "sys.exit(128)\n",
+        encoding="utf-8",
+    )
+    bad_git.chmod(0o755)
+
+    git_err = _run_isolated(
+        {
+            "op": "launch",
+            "repo": "acme/widget",
+            "base_ref": "main",
+            "remote_url": "https://github.com/acme/widget.git",
+            "brief": "latin1 git",
+            "work_root": str(tmp_path / "work"),
+            "repo_cache": str(tmp_path / "cache"),
+            "lane_id": "lane-latin1",
+            "claude_binary": str(bad_claude),
+            "git_binary": str(bad_git),
+        },
+        env=env,
+    )
+    assert git_err["ok"] is False
+    assert git_err["kind"] == "git_error"
+    assert git_err["returncode"] == 128
+    assert "\ufffd" in str(git_err["stderr"])
+
+    ok_claude = bin_dir / "claude-latin1-ok"
+    ok_claude.write_text(
+        f"#!{ISOLATED_PYTHON}\n"
+        "import sys\n"
+        "sys.stdout.buffer.write(b'2.1.323 caf\\xe9\\n')\n"
+        "sys.stderr.buffer.write(b'warn caf\\xe9\\n')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    ok_claude.chmod(0o755)
+    ver_ok = _run_isolated({"op": "version", "claude_binary": str(ok_claude)}, env=env)
+    assert ver_ok["ok"] is True
+    assert ver_ok["version"] == "2.1.323"
+    assert "\ufffd" in str(ver_ok["stdout"])
+
+
+def test_launch_real_git_cleans_dirty_submodules_and_in_progress_git_state(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    fake_claude = _write_fake_claude(tmp_path / "bin", state)
+    env = _poisoned_env(home)
+
+    inner = tmp_path / "inner-sub"
+    _git("init", "-b", "main", inner)
+    (inner / "inner.txt").write_text("inner-v1\n", encoding="utf-8")
+    _git("add", ".", cwd=inner)
+    _git("commit", "-m", "inner v1", cwd=inner)
+
+    sub = tmp_path / "sub-repo"
+    _git("init", "-b", "main", sub)
+    (sub / "file").write_text("sub-v1\n", encoding="utf-8")
+    _git("add", ".", cwd=sub)
+    _git("commit", "-m", "sub v1", cwd=sub)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", str(inner), "nested", cwd=sub)
+    _git("commit", "-m", "add nested submodule", cwd=sub)
+
+    source, _ = _create_source_repo(tmp_path)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", str(sub), "lib/sub", cwd=source)
+    _git("commit", "-m", "add lib/sub", cwd=source)
+    base_sha = _git("rev-parse", "main", cwd=source)
+
+    work_root = tmp_path / "work"
+    repo_cache = tmp_path / "cache"
+    req = {
+        "op": "launch",
+        "repo": "acme/subproj",
+        "base_ref": "main",
+        "remote_url": str(source),
+        "brief": "submodule clean test",
+        "work_root": str(work_root),
+        "repo_cache": str(repo_cache),
+        "lane_id": "lane-sub-1",
+        "config_dir": str(tmp_path / "cfg"),
+        "claude_binary": str(fake_claude),
+    }
+
+    first = mod.dispatch(req, environ=env, home=home)
+    assert first["ok"] is True
+    checkout = Path(str(first["checkout"]))
+    assert _git("rev-parse", "HEAD", cwd=checkout) == base_sha
+
+    _git("-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", cwd=checkout)
+    (checkout / "lib" / "sub" / "file").write_text("dirty tracked edit\n", encoding="utf-8")
+    (checkout / "lib" / "sub" / "leftover").write_text("stray untracked\n", encoding="utf-8")
+    (checkout / "lib" / "sub" / "nested" / "inner.txt").write_text("dirty nested\n", encoding="utf-8")
+    (checkout / "lib" / "sub" / "nested" / "stray").write_text("nested stray\n", encoding="utf-8")
+    ro_dir = checkout / "lib" / "sub" / "ro-dir"
+    ro_dir.mkdir()
+    (ro_dir / "locked.txt").write_text("locked\n", encoding="utf-8")
+    ro_dir.chmod(0o500)
+    rebase_dir = checkout / ".git" / "rebase-merge"
+    rebase_dir.mkdir()
+    (rebase_dir / "head-name").write_text("refs/heads/main\n", encoding="utf-8")
+
+    try:
+        second = mod.dispatch({**req, "lane_id": "lane-sub-2"}, environ=env, home=home)
+    finally:
+        if ro_dir.exists():
+            ro_dir.chmod(stat.S_IRWXU)
+
+    assert second["ok"] is True
+    assert _git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", cwd=checkout) == ""
+    assert _git("-C", "lib/sub", "status", "--porcelain", cwd=checkout) == ""
+    assert list((checkout / "lib" / "sub").iterdir()) == []
+    assert not (checkout / ".git" / "modules").exists()
+    assert not rebase_dir.exists()
+
+    _git("init", "-b", "main", checkout / "lib" / "sub")
+    (checkout / "lib" / "sub" / "manual.txt").write_text("manual repo\n", encoding="utf-8")
+
+    decoy = tmp_path / "decoy-outside"
+    decoy.mkdir()
+    (decoy / "keep.txt").write_text("must survive\n", encoding="utf-8")
+
+    (sub / "file").write_text("sub-v2\n", encoding="utf-8")
+    _git("add", ".", cwd=sub)
+    _git("commit", "-m", "sub v2", cwd=sub)
+    _git("-c", "protocol.file.allow=always", "submodule", "update", "--remote", cwd=source)
+    _git("add", "lib/sub", cwd=source)
+    _git("commit", "-m", "bump submodule", cwd=source)
+    bumped_sha = _git("rev-parse", "main", cwd=source)
+
+    third = mod.dispatch({**req, "lane_id": "lane-sub-3"}, environ=env, home=home)
+    assert third["ok"] is True
+    assert _git("rev-parse", "HEAD", cwd=checkout) == bumped_sha
+    assert _git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", cwd=checkout) == ""
+    assert list((checkout / "lib" / "sub").iterdir()) == []
+
+    (checkout / "lib" / "sub").rmdir()
+    (checkout / "lib" / "sub").symlink_to(decoy)
+    fourth = mod.dispatch({**req, "lane_id": "lane-sub-4"}, environ=env, home=home)
+    assert fourth["ok"] is True
+    assert not (checkout / "lib" / "sub").is_symlink()
+    assert (checkout / "lib" / "sub").is_dir()
+    assert (decoy / "keep.txt").read_text(encoding="utf-8") == "must survive\n"
+
+    _git("-c", "protocol.file.allow=always", "submodule", "update", "--init", cwd=checkout)
+    assert (checkout / "lib" / "sub" / "file").read_text(encoding="utf-8") == "sub-v2\n"
