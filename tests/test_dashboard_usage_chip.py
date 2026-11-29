@@ -1,6 +1,8 @@
 import copy
 import html
+import math
 import re
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -170,6 +172,44 @@ def test_an_account_with_no_fresh_reading_is_skipped(tmp_path: Path) -> None:
     assert (_codex(snapshot)["pct"], _codex(snapshot)["tone"], _codex(snapshot)["resets"]) == (80, "ok", "2h 30m")
 
 
+def _codex_pool(tmp_path: Path, rooms: list[float]) -> dict:
+    snapshot = _accounts_snapshot(tmp_path)
+    accounts = snapshot["usage"]["accounts"]
+    template = _entry(snapshot, "codex-b")
+    accounts.extend({**copy.deepcopy(template), "account": f"codex-{chr(ord('c') + i)}"} for i in range(len(rooms) - 2))
+    for i, room in enumerate(rooms):
+        _entry(snapshot, f"codex-{chr(ord('a') + i)}")["headroom"] = room
+    return snapshot
+
+
+@pytest.mark.parametrize(("rooms", "pct", "tone"), [
+    ([0.01, 0.19, 0.4], 20, "warn"),
+    ([0.05, 0.35], 20, "warn"),
+    ([0.0, 0.01, 0.04, 0.09], 4, "bad"),
+    ([0.04, 0.25], 15, "bad"),
+    ([0.25, 0.75], 50, "ok"),
+])
+def test_the_blended_mean_rounds_half_up_and_meets_tone_thresholds_exactly(tmp_path: Path, rooms, pct, tone) -> None:
+    codex = _codex(_codex_pool(tmp_path, rooms))
+    assert (codex["pct"], codex["tone"]) == (pct, tone)
+
+
+def test_every_two_account_integer_percent_mean_rounds_half_up(tmp_path: Path) -> None:
+    snapshot = _codex_pool(tmp_path, [0.0, 0.0])
+    a, b = _entry(snapshot, "codex-a"), _entry(snapshot, "codex-b")
+    wrong = []
+    for x in range(101):
+        for y in range(x, 101):
+            a["headroom"], b["headroom"] = round(x / 100, 6), round(y / 100, 6)
+            codex = _codex(snapshot)
+            mean = Fraction(x + y, 200)
+            tone = "ok" if mean >= Fraction(1, 2) else "warn" if mean >= Fraction(1, 5) else "bad"
+            expected = (math.floor(mean * 100 + Fraction(1, 2)), tone)
+            if (codex["pct"], codex["tone"]) != expected:
+                wrong.append((x, y, codex["pct"], codex["tone"]))
+    assert wrong == []
+
+
 def test_a_lane_limited_account_makes_the_blended_segment_bad(tmp_path: Path) -> None:
     snapshot = _accounts_snapshot(tmp_path, limit="codex-b")
     assert (_codex(snapshot)["pct"], _codex(snapshot)["tone"]) == (45, "bad")
@@ -297,6 +337,16 @@ def test_the_phone_segment_is_the_lowest_averaged_provider_not_a_mean_of_every_a
     assert model["phone"]["pct"] == 30
 
 
+def _twenty_percent_trio(tmp_path: Path) -> dict:
+    return _codex_pool(tmp_path, [0.01, 0.19, 0.4])
+
+
+def _three_and_a_half_against_claude_at_four(tmp_path: Path) -> dict:
+    snapshot = _codex_pool(tmp_path, [0.0, 0.01, 0.04, 0.09])
+    _go_fresh(_entry(snapshot, "claude-default"), snapshot["generated_at_epoch"], five_hour=0.96, seven_day=0.2)
+    return snapshot
+
+
 def test_the_phone_segment_reads_usage_stale_when_no_harness_is_fresh(tmp_path: Path) -> None:
     snapshot = _accounts_snapshot(tmp_path)
     _go_all_stale(snapshot)
@@ -390,6 +440,7 @@ def _hostile(tmp_path: Path) -> dict:
 @pytest.mark.parametrize(("make", "page_key"), [
     (_accounts_snapshot, "main"), (_accounts_snapshot, "settings"), (_limited, "main"), (_codex_stale, "main"),
     (_untracked, "main"), (_one_window, "main"), (_hostile, "main"), (_blended, "main"), (_two_providers, "main"),
+    (_twenty_percent_trio, "main"), (_three_and_a_half_against_claude_at_four, "main"),
 ])
 def test_the_script_draws_the_chip_the_server_draws(tmp_path: Path, make, page_key: str) -> None:
     snapshot = make(tmp_path / "snap")

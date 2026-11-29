@@ -14,18 +14,18 @@ def _segment(harness: str, views: list[dict], now: float) -> dict:
     fresh = [view for view in views if view["entry"]["headroom"] is not None]
     if not fresh:
         return {"harness": harness, "pct": None}
-    mean = sum(v["entry"]["headroom"] for v in fresh) / len(fresh)
+    if len(fresh) == 1:
+        pct, tone = efficiency._half_up(fresh[0]["entry"]["headroom"] * 100), fresh[0]["tone"]
+    else:
+        micro = sum(round(v["entry"]["headroom"] * 1_000_000) for v in fresh) / len(fresh)
+        pct, tone = efficiency._half_up(micro / 10_000), efficiency._tone(micro / 1_000_000)
     if any(v["limit"] for v in fresh):
         tone = "bad"
-    elif len(fresh) == 1:
-        tone = fresh[0]["tone"]
-    else:
-        tone = efficiency._tone(mean)
     entry = min(fresh, key=lambda v: v["entry"]["headroom"])["entry"]
     fullest = max((entry[w] for w in efficiency.WINDOWS if entry[w]["state"] == "ok"), key=lambda w: w["used"])
     return {
         "harness": harness,
-        "pct": efficiency._half_up(mean * 100),
+        "pct": pct,
         "tone": tone,
         "resets": None if fullest["resets_at"] is None else duration(fullest["resets_at"] - now),
     }
