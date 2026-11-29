@@ -504,6 +504,44 @@ def test_stop_raises_on_a_409_with_another_code(tmp_path: Path) -> None:
             runner.stop(agent_id)
 
 
+def test_status_of_a_deleted_agent_is_ended(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.delete_agent(agent_id)
+        assert runner.status(agent_id) == "ended"
+
+
+def test_status_is_ended_when_the_run_is_gone(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.queue_response(200, {"id": agent_id, "latestRunId": fake.latest_run_id(agent_id)})
+        fake.queue_response(404, {"error": {"code": "not_found", "message": "Run not found"}})
+        assert runner.status(agent_id) == "ended"
+
+
+def test_stop_on_a_deleted_agent_raises_nothing(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.delete_agent(agent_id)
+        assert runner.stop(agent_id) is None
+        assert runner.stop(agent_id) is None
+        assert not [r for r in fake.requests if r.path.endswith("/cancel")]
+
+
+def test_stop_raises_nothing_when_the_cancel_404s(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        run_id = fake.latest_run_id(agent_id)
+        fake.queue_response(200, {"id": agent_id, "latestRunId": run_id})
+        fake.queue_response(404, {"error": {"code": "not_found", "message": "Run not found"}})
+        assert runner.stop(agent_id) is None
+        assert runner.stop(agent_id) is None
+
+
 @pytest.mark.parametrize(
     ("run_status", "expected"),
     [

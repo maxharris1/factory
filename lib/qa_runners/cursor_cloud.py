@@ -60,6 +60,10 @@ _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 
+class _NotFound(LaunchFailed):
+    pass
+
+
 class _RedirectRefusedError(Exception):
     def __init__(self, status: int) -> None:
         super().__init__(f"redirect refused ({status})")
@@ -214,6 +218,8 @@ def _classify(
         exc_type: type[LaunchError] = UsageLimit
     elif status is None or 500 <= status < 600:
         exc_type = RunnerOutage
+    elif status == 404:
+        exc_type = _NotFound
     elif any(_USAGE_PATTERN.search(part) for part in (parsed.code, parsed.message, raw_text) if part):
         exc_type = UsageLimit
     else:
@@ -506,26 +512,32 @@ class CursorCloudRunner:
         return _checked_id(run_id, _RUN_ID_PATTERN, "run id")
 
     def status(self, agent_id: str) -> AgentStatus:
-        run_id = self._latest_run_id(self._agent(agent_id))
-        if run_id is None:
-            return "running"
-        run = self._request(
-            "GET",
-            f"/v1/agents/{agent_id}/runs/{run_id}",
-            path_template="/v1/agents/{id}/runs/{runId}",
-        )
+        try:
+            run_id = self._latest_run_id(self._agent(agent_id))
+            if run_id is None:
+                return "running"
+            run = self._request(
+                "GET",
+                f"/v1/agents/{agent_id}/runs/{run_id}",
+                path_template="/v1/agents/{id}/runs/{runId}",
+            )
+        except _NotFound:
+            return "ended"
         return "ended" if run.get("status") in _ENDED_RUN_STATUSES else "running"
 
     def stop(self, agent_id: str) -> None:
-        run_id = self._latest_run_id(self._agent(agent_id))
-        if run_id is None:
+        try:
+            run_id = self._latest_run_id(self._agent(agent_id))
+            if run_id is None:
+                return
+            self._request(
+                "POST",
+                f"/v1/agents/{agent_id}/runs/{run_id}/cancel",
+                path_template="/v1/agents/{id}/runs/{runId}/cancel",
+                tolerated=_RUN_NOT_CANCELLABLE,
+            )
+        except _NotFound:
             return
-        self._request(
-            "POST",
-            f"/v1/agents/{agent_id}/runs/{run_id}/cancel",
-            path_template="/v1/agents/{id}/runs/{runId}/cancel",
-            tolerated=_RUN_NOT_CANCELLABLE,
-        )
 
     def describe(self, agent_id: str) -> AgentInfo:
         try:

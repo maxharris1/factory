@@ -261,6 +261,10 @@ class CursorApiFake:
         with self._lock:
             self._agents[agent_id].run_status = status
 
+    def delete_agent(self, agent_id: str) -> None:
+        with self._lock:
+            del self._agents[agent_id]
+
     def _create_agent_locked(self, repos: list[dict[str, str]], *, with_run: bool) -> _FakeAgent:
         self._minted += 1
         suffix = f"00000000-0000-4000-8000-{self._minted:012d}"
