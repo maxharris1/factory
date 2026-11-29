@@ -272,3 +272,4 @@ Preconditions:
 3. Set `enabled: true` in the stanza.
 4. Run `orch check-config --factory <owner>/<repo>=factory.md`. It must report no error.
 5. Run `orch qa smoke --repo <owner>/<repo> --runner local-docker` on each machine that runs QA. Every line must start with `ok`.
+6. Keep the bucket small. Schedule `orch qa sweep --repo <owner>/<repo>`, or set the GCS lifecycle rule, as described in [QA storage and evidence intake](SPEC.md#qa-storage-and-evidence-intake). Both use `qa_storage.lifecycle_days` (default 30).

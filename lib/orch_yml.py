@@ -122,7 +122,7 @@ _PROJECT_KEYS = {
 }
 _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",
-    "evidence_budget_gib", "min_free_gib",
+    "evidence_budget_gib", "min_free_gib", "lifecycle_days",
 }
 _QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", "evidence_root")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -198,6 +198,7 @@ class QaStorage:
     evidence_root: Path
     evidence_budget_gib: int | None = None
     min_free_gib: int | None = None
+    lifecycle_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -1872,10 +1873,14 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
         gib = value.get(key)
         if gib is not None and (type(gib) is not int or gib < 1):
             findings.append(Finding("error", f"qa_storage.{key} must be a positive integer (GiB)"))
+    days = value.get("lifecycle_days", 30)
+    if type(days) is not int or days < 1:
+        findings.append(Finding("error", "qa_storage.lifecycle_days must be a positive integer (days)"))
     if len(findings) > before or access is None or secret is None or root is None:
         return None
     return QaStorage(
-        bucket, region, endpoint, access, secret, root, value.get("evidence_budget_gib"), value.get("min_free_gib")
+        bucket, region, endpoint, access, secret, root, value.get("evidence_budget_gib"), value.get("min_free_gib"),
+        days,
     )
 
 
