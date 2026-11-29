@@ -1780,3 +1780,39 @@ def test_the_worst_case_sample_fits_inline_in_job_detail() -> None:
     raw = sample_json(Sample(build=build, review=review))
     assert len(json.dumps(raw, separators=(",", ":"))) < job_detail.INLINE_LIMIT
     assert len(json.dumps(raw)) < job_detail.INLINE_LIMIT
+
+
+@pytest.mark.parametrize(("reason", "harness"), [("signed-out", "codex"), ("low-headroom", "claude")])
+def test_a_hard_skipped_drawn_harness_is_passed_over_and_a_soft_skip_is_not(reason: str, harness: str) -> None:
+    drawn = replace(_gemini_draw("build", False, reason), harness="claude")
+    slot = resolve_slot("build", routing=_DRAW_ROUTING, drawn=drawn)
+    assert (slot.harness, slot.draw) == (harness, drawn)
+
+
+@pytest.mark.parametrize("reason", ["signed-out", "usage-held"])
+def test_a_transiently_skipped_drawn_harness_stays_the_last_fallback(reason: str) -> None:
+    skipped = _gemini_draw("review", False, reason)
+
+    def review(*refused: str) -> tuple[str, Draw | None]:
+        slot = resolve_slot(
+            "review", routing=central_routing(), built_by=("claude", None), refused_harnesses=refused, drawn=skipped
+        )
+        return slot.harness, slot.draw
+
+    assert review("codex") == ("cursor", skipped)
+    assert review("codex", "cursor") == ("gemini", skipped)
+    claude = replace(skipped, role="build", harness="claude")
+    build = resolve_slot("build", routing=_DRAW_ROUTING, refused_harnesses={"codex", "gemini"}, drawn=claude)
+    assert build.harness == "claude"
+
+
+@pytest.mark.parametrize("reason", ["refused", "signed-out", "usage-held"])
+def test_a_skipped_draw_never_reorders_a_factory_md_pool(reason: str) -> None:
+    pinned, findings = parse_factory_md(_factory_md("routing:\n  slots:\n    build:\n      - harness: claude\n"))
+    assert pinned is not None and findings == []
+    legacy = replace(factory(ship="merge"), builder_harness="claude", reviewer_harness="codex")
+    skipped = replace(_gemini_draw("build", False, reason), harness="claude")
+    override = resolve_slot("build", routing=central_routing(), factory=pinned, drawn=skipped)
+    fallback = resolve_slot("build", routing=None, factory=legacy, drawn=skipped)
+    assert (override.harness, override.source) == ("claude", "factory-override")
+    assert (fallback.harness, fallback.source) == ("claude", "factory-fallback")

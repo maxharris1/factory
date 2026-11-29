@@ -545,7 +545,7 @@ class DispatcherBase:
                 ticket,
                 self.refused_harnesses,
                 builder_only=built_by,
-                guards=self._gemini_guards(ticket) if built_by is None else None,
+                guards=self._guards(ticket) if built_by is None else None,
                 built_outside=built_outside,
             )
         except RoutingError as error:

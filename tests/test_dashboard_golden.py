@@ -121,7 +121,8 @@ NET_NEW = (
     "lib/dashboard_pages/routing_editor.py", "lib/dashboard_static/css/routing_editor.css",
     "lib/dashboard_static/js/routing_editor.js",
 )
-COPIED = (*NET_NEW, "config/routing.yml", "lib/role_router.py", "lib/dashboard_pages/cockpit.py")
+COPIED = (*NET_NEW, "config/routing.yml", "lib/role_router.py", "lib/dashboard_pages/routing.py", "lib/exposure.py",
+          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py")
 
 REPRODUCE = f"""\
     git worktree add --detach /tmp/golden-$sha $sha
@@ -152,7 +153,8 @@ Update mode deletes every `.html` here that the harness does not render. {SOURCE
 {EXTENDED} renders only the 35 unsuffixed goldens, so copy this harness into a checkout of either commit before
 regenerating.
 Neither commit has the panels added since, so copy their files too: {", ".join(f"`{path}`" for path in NET_NEW)}.
-`_routing.html` renders the checked-in `config/routing.yml`, so copy it too, with `lib/role_router.py` to read its `shares` block.
+`_routing.html` renders the checked-in `config/routing.yml`, so copy it too, with `lib/role_router.py` to read its `shares` block,
+and `lib/dashboard_pages/routing.py`, `lib/exposure.py` and `lib/harnesses/__init__.py` to draw each role's runs line.
 `_needs_max.html` draws the inbox cards added since, so copy `lib/dashboard_pages/cockpit.py` too.
 From the repo root, with `sha` set to one of them:
 
