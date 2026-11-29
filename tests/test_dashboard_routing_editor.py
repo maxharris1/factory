@@ -1889,10 +1889,509 @@ def test_unrelated_results_keep_queued_state(tmp_path):
 
 
 @needs_node
+def test_reset_waits_for_reconciled_defaults_before_settling(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    stale = _with_results(
+        first,
+        _result_row("req-reset-1", op="reset", result="applied", previous="v1", new="defaults"),
+        at=POLLED_AT + 5,
+    )
+    assert _reset(db, yml, "req-reset-1", expect=saved.row).result == "applied"
+    reconciled = _with_results(
+        _snapshot(db, log, yml, at=POLLED_AT + 10),
+        _result_row("req-reset-1", op="reset", result="applied", previous="v1", new="defaults"),
+        at=POLLED_AT + 10,
+    )
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            ["click", RESET],
+            ["click", CONFIRM_RESET],
+            ["settle", None],
+            ["poll", stale],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build", "on")],
+            ["read", _ctl("claude", "build")],
+            ["click", RESET],
+            ["exists", CONFIRM_BOX],
+            ["poll", reconciled],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build", "on")],
+            ["read", _ctl("claude", "build")],
+            ["read", _ctl("gemini", "build")],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-reset-1"}}],
+    )
+    assert len(_posts(out)) == 1
+    assert _exists(out) == [False]
+    (
+        s_out, s_save, s_discard, s_reset, s_diff, s_on, s_pct,
+        r_out, r_diff, r_on, r_pct, r_gemini, r_save, r_discard, r_reset,
+    ) = _reads(out)
+    assert (s_out["cls"], s_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert s_save["disabled"] and s_discard["disabled"] and s_reset["disabled"]
+    assert s_diff["disabled"] and s_on["disabled"] and s_pct["disabled"]
+    assert (r_out["cls"], r_out["text"]) == ("re-out ok", "applied: tracked defaults")
+    assert (r_diff["value"], r_on["checked"], r_pct["value"], r_gemini["value"]) == ("any", True, "", "25")
+    assert not r_diff["disabled"] and not r_on["disabled"] and not r_pct["disabled"] and not r_gemini["disabled"]
+    assert r_save["disabled"] and r_discard["disabled"] and r_reset["disabled"]
+
+
+@needs_node
+@pytest.mark.parametrize("from_saved", [False, True], ids=["from-defaults", "from-saved"])
+def test_save_waits_for_reconciled_version_before_settling(tmp_path, from_saved):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    if from_saved:
+        prev = _save(db, yml, "req-1", OVERRIDE, expect=None)
+        first = _snapshot(db, log, yml)
+        edits = [
+            _set(_ctl("claude", "build"), value="40"),
+            _set(_ctl("codex", "build"), value="35"),
+            _set(_diff("claude"), value="easy"),
+        ]
+        updated = {
+            **OVERRIDE,
+            "claude": {"difficulty": "easy", "build": 40, "review": 50},
+            "codex": {"difficulty": "any", "build": 35, "review": 50},
+        }
+        outcome = _save(db, yml, "req-save", updated, expect=prev.row)
+        previous_label = "v1"
+        expected_pct, expected_diff = "40", "easy"
+    else:
+        first = _snapshot(db, log, yml)
+        edits = [
+            _set(_ctl("claude", "build"), value="50"),
+            _set(_ctl("codex", "build"), value="25"),
+            _set(_ctl("cursor", "build", "on"), checked=False),
+            _set(_ctl("claude", "review"), value="50"),
+            _set(_ctl("codex", "review"), value="25"),
+            _set(_ctl("cursor", "review", "on"), checked=False),
+        ]
+        updated = {
+            "claude": {"difficulty": "any", "build": 50, "review": 50},
+            "codex": {"difficulty": "any", "build": 25, "review": 25},
+            "cursor": {"difficulty": "any"},
+            "gemini": {"difficulty": "hard", "build": 25, "review": 25},
+        }
+        outcome = _save(db, yml, "req-save", updated, expect=None)
+        previous_label = "defaults"
+        expected_pct, expected_diff = "50", "any"
+    assert outcome.result == "applied"
+    row = _result_row("req-save", op="save", result="applied", previous=previous_label, new=f"v{outcome.row}")
+    stale = _with_results(first, row, at=POLLED_AT + 5)
+    reconciled = _with_results(_snapshot(db, log, yml, at=POLLED_AT + 10), row, at=POLLED_AT + 10)
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            *edits,
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", stale],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build", "on")],
+            ["read", _ctl("claude", "build")],
+            ["poll", reconciled],
+            ["read", OUT],
+            ["read", SAVE],
+            ["read", DISCARD],
+            ["read", RESET],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build", "on")],
+            ["read", _ctl("claude", "build")],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-save"}}],
+    )
+    (
+        s_out, s_save, s_discard, s_reset, s_diff, s_on, s_pct,
+        r_out, r_save, r_discard, r_reset, r_diff, r_on, r_pct,
+    ) = _reads(out)
+    assert (s_out["cls"], s_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert s_save["disabled"] and s_discard["disabled"] and s_reset["disabled"]
+    assert s_diff["disabled"] and s_on["disabled"] and s_pct["disabled"]
+    assert (s_diff["value"], s_pct["value"]) == (expected_diff, expected_pct)
+    assert (r_out["cls"], r_out["text"]) == ("re-out ok", f"applied: saved version {outcome.row}")
+    assert r_save["disabled"] and r_discard["disabled"] and not r_reset["disabled"]
+    assert not r_diff["disabled"] and not r_on["disabled"] and not r_pct["disabled"]
+    assert (r_diff["value"], r_pct["value"]) == (expected_diff, expected_pct)
+
+
+@needs_node
+def test_save_reconciles_when_followed_by_a_reset_to_defaults(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    v1 = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    updated = {**OVERRIDE, "claude": {"difficulty": "easy", "build": 50, "review": 50}}
+    v2 = _save(db, yml, "req-save-2", updated, expect=v1.row, now=NOW - 200)
+    other_reset = _reset(db, yml, "req-other-reset", expect=v2.row, actor="sam", now=NOW - 100)
+    assert v2.result == "applied" and other_reset.result == "applied"
+    row = _result_row("req-save-2", op="save", result="applied", previous="v1", new=f"v{v2.row}")
+    stale = _with_results(first, row, at=POLLED_AT + 5)
+    after_reset = _with_results(_snapshot(db, log, yml, at=POLLED_AT + 10), row, at=POLLED_AT + 10)
+    assert after_reset["routing_editor"]["version"] is None
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", stale],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["poll", after_reset],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build")],
+            ["read", SAVE],
+            ["read", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-save-2"}}],
+    )
+    s_out, s_diff, r_out, r_diff, r_pct, r_save, r_reset = _reads(out)
+    assert (s_out["cls"], s_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert s_diff["disabled"] is True and s_diff["value"] == "easy"
+    assert (r_out["cls"], r_out["text"]) == ("re-out ok", f"applied: saved version {v2.row}")
+    assert (r_diff["value"], r_diff["disabled"], r_pct["value"], r_pct["disabled"]) == ("any", False, "", False)
+    assert r_save["disabled"] and r_reset["disabled"]
+
+
+@needs_node
+def test_immediate_202_with_stale_latest_waits_for_reconciliation(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    v1 = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    updated = {**OVERRIDE, "claude": {"difficulty": "easy", "build": 50, "review": 50}}
+    v2 = _save(db, yml, "req-save-2", updated, expect=v1.row)
+    assert v2.result == "applied"
+    stale_applied = _with_results(
+        first,
+        _result_row("req-save-2", op="save", result="applied", previous="v1", new=f"v{v2.row}"),
+        at=POLLED_AT + 5,
+    )
+    reconciled = _snapshot(db, log, yml, at=POLLED_AT + 10)
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_diff("claude"), value="easy"),
+            ["poll", stale_applied],
+            ["click", SAVE],
+            ["settle", None],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", SAVE],
+            ["read", RESET],
+            ["poll", reconciled],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", SAVE],
+            ["read", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-save-2"}}],
+    )
+    q_out, q_diff, q_save, q_reset, r_out, r_diff, r_save, r_reset = _reads(out)
+    assert (q_out["cls"], q_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert (q_diff["value"], q_diff["disabled"]) == ("easy", True)
+    assert q_save["disabled"] and q_reset["disabled"]
+    assert (r_out["cls"], r_out["text"]) == ("re-out ok", f"applied: saved version {v2.row}")
+    assert (r_diff["value"], r_diff["disabled"]) == ("easy", False)
+    assert r_save["disabled"] and not r_reset["disabled"]
+
+
+@needs_node
+@pytest.mark.parametrize("state", ["missing", "invalid"])
+def test_refused_save_is_visible_when_routing_config_is_unavailable(tmp_path, state):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    if state == "missing":
+        bad_path = tmp_path / "absent.yml"
+    else:
+        bad_path = tmp_path / "broken.yml"
+        bad_path.write_text("budget: [not, a, budget]\n", encoding="utf-8")
+    unavail_queued = _snapshot(db, log, bad_path, at=POLLED_AT + 5)
+    refused_row = _result_row(
+        "req-refused-cfg", op="save", result="refused", previous="v1", new=None,
+        error="no-routing-config", target=None,
+    )
+    unavail_refused = _with_results(unavail_queued, refused_row, at=POLLED_AT + 10)
+    back_ok = _with_results(_snapshot(db, log, yml, at=POLLED_AT + 15), refused_row, at=POLLED_AT + 15)
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            _set(_diff("claude"), value="easy"),
+            ["click", SAVE],
+            ["settle", None],
+            ["poll", unavail_queued],
+            ["read", OUT],
+            ["exists", SAVE],
+            ["exists", DISCARD],
+            ["exists", RESET],
+            ["poll", unavail_refused],
+            ["read", OUT],
+            ["exists", SAVE],
+            ["exists", DISCARD],
+            ["exists", RESET],
+            ["poll", back_ok],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", SAVE],
+            ["read", DISCARD],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-refused-cfg"}}],
+    )
+    q_out, ref_out, ok_out, ok_diff, ok_save, ok_discard = _reads(out)
+    assert _exists(out) == [False, False, False, False, False, False]
+    assert q_out["connected"] and (q_out["cls"], q_out["text"]) == ("re-out ok", "queued (applies within ~2 min)")
+    assert ref_out["connected"] and (ref_out["cls"], ref_out["text"]) == (
+        "re-out bad", "refused: config/routing.yml could not be loaded",
+    )
+    assert ok_out["connected"] and (ok_out["cls"], ok_out["text"]) == (
+        "re-out bad", "refused: config/routing.yml could not be loaded",
+    )
+    assert out["html"]["routing-editor"].count('class="re-out') == 1
+    assert (ok_diff["value"], ok_diff["disabled"]) == ("easy", False)
+    assert not ok_save["disabled"] and not ok_discard["disabled"]
+
+
+@needs_node
+def test_refused_reset_is_visible_when_routing_config_becomes_missing(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    missing = _snapshot(db, log, tmp_path / "absent.yml", at=POLLED_AT + 5)
+    back_ok = _snapshot(db, log, yml, at=POLLED_AT + 10)
+    missing_refused = _with_results(
+        missing,
+        _result_row(
+            "req-reset-missing", op="reset", result="refused", previous="v1", new=None,
+            error="no-routing-config", target=None,
+        ),
+        at=POLLED_AT + 15,
+    )
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            ["click", RESET],
+            ["exists", CONFIRM_BOX],
+            ["poll", missing],
+            ["poll", back_ok],
+            ["exists", CONFIRM_BOX],
+            ["read", RESET],
+            ["click", RESET],
+            ["click", CONFIRM_RESET],
+            ["settle", None],
+            ["poll", missing_refused],
+            ["read", OUT],
+            ["exists", SAVE],
+            ["exists", RESET],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-reset-missing"}}],
+    )
+    assert _exists(out) == [True, False, False, False]
+    reset_after_return, ref_out = _reads(out)
+    assert reset_after_return["disabled"] is False
+    assert ref_out["connected"] and (ref_out["cls"], ref_out["text"]) == (
+        "re-out bad", "refused: config/routing.yml could not be loaded",
+    )
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["missing", "invalid"])
+def test_signed_in_initial_unavailable_config_renders_no_form(tmp_path, case):
+    out = _drive(tmp_path, CASES[case](tmp_path / "db"), [["exists", {"cls": "re-form"}], ["exists", OUT]])
+    assert _exists(out) == [False, False]
+    html = out["html"]["routing-editor"]
+    assert 'class="re-form"' not in html
+    assert not re.search(r"<(button|input|select)\b", html)
+
+
+@needs_node
+@pytest.mark.parametrize("outcome", ["applied", "refused", "http_error"])
+def test_save_disables_editable_inputs_while_in_flight_without_clearing_shares(tmp_path, outcome):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    v1 = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    controls = [
+        _diff("claude"),
+        _ctl("claude", "build", "on"),
+        _ctl("claude", "build"),
+        _ctl("cursor", "build", "on"),
+        _ctl("cursor", "build"),
+    ]
+    read_controls = [["read", spec] for spec in controls]
+    actions = [
+        _set(_ctl("claude", "build"), value="40"),
+        _set(_ctl("codex", "build"), value="35"),
+        _set(_diff("claude"), value="easy"),
+        ["click", SAVE],
+        ["read", OUT],
+        *read_controls,
+        ["read", _total_of("build")],
+        ["settle", None],
+    ]
+    if outcome == "http_error":
+        replies = [{"status": 409, "body": {"error": "changed"}}]
+        actions += [["read", OUT], *read_controls, ["read", SAVE], ["read", DISCARD]]
+    else:
+        replies = [{"status": 202, "body": {"id": "req-save-2"}}]
+        pending = _with_results(
+            first,
+            _result_row("req-save-2", op="save", result="pending", previous="v1", new=None),
+            at=POLLED_AT + 5,
+        )
+        if outcome == "applied":
+            updated = {
+                **OVERRIDE,
+                "claude": {"difficulty": "easy", "build": 40, "review": 50},
+                "codex": {"difficulty": "any", "build": 35, "review": 50},
+            }
+            v2 = _save(db, yml, "req-save-2", updated, expect=v1.row)
+            assert v2.result == "applied"
+            final = _with_results(
+                _snapshot(db, log, yml, at=POLLED_AT + 10),
+                _result_row("req-save-2", op="save", result="applied", previous="v1", new=f"v{v2.row}"),
+                at=POLLED_AT + 10,
+            )
+        else:
+            final = _with_results(
+                first,
+                _result_row(
+                    "req-save-2", op="save", result="refused", previous="v1", new=None,
+                    error="no-cross-family-reviewer",
+                ),
+                at=POLLED_AT + 10,
+            )
+        actions += [
+            *read_controls,
+            ["read", _total_of("build")],
+            ["poll", pending],
+            *read_controls,
+            ["poll", final],
+            ["read", OUT],
+            *read_controls,
+            ["read", SAVE],
+            ["read", DISCARD],
+        ]
+    out = _drive(tmp_path, first, actions, replies=replies)
+    reads = _reads(out)
+    sending_out, s_diff, s_on, s_pct, s_cursor_on, s_cursor_pct, s_total = reads[:7]
+    assert sending_out["text"] == "sending…"
+    assert all(r["disabled"] for r in (s_diff, s_on, s_pct, s_cursor_on, s_cursor_pct))
+    assert (s_pct["value"], s_diff["value"], s_total["text"]) == ("40", "easy", "draft 100%")
+    rest = reads[7:]
+    if outcome != "http_error":
+        q_diff, q_on, q_pct, q_cursor_on, q_cursor_pct, q_total = rest[:6]
+        assert all(r["disabled"] for r in (q_diff, q_on, q_pct, q_cursor_on, q_cursor_pct))
+        assert (q_pct["value"], q_total["text"]) == ("40", "draft 100%")
+        p_diff, p_on, p_pct, p_cursor_on, p_cursor_pct = rest[6:11]
+        assert all(r["disabled"] for r in (p_diff, p_on, p_pct, p_cursor_on, p_cursor_pct))
+        assert p_pct["value"] == "40"
+        rest = rest[11:]
+    end_out, e_diff, e_on, e_pct, e_cursor_on, e_cursor_pct, e_save, e_discard = rest
+    assert not e_diff["disabled"] and not e_on["disabled"] and not e_pct["disabled"] and not e_cursor_on["disabled"]
+    assert e_cursor_pct["disabled"] is True
+    assert (e_pct["value"], e_diff["value"]) == ("40", "easy")
+    if outcome == "applied":
+        assert (end_out["cls"], end_out["text"]) == ("re-out ok", "applied: saved version 2")
+        assert e_save["disabled"] and e_discard["disabled"]
+    else:
+        assert end_out["cls"] == "re-out bad"
+        assert not e_save["disabled"] and not e_discard["disabled"]
+
+
+@needs_node
+def test_reset_disables_editable_inputs_until_reconciled(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    row = _result_row("req-reset-1", op="reset", result="applied", previous="v1", new="defaults")
+    stale = _with_results(first, row, at=POLLED_AT + 5)
+    assert _reset(db, yml, "req-reset-1", expect=saved.row).result == "applied"
+    reconciled = _with_results(_snapshot(db, log, yml, at=POLLED_AT + 10), row, at=POLLED_AT + 10)
+    controls = [
+        _diff("claude"),
+        _ctl("claude", "build", "on"),
+        _ctl("claude", "build"),
+        _ctl("cursor", "build", "on"),
+        _ctl("cursor", "build"),
+    ]
+    read_controls = [["read", spec] for spec in controls]
+    out = _drive(
+        tmp_path,
+        first,
+        [
+            ["click", RESET],
+            ["click", CONFIRM_RESET],
+            ["read", OUT],
+            *read_controls,
+            ["settle", None],
+            *read_controls,
+            ["poll", stale],
+            *read_controls,
+            ["poll", reconciled],
+            ["read", OUT],
+            ["read", _diff("claude")],
+            ["read", _ctl("claude", "build", "on")],
+            ["read", _ctl("claude", "build")],
+            ["read", _ctl("gemini", "build", "on")],
+            ["read", _ctl("gemini", "build")],
+        ],
+        replies=[{"status": 202, "body": {"id": "req-reset-1"}}],
+    )
+    reads = _reads(out)
+    assert reads[0]["text"] == "sending…"
+    for offset in (1, 6, 11):
+        group = reads[offset:offset + 5]
+        assert all(r["disabled"] for r in group)
+        assert group[2]["value"] == "50"
+    end_out, r_diff, r_on, r_pct, r_gem_on, r_gem_pct = reads[16:]
+    assert (end_out["cls"], end_out["text"]) == ("re-out ok", "applied: tracked defaults")
+    assert all(not r["disabled"] for r in (r_diff, r_on, r_pct, r_gem_on, r_gem_pct))
+    assert (r_pct["value"], r_gem_pct["value"]) == ("", "25")
+
+
+@needs_node
 def test_no_secret_or_csrf_token_reaches_the_panel_or_posted_bodies(tmp_path):
     session = {"signed_in": True, "login": "maxharris1", "csrf": TOKEN}
-    first = _saved(tmp_path / "db")
-    after_save = _with_results(first, _result_row("req-s", op="save", result="applied", previous="v1", new="v2"))
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    v1 = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    first = _snapshot(db, log, yml)
+    updated = {**OVERRIDE, "claude": {"difficulty": "easy", "build": 50, "review": 50}}
+    v2 = _save(db, yml, "req-s", updated, expect=v1.row)
+    assert v2.result == "applied"
+    after_save = _with_results(
+        _snapshot(db, log, yml, at=POLLED_AT + 5),
+        _result_row("req-s", op="save", result="applied", previous="v1", new=f"v{v2.row}"),
+        at=POLLED_AT + 5,
+    )
     out = _drive(
         tmp_path,
         first,
