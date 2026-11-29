@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1314,16 +1315,25 @@ def _qa_worker(argv: list[str]) -> int:
                 print("orch qa-worker: another qa worker holds this database", file=sys.stderr)
                 return 1
             worker = _qa_runtime(path, config, args.orch)
+            if args.once:
+                worker.tick()
+                worker.sweep_bucket()
+                return 0
+            threading.Thread(target=_sweep_bucket_forever, args=(worker, args.tick_seconds), daemon=True).start()
             while True:
                 worker.tick()
-                if args.once:
-                    return 0
                 time.sleep(args.tick_seconds)
     except (QueueError, WaitError, OSError, sqlite3.Error, ValueError) as exc:
         print(f"orch qa-worker: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
+
+
+def _sweep_bucket_forever(worker: QaWorker, seconds: int) -> None:
+    while True:
+        worker.sweep_bucket()
+        time.sleep(seconds)
 
 
 def _qa(argv: list[str]) -> int:
