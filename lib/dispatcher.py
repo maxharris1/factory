@@ -65,9 +65,6 @@ from lib.dispatch.core import (
 from lib.dispatch.detail import (
     DetailMixin,
 )
-from lib.dispatch.followups import (
-    FollowupsMixin,
-)
 from lib.dispatch.errors_text import (
     _CREDENTIAL_WORD,
     _PLAIN_MESSAGE,
@@ -243,7 +240,6 @@ class Dispatcher(
     RebaseMixin,
     JobsMixin,
     DetailMixin,
-    FollowupsMixin,
     TrackingMixin,
     LinearStatesMixin,
     PollMixin,

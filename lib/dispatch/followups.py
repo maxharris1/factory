@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
+from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
@@ -30,10 +32,42 @@ from lib.followups import (
     link_marker,
 )
 from lib.handoff import parse_comment
+from lib.queue import SQLiteJobQueue
 
 
-class FollowupsMixin:
-    def _record_followups(
+@runtime_checkable
+class FollowupsPort(Protocol):
+    def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
+
+    def record_poll_exception(
+        self, repo: str, ticket_id: str, exc: BaseException, *, prefix: str = ""
+    ) -> None: ...
+
+    def wake_grok_once(
+        self,
+        ticket: TrackedTicket,
+        *,
+        reason: str,
+        source_comment_id: str,
+        detail: str,
+        head: str | None = None,
+        once_key: str | None = None,
+    ) -> None: ...
+
+
+class Followups:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        port: FollowupsPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.port = port
+
+    def record(
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
@@ -81,17 +115,17 @@ class FollowupsMixin:
             ),
         )
 
-    def _park_followups(self, ticket: TrackedTicket) -> None:
+    def park(self, ticket: TrackedTicket) -> None:
         try:
-            self._drain_followups(ticket)
+            self._drain(ticket)
         except Exception as exc:
-            self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+            self.port.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         self._send_done_wakes_once_parked(ticket)
 
-    def _hold_done_wake(
+    def hold_done_wake(
         self, ticket: TrackedTicket, comment: Comment, detail: dict[str, object]
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute(
                 """
                 INSERT OR IGNORE INTO followup_wakes (
@@ -111,7 +145,7 @@ class FollowupsMixin:
 
     def _send_done_wakes_once_parked(self, ticket: TrackedTicket) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        with self._connect() as connection:
+        with self.connect() as connection:
             if connection.execute(
                 """
                 SELECT 1 FROM followup_filings
@@ -127,19 +161,19 @@ class FollowupsMixin:
                 """,
                 key,
             ).fetchall()
-        parked = self._latest_followup_issue(ticket)
+        parked = self._latest_issue(ticket)
         for wake in wakes:
             detail = json.loads(wake["detail"])
             if parked is not None:
                 detail["followup_issue"] = parked
-            self.wake_grok_once(
+            self.port.wake_grok_once(
                 ticket,
                 reason="done",
                 source_comment_id=str(wake["source_comment_id"]),
                 detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
                 head=wake["head"],
             )
-            with self._connect() as connection:
+            with self.connect() as connection:
                 connection.execute(
                     """
                     DELETE FROM followup_wakes
@@ -149,9 +183,9 @@ class FollowupsMixin:
                 )
                 connection.commit()
 
-    def _drain_followups(self, ticket: TrackedTicket) -> None:
+    def _drain(self, ticket: TrackedTicket) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        with self._connect() as connection:
+        with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT comment_id, round, title, body, status,
@@ -164,7 +198,7 @@ class FollowupsMixin:
             ).fetchall()
         if not rows:
             return
-        actions = self._review_actions(ticket)
+        actions = self.port._review_actions(ticket)
         for row in rows:
             comment_id = str(row["comment_id"])
             issue_number = row["issue_number"]
@@ -174,7 +208,7 @@ class FollowupsMixin:
                     if issue_number is None:
                         self._drop_addition(key, comment_id)
                     else:
-                        self._set_followup_status(key, comment_id, "pending", issue_number)
+                        self._set_status(key, comment_id, "pending", issue_number)
                 if issue_number is None:
                     issue_number = actions.file_issue(
                         ticket,
@@ -191,16 +225,16 @@ class FollowupsMixin:
                         str(row["addition"]),
                         followup_marker(comment_id),
                     )
-                self._set_followup_status(key, comment_id, "filed", issue_number)
+                self._set_status(key, comment_id, "filed", issue_number)
             actions.comment_once(
                 ticket,
                 link_comment(comment_id, int(issue_number), int(row["round"])),
                 link_marker(comment_id),
             )
-            self._set_followup_status(key, comment_id, "commented", issue_number)
+            self._set_status(key, comment_id, "commented", issue_number)
 
     def _parked_issue(self, ticket: TrackedTicket, actions: ReviewActions) -> int | None:
-        number = self._latest_followup_issue(ticket)
+        number = self._latest_issue(ticket)
         if number is None:
             return None
         labels = actions.open_issue_labels(ticket, number)
@@ -208,8 +242,8 @@ class FollowupsMixin:
             return None
         return number
 
-    def _latest_followup_issue(self, ticket: TrackedTicket) -> int | None:
-        with self._connect() as connection:
+    def _latest_issue(self, ticket: TrackedTicket) -> int | None:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT issue_number FROM followup_filings
@@ -221,7 +255,7 @@ class FollowupsMixin:
         return None if row is None else int(row["issue_number"])
 
     def _drop_addition(self, key: tuple[str, str], comment_id: str) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute(
                 """
                 UPDATE followup_filings SET addition = NULL
@@ -231,14 +265,14 @@ class FollowupsMixin:
             )
             connection.commit()
 
-    def _set_followup_status(
+    def _set_status(
         self,
         key: tuple[str, str],
         comment_id: str,
         status: str,
         issue_number: int,
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute(
                 """
                 UPDATE followup_filings SET status = ?, issue_number = ?

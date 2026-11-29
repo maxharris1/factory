@@ -926,8 +926,8 @@ class DetailMixin:
             note = f"{parent} {note}" if note else parent
         if note is not None:
             detail["note"] = note
-        self._hold_done_wake(ticket, comment, detail)
-        self._park_followups(ticket)
+        self.followups.hold_done_wake(ticket, comment, detail)
+        self.followups.park(ticket)
 
 
 _VERDICT_AUTHOR_REJECTIONS = frozenset(

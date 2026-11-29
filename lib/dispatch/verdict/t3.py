@@ -232,7 +232,7 @@ class T3Mixin:
             )
             if granted is not None:
                 self.review.record_auto_extra(connection, ticket, comment, granted, convergence)
-            self._record_followups(connection, ticket, comment, round_number)
+            self.followups.record(connection, ticket, comment, round_number)
             connection.commit()
         return outcome, next_state
 

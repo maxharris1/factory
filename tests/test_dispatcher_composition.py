@@ -10,8 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from lib.dispatch import eval_log, inbox, review
+from lib.dispatch import eval_log, followups, inbox, review
 from lib.dispatch.eval_log import EvalLog, EvalLogPort
+from lib.dispatch.followups import Followups, FollowupsPort
 from lib.dispatch.inbox import InboxCoordinator, InboxPort
 from lib.dispatch.review import ReviewCoordinator, ReviewPort
 from lib.dispatcher import Dispatcher
@@ -208,6 +209,7 @@ COLLABORATORS = [
     CollaboratorCase("review", review, ReviewCoordinator, ReviewPort, ("queue", "connect", "port")),
     CollaboratorCase("inbox", inbox, InboxCoordinator, InboxPort, ("queue", "connect", "port")),
     CollaboratorCase("eval_log", eval_log, EvalLog, EvalLogPort, ("state_path", "connect", "port")),
+    CollaboratorCase("followups", followups, Followups, FollowupsPort, ("queue", "connect", "port")),
 ]
 
 
@@ -246,4 +248,4 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
 
 
 def test_dispatcher_base_count() -> None:
-    assert len(Dispatcher.__bases__) == 20
+    assert len(Dispatcher.__bases__) == 19
