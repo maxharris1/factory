@@ -370,13 +370,17 @@ class SQLiteStatusReader:
             approved_at = (
                 "state.approved_at" if "approved_at" in columns else "NULL"
             )
+            queue_hold_head = (
+                "state.queue_hold_head" if "queue_hold_head" in columns else "NULL"
+            )
             tracker_rows = (
                 connection.execute(
                     f"""
                     SELECT tracked.repo, tracked.ticket_id, tracked.tracker,
                            COALESCE(state.workflow_state, 'intake') AS workflow_state,
                            state.paused_action, COALESCE(state.stuck, 0) AS stuck,
-                           state.stuck_reason, {approved_at} AS approved_at
+                           state.stuck_reason, {approved_at} AS approved_at,
+                           {queue_hold_head} AS queue_hold_head
                     FROM tracked_tickets AS tracked
                     LEFT JOIN ticket_state AS state
                       ON state.repo = tracked.repo
@@ -440,6 +444,7 @@ class SQLiteStatusReader:
                 waiting_on=(
                     approvers.get((str(row["repo"]), str(row["ticket_id"])))
                     if row["workflow_state"] == "awaiting-ok"
+                    or (row["workflow_state"] == "merge-queue" and row["queue_hold_head"])
                     else None
                 ),
                 approved_at=(
@@ -711,7 +716,7 @@ def build_status(
                 (
                     row
                     for row in tracker_rows
-                    if row.stuck or row.state in PAUSED_STATES
+                    if row.stuck or row.state in PAUSED_STATES or row.waiting_on is not None
                 ),
                 key=lambda row: (
                     row.repo.casefold(),
@@ -788,8 +793,9 @@ def render(status: Status) -> str:
         for row in status.merge_queue:
             key = row.repo.casefold()
             positions[key] = positions.get(key, 0) + 1
+            waiting = f" waiting on {row.waiting_on}" if row.waiting_on else ""
             lines.append(
-                f"  {row.repo}#{row.ticket_id} {row.state}{_retried(row, status.observed_at)} "
+                f"  {row.repo}#{row.ticket_id} {row.state}{waiting}{_retried(row, status.observed_at)} "
                 f"{positions[key]} of {sizes[key]} [{row.tracker}]"
             )
     for reason, heading in ATTENTION_GROUPS.items():

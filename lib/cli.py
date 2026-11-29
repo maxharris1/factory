@@ -1336,10 +1336,11 @@ def _qa(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         config = _runtime_config(args.orch)
+        machines = _machines_config(None, required=False)
     except ValueError as exc:
         print(f"orch qa smoke: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
-    checks = qa_smoke.run(config, args.repo, args.runner)
+    checks = qa_smoke.run(config, args.repo, args.runner, machines)
     for check in checks:
         print(check.line())
     return 0 if all(check.ok for check in checks) else 1
@@ -1371,7 +1372,7 @@ def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -
     linear_key = os.environ.get(config.linear.api_key_env) if config.linear else None
     return QaWorker(
         queue,
-        runners={name: qa_runners.create(name) for name in QA_RUNNERS if name in qa_runners.registered()},
+        runners={name: qa_runners.create_for_host(name, machines) for name in QA_RUNNERS if name in qa_runners.registered()},
         factory=factory,
         base_commit=_qa_base_commit,
         post=post,

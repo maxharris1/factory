@@ -402,7 +402,8 @@ def test_a_label_put_back_in_the_merge_queue_holds_a_handoff_repo_until_a_new_ok
     for _ in range(2):
         board.poll()
     assert board.actions.merges == []
-    assert board.log[-1] == f"merge-queue: owner/repo#42 waits at {sha(1)[:12]}: held (label)"
+    assert f"merge-queue: owner/repo#42 waits at {sha(1)[:12]}: held (label)" in board.log
+    assert len(board.wakes("awaiting-ok")) == 2
 
     board.post(pr, "ok-2", OK.format(head=pr.head), QUEUE_APPROVER)
     board.poll()
