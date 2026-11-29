@@ -37,7 +37,6 @@ _FETCH_EXPIRES = 300
 _FETCH_TIMEOUT = 60
 _CHUNK = 1024 * 1024
 _LIST_CAP = 16 * 1024 * 1024
-_S3_NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _HEADER_SIGNED = "host;x-amz-content-sha256;x-amz-date"
 
@@ -309,11 +308,12 @@ class S3Storage:
                 root = ET.fromstring(body)
             except ET.ParseError:
                 root = None
-            if root is None:
+            if root is None or root.tag.rpartition("}")[2] != "ListBucketResult":
                 raise StorageError(f"list {prefix}: bad response")
-            keys += [node.text or "" for node in root.iterfind(f"{_S3_NS}Contents/{_S3_NS}Key")]
-            token = root.findtext(f"{_S3_NS}NextContinuationToken")
-            if root.findtext(f"{_S3_NS}IsTruncated") != "true" or not token:
+            # GCS answers in its own XML namespaces, so tags match by local name.
+            keys += [node.text or "" for node in root.iterfind("{*}Contents/{*}Key")]
+            token = root.findtext("{*}NextContinuationToken")
+            if root.findtext("{*}IsTruncated") != "true" or not token:
                 return keys
             query = {**query, "continuation-token": token}
 

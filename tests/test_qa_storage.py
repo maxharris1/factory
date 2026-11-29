@@ -362,10 +362,16 @@ def _expected_header_signature(request, secret: str) -> str:
     return hmac.new(_signing_key(secret, date, region), to_sign.encode(), hashlib.sha256).hexdigest()
 
 
+S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
+LIST_XMLNS = {"aws": S3_XMLNS, "gcs-interop": "http://doc.s3.amazonaws.com/2006-03-01",
+              "gcs-native": "http://doc.storage.googleapis.com/2010-03-01", "none": None}
+
+
 class FakeS3:
-    def __init__(self, keys: list[str], page: int = 1) -> None:
+    def __init__(self, keys: list[str], page: int = 1, xmlns: str | None = S3_XMLNS) -> None:
         self.keys = set(keys)
         self.page = page
+        self.xmlns = xmlns
         self.requests: list[tuple[str, str]] = []
 
     def __call__(self, request, timeout: float) -> FakeResponse:
@@ -389,7 +395,7 @@ class FakeS3:
         chunk = matching[start:start + self.page]
         more = start + self.page < len(matching)
         body = ['<?xml version="1.0" encoding="UTF-8"?>',
-                '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+                f'<ListBucketResult xmlns="{self.xmlns}">' if self.xmlns else "<ListBucketResult>",
                 f"<IsTruncated>{'true' if more else 'false'}</IsTruncated>"]
         body += [f"<Contents><Key>{key}</Key><Size>1</Size></Contents>" for key in chunk]
         if more:
@@ -404,8 +410,9 @@ KEPT_KEYS = ["qa/widgets/run-70/lane-1/result.json", "qa/widgets/run-8/lane-1/re
              "packs/pack-a"]
 
 
-def test_ac1_delete_prefix_removes_only_that_runs_objects_and_repeats_cleanly():
-    bucket = FakeS3(RUN_KEYS + KEPT_KEYS)
+@pytest.mark.parametrize("dialect", sorted(LIST_XMLNS))
+def test_ac1_delete_prefix_removes_only_that_runs_objects_and_repeats_cleanly(dialect):
+    bucket = FakeS3(RUN_KEYS + KEPT_KEYS, xmlns=LIST_XMLNS[dialect])
     storage = _storage(bucket)
     prefix = run_prefix("acme/widgets", "run-7")
 
@@ -417,6 +424,25 @@ def test_ac1_delete_prefix_removes_only_that_runs_objects_and_repeats_cleanly():
     assert storage.delete_prefix(prefix) == 0
     assert bucket.keys == set(KEPT_KEYS)
     assert storage.list_keys(prefix) == []
+
+
+@pytest.mark.parametrize("body", [
+    b"<Error><Code>InternalError</Code><Message>boom</Message></Error>",
+    b'<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>SlowDown</Code></Error>',
+    b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>",
+    b"not xml",
+])
+def test_list_and_delete_refuse_a_response_that_is_not_a_bucket_listing(body):
+    requests = []
+
+    def opener(request, timeout):
+        requests.append(request.get_method())
+        return FakeResponse(body)
+
+    for call in (S3Storage.list_keys, S3Storage.delete_prefix):
+        with pytest.raises(StorageError, match="qa/widgets/run-7/: bad response"):
+            call(_storage(opener), "qa/widgets/run-7/")
+    assert requests == ["GET", "GET"]
 
 
 @pytest.mark.parametrize("prefix", ["", "qa/widgets/run-7", "../qa/", "/qa/"])
