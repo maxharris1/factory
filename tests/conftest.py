@@ -31,6 +31,7 @@ import pytest
 
 LIVE_STATE_ENV_PREFIXES = ("ORCH_", "FACTORY_", "LINEAR_WEBHOOK_", "XDG_")
 _live_state_env: dict[str, str] = {}
+_unguarded_env: dict[str, str] = {}
 
 FAST_TEST_FILES: frozenset[str] = frozenset({
     "test_factory_md.py",
@@ -45,9 +46,19 @@ FAST_TEST_FILES: frozenset[str] = frozenset({
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    _unguarded_env.update(getattr(config, "workerinput", {}).get("unguarded_env", os.environ))
     _live_state_env.update({name: os.environ.pop(name) for name in list(os.environ)
                             if name.startswith(LIVE_STATE_ENV_PREFIXES)})
     config.addinivalue_line("markers", "fast: a cross-cutting test review.pre_ready runs before a ready counts (#1026)")
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node) -> None:
+    node.workerinput["unguarded_env"] = dict(_unguarded_env)
+
+
+def unguarded_env() -> dict[str, str]:
+    return dict(_unguarded_env)
 
 
 @pytest.hookimpl(tryfirst=True)

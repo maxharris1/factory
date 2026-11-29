@@ -24,8 +24,15 @@ A card shows these facts:
 - The running jobs, each with its ticket, kind and device.
 - One row per device the account is signed in on. Each row has the doctor's
   status (`unchecked` before the first check), the auth method, the plan,
-  the check time and any other account with the same sign-in. A row that is
-  not `ok` shows the sign-in command and the login to run it as.
+  the check time, how old that device's usage reading is, and any other
+  account with the same sign-in. A row that is not `ok` shows the sign-in
+  command and the login to run it as. The reading age is one of three texts.
+  `read 4m 12s ago` means a usage number from that device is still live.
+  `stale, read 1d 1h ago` means its newest number is older than 24 hours or
+  every window it reported has reset. `no reading` means no job there has
+  reported a number yet. For Codex the age is the age of the session event
+  the number came from, so an idle Codex device ages even when it is read
+  again. A Cursor row shows no reading age.
 - The account's last 5 settings results. A change that a later change
   replaced reads `superseded by <id>`.
 
@@ -393,10 +400,10 @@ bin/orch usage record --account cursor-ultra --window weekly --used 0.01 --reset
 ```
 
 A Cursor card then shows 5h used, 7d used and headroom from that reading,
-and the System page shows it on the account's row with source `usage
+and the Efficiency page shows it on the account's row with source `usage
 record`. There is no pooled row. A Cursor account with no reading shows its
 plan and `not tracked: <reason>` instead, on its own muted row on
-System; the reason comes from `NOT_TRACKED` in `lib/usage_readings.py`.
+Efficiency; the reason comes from `NOT_TRACKED` in `lib/usage_readings.py`.
 
 ### Cursor builds and reviews
 
@@ -421,7 +428,7 @@ changes no placement until then.
 Gemini quota is tracked. At each gemini job's start, `orch job run` runs
 `agy -p /usage --output-format json` as the device's gemini-bot with the
 doctor's Google/Gemini overrides unset; agy answers with no model turn.
-The card and the System row show its 5h and weekly windows from the
+The card and the Efficiency row show its 5h and weekly windows from the
 `Gemini Models` group.
 
 ## 1. Declare the account
@@ -531,8 +538,59 @@ Cursor it runs `cursor-agent status --format json` with `CURSOR_API_KEY` and
 file. It keeps a hash of the Cursor user id, never the email. It prints one line per
 pair, `<account>@<device> <status> <auth method or -> <detail>`. Confirm
 the new account's row on each listed device reads `ok`. The poller runs the
-same check on its first poll, every 30 minutes, and after it adopts a
-changed `machines.yml`.
+same check on its own clocks. "Usage refresh" below gives them.
+
+## Usage refresh
+
+To refresh every subscription's usage at once, run on the orch host:
+
+```sh
+orch usage refresh [--db PATH] [--machines PATH] [--json]
+```
+
+It runs the same doctor pass as `orch accounts doctor`, so it rewrites the
+sign-in rows and raises or clears `account-signin` flags. Then it reads
+usage for each pair the doctor judged `ok`, with the scripts a job's start
+uses: Claude's `get_usage`, the Codex rollout and Gemini's `agy /usage`.
+The reads run in parallel under one 30 second deadline. It stores each
+reading under its own account and device and creates no job row.
+
+It prints one line per pair:
+
+```text
+claude-b@far signed-out 5h 40% 7d 40% 2h old (get_usage); signed-out: not logged in
+```
+
+The line gives the account, the device, the doctor's status and the 5-hour
+and 7-day percentages. A `-` means no fresh reading. The line ends with
+`read now`, or the stored reading's age and source, or the reason the pair
+was not read. A count line per outcome follows. `--json` prints the pairs
+as a list instead.
+
+Cursor is not read. Its usage stays on `orch usage record`, and its line
+shows the reading recorded there. The command reads no credential file and
+signs nothing in. Run `orch usage migrate` first. It exits 0 after a pass,
+2 on a refused argument or a missing machines file, and 1 when the
+database cannot be written.
+
+The poller runs the same pass every 30 minutes, on its first poll at or
+after each hour and half hour, so every subscription is read at the same
+time. The pass reads each sign-in's status, then the usage of each pair
+that reads `ok`, and nothing else. It runs no sign-in command and copies
+nothing between devices.
+
+Each pass writes its start time to the one-row table `usage_refresh`
+before its first ssh call, and the table keeps the latest start. A pass is
+due when none has started, or when the clock is in a later 30-minute slot
+than the stored start. So a poller restart does not run the pass again in
+the same slot. A run of `orch usage refresh` by hand counts as its slot's
+pass and does not cancel the next one. A pass that fails is recorded as a
+poll error and runs again in the next slot.
+
+Between passes the poller runs the doctor alone: on its first poll, on the
+poll after a new sign-in hold appears, every 2 minutes while a hold is
+open, after it adopts a changed `machines.yml`, and 30 minutes after its
+last run.
 
 ## Why the account folder, not `claude setup-token`
 
@@ -570,6 +628,7 @@ The Mac's row appears once the Mac lists `claude` in `machines.yml`.
 | `signed-out` | `not logged in` | The status command reports no sign-in. | Run step 2. |
 | `signed-out` | `status reply not understood` | Claude's reply has no `loggedIn`, Codex's first line is unknown, or Cursor's `status` is unknown. | Run the status command as the bot and read its reply. |
 | `signed-out` | `status command exited nonzero` | The reply says signed in, but the command failed, or Cursor's reply is `error`. | Run the status command as the bot and read its error. |
+| `signed-out` | `harness CLI not found` | The status command exited 127, so the CLI is not on the bot's login `PATH`. The doctor records it as a drop. | Install the harness CLI for the bot's login on the device. |
 | `signed-out` | `partly signed in` | Cursor reports `partially-authenticated`. | Run the Cursor login again. |
 | `signed-out` | `sign-in names no org and email` | Claude's `claude.ai` sign-in names no org and email. | Run the Claude login again. |
 | `signed-out` | `auth from a token variable, not the account folder` | Claude's auth method is `oauth_token`, `api_key`, `auth_token` or `apiKeyHelper`. | Follow [Move the Mac's profile token off the default account](#move-the-macs-profile-token-off-the-default-account). |
@@ -596,6 +655,7 @@ its reason is `account-signin`. Its detail is `<status>; run: <step>;
 - `sign in as <login> on <device>: <sign-in command>, then orch accounts doctor`
 - `sign <account> in to its own account as <login> on <device>: <sign-in command>, then orch accounts doctor`
 - `remove the token export from <login>'s login profile on <device>, then orch accounts doctor`
+- `install the <harness> CLI for <login> on <device>, then orch accounts doctor`
 - `fix ssh to <device> for <harness>, then orch accounts doctor`
 
 `<sign-in command>` is the step 2 command for the account's folder, with
@@ -609,3 +669,36 @@ after the account leaves the device's `signed_in_on`. A flag still raised
 keeps its first raise time and takes the new detail. When the checkout's
 `origin` is not a GitHub repo, the doctor writes its rows and raises no
 flags.
+
+## When a sign-in drops
+
+A drop starts when a doctor pass reads a pair `signed-out` for a known reason.
+`status reply not understood` and `status command exited nonzero` do not
+start one. A pair under a sign-in hold that reads anything but `ok` drops
+too, so a held pair that turns `unreachable` counts. The drop ends when a
+pass reads the pair `ok`, or when the pair leaves `machines.yml`. A drop
+read again keeps the time it started.
+
+The poller wakes Grok once per drop. After each of its doctor passes it
+queues one `account-signin` wake for each drop not yet announced, and
+delivers it in the same poll. The wake names the account, the device, the
+harness and the doctor's reading. It says whether jobs are still placed
+there and links to this section. Grok asks Max once to sign in from the
+dashboard Settings page. A pair that stays down is not woken again. Once it
+reads `ok` and then drops again, that is a new drop, and it wakes once more.
+
+Neither the doctor nor the wake runs a login or copies one between devices.
+A dropped sign-in is repaired only by a person signing in, by hand or
+through the dashboard sign-in. The wake goes to the factory's own repo, the
+`origin` of the orch checkout. When that `origin` is not a GitHub repo, no wake goes out.
+
+A sign-out from Settings does not wake. Its doctor pass records the drop as
+already announced. The pair's `account-signin` flag still goes up.
+
+`orch accounts doctor`, `orch usage refresh`, the sign-in broker, Settings
+Prepare and Settings Run doctor record drops but queue no wake. The poller's
+next doctor pass announces them. That pass comes within 2 minutes while a
+sign-in hold is open, and within 30 minutes otherwise.
+
+A wake that is not delivered within 24 hours fails. The poller closes it
+with no retry and no stuck ticket. The `account-signin` flag stays raised.

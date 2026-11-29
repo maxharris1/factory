@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
 
+from lib import job_detail
 from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words
 from lib.dispatch.qa import QaFix, failed_column
@@ -183,11 +184,11 @@ def _stopped_rule(wake: str) -> str:
 
 def _repeat_finding(connection: sqlite3.Connection, ticket: TrackedTicket, verdict_id: str) -> frozenset[str]:
     wake = connection.execute(
-        "SELECT detail FROM jobs WHERE dedupe_key = ?",
+        "SELECT id, detail FROM jobs WHERE dedupe_key = ?",
         (f"t3-repeat:{_scope(ticket.repo, ticket.ticket_id)}:{verdict_id}",),
     ).fetchone()
     if wake is not None:
-        return frozenset({_stopped_rule(str(wake["detail"]))})
+        return frozenset({_stopped_rule(str(job_detail.load_row(connection, wake["id"], wake["detail"])))})
     ruled = connection.execute(
         """
         SELECT finding_ids FROM engine_decisions
@@ -215,6 +216,32 @@ def _released_by(
     ).fetchone() is not None:
         return "approver"
     return None
+
+
+def _held_row(connection: sqlite3.Connection, ticket: TrackedTicket) -> sqlite3.Row | None:
+    return connection.execute(
+        """
+        SELECT review_events.outcome, review_events.comment_id, review_events.stop FROM ticket_state
+        JOIN review_events
+          ON review_events.repo = ticket_state.repo
+         AND review_events.ticket_id = ticket_state.ticket_id
+        WHERE ticket_state.repo = ? AND ticket_state.ticket_id = ?
+          AND (
+            (ticket_state.workflow_state = 'waiting-max'
+             AND review_events.comment_id = ticket_state.paused_question_id
+             AND review_events.outcome IN ('waiting-max-repeat', 'waiting-max-unsat'))
+            OR (ticket_state.workflow_state = 'capped'
+                AND review_events.outcome = 'capped-review')
+          )
+        ORDER BY review_events.rowid DESC LIMIT 1
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+
+
+def _held_kind(row: sqlite3.Row) -> Stop:
+    held: dict[str, Stop] = {"waiting-max-repeat": "repeat", "waiting-max-unsat": "unsat"}
+    return held.get(str(row["outcome"])) or ("stalled" if row["stop"] == "stalled" else "capped")
 
 
 class RepeatBlockMixin:
@@ -351,31 +378,13 @@ class RepeatBlockMixin:
 
     def _held_stop(self, ticket: TrackedTicket) -> tuple[Stop, Comment] | None:
         with self._connect() as connection:
-            row = connection.execute(
-                """
-                SELECT review_events.outcome, review_events.comment_id FROM ticket_state
-                JOIN review_events
-                  ON review_events.repo = ticket_state.repo
-                 AND review_events.ticket_id = ticket_state.ticket_id
-                WHERE ticket_state.repo = ? AND ticket_state.ticket_id = ?
-                  AND (
-                    (ticket_state.workflow_state = 'waiting-max'
-                     AND review_events.comment_id = ticket_state.paused_question_id
-                     AND review_events.outcome IN ('waiting-max-repeat', 'waiting-max-unsat'))
-                    OR (ticket_state.workflow_state = 'capped'
-                        AND review_events.outcome = 'capped-review')
-                  )
-                ORDER BY review_events.rowid DESC LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
+            row = _held_row(connection, ticket)
         if row is None:
             return None
         verdict = next((item for item in ticket.comments if item.id == row["comment_id"]), None)
         if verdict is None:
             return None
-        held: dict[str, Stop] = {"waiting-max-repeat": "repeat", "waiting-max-unsat": "unsat"}
-        return held.get(str(row["outcome"])) or self._capped_stop(ticket, verdict), verdict
+        return _held_kind(row), verdict
 
     def _stop_history(self, ticket: TrackedTicket) -> tuple[StopRecord, ...]:
         from lib.evidence.findings import blocking_ids
@@ -463,7 +472,7 @@ class RepeatBlockMixin:
         qa: QaFix | None,
         states: tuple[str, ...] = REVISE_ROUND_STATES,
     ) -> tuple[bool, str]:
-        from lib.dispatch.rule_engine import prior_grants
+        from lib.dispatch.review import prior_grants
         from lib.evidence.findings import blocking_ids
 
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -490,7 +499,7 @@ class RepeatBlockMixin:
                 granted = _released_by(connection, ticket, comment.id, "repeat") == "engine"
                 connection.commit()
                 if granted:
-                    self._apply_engine_grants(ticket)
+                    self.review.apply_engine_grants(ticket)
                 else:
                     self._write_state_label(ticket, "waiting-max")
                 return True, str(prior["outcome"])
@@ -533,7 +542,7 @@ class RepeatBlockMixin:
                 """,
                 (*key, comment.id, failed_column(qa), json.dumps(sorted(repeated_ids))),
             )
-            granted = engine and self._rule_on_repeat(
+            granted = engine and self.review.on_repeat(
                 connection, ticket, comment, repeated_ids, stops, prior_grant, reported_round
             )
             if granted:
@@ -554,7 +563,7 @@ class RepeatBlockMixin:
                     RoundGrant.engine(comment),
                 )
                 connection.commit()
-                self._apply_engine_grants(ticket)
+                self.review.apply_engine_grants(ticket)
                 return True, "waiting-max-repeat"
             self.queue.enqueue_in_transaction(
                 connection,

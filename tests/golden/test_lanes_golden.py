@@ -8,21 +8,21 @@ from tests.golden.pages import page_digests, page_name, record, substitutions
 NAME = page_name(__file__)
 
 GOLDEN = {
-    "lanes.CSS": "513e109eb1dae8d6c1bd68e7a32578f47d83937212a83abe48ab9483208217c2",
-    "lanes.SCRIPT": "980b2880e4f16bd015928d8c4b66fe73fb8dd2d6495aa36406c74e64a23aff26",
+    "lanes.CSS": "84c6d0cbd94d42a64b9756d984837a8fdbaa39f2b90ca253d9e32971aa21d829",
+    "lanes.SCRIPT": "2fff1c74050f757528e32870f3a5dcde326584c08f231ddd5f99a166f9393dd2",
     "ci.CSS": "544cfa203943aaabe9f99f5e42e54dfed2fb9d9d4a505db18a8b125e2b12c883",
     "ci.SCRIPT": "b911e0070f5debca7d894695d5484929f5abc168b05e1665bc793351c463bc34",
-    "cockpit.CSS": "2bddd9fe81e8baf1d6f29272a6eba6ee66f5ebd00860f1fb7e9cdca1fce763e6",
-    "cockpit.SCRIPT": "c2110e91918538773e559ae2846b4dc96844d9ded357a2374b8f46028f898e67",
+    "cockpit.CSS": "b4a22253c8f8d79d52557f43efaf97b8d99fe8ec71eb5eb295234e5ee1d84f4c",
+    "cockpit.SCRIPT": "a245bfe1f23fdcb617d61bf79fe4aae343d73fa875f33468e1735dd6ee60e904",
     "counts.CSS": "fc5e8cfaa290c726bc5d6a5fb5bff25dd9bbff75864feb867f4419cbabc0ca02",
     "counts.SCRIPT": "c65d30a7f29d994eb2324ccc339defe2ad8edc7da28db9f6d21b854f4af30c0a",
-    "__LANES__": "0a070c5626c19ae07dc2fd8adfb927643b397d9899d61f93f67b20ee6f76e617",
-    "seeded/main": "9826fe521ce780a39b1ff9f7d770c8edb463adb2bbdd7d19c08bec20ef33a8d8",
-    "seeded/chrome": "f3e4dc388b191dc3315c5172f7e009449cf3ef04b1aed58408cb411801b84b1e",
-    "hostile/main": "9826fe521ce780a39b1ff9f7d770c8edb463adb2bbdd7d19c08bec20ef33a8d8",
-    "hostile/chrome": "1ed276e76b962443e7187ef5dbb2d2a7d2c56f4555bc769e360c388ce9137cdb",
-    "empty/main": "a373ab34ec077b5d73a21a23118d1b06b8de40d73def9f7ce1e9680d3a9ebf52",
-    "empty/chrome": "65af8a67750e034be56641d0d9d31e25e3bf7abb9964e2dc800885179beee081",
+    "__LANES__": "bc3cee1b106fa22bdd902b9750f3f5e820a22a479e6e624a1fd88e77091b4976",
+    "seeded/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
+    "seeded/chrome": "93ad3ca0eb36a1d294ab167bcb6b1242ae900fe0db81c0cefcdd119288ef6308",
+    "hostile/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
+    "hostile/chrome": "794be4754f2624a81b9d295c9aaedfe234da12e1633e2a44a8fed77560b1a3fa",
+    "empty/main": "0a5da8f27f8d251de6e625ad1456e7aef3bb7f4f9b329da22b6a56c17d158dc8",
+    "empty/chrome": "2daa26c130e43cf3716873a27dc86223f95e191cb27a350787dc68a93607f00e",
 }
 
 

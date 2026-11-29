@@ -28,6 +28,7 @@ from types import MappingProxyType
 
 import pytest
 
+from conftest import unguarded_env
 from lib import codex_rollout, lane_limit, telemetry, usage_probe, usage_readings
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
@@ -2084,10 +2085,14 @@ def test_usage_modules_import_no_process_or_network_library(module: str) -> None
         assert not names & {"os", "pathlib"}
 
 
-@pytest.mark.skipif(shutil.which("claude") is None, reason="needs Claude Code on PATH")
-@pytest.mark.skipif(os.environ.get("ORCH_LIVE_USAGE") != "1", reason="live probe: ORCH_LIVE_USAGE=1")
+LIVE = unguarded_env()
+LIVE_CLAUDE = shutil.which("claude", path=LIVE.get("PATH"))
+
+
+@pytest.mark.skipif(LIVE_CLAUDE is None, reason="needs Claude Code on PATH")
+@pytest.mark.skipif(LIVE.get("ORCH_LIVE_USAGE") != "1", reason="live probe: ORCH_LIVE_USAGE=1")
 def test_live_get_usage_probe_parses() -> None:
-    out = usage_probe.claude_local(shutil.which("claude") or "claude", dict(os.environ))
+    out = usage_probe.claude_local(LIVE_CLAUDE, LIVE)
     assert b'"control_response"' in out
     parse_get_usage(out, __import__("time").time())
 

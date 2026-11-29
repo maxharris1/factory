@@ -79,7 +79,7 @@ class CommentsMixin:
         if self._sync_base_mismatch(ticket) is not None:
             return
         try:
-            self._apply_engine_grants(ticket)
+            self.review.apply_engine_grants(ticket)
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         comments = sorted(ticket.comments, key=_comment_order)
@@ -134,7 +134,7 @@ class CommentsMixin:
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         try:
-            self._drain_auto_extra(ticket)
+            self.review.drain_auto_extra(ticket)
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         try:

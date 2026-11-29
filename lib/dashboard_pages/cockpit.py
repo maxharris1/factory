@@ -6,6 +6,7 @@ Server-side rendering companion to `lib/dashboard_static/js/cockpit.js` and
 
 from __future__ import annotations
 
+import json
 import re
 
 from lib.dashboard_pages.activity import _WHY, _comment_href
@@ -15,13 +16,24 @@ from lib.dashboard_pages.common import (
     _panel,
     _span,
     _ticket,
+    _when,
     ticket_address,
     ticket_page_href,
 )
 from lib.dashboard_static import read_asset
 
+NEEDS_MAX = {
+    "limit": 9,
+    "groups": (
+        {"key": "visual-qa", "label": "Visual QA", "why": "visual-qa-review", "state": None},
+        {"key": "question", "label": "Questions", "why": "question", "state": None},
+        {"key": "merge-ok", "label": "Merge OK", "why": None, "state": "awaiting-ok"},
+        {"key": "other", "label": "Other", "why": None, "state": None},
+    ),
+}
+
 CSS = read_asset("css/cockpit.css")
-SCRIPT = read_asset("js/cockpit.js")
+SCRIPT = read_asset("js/cockpit.js").replace("__NEEDS_MAX__", json.dumps(NEEDS_MAX, separators=(",", ":")))
 
 _QA_PATH = re.compile(r"^/qa/runs/[A-Za-z0-9._-]{1,64}(?:/lane-[1-9][0-9]*/[^\s\"'<>]+)?$")
 
@@ -60,6 +72,15 @@ def _media_url_of(vqa: dict, item: dict) -> str | None:
     return _safe_qa_url(f"{run_url}/lane-{lane}/{''.join(path_parts)}")
 
 
+def _inbox_group(row: dict) -> int:
+    wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
+    why = wait.get("why") or ""
+    return next(
+        index for index, group in enumerate(NEEDS_MAX["groups"])
+        if group["why"] in (None, why) and group["state"] in (None, row.get("state"))
+    )
+
+
 def inbox_tickets(snapshot: dict) -> list[dict]:
     """Tracked tickets currently waiting on Max (`waiting-max` or `awaiting-ok`)."""
     items = [
@@ -69,15 +90,7 @@ def inbox_tickets(snapshot: dict) -> list[dict]:
     ]
 
     def rank(row: dict) -> tuple[int, str, str]:
-        wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
-        why = wait.get("why") or ""
-        order = (
-            0 if why == "visual-qa-review"
-            else 1 if why == "question"
-            else 2 if row.get("state") == "awaiting-ok"
-            else 3
-        )
-        return order, str(row.get("repo") or "").casefold(), str(row.get("ticket_id") or "")
+        return _inbox_group(row), str(row.get("repo") or "").casefold(), str(row.get("ticket_id") or "")
 
     return sorted(items, key=rank)
 
@@ -181,12 +194,68 @@ def _cockpit_card(row: dict, *, show_ticket_link: bool) -> str:
     )
 
 
+def _inbox_card(row: dict) -> str:
+    wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
+    why = str(wait.get("why") or row.get("state") or "")
+    is_visual = why == "visual-qa-review"
+    is_question = why == "question"
+    cls = "ck-card ck-inbox" + (" ck-visual" if is_visual else " ck-question" if is_question else "")
+    badge = _chip("visual-qa-review" if is_visual else str(row.get("state") or ""),
+                  "accent" if is_visual else "warn")
+    who = f'<a class="ck-tk" href="{_e(ticket_page_href(row))}">{_e(_ticket(row))}</a>'
+    links: list[str] = []
+    if wait:
+        chref = _comment_href(row)
+        if chref:
+            links.append(
+                f'<a href="{_e(chref)}" rel="noopener noreferrer" target="_blank">comment ↗</a>'
+            )
+    vqa = row.get("visual_qa") if isinstance(row.get("visual_qa"), dict) else None
+    if vqa:
+        run_url = _run_url_of(vqa)
+        if run_url:
+            links.append(
+                f'<a href="{_e(run_url)}" rel="noopener noreferrer" target="_blank">full QA report ↗</a>'
+            )
+    age = row.get("state_age_seconds")
+    waited = _when(age, "waited ") if isinstance(age, (int, float)) and not isinstance(age, bool) else ""
+    title = row.get("title")
+    title_html = f'<div class="ck-title">{_e(title)}</div>' if title else ""
+    gallery = _media_gallery_html(vqa) if vqa else ""
+    return (
+        f'<article class="{cls}" data-cockpit-ticket="{_e(ticket_address(row))}"><div class="ck-main">'
+        f'<div class="ck-head">{badge}{who}<span class="ck-links">{"".join(links)}</span></div>'
+        f'<div class="ck-why">{_span(None, _WHY.get(why, why))}{waited}</div>'
+        f"{title_html}{gallery}{_questions_html(row)}</div></article>"
+    )
+
+
+def _inbox_group_html(group: dict, rows: list[dict]) -> str:
+    if not rows:
+        return ""
+    shown, more = rows[:NEEDS_MAX["limit"]], rows[NEEDS_MAX["limit"]:]
+    fold = (
+        f'<details class="ck-more"><summary>show {len(more)} more</summary>'
+        f'<div class="ck-grid">{"".join(_inbox_card(row) for row in more)}</div></details>'
+        if more
+        else ""
+    )
+    return (
+        f'<div class="ck-group" data-ck-group="{_e(group["key"])}">'
+        f'<h3 class="ck-ghead"><span>{_e(group["label"])}</span><span class="count">{len(rows)}</span></h3>'
+        f'<div class="ck-grid">{"".join(_inbox_card(row) for row in shown)}</div>{fold}</div>'
+    )
+
+
 def _needs_max(snapshot: dict) -> str:
     """Needs Max / Product Inbox panel for `index.html`."""
     items = inbox_tickets(snapshot)
     count = f"{len(items)} waiting on you" if items else "all clear"
     inner = (
-        f'<div class="ck-list">{"".join(_cockpit_card(row, show_ticket_link=True) for row in items)}</div>'
+        "".join(
+            _inbox_group_html(group, [row for row in items if _inbox_group(row) == index])
+            for index, group in enumerate(NEEDS_MAX["groups"])
+        )
         if items
         else '<p class="empty">No open product questions or visual QA holds waiting on you.</p>'
     )

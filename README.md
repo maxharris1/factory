@@ -308,8 +308,9 @@ the job's worker. On Linux the script refuses (exit 125, nothing run) a device
 without `/proc` and a `grep -z`, makes `<workdir_root>/jobs/<job-id>`, records
 the worker's process group and boot id (sshd starts the command in its own
 session) in `.orch-worker.pid` there, and execs the command with `ORCH_JOB_ID`,
-`ORCH_JOB_BOT`, `ORCH_JOB_DEVICE` and `ORCH_JOB_WORKDIR` (not `ORCH_DB`: the
-database stays on the box, and the bot runs `orch job done` there); ssh exits
+`ORCH_JOB_BOT`, `ORCH_TEST_SUITE_MAX`, `ORCH_JOB_DEVICE` and `ORCH_JOB_WORKDIR`
+(not `ORCH_DB`: the database stays on the box, and the bot runs `orch job done`
+there); ssh exits
 with the command's status. The record is never removed. The heartbeat stays
 local and beats while ssh runs; SIGTERM and SIGHUP go to ssh.
 The command runs under the bot's login shell (`bash -lc 'exec "$@"'`), so the
@@ -583,6 +584,37 @@ writes `manual/orch-<UTC stamp>-<label>.db` beside the cycle backup, then keeps
 the newest 5 labelled backups plus any under 48 hours old and deletes the rest,
 with their `-wal` and `-shm` files. It prunes on each `db-backup`, and `orch
 poll` prunes once a day.
+
+*Spilling job detail.* `orch db-spill-detail` moves bulky job detail out of
+`orch.db` into `job-detail/<id>.json` beside it (#653, #1777). Run it in this
+order:
+
+1. `orch db-spill-detail --dry-run` against the live database. It opens the
+   database read-only, takes no lock, writes nothing, and prints the rows and
+   inline bytes of live, replayable and cold jobs, the bytes the cold spill
+   would move, the rows whose detail is not a JSON object, and the ten largest
+   inline keys.
+2. Stop the poller and the waiters (`deploy/poller-service.sh stop`,
+   `deploy/waiter-service.sh <bot> stop`).
+3. `orch db-spill-detail --vacuum`. It holds the poller's lock and exits 1
+   while any `waiter-<bot>.lock` beside the database is held. It writes
+   `manual/orch-<UTC stamp>-pre-spill.db` with the `db-backup` labelled backup
+   (`--dir` moves it) and exits 1, changing no row, unless that copy passes
+   `PRAGMA integrity_check`. It then moves the fixed keys of every job and
+   each key over 1 KB of every cold job (finished, with its ticket merged,
+   done or abandoned), runs `VACUUM` and `wal_checkpoint(TRUNCATE)`, and
+   prints the rows and bytes moved, the backup path and the database size
+   before and after. Without `--vacuum` it spills and leaves the file size
+   alone. `orch poll` and `orch wait` never vacuum.
+4. Start the poller and the waiters again.
+
+To undo it, stop them, move `orch.db` and its `-wal` and `-shm` aside (`orch
+restore-db` refuses an existing database), and run `orch restore-db --db
+<path> --backup <printed backup path>`. Leave `job-detail/` in place.
+
+Afterwards merged readers (the dispatcher, the dashboard, briefs, `move-db`)
+see each job's full detail as before. A raw SQL read of `jobs.detail` sees the
+slim row: its `spilled` key names the keys now in `job-detail/<id>.json`.
 
 *Poll interval.* `poll_seconds` in `orch.yml` may be 30 or 60 (anything else is refused); the shipped value is 30. It is how long `orch poll` sleeps after a cycle finishes, so a cycle's elapsed time includes the work it does: cycle start to cycle start is that work plus `poll_seconds`. The sleep ends when either the wall clock or the monotonic clock reaches `poll_seconds`, so a box VM pause in the sleep does not add the pause on top (issue #470). When the time from one `cycle end` to the next `cycle start` runs more than 10 seconds past `poll_seconds`, poller.log gets an `orch poll: between cycles` line before `cycle start` that gives the sleep's wall and monotonic seconds and any clock jump. The `cycle end` line breaks `after-poll` into `backup`, `dashboard-push` and `self-deploy`. 30 seconds is the poll interval, not a promise that a comment is picked up and acted on within 30 seconds. GitHub is read
 every cycle. Linear keeps its own 60-second cadence and budget: the
@@ -1437,7 +1469,9 @@ exists, so `import` places `orch.db` at the `ORCH_DB` that
 places nothing and starts nothing. Otherwise it adds `machines.<dest>.yml`,
 this host's `machines.yml`, so both hosts' `machines.yml` sit beside the
 snapshot. It merges `job-detail/` into the one beside `orch.db`, and refuses,
-placing nothing, when a file of the same name there differs. Then it places
+placing nothing, when a file of the same name there differs from the export's
+copy by more than keys the export's copy adds (`spill_cold` grows a finished
+job's file by adding keys, so a rollback carries the grown file). Then it places
 `orch.db` with `cp` and `mv`. It never uses `orch restore-db`, which would
 cancel the queued jobs. It removes this host's `orch-retired`, then starts
 `poller-service.sh` first, then the waiter of each bot with
@@ -1625,6 +1659,21 @@ by another owner: 8787 on pc-wsl-cursor-bot)` and exits 3. `orch health
 `needs_attention` is the field the hourly momentum check surfaces. The item
 changes no component's state or reason, so self-heal still skips a held
 tunnel after its one alert.
+
+A job time that is not epoch seconds is a `bad-job-time` item (issue #1787).
+orch.db refuses such a value since #1786, but one stored before that is still
+there. `orch health` reads them from orch.db and lists them. It never prints
+the stored value. Its text ends with a count line,
+`  needs attention: 3 job times are not epoch seconds`, then one line per
+value, such as
+`  needs attention: job 2b81e0489a1349e78012ee59ef76692c finished_at holds text`.
+The kind is `text`, `blob`, `infinity` or `null`. It lists the first 20 by job
+id and then column, and the count line adds ` (first 20 listed)` when there
+are more. `orch health --json` adds one entry per listed value to
+`needs_attention`, after the `tunnel-down` entries, as
+`{"kind": "bad-job-time", "job": <id>, "column": <column>, "stored": <kind>}`,
+and puts the full count in `bad_job_times`. Any such value makes
+`orch health` exit 3. Nothing is migrated. A person repairs the row.
 
 ## Self-heal
 
@@ -1836,7 +1885,7 @@ each poll cycle the dispatcher stores what `LivePollSource` parsed in the
 back. A `factory.md` the poller could not read, or has not read yet, is
 `status: unknown` with the `reason`, never a default.
 
-`status.json`'s `usage` backs the System page's Subscription headroom
+`status.json`'s `usage` backs the Efficiency page's Subscription headroom
 (issue #151). It has one entry per usage account (see Usage accounts
 below): each account a harness uses on an enabled `machines.yml` device,
 then each declared account no device uses, such as an `external` one. Each entry gives the 5-hour and 7-day
@@ -1893,7 +1942,7 @@ placement uses (`account_loads` in `lib/device_pool.py`, issue #1251).
 ### Usage accounts
 
 Each subscription is its own usage account (issue #772), with its own
-readings, its own pause and its own System row. Declare accounts in
+readings, its own pause and its own Efficiency row. Declare accounts in
 `machines.yml` and list the devices each one is signed in on (issue #1063):
 
 ```yaml
@@ -1954,7 +2003,7 @@ CLI shows its usage meters only in the interactive `/usage` view, and no
 documented non-interactive command or API reports used and reset without
 reading the login's credentials. Cursor's weekly used and reset are
 recorded on the Cursor account itself (`orch usage record --account
-cursor-ultra`), and System and Settings show that reading on the
+cursor-ultra`), and Efficiency and Settings show that reading on the
 account's row; there is no pooled row. A Cursor account with no reading
 shows `not tracked` and the reason. Max allowed Cursor as a build and
 review harness, so `orch.yml` no longer lists it in `refused_harnesses`
@@ -2045,6 +2094,22 @@ account's own harness, and a reading older than the stored one is kept out
 credential, cookie or token. A scheduled Grok Bot routine that calls
 `orch usage record` is a separate step that needs Max's approval. This
 ticket does not create it.
+
+To refresh every subscription at once, run:
+
+```sh
+bin/orch usage refresh [--db PATH] [--machines PATH] [--json]
+```
+
+It runs the account doctor, then reads usage for each signed-in Claude,
+Codex and Gemini pair with the scripts a job's start uses, and stores the
+readings. It creates no job row. It prints one line per account and device
+pair: the sign-in status, the 5-hour and 7-day percentages, and `read now`,
+the reading's age and source, or why the pair was not read. A count line
+follows, and `--json` prints the pairs as a list. Cursor is not read and
+stays on `orch usage record`. The command reads no credential file and
+signs nothing in. "Usage refresh" in [docs/ACCOUNTS.md](docs/ACCOUNTS.md)
+has the details.
 
 **Pages.** Every page shares one bar: links to the pages (Lanes, Jobs,
 Activity, Efficiency, in that order), the link state
@@ -2313,10 +2378,13 @@ claiming a job, a heartbeat, a job finishing, the poller recording a
 verdict) and the end of every poll cycle start `orch dashboard push --once
 --status-only --last-cycle <time>`: a fresh snapshot, of which only
 `status.json` is sent, through the same temp-name upload and one `ssh ... mv`
-rename, so a reader never sees a half-written file. Pushes start at most
-once a second and never while the previous one is still running; a change
-that arrives meanwhile is pushed as soon as both allow, so the last change
-is never dropped. An empty `-wal` counts as none, so the push child's own
+rename, so a reader never sees a half-written file. No push starts while
+the previous one is still running, nor until 5 seconds after the later of
+its start and the watcher tick that saw it end, so even a slow push is
+followed by 5 idle seconds. The watcher settles a finished push on every
+tick, so a change after a quiet spell goes out on the tick that sees it. A
+change that arrives meanwhile is pushed as soon as all of this allows, so
+the last change is never dropped. An empty `-wal` counts as none, so the push child's own
 read-only snapshot never looks like a change. The full set (the four pages
 too) still goes out on the first cycle and then after every cycle, or every
 `every_minutes`. A failed start is one redacted line at most once a
@@ -2712,7 +2780,9 @@ placeholder the overlay fills is no longer reported.
 [`config/machines.local.example.yml`](config/machines.local.example.yml)
 show the keys the box sets: the Linear project id, `trusted_linear_users`,
 `linear_webhook` `path` and `public_url`, a project's `ready_starts_review`,
-and a device's `slot_max` and `enabled`.
+and a device's `slot_max`, `enabled` and `test_suite_max`. The tracked
+`machines.yml` refuses `test_suite_max`, since it is per host. It defaults
+to 1, and `orch job run` passes it to the job as `ORCH_TEST_SUITE_MAX`.
 
 Migration on the box (Factory, once, after merge):
 

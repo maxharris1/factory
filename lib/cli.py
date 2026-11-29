@@ -24,7 +24,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import Any, get_args
 
 from lib import (
     account_doctor,
@@ -34,6 +34,7 @@ from lib import (
     containers,
     doctor_live,
     exposure,
+    harness_report,
     health,
     job_detail,
     job_run,
@@ -43,11 +44,13 @@ from lib import (
     placed_run,
     skill_preflight,
     skill_probe,
+    suite_slot,
     telemetry,
     trace,
     usage_probe,
     usage_readings,
     usage_record,
+    usage_refresh,
     waiter,
     worktrees,
 )
@@ -156,6 +159,7 @@ from lib.state_backup import (
     db_facts,
     default_backup_path,
     labelled_backup,
+    merge_job_detail,
     restore,
     write_manifest,
 )
@@ -225,7 +229,8 @@ commands:
   status           read-only snapshot of the queue, devices and paused tickets
   retry            ask the dispatcher to restart a stuck ticket (kind=retry)
   trace            read-only: every job attempt on a ticket and its handoff verdict
-  usage            per-account usage readings: migrate orch.db, record an external reading (#772)
+  harness-report   read-only per-role, per-harness, per-model outcome report
+  usage            per-account usage readings: migrate orch.db, record an external reading, refresh every pair (#772)
   accounts         prepare account folders, check sign-ins, run the dashboard sign-in broker
 
 check-config [--orch PATH] [--machines PATH] [--factory [owner/name=]PATH ...]
@@ -334,6 +339,7 @@ move-db manifest --db PATH --out PATH --source-host HOST --to HOST
                  --retired LINE
 move-db check --db PATH --manifest PATH
 move-db unlocked --db PATH
+move-db merge-detail --from DIR --to DIR
   deploy/orch-move.sh runs these on copies taken with backup-db, each
   opened read-only. drained exits 0 when the copy has no running job and
   no held device slot, 1 (printing both counts) when it has, and 2 when
@@ -349,6 +355,9 @@ move-db unlocked --db PATH
   unlocked reads the live database's locks, never the database: it exits
   0 when no poller holds PATH.lock and no `orch wait` holds a
   waiter-<bot>.lock beside PATH, 1 (naming each held lock) when one does.
+  merge-detail copies each job-detail file in --from into --to and exits
+  1, copying nothing, when a file already in --to differs from its --from
+  copy by more than keys the --from copy adds.
 
 db-backup <label> [--db PATH] [--dir PATH]
   Run this before any manual write to orch.db (#654). Copies the database
@@ -358,13 +367,29 @@ db-backup <label> [--db PATH] [--dir PATH]
   their -wal and -shm files; `orch poll` prunes the same way once a day.
   label: letters, digits, '.', '_' and '-', at most 64. Exit 1 on failure.
 
-db-spill-detail [--db PATH] [--vacuum]
-  One-time migration (#653): move the bulky keys of every older job's
-  detail (lib/job_detail.py SPILLED) to job-detail/<id>.json beside the
-  database. A rerun moves nothing new. --vacuum then runs VACUUM and prints
-  the database size before and after. Holds the poller's lock, so it
-  refuses to run while `orch poll` does; stop the waiters too before
-  --vacuum, which needs the database to itself.
+db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
+  Move bulky job detail out of the database (#653, #1777). --dry-run opens
+  the database read-only, takes no lock and prints the survey: rows and
+  inline bytes for live, replayable and cold jobs, the bytes the cold spill
+  would move, the rows whose detail is not a JSON object, and the ten
+  largest inline keys. Without it the command holds the poller's lock (it
+  refuses while `orch poll` runs), writes --dir/orch-<UTC stamp>-pre-spill.db
+  with db-backup's labelled backup (--dir defaults to manual/ beside the
+  backup-db path) and exits 1, changing no row, unless that copy passes
+  PRAGMA integrity_check. It then moves the fixed keys (lib/job_detail.py
+  SPILLED) of every job and each key over 1 KB of every cold job to
+  job-detail/<id>.json beside the database, and prints the rows and inline
+  bytes moved and the backup path. A rerun moves nothing new. --vacuum then
+  runs VACUUM and wal_checkpoint(TRUNCATE) and prints the database size
+  before and after; it exits 1 before the backup while any `orch wait`
+  holds a waiter-<bot>.lock beside the database. Sequence: run --dry-run
+  against the live database, stop the poller and the waiters, run with
+  --vacuum, start them again. To undo, stop them, move orch.db and its -wal
+  and -shm aside, and run `orch restore-db --db PATH --backup <printed
+  backup path>`; leave job-detail/ in place. Afterwards merged readers (the
+  dispatcher, the dashboard, briefs) see each job's full detail as before;
+  a raw SQL read of jobs.detail sees the slim row, whose "spilled" key
+  names the keys now in job-detail/<id>.json.
 
 wait <bot> [--db PATH] [--machines PATH] [--orch PATH]
   <bot> is claude-bot, codex-bot, cursor-bot, or gemini-bot. Blocks until the
@@ -400,7 +425,8 @@ job run <bot> <job-id> [--db PATH] [--machines PATH] [--interval SECONDS]
   is no longer running, or when this process dies. SIGTERM and SIGHUP are
   forwarded to COMMAND; a Ctrl-C reaches COMMAND through the process group.
   A signal before COMMAND starts means it never runs. Exits with COMMAND's
-  status; never finishes the job. COMMAND gets ORCH_JOB_ID, ORCH_JOB_BOT and ORCH_DB.
+  status; never finishes the job. COMMAND gets ORCH_JOB_ID, ORCH_JOB_BOT,
+  ORCH_TEST_SUITE_MAX (the placed device's test_suite_max) and ORCH_DB.
   Telemetry (issue #93): `claude -p` gets --output-format stream-json
   --verbose and `codex exec` gets --json; COMMAND's stdout is logged to
   events.jsonl in $ORCH_JOB_STATE_DIR (else telemetry-<bot>/<job-id>
@@ -413,8 +439,9 @@ job run <bot> <job-id> [--db PATH] [--machines PATH] [--interval SECONDS]
   remote device COMMAND runs there as the bot's user over the device's
   ssh_alias (ssh -l <bot> -- <alias>), under its login shell (bash -lc),
   in <workdir_root>/jobs/<job-id>, with ORCH_JOB_ID, ORCH_JOB_BOT,
-  ORCH_JOB_DEVICE and ORCH_JOB_WORKDIR. There it is launched detached
-  (setsid) with its own files in <workdir_root>/jobs/<job-id>.run/<tag>/
+  ORCH_TEST_SUITE_MAX, ORCH_JOB_DEVICE and ORCH_JOB_WORKDIR. There it is
+  launched detached (setsid) with its own files in
+  <workdir_root>/jobs/<job-id>.run/<tag>/
   (stdin, pid, log, handoff, exit), and its stdin is the brief: the file
   $ORCH_JOB_BRIEF, else this process's stdin when that is a regular file.
   orch job run follows it with short ssh calls, relays its log to stdout,
@@ -587,6 +614,19 @@ trace <owner/repo>#<n> [--db PATH] [--json]
   --json prints a JSON list. Exits 2 on a bad ticket, 1 when the database
   cannot be read.
 
+harness-report [--db PATH] [--since TIME] [--repo OWNER/NAME] [--json]
+  Print one row per role, harness and model, split by the ticket's risk and
+  whether a plan job ran first, marked sampled when a share draw picked the
+  harness the job ran on and default otherwise. Each row counts tickets and
+  jobs and shows the share, rounds to approve, verdicts, fix rounds,
+  first-push CI, changed lines, minutes, tokens and cost; a measure shows
+  its mean and (n), the count measured, and - means unknown. --since
+  YYYY-MM-DDTHH:MM:SSZ counts jobs created at or after it. --repo matches
+  case-insensitively. --json prints the same rows as a JSON list.
+  Read-only: opens --db (default $ORCH_DB) with mode=ro, no GitHub call,
+  starts no job. Exits 2 on a bad --since or a missing database, 1 when the
+  database cannot be read.
+
 usage migrate [--db PATH]
   Key the usage readings on the account (#772). Takes the labelled backup
   usage-accounts (as db-backup does) first, then adds usage_readings.account
@@ -610,6 +650,20 @@ usage record --account ID --window five_hour|seven_day|weekly --used FRACTION
   unknown account or one with an automatic source, a bad value, an
   unknown option, or a usage_readings table without the account column
   (run orch usage migrate first); 1 when the database cannot be written.
+
+usage refresh [--db PATH] [--machines PATH] [--json]
+  Run the account doctor once, as orch accounts doctor does: it replaces
+  the account_signins rows and raises or clears account-signin flags.
+  Then read usage for each signed-in pair with the scripts a job's start
+  uses, store the readings, and create no job row. Prints one line per
+  pair, <account>@<device> <status> 5h <percent or -> 7d <percent or ->,
+  then "read now", the reading's age and source, or why it was not read,
+  and a count line per outcome; --json prints the pairs as a JSON list.
+  Cursor is not read: its usage stays on orch usage record. It reads no
+  credential file and signs nothing in. Run orch usage migrate first.
+  --db defaults to $ORCH_DB, --machines to the checkout's machines.yml.
+  Exits 0 after a pass whatever the statuses, 2 on a refused argument or
+  a missing machines file, 1 when the database cannot be written.
 
 accounts prepare --device NAME [--account ID] [--machines PATH]
   Run as each bot on its device. Makes ~/.factory-accounts/<id> mode 700
@@ -732,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_retry, argv[1:])
     if argv[0] == "trace":
         return _call(_trace, argv[1:])
+    if argv[0] == "harness-report":
+        return _call(_harness_report, argv[1:])
     if argv[0] == "usage":
         return _call(_usage, argv[1:])
     if argv[0] == "accounts":
@@ -1614,26 +1670,87 @@ def _restore_db(argv: list[str]) -> int:
 def _db_spill_detail(argv: list[str]) -> int:
     parser = _Parser(prog="orch db-spill-detail", add_help=True)
     parser.add_argument("--db", type=Path)
-    parser.add_argument("--vacuum", action="store_true")
+    parser.add_argument("--dir", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--vacuum", action="store_true")
     args = parser.parse_args(argv)
     try:
         path = _db_path(args.db)
-        with _poll_lock(path):
-            before = path.stat().st_size
-            connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+        if args.dry_run:
+            connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
             try:
-                moved = job_detail.spill_existing(connection)
-                print(f"moved the detail of {moved} jobs to {path.parent / job_detail.DIRECTORY}")
-                if args.vacuum:
-                    connection.execute("VACUUM")
-                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    print(f"vacuumed {path}: {before} -> {path.stat().st_size} bytes")
+                _print_survey(job_detail.survey(connection))
             finally:
                 connection.close()
-    except (ValueError, WaitError, OSError, sqlite3.Error) as exc:
+            return 0
+        with _poll_lock(path):
+            held = _held_waiter_locks(path) if args.vacuum else []
+            for lock in held:
+                print(f"orch db-spill-detail: a waiter holds {lock}; stop it before --vacuum", file=sys.stderr)
+            if held:
+                return 1
+            directory = args.dir or default_backup_path().parent / "manual"
+            backup, pruned = labelled_backup(path, directory, "pre-spill", datetime.now(timezone.utc))
+            for old in pruned:
+                print(f"pruned {old}")
+            _check_integrity(backup)
+            connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+            try:
+                inline = _inline_bytes(connection)
+                by_key = job_detail.spill_existing(connection)
+                cold = job_detail.spill_cold(connection)
+                print(f"moved {by_key} jobs by key, {cold} cold jobs")
+                print(f"moved {inline - _inline_bytes(connection)} inline bytes")
+                print(f"backup: {backup}")
+                print(f"restore with: orch restore-db --db {path} --backup {backup}")
+                if args.vacuum:
+                    before = _file_bytes(path)
+                    connection.execute("VACUUM")
+                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    print(f"vacuumed {path}: {before} -> {_file_bytes(path)} bytes")
+            finally:
+                connection.close()
+    except (BackupError, ValueError, WaitError, OSError, sqlite3.Error) as exc:
         print(f"orch db-spill-detail: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
     return 0
+
+
+def _print_survey(survey: job_detail.Survey) -> None:
+    for name in job_detail.CLASSES:
+        share = survey.classes[name]
+        print(f"{name}: {share.rows} rows, {share.inline_bytes} inline bytes")
+    print(f"would move: {survey.movable_bytes} bytes")
+    print(f"non-object rows: {survey.non_object}")
+    print("largest inline keys:")
+    width = max((len(key) for key, _size in survey.largest_keys), default=0)
+    for key, size in survey.largest_keys:
+        print(f"  {key:<{width}}  {size}")
+
+
+def _check_integrity(backup: Path) -> None:
+    try:
+        connection = sqlite3.connect(f"{backup.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            result = connection.execute("PRAGMA integrity_check").fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        raise BackupError(f"backup {backup} failed integrity_check: {exc}") from exc
+    if result != [("ok",)]:
+        raise BackupError(f"backup {backup} failed integrity_check: {result[0][0]}")
+
+
+def _inline_bytes(connection: sqlite3.Connection) -> int:
+    return connection.execute(
+        "SELECT coalesce(sum(length(CAST(detail AS BLOB))), 0) FROM jobs"
+    ).fetchone()[0]
+
+
+def _file_bytes(database: Path) -> int:
+    wal = Path(f"{database.resolve()}-wal")
+    return database.stat().st_size + (wal.stat().st_size if wal.exists() else 0)
 
 
 def _runtime(
@@ -1694,7 +1811,7 @@ def _runtime(
                 machines_path=_machines_path(machines_path),
                 memory=functools.partial(read_memory, transport),
                 sign_ins=functools.partial(
-                    account_doctor.check, queue, SshTransport(), self_deploy.own_repo(ROOT)
+                    usage_refresh.poll_pass, queue, SshTransport(), self_deploy.own_repo(ROOT)
                 ),
             )
     feeder = None
@@ -1901,8 +2018,13 @@ def _lock_path(database: Path) -> Path:
 
 
 def _held_locks(database: Path) -> list[Path]:
+    poller = [] if _lock_free(_lock_path(database)) else [_lock_path(database)]
+    return [*poller, *_held_waiter_locks(database)]
+
+
+def _held_waiter_locks(database: Path) -> list[Path]:
     waiters = [waiter.lock_path(database, bot) for bot in OWNING_BOTS]
-    return [path for path in [_lock_path(database), *waiters] if not _lock_free(path)]
+    return [path for path in waiters if not _lock_free(path)]
 
 
 def _lock_free(path: Path) -> bool:
@@ -2348,6 +2470,47 @@ def _trace(argv: list[str]) -> int:
     return 0
 
 
+_UTC_SECOND = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+
+def _harness_report(argv: list[str]) -> int:
+    parser = _Parser(prog="orch harness-report", add_help=True)
+    parser.add_argument("--db", type=Path, default=os.environ.get(DB_ENV) or None)
+    parser.add_argument("--since")
+    parser.add_argument("--repo")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    since = None
+    if args.since is not None:
+        try:
+            if not _UTC_SECOND.fullmatch(args.since):
+                raise ValueError(args.since)
+            since = (
+                datetime.strptime(args.since, "%Y-%m-%dT%H:%M:%SZ")
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+            )
+        except ValueError:
+            parser.error(f"--since {args.since!r} is not YYYY-MM-DDTHH:MM:SSZ")
+    if args.db is None:
+        parser.error(f"no dispatcher database (pass --db or set {DB_ENV})")
+    database: Path = args.db
+    if not database.is_file():
+        parser.error(f"{database}: no such database")
+    try:
+        rows = harness_report.rows(database, since=since, repo=args.repo)
+    except (sqlite3.Error, OSError) as exc:
+        why = " ".join(str(exc).split()) or type(exc).__name__
+        print(f"orch harness-report: {database}: {why}", file=sys.stderr)
+        return 1
+    if args.json:
+        payload = [{k: v for k, v in asdict(row).items() if k != "members"} for row in rows]
+        print(json.dumps(payload, indent=2))
+    else:
+        print(harness_report.render(rows))
+    return 0
+
+
 def _retry_refusal(
     db: Path | str | None, repo: str, number: int, prog: str, machines: Path
 ) -> str | None:
@@ -2698,11 +2861,14 @@ def _job_run_command(argv: list[str]) -> int:
         print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
         return 1
 
+    job_env = {
+        "ORCH_JOB_ID": args.job_id,
+        "ORCH_JOB_BOT": args.bot,
+        suite_slot.LIMIT_ENV: str(placed.device.test_suite_max),
+    }
     # Never pass on a token this process inherited (another job's run).
     inherited = {name: value for name, value in os.environ.items() if name != job_token.PROOF_ENV}
-    inherited.update(
-        {"ORCH_JOB_ID": args.job_id, "ORCH_JOB_BOT": args.bot, DB_ENV: str(database), **harness_env(owner)}
-    )
+    inherited.update({**job_env, DB_ENV: str(database), **harness_env(owner)})
     environment = account_environ(inherited, owner, placed.account_home)
     if proof is not None and not placed.remote:
         # Not sent to a remote device: it would be on the ssh command line.
@@ -2773,8 +2939,7 @@ def _job_run_command(argv: list[str]) -> int:
     if args.follow_grace is not None:
         placed.grace = args.follow_grace
     remote_env = {
-        "ORCH_JOB_ID": args.job_id,
-        "ORCH_JOB_BOT": args.bot,
+        **job_env,
         "ORCH_JOB_DEVICE": placed.device.name,
         # #94: with --worktree, the checkout's and the brief's remote paths
         **placed.remote_env(worktree=args.worktree, brief=box_brief is not None),
@@ -3224,6 +3389,9 @@ def _move_db(argv: list[str]) -> int:
     check.add_argument("--manifest", type=Path, required=True)
     unlocked = commands.add_parser("unlocked")
     unlocked.add_argument("--db", type=Path, required=True)
+    merge = commands.add_parser("merge-detail")
+    merge.add_argument("--from", dest="source", type=Path, required=True)
+    merge.add_argument("--to", dest="target", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "unlocked":
         held = _held_locks(args.db)
@@ -3236,6 +3404,9 @@ def _move_db(argv: list[str]) -> int:
             facts = db_facts(args.db)
             print(f"running jobs {facts.running_jobs}, held device slots {facts.held_slots}")
             return 0 if facts.running_jobs == 0 and facts.held_slots == 0 else 1
+        if args.command == "merge-detail":
+            merge_job_detail(args.source, args.target)
+            return 0
         if args.command == "check":
             facts = check_manifest(args.db, args.manifest)
             print(f"{args.db} matches {args.manifest}; integrity ok; row counts:")
@@ -3265,6 +3436,10 @@ def _usage(argv: list[str]) -> int:
     record.add_argument("--machines", type=Path)
     migrate = commands.add_parser("migrate", allow_abbrev=False)
     migrate.add_argument("--db", type=Path)
+    refresh = commands.add_parser("refresh", allow_abbrev=False)
+    refresh.add_argument("--db", type=Path)
+    refresh.add_argument("--machines", type=Path)
+    refresh.add_argument("--json", action="store_true")
     args, unknown = parser.parse_known_args(argv)
     prog = f"orch usage {args.command}"
     if unknown:
@@ -3272,6 +3447,8 @@ def _usage(argv: list[str]) -> int:
         return 2
     if args.command == "migrate":
         return _usage_migrate(args)
+    if args.command == "refresh":
+        return _usage_refresh(args, prog)
     try:
         machines = _machines_config(args.machines, required=True)
         assert machines is not None
@@ -3293,6 +3470,51 @@ def _usage(argv: list[str]) -> int:
         return 1
     print(f"recorded {reading.account} {reading.window}" if written else "kept newer reading")
     return 0
+
+
+def _usage_refresh(args: argparse.Namespace, prog: str) -> int:
+    from lib import self_deploy
+
+    now = time.time()
+    try:
+        path = _db_path(args.db)
+        machines = _machines_config(args.machines, required=True)
+        assert machines is not None
+        with contextlib.closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as connection:
+            results = usage_refresh.run(connection, machines, SshTransport(), now, self_deploy.own_repo(ROOT))
+            pairs = usage_refresh.report(results, usage_readings.stored(connection) or [], now)
+    except (ValueError, WaitError) as exc:
+        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError) as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps([asdict(pair) for pair in pairs]))
+        return 0
+    for pair in pairs:
+        print(_usage_line(pair))
+    counts = [(sum(pair.outcome == outcome for pair in pairs), outcome) for outcome in get_args(usage_refresh.Outcome)]
+    print(f"{len(pairs)} pairs: " + ", ".join(f"{count} {outcome}" for count, outcome in counts if count))
+    return 0
+
+
+def _usage_line(pair: usage_refresh.PairUsage) -> str:
+    def percent(used: float | None) -> str:
+        return "-" if used is None else f"{round(used * 100)}%"
+
+    if pair.outcome == "read" and pair.reading_age is not None and pair.reading_age < 60:
+        tail = "read now"
+    else:
+        parts = []
+        if pair.reading_age is not None:
+            parts.append(f"{health.age_text(pair.reading_age)} old ({pair.source})")
+        if pair.outcome != "read":
+            parts.append(f"{pair.outcome}: {pair.detail}")
+        tail = "; ".join(parts)
+    return (
+        f"{pair.account}@{pair.device} {pair.status} 5h {percent(pair.five_hour)} 7d {percent(pair.seven_day)} {tail}"
+    ).rstrip()
 
 
 def _accounts(argv: list[str]) -> int:

@@ -13,7 +13,7 @@ import pytest
 
 from lib.dashboard import RECORDS
 from lib.dashboard_pages import (
-    activity, cockpit, counts, efficiency, evals, lanes, routing, settings, system, tickets,
+    activity, cockpit, counts, efficiency, evals, lanes, routing, routing_editor, settings, system, tickets,
 )
 from lib.dashboard_pages import ticket_detail as td
 from lib.dashboard_pages.common import ticket_address
@@ -36,6 +36,47 @@ VISUAL_QA = {
     "visual_qa": {"run": ["0123456789abcdef", "0123456789abcdef"], "media": [
         {"lane": 1, "path_parts": ["qa-1/01-landing.png"], "scenario": "landing", "result": "verified"},
         {"lane": 1, "path_parts": ["qa-1/walkthrough.webm"], "kind": "video", "result": "failed"}]},
+}
+SAVED_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
+FLAT_LINE = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
+ROUTING_EDITOR = {
+    "generated_at_epoch": 1_800_000_000.0,
+    "routing_editor": {
+        "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0,
+        "audit": [
+            {"id": 5, "at": 1_799_999_955.0, "actor": "sam", "action": "save", "result": "refused",
+             "error": "build-total", "previous": SAVED_LINE, "new": "refused"},
+            {"id": 4, "at": 1_799_999_700.0, "actor": "max", "action": "save", "result": "applied",
+             "error": None, "previous": "defaults", "new": SAVED_LINE},
+            {"id": 3, "at": 1_799_992_380.0, "actor": "max", "action": "reset", "result": "applied",
+             "error": None, "previous": FLAT_LINE, "new": "defaults"},
+            {"id": 2, "at": 1_799_899_200.0, "actor": "max", "action": "save", "result": "applied",
+             "error": None, "previous": "defaults", "new": FLAT_LINE},
+        ],
+        "rows": [
+            {"harness": "claude", "difficulty": "hard",
+             "build": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},
+             "review": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None}},
+            {"harness": "codex", "difficulty": "any",
+             "build": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 25, "flag": None},
+             "review": {"model": "gpt-6.2-sol", "listed": True, "on": True, "share": 50, "flag": None}},
+            {"harness": "cursor", "difficulty": "any",
+             "build": {"model": "claude-opus-4-6", "listed": True, "on": False, "share": None, "flag": "unmentioned"},
+             "review": {"model": "gpt-5.4", "listed": True, "on": False, "share": None, "flag": "unmentioned"}},
+            {"harness": "gemini", "difficulty": "easy",
+             "build": {"model": None, "listed": False, "on": False, "share": 25, "flag": "unlisted"},
+             "review": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None}},
+        ],
+        "live": {"state": "ok", "since": 1_799_395_140.0, "computed_at": 1_799_999_940.0, "roles": {
+            "build": {"tickets": 8, "risk_high": 2, "plan_first": 3, "overlap": 1, "rows": [
+                {"harness": "codex", "model": "gpt-6.2-astra", "tickets": 4, "risk_high": 1, "plan_first": 2},
+                {"harness": "claude", "model": "claude-opus-5-5", "tickets": 2, "risk_high": 0, "plan_first": 1},
+                {"harness": "gemini", "model": "gemini-3", "tickets": 1, "risk_high": 1, "plan_first": 0},
+                {"harness": "grok", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0},
+                {"harness": "claude", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0}]},
+            "review": {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []},
+        }},
+    },
 }
 VARIANTS = {"snapshot": _snapshot, "held_more_than_running": _held_more_than_running}
 
@@ -72,12 +113,15 @@ PANELS: dict[str, Callable[[dict], str]] = {
     **{name: panel for section, draw in SECTIONS.items() for name, panel in section_panels(section, draw).items()},
     "ticket_cockpit_html": lambda c: cockpit.ticket_cockpit_html({**c["asking"], "questions": [QUESTION]}),
     "ticket_cockpit_html.visual-qa": lambda c: cockpit.ticket_cockpit_html({**c["asking"], **VISUAL_QA}),
+    "_routing_editor": lambda c: routing_editor._routing_editor(ROUTING_EDITOR),
 }
 
 NET_NEW = (
     "lib/dashboard_pages/counts.py", "lib/dashboard_static/css/counts.css", "lib/dashboard_static/js/counts.js",
+    "lib/dashboard_pages/routing_editor.py", "lib/dashboard_static/css/routing_editor.css",
+    "lib/dashboard_static/js/routing_editor.js",
 )
-COPIED = (*NET_NEW, "config/routing.yml")
+COPIED = (*NET_NEW, "config/routing.yml", "lib/role_router.py", "lib/dashboard_pages/cockpit.py")
 
 REPRODUCE = f"""\
     git worktree add --detach /tmp/golden-$sha $sha
@@ -90,13 +134,15 @@ README = f"""# Dashboard leaf panel goldens
 
 Server-rendered HTML of every leaf panel, one block per fixture variant. The 35 unsuffixed goldens were rendered
 from main {SOURCE}; the `.<kind>` and `.visual-qa` goldens from main {EXTENDED}. Run with this harness and the
-checked-in `config/routing.yml`, both commits render all 52 goldens byte for byte.
+checked-in `config/routing.yml`, both commits render all {len(PANELS)} goldens byte for byte.
 
 Each ticket page section is pinned for every ticket kind whose page shows it: running `{RUNNING}`, shipped
 `{SHIPPED}` (added by `_with_shipped`), stopped `{STOPPED}`, queued `{QUEUED}` and idle `{ASKING}`.
 `<section>.html` holds the first of those kinds that shows the section and `<section>.<kind>.html` each other one.
 `ticket_cockpit_html` renders waiting-max `{ASKING}` with one open question added, and
 `ticket_cockpit_html.visual-qa` the same ticket waiting on a visual QA review.
+`_routing_editor.html` draws this harness's own `ROUTING_EDITOR` fixture, the same under both variants, because
+neither commit's snapshot has a `routing_editor` key.
 
 Regenerate from the checked-out code:
 
@@ -106,7 +152,8 @@ Update mode deletes every `.html` here that the harness does not render. {SOURCE
 {EXTENDED} renders only the 35 unsuffixed goldens, so copy this harness into a checkout of either commit before
 regenerating.
 Neither commit has the panels added since, so copy their files too: {", ".join(f"`{path}`" for path in NET_NEW)}.
-`_routing.html` renders the checked-in `config/routing.yml`, so copy it too.
+`_routing.html` renders the checked-in `config/routing.yml`, so copy it too, with `lib/role_router.py` to read its `shares` block.
+`_needs_max.html` draws the inbox cards added since, so copy `lib/dashboard_pages/cockpit.py` too.
 From the repo root, with `sha` set to one of them:
 
 {REPRODUCE}
@@ -159,7 +206,7 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
 
 
 def test_the_golden_files_are_exactly_the_leaf_panels(rendered: dict[str, str]) -> None:
-    assert len(PANELS) == 52
+    assert len(PANELS) == 53
     assert {path.stem for path in GOLDEN.glob("*.html")} == set(PANELS)
 
 

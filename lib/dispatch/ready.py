@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.constants import (
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
@@ -22,6 +24,7 @@ from lib.dispatch.constants import (
     CI_WAIT_REASONS,
     HARNESS_WORK,
     LOCAL_GATE_WAITING,
+    SHIP_ERROR_LIMIT,
     TERMINAL_STATES,
     UNANNOUNCED_AFTER_CAP,
     CIHold,
@@ -145,12 +148,20 @@ class ReadyMixin:
             ),
         )
 
+    def _ready_route(self, ticket: TrackedTicket) -> TrackedTicket:
+        if not ticket.ready_starts_review or self._job_builder_harness(ticket) is not None:
+            return ticket
+        routed = self._routed_outside_queue(ticket)
+        self._polled[(routed.repo.lower(), routed.ticket_id)] = routed
+        return routed
+
     def _ready(
         self,
         ticket: TrackedTicket,
         comment: Comment,
         fields: Mapping[str, str],
     ) -> tuple[bool, str]:
+        ticket = self._ready_route(ticket)
         builder_harness = (
             ticket.factory.builder_harness
             if ticket.factory_md is not None
@@ -247,8 +258,8 @@ class ReadyMixin:
             if _at_base(fresh, reported_head):
                 self._ready_at_base(fresh, comment)
                 return True, "rejected-ready-at-base"
-            ticket = fresh
-            self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
+            self._polled[(fresh.repo.lower(), fresh.ticket_id)] = fresh
+            ticket = self._ready_route(fresh)
         if state == "fixing":
             self._restart_ci(ticket, head)
         if rebase is not None and _matching_head(head, rebase.from_head) is not None:
@@ -516,43 +527,66 @@ class ReadyMixin:
         )
         now = self.queue.now()
         with self._connect() as connection:
-            if not silent:
-                connection.execute("DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key)
-                connection.execute(
-                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                    (*key, CI_SILENT_REASON),
-                )
-                return
-            since = connection.execute(
-                """
-                INSERT INTO ci_silence (repo, ticket_id, head, since) VALUES (?, ?, ?, ?)
-                ON CONFLICT (repo, ticket_id) DO UPDATE SET
-                    head = excluded.head,
-                    since = CASE WHEN ci_silence.head = excluded.head
-                                 THEN ci_silence.since ELSE excluded.since END
-                RETURNING since
-                """,
-                (*key, head, now),
-            ).fetchone()["since"]
-            if now - since < CI_SILENT_SECONDS:
-                connection.execute(
-                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                    (*key, CI_SILENT_REASON),
-                )
-                return
+            row = connection.execute(
+                "SELECT head, since FROM ci_silence WHERE repo = ? AND ticket_id = ?", key
+            ).fetchone()
+            flag = connection.execute(
+                "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, CI_SILENT_REASON),
+            ).fetchone()
+        have_flag = flag["detail"] if flag is not None else None
+        have_row = (row["head"], row["since"]) if row is not None else None
+        pending = self.ci_silence_pending.pop(key, None)
+        want_row = None
+        if silent:
+            since = now
+            if row is not None and row["head"] == head:
+                since = row["since"]
+            elif pending is not None and pending[0] == head:
+                since = pending[1]
+            want_row = (head, since)
+        want_flag = None
+        if want_row is not None and now - want_row[1] >= CI_SILENT_SECONDS:
             where = (
                 f"on CI base {ticket.pr_base}"
                 if ticket.factory.ci_branches is not None
                 else f"on base {ticket.pr_base} (factory.md sets no ci.branches)"
             )
-            self._flag_attention_once(
-                connection,
-                ticket.repo,
-                ticket.ticket_id,
-                CI_SILENT_REASON,
+            want_flag = (
                 f"no check run or status on {head[:12]} after "
-                f"{CI_SILENT_SECONDS / 60:.0f} minutes {where}",
+                f"{CI_SILENT_SECONDS / 60:.0f} minutes {where}"
+            )[:SHIP_ERROR_LIMIT]
+        if have_row == want_row and have_flag == want_flag:
+            return
+
+        def work(connection: sqlite3.Connection) -> None:
+            if want_row is None:
+                connection.execute("DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key)
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO ci_silence (repo, ticket_id, head, since) VALUES (?, ?, ?, ?)
+                    ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                        head = excluded.head, since = excluded.since
+                    """,
+                    (*key, *want_row),
+                )
+            if have_flag == want_flag:
+                return
+            connection.execute(
+                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, CI_SILENT_REASON),
             )
+            if want_flag is not None:
+                self._flag_attention_once(
+                    connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
+                )
+
+        written = bookkeeping_write(
+            self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger
+        )
+        if not written and want_row is not None:
+            self.ci_silence_pending[key] = want_row
 
     def _ci_stale_state(self, ticket: TrackedTicket) -> str | None:
         if self._review_context(ticket)[0] in TERMINAL_STATES:

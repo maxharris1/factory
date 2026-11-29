@@ -102,7 +102,7 @@ DISPATCHER_METHODS = (
     "_trusted_login", "_trusted_reviewer", "_trusted_session",
     "_try_settle_external_ship", "_unpolled_handoff_refs", "_update_failed",
     "_update_job_before", "_update_unanswered", "_verdict_after",
-    "_verdict_behind_question", "_verify_handoffs", "_wake_capped",
+    "_verdict_behind_question", "_verify_handoffs",
     "_wake_comment_problem", "_wake_done", "_wake_ship_failed",
     "_write_state_label", "active_job_tickets", "clear_attention", "flag_attention",
     "gate_count", "is_stuck", "poll_once", "process", "reconcile_jobs",

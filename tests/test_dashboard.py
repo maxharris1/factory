@@ -11,6 +11,7 @@ import pytest
 
 import lib.dashboard as dashboard
 from lib import feeder
+from lib.branch_stack import stack_wait
 from lib.dashboard import (
     REFRESH_DEFAULT,
     DashboardError,
@@ -24,6 +25,7 @@ from lib.dashboard import (
 from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatcher import Dispatcher
+from lib.feeder_gates import GateLines, Holds, PathPolicy, Progress, Ref, RefStatus, blocker_waits
 from lib.queue import SQLiteJobQueue
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -271,6 +273,8 @@ def add_feeder_item(
     title: str,
     *,
     seen_at: float = NOW - 60,
+    state: str = "eligible",
+    reason: str | None = None,
 ) -> None:
     feeder.ensure_tables(connection)
     connection.execute(
@@ -279,11 +283,11 @@ def add_feeder_item(
     connection.execute(
         f"""
         INSERT INTO {feeder.FEEDER_TABLE} (
-            repo, issue, tracker, title, harness, state, risk,
+            repo, issue, tracker, title, harness, state, waiting_reason, risk,
             issue_created_at, first_seen_at, seen_at
-        ) VALUES (?, ?, 'github', ?, 'claude', 'eligible', 'low', ?, ?, ?)
+        ) VALUES (?, ?, 'github', ?, 'claude', ?, ?, 'low', ?, ?, ?)
         """,
-        (repo, issue, title, NOW - 7200, NOW - 7200, seen_at),
+        (repo, issue, title, state, reason, NOW - 7200, NOW - 7200, seen_at),
     )
 
 
@@ -643,6 +647,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "usage",  # subscription headroom per bot account (#151)
         "accounts",
         "routing",
+        "routing_editor",
         "ticket_records",
     }
     assert snapshot["feeder"] is None  # no backlog feeder has run on this database
@@ -736,6 +741,129 @@ def test_ticket_rows_carry_their_feeder_title(tmp_path: Path) -> None:
     assert titles[("aut0-code/aut0", "AUT-7")] == "Linear ticket title"
     assert titles[("maxharris1/cleffy", "12")] is None
     assert [item["issue"] for item in snapshot["feeder"]["items"]] == ["107"]
+
+
+def _tickets(*refs: str) -> list[dict]:
+    return [{"kind": "ticket", "ref": ref, "path": None} for ref in refs]
+
+
+def test_blocked_by_reads_what_the_feeder_writes() -> None:
+    def ref(number: int | str, repo: str = "o/r", tracker: str = "github") -> Ref:
+        return Ref(tracker, repo, str(number))
+
+    def blocked(*refs: Ref) -> GateLines:
+        return GateLines(blocked_by=frozenset(refs))
+
+    waits = blocker_waits(
+        {
+            ref(10): blocked(ref(2), ref(3), ref("AUT-7", tracker="linear"), ref(9, "acme/widgets")),
+            ref(1): blocked(ref(2)),
+            ref(2): blocked(ref(3)),
+            ref(3): blocked(ref(1)),
+            ref(4): blocked(ref(4)),
+        },
+        {
+            ref(2): RefStatus(Progress.OPEN),
+            ref(3): RefStatus(Progress.UNFINISHED, detail="closed as not planned"),
+            ref("AUT-7", tracker="linear"): RefStatus(Progress.MISSING),
+        },
+    )
+    holds = Holds(policies={"o/r": PathPolicy(max_holders=2)})
+    holds.take(ref(2), (), GateLines(touches=frozenset({"lib/dashboard.py"})))
+    holds.take(ref(3), (), GateLines(touches=frozenset({"lib/dashboard.py"})))
+    file_wait = holds.collision(ref(11), GateLines(touches=frozenset({"lib/dashboard.py"})))
+    conflicts = Holds()
+    conflicts.take(ref(4), (), GateLines())
+    conflict_wait = conflicts.collision(ref(12), GateLines(conflicts_with=frozenset({ref(4)})))
+    assert file_wait is not None and conflict_wait is not None
+    held = [{"kind": "file", "ref": f"o/r#{n}", "path": "lib/dashboard.py"} for n in (2, 3)]
+    cases = [
+        (waits[ref(10)], _tickets("o/r#2", "o/r#3", "AUT-7", "acme/widgets#9")),
+        (waits[ref(1)], _tickets("o/r#2", "o/r#3")),
+        (waits[ref(4)], []),
+        (file_wait, held),
+        (conflict_wait, _tickets("o/r#4")),
+        (stack_wait("o/r", "branch factory/issue-7", [5, 6]), _tickets("o/r#5", "o/r#6")),
+        (stack_wait("o/r", "head abc1234", [8]), _tickets("o/r#8")),
+    ]
+    for wait, expected in cases:
+        assert dashboard._blocked_by(wait.reason, "o/r") == expected, wait.reason
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("waiting on #2", _tickets("o/r#2")),
+        (
+            "waiting on #2, #3 (closed as not planned), AUT-7 (not found), acme/widgets#9 (status unreadable)",
+            _tickets("o/r#2", "o/r#3", "AUT-7", "acme/widgets#9"),
+        ),
+        ("waiting on #5 (branch factory/issue-7 carries its commits)", _tickets("o/r#5")),
+        (
+            "waiting on file lib/dashboard.py held by #2, acme/widgets#3",
+            [
+                {"kind": "file", "ref": "o/r#2", "path": "lib/dashboard.py"},
+                {"kind": "file", "ref": "acme/widgets#3", "path": "lib/dashboard.py"},
+            ],
+        ),
+        ("waiting on a blocker cycle: #1 -> #3 -> #2 -> #1", _tickets("o/r#3", "o/r#2")),
+        ("waiting on a blocker cycle: #1 -> #1", []),
+    ],
+)
+def test_blocked_by_reads_the_three_waiting_reasons(reason: str, expected: list[dict]) -> None:
+    assert dashboard._blocked_by(reason, "o/r") == expected
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        None,
+        12,
+        b"waiting on #2",
+        "",
+        "main CI unreadable for main",
+        "#12 was closed because its base is green",
+        "waiting on #2, the release",
+        "waiting on #2 and more",
+        "waiting on #2\n",
+        "waiting on #2 (see (#3))",
+        "waiting on file lib/dashboard.py held by #2 (conflicts with it)",
+        "waiting on file lib/my file.py held by #2",
+        "waiting on a blocker cycle: #1 -> #2 -> #3",
+    ],
+)
+def test_blocked_by_is_empty_for_any_other_reason(reason: object) -> None:
+    assert dashboard._blocked_by(reason, "o/r") == []
+
+
+def test_feeder_waiting_states_are_feeder_states() -> None:
+    assert set(dashboard.FEEDER_WAITING) <= set(feeder.STATES)
+
+
+def test_waiting_feeder_items_carry_blocked_by(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    many = "waiting on " + ", ".join(f"#{n} (status unreadable)" for n in range(100, 120))
+    token_path = f"lib/{GH_CLASSIC}.py"
+    rows = [
+        ("201", "waiting-blocked", many),
+        ("202", "waiting-blocked", f"waiting on file {token_path} held by #7"),
+        ("203", "waiting-capacity", "waiting on a free lane"),
+        ("204", "waiting-blocked", "main CI unreadable for main"),
+        ("205", "fed", "waiting on #9"),
+    ]
+    with sqlite3.connect(db) as connection:
+        for issue, state, reason in rows:
+            add_feeder_item(connection, "maxharris1/cleffy", issue, "t", state=state, reason=reason)
+    items = {item["issue"]: item for item in collect_snapshot(db, log, now=NOW)["feeder"]["items"]}
+    assert items["201"]["reason"].endswith("…")
+    assert items["201"]["blocked_by"] == _tickets(*(f"maxharris1/cleffy#{n}" for n in range(100, 120)))
+    assert items["202"]["blocked_by"] == [
+        {"kind": "file", "ref": "maxharris1/cleffy#7", "path": "lib/[redacted-token].py"}
+    ]
+    assert items["203"]["blocked_by"] == []
+    assert items["204"]["blocked_by"] == []
+    assert items["205"]["reason"] == "waiting on #9"
+    assert "blocked_by" not in items["205"]
 
 
 def test_ticket_rows_have_a_null_title_without_a_feeder_table(tmp_path: Path) -> None:
@@ -988,6 +1116,160 @@ def test_collect_snapshot_reads_every_table_in_one_transaction(
     assert snapshot["handoff_savings"]["scripted_in_flight"] == 2
     assert snapshot["poller"]["errors"]["last_hour"] == 1
     assert "late error" not in [item["error"] for item in snapshot["poller"]["errors"]["recent"]]
+
+
+TEXT_CAP = 64 * 1024
+LARGE_DETAIL = json.dumps({"round": "2/3", "pad": "x" * 300_000})
+
+
+class SqliteSpy:
+    def __init__(self) -> None:
+        self.longest_text = 0
+        self.statements: list[tuple[str, frozenset[tuple[str, str]]]] = []
+
+    def reading(self, table: str, column: str) -> list[str]:
+        return [sql for sql, reads in self.statements if (table, column) in reads]
+
+
+def spy_on_sqlite(monkeypatch: pytest.MonkeyPatch) -> SqliteSpy:
+    spy = SqliteSpy()
+    real_connect = sqlite3.connect
+
+    def seen(row):
+        if row is not None:
+            for value in row:
+                if isinstance(value, str):
+                    spy.longest_text = max(spy.longest_text, len(value.encode()))
+        return row
+
+    class Cursor(sqlite3.Cursor):
+        def __next__(self):
+            return seen(super().__next__())
+
+        def fetchone(self):
+            return seen(super().fetchone())
+
+        def fetchmany(self, *args, **kwargs):
+            return [seen(row) for row in super().fetchmany(*args, **kwargs)]
+
+        def fetchall(self):
+            return [seen(row) for row in super().fetchall()]
+
+    class Connection(sqlite3.Connection):
+        def cursor(self, factory=Cursor):
+            return super().cursor(factory)
+
+        def execute(self, *args):
+            return self.cursor().execute(*args)
+
+        def executemany(self, *args):
+            return self.cursor().executemany(*args)
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **{**kwargs, "factory": Connection, "cached_statements": 0})
+        pending: set[tuple[str, str]] = set()
+
+        def authorize(action, table, column, _db, _source):
+            if action == sqlite3.SQLITE_READ:
+                pending.add((table, column))
+            return sqlite3.SQLITE_OK
+
+        def trace(sql: str) -> None:
+            spy.statements.append((sql, frozenset(pending)))
+            pending.clear()
+
+        connection.set_authorizer(authorize)
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return spy
+
+
+def large_detail_db(tmp_path: Path) -> Path:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/factory", "1", state="merged")
+        add_ticket(connection, "maxharris1/factory", "2", state="review", review_round=2)
+        add_job(connection, "merged01", state="done", repo="maxharris1/factory", ticket_id="1",
+                detail=LARGE_DETAIL, handoff_comment_id="h1")
+        add_job(connection, "review02", action="review", recipient="codex", state="done",
+                repo="maxharris1/factory", ticket_id="2", detail=LARGE_DETAIL, handoff_comment_id="h2")
+        add_job(connection, "running3", action="review", recipient="codex", state="running",
+                repo="maxharris1/factory", ticket_id="2", detail='{"round": "3/3"}')
+    return db
+
+
+def test_collect_snapshot_reads_job_rounds_inside_sqlite(tmp_path: Path, monkeypatch) -> None:
+    db = large_detail_db(tmp_path)
+    spy = spy_on_sqlite(monkeypatch)
+    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW)
+
+    assert spy.longest_text <= TEXT_CAP
+    bounded, live = sorted(spy.reading("jobs", "detail"), key=lambda sql: "json_each" not in sql)
+    assert "json_each(" in bounded
+    assert "state IN ('queued', 'running')" in live
+    rounds = {
+        key: {job["job"]: job["exposure"]["round"] for visit in record["visits"] for job in visit["jobs"]}
+        for key, record in snapshot["ticket_records"].items()
+    }
+    assert rounds == {
+        "maxharris1/factory#1": {"merged01": "2"},
+        "maxharris1/factory#2": {"review02": "2", "running3": "3"},
+    }
+    assert [(job["job"], job["round"]) for job in snapshot["running"]] == [("running3", "3/3")]
+
+
+def _replaced_detail_round(detail: object) -> str | None:
+    if not isinstance(detail, str):
+        return None
+    try:
+        value = json.loads(detail)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    found = value.get("round")
+    return found if isinstance(found, str) and re.fullmatch(r"[0-9]{1,3}/[0-9]{1,3}", found) else None
+
+
+@pytest.mark.parametrize(
+    "detail, expected",
+    [
+        (None, None),
+        ("", None),
+        ("plain text", None),
+        ('["2/3"]', None),
+        ('"2/3"', None),
+        ('{"action": "review"}', None),
+        ('{"round": "2/3"}', "2/3"),
+        ('{"round": "two"}', None),
+        ('{"round": 2}', None),
+        ('{"round": null}', None),
+        ('{"round": true}', None),
+        ('{"round": ["2/3"]}', None),
+        ('{"round": {"round": "2/3"}}', None),
+        ('{"round": "1000/3"}', None),
+        ('{"round": "2/3 "}', None),
+        ('{"ROUND": "2/3"}', None),
+        ('{"pr": {"round": "1/3"}, "round": "2/3"}', "2/3"),
+        ('{"pr": {"round": "1/3"}}', None),
+        ('{"round": "2/3"', None),
+        (' \n{"round": "2/3"}\t ', "2/3"),
+        (LARGE_DETAIL, "2/3"),
+    ],
+    ids=lambda value: value[:40] if isinstance(value, str) else repr(value),
+)
+def test_the_sql_round_matches_the_python_reader_it_replaces(detail: str | None, expected: str | None) -> None:
+    connection = sqlite3.connect(":memory:")
+    try:
+        (value,) = connection.execute(
+            f"SELECT {dashboard._DETAIL_ROUND} FROM (SELECT ? AS detail)", (detail,)
+        ).fetchone()
+    finally:
+        connection.close()
+    assert dashboard._round(value) == _replaced_detail_round(detail) == expected
 
 
 # --- refresh ----------------------------------------------------------------
@@ -1868,4 +2150,5 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
             "host": "pc",
             "factory_revision": ["d" * 16, "d" * 16, "d" * 8],
         },
+        "suite_wait_seconds": None,
     }]]

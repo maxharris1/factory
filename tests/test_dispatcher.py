@@ -2944,7 +2944,7 @@ def test_stop_wakes_carry_the_configured_project_bot(tmp_path: Path) -> None:
     capped = comment("capped", "not parsed", author="codex-login")
     failed = comment("failed", "not parsed", author="codex-login")
 
-    dispatcher._wake_capped(tracked, capped)
+    dispatcher.review.wake_capped(tracked, capped)
     dispatcher._wake_ship_failed(tracked, failed, "handoff failed")
 
     wakes = [queue.claim("grok"), queue.claim("grok")]
@@ -2987,7 +2987,7 @@ def drive_wake_sites(
     tracked = replace(ticket(), grok_bot=PROJECT_BOT)
     trusted = comment("trusted", "not parsed", author="codex-login")
 
-    dispatcher._wake_capped(tracked, trusted)
+    dispatcher.review.wake_capped(tracked, trusted)
     dispatcher._wake_ship_failed(tracked, trusted, "handoff failed")
     dispatcher._wake_comment_problem(
         tracked,
