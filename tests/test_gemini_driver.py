@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +21,7 @@ from lib import (
     factory_md,
     harness_env,
     harnesses,
+    lane_limit,
     orch_yml,
     pstack_models,
     pstack_pin,
@@ -61,7 +65,7 @@ def test_gemini_is_first_class_in_schema_wait_queue_and_registry() -> None:
     assert driver.account_isolation() is None
     assert "gemini" in DEVICE_LOGIN_ONLY
     assert driver.probe_usage({}, NOW) == []
-    assert usage_readings.NOT_TRACKED["gemini"]
+    assert "gemini" not in usage_readings.NOT_TRACKED
 
 
 def test_a_gemini_account_cannot_run_from_a_folder_of_its_own() -> None:
@@ -76,12 +80,17 @@ def test_the_docs_name_every_gemini_auth_override_the_job_drops(path: str) -> No
     assert [name for name in AUTH_OVERRIDES if f"`{name}`" not in text] == []
 
 
-@pytest.mark.parametrize("path", ["README.md", "docs/SPEC.md"])
+@pytest.mark.parametrize("path", ["README.md", "docs/SPEC.md", "bots/gemini-bot/SKILL.md"])
 def test_the_docs_name_a_gemini_account_as_the_devices_gemini_bot_login(path: str) -> None:
     text = " ".join((pstack_pin.ROOT / path).read_text(encoding="utf-8").split())
     assert "each device's `gemini-bot` login" in text
     assert "`agy models`" in text
     assert not re.search(r"`GEMINI_CLI_HOME` \(Gemini\) set to `<home>/\.factory-accounts", text)
+
+
+AGY_STREAM = Path(__file__).parent / "fixtures" / "telemetry" / "agy_stream.jsonl"
+AGY_EVENTS = [json.loads(line) for line in AGY_STREAM.read_text(encoding="utf-8").splitlines()]
+AGY_QUOTA = {"event": "result", "result": {"status": "ERROR", "error": "Individual quota limit reached for this model; try again in 2h"}}
 
 
 def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
@@ -93,7 +102,7 @@ def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
         bot="gemini-bot",
         repo="acme/widgets",
         harness="gemini",
-        flags=harnesses.get("gemini").stream_flags(["gemini", "-p", "hi"]),
+        flags=harnesses.get("gemini").stream_flags(["agy", "-p", "hi"]),
         raw_log=None,
         scrub=telemetry.Scrubber({}),
         log=lambda message: None,
@@ -103,115 +112,51 @@ def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
     return session, out
 
 
-def _assistant(text: str) -> dict[str, object]:
-    return {"type": "message", "role": "assistant", "content": text, "delta": True}
-
-
 def _stream(*events: dict[str, object]) -> io.BytesIO:
     return io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
 
 
-def test_a_handoff_marker_split_across_streamed_deltas_reaches_stdout(tmp_path: Path) -> None:
-    session, out = _gemini_session(tmp_path)
-    session.consume(_stream(
-        {"type": "init", "model": "gemini-3.1-pro"},
-        _assistant("ORCH-HANDOFF: 1"),
-        {"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "t1", "parameters": {"command": "ls"}},
-        {"type": "tool_result", "tool_id": "t1", "status": "success", "output": "x"},
-        _assistant("Done.\nORCH-"),
-        _assistant("HANDOFF: "),
-        _assistant("4242424242\n"),
-        {"type": "result", "status": "success", "stats": {}},
-    ))
-    session.finish(0)
-
-    assert out.getvalue() == b"ORCH-HANDOFF: 4242424242\n"
-    assert waiter.handoff_marker(out.getvalue().decode()) == "4242424242"
+def _agy_flags(argv: list[str], harness: str | None, added: bool, reason: str) -> StreamFlags:
+    injected = [argv[0], "--output-format", "stream-json", *argv[1:]] if added else argv
+    return StreamFlags(injected, harness, added, reason)
 
 
 @pytest.mark.parametrize(
     ("argv", "bot_harness", "expected"),
     [
+        (["agy", "-p", "hi"], "gemini", _agy_flags(["agy", "-p", "hi"], "gemini", True, "gemini")),
+        (["/x/agy", "--print", "hi"], None, _agy_flags(["/x/agy", "--print", "hi"], "gemini", True, "gemini")),
+        (["agy", "--prompt=hi"], None, _agy_flags(["agy", "--prompt=hi"], "gemini", True, "gemini")),
+        (["agy", "--print=hi"], None, _agy_flags(["agy", "--print=hi"], "gemini", True, "gemini")),
         (
-            ["gemini", "-p", "hello"],
+            ["agy", "-p", "--output-format", "stream-json", "hi"],
             "gemini",
-            StreamFlags(["gemini", "--output-format", "stream-json", "-p", "hello"], "gemini", True, "gemini"),
+            _agy_flags(["agy", "-p", "--output-format", "stream-json", "hi"], "gemini", False, "output format already set"),
         ),
+        (["agy", "models"], "gemini", _agy_flags(["agy", "models"], "gemini", False, "not print mode")),
         (
-            ["/usr/local/bin/gemini", "--prompt=hi"],
-            None,
-            StreamFlags(
-                ["/usr/local/bin/gemini", "--output-format", "stream-json", "--prompt=hi"],
-                "gemini",
-                True,
-                "gemini",
-            ),
-        ),
-        (
-            ["gemini", "-p", "--output-format", "stream-json", "hi"],
+            ["/srv/bin/wrap-agy", "-p", ""],
             "gemini",
-            StreamFlags(
-                ["gemini", "-p", "--output-format", "stream-json", "hi"],
-                "gemini",
-                False,
-                "output format already set",
-            ),
+            _agy_flags(["/srv/bin/wrap-agy", "-p", ""], "gemini", True, "gemini wrapper"),
         ),
-        (
-            ["gemini", "models", "list"],
-            "gemini",
-            StreamFlags(["gemini", "models", "list"], "gemini", False, "not print mode"),
-        ),
-        (
-            ["/srv/bin/wrap-gemini", "-p", ""],
-            "gemini",
-            StreamFlags(
-                ["/srv/bin/wrap-gemini", "--output-format", "stream-json", "-p", ""],
-                "gemini",
-                True,
-                "gemini wrapper",
-            ),
-        ),
+        (["gemini", "-p", "hi"], None, StreamFlags(["gemini", "-p", "hi"], None, False, "not a known harness")),
     ],
 )
-def test_gemini_stream_flags(argv: list[str], bot_harness: str | None, expected: StreamFlags) -> None:
+def test_agy_stream_flags(argv: list[str], bot_harness: str | None, expected: StreamFlags) -> None:
     assert telemetry.stream_flags(argv, bot_harness) == expected
 
 
-def test_gemini_summary_parses_stream_events_and_handoff() -> None:
-    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
-    summary.feed({"type": "init", "model": "gemini-3.1-pro"}, NOW)
-    summary.feed({"type": "message", "role": "assistant", "content": "working"}, NOW + 1)
-    summary.feed(
-        {
-            "type": "tool_use",
-            "tool_id": "g1",
-            "tool_name": "run_shell_command",
-            "parameters": {"command": "pytest tests/test_a.py"},
-        },
-        NOW + 2,
-    )
-    summary.feed(
-        {"type": "tool_result", "tool_id": "g1", "status": "success", "output": "5 passed in 0.4s"},
-        NOW + 3,
-    )
-    summary.feed(
-        {
-            "type": "tool_use",
-            "tool_id": "g2",
-            "tool_name": "write_file",
-            "parameters": {"file_path": "lib/harnesses/gemini.py"},
-        },
-        NOW + 4,
-    )
-    summary.feed({"type": "tool_result", "tool_id": "g2", "status": "success", "output": ""}, NOW + 5)
-    result_event = {
-        "type": "result",
-        "status": "success",
-        "stats": {"input_tokens": 500, "output_tokens": 120, "cached": 100},
-        "response": 'Done.\nORCH-HANDOFF: {"kind": "ready"}',
-    }
-    summary.feed(result_event, NOW + 6)
+def test_the_driver_matches_only_the_agy_binary() -> None:
+    driver = GeminiDriver()
+    assert driver.matches_binary("agy")
+    assert not driver.matches_binary("gemini")
+
+
+def test_an_agy_stream_fills_the_summary_and_relays_the_handoff(tmp_path: Path) -> None:
+    session, out = _gemini_session(tmp_path)
+    session.consume(_stream(*AGY_EVENTS))
+    session.finish(0)
+    summary = session.summary
 
     assert summary.model == "gemini-3.1-pro"
     assert summary.turns == 1
@@ -219,9 +164,62 @@ def test_gemini_summary_parses_stream_events_and_handoff() -> None:
     assert summary.test_runs == 1
     assert (summary.tests_passed, summary.tests_failed) == (5, 0)
     assert summary.files_touched == 1
-    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (500, 100, 120)
+    assert dict(summary.tool_calls) == {"run_command": 1, "write_to_file": 1, "view_file": 1}
+    assert [(step["kind"], step["label"], step["status"]) for step in summary.steps] == [
+        ("command", "command", "ok"),
+        ("tool", "write_to_file", "ok"),
+        ("tool", "view_file", "error"),
+    ]
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10418, 8113, 589)
+    assert summary.usage_seen
     assert summary.cli_reason == "success"
-    assert telemetry.final_message(result_event) == result_event["response"]
+    assert out.getvalue() == b"ORCH-HANDOFF: 4242424242\n"
+    assert waiter.handoff_marker(out.getvalue().decode()) == "4242424242"
+
+
+def test_an_agy_run_killed_before_its_result_still_reports_step_usage(tmp_path: Path) -> None:
+    session, _ = _gemini_session(tmp_path)
+    session.consume(_stream(*(event for event in AGY_EVENTS if event["event"] != "result")))
+    summary = session.summary
+
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10302 + 116, 8113, 582 + 7)
+    assert summary.cli_reason is None
+
+
+def test_an_agy_error_result_is_an_error_and_its_quota_message_a_lane_limit() -> None:
+    assert lane_limit.error_text("gemini", AGY_QUOTA) == AGY_QUOTA["result"]["error"]
+    assert lane_limit.detect("gemini", AGY_QUOTA, NOW) is not None
+    assert lane_limit.error_text("gemini", AGY_EVENTS[-1]) is None
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    summary.feed(AGY_QUOTA, NOW)
+    assert summary.cli_reason == "error"
+    assert [step["status"] for step in summary.steps] == ["error"]
+
+
+def test_upstream_gemini_events_are_no_longer_read() -> None:
+    upstream_result = {"type": "result", "response": "ORCH-HANDOFF: 1"}
+    assert GeminiDriver().handoff_marker(upstream_result) is None
+    assert telemetry.final_message(upstream_result) is None
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    summary.feed({"type": "tool_use", "tool_id": "t1", "tool_name": "run_shell_command", "parameters": {"command": "ls"}}, NOW)
+    summary.feed({"type": "message", "role": "assistant", "content": "hi"}, NOW)
+    assert (dict(summary.tool_calls), summary.turns, summary.commands) == ({}, 0, 0)
+    assert lane_limit.error_text("gemini", {"type": "error", "message": "x"}) is None
+
+
+def test_the_waiter_example_runs_agy_unattended_on_the_brief(tmp_path: Path) -> None:
+    folder = tmp_path / "factory"
+    folder.mkdir(mode=0o700)
+    config = folder / "waiter-gemini-bot.yml"
+    config.write_text((ROOT / "config" / "waiter-gemini-bot.example.yml").read_text(encoding="utf-8"), encoding="utf-8")
+    config.chmod(0o600)
+    command = list(waiter.load_harness_command(config, "gemini-bot").command)
+    assert command[0] == "agy"
+    assert "--dangerously-skip-permissions" in command
+    assert "--yolo" not in command
+    assert "ORCH_JOB_BRIEF" in command[command.index("-p") + 1]
+    assert telemetry.stream_flags(command, "gemini").added
 
 
 def test_google_family_cross_family_review_and_contradiction_rules(tmp_path: Path) -> None:
@@ -261,7 +259,7 @@ skills: []
     assert "gemini" in pstack_models.load_map()
 
 
-def test_gemini_not_tracked_reason_surfaces_in_efficiency_and_settings(tmp_path: Path) -> None:
+def test_gemini_is_tracked_in_efficiency_and_settings(tmp_path: Path) -> None:
     import sqlite3
     from lib import dashboard_accounts, dashboard_usage
     from lib.dashboard_pages import efficiency, settings
@@ -275,18 +273,18 @@ def test_gemini_not_tracked_reason_surfaces_in_efficiency_and_settings(tmp_path:
         db.execute(usage_readings.DDL)
         usage = dashboard_usage.read_usage(db, NOW, config)
         entry = next(e for e in usage["accounts"] if e["account"] == "gemini-ultra")
-        assert entry["state"] == "not tracked"
-        assert entry["not_tracked"] == usage_readings.NOT_TRACKED["gemini"]
+        assert entry["state"] == "no reading"
+        assert entry["not_tracked"] is None
         html = efficiency._headroom({"usage": usage, "generated_at_epoch": NOW})
-        assert usage_readings.NOT_TRACKED["gemini"] in html
+        assert "not tracked" not in html
 
         accounts = dashboard_accounts.read_accounts(db, NOW, config)
         acct = next(a for a in accounts if a["id"] == "gemini-ultra")
         assert acct["plan"] == "ultra"
-        assert acct["not_tracked"] == usage_readings.NOT_TRACKED["gemini"]
+        assert acct["not_tracked"] is None
         facts = dict((k, v) for k, v, _ in settings.account_facts(acct))
         assert facts["plan"] == "ultra"
-        assert usage_readings.NOT_TRACKED["gemini"] in facts["usage"]
+        assert "usage" not in facts and "5h used" in facts
 
 
 GEMINI_STATUS = Path(__file__).parent / "fixtures" / "gemini_status"
@@ -564,11 +562,90 @@ def test_a_gemini_account_signed_in_from_a_folder_is_refused(tmp_path: Path) -> 
     assert any("signed_in_on is not supported for a gemini account" in item.message for item in findings)
 
 
-@pytest.mark.parametrize("path", ["docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md", "bots/gemini-bot/SKILL.md"])
-def test_no_shipped_procedure_runs_a_gemini_auth_subcommand(path: str) -> None:
-    text = (pstack_pin.ROOT / path).read_text(encoding="utf-8")
-    blocks = re.findall(r"^\s*```[a-z]*\n(.*?)^\s*```", text, flags=re.MULTILINE | re.DOTALL)
-    assert [block for block in blocks if re.search(r"\bgemini\s+auth\b", block)] == []
+GEMINI_DECISION = "docs/decisions/1412-gemini-harness.md"
+GEMINI_BOT_SKILL = "bots/gemini-bot/SKILL.md"
+GEMINI_ADAPTER = "skills/factory/harness/gemini.md"
+GEMINI_DOCS = (GEMINI_DECISION, "docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md", GEMINI_BOT_SKILL, GEMINI_ADAPTER)
+SHELL_FENCES = {"", "sh", "bash", "shell", "console"}
+
+
+def _doc(path: str) -> str:
+    return (pstack_pin.ROOT / path).read_text(encoding="utf-8")
+
+
+def _fenced_blocks(text: str) -> list[tuple[str, str]]:
+    return re.findall(r"^\s*```([\w-]*)[^\n]*\n(.*?)^\s*```", text, flags=re.MULTILINE | re.DOTALL)
+
+
+def _command_word(part: str) -> str:
+    part = re.sub(r"^\s*(?:\$\s*)?sudo\s.*?\s-\w*c\s+['\"]", "", part)
+    words = part.split()
+    while words:
+        if words[0] == "-u" and len(words) > 1:
+            words = words[2:]
+        elif words[0] in {"$", "env", "sudo", "-H"} or re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]):
+            words = words[1:]
+        else:
+            break
+    return words[0].strip("'\"") if words else ""
+
+
+def _gemini_commands(text: str) -> list[str]:
+    return [
+        line.strip()
+        for tag, block in _fenced_blocks(text)
+        if tag in SHELL_FENCES
+        for line in block.splitlines()
+        for part in re.split(r";|&&|\|\||\||`", line)
+        if _command_word(part) == "gemini"
+    ]
+
+
+@pytest.mark.parametrize("line, runs_gemini", [
+    ("NO_BROWSER=true gemini", True),
+    ("env -u X gemini -p hi", True),
+    ("sudo -u gemini-bot -H bash -lc 'gemini'", True),
+    ("orch status && gemini auth", True),
+    ("- gemini", False),
+    ("sudo -u gemini-bot -H bash -lc 'env -u GEMINI_CLI_HOME agy'", False),
+])
+def test_the_fenced_command_scanner_finds_gemini_run_as_a_command(line: str, runs_gemini: bool) -> None:
+    assert bool(_gemini_commands(f"```sh\n{line}\n```\n")) is runs_gemini
+    assert _gemini_commands(f"```yaml\n{line}\n```\n") == []
+
+
+@pytest.mark.parametrize("path", GEMINI_DOCS)
+def test_no_fenced_block_runs_gemini_as_a_command(path: str) -> None:
+    assert _gemini_commands(_doc(path)) == []
+
+
+@pytest.mark.parametrize("path", GEMINI_DOCS)
+def test_the_gemini_docs_name_the_agy_models_probe(path: str) -> None:
+    assert "`agy models`" in " ".join(_doc(path).split())
+
+
+@pytest.mark.parametrize("path", [GEMINI_DECISION, "docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md"])
+def test_the_gemini_sign_in_docs_give_the_login_command_verbatim(path: str) -> None:
+    command = account_doctor.login_command("gemini", None)
+    assert any(command in block for _, block in _fenced_blocks(_doc(path)))
+
+
+@pytest.mark.parametrize("path", [GEMINI_BOT_SKILL, GEMINI_ADAPTER])
+def test_the_gemini_bot_skill_and_adapter_describe_headless_agy_on_the_device_login(path: str) -> None:
+    text = " ".join(_doc(path).split())
+    for needed in ("agy -p", "--dangerously-skip-permissions", "--output-format stream-json", "`agy models`",
+                   "each device's `gemini-bot` login"):
+        assert needed in text
+    for stale in ("GEMINI_CLI_HOME", ".factory-accounts", "--yolo", "gemini -p"):
+        assert stale not in text
+
+
+def test_the_gemini_decision_and_sign_in_docs_name_plan_a_on_google_ai_ultra() -> None:
+    decision = _doc(GEMINI_DECISION)
+    assert "#1639" in decision
+    assert "Google AI Ultra" in decision
+    for path in ("docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md"):
+        assert "Gemini Code Assist" not in _doc(path)
 
 
 def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:
@@ -584,3 +661,50 @@ def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:
     assert "## Skills" in brief
     assert "`/home/gemini-bot/factory/skills/factory/harness/gemini.md`" in brief
     assert "inherit-parent" in brief
+
+
+def _runbook_gemini_step() -> str:
+    text = _doc("docs/RUNBOOK-HARDENING.md")
+    return text[text.index("2. **Gemini (`agy`):**"):text.index("3. **Additional Same-Harness Accounts")]
+
+
+def test_the_runbook_gemini_step_writes_a_machines_local_yml_that_loads(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    blocks = [block for tag, block in _fenced_blocks(_runbook_gemini_step()) if tag == "yaml"]
+    assert len(blocks) == 1
+    shutil.copy(ROOT / "machines.yml", tmp_path / "machines.yml")
+    (tmp_path / "machines.local.yml").write_text(blocks[0], encoding="utf-8")
+    config, findings = load_machines_yml(tmp_path / "machines.yml")
+    assert [f for f in findings if f.severity == "error"] == []
+    assert config is not None
+    assert "gemini" in config.device("pc").harnesses
+
+
+def _orch_job_run_commands() -> list[tuple[str, str]]:
+    paths = [*sorted(ROOT.glob("bots/*/SKILL.md")), *sorted(ROOT.glob("skills/factory/harness/*.md"))]
+    return [
+        (str(path.relative_to(ROOT)), span)
+        for path in paths
+        for span in re.findall(r"`(orch job run [^`]*)`", " ".join(path.read_text(encoding="utf-8").split()))
+        if "$ORCH_JOB_BRIEF" in span
+    ]
+
+
+def _shell_words(command: str) -> list[str]:
+    stubbed = re.sub(r"<[^>]*>", "X", command)
+    script = 'orch() { printf "%s\\0" "$@"; }; ' + stubbed
+    env = {key: value for key, value in os.environ.items() if key != "ORCH_JOB_BRIEF"}
+    out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True).stdout
+    return out.split("\0")[:-1]
+
+
+def test_the_shell_word_reader_sees_double_quotes_expand_the_brief_path() -> None:
+    assert not any("$ORCH_JOB_BRIEF" in word for word in _shell_words('orch job run b X -- agy -p "Read $ORCH_JOB_BRIEF"'))
+    assert "Read $ORCH_JOB_BRIEF" in _shell_words("orch job run b X -- agy -p 'Read $ORCH_JOB_BRIEF'")
+
+
+def test_every_shipped_orch_job_run_command_keeps_the_brief_path_for_orch_to_set() -> None:
+    commands = _orch_job_run_commands()
+    assert GEMINI_BOT_SKILL in {path for path, _ in commands}
+    for path, command in commands:
+        assert any("$ORCH_JOB_BRIEF" in word for word in _shell_words(command)), (path, command)

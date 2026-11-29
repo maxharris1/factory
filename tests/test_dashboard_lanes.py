@@ -65,8 +65,8 @@ def _intake_item(issue: int, state: str, **extra) -> dict:
 
 DAY = 86400
 INTAKE_ITEMS = [
-    _intake_item(1, "done", pr="101", fed_age_seconds=600, tier=1),
-    _intake_item(2, "waiting-blocked", reason="waiting on #1"),
+    _intake_item(1, "done", pr="101", fed_age_seconds=600, tier=1, title="Funnel row"),
+    _intake_item(2, "waiting-blocked", reason="waiting on #1", title="Header line"),
     _intake_item(3, "error"),
     _intake_item(4, "waiting-capacity"),
     _intake_item(5, "waiting-blocked", reason="waiting on #2"),
@@ -94,6 +94,81 @@ def _tiles(tmp_path: Path) -> dict:
     snapshot["feeder"] = {"eligible": 11, "fed": 3, "waiting_capacity": 2, "waiting_blocked": 3,
                           "items": copy.deepcopy(INTAKE_ITEMS)}
     return snapshot
+
+
+NEXT_ITEMS = [_intake_item(21, "waiting-capacity", tier=2, own_tier=2, title="Next row")] + [
+    _intake_item(issue, "waiting-capacity") for issue in range(22, 27)]
+FED_AGES = {31: 900, 32: 300, 33: 1500, 34: 300, 36: 2400, 37: 1200, 38: 3000, 39: 1800}
+FED_ITEMS = [_intake_item(35, "done", pr="135", fed_age_seconds=60, tier=1, own_tier=1, title="Fed row")] + [
+    _intake_item(issue, "fed", fed_age_seconds=age) for issue, age in FED_AGES.items()]
+
+
+def _six_and_nine(tmp_path: Path) -> dict:
+    snapshot = _tiles(tmp_path)
+    kept = [x for x in INTAKE_ITEMS if x["state"] in ("waiting-blocked", "error", "refused-intake")]
+    snapshot["feeder"].update(waiting_capacity=6, items=copy.deepcopy(
+        FED_ITEMS[1:5] + NEXT_ITEMS[:3] + kept + FED_ITEMS[:1] + FED_ITEMS[5:] + NEXT_ITEMS[3:]))
+    return snapshot
+
+
+def _blocked_item(issue: int, *refs: str, **extra) -> dict:
+    entries = [{"kind": "file", "ref": ref[5:], "path": "lib/x.py"} if ref.startswith("file:")
+               else {"kind": "ticket", "ref": ref, "path": None} for ref in refs]
+    return _intake_item(issue, "waiting-blocked", blocked_by=entries, **extra)
+
+
+BLOCKER_ITEMS = [
+    *(_blocked_item(issue, "o/factory#50", reason="waiting on #50") for issue in range(101, 109)),
+    _blocked_item(109, "o/factory#51", title="Blocker row", reason="waiting on #51"),
+    _blocked_item(110, "o/factory#52", "o/factory#51", title="Two blockers"),
+    _blocked_item(111, "file:o/factory#52", reason="waiting on file lib/x.py held by #52"),
+    _blocked_item(112),
+    _blocked_item(113, "o/factory#53"),
+    _blocked_item(114, "AUT-7"),
+    _blocked_item(115, "o/factory#51", "file:o/factory#51"),
+    _blocked_item(116, "o/factory#52", "o/factory#55"),
+    _blocked_item(117),
+    _blocked_item(118, "o/factory#54"),
+]
+
+
+def _blockers(tmp_path: Path, items: list[dict] = BLOCKER_ITEMS) -> dict:
+    snapshot = _tiles(tmp_path)
+    kept = [x for x in INTAKE_ITEMS if x["state"] != "waiting-blocked"]
+    snapshot["feeder"].update(waiting_blocked=len(items), items=copy.deepcopy(kept + items))
+    return snapshot
+
+
+COLUMNS = ["Next in line", "Waiting on a blocker or files", "Fed today"]
+EMPTY = ["no ticket is waiting for capacity", "no ticket is waiting on a blocker or files", "no ticket was fed today"]
+
+
+def _assert_columns(intake: str, rows: list[list[str]], more: list[str | None]) -> None:
+    assert "<details" not in intake and "fed-more" not in intake and "<button" not in intake, intake
+    assert intake.count("<a ") == 1, intake
+    assert intake.count('<div class="icols">') == 1, intake
+    cols = intake[intake.index('<div class="icols">') :]
+    assert intake.index('<div class="intake">') < intake.index('<div class="icols">')
+    if "itrouble" in intake:
+        assert intake.index('<ul class="itrouble">') < intake.index('<div class="icols">')
+    parts = cols.split('<div class="icol">')[1:]
+    assert len(parts) == 3, cols
+    for part, label, issues, last, empty in zip(parts, COLUMNS, rows, more, EMPTY):
+        assert part.startswith(f'<div class="igroup">{label}</div>'), part
+        ticket = r'<span class="chip muted"[^>]*>factory#(\d+)</span>' if label == COLUMNS[1] else (
+            r'<span class="ticket">factory#(\d+)</span>')
+        assert re.findall(ticket, part) == issues, (label, part)
+        if not issues:
+            assert f'<div class="igroup">{label}</div><p class="empty">{empty}</p></div>' in part, part
+            continue
+        if label == COLUMNS[1]:
+            assert "<li>" not in part and "feed" not in part, part
+            assert part.endswith(f'<p class="more">{last}</p></div>' if last else "</div></div></div>"), part
+            assert last or 'class="more"' not in part, part
+            continue
+        assert part.count("<li>") == len(issues) and part.count('<ul class="feed">') == 1, part
+        tail = part[part.index("</ul>") + len("</ul>") :]
+        assert tail.startswith(f'<p class="more">{last}</p></div>' if last else "</div>"), (label, tail)
 
 
 def _job_tile(html: str, job: str) -> str:
@@ -497,8 +572,8 @@ def _quiet_webhook(tmp_path: Path) -> dict:
 
 
 def _assert_quiet_once(intake: str) -> None:
-    hook = re.search(r'<div class="irow" id="linear-webhook">.*?</div>', intake, re.S).group(0)
-    assert hook.count(QUIET) == 1 and "note:" not in hook and f'<p class="muted">{QUIET}</p>' in hook
+    assert intake.count(QUIET) == 1 and "note:" not in intake
+    assert f'<div class="intake"><p class="muted">{QUIET}</p>' in intake
 
 
 def test_the_webhook_quiet_line_has_no_note_prefix(tmp_path: Path) -> None:
@@ -535,17 +610,19 @@ def _ticket_span(issue: int) -> str:
 
 def _assert_intake_order(intake: str) -> None:
     head, body = intake.split("</h2>", 1)
-    assert '<span class="count">5 waiting · 2 fed today</span>' in head
+    assert 'id="linear-webhook"' in head and "waiting" not in head
     t = _ticket_span
-    marks = ['id="linear-webhook"', 'id="feeder"', t(3), t(6), "5 waiting", t(2), t(4), t(5),
-             "<details><summary>2 more</summary>", t(8), t(9), "<details><summary>2 fed today</summary>", t(1), t(10)]
+    chips = [f'<span class="chip muted" title="{hover}">factory#{issue}</span>'
+             for issue, hover in ((2, "Header line · waiting on #1"), (5, "waiting on #2"), (8, "waiting on #5"))]
+    marks = ['id="feeder"', t(3), t(6), '<div class="icols">', '<div class="igroup">Next in line</div>', t(4), t(9),
+             '<div class="igroup">Waiting on a blocker or files</div>', *chips,
+             '<div class="igroup">Fed today</div>', t(1), t(10)]
     at = [body.index(mark) for mark in marks]
     assert at == sorted(at), [marks[i] for i, _ in sorted(enumerate(at), key=lambda x: x[1])]
     assert t(7) not in intake and t(11) not in intake
-    assert intake.count("<details>") == 2 and "<details open" not in intake
-    assert '<span class="what bad">feed error, retrying</span>' in intake
-    assert '<span class="what bad">no acceptance criteria</span>' in intake
-    fed = intake[intake.index("2 fed today") :]
+    assert "<details" not in intake
+    assert "what bad" not in intake
+    fed = intake[intake.index('<div class="igroup">Fed today</div>') :]
     assert "<span>→ PR #101</span>" in fed and "PR #107" not in intake
     assert fed.count('<span class="when">fed ') == 2
 
@@ -553,7 +630,7 @@ def _assert_intake_order(intake: str) -> None:
 def test_intake_order_server(tmp_path: Path) -> None:
     _assert_intake_order(_section(_no_script(render_pages(_tiles(tmp_path))["index.html"]), "intake"))
     assert [[x["issue"] for x in group] for group in intake_groups(INTAKE_ITEMS)] == [
-        ["3", "6"], ["2", "4", "5", "8", "9"], ["1", "10"]]
+        ["3", "6"], ["4", "9"], ["2", "5", "8"], ["1", "10"]]
 
 
 @needs_node
@@ -601,10 +678,29 @@ def _shape(markup: str) -> list[str]:
     ]
 
 
-@needs_node
-@pytest.mark.parametrize("panel", ["lanes", "just-happened", "intake"])
-def test_server_render_equals_script_render(tmp_path: Path, panel: str) -> None:
+def _webhook_only(tmp_path: Path) -> dict:
     snapshot = _tiles(tmp_path)
+    snapshot["feeder"] = None
+    snapshot["poller"]["linear_webhook"].update(warning="no webhook for 2h", note=QUIET)
+    return snapshot
+
+
+def _feeder_only(tmp_path: Path) -> dict:
+    snapshot = _tiles(tmp_path)
+    del snapshot["poller"]["linear_webhook"]
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("panel", "build"),
+    [("lanes", _tiles), ("just-happened", _tiles), ("intake", _blockers), ("intake", _tiles),
+     ("intake", _webhook_only), ("intake", _feeder_only), ("intake", _six_and_nine)],
+    ids=["lanes", "just-happened", "intake", "intake-tiles", "intake-webhook-only", "intake-feeder-only",
+         "intake-six-and-nine"],
+)
+def test_server_render_equals_script_render(tmp_path: Path, panel: str, build) -> None:
+    snapshot = build(tmp_path)
     server = _section(_no_script(render_pages(snapshot)["index.html"]), panel)
     inner = server[server.index(">") + 1 : server.rindex("<")]
     out = _run_page(tmp_path, snapshot, "main", BAR + ["hud", panel])
@@ -829,6 +925,7 @@ def test_fifteen_slots_fit_above_the_fold_at_1440x900(tmp_path: Path, browser: B
       }).map(function (line) { return line.closest('a.tile').getAttribute('href') + ' ' + line.className; })""")
     assert not wrapped, f"the fold holds only for one-row tiles, and these wrap: {wrapped}"
     assert browser.eval("innerHeight") == FOLD
+    browser.eval("document.getElementById('lanes').scrollIntoView()")
     visible = browser.eval("""(function () {
       var floor = document.getElementById('statusline').getBoundingClientRect().top;
       return [].map.call(document.querySelectorAll('#lanes .tile'), function (tile) {
@@ -841,6 +938,7 @@ def test_fifteen_slots_fit_above_the_fold_at_1440x900(tmp_path: Path, browser: B
     hidden = [t for t in visible if t["bottom"] > t["floor"] or not t["own"]]
     assert not hidden, f"slots under the status line or off screen at 1440x{FOLD}: {hidden}"
     browser.open(_page_with_status_stub(board, "index.html"), 1440)
+    browser.eval("document.getElementById('lanes').scrollIntoView()")
     clipped = browser.eval("""[].filter.call(document.querySelectorAll('#lanes .tile-l3 .action, #lanes .tile-l3 .t'),
       function (e) { return e.scrollWidth > e.clientWidth; }).map(function (e) { return e.textContent; })""")
     assert not clipped, f"line 3 cuts the job's action or elapsed time: {clipped}"
@@ -858,6 +956,28 @@ def test_fifteen_slots_fit_above_the_fold_at_1440x900(tmp_path: Path, browser: B
     assert not broken, f"round pips and their n/m label must both show on one row: {broken}"
 
 
+@needs_chrome
+@pytest.mark.parametrize("width", [1440, 900, 600])
+def test_needs_max_and_intake_are_full_width_rows(tmp_path: Path, browser: Browser, width: int) -> None:
+    browser.open(_page_with_status_stub(_tiles(tmp_path), "index.html"), width)
+    box = browser.eval("""(function () {
+      var hud = document.getElementById('hud'), style = getComputedStyle(hud), b = hud.getBoundingClientRect();
+      var out = {left: b.left + parseFloat(style.paddingLeft), right: b.right - parseFloat(style.paddingRight),
+                 scroll: document.documentElement.scrollWidth, viewport: innerWidth};
+      ['needs-max', 'intake', 'lanes', 'just-happened'].forEach(function (id) {
+        var r = document.getElementById(id).getBoundingClientRect();
+        out[id] = {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
+      });
+      return out;
+    })()""")
+    for ident in ("needs-max", "intake", "just-happened"):
+        assert abs(box[ident]["left"] - box["left"]) <= 0.5, (ident, box)
+        assert abs(box[ident]["right"] - box["right"]) <= 0.5, (ident, box)
+    assert box["needs-max"]["bottom"] <= box["intake"]["top"], box
+    assert box["intake"]["bottom"] <= box["lanes"]["top"], box
+    assert box["scroll"] <= box["viewport"], box
+
+
 def _long_intake_reasons(tmp_path: Path) -> dict:
     from lib.feeder_gates import Holds, github_ref, parse_gate_lines
 
@@ -873,33 +993,64 @@ def _long_intake_reasons(tmp_path: Path) -> dict:
     return snapshot
 
 
+def _open_rendered(browser: Browser, snapshot: dict, render: str, width: int) -> None:
+    if render == "script":
+        browser.open(_page_with_status_stub(snapshot, "index.html"), width)
+        return
+    from lib.dashboard_page import app_css
+    page = Path(browser.tmp.name) / "page.html"
+    page.write_text(
+        _no_script(render_pages(snapshot)["index.html"]).replace(
+            '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
+        ),
+        encoding="utf-8",
+    )
+    browser.call("Emulation.setDeviceMetricsOverride", width=width, height=FOLD, deviceScaleFactor=1, mobile=False)
+    browser.call("Page.navigate", url=page.as_uri())
+    browser.eval("""new Promise(function (done) { (function wait() {
+      if (document.readyState === 'complete' && document.getElementById('intake')) done(true);
+      else setTimeout(wait, 50); })(); })""")
+
+
 @needs_chrome
 @pytest.mark.parametrize("render", ["script", "server"])
 def test_long_intake_reasons_wrap_on_a_phone(tmp_path: Path, browser: Browser, render: str) -> None:
-    snapshot = _long_intake_reasons(tmp_path)
-    if render == "script":
-        browser.open(_page_with_status_stub(snapshot, "index.html"), 375)
-    else:
-        from lib.dashboard_page import app_css
-        page = Path(browser.tmp.name) / "page.html"
-        page.write_text(
-            _no_script(render_pages(snapshot)["index.html"]).replace(
-                '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
-            ),
-            encoding="utf-8",
-        )
-        browser.call("Emulation.setDeviceMetricsOverride", width=375, height=FOLD, deviceScaleFactor=1, mobile=False)
-        browser.call("Page.navigate", url=page.as_uri())
-        browser.eval("""new Promise(function (done) { (function wait() {
-          if (document.readyState === 'complete' && document.getElementById('intake')) done(true);
-          else setTimeout(wait, 50); })(); })""")
-    browser.eval("[].forEach.call(document.querySelectorAll('#intake details'), function (d) { d.open = true; })")
+    _open_rendered(browser, _long_intake_reasons(tmp_path), render, 375)
     shown = browser.eval("""[].filter.call(document.querySelectorAll('#intake .what'),
       function (e) { return e.textContent.indexOf('test_factory_dashboard') >= 0 && e.getClientRects().length; }).length""")
-    assert shown == 5, f"expected the long reason on five visible Intake rows, saw {shown}"
+    assert shown == 4, f"expected the long reason on four visible Intake rows, saw {shown}"
+    lines = browser.eval("""[].map.call(document.querySelectorAll('#intake .icol .what'), function (e) {
+      return Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)); })""")
+    assert any(n > 1 for n in lines), f"no long reason in a column wraps at 375px: {lines}"
     width = browser.eval("document.documentElement.scrollWidth")
     assert width <= 375, f"phone page scrolls sideways: scrollWidth={width}"
 
+
+
+@needs_chrome
+@pytest.mark.parametrize("render", ["script", "server"])
+@pytest.mark.parametrize("width", [375, 560, 700])
+@pytest.mark.parametrize("webhook", [
+    {"last_event": "Issue"},
+    {"last_received_age_seconds": None, "listener_age_seconds": None},
+    {"last_event": "x" * 64},
+])
+def test_the_intake_heading_wraps_the_webhook_line_under_its_title(
+    tmp_path: Path, browser: Browser, render: str, width: int, webhook: dict
+) -> None:
+    snapshot = _tiles(tmp_path)
+    snapshot["poller"]["linear_webhook"].update(webhook)
+    _open_rendered(browser, snapshot, render, width)
+    heading = browser.eval("""(function () {
+      var title = document.querySelector('#intake h2 > span:first-child');
+      return {text: title.textContent, height: title.getBoundingClientRect().height,
+              lineHeight: parseFloat(getComputedStyle(title).lineHeight),
+              count: document.getElementById('linear-webhook').textContent,
+              scroll: document.documentElement.scrollWidth};
+    })()""")
+    assert heading["text"] == "Intake" and heading["count"].startswith("Linear webhook"), heading
+    assert heading["height"] <= heading["lineHeight"] + 1, f"the Intake title splits across lines at {width}px: {heading}"
+    assert heading["scroll"] <= width, f"the page scrolls sideways at {width}px: {heading}"
 
 def write_screenshots(out: Path) -> list[Path]:
     html = _page_with_status_stub(_held_for_ci(fifteen_slot_snapshot(Path(tempfile.mkdtemp()))), "index.html")

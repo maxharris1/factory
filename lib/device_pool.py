@@ -90,7 +90,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 
-from lib import account_doctor, device_sync, lane_limit, live_settings, usage_readings
+from lib import account_doctor, device_sync, epoch, lane_limit, live_settings, usage_readings
 from lib.device_sync import NOTHING_BLOCKED, Blocked
 from lib.machines_yml import (
     Device,
@@ -293,7 +293,7 @@ def running_pairs(connection: sqlite3.Connection, config: MachinesConfig | None)
             device = None if config is None else config.device(str(device_name))
             account = None if device is None else device.account_for(str(harness))
         if account is not None:
-            pairs.append(RunningPair(str(job_id), str(account), str(device_name), float(placed_at)))
+            pairs.append(RunningPair(str(job_id), str(account), str(device_name), epoch.read(placed_at)))
     return pairs
 
 
@@ -344,17 +344,19 @@ def account_loads(
     last_placed_at: dict[str, tuple[float, int]] = {}
     if _has_table(connection, PLACEMENTS_TABLE):
         cutoff = now - BALANCE_WINDOW_SECONDS
+        epoch.register(connection)
+        placed_at = epoch.sql("placed_at")
         for acct, count, newest_at, max_rowid in connection.execute(
             f"""
-            SELECT account, COUNT(*), MAX(placed_at), MAX(rowid)
+            SELECT account, COUNT(*), MAX({placed_at}), MAX(rowid)
             FROM {PLACEMENTS_TABLE}
-            WHERE placed_at >= ?
+            WHERE {placed_at} >= ?
             GROUP BY account
             """,
             (cutoff,),
         ):
             recent_placements[str(acct)] = int(count)
-            last_placed_at[str(acct)] = (float(newest_at), int(max_rowid))
+            last_placed_at[str(acct)] = (newest_at, int(max_rowid))
     return AccountLoads(
         running,
         frozenset(held),
@@ -672,19 +674,19 @@ class DevicePool:
             if choose_pair(config, harness, used, blocked, loads) is None:
                 connection.commit()
                 return None
-            for row in claim_order(
+            for candidate in claim_order(
                 connection, harness, now=now, serving=config.serving(harness)
             ):
-                if str(row["id"]) in excluded:
+                if candidate.id in excluded:
                     continue
-                allowed = pins.get(str(row["repo"]).lower())
+                allowed = pins.get(candidate.repo.lower())
                 pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed)
                 if pair is not None:
                     break
             else:
                 connection.commit()
                 return None
-            dropped = _lost_on(connection, str(row["id"]))
+            dropped = _lost_on(connection, candidate.id)
             if dropped == pair[1].name:
                 pair = choose_pair(
                     config, harness, used, blocked, loads, avoid={dropped}, allowed=allowed
@@ -697,10 +699,10 @@ class DevicePool:
                 SET state = 'running', last_activity_at = ?, claim_token_hash = ?
                 WHERE id = ? AND state = 'queued'
                 """,
-                (now, token_hash, row["id"]),
+                (now, token_hash, candidate.id),
             ).rowcount
             if changed != 1:
-                raise QueueError(f"job {row['id']} changed during claim")
+                raise QueueError(f"job {candidate.id} changed during claim")
             os_user = device.harnesses[harness]
             claimer_pid, claimer_start = autostart if autostart is not None else (None, None)
             connection.execute(
@@ -711,7 +713,7 @@ class DevicePool:
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (row["id"], device.name, harness, os_user, now, claimer_pid, claimer_start, account),
+                (candidate.id, device.name, harness, os_user, now, claimer_pid, claimer_start, account),
             )
             connection.execute(
                 f"""
@@ -720,7 +722,7 @@ class DevicePool:
                 )
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (row["id"], account, harness, device.name, now),
+                (candidate.id, account, harness, device.name, now),
             )
             connection.execute(
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
@@ -728,13 +730,13 @@ class DevicePool:
             )
             updated = connection.execute(
                 "SELECT * FROM jobs WHERE id = ?",
-                (row["id"],),
+                (candidate.id,),
             ).fetchone()
             assert updated is not None
             job = _job(updated, connection)
             connection.commit()
         return job, Placement(
-            job_id=str(row["id"]),
+            job_id=candidate.id,
             device=device.name,
             harness=harness,
             os_user=os_user,

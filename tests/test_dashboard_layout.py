@@ -29,6 +29,8 @@ import pytest
 import lib.dashboard as dashboard
 import lib.dashboard_flow as flow
 from lib.dashboard import collect_snapshot, render_pages, tickets_json, write_snapshot, write_snapshot_pages
+from lib.dashboard_pages import cockpit, common, lanes, shell
+from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.test_dashboard import (
@@ -45,9 +47,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "model" / "chart.mmd"
 MINI = ROOT / "tests" / "fixtures" / "statechart" / "mini.mmd"
 NAV = (  # nav order (#78, #92, #777)
-    "index.html", "job.html", "activity.html", "efficiency.html", "evals.html", "health.html", "settings.html",
+    "index.html", "job.html", "activity.html", "efficiency.html", "health.html",
 )
-PAGES = (*NAV, "ticket.html")
+PAGES = (*NAV, "evals.html", "settings.html", "ticket.html")
 
 
 def _slots_table(connection: sqlite3.Connection) -> None:
@@ -195,9 +197,9 @@ def test_static_server_serves_every_page() -> None:
 # --- main page --------------------------------------------------------------------------
 
 
-def test_main_page_has_status_lanes_just_happened_and_intake(tmp_path: Path) -> None:
+def test_main_page_has_needs_max_and_intake_then_lanes_then_just_happened(tmp_path: Path) -> None:
     html = _pages(tmp_path)["index.html"]
-    for panel in ("lanes", "queue", "just-happened", "intake"):
+    for panel in ("needs-max", "lanes", "queue", "just-happened", "intake"):
         assert f'id="{panel}"' in html, panel
     # Moved to the Activity and Efficiency pages.
     for panel in ("health", "handoffs", "verdicts", "tickets", "log", "savings"):
@@ -205,10 +207,43 @@ def test_main_page_has_status_lanes_just_happened_and_intake(tmp_path: Path) -> 
     for words in ("Poll and Linear budget", "Recent handoffs", "Recent verdicts",
                   "Handoff savings", "poller.log", "scripted share"):
         assert words.lower() not in _text(_no_script(html)).lower(), words
-    assert html.index('id="lanes"') < html.index('id="queue"')
-    assert html.index('id="queue"') < html.index('data-device="box"') < html.index('id="just-happened"')
-    assert html.index('id="just-happened"') < html.index('id="intake"')
-    assert 'id="queue" data-device="queue"' in _section(html, "lanes")
+    hud = _section(html, "hud")
+    heading_end = hud.index("</h1>") + len("</h1>")
+    assert hud[hud.index(">") + 1 :].startswith('<h1 class="vh"'), hud[:200]
+    assert hud[heading_end:].startswith('<section class="panel" id="counts"'), hud[heading_end : heading_end + 200]
+    order = ['id="counts"', 'id="needs-max"', 'id="intake"', 'id="lanes"', 'id="queue"', 'data-device="box"',
+             'id="just-happened"']
+    positions = [html.index(needle) for needle in order]
+    assert positions == sorted(positions), dict(zip(order, positions))
+    assert "lanes-first" not in html
+    rest, children = hud[heading_end : -len("</main>")], []
+    while rest:
+        child = re.match(r'<section class="panel" id="([^"]+)"', rest)
+        assert child, rest[:200]
+        children.append(child.group(1))
+        rest = rest[len(_section(rest, child.group(1))) :]
+    assert children == ["counts", "needs-max", "intake", "lanes", "just-happened"]
+    lane_panel = _section(html, "lanes")
+    assert 'id="queue" data-device="queue"' in lane_panel
+    assert re.findall(r'class="lane[^"]*" (?:id="[^"]*" )?data-device="([^"]+)"', lane_panel)[-1] == "ci"
+
+
+def test_main_page_panels_are_five_full_width_rows() -> None:
+    assert "lanes-first" not in lanes.CSS
+    assert "#hud #lanes,#needs-max,#intake,#just-happened{grid-column:1/-1}" in lanes.CSS
+    assert ".pair" not in lanes.CSS
+    assert shell._PANELS["index.html"] == (_counts, cockpit._needs_max, lanes._intake, lanes._lanes,
+                                           lanes._just_happened)
+
+
+def test_script_renderer_order_matches_the_server_page(tmp_path: Path) -> None:
+    mounts = {"renderCounts": "counts", "renderNeedsMax": "needs-max", "renderIntake": "intake",
+              "renderLanes": "lanes", "renderJustHappened": "just-happened"}
+    listed = re.search(r"\bmain: \[([^\]]*)\]", common.SCRIPT_TAIL)
+    assert listed, "PAGES.main"
+    script_order = [mounts[name.strip()] for name in listed.group(1).split(",")]
+    html = _pages(tmp_path)["index.html"]
+    assert script_order == sorted(mounts.values(), key=lambda ident: html.index(f'id="{ident}"'))
 
 
 def test_main_page_slot_shows_ticket_bot_step_round_and_elapsed(tmp_path: Path) -> None:
@@ -381,6 +416,49 @@ def test_efficiency_page_has_savings_and_a_one_line_definition(tmp_path: Path) -
         assert f'id="{panel}"' not in html, panel
 
 
+def _main_children(html: str) -> list:
+    children: list = []
+    depth = 0
+    for tag in re.finditer(r"<(/?)(section|div|article|aside)\b([^>]*)>", _section(_no_script(html), "hud")):
+        if tag.group(1):
+            depth -= 1
+            continue
+        depth += 1
+        ident = re.search(r'\bid="([^"]+)"', tag.group(3))
+        row = re.search(r'\bclass="((?:ef|sys)-row)"', tag.group(3))
+        if depth == 1:
+            children.append((row.group(1), []) if row else ident.group(1))
+        elif depth == 2 and ident and isinstance(children[-1], tuple):
+            children[-1][1].append(ident.group(1))
+    return children
+
+
+def test_system_page_draws_devices_accounts_and_routing_after_the_log(tmp_path: Path) -> None:
+    html = _pages(tmp_path)["health.html"]
+    assert _main_children(html) == [
+        "broken", "components", "versions", ("sys-row", ["health", "log"]), "settings",
+        "accounts", "routing", "routing-editor", "rules", "waiters",
+    ]
+    ids = re.findall(r'\bid="([^"]+)"', _no_script(html))
+    assert len(ids) == len(set(ids)), sorted(i for i in ids if ids.count(i) > 1)
+
+
+def test_efficiency_page_puts_headroom_first_then_balance_then_evals_beside_cost(tmp_path: Path) -> None:
+    pages = _pages(tmp_path)
+    page = _no_script(pages["efficiency.html"])
+    hud = _section(page, "hud")
+    evals = _section(page, "evals")
+    assert evals == _section(pages["evals.html"], "evals")
+    wrapper = '<div style="display:grid;flex:3 1 560px;min-width:0">'
+    top = f'<div class="ef-row">{wrapper}{evals}</div>{_section(page, "tokens")}</div>'
+    assert top in hud
+    assert re.findall(r"<[^>]*\bstyle=[^>]*>", top) == [wrapper]
+    assert _main_children(page) == [
+        ("ef-row", ["headroom"]), ("ef-row", ["balance"]), ("ef-row", ["tokens"]),
+        ("ef-row", ["rounds", "savings"]), "jobs-lifetime",
+    ]
+
+
 # --- the statechart and the job path ------------------------------------------------------
 
 
@@ -551,7 +629,8 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
         "unknown")
 
     def ran(job: str, action: str, recipient: str, number: str = "unknown") -> list[dict]:
-        return [{"job": job, "action": action, "recipient": recipient, "exposure": {**unknown, "round": number}}]
+        return [{"job": job, "action": action, "recipient": recipient, "exposure": {**unknown, "round": number},
+                 "suite_wait_seconds": None}]
     assert job["flow"] == {
         "state": "review",
         "path": ["intake", "building", "review", "fixing", "review"],
@@ -704,6 +783,8 @@ class Node {
         if (on) self.classList.add(c); else self.classList.remove(c); return on; },
       contains: (c) => self.className.split(' ').includes(c)}; }
   appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
+  insertBefore(child, ref) { if (child.parentNode) child.parentNode.removeChild(child);
+    this.children.splice(this.children.indexOf(ref), 0, child); child.parentNode = this; return child; }
   removeChild(child) { this.children = this.children.filter(c => c !== child); child.parentNode = null; return child; }
   replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });
     this.children = kids; kids.forEach(c => { c.parentNode = this; }); this._text = ''; }
@@ -916,8 +997,13 @@ def attention_count(out: dict) -> str:
 @needs_node
 def test_script_renders_the_main_page_live(tmp_path: Path) -> None:
     snapshot = _held_more_than_running(tmp_path)
-    out = _run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes", "just-happened", "intake"])
+    panels = ["needs-max", "intake", "lanes", "just-happened"]
+    out = _run_page(tmp_path, snapshot, "main", BAR + ["hud"] + panels, actions=[["record", "after"]])
     assert "LIVE" in out["text"]["link-text"]
+    for panel in panels:
+        assert out["dump"][panel].count("\n h2") == 1, (panel, out["dump"][panel])
+    kids = out["steps"][0]["kids"]
+    assert [kids.index(panel) for panel in panels] == sorted(kids.index(panel) for panel in panels), kids
     assert attention_count(out) == "3"
     lanes = out["dump"]["lanes"]
     assert f"a.tile.codex[href={ticket_page_href(_job_row(snapshot, 'r-codex-'))}]" in lanes
@@ -962,7 +1048,7 @@ def test_script_shows_the_selected_jobs_path(tmp_path: Path) -> None:
     assert "cleffy#40" in page["text"]["ticketview"]
     assert "round 2 of 3" in page["text"]["ticketview"]
     assert "33m 2" in page["text"]["ticketview"]  # time in state, ticking from 33m 20s
-    runlog = view[view.index("ol.runlog"):view.index("ol.journey")]
+    runlog = view[view.index("ol.runlog"):view.index("section.jd-panel.jd-exp")]
     assert re.findall(r"button[.a-z]*\[data-state=([^\]]+)\]", runlog) == [
         "intake", "building", "review", "fixing", "review"]
     assert re.findall(r"button\.visit\.now\[data-state=([^\]]+)\]", runlog) == ["review"]

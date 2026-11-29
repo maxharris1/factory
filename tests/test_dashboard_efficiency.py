@@ -14,12 +14,13 @@ from lib.dashboard_pages import efficiency
 from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_ticket, make_db, seeded
-from tests.test_dashboard_accounts import CURSOR_REASON, cursor_snapshot
+from tests.test_dashboard_accounts import CURSOR_REASON, CURSOR_RESET, cursor_snapshot, recorded_cursor_snapshot
 from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_layout import _run_page, _section, _text, needs_node
 from tests.test_dashboard_telemetry import add_telemetry
 
-PANELS = ["headroom", "tokens", "rounds", "savings", "routing", "balance", "jobs-lifetime"]
+PANELS = ["headroom", "balance", "tokens", "rounds", "savings", "jobs-lifetime"]
+ORDER = ["headroom", "balance", "evals", "tokens", "rounds", "savings", "jobs-lifetime"]
 
 
 MACHINES = (
@@ -685,15 +686,15 @@ WIDE = tuple(
 )
 
 
-def _load(browser: Browser, snapshot: dict, width: int, script: bool) -> None:
+def _load(browser: Browser, snapshot: dict, width: int, script: bool, page: str = "efficiency.html") -> None:
     browser.call("Emulation.setScriptExecutionDisabled", value=not script)
     if script:
-        browser.open(_page_with_status_stub(snapshot, "efficiency.html"), width)
+        browser.open(_page_with_status_stub(snapshot, page), width)
         return
     from lib.dashboard_page import app_css
     bare = Path(browser.tmp.name) / f"bare-{width}.html"
     bare.write_text(
-        _page(snapshot).replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1),
+        render_pages(snapshot)[page].replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1),
         encoding="utf-8",
     )
     browser.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=False)
@@ -739,10 +740,33 @@ def test_efficiency_has_no_page_scroll_at_375_in_a_browser(tmp_path: Path) -> No
                 "[].map.call(document.querySelectorAll('main .panel'), function (n) {"
                 " return [n.id, n.getBoundingClientRect().left]; })"
             )
-            assert [ident for ident, _ in lefts] == PANELS, script
+            assert [ident for ident, _ in lefts] == ORDER, script
             assert len({left for _, left in lefts}) == 1, (script, lefts)
             assert browser.eval(HEADROOM_VIEWS) == {
                 "table": "none", "blocks": [True, True], "notes": ["none", "block"]}, script
+    finally:
+        browser.close()
+
+
+TOP_ROW = """(function () {
+  var evals = document.getElementById('evals').getBoundingClientRect();
+  var cost = document.getElementById('tokens').getBoundingClientRect();
+  return {tops: [evals.top, cost.top], widths: [evals.width, cost.width], heights: [evals.height, cost.height]};
+})()"""
+
+
+@needs_chrome
+def test_evals_sits_beside_cost_at_three_fifths_of_the_top_row_in_a_browser(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path, telemetry=WIDE)
+    browser = Browser()
+    try:
+        for script in (False, True):
+            _load(browser, snapshot, 1440, script)
+            row = browser.eval(TOP_ROW)
+            share = row["widths"][0] / sum(row["widths"])
+            assert row["tops"][0] == row["tops"][1], (script, row)
+            assert 0.57 <= share <= 0.63, (script, f"evals share {share:.1%}", row)
+            assert row["heights"][0] == row["heights"][1], (script, row)
     finally:
         browser.close()
 
@@ -916,9 +940,10 @@ def test_efficiency_rows_at_1440_in_a_browser(tmp_path: Path) -> None:
         for script in (False, True):
             _load(browser, snapshot, 1440, script)
             top = browser.eval(TOPS)
-            assert top["headroom"] == top["tokens"], (script, top)
-            assert top["rounds"] == top["savings"] > top["headroom"], (script, top)
-            assert top["jobs-lifetime"] > top["rounds"], (script, top)
+            assert top["evals"] == top["tokens"] > top["balance"] > top["headroom"], (script, top)
+            assert top["jobs-lifetime"] > top["rounds"] == top["savings"] > top["tokens"], (script, top)
+            browser.eval("location.hash = '#headroom'")
+            assert browser.eval("document.querySelector(':target').id") == "headroom", script
             assert browser.eval(HEADROOM_VIEWS) == {
                 "table": "block", "blocks": [False, False], "notes": ["block", "none"]}, script
     finally:
@@ -932,11 +957,12 @@ def test_efficiency_parts_carry_no_motion_of_their_own() -> None:
 
 def test_panels_are_in_the_artboard_order(tmp_path: Path) -> None:
     page = _page(_snapshot(tmp_path))
-    found = [page.index(f'id="{ident}"') for ident in PANELS]
+    found = [page.index(f'id="{ident}"') for ident in ORDER]
     assert found == sorted(found)
-    rows = re.findall(r'<div class="ef-row">(.*?</section>)</div>', _section(page, "hud"))
+    rows = re.findall(r'<div class="ef-row">((?:<div style="[^"]*">.*?</section></div>)?.*?</section>)</div>',
+                      _section(page, "hud"))
     assert [re.findall(r'<section class="[^"]*" id="([^"]+)"', row) for row in rows] == [
-        ["headroom", "tokens"], ["rounds", "savings"], ["routing", "balance"],
+        ["headroom"], ["balance"], ["evals", "tokens"], ["rounds", "savings"],
     ]
 
 
@@ -1014,3 +1040,34 @@ def test_two_claude_accounts_on_shared_devices_render_one_row_each(tmp_path: Pat
         "2 running · no max · box unchecked, pc unchecked · running on box, pc")
     assert blocks[1].startswith(SHARED_B) and blocks[1].endswith(
         "1 running · max 2 · box ok, pc signed-out · running on box")
+
+
+def test_a_recorded_cursor_reading_makes_the_cursor_row_tracked(tmp_path: Path) -> None:
+    entries = {e["account"]: e for e in recorded_cursor_snapshot(tmp_path)["usage"]["accounts"]}
+    cursor = entries["cursor-ultra"]
+    assert (cursor["state"], cursor["not_tracked"], cursor["source"]) == ("ok", None, "usage record")
+    assert cursor["seven_day"] == {"used": 0.01, "resets_at": CURSOR_RESET, "observed_at": NOW - 60, "state": "ok"}
+    assert cursor["five_hour"]["state"] == "no reading"
+    assert cursor["headroom"] == 0.99
+    assert (cursor["devices"], cursor["bots"], cursor["bot"]) == (["box", "mac", "pc"], ["cursor-bot"], "cursor-bot")
+    assert "external" not in cursor["devices"] and "cursor-ultra" not in cursor["bots"]
+
+
+def test_an_old_recorded_cursor_reading_is_stale_not_untracked(tmp_path: Path) -> None:
+    old = NOW - usage_readings.STALE_SECONDS - 60
+    cursor = next(e for e in recorded_cursor_snapshot(tmp_path, observed_at=old)["usage"]["accounts"]
+                  if e["account"] == "cursor-ultra")
+    assert (cursor["state"], cursor["not_tracked"], cursor["seven_day"]["state"]) == ("stale", None, "stale")
+    assert cursor["seven_day"]["used"] is None
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_a_recorded_cursor_row_shows_its_meter_not_the_muted_row(tmp_path: Path, render: str) -> None:
+    headroom = _render(tmp_path, recorded_cursor_snapshot(tmp_path), render, "headroom")
+    assert "not tracked" not in headroom
+    rows = _rows(headroom)
+    (key,) = [key for key in rows if key.startswith("cursor Cursor Ultra ultra")]
+    assert key == "cursor Cursor Ultra ultra · via usage record · read 1m 00s ago"
+    assert rows[key][:4] == ["no reading", "1% used", "in 3d 0h", "99% (7-day only)"]
+    assert rows[key][-1] == "box ok, mac signed-out, pc unreachable"
+    assert "external" not in rows[key][-1]

@@ -7,16 +7,16 @@
 #
 # export runs on the host giving orch.db up. It refuses (exit 79) on a host
 # already retired as the orch host (~/.config/factory/orch-retired). It
-# writes waiter-<bot>.drain ("orch-move") for claude-bot, codex-bot and
-# cursor-bot, so no waiter claims a job; every self-heal pass skips while
-# they read orch-move. It first runs `self-heal.sh wait-idle` once, so a
-# pass already under way finishes, and writes the drain files again before
-# that wait lets a new pass start. Then every ORCH_MOVE_POLL_SEC seconds
-# (default 30) it writes the drain files again,
+# writes waiter-<bot>.drain ("orch-move") for claude-bot, codex-bot,
+# cursor-bot and gemini-bot, so no waiter claims a job; every self-heal
+# pass skips while they read orch-move. It first runs `self-heal.sh
+# wait-idle` once, so a pass already under way finishes, and writes the
+# drain files again before that wait lets a new pass start. Then every
+# ORCH_MOVE_POLL_SEC seconds (default 30) it writes the drain files again,
 # copies orch.db to <export>/probe.db with `orch backup-db` and asks
 # `orch move-db drained` whether a job still runs or a device slot is held.
 # Once none is, it writes orch-retired ("<host> <UTC time>"), and only then
-# stops the poller, the three waiters, self-heal and the installed Linear
+# stops the poller, the four waiters, self-heal and the installed Linear
 # listener through their service scripts, which refuse to start again while
 # orch-retired exists (exit 79; for self-heal also the timer's `once` pass).
 # After stopping self-heal it runs `self-heal.sh wait-idle`, which waits up
@@ -62,8 +62,9 @@
 # .config/factory/orch-retired` succeeds. A refusal places nothing and
 # starts nothing. Then it copies this checkout's machines.yml beside the
 # snapshot as machines.<this host>.yml, merges the staged job-detail/ into
-# the one beside orch.db (refusing, placing nothing, when a file there of
-# the same name differs), places orch.db through orch.db.tmp
+# the one beside orch.db with `orch move-db merge-detail` (refusing, placing
+# nothing, when a file there of the same name differs from the staged copy
+# by more than keys the staged copy adds), places orch.db through orch.db.tmp
 # and mv (never `orch restore-db`, which holds queued jobs), removes this
 # host's orch-retired, and starts the poller first, then the waiter of each
 # bot with ~/.config/factory/waiter-autostart-<bot>, self-heal and the
@@ -80,7 +81,7 @@ MOVES="${HOME}/.local/share/factory/orch-move"
 ORCH="${HOME}/.local/bin/orch"
 LINEAR="${HOME}/.local/share/factory/linear-webhook-service.sh"
 MACHINES="${HERE}/../machines.yml"
-BOTS=(claude-bot codex-bot cursor-bot)
+BOTS=(claude-bot codex-bot cursor-bot gemini-bot)
 DRAIN_MARK=orch-move
 POLL="${ORCH_MOVE_POLL_SEC:-30}"
 DRAIN_TIMEOUT="${ORCH_MOVE_DRAIN_TIMEOUT:-9000}"
@@ -242,18 +243,6 @@ export_db() {
     printf '%s\n' "$EXPORT"
 }
 
-merge_job_detail() {
-    local from="$1" to="$2" file
-    [[ -d "$from" ]] || return 0
-    for file in "$from"/*.json; do
-        [[ -e "$file" && -e "${to}/${file##*/}" ]] || continue
-        cmp -s "$file" "${to}/${file##*/}" \
-            || refuse "${to}/${file##*/} differs from the export's copy; placed nothing"
-    done
-    mkdir -p "$to"
-    cp -R "${from}/." "${to}/"
-}
-
 import_db() {
     local source db file stage remote="" bot
     (($# == 1)) || usage
@@ -280,7 +269,8 @@ import_db() {
         cp "$MACHINES" "${stage}/machines.${HOST}.yml"
     fi
 
-    merge_job_detail "${stage}/job-detail" "$(dirname "$db")/job-detail"
+    "$ORCH" move-db merge-detail --from "${stage}/job-detail" --to "$(dirname "$db")/job-detail" \
+        || refuse "the staged job-detail/ conflicts with $(dirname "$db")/job-detail; placed nothing"
     mkdir -p "$(dirname "$db")"
     cp "${stage}/orch.db" "${db}.tmp"
     mv "${db}.tmp" "$db"

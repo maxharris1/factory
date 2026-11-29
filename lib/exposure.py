@@ -23,6 +23,7 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+from lib import harnesses
 from lib.job_token import PROOF_ENV
 from lib.remote import LOGIN_SHELL, TAG_ENV, ByteTransport, RemoteTarget, Transport, ssh_argv
 
@@ -514,10 +515,18 @@ def chosen(argv: Sequence[str], harness: str | None, shell: Shell, launch_dir: s
     return _chosen(command, selected, _probe(shell, launch_dir, configs_of=selected if wanted else None))
 
 
+def _launches_harness(command: _Command, harness: str | None) -> bool:
+    return bool(command.launcher) and harnesses.takes_harness_flags(harness, os.path.basename(command.launcher[-1]))
+
+
 def parsed(argv: Sequence[str], harness: str | None) -> Chosen | None:
-    """The model and effort `argv` itself names, None when `argv` cannot be interpreted. Reads no file and runs nothing."""
+    """The model and effort `argv` itself names, None when `argv` cannot be interpreted. Reads no file and runs nothing.
+
+    Only `harness`'s own binary or its known wrapper, run directly or through `env`, is interpreted: a script
+    or any other launcher may pass flags the argv does not show.
+    """
     command, selected, _ = _parsed_command(argv, harness)
-    if command is None or selected.opaque:
+    if command is None or selected.opaque or not _launches_harness(command, harness):
         return None
     return _chosen(command, selected, _Probed())
 

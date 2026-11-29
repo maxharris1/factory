@@ -9,6 +9,7 @@ are served, never anything outside the directory, never a listing.
 import http.client
 import importlib.util
 import os
+import socket
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -259,6 +260,7 @@ def test_server_refuses_a_root_that_is_a_symlink(tmp_path: Path) -> None:
 # GitHub actions (issue #563). The real server runs on loopback with an
 # ActionsConfig pointing at FakeGitHub below, never at github.com.
 
+import errno
 import json
 import re
 import sys
@@ -280,6 +282,7 @@ DEVICE_CODE = "devcode_LEAKCANARY3584f1e2b0c9d7a6"
 USER_CODE = "LKCN-7Q2Z"
 REPO = "maxharris1/widgets"
 HEAD = "a" * 40
+CANARY = "GITHUB-BODY-CANARY"
 MOVED = "b" * 40
 SNAPSHOT = {
     "schema": "factory-dashboard/v1",
@@ -317,6 +320,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.heads = {(REPO, 34): HEAD, (REPO, 35): HEAD}
         self.posts: list[tuple[str, int, str, str]] = []
         self.calls: list[str] = []
+        self.fail: int | None = None
         self.lock = threading.Lock()
 
     @property
@@ -336,6 +340,22 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _fail(self, fake: FakeGitHub) -> bool:
+        if fake.fail is None or not re.fullmatch(
+                r"/repos/[^/]+/[^/]+/(pulls/\d+|issues/\d+/comments)", self.path):
+            return False
+        if fake.fail == 0:
+            code, data = 200, CANARY.encode() + b" not json"
+        else:
+            code, data = fake.fail, json.dumps({"message": CANARY, "documentation_url": CANARY}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-GitHub-Canary", CANARY)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
     def _token(self) -> str:
         return self.headers.get("Authorization", "").removeprefix("Bearer ")
 
@@ -343,6 +363,8 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         fake: FakeGitHub = self.server  # type: ignore[assignment]
         with fake.lock:
             fake.calls.append(f"GET {self.path}")
+        if self._fail(fake):
+            return
         if self.path == "/user":
             self._reply(*IDENTITIES.get(self._token(), (401, {"message": "Bad credentials"})))
             return
@@ -357,6 +379,8 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         with fake.lock:
             fake.calls.append(f"POST {self.path}")
+        if self._fail(fake):
+            return
         if self.path == "/login/device/code":
             assert b"client_id=Ov23liTESTCLIENT" in raw
             self._reply(200, {"device_code": DEVICE_CODE, "user_code": USER_CODE,
@@ -415,7 +439,9 @@ class Client:
             if key.lower() == "set-cookie":
                 name, _, rest = value.partition("=")
                 cookie_value = rest.split(";")[0]
-                assert "HttpOnly" in value and "SameSite=Strict" in value and "Path=/api" in value
+                assert "HttpOnly" in value and "SameSite=Strict" in value and (
+                    "Path=/api" in value or "Path=/;" in value
+                )
                 if cookie_value:
                     self.cookies[name] = cookie_value
                 else:
@@ -474,7 +500,19 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
 
     def start(clients: tuple[str, ...] = ("127.0.0.1",), spool: Path | None = None,
               approver: str = "maxharris1", audit: Path | None = None,
-              relay: Path | None = None) -> Client:
+              relay: Path | None = None, own_address: str | None = None,
+              session_store: Path | None = None,
+              session_seconds: int | None = None,
+              require_auth_reads: bool = False) -> Client:
+        seconds = (
+            session_seconds
+            if session_seconds is not None
+            else (
+                server_module.DEFAULT_PERSISTENT_SESSION_DAYS * 86400
+                if session_store is not None
+                else server_module.SESSION_SECONDS
+            )
+        )
         config = server_module.ActionsConfig(
             client_id="Ov23liTESTCLIENT",
             approver=approver,
@@ -484,6 +522,10 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
             settings_spool=spool,
             audit=audit,
             signin_relay=relay,
+            own_address=own_address,
+            require_auth_reads=require_auth_reads,
+            session_store=session_store,
+            session_seconds=seconds,
         )
         server = server_module.make_server("127.0.0.1", 0, actions_site, config)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -596,6 +638,137 @@ def test_an_unlisted_peer_gets_404_everywhere(serve_actions, fake_github) -> Non
     assert client.raw("GET", "/status.json")[0] == 200
 
 
+OWN = "100.101.102.103"
+LOCAL = (OWN, 8090)
+LISTED = "100.64.0.7"
+HAS_TCP_TABLE = Path("/proc/net/tcp").exists()
+
+
+def proxy_client(monkeypatch, uid: int | None, peer: str, xff: str, own: str | None = OWN) -> str:
+    monkeypatch.setattr(server_module, "tcp_socket_uid", lambda peer, local: uid)
+    return server_module.action_client((peer, 40000), LOCAL, xff, own)
+
+
+def test_action_client_uses_the_last_hop_only_from_roots_socket_on_own_address(monkeypatch) -> None:
+    assert proxy_client(monkeypatch, 0, OWN, LISTED) == LISTED
+    assert proxy_client(monkeypatch, 0, OWN, f"203.0.113.9, {LISTED}") == LISTED
+    assert proxy_client(monkeypatch, 0, OWN, f"  {LISTED}  ") == LISTED
+
+
+@pytest.mark.parametrize("own", [OWN, None])
+def test_action_client_uses_the_last_hop_from_roots_socket_on_loopback(monkeypatch, own) -> None:
+    for peer in ("127.0.0.1", "127.0.0.2"):
+        assert proxy_client(monkeypatch, 0, peer, LISTED, own=own) == LISTED, peer
+        assert proxy_client(monkeypatch, 0, peer, f"100.64.0.9, {LISTED}", own=own) == LISTED, peer
+
+
+def test_action_client_ignores_xff_from_a_non_root_socket_on_a_proxy_address(monkeypatch) -> None:
+    for peer in (OWN, "127.0.0.1", "127.0.0.2"):
+        assert proxy_client(monkeypatch, 1001, peer, LISTED) == peer
+        assert proxy_client(monkeypatch, None, peer, LISTED) == peer
+
+
+def test_action_client_ignores_xff_from_any_other_peer(monkeypatch) -> None:
+    assert proxy_client(monkeypatch, 0, "100.64.0.8", LISTED) == "100.64.0.8"
+    assert proxy_client(monkeypatch, 0, "100.64.0.8", f"100.64.0.9, {LISTED}") == "100.64.0.8"
+    assert proxy_client(monkeypatch, 0, OWN, LISTED, own=None) == OWN
+
+
+def test_action_client_falls_back_to_the_peer_on_an_unusable_hop(monkeypatch) -> None:
+    for xff in ("", "not-an-ip", "2001:db8::1", f"{LISTED}, "):
+        assert proxy_client(monkeypatch, 0, OWN, xff) == OWN, xff
+
+
+def test_tcp_socket_uid_reads_the_peer_sockets_owner(tmp_path) -> None:
+    def addr(ip: str, port: int) -> str:
+        packed = server_module.ipaddress.IPv4Address(ip).packed
+        return f"{int.from_bytes(packed, sys.byteorder):08X}:{port:04X}"
+
+    header = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
+              "retrnsmt   uid  timeout inode")
+    rows = [
+        (LOCAL, (OWN, 40000), "01", 1001),
+        ((OWN, 40000), LOCAL, "01", 0),
+        ((OWN, 40001), LOCAL, "01", 1002),
+        ((OWN, 40003), LOCAL, "05", 0),
+        ((OWN, 40004), LOCAL, "06", 0),
+    ]
+    table = tmp_path / "tcp"
+    table.write_text("\n".join([header] + [
+        f"   {n}: {addr(*a)} {addr(*b)} {st} 00000000:00000000 00:00000000 00000000 {uid:>5} 0 {1000 + n} 1"
+        for n, (a, b, st, uid) in enumerate(rows)
+    ]) + "\n")
+    fn = server_module.tcp_socket_uid
+    assert fn((OWN, 40000), LOCAL, table) == 0
+    assert fn((OWN, 40001), LOCAL, table) == 1002
+    assert fn((OWN, 40002), LOCAL, table) is None
+    assert fn((OWN, 40003), LOCAL, table) is None
+    assert fn((OWN, 40004), LOCAL, table) is None
+    assert fn((OWN, 40000), LOCAL, tmp_path / "missing") is None
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+@pytest.mark.skipif(os.geteuid() == 0, reason="test process is the proxy uid")
+def test_tcp_socket_uid_does_not_report_a_disconnected_peer_as_root() -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    client = socket.create_connection(listener.getsockname())
+    accepted, _ = listener.accept()
+    try:
+        peer = accepted.getpeername()[:2]
+        local = accepted.getsockname()[:2]
+        assert server_module.tcp_socket_uid(peer, local) == os.geteuid()
+        client.close()
+        deadline = time.monotonic() + 2
+        uid = os.geteuid()
+        while uid == os.geteuid() and time.monotonic() < deadline:
+            time.sleep(0.01)
+            uid = server_module.tcp_socket_uid(peer, local)
+        assert uid is None
+    finally:
+        client.close()
+        accepted.close()
+        listener.close()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="test process is the proxy uid")
+def test_forged_xff_from_a_local_non_root_process_is_ignored(serve_actions, fake_github) -> None:
+    for own in ("127.0.0.1", None):
+        client = serve_actions(clients=(LISTED,), own_address=own)
+        assert client.post("/api/signin", **{"X-Forwarded-For": LISTED})[0] == 404, own
+    assert fake_github.calls == []
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_xff_from_the_proxy_socket_can_sign_in(serve_actions, fake_github, monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "TAILSCALED_UID", os.geteuid())
+    client = serve_actions(clients=(LISTED,), own_address="127.0.0.1")
+    assert client.post("/api/signin")[0] == 404
+    status, body = client.post("/api/signin", **{"X-Forwarded-For": f"100.64.0.9, {LISTED}"})
+    assert status == 200
+    assert body["user_code"] == USER_CODE
+    assert client.post("/api/signin", **{"X-Forwarded-For": f"{LISTED}, 100.64.0.9"})[0] == 404
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_xff_from_a_loopback_proxy_socket_can_sign_in(serve_actions, fake_github, monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "TAILSCALED_UID", os.geteuid())
+    client = serve_actions(clients=(LISTED,), own_address=OWN)
+    assert client.post("/api/signin")[0] == 404
+    status, body = client.post("/api/signin", **{"X-Forwarded-For": LISTED})
+    assert status == 200
+    assert body["user_code"] == USER_CODE
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_proxy_xff_does_not_skip_origin_checks(serve_actions, monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "TAILSCALED_UID", os.geteuid())
+    client = serve_actions(clients=(LISTED,), own_address="127.0.0.1")
+    assert client.post(
+        "/api/signin",
+        **{"X-Forwarded-For": LISTED, "Origin": "http://evil.example"},
+    ) == (403, {"error": "origin"})
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -655,11 +828,25 @@ def test_sign_out_ends_the_session(max_client: Client, fake_github) -> None:
     assert fake_github.posts == []
 
 
-def test_a_new_sign_in_ends_the_old_session(max_client: Client, serve_actions, fake_github):
+def test_multiple_devices_stay_signed_in_and_re_signin_replaces_own_cookie(
+    max_client: Client, serve_actions, fake_github
+) -> None:
     laptop = Client(max_client.port)
     assert laptop.sign_in(fake_github, MAX_TOKEN) == "signed-in"
-    assert max_client.session() == {"signed_in": False, "account_signin": False}
-    assert comment(max_client)[0] == 401
+    assert max_client.session()["signed_in"] is True
+    assert laptop.session()["signed_in"] is True
+    assert comment(max_client)[0] == 201
+    assert comment(laptop)[0] == 201
+
+    old_cookie = max_client.cookies["factory_session"]
+    old_csrf = max_client.csrf
+    assert max_client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    stale = Client(max_client.port)
+    stale.cookies["factory_session"] = old_cookie
+    stale.csrf = old_csrf
+    assert stale.session() == {"signed_in": False, "account_signin": False}
+    assert comment(stale)[0] == 401
+    assert comment(max_client)[0] == 201
     assert comment(laptop)[0] == 201
 
 
@@ -966,6 +1153,7 @@ def test_load_config_turns_actions_on_only_with_a_client_id(site: Path) -> None:
         frozenset({server_module.ipaddress.IPv4Address("100.64.0.7"),
                    server_module.ipaddress.IPv4Address("100.64.0.8")}),
         "https://api.github.com", "https://github.com",
+        own_address="100.101.102.103",
     )
 
 
@@ -1027,6 +1215,8 @@ def test_load_config_refuses_an_unsafe_settings_spool(
 
 
 
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
@@ -1147,6 +1337,73 @@ def test_act_ok_on_a_moved_head_is_409_and_posts_nothing(
     assert fake_github.posts == []
     (line,) = audit_lines(audit)
     assert (line["result"], line["head"], line["url"]) == ("head-changed", HEAD, None)
+
+
+HINT = "OAuth app may need approval for this org / SSO"
+
+
+def assert_no_canary(client: Client, audit: Path) -> None:
+    for _, headers, body in client.seen:
+        assert CANARY.encode() not in body
+        assert CANARY not in " ".join(value for _, value in headers)
+    assert CANARY not in audit.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 422, 429, 0], ids=str)
+def test_a_github_failure_shows_its_status_and_never_its_body(
+    act_client: Client, fake_github, audit: Path, status: int
+) -> None:
+    fake_github.fail = status
+    hint = {"hint": HINT} if status in (403, 404) else {}
+    assert act(act_client, "42", "another-round") == (
+        502, {"error": "github", "github_status": status, **hint})
+    assert fake_github.posts == []
+    assert audit_lines(audit) == [{
+        "at": "2026-01-15T20:04:00Z", "login": "maxharris1", "repo": REPO, "ticket_id": "42",
+        "action": "another-round", "expect_state": "capped", "head": None,
+        "result": "github", "github_status": status, "url": None,
+    }]
+    assert_no_canary(act_client, audit)
+
+
+def test_a_github_failure_reading_the_head_shows_its_status(
+    act_client: Client, fake_github, audit: Path
+) -> None:
+    fake_github.fail = 403
+    assert act(act_client, "12", "ok", head=HEAD) == (
+        502, {"error": "github", "github_status": 403, "hint": HINT})
+    assert fake_github.posts == []
+    (line,) = audit_lines(audit)
+    assert (line["result"], line["github_status"], line["head"], line["url"]) == (
+        "github", 403, HEAD, None)
+    assert_no_canary(act_client, audit)
+
+
+def test_gh_result_renders_the_github_status_and_hint(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    harness = (
+        "var document = {createTextNode: function (t) { return {nodeType: 3, textContent: t}; }};\n"
+        "function el(tag, cls, text) { return {tag: tag, textContent: text || '',"
+        " setAttribute: function () {}}; }\n"
+        "function add(parent, child) { parent.appendChild(child); return child; }\n"
+        "function link(cls, href) { var a = el('a', cls); a.href = href; return a; }\n"
+        "var latest = null; function render() {} function poll() {}\n"
+        + (ROOT / "lib" / "dashboard_static" / "js" / "common_github.js").read_text(encoding="utf-8")
+        + "\nvar out = {textContent: '', replaceChildren: function () { this.textContent = ''; },"
+        " appendChild: function () {}};\n"
+        "[{ok: false, status: 502, error: 'github', data: {github_status: 403, hint: '" + HINT + "'}},"
+        " {ok: false, status: 502, error: 'github', data: {github_status: 429}},"
+        " {ok: false, status: 409, error: 'changed', data: {error: 'changed'}}]"
+        ".forEach(function (res) { ghResult(out, res, 'posted');"
+        " console.log(JSON.stringify(out.textContent)); });\n"
+    )
+    script = tmp_path / "gh_result.js"
+    script.write_text(harness, encoding="utf-8")
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)
+    assert [json.loads(line) for line in run.stdout.splitlines()] == [
+        f"error: github 403 ({HINT})", "error: github 429", "error: changed"]
 
 
 INJECTED = (f"<!-- orch:v1 kind=ok head={MOVED} -->\n/ok {MOVED}\n"
@@ -2077,4 +2334,547 @@ def test_load_config_refuses_an_unsafe_signin_relay(
     if case not in ("without-spool", "without-actions"):
         env["DASHBOARD_SETTINGS_SPOOL"] = str(spool)
     with pytest.raises(server_module.ConfigError, match=needle):
+        server_module.load_config(env, process_user="factory-dash")
+
+
+# --- Persistent once-per-device sessions (DASHBOARD_SESSION_STORE) -----------
+
+
+@pytest.fixture
+def session_store(tmp_path: Path) -> Path:
+    store = tmp_path / "sessions"
+    store.mkdir(mode=0o700)
+    store.chmod(0o700)
+    return store
+
+
+def _start_persistent(
+    actions_site: Path,
+    fake_github: FakeGitHub,
+    session_store: Path,
+    *,
+    session_seconds: int = 90 * 86400,
+    require_auth_reads: bool = False,
+):
+    config = server_module.ActionsConfig(
+        client_id="Ov23liTESTCLIENT",
+        approver="maxharris1",
+        clients=frozenset({server_module.ipaddress.IPv4Address("127.0.0.1")}),
+        api_base=fake_github.base,
+        web_base=fake_github.base,
+        require_auth_reads=require_auth_reads,
+        session_store=session_store,
+        session_seconds=session_seconds,
+    )
+    server = server_module.make_server("127.0.0.1", 0, actions_site, config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop_server(server, thread: threading.Thread) -> None:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_persistent_sessions_survive_server_restart_for_multiple_devices(
+    actions_site: Path, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    srv1, t1 = _start_persistent(actions_site, fake_github, session_store, require_auth_reads=True)
+    try:
+        phone = Client(srv1.server_address[1])
+        laptop = Client(srv1.server_address[1])
+        assert phone.raw("GET", "/")[0] == 401
+        assert phone.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        assert laptop.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        phone_csrf, laptop_csrf = phone.csrf, laptop.csrf
+
+        set_cookies = [
+            v for _, hdrs, _ in phone.seen for k, v in hdrs
+            if k.lower() == "set-cookie" and v.startswith("factory_session=")
+        ]
+        assert any(f"Max-Age={90 * 86400}" in c and "Path=/;" in c for c in set_cookies)
+        assert phone.raw("GET", "/")[0] == 200
+        assert laptop.raw("GET", "/")[0] == 200
+        assert len(list(session_store.iterdir())) == 2
+    finally:
+        _stop_server(srv1, t1)
+
+    srv2, t2 = _start_persistent(actions_site, fake_github, session_store, require_auth_reads=True)
+    try:
+        assert srv2.actions.sessions == {}
+        phone.port = srv2.server_address[1]
+        laptop.port = srv2.server_address[1]
+
+        assert phone.raw("GET", "/")[0] == 200
+        assert laptop.raw("GET", "/")[0] == 200
+        assert phone.session() == {
+            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False,
+        }
+        assert laptop.session() == {
+            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False,
+        }
+        assert comment(phone, "from phone after reboot")[0] == 201
+        assert comment(laptop, "from laptop after reboot")[0] == 201
+        assert [p[2] for p in fake_github.posts] == [
+            "from phone after reboot",
+            "from laptop after reboot",
+        ]
+    finally:
+        _stop_server(srv2, t2)
+
+
+def test_session_store_never_writes_plaintext_token_csrf_or_cookie_key(
+    serve_actions, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    raw_cookie = client.cookies["factory_session"]
+    session_id, _, key_b64 = raw_cookie.partition(".")
+    assert session_id and key_b64
+
+    files = list(session_store.iterdir())
+    assert len(files) == 1
+    path = files[0]
+    assert path.stat().st_mode & 0o7777 == 0o600
+    assert session_id not in path.name
+    content = path.read_text(encoding="utf-8")
+    for secret in (MAX_TOKEN, client.csrf, session_id, key_b64):
+        assert secret not in content
+    assert not GITHUB_CREDENTIAL.search(content)
+
+
+def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_expiry(
+    actions_site: Path, fake_github: FakeGitHub, session_store: Path, tmp_path: Path
+) -> None:
+    srv1, t1 = _start_persistent(actions_site, fake_github, session_store)
+    try:
+        client = Client(srv1.server_address[1])
+        assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        valid_cookie = client.cookies["factory_session"]
+        session_id, _, key_b64 = valid_cookie.partition(".")
+        (stored_file,) = list(session_store.iterdir())
+        original_bytes = stored_file.read_bytes()
+    finally:
+        _stop_server(srv1, t1)
+
+    store = server_module.SessionStore(session_store)
+    try:
+        wrong_key = b"\x55" * 32
+        assert store.load(session_id, wrong_key, client_ip="127.0.0.1") is None
+
+        valid_key = server_module._b64d(key_b64)
+        assert valid_key is not None
+        assert store.load(session_id, valid_key, client_ip="100.64.0.99") is None
+        assert store.load(session_id, valid_key, client_ip="") is None
+
+        for field, bad_value in (
+            ("expires_at", int(time.time()) + 999999999),
+            ("client_ip", "100.64.0.99"),
+            ("login", "attacker"),
+            ("ct", server_module._b64e(b"tampered-ciphertext")),
+        ):
+            tampered = json.loads(original_bytes)
+            tampered[field] = bad_value
+            stored_file.write_text(json.dumps(tampered), encoding="utf-8")
+            assert store.load(session_id, valid_key, client_ip="127.0.0.1") is None
+
+        outside = tmp_path / "outside.json"
+        outside.write_bytes(original_bytes)
+        stored_file.unlink()
+        stored_file.symlink_to(outside)
+        assert store.load(session_id, valid_key, client_ip="127.0.0.1") is None
+        stored_file.unlink()
+
+        stored_file.write_bytes(original_bytes)
+        loaded = store.load(session_id, valid_key, client_ip="127.0.0.1")
+        assert loaded is not None and loaded[1] == MAX_TOKEN
+        assert store.load(session_id, valid_key, client_ip="127.0.0.1", now=loaded[4] + 1) is None
+        assert not stored_file.exists()
+    finally:
+        store.close()
+
+
+def test_persistent_session_mac_covers_every_envelope_metadata_key(
+    serve_actions, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    session_id, _, key_b64 = client.cookies["factory_session"].partition(".")
+    key = server_module._b64d(key_b64)
+    (stored_file,) = list(session_store.iterdir())
+    original = json.loads(stored_file.read_bytes())
+
+    store = server_module.SessionStore(session_store)
+    try:
+        assert store.load(session_id, key, client_ip="127.0.0.1") is not None
+        for field in sorted(set(original) - {"salt", "ct", "tag"}):
+            value = original[field]
+            tampered = {**original, field: value + 1 if isinstance(value, int) else ""}
+            stored_file.write_text(json.dumps(tampered), encoding="utf-8")
+            assert store.load(session_id, key, client_ip="127.0.0.1") is None, field
+    finally:
+        store.close()
+
+
+def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(
+    actions_site: Path, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    srv1, t1 = _start_persistent(actions_site, fake_github, session_store)
+    try:
+        phone = Client(srv1.server_address[1])
+        laptop = Client(srv1.server_address[1])
+        assert phone.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        assert laptop.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        assert len(list(session_store.iterdir())) == 2
+
+        assert phone.post("/api/signout") == (200, {})
+        assert phone.session() == {"signed_in": False, "account_signin": False}
+        assert laptop.session()["signed_in"] is True
+        assert len(list(session_store.iterdir())) == 1
+    finally:
+        _stop_server(srv1, t1)
+
+    srv2, t2 = _start_persistent(actions_site, fake_github, session_store)
+    try:
+        laptop.port = srv2.server_address[1]
+        tablet = Client(srv2.server_address[1])
+        assert tablet.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        assert laptop.session()["signed_in"] is True
+        assert len(list(session_store.iterdir())) == 2
+
+        assert laptop.post("/api/signout", {"all": True}) == (200, {})
+        assert laptop.session() == {"signed_in": False, "account_signin": False}
+        assert tablet.session() == {"signed_in": False, "account_signin": False}
+        assert list(session_store.iterdir()) == []
+    finally:
+        _stop_server(srv2, t2)
+
+
+def test_persistent_session_renews_sliding_expiry_after_24h_with_fresh_salt(
+    serve_actions, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    client = serve_actions(session_store=session_store, session_seconds=90 * 86400)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    (stored_file,) = list(session_store.iterdir())
+    before = json.loads(stored_file.read_text(encoding="utf-8"))
+
+    seen_before = len(client.seen)
+    assert client.session()["signed_in"] is True
+    assert json.loads(stored_file.read_text(encoding="utf-8"))["salt"] == before["salt"]
+    assert not any(
+        k.lower() == "set-cookie"
+        for _, hdrs, _ in client.seen[seen_before:]
+        for k, _ in hdrs
+    )
+
+    sid = client.server.actions.session.session_id
+    cur = client.server.actions.sessions[sid]
+    client.server.actions.sessions[sid] = cur._replace(wall_expires_at=cur.wall_expires_at - 2 * 86400)
+
+    seen_before = len(client.seen)
+    assert client.session()["signed_in"] is True
+    after = json.loads(stored_file.read_text(encoding="utf-8"))
+    assert after["salt"] != before["salt"]
+    assert after["expires_at"] >= before["expires_at"]
+    refreshed_cookies = [
+        v for _, hdrs, _ in client.seen[seen_before:] for k, v in hdrs
+        if k.lower() == "set-cookie" and v.startswith("factory_session=")
+    ]
+    assert len(refreshed_cookies) == 1
+    assert f"Max-Age={90 * 86400}" in refreshed_cookies[0]
+
+
+def test_revoked_github_token_401_clears_persisted_session(
+    serve_actions, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert len(list(session_store.iterdir())) == 1
+
+    sid = client.server.actions.session.session_id
+    cur = client.server.actions.sessions[sid]
+    client.server.actions.sessions[sid] = cur._replace(token="gho_revoked_token")
+    assert comment(client) == (502, {"error": "github", "github_status": 401})
+    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert list(session_store.iterdir()) == []
+
+
+def test_session_store_evicts_oldest_beyond_max_sessions(
+    serve_actions, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    first = serve_actions(session_store=session_store)
+    clients = [first]
+    assert first.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    for _ in range(server_module.MAX_SESSIONS + 1):
+        device = Client(first.port)
+        assert device.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        clients.append(device)
+
+    assert len(list(session_store.iterdir())) == server_module.MAX_SESSIONS
+    assert len(first.server.actions.sessions) == server_module.MAX_SESSIONS
+    assert clients[0].session() == {"signed_in": False, "account_signin": False}
+    assert clients[-1].session()["signed_in"] is True
+
+
+def test_re_signin_on_a_full_store_keeps_every_other_device(
+    serve_actions, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    first = serve_actions(session_store=session_store)
+    devices = [first] + [Client(first.port) for _ in range(server_module.MAX_SESSIONS - 1)]
+    for device in devices:
+        assert device.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert len(list(session_store.iterdir())) == server_module.MAX_SESSIONS
+
+    assert devices[-1].sign_in(fake_github, MAX_TOKEN) == "signed-in"
+
+    assert len(list(session_store.iterdir())) == server_module.MAX_SESSIONS
+    assert [device.session()["signed_in"] for device in devices] == [True] * len(devices)
+
+
+def test_sign_out_fails_when_the_session_store_cannot_revoke(
+    serve_actions, fake_github: FakeGitHub, session_store: Path, monkeypatch
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    real_unlink = os.unlink
+
+    def read_only_unlink(path, *args, **kwargs):
+        if server_module.SESSION_FILE.fullmatch(os.fsdecode(path)):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(server_module.os, "unlink", read_only_unlink)
+    for payload in ({}, {"all": True}):
+        assert client.post("/api/signout", payload) == (500, {"error": "session-store"})
+        assert "factory_session" in client.cookies
+        assert client.session()["signed_in"] is True
+    assert len(list(session_store.iterdir())) == 1
+
+
+@pytest.fixture
+def advance_clock(monkeypatch) -> Callable[[float], None]:
+    real = server_module.time
+    offset = [0.0]
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(
+        time=lambda: real.time() + offset[0],
+        time_ns=lambda: real.time_ns() + int(offset[0] * 1_000_000_000),
+        monotonic=lambda: real.monotonic() + offset[0],
+        strftime=real.strftime,
+        gmtime=real.gmtime,
+    ))
+
+    def advance(seconds: float) -> None:
+        offset[0] += seconds
+
+    return advance
+
+
+def _session_set_cookies(client: Client, since: int) -> list[str]:
+    return [
+        value for _, headers, _ in client.seen[since:] for key, value in headers
+        if key.lower() == "set-cookie" and value.startswith("factory_session=")
+    ]
+
+
+@pytest.mark.parametrize("route", ["GET /", "HEAD /", "POST /api/head"])
+def test_every_session_lookup_slides_the_browser_cookie(
+    serve_actions, fake_github: FakeGitHub, session_store: Path, advance_clock, route: str
+) -> None:
+    client = serve_actions(session_store=session_store, require_auth_reads=True)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    raw_cookie = client.cookies["factory_session"]
+    advance_clock(2 * 86400)
+
+    seen = len(client.seen)
+    if route == "POST /api/head":
+        assert client.post("/api/head", {"repo": REPO, "pr": 34}) == (200, {"head": HEAD})
+    else:
+        method, path = route.split()
+        assert client.raw(method, path)[0] == 200
+    (renewed,) = _session_set_cookies(client, seen)
+    assert renewed.startswith(f"factory_session={raw_cookie};")
+    assert f"Max-Age={90 * 86400}" in renewed and "Path=/;" in renewed
+
+    seen = len(client.seen)
+    assert client.session()["signed_in"] is True
+    assert _session_set_cookies(client, seen) == []
+
+
+def test_sign_out_due_for_renewal_only_clears_the_cookie(
+    serve_actions, fake_github: FakeGitHub, session_store: Path, advance_clock
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    advance_clock(2 * 86400)
+
+    seen = len(client.seen)
+    assert client.post("/api/signout") == (200, {})
+    (cleared,) = _session_set_cookies(client, seen)
+    assert cleared.startswith("factory_session=;") and "Max-Age=0" in cleared
+
+
+@pytest.mark.parametrize("scope", ["all-from-another-device", "own-device"])
+@pytest.mark.parametrize("pause_at", ["renewal-write", "store-load"])
+def test_sign_out_revokes_a_session_whose_renewal_is_in_flight(
+    serve_actions, fake_github: FakeGitHub, session_store: Path, advance_clock, monkeypatch,
+    scope: str, pause_at: str,
+) -> None:
+    phone = serve_actions(session_store=session_store)
+    laptop = Client(phone.port)
+    assert phone.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert laptop.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    actions = phone.server.actions
+    if pause_at == "store-load":
+        actions.sessions.clear()
+    advance_clock(86401)
+
+    store = actions.store
+    paused, release = threading.Event(), threading.Event()
+    real_save, real_load = store.save, store.load
+
+    def hold() -> None:
+        if not paused.is_set():
+            paused.set()
+            assert release.wait(5)
+
+    def held_save(*args, **kwargs):
+        hold()
+        return real_save(*args, **kwargs)
+
+    def held_load(*args, **kwargs):
+        loaded = real_load(*args, **kwargs)
+        hold()
+        return loaded
+
+    monkeypatch.setattr(store, "save" if pause_at == "renewal-write" else "load",
+                        held_save if pause_at == "renewal-write" else held_load)
+
+    phone_cookie = phone.cookies["factory_session"]
+    renewing = Client(phone.port)
+    renewing.cookies = {"factory_session": phone_cookie}
+    renewer = threading.Thread(target=renewing.raw, args=("GET", "/api/session"))
+    renewer.start()
+    assert paused.wait(5)
+
+    signer, payload = (laptop, {"all": True}) if scope == "all-from-another-device" else (phone, {})
+    result: list = []
+    signing_out = threading.Thread(target=lambda: result.append(signer.post("/api/signout", payload)))
+    signing_out.start()
+    signing_out.join(0.5)
+    release.set()
+    renewer.join(5)
+    signing_out.join(5)
+
+    assert result == [(200, {})]
+    probe = Client(phone.port)
+    probe.cookies = {"factory_session": phone_cookie}
+    assert probe.session() == {"signed_in": False, "account_signin": False}
+    assert len(list(session_store.iterdir())) == (0 if scope == "all-from-another-device" else 1)
+    assert laptop.session()["signed_in"] is (scope == "own-device")
+
+
+def test_a_one_day_session_slides_while_the_device_is_active(
+    serve_actions, fake_github: FakeGitHub, session_store: Path, advance_clock
+) -> None:
+    client = serve_actions(session_store=session_store, session_seconds=86400)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    (stored_file,) = list(session_store.iterdir())
+    signed_in_expiry = json.loads(stored_file.read_text(encoding="utf-8"))["expires_at"]
+
+    advance_clock(43200)
+    seen = len(client.seen)
+    assert client.session()["signed_in"] is True
+    assert json.loads(stored_file.read_text(encoding="utf-8"))["expires_at"] >= signed_in_expiry + 43200
+    (renewed,) = _session_set_cookies(client, seen)
+    assert "Max-Age=86400" in renewed
+
+    advance_clock(43200)
+    assert client.session()["signed_in"] is True
+
+
+def test_load_config_memory_only_session_lasts_12_hours_unless_days_is_set(
+    site: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(server_module, "current_user", lambda: "factory-dash")
+    env = _env(site, **ACTIONS_ENV, USER="factory-dash")
+    *_, actions = server_module.load_config(env, process_user="factory-dash")
+    assert actions.session_store is None
+    assert actions.session_seconds == 12 * 3600
+
+    env_30 = _env(site, **ACTIONS_ENV, USER="factory-dash", DASHBOARD_SESSION_DAYS="30")
+    *_, actions_30 = server_module.load_config(env_30, process_user="factory-dash")
+    assert actions_30.session_store is None
+    assert actions_30.session_seconds == 30 * 86400
+
+
+def test_load_config_session_store_and_days(
+    site: Path, session_store: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setattr(server_module, "current_user", lambda: "factory-dash")
+    env = _env(site, **ACTIONS_ENV, USER="factory-dash", DASHBOARD_SESSION_STORE=str(session_store))
+    *_, actions = server_module.load_config(env, process_user="factory-dash")
+    assert actions.session_store == session_store
+    assert actions.session_seconds == 90 * 86400
+
+    env_30 = _env(
+        site, **ACTIONS_ENV, USER="factory-dash",
+        DASHBOARD_SESSION_STORE=str(session_store), DASHBOARD_SESSION_DAYS="30",
+    )
+    *_, actions_30 = server_module.load_config(env_30, process_user="factory-dash")
+    assert actions_30.session_seconds == 30 * 86400
+
+    orig = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(env_30)
+        assert server_module.main(["--check"]) == 0
+    finally:
+        os.environ.clear()
+        os.environ.update(orig)
+    assert f"sessions persisted in {session_store} (30d)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case,needle", [
+    ("relative", "absolute"),
+    ("missing", "does not exist"),
+    ("file", "not a directory"),
+    ("symlink", "symlink"),
+    ("group-readable", "0700"),
+    ("world-readable", "0700"),
+    ("owner-read-only", "0700"),
+    ("other-owner", "owned by"),
+    ("without-actions", "needs GitHub actions"),
+])
+def test_load_config_refuses_unsafe_session_store(
+    site: Path, session_store: Path, case: str, needle: str, monkeypatch
+) -> None:
+    (session_store.parent / "plain-file").write_text("x", encoding="utf-8")
+    (session_store.parent / "store-link").symlink_to(session_store, target_is_directory=True)
+    if case == "group-readable":
+        session_store.chmod(0o750)
+    elif case == "world-readable":
+        session_store.chmod(0o705)
+    elif case == "owner-read-only":
+        session_store.chmod(0o500)
+    elif case == "other-owner":
+        uid = os.geteuid() + 1
+        monkeypatch.setattr(server_module.os, "geteuid", lambda: uid)
+    value = {
+        "relative": "sessions",
+        "missing": str(session_store.parent / "nope"),
+        "file": str(session_store.parent / "plain-file"),
+        "symlink": str(session_store.parent / "store-link"),
+    }.get(case, str(session_store))
+    actions = {} if case == "without-actions" else ACTIONS_ENV
+    env = _env(site, **actions, USER="factory-dash", DASHBOARD_SESSION_STORE=value)
+    with pytest.raises(server_module.ConfigError, match=needle):
+        server_module.load_config(env, process_user="factory-dash")
+
+
+@pytest.mark.parametrize("bad_days", ["0", "366", "-5", "abc", "30.5"])
+def test_load_config_refuses_invalid_session_days(site: Path, bad_days: str) -> None:
+    env = _env(site, **ACTIONS_ENV, USER="factory-dash", DASHBOARD_SESSION_DAYS=bad_days)
+    with pytest.raises(server_module.ConfigError, match="DASHBOARD_SESSION_DAYS"):
         server_module.load_config(env, process_user="factory-dash")

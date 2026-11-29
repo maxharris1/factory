@@ -14,7 +14,17 @@ from lib.account_requests import ADD_REFUSED
 from lib.dashboard import collect_snapshot, render_pages
 from tests import test_dashboard_layout as layout
 from tests import test_dashboard_settings as test_settings
-from tests.test_dashboard_accounts import CURSOR_REASON, MACHINES, NOW, SIGN_INS, cursor_snapshot, sign_in, world
+from tests.test_dashboard_accounts import (
+    CURSOR_REASON,
+    MACHINES,
+    NOW,
+    SIGN_INS,
+    cursor_snapshot,
+    recorded_cursor_snapshot,
+    sign_in,
+    stale_world,
+    world,
+)
 from tests.test_remote_start import config_of
 from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _section, _text, needs_node
 
@@ -40,8 +50,8 @@ AUDIT = [
 ]
 
 
-def _snapshot(tmp_path: Path, audit: list | None = AUDIT) -> dict:
-    db, machines = world(tmp_path)
+def _snapshot(tmp_path: Path, audit: list | None = AUDIT, make=world) -> dict:
+    db, machines = make(tmp_path)
     if audit is not None:
         (tmp_path / "settings-audit.jsonl").write_text(
             "".join(json.dumps(entry) + "\n" for entry in audit), encoding="utf-8")
@@ -49,7 +59,7 @@ def _snapshot(tmp_path: Path, audit: list | None = AUDIT) -> dict:
 
 
 def _page(snapshot: dict) -> str:
-    return _no_script(render_pages(snapshot)["settings.html"])
+    return _no_script(render_pages(snapshot)["health.html"])
 
 
 def _panel(snapshot: dict) -> str:
@@ -108,14 +118,29 @@ def test_one_row_per_signed_in_device_with_the_doctor_status(tmp_path: Path) -> 
     assert re.findall(r'<li class="ac-dev" data-device="([^"]+)">', default) == ["box", "pc", "mac"]
     assert re.findall(r'<li class="ac-dev" data-device="([^"]+)">', claude_b) == ["pc", "mac"]
     assert re.findall(r'<li class="ac-dev" data-device="([^"]+)">', codex) == ["box", "pc"]
-    assert _text(_device(default, "box")) == f"box ok claude.ai max checked {CHECKED}"
-    assert _text(_device(codex, "box")) == f"box ok chatgpt — checked {CHECKED}"
+    assert _text(_device(default, "box")) == f"box ok claude.ai max checked {CHECKED} read 1m 00s ago"
+    assert _text(_device(codex, "box")) == f"box ok chatgpt — checked {CHECKED} no reading"
     assert '<span class="chip ok">ok</span>' in _device(default, "box")
     assert '<span class="chip warn">mismatch</span>' in _device(claude_b, "pc")
     assert '<span class="chip bad">signed-out</span>' in _device(claude_b, "mac")
     assert '<span class="chip warn">unreachable</span>' in _device(default, "mac")
     assert '<span class="chip muted">unchecked</span>' in _device(codex, "pc")
     assert "not signed in on any device" in _text(_card(panel, "ext-grok"))
+
+
+def test_a_device_row_shows_reading_age_or_no_reading_or_stale(tmp_path: Path) -> None:
+    panel = _panel(_snapshot(tmp_path, make=stale_world))
+    default = _card(panel, "claude-default")
+    for device, span in (("box", '<span class="ac-when">read 1m 00s ago</span>'),
+                         ("pc", '<span class="warn">stale, read 1d 1h ago</span>'),
+                         ("mac", '<span class="ac-when">no reading</span>')):
+        row = _device(default, device)
+        assert row.index(f"checked {CHECKED}") < row.index(span), row
+    claude_b_pc = _device(_card(panel, "claude-b"), "pc")
+    assert claude_b_pc.index("no reading") < claude_b_pc.index("same login as claude-default")
+    cursor = _card(_panel(cursor_snapshot(tmp_path / "cursor")), "cursor-ultra")
+    for device in ("box", "mac", "pc"):
+        assert "read " not in _text(_device(cursor, device)) and "no reading" not in _device(cursor, device)
 
 
 def test_a_mismatch_names_the_account_with_the_same_login(tmp_path: Path) -> None:
@@ -276,21 +301,24 @@ def test_a_cursor_card_shows_plan_doctor_status_login_command_and_not_tracked_re
     assert "plan" not in _facts(_card(_panel(_cursor_snapshot(tmp_path / "again")), "claude-b"))
 
 
-def _run(tmp_path: Path, snapshot: dict) -> dict:
+def _run(tmp_path: Path, snapshot: dict, actions: list | None = None) -> dict:
     from lib.dashboard_page import page_script
-    html = render_pages(snapshot)["settings.html"]
+    html = render_pages(snapshot)["health.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path, HARNESS, script, snapshot, "settings", BAR + ["settings", "accounts"], [])
+    return layout.run_harness(tmp_path, HARNESS, script, snapshot, "health", BAR + ["settings", "accounts"],
+                              actions or [])
 
 
 @needs_node
 def test_script_draws_the_accounts_like_the_server(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
+    snapshot = _snapshot(tmp_path, make=stale_world)
     account = next(a for a in snapshot["accounts"] if a["id"] == "claude-default")
     account["seven_day_used"], account["headroom"] = 0.97, 0.03
-    out = _run(tmp_path / "run", snapshot)
+    out = _run(tmp_path / "run", snapshot, [["advance", 3600]])
     server = _panel(snapshot)
+    for text in ("read 1m 00s ago", "stale, read 1d 1h ago", "no reading"):
+        assert text in out["html"]["accounts"]
     assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
     for flag in NOT_DOCUMENTED:
         assert flag not in out["html"]["accounts"]
@@ -340,10 +368,10 @@ def _signed_in(tmp_path: Path, actions: list | None = None, reply: dict | None =
                snapshot: dict | None = None) -> dict:
     from lib.dashboard_page import page_script
     snapshot = snapshot or _snapshot(tmp_path)
-    html = render_pages(snapshot)["settings.html"]
+    html = render_pages(snapshot)["health.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path / "run", _session_harness(SIGNED_IN, reply), script, snapshot, "settings",
+    return layout.run_harness(tmp_path / "run", _session_harness(SIGNED_IN, reply), script, snapshot, "health",
                               BAR + ["settings", "accounts"], actions or [])
 
 
@@ -376,11 +404,11 @@ def _set(within: dict, props: dict, **attr: str) -> list:
 def test_signed_out_the_accounts_panel_has_no_controls(tmp_path: Path) -> None:
     from lib.dashboard_page import page_script
     snapshot = _snapshot(tmp_path)
-    html = render_pages(snapshot)["settings.html"]
+    html = render_pages(snapshot)["health.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
     out = layout.run_harness(tmp_path / "run", _session_harness({"signed_in": False}), script, snapshot,
-                             "settings", BAR + ["settings", "accounts"], [])
+                             "health", BAR + ["settings", "accounts"], [])
     accounts = out["html"]["accounts"]
     assert "Sign in with GitHub" in out["text"]["settings"]
     for needle in ("st-ctl", "<button", "<input", "<select", "data-op"):
@@ -428,11 +456,11 @@ ADD_BUTTON = '<button type="button" data-op="add"( disabled="")?>Add account</bu
 def _add_form_after(tmp_path: Path, harness: list[str]) -> str:
     from lib.dashboard_page import page_script
     snapshot = _snapshot(tmp_path)
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["settings.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["health.html"]
     script = page_script(snapshot.get("statechart"))
     page = _session_harness(SIGNED_IN).replace(GENERATED, DISABLED + GENERATED, 1)
     actions = [_set(ADD, {"value": value}, **{"data-field": "harness"}) for value in harness]
-    out = layout.run_harness(tmp_path / "run", page, script, snapshot, "settings", BAR + ["settings", "accounts"],
+    out = layout.run_harness(tmp_path / "run", page, script, snapshot, "health", BAR + ["settings", "accounts"],
                              actions)
     accounts = out["html"]["accounts"]
     start = accounts.index('data-form="add"')
@@ -633,11 +661,11 @@ def _relay(tmp_path: Path, actions: list, replies: list | tuple = (), *, account
            snapshot: dict | None = None) -> dict:
     from lib.dashboard_page import page_script
     snapshot = snapshot or _snapshot(tmp_path)
-    html = render_pages(snapshot)["settings.html"]
+    html = render_pages(snapshot)["health.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
     return layout.run_harness(tmp_path / "run", _relay_harness(account_signin, list(replies)), script, snapshot,
-                              "settings", BAR + ["settings", "accounts"], actions)
+                              "health", BAR + ["settings", "accounts"], actions)
 
 
 def _requests(out: dict) -> list[tuple]:
@@ -888,3 +916,20 @@ def test_polling_keeps_focus_on_the_panel_buttons(tmp_path: Path, op: str) -> No
     for name in ("tick", "changed"):
         focus = _focused(out, name)
         assert focus is not None and focus["op"] == op, name
+
+
+def test_a_cursor_card_with_a_recorded_reading_shows_the_window_numbers(tmp_path: Path) -> None:
+    card = _card(_panel(recorded_cursor_snapshot(tmp_path)), "cursor-ultra")
+    facts = _facts(card)
+    assert (facts["5h used"], facts["7d used"], facts["headroom"]) == ("—", "1%", "99% · floor 5%")
+    assert "usage" not in facts
+    assert "not tracked" not in card
+
+
+@needs_node
+def test_script_draws_a_recorded_cursor_card_like_the_server(tmp_path: Path) -> None:
+    snapshot = recorded_cursor_snapshot(tmp_path)
+    out = _run(tmp_path / "run", snapshot)
+    server = _panel(snapshot)
+    assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
+    assert "not tracked" not in _card(out["html"]["accounts"], "cursor-ultra")

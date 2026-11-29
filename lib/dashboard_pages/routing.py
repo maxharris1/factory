@@ -13,8 +13,9 @@ TITLE = "Role routing"
 SOURCE_WORDS = {"roles": "roles", "budget_overrides": "budget override", "inherit": "inherit", "unset": "not set"}
 NOTE = ("The first eligible candidate in each list runs. A roles effort above the budget's ceiling is cut to it; "
         "a budget override runs as written. Each runs line is the model and effort a new job gets once the bot's "
-        "waiter-<bot>.yml argv is applied; CLI default means the harness picks. A repository's factory.md "
-        "routing.slots override runs as written and is not shown.")
+        "waiter-<bot>.yml argv is applied; CLI default means the harness picks. A repository line is a project "
+        "whose factory.md routing replaces the list, as the poller last read it.")
+REPO_WORDS = {"factory-override": "factory.md routing.slots", "factory-fallback": "factory.md fallback"}
 UNROUTED = ("A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
             "waiter's own values: ")
 
@@ -29,17 +30,20 @@ def _values(found: dict) -> str:
     return f"{_value(found['model'], found['model_source'])} · {_value(found['effort'], found['effort_source'])}"
 
 
-def _runs(found: dict, flags: list[str]) -> str:
-    return f'<div class="rt-runs">runs {_values(found)}{"".join(_span("rt-flag", flag) for flag in flags)}</div>'
+def _runs(found: dict, flags: list[str], who: str = "") -> str:
+    tail = "".join(_span("rt-flag", flag) for flag in flags)
+    return f'<div class="rt-runs">{_e(who)}runs {_values(found)}{tail}</div>'
 
 
-def _flags(cand: dict, builder: str | None) -> list[str]:
+def _flags(cand: dict) -> list[str]:
     effective = cand["effective"]
     flags = [f"waiter {pinned} replaced" for pinned in effective["replaced"].values()]
     if effective["applied"] is False:
-        flags.append("routing.yml flags not added by this waiter")
-    if cand.get("on_builder") is False:
-        flags.append(f"skipped: the builder runs on {builder}")
+        flags.append("routed flags not added by this waiter")
+    if "plans_for" in cand:
+        harness = cand["harness"]
+        flags.append(f"plans for {', '.join(cand['plans_for'])}" if cand["plans_for"]
+                     else f"skipped: no build kind builds on {harness}")
     return flags
 
 
@@ -56,15 +60,34 @@ def _pool(items: list[str]) -> str:
     return f'<ol class="rt-pool">{"".join(items)}</ol>'
 
 
+def _plan_line(entry: dict) -> str:
+    if entry["builder"] is None:
+        return f"{entry['build']} falls back to factory.md's builder; its plan pick is not shown"
+    return f"{entry['build']} builds on {entry['builder']}, with no plan candidate on it: the build pick plans"
+
+
+def _repo(entry: dict) -> str:
+    head = f"{_e(entry['repo'] + ' · ' + REPO_WORDS[entry['source']] + ': ')}{_head(entry)}"
+    return f'<div class="rt-repo">{head}{_runs(entry["effective"], _flags(entry))}</div>'
+
+
 def _dispatched(row: dict) -> str:
-    if not row["candidates"]:
+    if row["candidates"]:
+        items = [f"<li>{_head(cand)}{_runs(cand['effective'], _flags(cand))}</li>" for cand in row["candidates"]]
+        pool = _pool(items)
+    else:
         side = "reviewer" if row["role"] == "review" else "builder"
-        return _span("muted", f"falls back to factory.md {side}: its model, else the waiter's")
-    builder = row.get("builder")
-    items = [f"<li>{_head(cand)}{_runs(cand['effective'], _flags(cand, builder))}</li>" for cand in row["candidates"]]
-    if row.get("plans") != "build":
-        return _pool(items)
-    return f'{_pool(items)}<div class="rt-plans">{_e(f"no plan candidate on {builder}: the build pick plans")}</div>'
+        pool = _span("muted", f"falls back to factory.md {side}: its model, else the waiter's")
+    plans = "".join(f'<div class="rt-plans">{_e(_plan_line(entry))}</div>'
+                    for entry in row.get("plans", []) if entry["rank"] is None)
+    return pool + plans + "".join(_repo(entry) for entry in row.get("repos", []))
+
+
+def _qa(row: dict) -> str:
+    if not row["runners"]:
+        return _span("muted", "no repository's factory.md names a qa runner")
+    return "".join(_runs(runner, ["routing.yml not applied"], f"{runner['repo']} · {runner['runner']}: ")
+                   for runner in row["runners"])
 
 
 def _launched(row: dict) -> str:
@@ -73,6 +96,8 @@ def _launched(row: dict) -> str:
     pool = _pool([f"<li>{_head(cand)}</li>" for cand in row["candidates"]])
     if row["launch"] is None:
         return pool + _span("muted", "no factory launcher")
+    if "runners" in row:
+        return pool + _qa(row)
     return pool + _runs(row["runs"], ["routing.yml not applied"])
 
 

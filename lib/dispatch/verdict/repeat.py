@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
 
+from lib import job_detail
 from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words
 from lib.dispatch.qa import QaFix, failed_column
@@ -183,11 +184,11 @@ def _stopped_rule(wake: str) -> str:
 
 def _repeat_finding(connection: sqlite3.Connection, ticket: TrackedTicket, verdict_id: str) -> frozenset[str]:
     wake = connection.execute(
-        "SELECT detail FROM jobs WHERE dedupe_key = ?",
+        "SELECT id, detail FROM jobs WHERE dedupe_key = ?",
         (f"t3-repeat:{_scope(ticket.repo, ticket.ticket_id)}:{verdict_id}",),
     ).fetchone()
     if wake is not None:
-        return frozenset({_stopped_rule(str(wake["detail"]))})
+        return frozenset({_stopped_rule(str(job_detail.load_row(connection, wake["id"], wake["detail"])))})
     ruled = connection.execute(
         """
         SELECT finding_ids FROM engine_decisions
@@ -463,7 +464,7 @@ class RepeatBlockMixin:
         qa: QaFix | None,
         states: tuple[str, ...] = REVISE_ROUND_STATES,
     ) -> tuple[bool, str]:
-        from lib.dispatch.rule_engine import prior_grants
+        from lib.dispatch.review import prior_grants
         from lib.evidence.findings import blocking_ids
 
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -490,7 +491,7 @@ class RepeatBlockMixin:
                 granted = _released_by(connection, ticket, comment.id, "repeat") == "engine"
                 connection.commit()
                 if granted:
-                    self._apply_engine_grants(ticket)
+                    self.review.apply_engine_grants(ticket)
                 else:
                     self._write_state_label(ticket, "waiting-max")
                 return True, str(prior["outcome"])
@@ -533,7 +534,7 @@ class RepeatBlockMixin:
                 """,
                 (*key, comment.id, failed_column(qa), json.dumps(sorted(repeated_ids))),
             )
-            granted = engine and self._rule_on_repeat(
+            granted = engine and self.review.on_repeat(
                 connection, ticket, comment, repeated_ids, stops, prior_grant, reported_round
             )
             if granted:
@@ -554,7 +555,7 @@ class RepeatBlockMixin:
                     RoundGrant.engine(comment),
                 )
                 connection.commit()
-                self._apply_engine_grants(ticket)
+                self.review.apply_engine_grants(ticket)
                 return True, "waiting-max-repeat"
             self.queue.enqueue_in_transaction(
                 connection,

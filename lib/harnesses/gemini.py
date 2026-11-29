@@ -6,7 +6,7 @@ from typing import Any
 
 from lib.harnesses import AccountIsolation, StreamFlags, register
 
-GEMINI_EVENTS = frozenset({"init", "message", "tool_use", "tool_result", "error", "result"})
+GEMINI_EVENTS = frozenset({"init", "step_update", "result"})
 AUTH_OVERRIDES = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -19,6 +19,7 @@ AUTH_OVERRIDES = (
     "GOOGLE_GEMINI_BASE_URL",
     "GEMINI_CLI_CUSTOM_HEADERS",
 )
+UNSET = (*AUTH_OVERRIDES, "GEMINI_CLI_HOME")
 
 
 class GeminiDriver:
@@ -26,6 +27,7 @@ class GeminiDriver:
     bot_user: str = "gemini-bot"
     skills_dir: str = ".gemini/skills"
     end_events: frozenset[str] = frozenset({"result"})
+    wrapper_binaries: frozenset[str] = frozenset()
 
     def family_for_model(self, model: str | None) -> str | None:
         return "google"
@@ -42,7 +44,7 @@ class GeminiDriver:
         return ()
 
     def matches_binary(self, basename: str) -> bool:
-        return basename == "gemini"
+        return basename == "agy"
 
     def stream_flags(self, argv: Sequence[str], bot_harness: str | None = None) -> StreamFlags:
         cmd = list(argv)
@@ -54,11 +56,11 @@ class GeminiDriver:
         harness = None if wrapper else "gemini"
         if wrapper and not (rest and rest[0].startswith("-")):
             return StreamFlags(cmd, None, False, "wrapper does not pass harness options")
-        has_prompt = any(
-            part in ("-p", "--prompt") or part.startswith("--prompt=")
+        print_mode = any(
+            part in ("-p", "--print", "--prompt") or part.startswith(("--print=", "--prompt="))
             for part in rest
         )
-        if not has_prompt:
+        if not print_mode:
             return StreamFlags(cmd, harness, False, "not print mode")
         if any(
             part in ("-o", "--output-format") or part.startswith("--output-format=")
@@ -73,6 +75,9 @@ class GeminiDriver:
             "gemini wrapper" if wrapper else "gemini",
         )
 
+    def event_kind(self, event: Mapping[str, Any]) -> object:
+        return event.get("event")
+
     def handles_event(self, kind: object) -> bool:
         return isinstance(kind, str) and kind in GEMINI_EVENTS
 
@@ -80,22 +85,17 @@ class GeminiDriver:
         summary._gemini(kind, event, now)
 
     def probe_usage(self, payload: object, now: float) -> list[Any]:
-        # Gemini CLI `/stats model` is interactive REPL-only; there is no
-        # non-interactive quota command that avoids reading credential files (#1412).
-        return []
+        """The readings in `agy -p /usage --output-format json`'s reply."""
+        from lib import usage_readings
+
+        return usage_readings.parse_agy_usage(payload, now)
 
     def handoff_marker(self, event: Mapping[str, Any]) -> str | None:
-        kind = event.get("type")
-        if kind == "result":
-            for key in ("response", "result"):
-                text = event.get(key)
-                if isinstance(text, str):
-                    return text
+        if event.get("event") != "result":
             return None
-        if kind == "message" and event.get("role") == "assistant":
-            text = event.get("content")
-            return text if isinstance(text, str) else None
-        return None
+        payload = event.get("result")
+        text = payload.get("response") if isinstance(payload, dict) else None
+        return text if isinstance(text, str) else None
 
 
 DRIVER = GeminiDriver()

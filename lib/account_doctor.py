@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import re
@@ -11,11 +10,11 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
-from lib import attention, lane_limit
+from lib import attention, epoch, lane_limit
 from lib.harness_env import account_tokens, harness_env
-from lib.harnesses.gemini import AUTH_OVERRIDES as GEMINI_AUTH_OVERRIDES
+from lib.harnesses.gemini import AUTH_OVERRIDES as GEMINI_AUTH_OVERRIDES, UNSET as _GEMINI_UNSET
 from lib.machines_yml import Device, MachinesConfig
 from lib.remote import (
     _UNTRACE,
@@ -27,15 +26,13 @@ from lib.remote import (
     _login,
 )
 
-if TYPE_CHECKING:
-    from lib.queue import SQLiteJobQueue
-
 Status = Literal["ok", "signed-out", "mismatch", "unreachable"]
 Harness = Literal["claude", "codex", "cursor", "gemini"]
 Source = Literal["preflight", "runtime", "doctor"]
 
 TABLE = "account_signins"
 HOLDS = "signin_holds"
+DROPS = "signin_drops"
 REASON = "account-signin"
 INTERVAL_SECONDS = 30 * 60
 HELD_INTERVAL_SECONDS = 2 * 60
@@ -68,6 +65,15 @@ CREATE TABLE IF NOT EXISTS {HOLDS} (
     PRIMARY KEY (account, device)
 )
 """
+_DROPS_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {DROPS} (
+    account TEXT NOT NULL,
+    device TEXT NOT NULL,
+    since REAL NOT NULL,
+    announced INTEGER NOT NULL CHECK (announced IN (0,1)),
+    PRIMARY KEY (account, device)
+)
+"""
 _SIGNOUTS_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {SIGNOUTS} (
     account TEXT NOT NULL,
@@ -90,6 +96,8 @@ NOT_LOGGED_IN = "not logged in"
 NOT_UNDERSTOOD = "status reply not understood"
 EXIT_NONZERO = "status command exited nonzero"
 PARTIAL_LOGIN = "partly signed in"
+CLI_NOT_FOUND = "harness CLI not found"
+COMMAND_NOT_FOUND = 127
 _INCONCLUSIVE = frozenset({NOT_UNDERSTOOD, EXIT_NONZERO})
 NO_IDENTITY = "sign-in names no org and email"
 TOKEN_AUTH = "auth from a token variable, not the account folder"
@@ -115,7 +123,8 @@ _SIGNED_OUT = {
         re.IGNORECASE,
     ),
     "gemini": re.compile(
-        r"Please sign in|not signed in|Launch the CLI without arguments to sign in", re.IGNORECASE
+        r"Please sign in|not signed in|Launch the CLI without arguments to sign in|authentication required",
+        re.IGNORECASE,
     ),
 }
 
@@ -133,7 +142,6 @@ _CURSOR_STATES: dict[str, tuple[bool, str]] = {
 }
 GEMINI_SIGNED_OUT = "Please sign in to view available models"
 _GEMINI_MODEL_ROW = re.compile(r"(?P<model>[a-z0-9]+(?:\.[a-z0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)+)\s+(?P<name>\S.*)")
-_GEMINI_UNSET = (*GEMINI_AUTH_OVERRIDES, "GEMINI_CLI_HOME")
 
 
 @dataclass(frozen=True)
@@ -169,6 +177,15 @@ class Hold:
     seen: float
     source: Source
     reason: str
+
+
+@dataclass(frozen=True)
+class Drop:
+    account: str
+    device: str
+    harness: Harness
+    since: float
+    reading: str
 
 
 @dataclass(frozen=True)
@@ -428,7 +445,7 @@ def _probe_accounts(
         return [_unreached(account, device.name, harness, SSH_DOWN) for account in accounts]
     replies = _replies(exchanged.stdout, len(accounts), split=_STATUS[harness].stderr == "split")
     return [
-        _STATUS[harness].parse(account, device.name, *replies[index]) if index in replies
+        _read(harness, account, device.name, *replies[index]) if index in replies
         else _unreached(account, device.name, harness, NO_REPLY)
         for index, account in enumerate(accounts)
     ]
@@ -441,6 +458,12 @@ class SignedOut(Exception):
         self.device = device
         self.harness = harness
         self.detail = detail
+
+
+def _read(harness: Harness, account: str, device: str, code: int, stdout: bytes, stderr: bytes) -> Probe:
+    if code == COMMAND_NOT_FOUND:
+        return Probe(account, device, harness, True, False, None, None, None, CLI_NOT_FOUND)
+    return _STATUS[harness].parse(account, device, code, stdout, stderr)
 
 
 def _probe_local(
@@ -458,9 +481,11 @@ def _probe_local(
             timeout=PROBE_TIMEOUT_SECONDS,
             check=False,
         )
+    except FileNotFoundError:
+        return _read(harness, account, device.name, COMMAND_NOT_FOUND, b"", b"")
     except (OSError, subprocess.TimeoutExpired):
         return _unreached(account, device.name, harness, NO_REPLY)
-    return status.parse(account, device.name, done.returncode, done.stdout, done.stderr or b"")
+    return _read(harness, account, device.name, done.returncode, done.stdout, done.stderr or b"")
 
 
 def check_login(
@@ -547,7 +572,10 @@ _STEP: dict[Status, str] = {
     "mismatch": "sign {account} in to its own account as {login} on {device}: {command}" + _THEN,
     "unreachable": "fix ssh to {device} for {harness}" + _THEN,
 }
-_TOKEN_STEP = "remove the token export from {login}'s login profile on {device}" + _THEN
+_DETAIL_STEP = {
+    TOKEN_AUTH: "remove the token export from {login}'s login profile on {device}" + _THEN,
+    CLI_NOT_FOUND: "install the {harness} CLI for {login} on {device}" + _THEN,
+}
 
 
 def login_command(harness: Harness, home: str | None) -> str:
@@ -565,7 +593,7 @@ def login_command(harness: Harness, home: str | None) -> str:
 def _step(row: SignIn, config: MachinesConfig) -> str:
     harness = config.account(row.account).harness
     path = None if row.status == "unreachable" else config.account_home(row.device, harness, row.account)
-    template = _TOKEN_STEP if row.detail == TOKEN_AUTH else _STEP[row.status]
+    template = _DETAIL_STEP.get(row.detail, _STEP[row.status])
     return template.format(
         account=row.account,
         device=row.device,
@@ -579,17 +607,20 @@ def _definite(row: SignIn) -> bool:
     return row.status == "mismatch" or (row.status == "signed-out" and row.detail not in _INCONCLUSIVE)
 
 
+def _shown(row: SignIn, hold: Hold | None) -> SignIn:
+    return replace(row, status="signed-out", detail=hold.reason) if hold is not None and not _definite(row) else row
+
+
+def _reading(row: SignIn, config: MachinesConfig) -> str:
+    return f"{row.status}; run: {_step(row, config)}; {row.detail}"
+
+
 def flags(
     rows: Sequence[SignIn], holds: Mapping[tuple[str, str], Hold], config: MachinesConfig, repo: str
 ) -> dict[tuple[str, str, str], str]:
-    shown = [
-        replace(row, status="signed-out", detail=holds[row.account, row.device].reason)
-        if (row.account, row.device) in holds and not _definite(row) else row
-        for row in rows
-    ]
+    shown = [_shown(row, holds.get((row.account, row.device))) for row in rows]
     return {
-        (repo.lower(), f"{row.account}@{row.device}", REASON):
-            f"{row.status}; run: {_step(row, config)}; {row.detail}"
+        (repo.lower(), f"{row.account}@{row.device}", REASON): _reading(row, config)
         for row in shown
         if row.status != "ok"
     }
@@ -669,10 +700,11 @@ def release_pair(connection: sqlite3.Connection, account: str, device: str, owne
 
 def signing_out(connection: sqlite3.Connection, now: float) -> frozenset[tuple[str, str]]:
     connection.execute(_SIGNOUTS_SCHEMA)
+    epoch.register(connection)
     return frozenset(
         (str(account), str(device))
         for account, device in connection.execute(
-            f"SELECT account, device FROM {SIGNOUTS} WHERE since > ?", (now - SIGNOUT_LEASE_SECONDS,)))
+            f"SELECT account, device FROM {SIGNOUTS} WHERE {epoch.sql('since')} > ?", (now - SIGNOUT_LEASE_SECONDS,)))
 
 
 def fence_signins(connection: sqlite3.Connection, pairs: Collection[tuple[str, str]], now: float) -> bool:
@@ -746,15 +778,41 @@ def _drop_unlisted_holds(connection: sqlite3.Connection, rows: Sequence[SignIn])
     )
 
 
+def _record_drops(
+    connection: sqlite3.Connection,
+    rows: Sequence[SignIn],
+    holds: Mapping[tuple[str, str], Hold],
+    probed_at: float,
+    deliberate: tuple[str, str] | None,
+) -> None:
+    connection.executemany(
+        f"INSERT INTO {DROPS} (account, device, since, announced) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(account, device) DO UPDATE SET announced = MAX(announced, excluded.announced)",
+        [(row.account, row.device, probed_at, int((row.account, row.device) == deliberate)) for row in rows
+         if (row.status == "signed-out" and row.detail not in _INCONCLUSIVE)
+         or ((row.account, row.device) in holds and row.status != "ok")],
+    )
+    listed = {(row.account, row.device) for row in rows}
+    connection.executemany(
+        f"DELETE FROM {DROPS} WHERE account = ? AND device = ?",
+        [(row.account, row.device) for row in rows if row.status == "ok"]
+        + [(account, device) for account, device in connection.execute(f"SELECT account, device FROM {DROPS}")
+           if (account, device) not in listed],
+    )
+
+
 def write(
     connection: sqlite3.Connection,
     rows: Sequence[SignIn],
     config: MachinesConfig,
     repo: str | None,
     probed_at: float,
+    *,
+    deliberate: tuple[str, str] | None = None,
 ) -> None:
     ensure_table(connection)
     connection.execute(_HOLDS_SCHEMA)
+    connection.execute(_DROPS_SCHEMA)
     attention.ensure_table(connection)
     connection.execute("BEGIN IMMEDIATE")
     try:
@@ -774,12 +832,36 @@ def write(
             [(row.account, row.device, probed_at) for row in rows if row.status == "ok"],
         )
         _drop_unlisted_holds(connection, rows)
+        holds = _holds(connection)
+        _record_drops(connection, rows, holds, probed_at, deliberate)
         if repo is not None:
-            attention.sync(connection, (REASON,), (repo,), flags(rows, _holds(connection), config, repo), probed_at)
+            attention.sync(connection, (REASON,), (repo,), flags(rows, holds, config, repo), probed_at)
         connection.execute("COMMIT")
     except BaseException:
         connection.execute("ROLLBACK")
         raise
+
+
+def take_unannounced(connection: sqlite3.Connection, config: MachinesConfig) -> list[Drop]:
+    ensure_table(connection)
+    connection.execute(_DROPS_SCHEMA)
+    declared = {(account, device.name) for device in config.devices for harness in _STATUS
+                for account in config.accounts_on(device.name, harness)}
+    holds = _holds(connection)
+    taken = [
+        (since, SignIn(*row)) for since, *row in connection.execute(
+            f"SELECT d.since, s.account, s.device, s.status, s.auth_method, s.subscription_type, s.fingerprint, "
+            f"s.checked_at, s.detail FROM {DROPS} d JOIN {TABLE} s ON s.account = d.account AND s.device = d.device "
+            "WHERE d.announced = 0 ORDER BY d.since, d.account, d.device")
+        if (row[0], row[1]) in declared
+    ]
+    connection.executemany(f"UPDATE {DROPS} SET announced = 1 WHERE account = ? AND device = ?",
+                           [(row.account, row.device) for _, row in taken])
+    return [
+        Drop(row.account, row.device, config.account(row.account).harness, since,
+             _reading(_shown(row, holds.get((row.account, row.device))), config))
+        for since, row in taken
+    ]
 
 
 def observe(config: MachinesConfig, transport: ByteTransport, now: float) -> list[SignIn]:
@@ -795,14 +877,9 @@ def run(
     transport: ByteTransport,
     now: float,
     repo: str | None,
+    *,
+    deliberate: tuple[str, str] | None = None,
 ) -> list[SignIn]:
     rows = observe(config, transport, now)
-    write(connection, rows, config, repo, now)
+    write(connection, rows, config, repo, now, deliberate=deliberate)
     return rows
-
-
-def check(
-    queue: SQLiteJobQueue, transport: ByteTransport, repo: str | None, config: MachinesConfig, now: float
-) -> None:
-    with contextlib.closing(queue.connect()) as connection:
-        run(connection, config, transport, now, repo)

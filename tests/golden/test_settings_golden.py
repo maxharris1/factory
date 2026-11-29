@@ -9,13 +9,13 @@ NAME = page_name(__file__)
 
 GOLDEN = {
     "settings.CSS": "6d28070b6f594121087183618668c453fadcae7644fa256dd493bce321f334c9",
-    "settings.SCRIPT": "d46f60efba23c4a043d1eadd1810faf435e72c8beeecbdc519f3ab9d77c7a3dc",
+    "settings.SCRIPT": "b783b598b1a2b82dffbe11adcfd329d0637a33b5a22fab1ae2bac53628d5cb2d",
     "seeded/main": "5fcd6365b9b111a4793a9885a6a5590189bbd2bc081bcfb209426850758f87d3",
-    "seeded/chrome": "c4f48dbfb205e2d0320599d921b528d0fd2bd45478ff4010b9a9233c344c5b12",
+    "seeded/chrome": "ab6929423a5f07fb1c4a8a7d80c2a6c1127de6fadf19a3b15686f7c1c3e72780",
     "hostile/main": "5fcd6365b9b111a4793a9885a6a5590189bbd2bc081bcfb209426850758f87d3",
-    "hostile/chrome": "2d0ebd9ffc8c56e23d24c8e5e433bce31914e65fc4966a802f583431ec409933",
+    "hostile/chrome": "2e7e081c86450214e0d7ddcc19077fab9bf272d732d855bd787e9f12754f29a6",
     "empty/main": "5fcd6365b9b111a4793a9885a6a5590189bbd2bc081bcfb209426850758f87d3",
-    "empty/chrome": "57e64f505d92c35ef075d2f9d788f9c6e1d687f1f3945295fe9e0c763785f1d9",
+    "empty/chrome": "af962c3d99d7e03cd2124b2ff32ed586298bf6712a2c277794978a7dd9380032",
 }
 
 

@@ -36,6 +36,7 @@ class HarnessDriver(Protocol):
     bot_user: str
     skills_dir: str
     end_events: frozenset[str]
+    wrapper_binaries: frozenset[str]
 
     def family_for_model(self, model: str | None) -> str | None:
         """Model family owned by this harness (e.g. 'anthropic', 'openai', 'google')."""
@@ -61,8 +62,12 @@ class HarnessDriver(Protocol):
         """Return ``StreamFlags`` with structured JSON stream flags injected if applicable."""
         ...
 
+    def event_kind(self, event: Mapping[str, Any]) -> object:
+        """The stream event's kind as this harness names it."""
+        ...
+
     def handles_event(self, kind: object) -> bool:
-        """True when a parsed stream-JSON event ``type`` belongs to this driver."""
+        """True when a stream event of this ``event_kind`` belongs to this driver."""
         ...
 
     def parse_event(self, summary: Any, kind: str, event: dict[str, Any], now: float) -> None:
@@ -101,6 +106,12 @@ def find(name: str | None) -> HarnessDriver | None:
     if not name:
         return None
     return _REGISTRY.get(name)
+
+
+def takes_harness_flags(name: str | None, basename: str) -> bool:
+    """True when a command whose argv[0] has this basename is ``name``'s own binary or its known wrapper."""
+    driver = find(name)
+    return driver is not None and (driver.matches_binary(basename) or basename in driver.wrapper_binaries)
 
 
 def all_drivers() -> tuple[HarnessDriver, ...]:

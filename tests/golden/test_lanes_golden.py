@@ -2,25 +2,27 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lib.dashboard_pages import ci, cockpit, lanes
+from lib.dashboard_pages import ci, cockpit, counts, lanes
 from tests.golden.pages import page_digests, page_name, record, substitutions
 
 NAME = page_name(__file__)
 
 GOLDEN = {
-    "lanes.CSS": "edb935d198032eb97ddbc3f1c3a567615c9e9c5d92f59debc9af2389518dea94",
-    "lanes.SCRIPT": "980b2880e4f16bd015928d8c4b66fe73fb8dd2d6495aa36406c74e64a23aff26",
+    "lanes.CSS": "84c6d0cbd94d42a64b9756d984837a8fdbaa39f2b90ca253d9e32971aa21d829",
+    "lanes.SCRIPT": "2fff1c74050f757528e32870f3a5dcde326584c08f231ddd5f99a166f9393dd2",
     "ci.CSS": "544cfa203943aaabe9f99f5e42e54dfed2fb9d9d4a505db18a8b125e2b12c883",
     "ci.SCRIPT": "b911e0070f5debca7d894695d5484929f5abc168b05e1665bc793351c463bc34",
-    "cockpit.CSS": "2bddd9fe81e8baf1d6f29272a6eba6ee66f5ebd00860f1fb7e9cdca1fce763e6",
-    "cockpit.SCRIPT": "c2110e91918538773e559ae2846b4dc96844d9ded357a2374b8f46028f898e67",
-    "__LANES__": "0a070c5626c19ae07dc2fd8adfb927643b397d9899d61f93f67b20ee6f76e617",
-    "seeded/main": "bb842118ba687d913788c3f03d6a959aee29cdff79d661695f1db635dbf79736",
-    "seeded/chrome": "aadbe4dfbea694de291073438eca2d8b35ecfd9fbd09e4249c76dff8e9c29bd0",
-    "hostile/main": "bb842118ba687d913788c3f03d6a959aee29cdff79d661695f1db635dbf79736",
-    "hostile/chrome": "6381d02d574e86bfc1d9eb1cb283877a3e3f07d5a7cb1d4a425b0883c5411ef4",
-    "empty/main": "0430eee7a74cc525784e083c329b0a6dbfd65540dab0d05e13bbdc9862876745",
-    "empty/chrome": "d8299bd08e7a667a0f7eef8243d7c3289688d19b6059608781e484db8564bb69",
+    "cockpit.CSS": "b4a22253c8f8d79d52557f43efaf97b8d99fe8ec71eb5eb295234e5ee1d84f4c",
+    "cockpit.SCRIPT": "a245bfe1f23fdcb617d61bf79fe4aae343d73fa875f33468e1735dd6ee60e904",
+    "counts.CSS": "fc5e8cfaa290c726bc5d6a5fb5bff25dd9bbff75864feb867f4419cbabc0ca02",
+    "counts.SCRIPT": "c65d30a7f29d994eb2324ccc339defe2ad8edc7da28db9f6d21b854f4af30c0a",
+    "__LANES__": "bc3cee1b106fa22bdd902b9750f3f5e820a22a479e6e624a1fd88e77091b4976",
+    "seeded/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
+    "seeded/chrome": "93ad3ca0eb36a1d294ab167bcb6b1242ae900fe0db81c0cefcdd119288ef6308",
+    "hostile/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
+    "hostile/chrome": "794be4754f2624a81b9d295c9aaedfe234da12e1633e2a44a8fed77560b1a3fa",
+    "empty/main": "0a5da8f27f8d251de6e625ad1456e7aef3bb7f4f9b329da22b6a56c17d158dc8",
+    "empty/chrome": "2daa26c130e43cf3716873a27dc86223f95e191cb27a350787dc68a93607f00e",
 }
 
 
@@ -32,6 +34,8 @@ def digests(root: Path) -> dict[str, str]:
         "ci.SCRIPT": ci.SCRIPT,
         "cockpit.CSS": cockpit.CSS,
         "cockpit.SCRIPT": cockpit.SCRIPT,
+        "counts.CSS": counts.CSS,
+        "counts.SCRIPT": counts.SCRIPT,
         "__LANES__": substitutions(None)["__LANES__"],
     }, root)
 

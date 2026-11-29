@@ -22,6 +22,7 @@ class CursorDriver:
     bot_user: str = "cursor-bot"
     skills_dir: str = ".cursor/skills"
     end_events: frozenset[str] = frozenset({"result"})
+    wrapper_binaries: frozenset[str] = frozenset()
 
     def family_for_model(self, model: str | None) -> str | None:
         if not model:
@@ -68,6 +69,9 @@ class CursorDriver:
             True,
             "cursor wrapper" if wrapper else "cursor",
         )
+
+    def event_kind(self, event: Mapping[str, Any]) -> object:
+        return event.get("type")
 
     def handles_event(self, kind: object) -> bool:
         return isinstance(kind, str) and kind in CURSOR_EVENTS

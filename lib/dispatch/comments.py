@@ -79,7 +79,7 @@ class CommentsMixin:
         if self._sync_base_mismatch(ticket) is not None:
             return
         try:
-            self._apply_engine_grants(ticket)
+            self.review.apply_engine_grants(ticket)
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         comments = sorted(ticket.comments, key=_comment_order)
@@ -560,15 +560,14 @@ class CommentsMixin:
             )
 
     def _remember_verdicts(self, ticket: TrackedTicket, comments: Sequence[Comment]) -> None:
-        reviewer = f"{ticket.factory.reviewer_harness}-bot"
         rows = []
         for comment in comments:
             try:
                 fields = parse_comment(comment.body).as_dict()
             except HandoffError:
                 continue
-            if fields.get("kind") == "verdict" and self._trusted(
-                ticket, comment, fields, reviewer, role="reviewer"
+            if fields.get("kind") == "verdict" and self._trusted_reviewer(
+                ticket, comment, fields
             ):
                 head = fields.get("head") or ""
                 rows.append(

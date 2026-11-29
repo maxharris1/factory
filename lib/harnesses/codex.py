@@ -28,6 +28,7 @@ class CodexDriver:
     bot_user: str = "codex-bot"
     skills_dir: str = ".agents/skills"
     end_events: frozenset[str] = frozenset({"turn.completed"})
+    wrapper_binaries: frozenset[str] = frozenset({"codex-review-harness"})
 
     def family_for_model(self, model: str | None) -> str | None:
         return "openai"
@@ -64,6 +65,9 @@ class CodexDriver:
             True,
             reason,
         )
+
+    def event_kind(self, event: Mapping[str, Any]) -> object:
+        return event.get("type")
 
     def handles_event(self, kind: object) -> bool:
         return isinstance(kind, str) and kind in CODEX_EVENTS

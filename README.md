@@ -308,8 +308,9 @@ the job's worker. On Linux the script refuses (exit 125, nothing run) a device
 without `/proc` and a `grep -z`, makes `<workdir_root>/jobs/<job-id>`, records
 the worker's process group and boot id (sshd starts the command in its own
 session) in `.orch-worker.pid` there, and execs the command with `ORCH_JOB_ID`,
-`ORCH_JOB_BOT`, `ORCH_JOB_DEVICE` and `ORCH_JOB_WORKDIR` (not `ORCH_DB`: the
-database stays on the box, and the bot runs `orch job done` there); ssh exits
+`ORCH_JOB_BOT`, `ORCH_TEST_SUITE_MAX`, `ORCH_JOB_DEVICE` and `ORCH_JOB_WORKDIR`
+(not `ORCH_DB`: the database stays on the box, and the bot runs `orch job done`
+there); ssh exits
 with the command's status. The record is never removed. The heartbeat stays
 local and beats while ssh runs; SIGTERM and SIGHUP go to ssh.
 The command runs under the bot's login shell (`bash -lc 'exec "$@"'`), so the
@@ -583,6 +584,37 @@ writes `manual/orch-<UTC stamp>-<label>.db` beside the cycle backup, then keeps
 the newest 5 labelled backups plus any under 48 hours old and deletes the rest,
 with their `-wal` and `-shm` files. It prunes on each `db-backup`, and `orch
 poll` prunes once a day.
+
+*Spilling job detail.* `orch db-spill-detail` moves bulky job detail out of
+`orch.db` into `job-detail/<id>.json` beside it (#653, #1777). Run it in this
+order:
+
+1. `orch db-spill-detail --dry-run` against the live database. It opens the
+   database read-only, takes no lock, writes nothing, and prints the rows and
+   inline bytes of live, replayable and cold jobs, the bytes the cold spill
+   would move, the rows whose detail is not a JSON object, and the ten largest
+   inline keys.
+2. Stop the poller and the waiters (`deploy/poller-service.sh stop`,
+   `deploy/waiter-service.sh <bot> stop`).
+3. `orch db-spill-detail --vacuum`. It holds the poller's lock and exits 1
+   while any `waiter-<bot>.lock` beside the database is held. It writes
+   `manual/orch-<UTC stamp>-pre-spill.db` with the `db-backup` labelled backup
+   (`--dir` moves it) and exits 1, changing no row, unless that copy passes
+   `PRAGMA integrity_check`. It then moves the fixed keys of every job and
+   each key over 1 KB of every cold job (finished, with its ticket merged,
+   done or abandoned), runs `VACUUM` and `wal_checkpoint(TRUNCATE)`, and
+   prints the rows and bytes moved, the backup path and the database size
+   before and after. Without `--vacuum` it spills and leaves the file size
+   alone. `orch poll` and `orch wait` never vacuum.
+4. Start the poller and the waiters again.
+
+To undo it, stop them, move `orch.db` and its `-wal` and `-shm` aside (`orch
+restore-db` refuses an existing database), and run `orch restore-db --db
+<path> --backup <printed backup path>`. Leave `job-detail/` in place.
+
+Afterwards merged readers (the dispatcher, the dashboard, briefs, `move-db`)
+see each job's full detail as before. A raw SQL read of `jobs.detail` sees the
+slim row: its `spilled` key names the keys now in `job-detail/<id>.json`.
 
 *Poll interval.* `poll_seconds` in `orch.yml` may be 30 or 60 (anything else is refused); the shipped value is 30. It is how long `orch poll` sleeps after a cycle finishes, so a cycle's elapsed time includes the work it does: cycle start to cycle start is that work plus `poll_seconds`. The sleep ends when either the wall clock or the monotonic clock reaches `poll_seconds`, so a box VM pause in the sleep does not add the pause on top (issue #470). When the time from one `cycle end` to the next `cycle start` runs more than 10 seconds past `poll_seconds`, poller.log gets an `orch poll: between cycles` line before `cycle start` that gives the sleep's wall and monotonic seconds and any clock jump. The `cycle end` line breaks `after-poll` into `backup`, `dashboard-push` and `self-deploy`. 30 seconds is the poll interval, not a promise that a comment is picked up and acted on within 30 seconds. GitHub is read
 every cycle. Linear keeps its own 60-second cadence and budget: the
@@ -1437,7 +1469,9 @@ exists, so `import` places `orch.db` at the `ORCH_DB` that
 places nothing and starts nothing. Otherwise it adds `machines.<dest>.yml`,
 this host's `machines.yml`, so both hosts' `machines.yml` sit beside the
 snapshot. It merges `job-detail/` into the one beside `orch.db`, and refuses,
-placing nothing, when a file of the same name there differs. Then it places
+placing nothing, when a file of the same name there differs from the export's
+copy by more than keys the export's copy adds (`spill_cold` grows a finished
+job's file by adding keys, so a rollback carries the grown file). Then it places
 `orch.db` with `cp` and `mv`. It never uses `orch restore-db`, which would
 cancel the queued jobs. It removes this host's `orch-retired`, then starts
 `poller-service.sh` first, then the waiter of each bot with
@@ -1625,6 +1659,21 @@ by another owner: 8787 on pc-wsl-cursor-bot)` and exits 3. `orch health
 `needs_attention` is the field the hourly momentum check surfaces. The item
 changes no component's state or reason, so self-heal still skips a held
 tunnel after its one alert.
+
+A job time that is not epoch seconds is a `bad-job-time` item (issue #1787).
+orch.db refuses such a value since #1786, but one stored before that is still
+there. `orch health` reads them from orch.db and lists them. It never prints
+the stored value. Its text ends with a count line,
+`  needs attention: 3 job times are not epoch seconds`, then one line per
+value, such as
+`  needs attention: job 2b81e0489a1349e78012ee59ef76692c finished_at holds text`.
+The kind is `text`, `blob`, `infinity` or `null`. It lists the first 20 by job
+id and then column, and the count line adds ` (first 20 listed)` when there
+are more. `orch health --json` adds one entry per listed value to
+`needs_attention`, after the `tunnel-down` entries, as
+`{"kind": "bad-job-time", "job": <id>, "column": <column>, "stored": <kind>}`,
+and puts the full count in `bad_job_times`. Any such value makes
+`orch health` exit 3. Nothing is migrated. A person repairs the row.
 
 ## Self-heal
 
@@ -1861,6 +1910,16 @@ CLI's own output, captured by `orch job run` for every job and stored in
   timestamp, so rereading an old event never makes it fresh. A newer
   `token_count` whose `rate_limits` is null or missing, or that leaves a
   window out, reads that window as `no reading`.
+- **Gemini:** at a gemini job's start, `orch job run` runs `agy -p /usage
+  --output-format json` (on the job's device, as gemini-bot, with the same
+  Google/Gemini overrides the account doctor unsets; agy answers the slash
+  command with no model turn). Only the `Gemini Models` group is read: its
+  `5h` and `weekly` buckets are `five_hour` and `seven_day`, and `used` is
+  `1 - remaining_fraction`. A bucket whose `reset_time` is missing, not an
+  ISO time with its zone, or not within 30 days of now (the unused
+  third-party pool reports `1970-01-01T00:00:00Z`) reads that window as
+  `no reading`, as Claude and Codex do. A failed or empty probe logs one
+  line and never fails the job.
 
 A window that a reply with other limits leaves null or out, in 3 fresh
 readings in a row for the account on any of its devices (none more than 24
@@ -1870,10 +1929,11 @@ with a Codex plan that reports only its 7-day window. Its `used` stays null,
 and the other window alone is then the account's headroom.
 
 A newer `no reading` replaces older numbers. A window that has reset, or a
-reading older than 24 hours, is `stale` and its `used` is null. Every Cursor
-account shows `not tracked: <reason>` on its own muted row with its plan,
-jobs and devices: the Cursor CLI reports no usage without reading its login
-token. A database without the table shows `no telemetry`.
+reading older than 24 hours, is `stale` and its `used` is null. A Cursor
+account shows the reading `orch usage record` stored on it (source `usage
+record`); with none it shows `not tracked: <reason>` on its own muted row
+with its plan, jobs and devices: the Cursor CLI reports no usage without
+reading its login token. A database without the table shows `no telemetry`.
 
 Each row also shows the account's jobs (`2 running · max 3`, or `no max`)
 and its devices (`signed in on pc, box · running on pc`), from the same read
@@ -1889,7 +1949,7 @@ readings, its own pause and its own Efficiency row. Declare accounts in
 accounts:
   - {id: claude-max-1, harness: claude, plan: max, label: "Claude Max", signed_in_on: [pc, box]}
   - {id: claude-max-2, harness: claude, plan: max, signed_in_on: [pc], max_jobs: 2}
-  - {id: cursor-grok-ultra, harness: external, plan: ultra}
+  - {id: grok-ultra, harness: external, plan: ultra}
 devices:
   - name: pc
     home: /home/{bot}
@@ -1938,15 +1998,15 @@ account and a declared Cursor account that no device names as its login.
 `cursor-bot` on each of those devices with `CURSOR_API_KEY`,
 `CURSOR_AUTH_TOKEN` and `CURSOR_CONFIG_DIR` unset, and keeps only the status
 and a 12-character hash of the user id the reply names, never the email.
-Settings cannot sign a device login out. Cursor usage stays `not tracked`:
-the CLI shows its usage meters only in the interactive `/usage` view, and no
+Settings cannot sign a device login out. No probe reads Cursor usage: the
+CLI shows its usage meters only in the interactive `/usage` view, and no
 documented non-interactive command or API reports used and reset without
-reading the login's credentials. Efficiency and Settings show that reason on
-the account. The Ultra plan's included usage is one weekly pool shared with
-Grok, so the `external` account `cursor-grok-ultra` keeps recording that
-pool from `orch usage record`, and the Cursor account is the CLI login that
-draws on it. Max allowed Cursor as a build and review harness, so `orch.yml`
-no longer lists it in `refused_harnesses`
+reading the login's credentials. Cursor's weekly used and reset are
+recorded on the Cursor account itself (`orch usage record --account
+cursor-ultra`), and Efficiency and Settings show that reading on the
+account's row; there is no pooled row. A Cursor account with no reading
+shows `not tracked` and the reason. Max allowed Cursor as a build and
+review harness, so `orch.yml` no longer lists it in `refused_harnesses`
 (`docs/decisions/1411-cursor-accounts.md`).
 
 Account homes (issues #1183 and #1184). One bot user on one device can run
@@ -1972,6 +2032,8 @@ it with `agy models`, and the sign-in is interactive `agy`. Both run with
 `GOOGLE_GENAI_USE_VERTEXAI`, `GEMINI_CLI_USE_COMPUTE_ADC`, `CLOUD_SHELL`,
 `GOOGLE_GEMINI_BASE_URL`, `GEMINI_CLI_CUSTOM_HEADERS` and `GEMINI_CLI_HOME`
 unset, so no key in the login profile can stand in for the login.
+Its usage is read with `agy -p /usage --output-format json` under the same
+rule at each gemini job's start (Dashboard, above).
 To sign an account in on each device, follow [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
 
 The Accounts panel on the Settings page (issue #1066) adds and removes
@@ -2014,21 +2076,40 @@ every account serving it is limited. Readings also rank accounts for
 placement through the score and the floor (see "Device pool"). They do not
 change which harness builds or reviews a job.
 
-Grok and Cursor usage is visible only to Grok Bot, so an `external` account
-takes readings from a command:
+No factory process can read Grok or Cursor usage, so an `external` account
+or a `cursor` account takes readings from a command:
 
 ```sh
-bin/orch usage record --account cursor-grok-ultra --window weekly --used 0.42 --resets-at 1795467840
+bin/orch usage record --account cursor-ultra --window weekly --used 0.42 --resets-at 1795467840
 ```
 
 `--window` is `five_hour`, `seven_day` or `weekly` (stored as `seven_day`).
 `--used` is a fraction from 0 to 1, `--resets-at` an epoch second within 30
 days, and `--observed-at` (default now) may not be in the future. Only
-accounts with `harness: external` are accepted, and a reading older than
-the stored one is kept out (`kept newer reading`). The command takes no
+declared accounts with `harness: external` or a harness no probe reads
+(today `cursor`) are accepted; Claude, Codex and Gemini accounts are read
+at each job's start and are refused. The reading is stored under the
+account's own harness, and a reading older than the stored one is kept out
+(`kept newer reading`). The command takes no
 credential, cookie or token. A scheduled Grok Bot routine that calls
 `orch usage record` is a separate step that needs Max's approval. This
 ticket does not create it.
+
+To refresh every subscription at once, run:
+
+```sh
+bin/orch usage refresh [--db PATH] [--machines PATH] [--json]
+```
+
+It runs the account doctor, then reads usage for each signed-in Claude,
+Codex and Gemini pair with the scripts a job's start uses, and stores the
+readings. It creates no job row. It prints one line per account and device
+pair: the sign-in status, the 5-hour and 7-day percentages, and `read now`,
+the reading's age and source, or why the pair was not read. A count line
+follows, and `--json` prints the pairs as a list. Cursor is not read and
+stays on `orch usage record`. The command reads no credential file and
+signs nothing in. "Usage refresh" in [docs/ACCOUNTS.md](docs/ACCOUNTS.md)
+has the details.
 
 **Pages.** Every page shares one bar: links to the pages (Lanes, Jobs,
 Activity, Efficiency, in that order), the link state
@@ -2084,10 +2165,12 @@ already listed as stuck, each once).
   (scripted, bot-to-bot, failed), recent verdicts (handled `orch:v1`
   comments by outcome), every tracked ticket and the redacted log tail.
 - **Efficiency** (`efficiency.html`): poll health and Linear-budget health,
-  and handoff savings with a one-line definition of scripted share.
+  and handoff savings with a one-line definition of scripted share. The
+  weekly Evals table sits beside Cost at the top of the page.
 - **Evals** (`evals.html`): the weekly eval reports as one table, a column
   per week, newest first, each value with its change from the previous
   available report, so a delta after a missing week spans two weeks.
+  It has no nav item; Efficiency is its current tab.
 - **Health** (`health.html`, issue #92): every component heartbeat as up,
   stale or down, with last seen in ET, its age, pid, device, version and
   start time, and each harness whose queued jobs have no live waiter (see
@@ -2295,10 +2378,13 @@ claiming a job, a heartbeat, a job finishing, the poller recording a
 verdict) and the end of every poll cycle start `orch dashboard push --once
 --status-only --last-cycle <time>`: a fresh snapshot, of which only
 `status.json` is sent, through the same temp-name upload and one `ssh ... mv`
-rename, so a reader never sees a half-written file. Pushes start at most
-once a second and never while the previous one is still running; a change
-that arrives meanwhile is pushed as soon as both allow, so the last change
-is never dropped. An empty `-wal` counts as none, so the push child's own
+rename, so a reader never sees a half-written file. No push starts while
+the previous one is still running, nor until 5 seconds after the later of
+its start and the watcher tick that saw it end, so even a slow push is
+followed by 5 idle seconds. The watcher settles a finished push on every
+tick, so a change after a quiet spell goes out on the tick that sees it. A
+change that arrives meanwhile is pushed as soon as all of this allows, so
+the last change is never dropped. An empty `-wal` counts as none, so the push child's own
 read-only snapshot never looks like a change. The full set (the four pages
 too) still goes out on the first cycle and then after every cycle, or every
 `every_minutes`. A failed start is one redacted line at most once a
@@ -2391,16 +2477,20 @@ root on the PC: `deploy/dashboard-http-service.sh install|status|restart|rollbac
 
 - `install` reads `http.env` first. It exits 78 before changing anything
   if the file is missing or unreadable, a required key is empty,
-  `DASHBOARD_DIR` is not a directory, or a path key is not an absolute path
-  of only letters, digits and `. _ @ + -` with no `.` or `..` part. It then
-  adds the system user `factory-dash` if it is missing, gives the group
+  `DASHBOARD_DIR` is not a directory, a path key is not an absolute path
+  of only letters, digits and `. _ @ + -` with no `.` or `..` part, or
+  `DASHBOARD_SESSION_STORE` is set but is not a directory (a symlink counts
+  as not one) of mode 0700 owned by `factory-dash`. It adds the system user
+  `factory-dash` if it is missing and checks that owner again before any
+  unit changes. It then gives the group
   read and search on `DASHBOARD_DIR`, copies the app to
   `/usr/local/lib/factory-dashboard/` and the unit to
   `/etc/systemd/system/`, and writes the drop-in
   `factory-dashboard-http.service.d/paths.conf` from the path keys:
   `BindReadOnlyPaths=` for `DASHBOARD_DIR`, and `BindPaths=` for
-  `DASHBOARD_SETTINGS_SPOOL`, `DASHBOARD_SIGNIN_RELAY` and the directory of
-  `DASHBOARD_ACTIONS_AUDIT` when each is set. Then it moves 8090 over. It
+  `DASHBOARD_SETTINGS_SPOOL`, `DASHBOARD_SIGNIN_RELAY`, the directory of
+  `DASHBOARD_ACTIONS_AUDIT` and `DASHBOARD_SESSION_STORE` when each is set.
+  Then it moves 8090 over. It
   disables `factory-dashboard.service`, enables and restarts the HTTP unit
   (whose `Conflicts=` stops the static server), and waits up to
   `DASHBOARD_START_WAIT` seconds for it to go live. If a step fails or the
@@ -2440,7 +2530,8 @@ Three keys are required: `TAILNET_IP` (the node's `tailscale ip -4`),
 `DASHBOARD_PORT=8090`. The GitHub actions below add optional keys:
 `DASHBOARD_GITHUB_CLIENT_ID`, `DASHBOARD_APPROVER`,
 `DASHBOARD_ACTION_CLIENTS`, `DASHBOARD_SETTINGS_SPOOL`,
-`DASHBOARD_ACTIONS_AUDIT` and `DASHBOARD_SIGNIN_RELAY`. The file holds no
+`DASHBOARD_ACTIONS_AUDIT`, `DASHBOARD_SIGNIN_RELAY`,
+`DASHBOARD_SESSION_STORE` and `DASHBOARD_SESSION_DAYS`. The file holds no
 secret. The client id of an OAuth App with device flow on is public.
 Any secret or OAuth value is Max's to create and set himself.
 Nothing in this repository, the script or a factory job reads, creates or
@@ -2489,13 +2580,36 @@ Threat model, in short:
   post and the token dropped. Each post's reply is checked again for the
   approver's login and no `performed_via_github_app`; a reply that fails
   that check ends the session.
-- The token lives only in the server's memory. The browser gets a random
-  session id in an `HttpOnly; SameSite=Strict; Path=/api` cookie (12 hours,
-  one session at a time). The user code appears once, in the sign-in reply;
+- Several of the allowed devices stay signed in at once, up to 16, each
+  with its own session. A 17th sign-in evicts the oldest. The browser holds
+  its session in an `HttpOnly; SameSite=Strict; Path=/api` cookie
+  (`Path=/` under `DASHBOARD_REQUIRE_AUTH_READS=1`).
+- Without `DASHBOARD_SESSION_STORE`, sessions live only in the server's
+  memory and end when the server restarts. Each lasts 12 hours from
+  sign-in, or `DASHBOARD_SESSION_DAYS` days when that is set, and never
+  renews.
+- With `DASHBOARD_SESSION_STORE` set (a directory of mode 0700 owned by
+  `factory-dash`), each device's session is sealed in its own file there.
+  The key that opens it lives only in that device's cookie. No plaintext
+  token, CSRF secret, session id or cookie key is written to disk. The
+  session survives restarts and reboots. It slides while the device is in
+  use, lasting `DASHBOARD_SESSION_DAYS` (1 to 365, default 90) from its
+  last renewal.
+- `POST /api/signout` ends only the calling device's session. With the
+  body `{"all": true}` it signs out every device and clears the store.
+- The user code appears once, in the sign-in reply;
   the device code and token never appear in a reply, a page, `status.json`
   or the log, which records only method, path, status and peer.
 - Only the listed client addresses reach `/api` (everyone else gets 404),
   so nothing on the server's own node, every bot included, can call it.
+  Behind `tailscale serve` the client is the last `X-Forwarded-For` hop,
+  but only on a live connection from the node's `TAILNET_IP` or loopback
+  whose socket the kernel lists as root's (tailscaled). Bots and every other non-root process
+  on the node keep their TCP address, which is the node's own and never
+  listed. The deployment enforces this by running tailscaled as root and the
+  bots and `factory-dash` as non-root users (startup already refuses bot
+  users). Linux only: without `/proc/net/tcp` forwarded identity is never
+  used.
   Every POST needs `Content-Type: application/json` and the server's own
   `Origin`, and every POST after sign-in the session's `X-Factory-CSRF`.
 - Comments and OKs go only to tickets in the served `status.json`. A comment
@@ -2509,10 +2623,10 @@ Threat model, in short:
   audit (both below) and has no chat path. Residual risk: someone who gets Max to type their device code on
   github.com gets a session as Max; only his own devices can start a sign-in.
 
-**Device settings (issue #777).** The Settings page (`settings.html`, in
-the nav) lists each `machines.yml` device: name, local or remote, enabled,
-`slot_max`, harnesses, slots held and drain state, with the last results of
-changes to it. Signed in as the approver, Max can turn `enabled` and `drain`
+**Device settings (issue #777).** The Settings page (`settings.html`, no
+nav item; System is its current tab) lists each `machines.yml` device:
+name, local or remote, enabled, `slot_max`, harnesses, slots held and
+drain state, with the last results of changes to it. Signed in as the approver, Max can turn `enabled` and `drain`
 on or off and set `slot_max` (1 to 64). Drain is the safe way to take a
 device out of placement; turning `enabled` off on a device that holds a
 running job is refused with "drain it first". That check and the file write
@@ -2666,7 +2780,9 @@ placeholder the overlay fills is no longer reported.
 [`config/machines.local.example.yml`](config/machines.local.example.yml)
 show the keys the box sets: the Linear project id, `trusted_linear_users`,
 `linear_webhook` `path` and `public_url`, a project's `ready_starts_review`,
-and a device's `slot_max` and `enabled`.
+and a device's `slot_max`, `enabled` and `test_suite_max`. The tracked
+`machines.yml` refuses `test_suite_max`, since it is per host. It defaults
+to 1, and `orch job run` passes it to the job as `ORCH_TEST_SUITE_MAX`.
 
 Migration on the box (Factory, once, after merge):
 

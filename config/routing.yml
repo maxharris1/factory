@@ -11,7 +11,18 @@
 # - Individual repositories may override `budget` or specific slots via an
 #   optional `routing:` block in `factory.md`, or specify `inherit` to fall back
 #   to legacy `builder:` / `reviewer:` front matter.
+# - `shares.gemini` sends a share of builds and reviews to Gemini
+#   (docs/decisions/1830-gemini-shares.md). `roles.review` is the default
+#   order; a won draw is the only thing that puts Gemini first. Set `build` or
+#   `review` to 0, or remove the block, to turn that share off.
 budget: medium
+
+shares:
+  gemini:
+    build: 0.25
+    review: 0.25
+    min_headroom: 0.15
+    max_builds_in_flight: 2
 
 roles:
   orchestrate:
@@ -27,7 +38,7 @@ roles:
 
   plan:
     - harness: claude
-      model: claude-fable-5-2
+      model: claude-opus-5-5
       effort: high
     - harness: codex
       model: gpt-6.2-astra
@@ -96,7 +107,7 @@ roles:
 
   review:
     - harness: codex
-      model: gpt-6.2-astra
+      model: gpt-6.2-sol
       effort: high
     - harness: claude
       model: claude-opus-5-5
@@ -163,14 +174,14 @@ budget_overrides:
         effort: xhigh
     plan:
       - harness: claude
-        model: claude-fable-5-2
+        model: claude-opus-5-5
         effort: max
       - harness: codex
         model: gpt-6.2-astra
         effort: xhigh
     review:
       - harness: codex
-        model: gpt-6.2-astra
+        model: gpt-6.2-sol
         effort: xhigh
       - harness: claude
         model: claude-opus-5-5

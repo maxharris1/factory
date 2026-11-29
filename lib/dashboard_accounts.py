@@ -7,12 +7,11 @@ ids of other listed accounts.
 
 from __future__ import annotations
 
-import math
 import re
 import sqlite3
 from typing import get_args
 
-from lib import account_doctor, device_pool, usage_readings
+from lib import account_doctor, device_pool, epoch, usage_readings
 from lib.machines_yml import EXTERNAL, Account, Device, MachinesConfig
 from lib.queue import ACTIONS
 from lib.schema import HARNESSES
@@ -61,12 +60,6 @@ def doctor_statuses(connection: sqlite3.Connection) -> dict[tuple[str, str], str
     return {pair: row[0] for pair, row in _sign_ins(connection).items() if row[0] in _STATUSES}
 
 
-def _checked_at(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return float(value)
-    return None
-
-
 def _same_login(detail: object, account_id: str, listed: frozenset[str]) -> list[str]:
     if not isinstance(detail, str):
         return []
@@ -94,14 +87,17 @@ def _signed_in_on(
     account: Account,
     sign_ins: dict[tuple[str, str], _SignInRow],
     listed: frozenset[str],
+    freshness: dict[tuple[str, str], usage_readings.Freshness],
 ) -> list[dict]:
     entries = []
+    tracked = account.harness not in usage_readings.NOT_TRACKED
     methods = account_doctor.AUTH_METHODS.get(account.harness, frozenset())
     for device in declared_devices(machines, account):
         status, method, subscription, checked_at, detail = sign_ins.get(
             (account.id, device.name), (None, None, None, None, None)
         )
         status = status if status in _STATUSES else None
+        reading, age = freshness.get((account.id, device.name), usage_readings.UNREAD) if tracked else (None, None)
         entries.append({
             "device": device.name,
             "status": status,
@@ -109,20 +105,21 @@ def _signed_in_on(
             "subscription_type": subscription
             if isinstance(subscription, str) and account_doctor.SUBSCRIPTION.fullmatch(subscription)
             else None,
-            "checked_at": _checked_at(checked_at),
+            "checked_at": epoch.cell(checked_at),
             "same_login_as": _same_login(detail, account.id, listed),
             "command": None if status == "ok" else _command(machines, device.name, account),
             "login": device.login_for(account.harness),
+            "reading": reading,
+            "reading_age": age,
         })
     return entries
 
 
-def _windows(connection: sqlite3.Connection) -> dict[str, dict[str, usage_readings.Reading]]:
+def _stored(connection: sqlite3.Connection) -> list[usage_readings.StoredRow]:
     try:
-        rows = usage_readings.stored(connection) or []
+        return usage_readings.stored(connection) or []
     except sqlite3.OperationalError:
-        rows = []
-    return usage_readings.newest_by_account(rows)
+        return []
 
 
 def _used(reading: usage_readings.Reading | None, now: float) -> float | None:
@@ -160,7 +157,9 @@ def read_accounts(
     listed = frozenset(account.id for account in accounts)
     declared = frozenset(account.id for account in machines.accounts)
     sign_ins = _sign_ins(connection)
-    windows = _windows(connection)
+    stored = _stored(connection)
+    windows = usage_readings.newest_by_account(stored)
+    freshness = usage_readings.freshness_by_pair(stored, now)
     running = _running(connection, machines)
     entries = []
     for account in accounts:
@@ -175,11 +174,11 @@ def read_accounts(
             "id": account.id,
             "harness": account.harness,
             "plan": safe_text(account.plan),
-            "not_tracked": usage_readings.NOT_TRACKED.get(account.harness),
+            "not_tracked": None if readings else usage_readings.NOT_TRACKED.get(account.harness),
             "max_jobs": account.max_jobs,
             "paused": account.paused,
             "read_only": read_only,
-            "signed_in_on": _signed_in_on(machines, account, sign_ins, listed),
+            "signed_in_on": _signed_in_on(machines, account, sign_ins, listed, freshness),
             **{f"{window}_used": _used(readings.get(window), now) for window in usage_readings.WINDOWS},
             "headroom": usage_readings.headroom(list(readings.values()), now),
             "floor": device_pool.FLOOR,

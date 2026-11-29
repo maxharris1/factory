@@ -8,9 +8,10 @@ import pytest
 
 from lib import dashboard, exposure
 from lib.dashboard import render_pages
+from lib.factory_md import parse_factory_md
 from lib.role_router import (
-    BUDGETS, KNOWN_HARNESSES, ROLE_SLOTS, ROUTING_PATH, WAITER_BOTS, RoutingError, parse_routing_yml, resolve_slot,
-    role_matrix, routing_argv_for_detail,
+    BUDGETS, BUILD_ROLES, KNOWN_HARNESSES, ROLE_SLOTS, ROUTING_PATH, WAITER_BOTS, RepoRouting, RoutingError,
+    central_routing, parse_routing_yml, resolve_slot, role_matrix, routing_argv_for_detail,
 )
 from lib.pstack_pin import ROOT
 from lib.wait import OWNING_BOTS
@@ -49,14 +50,14 @@ budget_overrides:
 
 
 CLAUDE_WAITER = ("claude", "-p", "--effort", "medium")
-GEMINI_WAITER = ("gemini", "--yolo")
+GEMINI_WAITER = ("agy", "--yolo")
 WRAPPED_WAITER = ("env", "FOO=1", "claude", "-p", "--model", "claude-haiku-4-5")
 
 
-def _matrix(tmp_path: Path, text: str = ROUTING, waiters: dict | None = None) -> dict:
+def _matrix(tmp_path: Path, text: str = ROUTING, waiters: dict | None = None, repos: dict | None = None) -> dict:
     path = tmp_path / "routing.yml"
     path.write_text(text, encoding="utf-8")
-    return role_matrix(path, waiters)
+    return role_matrix(path, waiters, repos)
 
 
 UNSEEN = {"model": None, "model_source": "unknown", "effort": None, "effort_source": "unknown",
@@ -81,7 +82,7 @@ def test_matrix_clamps_effort_to_the_budget_ceiling_and_keeps_the_configured_val
          "effective": UNSEEN},
         {"rank": 3, "harness": "gemini", "model": "gemini-2.5-pro", "family": "google",
          "effort": None, "configured": None, "effective": UNSEEN},
-    ]}
+    ], "repos": []}
 
 
 def test_matrix_falls_back_from_a_build_kind_to_build(tmp_path: Path) -> None:
@@ -98,17 +99,17 @@ def test_matrix_takes_the_tier_override_unclamped(tmp_path: Path) -> None:
                                       "candidates": [
             {"rank": 1, "harness": "claude", "model": "claude-sonnet-4-6", "family": "anthropic",
              "effort": "high", "configured": "high", "effective": UNSEEN},
-        ]}
+        ], "repos": []}
 
 
 def test_matrix_shows_inherit_and_unset_slots_with_no_candidates(tmp_path: Path) -> None:
     medium = _matrix(tmp_path)
     assert _row(medium, "qa") == {"role": "qa", "source": "inherit", "launch": "factory.md", "candidates": [],
-                                  "runs": {"model": None, "model_source": "factory.md", "effort": None,
-                                           "effort_source": "runner default"}}
+                                  "runners": []}
     assert _row(medium, "helper:panel") == {"role": "helper:panel", "source": "unset", "launch": None, "candidates": []}
     small = _matrix(tmp_path, ROUTING.replace("budget: medium", "budget: small"))
-    assert _row(small, "review") == {"role": "review", "source": "inherit", "launch": "dispatcher", "candidates": []}
+    assert _row(small, "review") == {"role": "review", "source": "inherit", "launch": "dispatcher", "candidates": [],
+                                     "repos": []}
 
 
 def test_matrix_has_one_row_per_role_in_order(tmp_path: Path) -> None:
@@ -229,8 +230,8 @@ def _with(base: dict, matrix: dict) -> dict:
 
 def _panel(tmp_path: Path, snapshot: dict, render: str) -> str:
     if render == "server":
-        return _inner(render_pages(snapshot)["efficiency.html"], "routing")
-    return _run_page(tmp_path, snapshot, "efficiency", ["routing"])["html"]["routing"]
+        return _inner(render_pages(snapshot)["health.html"], "routing")
+    return _run_page(tmp_path, snapshot, "health", ["routing"])["html"]["routing"]
 
 
 def _role(panel: str, role: str) -> str:
@@ -340,12 +341,13 @@ def test_each_candidate_says_what_runs_and_where_each_value_comes_from(
     unrouted = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["unrouted"])), render)
     assert '<span class="rt-v default">CLI default</span>' in _role(unrouted, "build")
     assert _runs(unrouted, "build")[2] == "runs gemini-2.5-pro routing.yml · CLI default"
-    assert _runs(unrouted, "plan") == ["runs claude-sonnet-4-6 routing.yml · medium waiter-claude-bot.yml"]
+    assert _runs(unrouted, "plan") == ["runs claude-sonnet-4-6 routing.yml · medium waiter-claude-bot.yml "
+                                       "plans for build, build:feature, build:bug, build:refactor, build:perf"]
     missing = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["missing-waiter"])), render)
-    assert _runs(missing, "plan") == ["runs unknown · unknown"]
+    assert _runs(missing, "plan")[0].startswith("runs unknown · unknown plans for build,")
     wrapped = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["wrapped"])), render)
     assert _runs(wrapped, "build")[0] == (
-        "runs claude-haiku-4-5 waiter-claude-bot.yml · CLI default routing.yml flags not added by this waiter")
+        "runs claude-haiku-4-5 waiter-claude-bot.yml · CLI default routed flags not added by this waiter")
 
 
 @pytest.mark.parametrize("render", BOTH)
@@ -407,7 +409,7 @@ def test_panel_lists_the_errors_of_a_broken_file_escaped(tmp_path: Path, base: d
 
 def test_panel_holds_no_control(tmp_path: Path, base: dict) -> None:
     for matrix in (_matrix(tmp_path), role_matrix(tmp_path / "absent.yml")):
-        panel = _inner(render_pages(_with(base, matrix))["efficiency.html"], "routing")
+        panel = _inner(render_pages(_with(base, matrix))["health.html"], "routing")
         assert not re.search(r"<(form|button|input|select|textarea)\b", panel)
 
 
@@ -436,6 +438,18 @@ CODEX_ONLY_PLAN = ROUTING.replace("""\
       effort: low
 """)
 UNKNOWN = {"model": None, "model_source": "unknown", "effort": None, "effort_source": "unknown"}
+
+
+def _factory(extra: str = "", builder: str = "  harness: claude\n"):
+    text = ("---\nbase_branch: main\ntickets: github\nbuilder:\n" + builder + "reviewer:\n  harness: codex\n"
+            "review:\n  rounds:\n    low: 1\n    high: 3\n  verify: none\nship: merge\nskills: []\n"
+            f"{extra}---\n")
+    config, findings = parse_factory_md(text)
+    assert config is not None, findings
+    return config
+
+
+FACTORY_CONFIG = _factory("routing:\n  budget: medium\n")
 
 
 def _pinned(harness: str, bot: str, model: str, effort: str) -> dict:
@@ -476,18 +490,51 @@ def test_an_unread_waiter_makes_every_value_unknown(tmp_path: Path) -> None:
     assert unseen["unrouted"] == []
 
 
-def test_the_plan_row_follows_the_builders_harness(tmp_path: Path) -> None:
+def _plans(row: dict) -> dict:
+    return {entry["build"]: (entry["builder"], entry["rank"]) for entry in row["plans"]}
+
+
+def test_the_plan_row_follows_each_build_kinds_harness(tmp_path: Path) -> None:
     waiters = {"claude-bot": CLAUDE_WAITER, "codex-bot": ("codex", "exec")}
     only_codex = _row(_matrix(tmp_path, CODEX_ONLY_PLAN, waiters), "plan")
-    assert (only_codex["builder"], only_codex["plans"]) == ("claude", "build")
-    assert only_codex["candidates"][0]["on_builder"] is False
+    assert set(_plans(only_codex).values()) == {("claude", None)}
+    assert only_codex["candidates"][0]["plans_for"] == []
     on_claude = _row(_matrix(tmp_path, waiters=waiters), "plan")
-    assert (on_claude["builder"], on_claude["plans"]) == ("claude", "plan")
-    assert on_claude["candidates"][0]["on_builder"] is True
-    assert "on_builder" not in _row(_matrix(tmp_path, waiters=waiters), "build")["candidates"][0]
+    assert set(_plans(on_claude).values()) == {("claude", 1)}
+    assert on_claude["candidates"][0]["plans_for"] == list(BUILD_ROLES)
+    assert "plans_for" not in _row(_matrix(tmp_path, waiters=waiters), "build")["candidates"][0]
     unknown_builder = _row(_matrix(tmp_path, INHERITED_BUILD, waiters), "plan")
-    assert (unknown_builder["builder"], unknown_builder["plans"]) == (None, None)
-    assert unknown_builder["candidates"][0]["on_builder"] is None
+    assert set(_plans(unknown_builder).values()) == {(None, None)}
+    assert unknown_builder["candidates"][0]["plans_for"] == []
+
+
+PERF_ON_CODEX = CODEX_ONLY_PLAN.replace("  review:\n", """\
+  build:perf:
+    - harness: codex
+      model: gpt-5.4
+      effort: high
+  review:
+""")
+
+
+def test_a_perf_ticket_plans_on_the_build_perf_builder(tmp_path: Path) -> None:
+    plan = _row(_matrix(tmp_path, PERF_ON_CODEX, {"codex-bot": ("codex", "exec")}), "plan")
+    assert _plans(plan)["build:perf"] == ("codex", 1) and _plans(plan)["build"] == ("claude", None)
+    assert plan["candidates"][0]["plans_for"] == ["build:perf"]
+
+
+def test_the_shipped_plan_row_matches_the_dispatchers_planner_for_each_build_kind() -> None:
+    from lib.dispatch.helpers import _plan_pick
+
+    central = central_routing()
+    plan = _row(role_matrix(), "plan")
+    for role, (builder, rank) in _plans(plan).items():
+        picked = _plan_pick(central, FACTORY_CONFIG, frozenset(),
+                            on=resolve_slot(role, routing=central, factory=FACTORY_CONFIG).harness)
+        cand = None if rank is None else plan["candidates"][rank - 1]
+        assert (picked and (picked.harness, picked.model)) == (cand and (cand["harness"], cand["model"])), role
+    assert _plans(plan)["build:perf"][0] == "codex"
+    assert plan["candidates"][1]["harness"] == "codex" and "build:perf" in plan["candidates"][1]["plans_for"]
 
 
 def test_the_orchestrate_row_reports_the_orchestrator_waiter(tmp_path: Path) -> None:
@@ -505,8 +552,7 @@ def test_the_orchestrate_row_reports_the_orchestrator_waiter(tmp_path: Path) -> 
 def test_rows_without_a_dispatcher_launch_carry_no_waiter_claims(tmp_path: Path) -> None:
     matrix = _matrix(tmp_path, waiters={"claude-bot": CLAUDE_WAITER})
     qa = _row(matrix, "qa")
-    assert (qa["launch"], qa["runs"]) == ("factory.md", {
-        "model": None, "model_source": "factory.md", "effort": None, "effort_source": "runner default"})
+    assert (qa["launch"], qa["runners"]) == ("factory.md", [])
     for role in ("orchestrate", "qa", "helper:deep", "helper:panel"):
         row = _row(matrix, role)
         assert all("effective" not in cand for cand in row["candidates"]), role
@@ -563,7 +609,8 @@ def test_panel_says_what_an_inherited_slot_and_an_unrouted_repository_run(tmp_pa
     assert unrouted and _text(unrouted.group(1)) == (
         "A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
         "waiter&#x27;s own values: claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
-    assert "A repository&#x27;s factory.md routing.slots override runs as written and is not shown." in panel
+    assert ("A repository line is a project whose factory.md routing replaces the list, as the poller last read "
+            "it.") in panel
     assert "rt-unrouted" not in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
 
 
@@ -572,7 +619,7 @@ def test_panel_marks_unread_and_opaque_waiters_as_unknown(tmp_path: Path, base: 
     unread = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters={"claude-bot": None})), render)
     assert _runs(unread, "build")[0] == "runs unknown · unknown"
     opaque = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters={"claude-bot": OPAQUE_WAITER})), render)
-    assert _runs(opaque, "build")[0] == "runs unknown · unknown routing.yml flags not added by this waiter"
+    assert _runs(opaque, "build")[0] == "runs unknown · unknown routed flags not added by this waiter"
     assert "CLI default" not in _role(opaque, "build")
     line = '<p class="rt-waiters">waiter-&lt;bot&gt;.yml not interpreted for claude-bot; its values show unknown</p>'
     assert opaque.count(line) == 1
@@ -583,8 +630,9 @@ def test_panel_says_the_plan_runs_on_the_builders_harness(tmp_path: Path, base: 
     waiters = {"claude-bot": CLAUDE_WAITER, "codex-bot": ("codex", "exec")}
     panel = _panel(tmp_path, _with(base, _matrix(tmp_path, CODEX_ONLY_PLAN, waiters)), render)
     plan = _role(panel, "plan")
-    assert '<span class="rt-flag">skipped: the builder runs on claude</span>' in plan
-    assert '<div class="rt-plans">no plan candidate on claude: the build pick plans</div>' in plan
+    assert '<span class="rt-flag">skipped: no build kind builds on codex</span>' in plan
+    assert re.findall(r'<div class="rt-plans">(.*?)</div>', plan) == [
+        f"{role} builds on claude, with no plan candidate on it: the build pick plans" for role in BUILD_ROLES]
     on_claude = _role(_panel(tmp_path, _with(base, _matrix(tmp_path, waiters=waiters)), render), "plan")
     assert "rt-plans" not in on_claude and "skipped" not in on_claude
 
@@ -597,6 +645,131 @@ def test_panel_reports_each_dedicated_launcher(tmp_path: Path, base: dict, rende
     assert "<div" not in re.search(r"<ol.*?</ol>", orchestrate).group(0)
     assert _runs(panel, "orchestrate") == [
         "runs claude-haiku-4-5 waiter-orchestrator.yml · low waiter-orchestrator.yml routing.yml not applied"]
-    assert _runs(panel, "qa") == ["runs factory.md · runner default routing.yml not applied"]
+    assert _runs(panel, "qa") == []
+    assert '<span class="muted">no repository&#x27;s factory.md names a qa runner</span>' in _role(panel, "qa")
     assert _runs(panel, "helper:deep") == []
     assert '<span class="muted">no factory launcher</span>' in _role(panel, "helper:deep")
+
+
+SONNET_SLOT = "routing:\n  slots:\n    build:\n      - harness: claude\n        model: claude-sonnet-4-6\n        effort: medium\n"
+SONNET_BUILDER = "  harness: claude\n  model: claude-sonnet-4-6\n"
+
+
+def _launched(text_path: Path, role: str, factory, waiter: tuple[str, ...]) -> exposure.Chosen:
+    routing, _ = parse_routing_yml(text_path.read_text(encoding="utf-8"))
+    slot = resolve_slot(role, routing=routing, factory=factory)
+    detail = json.dumps({"action": "build", "routing": {
+        "builder": slot.harness, "reviewer": "codex", "builder_model": slot.model, "builder_effort": slot.effort}})
+    return exposure.parsed(routing_argv_for_detail(list(waiter), harness=slot.harness, detail=detail), slot.harness)
+
+
+@pytest.mark.parametrize(("text", "extra", "builder", "source", "runs"), [
+    (ROUTING, SONNET_SLOT, "  harness: claude\n", "factory-override",
+     {"model": "claude-sonnet-4-6", "model_source": "factory.md", "effort": "medium", "effort_source": "factory.md"}),
+    (INHERITED_BUILD, "routing:\n  budget: medium\n", SONNET_BUILDER, "factory-fallback",
+     {"model": "claude-sonnet-4-6", "model_source": "factory.md", "effort": "low",
+      "effort_source": "waiter-claude-bot.yml"}),
+], ids=["slot-override", "inherit-fallback"])
+def test_a_repository_routing_override_shows_what_its_job_launches(
+    tmp_path: Path, text: str, extra: str, builder: str, source: str, runs: dict
+) -> None:
+    factory = _factory(extra, builder)
+    matrix = _matrix(tmp_path, text, {"claude-bot": PINNED_WAITER}, {"acme/widgets": RepoRouting.of(factory)})
+    for role in BUILD_ROLES:
+        [entry] = _row(matrix, role)["repos"]
+        assert (entry["repo"], entry["source"], entry["harness"]) == ("acme/widgets", source, "claude"), role
+        found = {key: entry["effective"][key] for key in runs}
+        assert found == runs, role
+        launched = _launched(tmp_path / "routing.yml", role, factory, PINNED_WAITER)
+        assert (found["model"], found["effort"]) == (launched.model, launched.effort), role
+    assert _row(matrix, "review")["repos"] == []
+    assert "repos" not in _row(matrix, "plan")
+
+
+def test_a_repository_on_routing_yml_or_without_routing_adds_no_line(tmp_path: Path) -> None:
+    repos = {"acme/routed": RepoRouting.of(FACTORY_CONFIG), "acme/plain": RepoRouting.of(_factory())}
+    matrix = _matrix(tmp_path, waiters={"claude-bot": PINNED_WAITER}, repos=repos)
+    assert all(row.get("repos", []) == [] for row in matrix["roles"])
+
+
+QA_BLOCK = """\
+qa:
+  enabled: true
+  runners: [claude-cloud, local-docker]
+  claude_cloud:
+    environment: qa-cloud
+    model: claude-sonnet-4-6
+  local_docker:
+    environment: qa-local
+  profile: none
+  lane:
+    boot: npm run dev
+    base_url: http://127.0.0.1:3000
+"""
+
+
+def test_the_qa_row_reports_each_repositorys_runner_model(tmp_path: Path) -> None:
+    matrix = _matrix(tmp_path, repos={"acme/widgets": RepoRouting.of(_factory(QA_BLOCK))})
+    assert _row(matrix, "qa")["runners"] == [
+        {"repo": "acme/widgets", "runner": "claude-cloud", "model": "claude-sonnet-4-6", "model_source": "factory.md",
+         "effort": None, "effort_source": "runner default"},
+        {"repo": "acme/widgets", "runner": "local-docker", "model": None, "model_source": "runner default",
+         "effort": None, "effort_source": "runner default"},
+    ]
+
+
+def test_repo_routing_survives_its_stored_form() -> None:
+    for config in (_factory(SONNET_SLOT + QA_BLOCK, SONNET_BUILDER), _factory(), FACTORY_CONFIG):
+        assert RepoRouting.from_json(RepoRouting.of(config).to_json()) == RepoRouting.of(config)
+
+
+SCRIPT_WAITERS = [("/opt/bin/run-claude.sh", "--model", "sonnet", "--effort", "low"),
+                  ("bash", "run.sh", "--model", "sonnet"), ("env", "A=1", "./run-claude", "--model", "sonnet")]
+
+
+@pytest.mark.parametrize("waiter", SCRIPT_WAITERS)
+def test_a_script_backed_waiter_is_opaque_not_cli_default(tmp_path: Path, waiter: tuple[str, ...]) -> None:
+    matrix = _matrix(tmp_path, waiters={"claude-bot": waiter, "orchestrator": waiter})
+    assert _effective(matrix, "build", 1) == {**UNKNOWN, "replaced": {}, "applied": False}
+    assert _row(matrix, "orchestrate")["runs"] == UNKNOWN
+    assert matrix["waiters"] == {"claude-bot": "opaque", "orchestrator": "opaque"}
+    assert exposure.parsed(list(waiter), "claude") is None
+    assert exposure.parsed(["claude-harness", "--model", "x"], "claude") == exposure.Chosen("x", exposure.UNKNOWN)
+
+
+REPO_CASES = {
+    "override": (ROUTING, {"acme/widgets": RepoRouting.of(_factory(SONNET_SLOT + QA_BLOCK))}),
+    "fallback": (INHERITED_BUILD, {"acme/widgets": RepoRouting.of(_factory("routing: {}\n", SONNET_BUILDER))}),
+    "perf": (PERF_ON_CODEX, {}),
+}
+
+
+@needs_node
+@pytest.mark.parametrize(("text", "repos"), REPO_CASES.values(), ids=list(REPO_CASES))
+def test_server_and_script_draw_the_same_repository_lines(tmp_path: Path, base: dict, text: str, repos: dict) -> None:
+    snapshot = _with(base, _matrix(tmp_path, text, {"claude-bot": PINNED_WAITER, "codex-bot": ("codex", "exec")},
+                                   repos))
+    assert _panel(tmp_path, snapshot, "script") == _panel(tmp_path, snapshot, "server")
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_panel_draws_repository_overrides_and_qa_runners(tmp_path: Path, base: dict, render: str) -> None:
+    repos = {"acme/widgets": RepoRouting.of(_factory(SONNET_SLOT + QA_BLOCK))}
+    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters={"claude-bot": PINNED_WAITER}, repos=repos)),
+                   render)
+    line = re.search(r'<div class="rt-repo">(.*?)</div></div>', _role(panel, "build"))
+    assert line and _text(line.group(1)) == (
+        "acme/widgets · factory.md routing.slots: claude · claude-sonnet-4-6 · medium "
+        "runs claude-sonnet-4-6 factory.md · medium factory.md waiter claude-haiku-4-5 replaced waiter low replaced")
+    assert _runs(panel, "qa") == [
+        "acme/widgets · claude-cloud: runs claude-sonnet-4-6 factory.md · runner default routing.yml not applied",
+        "acme/widgets · local-docker: runs runner default · runner default routing.yml not applied"]
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_panel_says_which_build_kinds_a_plan_candidate_plans_for(tmp_path: Path, base: dict, render: str) -> None:
+    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, PERF_ON_CODEX, {"codex-bot": ("codex", "exec")})), render)
+    plan = _role(panel, "plan")
+    assert '<span class="rt-flag">plans for build:perf</span>' in plan
+    assert ('<div class="rt-plans">build:bug builds on claude, with no plan candidate on it: the build pick plans'
+            '</div>') in plan

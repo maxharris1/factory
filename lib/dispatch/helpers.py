@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import sqlite3
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from lib.dispatch.constants import (
@@ -26,16 +27,27 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import FactoryConfig, family_findings
+from lib.feeder_gates import parse_gate_lines
 from lib.handoff import matching_head as _matching_head
 from lib.queue import RECIPIENTS, Job
 from lib.role_router import (
     Candidate,
+    Draw,
+    DrawRole,
+    GuardFacts,
     KNOWN_HARNESSES,
     RoutingConfig,
     RoutingError,
+    Sample,
+    TicketFacts,
     build_role_for_ticket_type,
     central_routing,
+    defaults_table,
+    draw,
+    family_for,
+    parse_sample,
     resolve_slot,
+    slot_pool,
 )
 from lib.schema import HARNESSES
 from lib.ticket_type import ticket_type_of
@@ -323,7 +335,8 @@ def _detail_routing(
     builder, reviewer = routing.get("builder"), routing.get("reviewer")
     if builder not in HARNESSES or reviewer not in HARNESSES:
         return None
-    if not any(isinstance(routing.get(key), str) for key in _PICK_KEYS):
+    sample = parse_sample(routing.get("sample"))
+    if sample is None and not any(isinstance(routing.get(key), str) for key in _PICK_KEYS):
         return builder, reviewer, None
 
     def text(key: str) -> str | None:
@@ -339,6 +352,7 @@ def _detail_routing(
             if planner in HARNESSES
             else None
         ),
+        sample=sample,
     )
     return builder, reviewer, picks
 
@@ -376,11 +390,40 @@ def _route_picks(ticket: TrackedTicket, picks: RouterPicks) -> TrackedTicket:
     )
 
 
+def _ticket_block(body: str) -> str | None:
+    lines = body.splitlines()
+    for index, line in enumerate(lines[:-1]):
+        fence = lines[index + 1]
+        if line == "### Ticket" and re.fullmatch(r"`{3,}", fence):
+            rest = lines[index + 2 :]
+            return "\n".join(rest[: rest.index(fence)]) if fence in rest else None
+    return None
+
+
+def _ticket_facts(ticket: TrackedTicket) -> TicketFacts:
+    from lib.feeder import parse_intake
+
+    brief = ticket.brief_comment
+    block = None if brief is None else _ticket_block(brief.body)
+    return TicketFacts(
+        repo=ticket.repo,
+        ticket=ticket.ticket_id,
+        risk=ticket.risk,
+        plan_first=block is not None and parse_intake(block, ()).plan_first is True,
+        touches=() if block is None else tuple(sorted(parse_gate_lines(block, ticket.repo).touches)),
+        ticket_type=None if brief is None else ticket_type_of(brief.body),
+    )
+
+
 def _router_picks(
     ticket: TrackedTicket,
     refused: frozenset[str],
     builder_only: str | None = None,
     reviewer_only: str | None = None,
+    *,
+    sample: Sample | None = None,
+    guards: Callable[[], GuardFacts] | None = None,
+    built_outside: bool = False,
 ) -> RouterPicks | None:
     base = ticket.factory_md or ticket.factory
     if base.routing is None:
@@ -388,6 +431,27 @@ def _router_picks(
     central = central_routing()
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
+    table = defaults_table(central) if guards is not None and central is not None else None
+    facts = functools.cache(lambda: _ticket_facts(ticket))
+    gemini = functools.cache(lambda: guards())
+
+    def drawn(role: DrawRole, slot: str, only: str | None, **builder) -> Draw | None:
+        if only is not None:
+            return None
+        if sample is not None:
+            return getattr(sample, role)
+        pool, source = slot_pool(slot, routing=central, factory=base)
+        if table is None or source != "routing.yml" or (role == "build" and built_outside):
+            return None
+        return draw(
+            role,
+            facts(),
+            table,
+            pool,
+            lambda harness: gemini() if harness == "gemini" else GuardFacts(),
+            shares=central.shares,
+            **builder,
+        )
 
     def pick(
         role: str,
@@ -395,7 +459,8 @@ def _router_picks(
         base_harness: str,
         base_model: str | None,
         built_by: tuple[str, str | None] | None = None,
-    ) -> Candidate:
+        drawn: Draw | None = None,
+    ) -> tuple[Candidate, Draw | None]:
         blocked = set(_UNQUEUEABLE)
         if only is not None:
             blocked |= set(KNOWN_HARNESSES) - {only}
@@ -407,22 +472,58 @@ def _router_picks(
                 built_by=built_by,
                 refused_harnesses=refused,
                 unavailable_harnesses=blocked,
+                drawn=drawn,
             )
         except RoutingError:
             if only is None:
                 raise
-            return Candidate(only, base_model if only == base_harness else None)
-        return Candidate(slot.harness, slot.model, slot.effort)
+            return Candidate(only, base_model if only == base_harness else None), None
+        return Candidate(slot.harness, slot.model, slot.effort), slot.draw
 
-    builder = pick(build_role, builder_only, base.builder_harness, base.builder_model)
-    reviewer = pick(
+    made = drawn("build", build_role, builder_only)
+    builder, build_draw = pick(build_role, builder_only, base.builder_harness, base.builder_model, drawn=made)
+    reviewer, review_draw = pick(
         "review",
         reviewer_only,
         base.reviewer_harness,
         base.reviewer_model,
         built_by=(builder.harness, builder.model),
+        drawn=drawn(
+            "review",
+            "review",
+            reviewer_only,
+            build=made,
+            build_pool=slot_pool(build_role, routing=central, factory=base)[0],
+            builder_family=family_for(builder.harness, builder.model)[0],
+        ),
     )
-    return RouterPicks(builder, reviewer, _plan_pick(central, base, refused, on=builder.harness))
+    return RouterPicks(
+        builder,
+        reviewer,
+        _plan_pick(central, base, refused, on=builder.harness),
+        sample=None if build_draw is None and review_draw is None else Sample(build_draw, review_draw),
+    )
+
+
+def _review_pick(
+    ticket: TrackedTicket, refused: frozenset[str], built_by: Candidate, drawn: Draw | None = None
+) -> Candidate | None:
+    base = ticket.factory_md or ticket.factory
+    if base.routing is None:
+        return None
+    try:
+        slot = resolve_slot(
+            "review",
+            routing=central_routing(),
+            factory=base,
+            built_by=(built_by.harness, built_by.model),
+            refused_harnesses=refused,
+            unavailable_harnesses=_UNQUEUEABLE,
+            drawn=drawn,
+        )
+    except RoutingError:
+        return None
+    return Candidate(slot.harness, slot.model, slot.effort)
 
 
 def _plan_pick(
@@ -458,6 +559,7 @@ def _route_go(
         refused,
         builder_only=fields.get("builder", base.builder_harness) if named else None,
         reviewer_only=fields.get("reviewer", base.reviewer_harness) if named else None,
+        sample=ticket.router_picks.sample if ticket.router_picks is not None else None,
     )
     if picks is not None:
         routed = _route_picks(ticket, picks)

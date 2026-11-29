@@ -7,17 +7,18 @@ import json
 import logging
 import sqlite3
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple, get_args
 
 import pytest
 
-from lib import account_doctor
+from lib import account_doctor, usage_refresh
 from lib.account_doctor import Probe, SignIn
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
+from lib.dispatch.types import GrokDelivery
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import MachinesConfig
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -797,12 +798,16 @@ class DoctorTransport:
             "pc-codex-bot": framed((0, 0, b"Logged in using ChatGPT\n")),
         }
         self.exchanges: list[str] = []
+        self.reads: list[str] = []
         self.error: Exception | None = None
 
     def run(self, argv: Sequence[str], *, timeout: float) -> int:
         return 0
 
     def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        if "ORCH-ACCOUNTS-BEGIN" not in argv[-1]:
+            self.reads.append(argv[-2])
+            return Exchanged(0, b"", "")
         self.exchanges.append(argv[-2])
         if self.error is not None:
             raise self.error
@@ -826,7 +831,9 @@ class Poller(NamedTuple):
             return attention_rows(connection)
 
 
-def poller(tmp_path: Path, *, sign_ins: bool = True) -> Poller:
+def poller(tmp_path: Path, *, sign_ins: bool = True, grok_delivery: GrokDelivery | None = None) -> Poller:
+    from lib import cli
+
     now = [0.0]
     path = tmp_path / "d.db"
     queue = SQLiteJobQueue(path, clock=lambda: now[0])
@@ -835,13 +842,13 @@ def poller(tmp_path: Path, *, sign_ins: bool = True) -> Poller:
     config = config_of(machines)
     pool = DevicePool(queue, config)
     transport = DoctorTransport()
-    check = functools.partial(account_doctor.check, queue, transport, "Owner/Factory") if sign_ins else None
+    check = functools.partial(usage_refresh.poll_pass, queue, transport, "Owner/Factory") if sign_ins else None
     dispatcher = Dispatcher(
         path,
         queue,
         trusted_logins=TRUSTED_LOGINS,
         review_actions=FakeReviewActions(),
-        grok_delivery=FakeGrokDelivery(),
+        grok_delivery=grok_delivery or FakeGrokDelivery(),
         devices=DeviceMonitor(pool, config, transport, alive=lambda *_: False,
                               machines_path=machines, sign_ins=check),
     )
@@ -886,6 +893,52 @@ def test_doctor_error_is_recorded_and_the_poll_goes_on(tmp_path: Path) -> None:
     probed = len(world.transport.exchanges)
     world.poll(500.0)
     assert len(world.transport.exchanges) == probed
+
+
+def test_the_monitor_runs_the_doctor_alone_between_usage_passes(tmp_path: Path) -> None:
+    world = poller(tmp_path)
+
+    def polled(at: float) -> tuple[int, int]:
+        world.poll(at)
+        return len(world.transport.exchanges), len(world.transport.reads)
+
+    assert polled(0.0) == (2, 3), "the first poll runs the whole pass"
+    assert polled(60.0) == (2, 3), "a quiet poll runs nothing"
+    preflight_hold(world.queue, 70.0)
+    assert polled(80.0) == (4, 3), "a newer hold runs the doctor alone"
+    preflight_hold(world.queue, 70.0)
+    assert polled(80.0 + account_doctor.HELD_INTERVAL_SECONDS) == (6, 3), "so does 120 seconds under a hold"
+    world.machines.write_text(world.machines.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    stamp(world.machines, 10**18)
+    assert polled(300.0) == (8, 3), "and a machines config change"
+    assert polled(float(usage_refresh.SLOT_SECONDS)) == (10, 6), "the next slot runs the whole pass"
+
+
+def test_a_pass_error_is_recorded_and_the_poll_goes_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(_stdout: bytes, _now: float) -> list[object]:
+        raise RuntimeError("usage reply blew up")
+
+    world = poller(tmp_path)
+    sign_out_claude_b(world.transport)
+    monkeypatch.setitem(usage_refresh.READERS, "claude", replace(usage_refresh.READERS["claude"], parse=unreadable))
+    job_id = enqueue(world.queue, "claude", "1", timeout=86_400)
+    world.pool.claim("claude")
+
+    world.poll(400.0)
+    errors = poll_errors(world.queue)
+    assert [repo for repo, _ in errors] == ["devices"]
+    assert "RuntimeError" in errors[0][1]
+    assert state(world.queue, job_id) == "queued"
+    assert (len(world.transport.exchanges), len(world.transport.reads)) == (2, 2)
+    with contextlib.closing(world.queue.connect()) as connection:
+        assert [tuple(row) for row in connection.execute(
+            "SELECT ticket_id FROM jobs WHERE action = 'account-signin'")] == [("claude-b@pc",)]
+
+    world.poll(460.0)
+    assert (len(world.transport.exchanges), len(world.transport.reads)) == (2, 2)
+    world.poll(float(usage_refresh.SLOT_SECONDS))
+    assert (len(world.transport.exchanges), len(world.transport.reads)) == (4, 4)
+    assert len(poll_errors(world.queue)) == 2
 
 
 def test_a_signed_out_pair_raises_one_flag_naming_the_operator_step(tmp_path: Path) -> None:
@@ -1457,3 +1510,231 @@ def test_extend_signin_fence_covers_pairs_added_during_active_fence(tmp_path: Pa
         account_doctor.unfence_signins(connection)
         assert account_doctor.signing_out(connection, NOW + 1) == frozenset()
         assert account_doctor.reserve_pair(connection, "claude-new", "pc", "signin-1", NOW + 2)
+
+
+def drops(connection: sqlite3.Connection) -> list[tuple[object, ...]]:
+    return [tuple(row) for row in connection.execute(
+        f"SELECT account, device, since, announced FROM {account_doctor.DROPS} ORDER BY account, device")]
+
+
+@pytest.mark.parametrize("opened", [connect, lambda path: SQLiteJobQueue(path, clock=lambda: NOW).connect()],
+                         ids=["cli", "queue"])
+def test_a_definite_signed_out_row_records_an_unannounced_drop(
+    tmp_path: Path, opened: Callable[[Path], sqlite3.Connection]
+) -> None:
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed((0, 0, claude_reply(method="oauth_token")), (1, 1, SIGNED_OUT_CLAUDE))
+    with contextlib.closing(opened(tmp_path / "orch.db")) as connection:
+        account_doctor.run(connection, poller_config(tmp_path), transport, NOW, "Owner/Factory")
+    with contextlib.closing(connect(tmp_path / "orch.db")) as connection:
+        assert drops(connection) == [("claude-b", "pc", NOW, 0), ("claude-default", "pc", NOW, 0)]
+
+
+def test_a_held_pair_that_reads_unreachable_is_a_drop(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    account_doctor.hold(connection, "claude-b", "pc", "runtime", account_doctor.AUTHENTICATION_FAILED, NOW - 1)
+    transport = DoctorTransport()
+    transport.replies = {alias: b"" for alias in transport.replies}
+    rows = account_doctor.run(connection, poller_config(tmp_path), transport, NOW, "Owner/Factory")
+    assert {row.status for row in rows} == {"unreachable"}
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+
+
+def test_a_drop_read_again_keeps_its_since(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    sign_out_claude_b(transport)
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+    transport.replies = {alias: b"" for alias in transport.replies}
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+
+
+def test_an_ok_row_deletes_the_drop_and_the_next_drop_takes_a_new_since(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    sign_out_claude_b(transport)
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+    account_doctor.run(connection, config, DoctorTransport(), NOW + 120, "Owner/Factory")
+    assert drops(connection) == []
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert drops(connection) == [("claude-b", "pc", NOW + 240, 0)]
+
+
+def test_a_pair_that_leaves_machines_config_loses_its_drop(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    sign_out_claude_b(transport)
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+    account_doctor.write(connection, [row for row in rows if row.account != "claude-b"], config,
+                         "Owner/Factory", NOW + 120)
+    assert drops(connection) == []
+
+
+@pytest.mark.parametrize("status, detail", [
+    ("unreachable", account_doctor.SSH_DOWN),
+    ("mismatch", "same sign-in as account claude-default"),
+    ("signed-out", account_doctor.NOT_UNDERSTOOD),
+    ("signed-out", account_doctor.EXIT_NONZERO),
+], ids=["unreachable", "mismatch", "not-understood", "exit-nonzero"])
+def test_an_unreachable_mismatch_or_inconclusive_row_with_no_hold_leaves_the_drops_as_they_are(
+    tmp_path: Path, status: str, detail: str
+) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    pairs = ("claude-b", "claude-default")
+    account_doctor.write(connection, [sign_in(account, status, detail) for account in pairs], config, None, NOW)
+    assert drops(connection) == []
+    account_doctor.write(connection, [sign_in(account, "signed-out", account_doctor.TOKEN_AUTH) for account in pairs],
+                         config, None, NOW + 1, deliberate=("claude-b", "pc"))
+    account_doctor.write(connection, [sign_in(account, status, detail) for account in pairs], config, None, NOW + 2)
+    assert holds(connection) == []
+    assert drops(connection) == [("claude-b", "pc", NOW + 1, 1), ("claude-default", "pc", NOW + 1, 0)]
+
+
+def test_a_deliberate_pair_is_recorded_announced(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    rows = [sign_in(account, "signed-out", account_doctor.NOT_LOGGED_IN) for account in ("claude-b", "claude-default")]
+    account_doctor.write(connection, rows, config, None, NOW, deliberate=("claude-b", "pc"))
+    assert drops(connection) == [("claude-b", "pc", NOW, 1), ("claude-default", "pc", NOW, 0)]
+    account_doctor.write(connection, rows, config, None, NOW + 1, deliberate=("claude-default", "pc"))
+    assert drops(connection) == [("claude-b", "pc", NOW, 1), ("claude-default", "pc", NOW, 1)]
+    account_doctor.write(connection, rows, config, None, NOW + 2)
+    assert drops(connection) == [("claude-b", "pc", NOW, 1), ("claude-default", "pc", NOW, 1)]
+    other = connect(tmp_path / "other.db")
+    for row in (sign_in("codex-default", "ok", ""), sign_in("codex-default", "unreachable", account_doctor.SSH_DOWN)):
+        account_doctor.write(other, [row], config, None, NOW, deliberate=("codex-default", "pc"))
+        assert drops(other) == []
+
+
+TOKEN_READING = ("signed-out; run: remove the token export from claude-bot's login profile on pc, "
+                 f"then orch accounts doctor; {account_doctor.TOKEN_AUTH}")
+HELD_READING = (f"signed-out; run: sign in as claude-bot on pc: env -u CLAUDE_CODE_OAUTH_TOKEN "
+                f"CLAUDE_CONFIG_DIR={CLAUDE_B_HOME} claude auth login, then orch accounts doctor; "
+                f"{account_doctor.AUTHENTICATION_FAILED}")
+
+
+def test_take_unannounced_marks_in_the_callers_transaction(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    account_doctor.hold(connection, "claude-b", "pc", "runtime", account_doctor.AUTHENTICATION_FAILED, NOW - 1)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed((0, 0, claude_reply(method="oauth_token")), (1, 0, b"not json"))
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    expected = [account_doctor.Drop("claude-b", "pc", "claude", NOW, HELD_READING),
+                account_doctor.Drop("claude-default", "pc", "claude", NOW, TOKEN_READING)]
+    assert {row[1]: row[3] for row in attention_rows(connection)} == {
+        "claude-b@pc": HELD_READING, "claude-default@pc": TOKEN_READING}
+    connection.execute("BEGIN IMMEDIATE")
+    assert account_doctor.take_unannounced(connection, config) == expected
+    connection.execute("ROLLBACK")
+    assert drops(connection) == [("claude-b", "pc", NOW, 0), ("claude-default", "pc", NOW, 0)]
+    connection.execute("BEGIN IMMEDIATE")
+    assert account_doctor.take_unannounced(connection, config) == expected
+    connection.execute("COMMIT")
+    assert drops(connection) == [("claude-b", "pc", NOW, 1), ("claude-default", "pc", NOW, 1)]
+    assert account_doctor.take_unannounced(connection, config) == []
+
+
+def test_take_unannounced_skips_a_pair_the_config_does_not_declare(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    account_doctor.write(connection, [sign_in("claude-b", "signed-out", account_doctor.TOKEN_AUTH)], config, None, NOW)
+    connection.execute(f"INSERT INTO {account_doctor.TABLE} (account, device, status, checked_at, detail) "
+                       "VALUES ('claude-gone', 'pc', 'signed-out', ?, 'not logged in')", (NOW,))
+    connection.execute(f"INSERT INTO {account_doctor.DROPS} VALUES ('claude-gone', 'pc', ?, 0)", (NOW - 5,))
+    assert account_doctor.take_unannounced(connection, config) == [
+        account_doctor.Drop("claude-b", "pc", "claude", NOW, TOKEN_READING)]
+    assert drops(connection) == [("claude-b", "pc", NOW, 1), ("claude-gone", "pc", NOW - 5, 0)]
+
+
+MISSING_CLI_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    slot_max: 1
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot, gemini: gemini-bot}
+    home: HOME
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 1
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot, gemini: gemini-bot}
+    workdir_root: HOME/work
+    ssh_alias: pc-{bot}
+    factory_root: /srv/factory
+    home: HOME
+"""
+NO_HARNESS_PATH = "/usr/bin:/bin"
+INSTALL_READING = ("signed-out; run: install the claude CLI for claude-bot on pc, then orch accounts doctor; "
+                   "harness CLI not found")
+
+
+class ShellTransport:
+    def __init__(self, home: Path) -> None:
+        self.env = {"HOME": str(home), "PATH": NO_HARNESS_PATH}
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        return 0
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        done = subprocess.run(["/bin/sh", "-c", argv[-1]], env=self.env, capture_output=True, timeout=timeout,
+                              check=False)
+        return Exchanged(done.returncode, done.stdout, done.stderr.decode())
+
+
+def missing_cli_world(tmp_path: Path) -> tuple[MachinesConfig, ShellTransport, dict[str, str]]:
+    home = tmp_path / "home"
+    home.mkdir()
+    path = tmp_path / "missing-cli.yml"
+    path.write_text(MISSING_CLI_MACHINES.replace("HOME", str(home)), encoding="utf-8")
+    return config_of(path), ShellTransport(home), {"HOME": str(home), "PATH": NO_HARNESS_PATH}
+
+
+@pytest.mark.parametrize("where", ["box", "pc"])
+@pytest.mark.parametrize("harness", sorted(get_args(account_doctor.Harness)))
+def test_exit_127_reads_harness_cli_not_found_for_every_harness(tmp_path: Path, harness: str, where: str) -> None:
+    config, transport, environ = missing_cli_world(tmp_path)
+    device = config.device(where)
+    account = device.account_for(harness)
+    if device.local:
+        reading = account_doctor._probe_local(
+            device, harness, account, config.account_home(where, harness, account), environ)
+    else:
+        [reading] = account_doctor.probe(transport, config, device, harness)
+    [row] = account_doctor.judge([reading], NOW)
+    assert (row.account, row.status, row.detail) == (account, "signed-out", "harness CLI not found")
+    assert account_doctor.CLI_NOT_FOUND not in account_doctor._INCONCLUSIVE
+
+
+@pytest.mark.parametrize("where", ["box", "pc"])
+@pytest.mark.parametrize("harness", sorted(get_args(account_doctor.Harness)))
+def test_the_job_preflight_does_not_raise_for_a_missing_cli(tmp_path: Path, harness: str, where: str) -> None:
+    config, transport, environ = missing_cli_world(tmp_path)
+    device = config.device(where)
+    account_doctor.check_login(transport, config, device, harness, device.account_for(harness), environ)
+
+
+def test_a_missing_cli_is_a_drop(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed((0, 0, claude_reply()), (1, 127, b""))
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    assert [(row.account, row.status, row.detail) for row in rows if row.status != "ok"] == [
+        ("claude-b", "signed-out", "harness CLI not found")]
+    assert drops(connection) == [("claude-b", "pc", NOW, 0)]
+    assert account_doctor.take_unannounced(connection, config) == [
+        account_doctor.Drop("claude-b", "pc", "claude", NOW, INSTALL_READING)]
+
+
+def test_the_flag_for_a_missing_cli_says_install(tmp_path: Path) -> None:
+    row = sign_in("claude-b", "signed-out", "harness CLI not found")
+    assert account_doctor.flags([row], {}, flag_config(tmp_path), "Owner/Factory") == {KEY: INSTALL_READING}

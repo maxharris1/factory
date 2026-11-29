@@ -412,8 +412,8 @@ def evals_page(tmp_path: Path, evals_dir: Path | None) -> str:
         snapshot[EVALS] = collect_weekly(evals_dir)
     html = render_pages(snapshot)["evals.html"]
     nav = NAV.search(html).group(1)
-    assert re.findall(r'href="([^"]+)" aria-current="page"', nav) == ["evals.html"]
-    assert '<a href="evals.html" aria-current="page">Evals</a>' in nav
+    assert re.findall(r'href="([^"]+)" aria-current="page"', nav) == ["efficiency.html"]
+    assert '<a href="efficiency.html" aria-current="page">Efficiency</a>' in nav
     assert '<body data-page="evals" ' in html
     main = MAIN.search(html).group(1)
     assert main.startswith('<h1 class="vh">Evals</h1>')
@@ -571,9 +571,11 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
     handler = object.__new__(server_module.SnapshotHandler)
     config = server_module.ActionsConfig("synthetic", "human", frozenset(), require_auth_reads=True)
     handler.server = SimpleNamespace(
-        actions=SimpleNamespace(config=config, current=lambda _: session),
+        actions=SimpleNamespace(config=config, current_with_renewal=lambda *_: (session, False)),
         root_fd=server_module.open_root(site),
     )
+    handler.client_address = ("127.0.0.1", 0)
+    handler._action_client = lambda: "127.0.0.1"
     handler._cookie = lambda _: None
     out: list[tuple[int, str, bytes]] = []
     handler._send = lambda code, data, content_type, **_: out.append((code, content_type, data))
@@ -750,6 +752,15 @@ def test_a_bundle_older_than_the_snapshot_is_fetched_again_until_the_publish_lan
 @needs_node
 def test_a_bundle_newer_than_the_snapshot_is_drawn_and_not_fetched_again(tmp_path: Path) -> None:
     out, _ = polled(tmp_path, [["poll", {}], ["poll", {}]], lambda epoch: served(BOTH_WEEKS, epoch + 30))
+    assert out["html"]["evals"] == section_inner(BOTH_WEEKS)
+    assert out["evals"] == 1
+
+
+@needs_node
+def test_the_efficiency_page_draws_a_newer_bundle(tmp_path: Path) -> None:
+    snapshot = snapshot_for(tmp_path / "db")
+    epoch = snapshot["generated_at_epoch"]
+    out = _run_page(tmp_path / "page", snapshot, "efficiency", EVALS_IDS, evals=served(BOTH_WEEKS, epoch + 30))
     assert out["html"]["evals"] == section_inner(BOTH_WEEKS)
     assert out["evals"] == 1
 
