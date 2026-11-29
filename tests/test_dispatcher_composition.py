@@ -9,12 +9,22 @@ from pathlib import Path
 
 import pytest
 
-from lib.dispatch import review
+from lib.dispatch import holds, review
+from lib.dispatch.holds import HoldCoordinator, HoldPort
 from lib.dispatch.review import ReviewCoordinator, ReviewPort
 from lib.dispatcher import Dispatcher
 from tests.test_dispatcher import VERDICT
 from tests.test_first_cap_grant import rows
 from tests.test_round_grant import fix_keys
+from tests.test_ship_hold import (
+    HEAD as HOLD_HEAD,
+    approve as hold_approve,
+    grok_jobs as hold_grok_jobs,
+    ok as hold_ok,
+    ready as hold_ready,
+    setup as hold_setup,
+    snapshot as hold_snapshot,
+)
 from tests.test_t3_convergence import ConvergingFlow
 
 ROUNDS = pytest.mark.parametrize("auto_extra_rounds", [0, 2])
@@ -173,6 +183,31 @@ def self_attributes(node: ast.AST, owner: str = "self") -> set[str]:
     }
 
 
+def init_assigned_attributes(cls: ast.ClassDef) -> set[str]:
+    init = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    assigned: set[str] = set()
+    for node in ast.walk(init):
+        targets: list[ast.AST] = []
+        if isinstance(node, ast.Assign):
+            targets.extend(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            targets.append(node.target)
+        for target in targets:
+            if isinstance(target, ast.Attribute) and ast.unparse(target.value) == "self":
+                assigned.add(target.attr)
+    return assigned
+
+
+def port_members(cls: ast.ClassDef) -> set[str]:
+    members: set[str] = set()
+    for node in cls.body:
+        if isinstance(node, ast.FunctionDef):
+            members.add(node.name)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            members.add(node.target.id)
+    return members
+
+
 def test_the_review_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
     tmp_path: Path,
 ) -> None:
@@ -181,7 +216,7 @@ def test_the_review_coordinator_is_a_collaborator_that_reaches_the_dispatcher_on
     assert dispatcher.review.port is dispatcher
     assert ReviewCoordinator not in Dispatcher.__mro__
     assert [base for base in Dispatcher.__mro__ if base.__module__ == review.__name__] == []
-    assert len(Dispatcher.__bases__) == 22
+    assert len(Dispatcher.__bases__) == 21
     assert isinstance(dispatcher, ReviewPort)
 
     signature = inspect.signature(ReviewCoordinator.__init__, eval_str=True)
@@ -196,8 +231,83 @@ def test_the_review_coordinator_is_a_collaborator_that_reaches_the_dispatcher_on
     assert set(classes) == {"ReviewPort", "ReviewCoordinator"}
     coordinator = classes["ReviewCoordinator"]
     methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
-    declared = {node.name for node in classes["ReviewPort"].body if isinstance(node, ast.FunctionDef)}
+    declared = port_members(classes["ReviewPort"])
     assert self_attributes(coordinator) - {field.name for field in fields} - methods == set()
     assert self_attributes(coordinator, "self.port") == declared
     outside = [node for node in tree.body if node not in classes.values()]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
+
+
+def test_the_hold_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
+    tmp_path: Path,
+) -> None:
+    dispatcher, _, _ = hold_setup(tmp_path)
+    assert type(dispatcher.holds) is HoldCoordinator
+    assert dispatcher.holds.port is dispatcher
+    assert dispatcher.holds.queue is dispatcher.queue
+    assert dispatcher.holds.approvals is dispatcher.approvals
+    assert dispatcher.holds.trusted_logins is dispatcher.trusted_logins
+    assert dispatcher.holds.hold_carry is dispatcher.hold_carry
+    assert dispatcher.holds.moved_head is dispatcher.moved_head
+    assert dispatcher.holds.log is dispatcher.log
+    assert HoldCoordinator not in Dispatcher.__mro__
+    assert [base for base in Dispatcher.__mro__ if base.__module__ == holds.__name__] == []
+    assert len(Dispatcher.__bases__) == 21
+    assert isinstance(dispatcher, HoldPort)
+
+    expected_fields = [
+        "queue",
+        "connect",
+        "approvals",
+        "trusted_logins",
+        "hold_carry",
+        "moved_head",
+        "log",
+        "port",
+    ]
+    signature = inspect.signature(HoldCoordinator.__init__, eval_str=True)
+    fields = list(signature.parameters.values())[1:]
+    assert [field.name for field in fields] == expected_fields
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * len(expected_fields)
+    assert all(field.annotation is not inspect.Parameter.empty for field in fields)
+    assert signature.parameters["port"].annotation is HoldPort
+
+    tree = ast.parse(Path(holds.__file__).read_text())
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert set(classes) == {"HoldPort", "HoldCoordinator"}
+    coordinator = classes["HoldCoordinator"]
+    methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
+    init_attrs = init_assigned_attributes(coordinator)
+    assert set(expected_fields) <= init_attrs
+    assert self_attributes(coordinator) - init_attrs - methods == set()
+    declared = port_members(classes["HoldPort"])
+    assert self_attributes(coordinator, "self.port") == declared
+    outside = [node for node in tree.body if node not in classes.values()]
+    assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
+
+
+def test_the_hold_gate_blocks_a_held_path_until_approver_ok_clears_it(tmp_path: Path) -> None:
+    dispatcher, queue, actions = hold_setup(tmp_path)
+    hold_ready(dispatcher, queue, HOLD_HEAD)
+    actions.states.clear()
+
+    held = hold_snapshot(hold_approve(), files=("src/view/app.tsx",))
+    dispatcher.process(held)
+
+    assert actions.merges == []
+    assert actions.states == ["awaiting-ok"]
+    assert dispatcher.holds.decision(held, HOLD_HEAD).blocks is True
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT head, approver, reasons FROM ship_holds WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+    assert tuple(row) == (HOLD_HEAD, "max-login", "paths")
+    [wake] = hold_grok_jobs(queue)
+    assert wake["action"] == "awaiting-ok"
+    assert json.loads(wake["detail"])["held_paths"] == ["src/view/app.tsx"]
+
+    cleared = hold_snapshot(hold_approve(), hold_ok(HOLD_HEAD), files=("src/view/app.tsx",))
+    assert dispatcher.holds.decision(cleared, HOLD_HEAD).blocks is False
+    dispatcher.process(cleared)
+
+    assert actions.merges == [(True, HOLD_HEAD)]
