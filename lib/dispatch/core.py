@@ -32,6 +32,7 @@ from lib.dispatch.helpers import (
     _router_picks,
     trusted_bots,
 )
+from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.factory_md import family_findings
 from lib.role_router import Candidate, RoutingError
@@ -123,6 +124,7 @@ class DispatcherBase:
         self.log = log
         self.feeder = feeder
         self.lock_ledger = LockLedger()
+        self.ci_silence_pending: dict[tuple[str, str], tuple[str, float]] = {}
         self.attention_outbox: dict[tuple[str, str, str], tuple[str, float] | None] = {}
         self.cycle_alarms = cycle_alarms()
         # #130: decides whether an update-from-main kept the approval. None,
@@ -169,6 +171,7 @@ class DispatcherBase:
         # not be recorded yet, so an after: ok's ship waits for the pass end.
         self._ticket_pass = False
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
+        self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
         self._initialize()
         for hook in self.hooks:
             hook.initialize(self)

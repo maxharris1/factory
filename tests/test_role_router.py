@@ -26,6 +26,7 @@ from lib.role_router import (
     HarnessShares,
     HeadroomReading,
     ReviewShare,
+    RoutingConfig,
     RoutingError,
     Sample,
     ShareTable,
@@ -33,6 +34,7 @@ from lib.role_router import (
     TicketFacts,
     apply_argv_flags,
     build_chances,
+    central_pool,
     central_routing,
     defaults_table,
     draw,
@@ -798,7 +800,11 @@ _SHARES = HarnessShares(build=0.25, review=0.25)
 def _gemini(
     role: str, ticket: TicketFacts, shares: HarnessShares, guards: GuardFacts = GuardFacts(), *, build: Draw | None = None
 ) -> Draw:
-    return draw(role, ticket, shares, guards, build=build)
+    table = defaults_table(RoutingConfig(budget="medium", roles={}, shares={"gemini": shares}))
+    pool = (Candidate("gemini"),)
+    drawn = draw(role, ticket, table, pool, {"gemini": guards}, shares={"gemini": shares}, build=build, build_pool=pool)
+    assert drawn is not None
+    return drawn
 
 
 def _draws(
@@ -1004,6 +1010,120 @@ def test_builds_in_flight_do_not_hold_a_review_draw() -> None:
     assert review.skipped_reason is None
     assert review.picked
     assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
+
+
+_TWO = ShareTable(
+    build=(BuildShare("claude", 0.3), BuildShare("gemini", 0.4)),
+    review=(ReviewShare("claude", 0.3), ReviewShare("gemini", 0.4)),
+    build_off=frozenset({"codex"}),
+    review_off=frozenset({"cursor"}),
+)
+_TWO_POOL = (Candidate("claude", "claude-opus-5-5"), Candidate("gemini", "gemini-4-neon"))
+
+
+def _two(role: str, ticket: TicketFacts, guards=None, table: ShareTable = _TWO) -> Draw | None:
+    return draw(role, ticket, table, _TWO_POOL, {} if guards is None else guards, shares={}, build_pool=_TWO_POOL)
+
+
+@pytest.mark.parametrize(("role", "off"), [("build", {"codex"}), ("review", {"cursor"})])
+def test_the_draw_walks_the_table_ranges_and_records_the_last_entry_past_them(role: str, off: set[str]) -> None:
+    drawn = [_two(role, _ticket(n)) for n in range(1, 100)]
+    first = next(d for d in drawn if d.draw < 0.3)
+    second = next(d for d in drawn if 0.3 <= d.draw < 0.7)
+    missed = next(d for d in drawn if d.draw >= 0.7)
+    assert [(d.harness, d.picked, d.share, d.model) for d in (first, second, missed)] == [
+        ("claude", True, 0.3, "claude-opus-5-5"),
+        ("gemini", True, 0.4, "gemini-4-neon"),
+        ("gemini", False, 0.4, "gemini-4-neon"),
+    ]
+    assert [d.chance for d in (first, second, missed)] == pytest.approx([0.3, 0.4, 0.4])
+    assert all(d.shares_version == "defaults" and d.off == off and d.skipped_reason is None for d in drawn)
+    assert _two(role, _ticket(1), table=replace(_TWO, version=5)).shares_version == 5
+
+
+@pytest.mark.parametrize("role", ["build", "review"])
+@pytest.mark.parametrize(
+    ("guards", "reason"),
+    [
+        (GuardFacts(refused=True), "refused"),
+        (GuardFacts(signed_out=True), "signed-out"),
+        (GuardFacts(usage_held=True), "usage-held"),
+        (GuardFacts(readings=_LOW, builds_in_flight=5), None),
+    ],
+)
+def test_a_drawn_claude_is_skipped_by_its_own_guards_and_not_by_untracked_ones(
+    role: str, guards: GuardFacts, reason: str | None
+) -> None:
+    table = ShareTable(build=(BuildShare("claude", 1.0),), review=(ReviewShare("claude", 1.0),))
+    drawn = _two(role, _ticket(3), {"claude": guards}, table)
+    assert (drawn.harness, drawn.picked, drawn.skipped_reason) == ("claude", reason is None, reason)
+
+
+def test_a_missed_draw_asks_the_guard_lookup_for_the_recorded_harness_once() -> None:
+    asked: list[str] = []
+
+    def lookup(harness: str) -> GuardFacts:
+        asked.append(harness)
+        return GuardFacts(usage_held=True)
+
+    ticket = next(t for t in map(_ticket, range(1, 100)) if _two("build", t).draw >= 0.7)
+    missed = _two("build", ticket, lookup)
+    assert (missed.harness, missed.picked, missed.skipped_reason) == ("gemini", False, "usage-held")
+    assert asked == ["gemini"]
+
+
+def test_a_role_with_no_table_entry_draws_nothing_and_reads_no_guard() -> None:
+    def lookup(harness: str) -> GuardFacts:
+        raise AssertionError(harness)
+
+    assert _two("review", _ticket(3), lookup, ShareTable(build=(BuildShare("gemini", 0.25, "hard"),))) is None
+
+
+@pytest.mark.parametrize(("guards", "reason"), [(GuardFacts(), "same-family"), (GuardFacts(usage_held=True), "usage-held")])
+def test_a_gemini_built_review_keeps_its_unexcluded_chance_and_loses_to_same_family(
+    guards: GuardFacts, reason: str
+) -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    table = defaults_table(cfg)
+    build_pool, review_pool = central_pool(cfg, "build"), central_pool(cfg, "review")
+
+    def review(ticket: TicketFacts, guards: GuardFacts = GuardFacts(), builder_family: str | None = None) -> Draw:
+        made = draw("build", ticket, table, build_pool, {}, shares=cfg.shares)
+        return draw(
+            "review",
+            ticket,
+            table,
+            review_pool,
+            {"gemini": guards},
+            shares=cfg.shares,
+            build=made,
+            build_pool=build_pool,
+            builder_family=builder_family,
+        )
+
+    ticket = next(t for t in _synthetic_tickets() if review(t).picked)
+    landed = review(ticket)
+    assert review(ticket, guards, "google") == replace(landed, picked=False, skipped_reason=reason)
+    assert review(ticket, guards, "openai") == review(ticket, guards)
+
+
+@pytest.mark.parametrize("ticket", range(1, 41))
+def test_a_versioned_draw_never_records_a_harness_outside_the_pool(ticket: int) -> None:
+    table = ShareTable(
+        build=(BuildShare("claude", 0.4), BuildShare("cursor", 0.2), BuildShare("codex", 0.2), BuildShare("gemini", 0.2)),
+        version=1,
+    )
+    drawn = draw("build", _ticket(ticket), table, _TWO_POOL, {}, shares={})
+    assert drawn.harness in {"claude", "gemini"}
+    assert drawn.model is not None
+
+
+def test_a_versioned_table_with_no_entry_in_the_pool_draws_nothing_and_reads_no_guard() -> None:
+    def lookup(harness: str) -> GuardFacts:
+        raise AssertionError(harness)
+
+    table = ShareTable(build=(BuildShare("cursor", 1.0),), version=1)
+    assert draw("build", _ticket(3), table, (Candidate("claude", "claude-opus-5-5"),), lookup, shares={}) is None
 
 
 def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
@@ -1346,6 +1466,137 @@ def test_a_won_draw_never_lets_gemini_review_a_gemini_build() -> None:
             refused_harnesses=("codex", "claude", "cursor"),
             drawn=_gemini_draw("review", True),
         )
+
+
+def _off(drawn: Draw, *harnesses: str) -> Draw:
+    return replace(drawn, off=frozenset(harnesses))
+
+
+def _as(harness: str, role: str, picked: bool, skipped_reason: str | None = None, **added) -> Draw:
+    return replace(_gemini_draw(role, picked, skipped_reason), harness=harness, **added)
+
+
+_GUARD_REASONS = [r for r in get_args(SkipReason) if r != "same-family"]
+_CLAUDE_BUILT = ("claude", "claude-opus-5-5")
+_CODEX_BUILT = ("codex", "gpt-6.2-astra")
+_SHIPPED_POOLS = [
+    *[(role, None, None) for role in ("build", "build:feature", "build:bug", "build:refactor", "build:perf")],
+    ("build", "small", None),
+    *[
+        ("review", budget, built_by)
+        for budget in (None, "small", "unlimited")
+        for built_by in (_CLAUDE_BUILT, _CODEX_BUILT)
+    ],
+]
+
+
+def _route(slot) -> tuple[str, str | None, str | None]:
+    return (slot.harness, slot.model, slot.effort)
+
+
+def _legacy_slot(drawn: Draw):
+    legacy = replace(factory(ship="merge"), builder_harness="claude", reviewer_harness="codex")
+    return resolve_slot("build", routing=None, factory=legacy, drawn=drawn)
+
+
+def _slots_slot(drawn: Draw):
+    f_override, _ = parse_factory_md(
+        _factory_md("routing:\n  slots:\n    build:\n      - harness: claude\n      - harness: gemini\n")
+    )
+    return resolve_slot("build", routing=_DRAW_ROUTING, factory=f_override, drawn=drawn)
+
+
+@pytest.mark.parametrize("resolve", [_slots_slot, _legacy_slot])
+@pytest.mark.parametrize("picked", [True, False])
+def test_off_never_reshapes_a_factory_md_pool(resolve, picked: bool) -> None:
+    assert resolve(_off(_gemini_draw("build", picked), "claude")).harness == "claude"
+
+
+@pytest.mark.parametrize(
+    ("role", "routing", "built_by", "off", "harness"),
+    [
+        ("build", _DRAW_ROUTING, None, ("claude",), "codex"),
+        ("review", _DRAW_ROUTING, _CLAUDE_BUILT, ("codex",), "gemini"),
+        ("build:perf", _SHIPPED, None, ("codex",), "claude"),
+    ],
+)
+def test_a_toggled_off_harness_leaves_the_routing_yml_pool(role, routing, built_by, off, harness) -> None:
+    drawn = _off(_gemini_draw("review" if role == "review" else "build", False), *off)
+    assert resolve_slot(role, routing=routing, built_by=built_by, drawn=drawn).harness == harness
+
+
+@pytest.mark.parametrize(
+    ("off", "refused"), [(("claude", "codex", "gemini"), ()), (("claude", "codex"), ("gemini",))]
+)
+def test_a_pool_emptied_by_off_fails_closed_naming_the_toggle(off, refused) -> None:
+    with pytest.raises(RoutingError, match="toggled off: claude, codex"):
+        resolve_slot(
+            "build", routing=_DRAW_ROUTING, refused_harnesses=refused, drawn=_off(_gemini_draw("build", True), *off)
+        )
+
+
+@pytest.mark.parametrize(("role", "budget", "built_by"), _SHIPPED_POOLS)
+@pytest.mark.parametrize("skipped_reason", [None, *_GUARD_REASONS])
+def test_an_unpicked_defaults_draw_routes_like_no_draw_on_every_shipped_pool(
+    role, budget, built_by, skipped_reason
+) -> None:
+    draw_role = "review" if role == "review" else "build"
+    drawn = _gemini_draw(draw_role, False, skipped_reason)
+    kwargs = {"routing": _SHIPPED, "budget": budget, "built_by": built_by}
+    assert _route(resolve_slot(role, drawn=drawn, **kwargs)) == _route(resolve_slot(role, **kwargs))
+
+
+@pytest.mark.parametrize("skipped_reason", _GUARD_REASONS)
+def test_a_guard_skipped_versioned_draw_goes_to_the_back_of_the_pool(skipped_reason: str) -> None:
+    drawn = _as("claude", "build", False, skipped_reason, shares_version=1)
+    slot = resolve_slot("build", routing=_DRAW_ROUTING, drawn=drawn)
+    assert (slot.harness, slot.draw) == ("codex", drawn)
+    alone, _ = parse_routing_yml("budget: medium\nroles:\n  build:\n    - harness: claude\n")
+    assert resolve_slot("build", routing=alone, drawn=drawn).harness == "claude"
+
+
+@pytest.mark.parametrize(
+    ("built_by", "drawn", "harness", "lost"),
+    [
+        (("gemini", "gemini-4-neon"), _gemini_draw("review", True), "codex", True),
+        (_CLAUDE_BUILT, _gemini_draw("review", True), "gemini", False),
+        (_CODEX_BUILT, _as("cursor", "review", True, model="gpt-5.4"), "claude", True),
+        (("cursor", "claude-opus-4-6"), _as("claude", "review", True), "codex", True),
+    ],
+)
+def test_a_review_draw_sharing_the_builder_family_by_its_model_is_lost(built_by, drawn, harness, lost) -> None:
+    slot = resolve_slot("review", routing=_DRAW_ROUTING, built_by=built_by, drawn=drawn)
+    assert slot.harness == harness
+    assert slot.draw == (replace(drawn, picked=False, skipped_reason="same-family") if lost else drawn)
+
+
+def test_a_picked_review_draw_fails_closed_when_every_other_family_is_refused() -> None:
+    with pytest.raises(RoutingError):
+        resolve_slot(
+            "review",
+            routing=_DRAW_ROUTING,
+            built_by=_CLAUDE_BUILT,
+            refused_harnesses=("codex", "gemini", "cursor"),
+            drawn=_gemini_draw("review", True),
+        )
+
+
+def test_a_stored_draw_replays_the_same_route_after_the_live_table_changes() -> None:
+    ticket = _sample_ticket()
+    pool = _DRAW_ROUTING.roles["build"]
+    guards = {"gemini": GuardFacts(usage_held=True)}
+    stored = ShareTable(build=(BuildShare("gemini", 1.0),), build_off=frozenset({"codex"}), version=3)
+    live = ShareTable(build=(BuildShare("claude", 0.6), BuildShare("gemini", 0.4)), version=4)
+    drawn = draw("build", ticket, stored, pool, guards, shares=_DRAW_ROUTING.shares)
+    assert drawn is not None
+    replayed = parse_sample(json.loads(json.dumps(sample_json(Sample(build=drawn))))).build
+    assert draw("build", ticket, live, pool, guards, shares=_DRAW_ROUTING.shares) != replayed
+    swapped = replace(_DRAW_ROUTING, shares={"gemini": HarnessShares(build=0.9, review=0.9)})
+    slots = [
+        resolve_slot("build", routing=routing, refused_harnesses=("claude",), drawn=replayed)
+        for routing in (_DRAW_ROUTING, swapped)
+    ]
+    assert [(_route(s), s.draw) for s in slots] == [(("gemini", None, None), replayed)] * 2
 
 
 def _sample_ticket(**facts) -> TicketFacts:

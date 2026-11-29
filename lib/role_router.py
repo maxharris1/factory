@@ -494,9 +494,12 @@ def resolve_slot(
     every candidate sharing `built_by`'s model family and fails closed if none
     remains eligible.
 
-    A picked `drawn` moves its harness to the front of a `routing.yml` pool.
-    A review draw whose harness shares the builder's family is recorded as
-    lost with reason `same-family`, unless a guard already skipped it.
+    A `drawn` shapes a `routing.yml` pool from its stored fields alone. Its
+    `off` harnesses leave the pool. A picked draw moves its harness to the
+    front. A draw from a versioned table skipped by a guard moves its harness
+    to the back, so it stays a last resort. A review draw whose harness and
+    model share the builder's family is recorded as lost with reason
+    `same-family`, unless a guard already skipped it.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -515,11 +518,23 @@ def resolve_slot(
 
     pool, source, clamp_budget = _pool(role, routing, factory, effective_budget)
 
+    toggled: list[str] = []
+    if source == "routing.yml" and drawn is not None:
+        toggled = sorted({c.harness for c in pool} & drawn.off)
+        pool = tuple(c for c in pool if c.harness not in drawn.off)
+
     applied = drawn
-    if drawn is not None and excluded_family is not None and family_for(drawn.harness, None)[0] == excluded_family:
+    if (
+        drawn is not None
+        and excluded_family is not None
+        and family_for(drawn.harness, drawn.model)[0] == excluded_family
+    ):
         applied = replace(drawn, picked=False, skipped_reason=drawn.skipped_reason or "same-family")
-    if source == "routing.yml" and applied is not None and applied.picked:
-        pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
+    if source == "routing.yml" and applied is not None:
+        if applied.picked:
+            pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
+        elif isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS:
+            pool = tuple(sorted(pool, key=lambda c: c.harness == applied.harness))
 
     for candidate in pool:
         if candidate.harness in blocked:
@@ -548,6 +563,8 @@ def resolve_slot(
         reasons.append(f"must differ from builder family {excluded_family!r}")
     if blocked:
         reasons.append(f"blocked harnesses: {', '.join(sorted(blocked))}")
+    if toggled:
+        reasons.append(f"toggled off: {', '.join(toggled)}")
     detail = f" ({'; '.join(reasons)})" if reasons else ""
     raise RoutingError(f"no eligible candidate for role {role!r}{detail}")
 
@@ -607,6 +624,7 @@ class GuardFacts:
 
 
 SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
+_GUARD_REASONS = frozenset(get_args(SkipReason)) - {"same-family"}
 DrawRole = Literal["build", "review"]
 
 
@@ -640,53 +658,78 @@ def _low_headroom(guards: GuardFacts, shares: HarnessShares) -> bool:
     return any(r.headroom < shares.min_headroom for r in latest.values())
 
 
-_GUARDS: tuple[tuple[SkipReason, Callable[[DrawRole, GuardFacts, HarnessShares], bool]], ...] = (
-    ("refused", lambda role, guards, shares: guards.refused),
-    ("signed-out", lambda role, guards, shares: guards.signed_out),
-    ("usage-held", lambda role, guards, shares: guards.usage_held),
-    ("low-headroom", lambda role, guards, shares: _low_headroom(guards, shares)),
-    (
-        "builds-in-flight",
-        lambda role, guards, shares: role == "build" and guards.builds_in_flight >= shares.max_builds_in_flight,
-    ),
-)
+GuardLookup = Mapping[str, GuardFacts] | Callable[[str], GuardFacts]
 
 
-def _chance(role: DrawRole, ticket: TicketFacts, shares: HarnessShares, build: Draw | None) -> float:
-    if role == "build":
-        return min(1.0, shares.build * ticket.weight / REFERENCE_MEAN_WEIGHT)
-    taken = build.chance if build is not None and build.skipped_reason is None else 0.0
-    if taken >= 1.0:
-        return 1.0 if shares.review > 0 else 0.0
-    return min(1.0, shares.review / (1 - taken))
+def _skip_reason(role: DrawRole, guards: GuardFacts, tracked: HarnessShares | None) -> SkipReason | None:
+    if guards.refused:
+        return "refused"
+    if guards.signed_out:
+        return "signed-out"
+    if guards.usage_held:
+        return "usage-held"
+    if tracked is None:
+        return None
+    if _low_headroom(guards, tracked):
+        return "low-headroom"
+    if role == "build" and guards.builds_in_flight >= tracked.max_builds_in_flight:
+        return "builds-in-flight"
+    return None
 
 
 def draw(
     role: DrawRole,
     ticket: TicketFacts,
-    shares: HarnessShares,
-    guards: GuardFacts = GuardFacts(),
+    table: ShareTable,
+    pool: Collection[Candidate],
+    guards: GuardLookup,
     *,
+    shares: Mapping[str, HarnessShares],
     build: Draw | None = None,
-) -> Draw:
+    build_pool: Collection[Candidate] = (),
+    builder_family: str | None = None,
+) -> Draw | None:
+    entries = table.build if role == "build" else table.review
+    review_family = _pool_families(pool)
+    same_family = builder_family is not None and all(review_family(e.harness) == builder_family for e in entries)
+    if role == "build":
+        chances = build_chances(table, ticket, [c.harness for c in pool])
+    else:
+        made = build is not None and build.skipped_reason is None
+        taken = build_chances(table, ticket, [c.harness for c in build_pool]) if made else {}
+        chances = review_chances(table, taken, None if same_family else builder_family, build_pool, pool)
+    entries = tuple(e for e in entries if e.harness in chances)
+    if not entries:
+        return None
     seed = f"{ticket.repo.lower()}#{ticket.ticket}:{role}"
     value = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big") / 2**64
-    chance = _chance(role, ticket, shares, build)
-    skipped = next((reason for reason, held in _GUARDS if held(role, guards, shares)), None)
+    edge = 0.0
+    for entry in entries:
+        edge += chances[entry.harness]
+        if value < edge:
+            landed = True
+            break
+    else:
+        landed = False
+    facts = guards.get(entry.harness, GuardFacts()) if isinstance(guards, Mapping) else guards(entry.harness)
+    skipped = _skip_reason(role, facts, shares.get(entry.harness)) or ("same-family" if same_family else None)
     return Draw(
         role=role,
-        harness="gemini",
+        harness=entry.harness,
         seed=seed,
         draw=value,
-        share=shares.build if role == "build" else shares.review,
-        chance=chance,
-        picked=skipped is None and value < chance,
+        share=entry.share,
+        chance=chances[entry.harness],
+        picked=landed and skipped is None,
         skipped_reason=skipped,
         hardness=(
             Hardness(ticket.risk, ticket.plan_first, len(set(ticket.touches)), ticket.ticket_type, ticket.weight)
             if role == "build"
             else None
         ),
+        model=next((c.model for c in pool if c.harness == entry.harness), None),
+        shares_version="defaults" if table.version is None else table.version,
+        off=table.build_off if role == "build" else table.review_off,
     )
 
 
@@ -758,7 +801,7 @@ def _pool_families(pool: Collection[Candidate]) -> Callable[[str], str | None]:
 def review_chances(
     table: ShareTable,
     build_chances: Mapping[str, float],
-    builder_family: str,
+    builder_family: str | None,
     build_pool: Collection[Candidate],
     review_pool: Collection[Candidate],
 ) -> dict[str, float]:
@@ -767,7 +810,7 @@ def review_chances(
     chances = {}
     for entry in table.review:
         family = review_family(entry.harness)
-        if family == builder_family:
+        if builder_family is not None and family == builder_family:
             chances[entry.harness] = 0.0
             continue
         taken = (
