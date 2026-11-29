@@ -4,8 +4,9 @@ import ast
 import dataclasses
 import inspect
 import json
+import re
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 import pytest
@@ -258,3 +259,78 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
 
 def test_dispatcher_base_count() -> None:
     assert len(Dispatcher.__bases__) == 18
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FENCED_CODE = re.compile(r"^```.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
+PRIVATE_REF = re.compile(r"`(_[A-Za-z][A-Za-z0-9_]*)`")
+MIXIN_REF = re.compile(r"`([A-Za-z][A-Za-z0-9_]*Mixin)`")
+
+
+def python_names(paths: Iterable[Path]) -> set[str]:
+    names: set[str] = set()
+    for path in paths:
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                names.add(node.attr)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name)
+    return names
+
+
+def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
+    lib_names = python_names((REPO_ROOT / "lib").rglob("*.py"))
+    dispatch_names = python_names((REPO_ROOT / "lib/dispatch").rglob("*.py"))
+
+    _, marker, live_spec = (REPO_ROOT / "docs/SPEC.md").read_text().partition("\n## 1. Goals\n")
+    assert marker
+    docs = {
+        "docs/SPEC.md": (FENCED_CODE.sub("", live_spec), lib_names),
+        "lib/dispatch/README.md": (
+            FENCED_CODE.sub("", (REPO_ROOT / "lib/dispatch/README.md").read_text()),
+            dispatch_names,
+        ),
+        "README.md": (FENCED_CODE.sub("", (REPO_ROOT / "README.md").read_text()), lib_names),
+    }
+
+    owner_classes: dict[str, type] = {
+        "Dispatcher": Dispatcher,
+        **{case.cls.__name__: case.cls for case in COLLABORATORS},
+    }
+    collaborator_attrs = {case.attr for case in COLLABORATORS}
+    attr_classes = {case.attr: case.cls for case in COLLABORATORS if case.attr != "review"}
+    class_attr_ref = re.compile(rf"`({'|'.join(owner_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
+    attr_method_ref = re.compile(rf"`({'|'.join(attr_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
+
+    missing: list[str] = []
+    for doc_name, (text, scope_names) in docs.items():
+        for name in sorted(set(PRIVATE_REF.findall(text))):
+            if name not in scope_names:
+                missing.append(f"{doc_name}: `{name}`")
+        for name in sorted(set(MIXIN_REF.findall(text))):
+            if name not in dispatch_names:
+                missing.append(f"{doc_name}: `{name}`")
+        for cls_name, attr in sorted(set(class_attr_ref.findall(text))):
+            if not (
+                hasattr(owner_classes[cls_name], attr) or (cls_name == "Dispatcher" and attr in collaborator_attrs)
+            ):
+                missing.append(f"{doc_name}: `{cls_name}.{attr}`")
+        for attr, method in sorted(set(attr_method_ref.findall(text))):
+            if method != "py" and not hasattr(attr_classes[attr], method):
+                missing.append(f"{doc_name}: `{attr}.{method}`")
+    assert missing == []
+
+    dispatch_readme = docs["lib/dispatch/README.md"][0]
+    for case in COLLABORATORS:
+        assert f"`{case.cls.__name__}`" in dispatch_readme
+        assert f"`{case.port_cls.__name__}`" in dispatch_readme
