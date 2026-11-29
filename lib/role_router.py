@@ -494,11 +494,14 @@ def resolve_slot(
     every candidate sharing `built_by`'s model family and fails closed if none
     remains eligible.
 
-    A picked `drawn` moves its harness to the front of a `routing.yml` pool.
-    A review draw whose harness shares the builder's family is recorded as
-    lost with reason `same-family`, unless a guard already skipped it.
-    A drawn harness skipped as refused, signed out or usage-held moves to the
-    back of a `routing.yml` pool, so it stays the last fallback.
+    A `drawn` shapes a `routing.yml` pool from its stored fields alone. Its
+    `off` harnesses leave the pool. A picked draw moves its harness to the
+    front. A draw from a versioned table skipped by a guard moves its harness
+    to the back, so it stays a last resort. A drawn harness skipped as
+    refused, signed out or usage-held moves to the back too, versioned or not.
+    A review draw whose harness and model share the builder's family is
+    recorded as lost with reason `same-family`, unless a guard already
+    skipped it.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -517,13 +520,24 @@ def resolve_slot(
 
     pool, source, clamp_budget = _pool(role, routing, factory, effective_budget)
 
+    toggled: list[str] = []
+    if source == "routing.yml" and drawn is not None:
+        toggled = sorted({c.harness for c in pool} & drawn.off)
+        pool = tuple(c for c in pool if c.harness not in drawn.off)
+
     applied = drawn
-    if drawn is not None and excluded_family is not None and family_for(drawn.harness, None)[0] == excluded_family:
+    if (
+        drawn is not None
+        and excluded_family is not None
+        and family_for(drawn.harness, drawn.model)[0] == excluded_family
+    ):
         applied = replace(drawn, picked=False, skipped_reason=drawn.skipped_reason or "same-family")
     if source == "routing.yml" and applied is not None:
         if applied.picked:
             pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
-        elif applied.skipped_reason in _HARD_SKIP_REASONS:
+        elif applied.skipped_reason in _HARD_SKIP_REASONS or (
+            isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS
+        ):
             pool = tuple(sorted(pool, key=lambda c: c.harness == applied.harness))
 
     for candidate in pool:
@@ -553,6 +567,8 @@ def resolve_slot(
         reasons.append(f"must differ from builder family {excluded_family!r}")
     if blocked:
         reasons.append(f"blocked harnesses: {', '.join(sorted(blocked))}")
+    if toggled:
+        reasons.append(f"toggled off: {', '.join(toggled)}")
     detail = f" ({'; '.join(reasons)})" if reasons else ""
     raise RoutingError(f"no eligible candidate for role {role!r}{detail}")
 
@@ -612,6 +628,7 @@ class GuardFacts:
 
 
 SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
+_GUARD_REASONS = frozenset(get_args(SkipReason)) - {"same-family"}
 DrawRole = Literal["build", "review"]
 _HARD_SKIP_REASONS: frozenset[SkipReason] = frozenset({"refused", "signed-out", "usage-held"})
 
