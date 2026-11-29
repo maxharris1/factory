@@ -14,11 +14,11 @@ GOLDEN = {
     "system.SCRIPT_COMPONENTS": "bc8d14f54bb5d024ae9c09abb84630b467bc1382f63be67f63badadea71fb9fb",
     "routing_editor.CSS": "7f02011fe5e08d49db310df9d6e0643b93a43405b7d57f5dbe01f4837928e3b1",
     "routing_editor.SCRIPT": "f6093522e24409e5170719028e70a993b61345d73e938314d6151a201851fc08",
-    "seeded/main": "07e250e4f4d3b6d05639c06c4515c8444580e29ed747b469ebefb6cc7ccc2058",
+    "seeded/main": "8a3060b87af53eb7478d7bd87c8fc0078050fb54c00150daf0bcff3d9f282881",
     "seeded/chrome": "77f522df0b5fa92f16d56490a6cb7425c8c014c50aaa78630b1cb6c299ecb550",
-    "hostile/main": "07e250e4f4d3b6d05639c06c4515c8444580e29ed747b469ebefb6cc7ccc2058",
+    "hostile/main": "8a3060b87af53eb7478d7bd87c8fc0078050fb54c00150daf0bcff3d9f282881",
     "hostile/chrome": "6a43b4821e2eff1a55a69bb5a60ecb9343ef86a136ea2329f0d9c613612ee51d",
-    "empty/main": "3ed8f33be468ac7d62b47e3dd5653335fdd24f2a2854d9a35256caa986eeaf2f",
+    "empty/main": "a4f154b0ebbce6e66bee93557ff9f484ac77ae0e571796ddfbebe341ce4d8381",
     "empty/chrome": "f561cb34eeb711043ec196e6fa8e93a7fb34f7592acef2af0218b3de0ba27c3f",
 }
 

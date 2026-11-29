@@ -303,3 +303,16 @@ def test_project_reason_is_redacted(tmp_path: Path) -> None:
     assert entry["status"] == "unknown"
     assert entry["reason"].startswith("failed with token ")
     assert GITHUB_TOKEN not in json.dumps(snapshot)
+
+
+def test_the_snapshot_routing_reads_each_projects_factory_md_routing(tmp_path: Path) -> None:
+    from lib.role_router import RepoRouting, role_matrix
+
+    world = fixture_world(tmp_path)
+    world.poll()
+    with sqlite3.connect(world.path) as connection:
+        stored = project_rules.read_routing(connection)
+    expected = {repo: RepoRouting.of(load_factory_md(path)[0]) for repo, (_ref, path) in FIXTURES.items()}
+    assert stored == expected
+    routing = collect_snapshot(world.path, world.log, now=112.0, orch=world.orch)["routing"]
+    assert routing == role_matrix(repos=expected)
