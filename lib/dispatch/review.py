@@ -5,10 +5,18 @@ import sqlite3
 from collections.abc import Callable, Iterable
 from typing import Literal, Protocol, runtime_checkable
 
+from lib.dispatch.helpers import _comment_link
 from lib.dispatch.rebase import answers_rebase_review
 from lib.dispatch.types import Comment, ReviewActions, RoundGrant, TrackedTicket
-from lib.dispatch.verdict.convergence import policy_name, stop_policy
-from lib.dispatch.verdict.repeat import StopRecord
+from lib.dispatch.verdict.convergence import (
+    Continue,
+    Stalled,
+    cap_grant,
+    grant_reason,
+    policy_name,
+    stop_policy,
+)
+from lib.dispatch.verdict.repeat import Stop, StopRecord
 from lib.handoff import HandoffError, parse_comment
 from lib.queue import SQLiteJobQueue
 from lib.rule_engine import (
@@ -26,10 +34,15 @@ from lib.rule_engine import (
 )
 
 OUTCOME_COLUMN = {Grant: "granted", Land: "landed", Wait: "waiting", Escalate: "escalated"}
+_CAPPED_DETAIL = {"capped": "review round cap reached", "stalled": "review not converging"}
 
 
 def engine_marker(site: Site, subject: str) -> str:
     return f"<!-- orch-engine site={site} subject={subject} -->"
+
+
+def auto_extra_marker(verdict_id: str) -> str:
+    return f"<!-- orch-auto-extra verdict={verdict_id} -->"
 
 
 def _valid_ids(texts: Iterable[str]) -> tuple[FindingId, ...]:
@@ -85,12 +98,112 @@ class ReviewPort(Protocol):
 
     def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
 
+    def _capped_stop(self, ticket: TrackedTicket, verdict: Comment) -> Literal["capped", "stalled"]: ...
+
+    def _stop_disputed(self, ticket: TrackedTicket, verdict: Comment, stop: Stop) -> frozenset[str]: ...
+
+    def _stop_question(
+        self, ticket: TrackedTicket, verdict: Comment, stop: Stop, disputed: frozenset[str]
+    ) -> str: ...
+
+    def _project_wake_detail(
+        self,
+        ticket: TrackedTicket,
+        detail: str,
+        *,
+        question: str | None = None,
+    ) -> str: ...
+
+    def wake_grok_once(
+        self,
+        ticket: TrackedTicket,
+        *,
+        reason: str,
+        source_comment_id: str,
+        detail: str,
+        head: str | None = None,
+        once_key: str | None = None,
+    ) -> None: ...
+
 
 class ReviewCoordinator:
     def __init__(self, *, queue: SQLiteJobQueue, connect: Callable[[], sqlite3.Connection], port: ReviewPort) -> None:
         self.queue = queue
         self.connect = connect
         self.port = port
+
+    def wake_capped(self, ticket: TrackedTicket, comment: Comment) -> bool:
+        stop = self.port._capped_stop(ticket, comment)
+        if ticket.factory.rule_engine == "on" and self.on_cap(ticket, comment, stop):
+            return True
+        self.port.wake_grok_once(
+            ticket,
+            reason="capped",
+            source_comment_id=comment.id,
+            detail=self.port._project_wake_detail(
+                ticket,
+                f"{_CAPPED_DETAIL[stop]}, {_comment_link(comment)}",
+                question=self.port._stop_question(
+                    ticket, comment, stop, self.port._stop_disputed(ticket, comment, stop)
+                ),
+            ),
+            head=ticket.current_head,
+        )
+        return False
+
+    def auto_granted_cap_extra(
+        self,
+        ticket: TrackedTicket,
+        state: sqlite3.Row,
+        convergence: Continue | Stalled,
+    ) -> int | None:
+        return cap_grant(stop_policy(ticket.factory), convergence, int(state["cap_extra"]), bool(state["stuck"]))
+
+    def record_auto_extra(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        granted: int,
+        convergence: Continue | Stalled,
+    ) -> None:
+        reason = grant_reason(stop_policy(ticket.factory), granted, convergence)
+        body = f"{reason}\n\n{auto_extra_marker(comment.id)}"
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO auto_extra_comments (
+                repo, ticket_id, comment_id, body, status, created_at
+            ) VALUES (?, ?, ?, ?, 'pending', ?)
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment.id, body, self.queue.now()),
+        )
+
+    def drain_auto_extra(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT comment_id, body FROM auto_extra_comments
+                WHERE repo = ? AND ticket_id = ? AND status = 'pending'
+                ORDER BY created_at, comment_id
+                """,
+                key,
+            ).fetchall()
+        if not rows:
+            return
+        actions = self.port._review_actions(ticket)
+        for row in rows:
+            verdict_id = str(row["comment_id"])
+            actions.comment_once(ticket, str(row["body"]), auto_extra_marker(verdict_id))
+            with self.connect() as connection:
+                connection.execute(
+                    """
+                    UPDATE auto_extra_comments SET status = 'posted'
+                    WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                    """,
+                    (*key, verdict_id),
+                )
+                connection.commit()
 
     def on_cap(self, ticket: TrackedTicket, verdict: Comment, stop: Literal["capped", "stalled"]) -> bool:
         try:
