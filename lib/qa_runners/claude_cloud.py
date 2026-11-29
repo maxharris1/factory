@@ -198,6 +198,12 @@ _SESSION_NOT_FOUND_PATTERNS = (
     re.compile(r"\bsession(?:\s+[A-Za-z0-9._-]+)?\s+(?:is\s+)?not\s+found\b", re.IGNORECASE),
 )
 
+# Claude Code's PTY renderer can drop spaces, so markers are matched against whitespace-free text.
+_TRUST_PROMPT_MARKERS = (
+    ("quicksafetycheck", "trustthisfolder"),
+    ("quicksafetycheck", "projectyoucreated"),
+    ("yes,itrustthisfolder", "no,exit"),
+)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
@@ -225,10 +231,8 @@ def _strip_ansi(text: str) -> str:
 
 
 def _looks_like_trust_prompt(text: str) -> bool:
-    low = _strip_ansi(text).lower()
-    if "quick safety check" in low and ("trust this folder" in low or "project you created" in low):
-        return True
-    return "yes, i trust this folder" in low and "no, exit" in low
+    packed = re.sub(r"\s+", "", _strip_ansi(text)).lower()
+    return any(all(marker in packed for marker in group) for group in _TRUST_PROMPT_MARKERS)
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 160) -> str:

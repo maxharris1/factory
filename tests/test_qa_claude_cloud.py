@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -33,7 +34,10 @@ from lib.qa_runners.claude_cloud import (
     ClaudeCloudConfig,
     ClaudeCloudRunner,
     RunCommand,
+    RunPtyCommand,
     _default_run,
+    _default_run_pty,
+    _looks_like_trust_prompt,
     parse_launch_output,
 )
 from tests.test_qa_cloud import Lab
@@ -49,6 +53,18 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "QA",
     "GIT_COMMITTER_EMAIL": "qa@example.invalid",
 }
+PACKED_TRUST_PROMPT = (
+    "\x1b[1mAccessingworkspace:\x1b[0m\r\n"
+    "/home/<user>/.local/share/factory/qa-claude-work/checkouts/maxharris1__factory/main\r\n"
+    "\x1b[1mQuicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?\x1b[0m\r\n"
+    "1.Yes,Itrustthisfolder\r\n"
+    "2.No,exit\r\n"
+)
+MEASURED_780_TRANSCRIPT = (
+    "\x1b[2K\rCreated cloud session: Repository top-level files\r\n"
+    "View: https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0\r\n"
+    "Resume with: claude --teleport session_01Fy3jwSBohiKjUVSCVbDbid\r\n"
+)
 
 
 def _git(*args: object, cwd: Path | None = None) -> str:
@@ -151,6 +167,11 @@ if "--cloud" in argv:
             sys.exit(1)
     if mode.get("launch_delay"):
         time.sleep(float(mode["launch_delay"]))
+    if mode.get("trust_prompt") == "packed":
+        sys.stdout.write({PACKED_TRUST_PROMPT!r})
+        sys.stdout.flush()
+        time.sleep(30)
+        sys.exit(124)
     if mode.get("trust_prompt"):
         sys.stdout.write(
             "\\x1b[1mAccessing workspace\\x1b[0m\\n"
@@ -201,6 +222,7 @@ def _runner(
     repo_url_template: str | None = None,
     launch_timeout: int = 30,
     run: RunCommand = _default_run,
+    run_pty: RunPtyCommand = _default_run_pty,
 ) -> tuple[ClaudeCloudRunner, Path]:
     if source is None and repo_url_template is None:
         source, _ = _source_repo(tmp_path)
@@ -227,7 +249,7 @@ def _runner(
         if environments is None
         else environments,
     )
-    return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ=env, run=run), state_dir
+    return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ=env, run=run, run_pty=run_pty), state_dir
 
 
 def _lane(
@@ -767,6 +789,46 @@ def test_unaccepted_workspace_trust_prompt_fails_fast_as_launch_failed(tmp_path:
         runner.launch(_lane())
 
 
+def test_packed_trust_prompt_text_is_detected() -> None:
+    assert _looks_like_trust_prompt(PACKED_TRUST_PROMPT)
+
+
+def test_packed_trust_prompt_from_fake_run_pty_fails_fast_as_launch_failed(tmp_path: Path) -> None:
+    def fake_run_pty(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, PACKED_TRUST_PROMPT, "")
+
+    runner, _ = _runner(tmp_path, launch_timeout=15, run_pty=fake_run_pty)
+    started = time.monotonic()
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+        runner.launch(_lane())
+    assert time.monotonic() - started < 10
+
+
+def test_packed_trust_prompt_in_pty_fails_fast_before_launch_timeout(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path, launch_timeout=15)
+    (state_dir / "mode.json").write_text(json.dumps({"trust_prompt": "packed"}), encoding="utf-8")
+
+    started = time.monotonic()
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+        runner.launch(_lane())
+    assert time.monotonic() - started < 10
+
+
+def test_spaced_trust_prompt_text_is_detected() -> None:
+    spaced = (
+        "Quick safety check: Is this a project you created or one you trust?\n"
+        "> 1. No, exit\n"
+        "  2. Yes, I trust this folder\n"
+    )
+    assert _looks_like_trust_prompt(spaced)
+    assert _looks_like_trust_prompt("\x1b[1m" + spaced.replace("\n", "\x1b[0m\r\n\x1b[1m") + "\x1b[0m")
+
+
+def test_successful_launch_transcript_is_not_a_trust_prompt() -> None:
+    assert not _looks_like_trust_prompt(MEASURED_780_TRANSCRIPT)
+    assert not _looks_like_trust_prompt("".join(MEASURED_780_TRANSCRIPT.split()))
+
+
 def test_missing_config_dir_and_missing_binary_raise_expected_errors(tmp_path: Path) -> None:
     source, _ = _source_repo(tmp_path)
     no_cfg = ClaudeCloudRunner(
@@ -818,12 +880,7 @@ def test_describe_reports_machine_or_unknown_and_ping_reports_version(tmp_path: 
 
 
 def test_parse_launch_output_matches_measured_780_transcript() -> None:
-    measured = (
-        "\x1b[2K\rCreated cloud session: Repository top-level files\r\n"
-        "View: https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0\r\n"
-        "Resume with: claude --teleport session_01Fy3jwSBohiKjUVSCVbDbid\r\n"
-    )
-    launched, machine = parse_launch_output(measured)
+    launched, machine = parse_launch_output(MEASURED_780_TRANSCRIPT)
     assert launched.agent_id == "session_01Fy3jwSBohiKjUVSCVbDbid"
     assert launched.url == "https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0"
     assert machine == "unknown"
