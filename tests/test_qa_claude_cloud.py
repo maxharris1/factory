@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import http.server
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -19,8 +21,10 @@ import pytest
 from lib import qa_runners, qa_smoke
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
+from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
     CONFIG_DIR_ENV,
@@ -31,15 +35,20 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME,
     STOP_TIMEOUT_ENV,
     WORK_ROOT_ENV,
+    BotSshTarget,
     ClaudeCloudConfig,
     ClaudeCloudRunner,
     RunCommand,
     RunPtyCommand,
     _default_run,
     _default_run_pty,
+    _helper_script,
     _looks_like_trust_prompt,
+    _RemoteHelper,
     parse_launch_output,
+    remote_target_from_machines,
 )
+from lib.remote import ByteTransport, Exchanged, RemoteTarget, ssh_argv
 from tests.test_qa_cloud import Lab
 
 HEAD_SHA = "a" * 40
@@ -1604,3 +1613,336 @@ def test_missing_session_marker_recovery_serializes_against_concurrent_stop(
     runner_b.stop(launched.agent_id)
     stop_calls = [c for c in _calls(state_dir) if "-p" in c["argv"]]
     assert len(stop_calls) == 1
+
+
+BOT_TARGET = BotSshTarget("pc", "pc-wsl-claude-bot", "claude-bot", "/home/claude-bot/factory-work")
+MACHINES_PC = """\
+orch_host: pc
+devices:
+  - name: pc
+    tailscale_name: pc-wsl-bots.example.ts.net
+    slot_max: 10
+    harnesses:
+{harnesses}
+    workdir_root: /home/{{bot}}/factory-work
+    ssh_alias: {alias}
+    factory_root: /home/{{bot}}/factory
+"""
+
+
+class _FakeTransport:
+    def __init__(
+        self,
+        *,
+        reply: Exchanged | None = None,
+        environ: Mapping[str, str] | None = None,
+        home: Path | None = None,
+    ) -> None:
+        self.reply = reply
+        self.environ = environ
+        self.home = home
+        self.calls: list[tuple[list[str], bytes, float]] = []
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        raise AssertionError("the helper channel exchanges bytes")
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        self.calls.append((list(argv), input, timeout))
+        if self.reply is not None:
+            return self.reply
+        reply = _claude_cloud_exec.dispatch(json.loads(input), environ=self.environ, home=self.home)
+        return Exchanged(0, b"profile noise\n" + json.dumps(reply).encode() + b"\n", "")
+
+
+def _ok_reply(version: str = "2.1.323") -> Exchanged:
+    body = {"ok": True, "returncode": 0, "stdout": f"{version} (Claude Code)\n", "stderr": "", "version": version}
+    return Exchanged(0, (json.dumps(body) + "\n").encode(), "")
+
+
+def _remote_runner(
+    tmp_path: Path, transport: _FakeTransport, *, remote: Callable[[], BotSshTarget | None] = lambda: BOT_TARGET
+) -> tuple[ClaudeCloudRunner, Path]:
+    config_dir = tmp_path / "bot-home" / ".claude-qa"
+    cfg = ClaudeCloudConfig(config_dir=config_dir, work_root=tmp_path / "work", repo_cache_root=tmp_path / "repos")
+    runner = ClaudeCloudRunner(cfg, home=tmp_path / "home", environ={}, remote=remote, transport=transport)
+    return runner, config_dir
+
+
+def _dispatching_transport(tmp_path: Path) -> _FakeTransport:
+    bin_dir = tmp_path / "bot-bin"
+    _write_fake_claude(bin_dir, tmp_path / "bot-state")
+    environ = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(tmp_path / "bot-home")}
+    return _FakeTransport(environ=environ, home=tmp_path / "bot-home")
+
+
+def _machines(tmp_path: Path, *, harnesses: str = "      claude: claude-bot", alias: str = "pc-wsl-{bot}") -> MachinesConfig:
+    path = tmp_path / "machines.yml"
+    path.write_text(MACHINES_PC.format(harnesses=harnesses, alias=alias), encoding="utf-8")
+    cfg, findings = load_machines_yml(path, overlay=False)
+    assert cfg is not None, findings
+    return cfg
+
+
+def test_fake_transport_is_a_byte_transport() -> None:
+    assert isinstance(_FakeTransport(), ByteTransport)
+
+
+def test_remote_target_from_machines_resolves_the_claude_bot_ssh_path(tmp_path: Path) -> None:
+    cfg = _machines(tmp_path)
+    assert remote_target_from_machines(cfg, current_user="factory") == BOT_TARGET
+    assert BOT_TARGET.label == "claude-bot@pc-wsl-claude-bot"
+
+
+def test_remote_target_is_none_when_already_the_bot_or_no_claude_harness(tmp_path: Path) -> None:
+    assert remote_target_from_machines(_machines(tmp_path), current_user="claude-bot") is None
+    no_claude = _machines(tmp_path, harnesses="      codex: codex-bot")
+    assert remote_target_from_machines(no_claude, current_user="factory") is None
+
+
+def test_remote_target_is_none_when_orch_host_is_local(tmp_path: Path) -> None:
+    path = tmp_path / "machines.yml"
+    path.write_text(
+        "orch_host: here\n"
+        "devices:\n"
+        "  - name: here\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n",
+        encoding="utf-8",
+    )
+    cfg, findings = load_machines_yml(path, overlay=False)
+    assert cfg is not None, findings
+    assert remote_target_from_machines(cfg, current_user="factory") is None
+
+
+def test_remote_target_with_placeholder_alias_fails_naming_the_field() -> None:
+    device = Device(
+        name="pc",
+        slot_max=10,
+        harnesses={"claude": "claude-bot"},
+        tailscale_name="pc.example.ts.net",
+        workdir_root="/home/{bot}/factory-work",
+        ssh_alias="REPLACE_WITH_PC_SSH_ALIAS",
+    )
+    cfg = MachinesConfig(devices=(device,), orch_host="pc")
+    with pytest.raises(LaunchFailed, match=r"pc.*ssh_alias"):
+        remote_target_from_machines(cfg, current_user="factory")
+
+
+def test_bot_ssh_target_refuses_an_option_like_alias() -> None:
+    with pytest.raises(LaunchFailed):
+        BotSshTarget("pc", "-oProxyCommand=x", "claude-bot", "/home/claude-bot/factory-work")
+
+
+def test_remote_ping_reads_the_bot_version_over_the_ssh_helper(tmp_path: Path) -> None:
+    transport = _dispatching_transport(tmp_path)
+    runner, config_dir = _remote_runner(tmp_path, transport)
+    assert not config_dir.exists()
+
+    assert runner.ping() == "2.1.323"
+
+    assert len(transport.calls) == 1
+    argv, stdin, _timeout = transport.calls[0]
+    request = json.loads(stdin)
+    assert request["op"] == "version"
+    assert request["config_dir"] == str(config_dir)
+    assert argv == BOT_TARGET.argv(_helper_script())
+    expected = ssh_argv(
+        RemoteTarget("pc", "pc-wsl-claude-bot", "claude-bot", BOT_TARGET.workdir_root, job_id="qa-claude"),
+        _helper_script(),
+    )
+    assert argv == expected
+    assert argv[0] == "ssh"
+    assert argv[argv.index("-l") + 1] == "claude-bot"
+    assert argv[argv.index("--") + 1] == "pc-wsl-claude-bot"
+    assert argv[-1] == _helper_script()
+    assert not any(str(config_dir) in part for part in argv)
+
+
+def test_remote_ping_never_builds_a_local_cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("SSH mode must not build a local claude environment")
+
+    monkeypatch.setattr(claude_cloud, "account_environ", _forbidden)
+    runner, _config_dir = _remote_runner(tmp_path, _FakeTransport(reply=_ok_reply()))
+    assert runner.ping() == "2.1.323"
+
+
+def test_remote_ping_never_touches_the_config_dir_on_the_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, config_dir = _remote_runner(tmp_path, _FakeTransport(reply=_ok_reply()))
+    sentinel = str(config_dir)
+    touched: list[tuple[str, str]] = []
+
+    def _make_spy(fn: Callable[..., object], name: str) -> Callable[..., object]:
+        def _spy(*args: object, **kwargs: object) -> object:
+            candidate = args[0] if args else kwargs.get("path", kwargs.get("file"))
+            if isinstance(candidate, (str, bytes, os.PathLike)):
+                text = os.fsdecode(candidate)
+                if text == sentinel or text.startswith(sentinel + os.sep):
+                    touched.append((name, text))
+            return fn(*args, **kwargs)
+
+        return _spy
+
+    for target, attr in ((os, "stat"), (os, "lstat"), (os, "open"), (os, "listdir"), (os, "scandir"), (builtins, "open")):
+        monkeypatch.setattr(target, attr, _make_spy(getattr(target, attr), f"{target.__name__}.{attr}"))
+
+    assert runner.ping() == "2.1.323"
+    monkeypatch.undo()
+    assert touched == []
+
+
+def test_remote_describe_reports_the_bot_version(tmp_path: Path) -> None:
+    runner, _config_dir = _remote_runner(tmp_path, _dispatching_transport(tmp_path))
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_remote01.json").write_text(
+        json.dumps({"agent_id": "session_remote01", "machine": "cloud-8cpu", "state": "running"}), encoding="utf-8"
+    )
+    info = runner.describe("session_remote01")
+    assert info.version == "claude-2.1.323"
+    assert info.machine == "cloud-8cpu"
+
+
+def test_remote_target_resolves_lazily_and_is_not_cached_on_failure(tmp_path: Path) -> None:
+    calls: list[int] = []
+
+    def _broken() -> BotSshTarget | None:
+        calls.append(1)
+        raise LaunchFailed("machines.yml device pc has no ssh_alias")
+
+    transport = _FakeTransport(reply=_ok_reply())
+    runner, _config_dir = _remote_runner(tmp_path, transport, remote=_broken)
+    assert calls == []
+    for _ in range(2):
+        with pytest.raises(LaunchFailed, match="ssh_alias"):
+            runner.ping()
+    assert len(calls) == 2
+    assert transport.calls == []
+
+
+def _reply(kind: str, **extra: object) -> Exchanged:
+    body = {"ok": False, "kind": kind, "error": f"{kind} happened", **extra}
+    return Exchanged(0, (json.dumps(body) + "\n").encode(), "")
+
+
+REMOTE_FAILURES = [
+    pytest.param(Exchanged(255, b"", "timed out after 30 seconds", timed_out=True), RunnerOutage, id="ssh-timeout"),
+    pytest.param(Exchanged(255, b"", "claude-bot@pc: Permission denied (publickey)."), LaunchFailed, id="ssh-denied"),
+    pytest.param(Exchanged(255, b"", "Host key verification failed."), LaunchFailed, id="ssh-host-key"),
+    pytest.param(
+        Exchanged(255, b"", "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"), LaunchFailed, id="ssh-host-changed"
+    ),
+    pytest.param(
+        Exchanged(255, b"", "Received disconnect: Too many authentication failures"), LaunchFailed, id="ssh-too-many"
+    ),
+    pytest.param(
+        Exchanged(255, b"", "No supported authentication methods available"), LaunchFailed, id="ssh-no-methods"
+    ),
+    pytest.param(Exchanged(255, b"", "ssh: connect to host pc port 22: Connection refused"), RunnerOutage, id="ssh-refused"),
+    pytest.param(Exchanged(127, b"", "bash: line 1: python3: command not found"), LaunchFailed, id="no-python3"),
+    pytest.param(Exchanged(0, b'{"ok": true}\nnot json\n', ""), LaunchFailed, id="non-json-last-line"),
+    pytest.param(Exchanged(0, b"", ""), LaunchFailed, id="empty-stdout"),
+    pytest.param(
+        _reply("cli_error", returncode=1, stdout="", stderr="claude: not logged in"), RunnerOutage, id="cli_error"
+    ),
+    pytest.param(_reply("trust_prompt", checkout="/home/claude-bot/qa/main"), LaunchFailed, id="trust_prompt"),
+    pytest.param(_reply("timeout"), RunnerOutage, id="timeout"),
+    pytest.param(_reply("not_found"), RunnerOutage, id="not_found"),
+    pytest.param(_reply("os_error"), RunnerOutage, id="os_error"),
+    pytest.param(_reply("git_timeout", subcommand="fetch"), RunnerOutage, id="git_timeout"),
+    pytest.param(
+        _reply("git_error", subcommand="fetch", returncode=128, stdout="", stderr="fatal: unable to access: 503"),
+        RunnerOutage,
+        id="git_error-outage",
+    ),
+    pytest.param(
+        _reply("git_error", subcommand="fetch", returncode=128, stdout="", stderr="Permission denied (publickey)."),
+        LaunchFailed,
+        id="git_error-denied",
+    ),
+    pytest.param(_reply("git_not_found", subcommand="clone"), LaunchFailed, id="git_not_found"),
+    pytest.param(_reply("git_os_error", subcommand="clone"), LaunchFailed, id="git_os_error"),
+    pytest.param(_reply("invalid_request"), LaunchFailed, id="invalid_request"),
+    pytest.param(_reply("brand_new_kind"), LaunchFailed, id="unknown-kind"),
+]
+
+
+@pytest.mark.parametrize(("reply", "expected"), REMOTE_FAILURES)
+def test_remote_ping_classifies_ssh_and_helper_failures(
+    tmp_path: Path, reply: Exchanged, expected: type[Exception]
+) -> None:
+    runner, _config_dir = _remote_runner(tmp_path, _FakeTransport(reply=reply))
+    with pytest.raises(expected) as caught:
+        runner.ping()
+    assert type(caught.value) is expected
+    if b"cli_error" not in reply.stdout:
+        assert BOT_TARGET.label in str(caught.value)
+
+
+def test_trust_prompt_reply_names_the_checkout() -> None:
+    helper = _RemoteHelper(BOT_TARGET, _FakeTransport(reply=_reply("trust_prompt", checkout="/home/claude-bot/qa/main")))
+    with pytest.raises(LaunchFailed, match="/home/claude-bot/qa/main"):
+        helper.run(_claude_cloud_exec.VersionRequest(), timeout=5)
+
+
+def test_helper_script_runs_the_exec_helper_under_the_login_shell() -> None:
+    script = _helper_script()
+    assert len(script.encode()) < 120_000
+    words = shlex.split(script)
+    assert words[:5] == ["exec", "bash", "-lc", 'echo; exec python3 -I -S -c "$1"', "orch-job"]
+    assert words[-1] == Path(_claude_cloud_exec.__file__).read_text(encoding="utf-8")
+
+
+def test_helper_script_refuses_a_source_over_the_argument_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    big = tmp_path / "big_helper.py"
+    big.write_text("#" * 130_000 + "\n", encoding="utf-8")
+    monkeypatch.setattr(claude_cloud, "_HELPER_SOURCE", big)
+    with pytest.raises(LaunchFailed):
+        _helper_script()
+
+
+def test_helper_script_answers_a_version_request_end_to_end(tmp_path: Path) -> None:
+    fake = _write_fake_claude(tmp_path / "bin", tmp_path / "state")
+    proc = subprocess.run(
+        ["bash", "-c", _helper_script()],
+        input=json.dumps({"op": "version", "claude_binary": str(fake)}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    last = [line for line in proc.stdout.splitlines() if line.strip()][-1]
+    reply = json.loads(last)
+    assert reply["ok"] is True
+    assert reply["version"] == "2.1.323"
+
+
+class _LoginShellTransport:
+    def __init__(self, env: Mapping[str, str]) -> None:
+        self.env = dict(env)
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        raise AssertionError("the helper channel exchanges bytes")
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        proc = subprocess.run(
+            ["/bin/sh", "-c", argv[-1]], input=input, capture_output=True, timeout=timeout, env=self.env, check=False
+        )
+        return Exchanged(proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace"))
+
+
+@pytest.mark.parametrize("profile_output", ["build host", "build host\\n"])
+def test_remote_ping_reads_the_reply_after_unended_login_profile_output(tmp_path: Path, profile_output: str) -> None:
+    bot_home = tmp_path / "bot-home"
+    bot_home.mkdir()
+    (bot_home / ".bash_profile").write_text(f"printf '{profile_output}'\n", encoding="utf-8")
+    bin_dir = tmp_path / "bot-bin"
+    _write_fake_claude(bin_dir, tmp_path / "bot-state")
+    path = f"{bin_dir}:{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin"
+    runner, _config_dir = _remote_runner(tmp_path, _LoginShellTransport({"HOME": str(bot_home), "PATH": path}))
+    assert runner.ping() == "2.1.323"
