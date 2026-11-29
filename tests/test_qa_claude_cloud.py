@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -2238,7 +2239,14 @@ def test_remote_stop_of_an_already_ended_session_marks_it_ended(tmp_path: Path) 
     sessions = tmp_path / "work" / "sessions"
     sessions.mkdir(parents=True)
     (sessions / "session_remote01.json").write_text(
-        json.dumps({"agent_id": "session_remote01", "config_dir": "/home/claude-bot/.claude-qa", "state": "running"}),
+        json.dumps(
+            {
+                "agent_id": "session_remote01",
+                "config_dir": "/home/claude-bot/.claude-qa",
+                "host": _bot_target(tmp_path).label,
+                "state": "running",
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -2487,3 +2495,65 @@ def test_cli_qa_smoke_reports_an_invalid_machines_yml(
     assert cli.main(argv) == 1
     assert capsys.readouterr().err.splitlines() == ["orch qa smoke: machines.yml: bad device"]
     assert transport.calls == []
+
+
+SESSION_NOT_FOUND_ON_BOT = {
+    "stop": {"ok": False, "kind": "cli_error", "returncode": 1, "stderr": "Error: session session_01TestClaude0001 not found"}
+}
+
+
+def test_ssh_runner_stops_a_locally_launched_session_under_its_launch_account(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path)
+    launched = runner.launch(_lane())
+    (state_dir / "mode.json").write_text(
+        json.dumps({"session_config_dir": str(tmp_path / "claude-qa-config")}), encoding="utf-8"
+    )
+    transport = _CannedOpTransport(SESSION_NOT_FOUND_ON_BOT)
+    upgraded = ClaudeCloudRunner(
+        replace(runner.config, config_dir=Path("/srv/test/bot-account")),
+        home=tmp_path / "home",
+        environ=runner._environ,
+        remote=lambda: _bot_target(tmp_path),
+        transport=transport,
+    )
+
+    upgraded.stop(launched.agent_id)
+
+    assert _stop_accounts(state_dir) == [str(tmp_path / "claude-qa-config")]
+    assert _requests(transport, "stop") == []
+    assert upgraded.status(launched.agent_id) == "ended"
+
+
+@pytest.mark.parametrize("machines", [None, _bot_machines()], ids=["local", "ssh"])
+def test_worker_restarted_into_ssh_mode_times_out_a_locally_launched_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machines: MachinesConfig | None
+) -> None:
+    source, _ = _source_repo(tmp_path)
+    _write_fake_claude(tmp_path / "bin", tmp_path / "cli-state")
+    for name, value in {
+        CONFIG_DIR_ENV: tmp_path / "worker-account",
+        WORK_ROOT_ENV: tmp_path / "work",
+        REPO_CACHE_ENV: tmp_path / "cache",
+        REPO_URL_TEMPLATE_ENV: source,
+        BINARY_ENV: tmp_path / "bin" / "claude",
+        ENVIRONMENTS_ENV: json.dumps({"full-stack": "ccpool_fake"}),
+    }.items():
+        monkeypatch.setenv(name, str(value))
+    transport = _CannedOpTransport(SESSION_NOT_FOUND_ON_BOT)
+    monkeypatch.setattr(claude_cloud, "SshTransport", lambda: transport)
+    lab = Lab(tmp_path / "lab", lanes=1)
+    lab.fakes[RUNNER_NAME] = qa_runners.create(RUNNER_NAME)
+    lab.worker = lab.new_worker()
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    assert lab.run.rows("SELECT agent_id FROM qa_lanes") == [("session_01TestClaude0001",)]
+
+    monkeypatch.setenv(CONFIG_DIR_ENV, "/srv/test/bot-account")
+    lab.fakes[RUNNER_NAME] = qa_runners.create_for_host(RUNNER_NAME, machines)
+    lab.worker = lab.new_worker()
+    lab.tick(20)
+
+    assert [lane[3] for lane in lab.lanes()] == ["timed-out"]
+    assert _requests(transport, "stop") == []
+

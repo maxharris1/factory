@@ -1270,9 +1270,11 @@ class ClaudeCloudRunner:
                 return
 
             saved_config = saved.get("config_dir")
-            helper = self._helper()
+            has_launch_account = isinstance(saved_config, str) and bool(saved_config)
+            launched_locally = has_launch_account and "host" not in saved
+            helper = None if launched_locally else self._helper()
             same_host = saved.get("host") == (helper.target.label if helper is not None else None)
-            under_launch_account = same_host and isinstance(saved_config, str) and bool(saved_config)
+            under_launch_account = same_host and has_launch_account
             if helper is None:
                 proc = self._local_stop(agent_id, saved, saved_config if under_launch_account else None)
             else:
