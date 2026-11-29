@@ -1946,3 +1946,416 @@ def test_remote_ping_reads_the_reply_after_unended_login_profile_output(tmp_path
     path = f"{bin_dir}:{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin"
     runner, _config_dir = _remote_runner(tmp_path, _LoginShellTransport({"HOME": str(bot_home), "PATH": path}))
     assert runner.ping() == "2.1.323"
+
+
+def _bot_target(tmp_path: Path) -> BotSshTarget:
+    return BotSshTarget("pc", "pc-wsl-claude-bot", "claude-bot", str(tmp_path / "bot-work"))
+
+
+def _bot_transport(tmp_path: Path, account: str = "bot") -> tuple[_FakeTransport, Path]:
+    bin_dir = tmp_path / f"{account}-bin"
+    state_dir = tmp_path / f"{account}-state"
+    _write_fake_claude(bin_dir, state_dir)
+    environ = {
+        **GIT_ENV,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path / f"{account}-home"),
+    }
+    return _FakeTransport(environ=environ, home=tmp_path / f"{account}-home"), state_dir
+
+
+class _CannedOpTransport:
+    def __init__(self, replies: Mapping[str, Mapping[str, object]]) -> None:
+        self.replies = replies
+        self.calls: list[tuple[list[str], bytes, float]] = []
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        raise AssertionError("the helper channel exchanges bytes")
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        self.calls.append((list(argv), input, timeout))
+        body = self.replies[json.loads(input)["op"]]
+        return Exchanged(0, (json.dumps(body) + "\n").encode(), "")
+
+
+def _ssh_runner(
+    tmp_path: Path,
+    transport: ByteTransport,
+    *,
+    target: BotSshTarget | None = None,
+    config_dir: Path | None = None,
+    environments: dict[str, str] | None = None,
+) -> ClaudeCloudRunner:
+    source, _ = _source_repo(tmp_path)
+    bot = target or _bot_target(tmp_path)
+    cfg = ClaudeCloudConfig(
+        config_dir=config_dir or tmp_path / "bot-home" / ".claude-qa",
+        work_root=tmp_path / "work",
+        repo_cache_root=tmp_path / "repos",
+        repo_url_template=str(source),
+        environments={"qa-prod": "ccpool_qa_prod_01"} if environments is None else environments,
+    )
+    return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ={}, remote=lambda: bot, transport=transport)
+
+
+def _requests(transport: _FakeTransport | _CannedOpTransport, op: str) -> list[dict]:
+    return [req for req in (json.loads(stdin) for _argv, stdin, _t in transport.calls) if req["op"] == op]
+
+
+BOT_CHECKOUT = "/home/claude-bot/factory-work/qa-claude/checkouts/acme__widgets/main"
+CANNED_OK = {
+    "launch": {"ok": True, "returncode": 0, "output": MEASURED_780_TRANSCRIPT, "checkout": BOT_CHECKOUT},
+    "stop": {"ok": True, "returncode": 0, "stdout": json.dumps({"ok": True}), "stderr": ""},
+}
+
+
+def test_bot_ssh_target_derives_the_bot_work_root_and_repo_cache(tmp_path: Path) -> None:
+    target = _bot_target(tmp_path)
+    assert target.work_root == f"{tmp_path / 'bot-work'}/qa-claude"
+    assert target.repo_cache == f"{tmp_path / 'bot-work'}/qa-claude/repos"
+
+
+def test_remote_launch_and_stop_round_trip_through_the_exec_helper(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    runner = _ssh_runner(tmp_path, transport, target=target)
+    lane = _lane()
+
+    launched = runner.launch(lane)
+
+    assert launched.agent_id == "session_01TestClaude0001"
+    bot_checkout = (tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main").resolve()
+    launch_calls = [c for c in _calls(bot_state) if "-p" not in c["argv"]]
+    assert len(launch_calls) == 1
+    assert Path(launch_calls[0]["cwd"]).resolve() == bot_checkout
+    assert (tmp_path / "bot-work" / "qa-claude" / "repos" / "acme__widgets.git").is_dir()
+    assert not (tmp_path / "repos").exists()
+    assert not (tmp_path / "work" / "checkouts").exists()
+
+    session = json.loads((tmp_path / "work" / "sessions" / f"{launched.agent_id}.json").read_text(encoding="utf-8"))
+    lane_marker = json.loads(next((tmp_path / "work" / "lanes").glob("*.json")).read_text(encoding="utf-8"))
+    for record in (session, lane_marker):
+        assert record["host"] == target.label
+        assert record["checkout"] == str(bot_checkout)
+    assert runner.status(launched.agent_id) == "running"
+
+    assert runner.launch(lane) == launched
+    fresh = _ssh_runner(tmp_path, transport, target=target)
+    assert fresh.launch(lane) == launched
+    assert len(_requests(transport, "launch")) == 1
+
+    fresh.stop(launched.agent_id)
+    assert fresh.status(launched.agent_id) == "ended"
+    [stop_request] = _requests(transport, "stop")
+    assert stop_request["checkout"] == str(bot_checkout)
+    assert stop_request["config_dir"] == _requests(transport, "launch")[0]["config_dir"]
+
+    fresh.stop(launched.agent_id)
+    assert len(_requests(transport, "stop")) == 1
+
+
+@pytest.mark.parametrize(
+    ("host", "expected_checkout"),
+    [("claude-bot@old-host", None), ("claude-bot@pc-wsl-claude-bot", BOT_CHECKOUT)],
+)
+def test_remote_stop_sends_the_checkout_only_for_a_session_launched_on_that_host(
+    tmp_path: Path, host: str, expected_checkout: str | None
+) -> None:
+    transport = _CannedOpTransport(CANNED_OK)
+    runner = _ssh_runner(tmp_path, transport)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_remote01.json").write_text(
+        json.dumps(
+            {
+                "agent_id": "session_remote01",
+                "checkout": BOT_CHECKOUT,
+                "config_dir": "/home/claude-bot/.claude-qa",
+                "host": host,
+                "state": "running",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    runner.stop("session_remote01")
+
+    [request] = _requests(transport, "stop")
+    assert request["checkout"] == expected_checkout
+    own_config = str(tmp_path / "bot-home" / ".claude-qa")
+    assert request["config_dir"] == ("/home/claude-bot/.claude-qa" if expected_checkout else own_config)
+    assert runner.status("session_remote01") == "ended"
+
+
+def test_remote_launch_and_stop_carry_the_brief_only_in_stdin(tmp_path: Path) -> None:
+    transport, _bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    runner = _ssh_runner(tmp_path, transport, target=target)
+    lane = _lane()
+
+    runner.stop(runner.launch(lane).agent_id)
+
+    assert {json.loads(stdin)["op"] for _argv, stdin, _t in transport.calls} == {"launch", "stop"}
+    for argv, _stdin, _timeout in transport.calls:
+        assert argv == target.argv(_helper_script())
+        for part in argv:
+            assert lane.brief not in part
+            assert "SECRET_SIG_TOKEN" not in part
+            assert "bucket.invalid" not in part
+    assert _requests(transport, "launch")[0]["brief"] == lane.brief
+
+
+@pytest.mark.parametrize(
+    ("environments", "lane_environment", "sentinel"),
+    [
+        pytest.param(None, "qa-prod", None, id="config-dir"),
+        pytest.param(
+            {"hosted-qa": "/nonexistent/bot/.claude-hosted"},
+            "hosted-qa",
+            "/nonexistent/bot/.claude-hosted",
+            id="environment-config-dir",
+        ),
+    ],
+)
+def test_remote_launch_and_stop_never_touch_the_config_dir_or_build_a_local_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    environments: dict[str, str] | None,
+    lane_environment: str,
+    sentinel: str | None,
+) -> None:
+    config_dir = tmp_path / "absent" / ".claude-qa"
+    expected = sentinel or str(config_dir)
+    transport = _CannedOpTransport(CANNED_OK)
+    runner = _ssh_runner(tmp_path, transport, config_dir=config_dir, environments=environments)
+    touched: list[tuple[str, str]] = []
+
+    def _forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("SSH mode must not build a local claude environment")
+
+    def _make_spy(fn: Callable[..., object], name: str) -> Callable[..., object]:
+        def _spy(*args: object, **kwargs: object) -> object:
+            candidate = args[0] if args else kwargs.get("path", kwargs.get("file"))
+            if isinstance(candidate, (str, bytes, os.PathLike)):
+                text = os.fsdecode(candidate)
+                if text == expected or text.startswith(expected + os.sep):
+                    touched.append((name, text))
+            return fn(*args, **kwargs)
+
+        return _spy
+
+    monkeypatch.setattr(claude_cloud, "account_environ", _forbidden)
+    for target, attr in ((os, "stat"), (os, "lstat"), (os, "open"), (os, "listdir"), (os, "scandir"), (builtins, "open")):
+        monkeypatch.setattr(target, attr, _make_spy(getattr(target, attr), f"{target.__name__}.{attr}"))
+
+    launched = runner.launch(_lane(environment=lane_environment))
+    runner.stop(launched.agent_id)
+    monkeypatch.undo()
+
+    assert touched == []
+    assert launched.agent_id == "session_01Fy3jwSBohiKjUVSCVbDbid"
+    assert runner.status(launched.agent_id) == "ended"
+    assert _requests(transport, "launch")[0]["config_dir"] == expected
+    assert _requests(transport, "stop")[0]["config_dir"] == expected
+    assert not (tmp_path / "repos").exists()
+
+
+@pytest.mark.parametrize(
+    ("op_replies", "expected"),
+    [
+        pytest.param(
+            {"launch": {"ok": False, "kind": "trust_prompt", "error": "trust", "checkout": BOT_CHECKOUT}},
+            LaunchFailed,
+            id="launch-trust-prompt",
+        ),
+        pytest.param(
+            {
+                "launch": {
+                    "ok": False,
+                    "kind": "cli_error",
+                    "error": "claude --cloud failed",
+                    "returncode": 1,
+                    "output": "Error: Claude usage limit reached. Your limit will reset at 5pm.",
+                    "checkout": BOT_CHECKOUT,
+                }
+            },
+            UsageLimit,
+            id="launch-usage-limit",
+        ),
+        pytest.param(
+            {
+                "launch": {
+                    "ok": True,
+                    "returncode": 0,
+                    "output": json.dumps({"ok": False, "error": "rate limit"}),
+                    "checkout": BOT_CHECKOUT,
+                }
+            },
+            UsageLimit,
+            id="launch-json-error",
+        ),
+    ],
+)
+def test_remote_launch_failures_classify_like_local_ones(
+    tmp_path: Path, op_replies: Mapping[str, Mapping[str, object]], expected: type[Exception]
+) -> None:
+    runner = _ssh_runner(tmp_path, _CannedOpTransport(op_replies))
+    with pytest.raises(expected) as caught:
+        runner.launch(_lane())
+    assert type(caught.value) is expected
+    if expected is LaunchFailed:
+        assert BOT_CHECKOUT in str(caught.value)
+    assert not (tmp_path / "work" / "sessions").exists() or not list((tmp_path / "work" / "sessions").glob("*.json"))
+
+
+def test_remote_stop_of_an_already_ended_session_marks_it_ended(tmp_path: Path) -> None:
+    transport = _CannedOpTransport(
+        {
+            "stop": {
+                "ok": False,
+                "kind": "cli_error",
+                "error": "claude stop failed",
+                "returncode": 1,
+                "stdout": "",
+                "stderr": "Error: session session_remote01 has already ended",
+            }
+        }
+    )
+    runner = _ssh_runner(tmp_path, transport)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_remote01.json").write_text(
+        json.dumps({"agent_id": "session_remote01", "config_dir": "/home/claude-bot/.claude-qa", "state": "running"}),
+        encoding="utf-8",
+    )
+
+    runner.stop("session_remote01")
+
+    assert runner.status("session_remote01") == "ended"
+
+
+def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    dispatch_reply = transport.exchange
+    lost: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch_reply(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not lost:
+            lost.append(reply)
+            return Exchanged(255, b"", "Connection closed")
+        return reply
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    lane = _lane()
+
+    with pytest.raises(RunnerOutage):
+        _ssh_runner(tmp_path, transport, target=target).launch(lane)
+    assert b"session_01TestClaude0001" in lost[0].stdout
+
+    replayed = _ssh_runner(tmp_path, transport, target=target).launch(lane)
+
+    assert replayed.agent_id == "session_01TestClaude0001"
+    assert len([call for call in _calls(bot_state) if "-p" not in call["argv"]]) == 1
+    sessions = sorted(path.name for path in (tmp_path / "work" / "sessions").glob("*.json"))
+    assert sessions == ["session_01TestClaude0001.json"]
+    for path in (tmp_path / "bot-work").rglob("*"):
+        if path.is_file() and ".git" not in path.parts:
+            text = path.read_bytes()
+            assert lane.brief.encode() not in text
+            assert b"SECRET_SIG_TOKEN" not in text
+
+
+def test_remote_launch_replayed_under_a_new_account_stops_under_the_launch_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    original_account = tmp_path / "original-account"
+    dispatch_reply = transport.exchange
+    lost: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch_reply(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not lost:
+            lost.append(reply)
+            return Exchanged(255, b"", "Connection closed")
+        return reply
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    with pytest.raises(RunnerOutage):
+        _ssh_runner(tmp_path, transport, target=target, config_dir=original_account).launch(_lane())
+    (bot_state / "mode.json").write_text(json.dumps({"session_config_dir": str(original_account)}), encoding="utf-8")
+
+    replayer = _ssh_runner(tmp_path, transport, target=target, config_dir=tmp_path / "new-account")
+    launched = replayer.launch(_lane())
+    replayer.stop(launched.agent_id)
+
+    assert [req["config_dir"] for req in _requests(transport, "stop")] == [str(original_account)]
+    assert replayer.status(launched.agent_id) == "ended"
+
+
+def test_remote_launch_ok_false_payload_is_never_replayed_as_a_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, _bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    sid = "session_01TestClaude0001"
+    failed = json.dumps({"ok": False, "error": "rate limit", "session_id": sid, "url": f"https://claude.ai/code/{sid}"})
+    monkeypatch.setattr(
+        _claude_cloud_exec,
+        "_run_pty",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout=failed, stderr=""),
+    )
+
+    with pytest.raises(UsageLimit):
+        _ssh_runner(tmp_path, transport, target=target).launch(_lane())
+    with pytest.raises(UsageLimit):
+        _ssh_runner(tmp_path, transport, target=target).launch(_lane())
+
+    assert len(_requests(transport, "launch")) == 2
+    assert not list((tmp_path / "work" / "sessions").glob("*.json"))
+
+
+def test_remote_stop_on_another_host_keeps_a_not_found_session_running(tmp_path: Path) -> None:
+    old_transport, old_state = _bot_transport(tmp_path, "old")
+    new_transport, new_state = _bot_transport(tmp_path, "new")
+    (new_state / "mode.json").write_text(json.dumps({"session_config_dir": "/other/account"}), encoding="utf-8")
+    config_dir = tmp_path / "shared" / ".claude-qa"
+    old_host = BotSshTarget("pc", "old-host", "claude-bot", str(tmp_path / "old-work"))
+    new_host = BotSshTarget("mac", "new-host", "claude-bot", str(tmp_path / "new-work"))
+    launched = _ssh_runner(tmp_path, old_transport, target=old_host, config_dir=config_dir).launch(_lane())
+
+    with pytest.raises(LaunchFailed, match="not found"):
+        _ssh_runner(tmp_path, new_transport, target=new_host, config_dir=config_dir).stop(launched.agent_id)
+    assert _ssh_runner(tmp_path, new_transport, target=new_host).status(launched.agent_id) == "running"
+
+    _ssh_runner(tmp_path, old_transport, target=old_host, config_dir=config_dir).stop(launched.agent_id)
+    assert len([call for call in _calls(old_state) if "-p" in call["argv"]]) == 1
+    assert _ssh_runner(tmp_path, old_transport, target=old_host).status(launched.agent_id) == "ended"
+
+
+def test_local_stop_of_a_session_launched_over_ssh_keeps_not_found_retryable(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path)
+    (state_dir / "mode.json").write_text(json.dumps({"session_config_dir": "/other/account"}), encoding="utf-8")
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_remote01.json").write_text(
+        json.dumps(
+            {
+                "agent_id": "session_remote01",
+                "checkout": BOT_CHECKOUT,
+                "config_dir": str(tmp_path / "claude-qa-config"),
+                "host": "claude-bot@pc-wsl-claude-bot",
+                "state": "running",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LaunchFailed, match="not found"):
+        runner.stop("session_remote01")
+    assert runner.status("session_remote01") == "running"
