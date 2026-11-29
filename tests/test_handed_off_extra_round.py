@@ -158,10 +158,10 @@ def test_a_reopen_holds_the_linear_state_it_saw_and_a_stale_handoff_read_keeps_t
         )
 
     assert flow.go("go-2") == "queued-fix"
-    flow.dispatcher._linear_fresh = {
+    flow.dispatcher.linear_states.fresh = {
         (REPO.lower(), TICKET): LinearState("Ready for Review", "started", True)
     }
-    flow.dispatcher._apply_linear_moves()
+    flow.dispatcher.linear_states.apply_moves()
 
     row = flow.state()
     assert (row["workflow_state"], row["reopen_hold"]) == ("fixing", "Ready for Review")

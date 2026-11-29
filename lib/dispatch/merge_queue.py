@@ -34,7 +34,9 @@ from lib.dispatch.types import (
     ShipError,
     TrackedTicket,
 )
+from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
 from lib.handoff import HandoffError, parse_comment
+from lib.hold import VISUAL_QA_REASON, HoldDecision
 from lib.job_state import (
     FAILED_UNSTARTED,
     JOB_EVENTS_TABLE,
@@ -350,7 +352,7 @@ class MergeQueueMixin:
             UPDATE ticket_state
             SET approved_head = NULL, approved_at = NULL,
                 approve_comment_id = NULL, update_failures = 0,
-                update_from_head = NULL
+                update_from_head = NULL, queue_hold_head = NULL
             WHERE repo = ? AND ticket_id = ?
             """,
             key,
@@ -390,40 +392,45 @@ class MergeQueueMixin:
             polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
             if polled is not None and _failed_update_may_settle(row, polled):
                 self._settle_failed_update_head(polled)
+            if polled is not None and row["queue_hold_head"] is not None:
+                try:
+                    self._sync_queue_hold(polled, row, polled.current_head, None)
+                except Exception as exc:
+                    self._record_queue_error(row, exc)
         queues: dict[str, list[sqlite3.Row]] = {}
         for row in self._merge_queue_members():
             if str(row["repo"]) not in self._merged_repos:
                 queues.setdefault(str(row["repo"]), []).append(row)
         for head, *behind in queues.values():
             try:
-                head_waits = self._advance_merge_queue(head)
+                head_wait = self._advance_merge_queue(head)
             except Exception as exc:
                 self._record_queue_error(head, exc)
                 continue
-            if head_waits:
-                self._merge_first_ready(head, behind)
+            if head_wait:
+                self._merge_first_ready(head, behind, head_held=head_wait == "held")
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self.record_poll_error(
             str(row["repo"]), str(row["ticket_id"]), f"merge-queue:{type(exc).__name__}"
         )
 
-    def _advance_merge_queue(self, row: sqlite3.Row) -> bool:
+    def _advance_merge_queue(self, row: sqlite3.Row) -> str | None:
         polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
         if polled is None:
-            return False
+            return None
         try:
             ticket = self._fresh_ticket(polled)
         except BaseMismatch:
-            return False
+            return None
         if ticket is None:
-            return False
+            return None
         self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
         if ticket.merged:
             self.record_terminal(ticket.repo, ticket.ticket_id, "merged", ticket)
-            return False
+            return None
         if ticket.closed:
-            return False
+            return None
         if row["workflow_state"] == "updating":
             # An update job is out: its ready (T2) or failure (T6) moves on,
             # and so does a done job whose ready never came.
@@ -442,12 +449,14 @@ class MergeQueueMixin:
                 )
                 if counted == "update-failed-1":
                     self._settle_failed_update_head(ticket)
-            return True
+            return "update-or-ci"
         if ticket.factory.finish_line != "merge":
-            return False
+            if row["queue_hold_head"] is not None:
+                self._clear_queue_hold(ticket)
+            return None
         if ticket.mergeable_state in ("dirty", "behind") and not self._base_update_out(ticket):
             self._queue_update(ticket, row)
-            return True
+            return "update-or-ci"
         if _behind_base_workflow(ticket) and not self._base_update_out(ticket):
             base = ticket.factory.base_branch
             self._queue_update(
@@ -456,14 +465,19 @@ class MergeQueueMixin:
                 f"{base} changed a CI workflow after the checks on this head started, "
                 f"and a rerun keeps the old workflow: merge {base} in so CI runs the new one.",
             )
-            return True
+            return "update-or-ci"
         head = ticket.current_head
-        wait = self._queue_head_wait_reason(ticket, row, head)
+        wait, held = self._queue_head_wait(ticket, row, head)
         if wait is not None:
+            self._sync_queue_hold(ticket, row, head, held)
             self._log_queue_wait(ticket, head, wait)
-            return _waits_on_update_or_ci(ticket)
+            if held is not None and held.unread is None:
+                return "held"
+            return "update-or-ci" if _waits_on_update_or_ci(ticket) else None
+        if row["queue_hold_head"] is not None:
+            self._clear_queue_hold(ticket)
         self._merge_queue_head(ticket, row, head)
-        return False
+        return None
 
     def _update_orphaned(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> bool:
         """#660: no ready will settle a head its gone update job pushed.
@@ -616,7 +630,9 @@ class MergeQueueMixin:
             )
         return True
 
-    def _merge_first_ready(self, head: sqlite3.Row, rows: list[sqlite3.Row]) -> None:
+    def _merge_first_ready(
+        self, head: sqlite3.Row, rows: list[sqlite3.Row], *, head_held: bool = False
+    ) -> None:
         waiting = self._polled.get((str(head["repo"]), str(head["ticket_id"])))
         merged_since_approval = self._other_merges_since(
             str(head["repo"]), str(head["ticket_id"]), float(head["approved_at"])
@@ -630,8 +646,10 @@ class MergeQueueMixin:
             ci = polled.ci.get(polled.current_head)
             if ci is None or not ci.clears:
                 continue
-            overlap_waits = merged_since_approval >= MERGES_BEFORE_OVERLAP_WAITS and (
-                waiting is None or _stack_wait(waiting, waiting.current_head) is None
+            overlap_waits = (
+                not head_held
+                and merged_since_approval >= MERGES_BEFORE_OVERLAP_WAITS
+                and (waiting is None or _stack_wait(waiting, waiting.current_head) is None)
             )
             if overlap_waits and self._waits_behind(head, waiting, polled):
                 continue
@@ -644,12 +662,19 @@ class MergeQueueMixin:
                 if ticket.factory.finish_line != "merge":
                     return
                 current = ticket.current_head
-                if current is None or self._queue_head_wait_reason(ticket, row, current):
+                if current is None:
                     continue
+                wait, held = self._queue_head_wait(ticket, row, current)
+                if wait is not None:
+                    self._sync_queue_hold(ticket, row, current, held)
+                    continue
+                if row["queue_hold_head"] is not None:
+                    self._clear_queue_hold(ticket)
                 if self.log is not None:
+                    why = "its hold" if head_held else "its update or CI"
                     self.log(
                         f"merge-queue: {ticket.repo}#{ticket.ticket_id} merges ahead of "
-                        f"#{head['ticket_id']}, which waits on its update or CI"
+                        f"#{head['ticket_id']}, which waits on {why}"
                     )
                 self._merge_queue_head(ticket, row, current)
             except BaseMismatch:
@@ -673,28 +698,33 @@ class MergeQueueMixin:
     def _queue_head_wait_reason(
         self, ticket: TrackedTicket, row: sqlite3.Row, head: str | None
     ) -> str | None:
+        return self._queue_head_wait(ticket, row, head)[0]
+
+    def _queue_head_wait(
+        self, ticket: TrackedTicket, row: sqlite3.Row, head: str | None
+    ) -> tuple[str | None, HoldDecision | None]:
         if ticket.mergeable_state in ("dirty", "behind"):
-            return "base update out"
+            return "base update out", None
         if head is None:
-            return "head unread"
+            return "head unread", None
         stack_wait = _stack_wait(ticket, head)
         if stack_wait is not None:
-            return stack_wait
+            return stack_wait, None
         if ticket.mergeable is not True:
-            return f"not mergeable ({ticket.mergeable_state or 'pending'})"
+            return f"not mergeable ({ticket.mergeable_state or 'pending'})", None
         ci = ticket.ci.get(head)
         if ci is None or not ci.clears:
-            return f"CI {'missing' if ci is None else ci.status} at {head[:12]}"
+            return f"CI {'missing' if ci is None else ci.status} at {head[:12]}", None
         approved = str(row["approved_head"])
         if not self._approval_carries(ticket, approved, head):
-            return f"approval at {approved[:12]} does not cover {head[:12]}"
+            return f"approval at {approved[:12]} does not cover {head[:12]}", None
         qa_wait = self._queue_qa_wait(ticket, row, head)
         if qa_wait is not None:
-            return qa_wait
+            return qa_wait, None
         ship = ticket.factory.ship
         if ship.startswith("after:"):
             # The approver's ok still ships it (ReviewShipper).
-            return f"ship {ship} waits for the approver's ok"
+            return f"ship {ship} waits for the approver's ok", None
         held = self._held(ticket, head)
         if held is not None:
             parts = [",".join(held.reasons)] if held.reasons else []
@@ -702,8 +732,168 @@ class MergeQueueMixin:
                 parts.append("paths: " + ", ".join(held.paths[:3]))
             if held.unread is not None:
                 parts.append(f"unread: {held.unread}")
-            return f"held ({', '.join(parts)})"
-        return None
+            return f"held ({', '.join(parts)})", held
+        return None, None
+
+    def _queue_hold_config(self, ticket: TrackedTicket) -> HoldConfig:
+        if ticket.factory.configured_hold_applies:
+            hold = ticket.factory.hold
+            assert hold is not None
+            return hold
+        if self.approvals.app_trust:
+            candidates = tuple(sorted(self.approvals.logins))
+        elif self.approvals.logins:
+            trusted = {login.casefold() for login in self.trusted_logins.get("github", ())}
+            candidates = tuple(
+                sorted(login for login in self.approvals.logins if login.casefold() in trusted)
+            )
+        else:
+            candidates = tuple(sorted(self.trusted_logins.get("github", ())))
+        primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
+        return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=())
+
+    def _sync_queue_hold(
+        self,
+        ticket: TrackedTicket,
+        row: sqlite3.Row,
+        head: str | None,
+        held: HoldDecision | None,
+    ) -> None:
+        if held is None:
+            if row["queue_hold_head"] is None or head is None:
+                return
+            held = self._held(ticket, head)
+            if held is None:
+                self._clear_queue_hold(ticket)
+                return
+        if held.unread is None and head is not None:
+            self._record_queue_hold(ticket, row, head, held)
+
+    def _queue_hold_wake_key(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        hold: HoldConfig,
+        decision: HoldDecision,
+    ) -> str:
+        wanted = hold.label.casefold()
+        labeled = [
+            event
+            for event in (ticket.label_events or ())
+            if event.action == "labeled" and event.label.casefold() == wanted
+        ]
+        if "label" not in decision.reasons or not labeled:
+            return self._existing_hold_wake_key(ticket, head)
+        latest = max(
+            labeled,
+            key=lambda event: (
+                event.created_at,
+                0 if event.id.isdigit() else 1,
+                int(event.id) if event.id.isdigit() else event.id,
+            ),
+        )
+        return f"{head}:label:{latest.id}"
+
+    def _existing_hold_wake_key(self, ticket: TrackedTicket, head: str) -> str:
+        prefix = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:awaiting-ok:"
+        exact = prefix + head
+        labeled = exact + ":label:"
+        with self._connect() as connection:
+            found = connection.execute(
+                """
+                SELECT dedupe_key FROM jobs
+                WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?
+                UNION ALL
+                SELECT dedupe_key FROM skipped_wakes
+                WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?
+                LIMIT 1
+                """,
+                (exact, len(labeled), labeled) * 2,
+            ).fetchone()
+        return head if found is None else str(found[0])[len(prefix):]
+
+    def _record_queue_hold(
+        self,
+        ticket: TrackedTicket,
+        row: sqlite3.Row,
+        head: str,
+        decision: HoldDecision,
+    ) -> None:
+        hold = self._queue_hold_config(ticket)
+        approve = self._queue_comment(ticket, row)
+        scope = (ticket.repo.lower(), ticket.ticket_id)
+        reasons = ",".join(decision.reasons)
+        now = self.queue.now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                INSERT INTO ship_holds (
+                    repo, ticket_id, head, approver, reasons,
+                    approve_comment_id, held_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo, ticket_id) DO UPDATE SET
+                    head = excluded.head,
+                    approver = excluded.approver,
+                    reasons = excluded.reasons,
+                    approve_comment_id = excluded.approve_comment_id,
+                    held_at = CASE WHEN ship_holds.head = excluded.head
+                        AND ship_holds.reasons = excluded.reasons
+                        THEN ship_holds.held_at ELSE excluded.held_at END
+                """,
+                (*scope, head, hold.approver, reasons, approve.id, now),
+            )
+            connection.execute(
+                """
+                UPDATE ticket_state SET queue_hold_head = ?
+                WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merge-queue'
+                """,
+                (head, *scope),
+            )
+            connection.commit()
+        detail: dict[str, object] = {
+            "project_bot": ticket.grok_bot,
+            "outcome": "awaiting-ok",
+            "pr": ticket.ticket_url or ticket.pr_number,
+            "pr_number": ticket.pr_number,
+            "post_to": ticket.ticket_url,
+            "head": head,
+            "approver": hold.approver,
+            "reasons": list(decision.reasons),
+            "held_paths": list(decision.paths),
+            "label": hold.label,
+            "clears_with": (
+                f"<!-- orch:v1 kind=ok head={head} --> from "
+                f"{hold.approver}"
+                + (
+                    f", or {hold.approver} removing {hold.label}"
+                    if decision.reasons == ("label",)
+                    else ""
+                )
+            ),
+        }
+        if ticket.factory.qa is not None:
+            qa = self._held_qa(ticket, head, VISUAL_QA_REASON in decision.reasons)
+            if qa is None:
+                return
+            detail["qa"] = qa
+        self.wake_grok_once(
+            ticket,
+            reason="awaiting-ok",
+            source_comment_id=approve.id,
+            head=head,
+            once_key=self._queue_hold_wake_key(ticket, head, hold, decision),
+            detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
+        )
+
+    def _clear_queue_hold(self, ticket: TrackedTicket) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE ticket_state SET queue_hold_head = NULL WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            )
+            connection.commit()
 
     def _queue_qa_wait(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> str | None:
         gated = self._approve_qa(
@@ -1111,7 +1301,7 @@ class MergeQueueMixin:
         query = f"""
             SELECT repo, ticket_id, workflow_state, approved_head, approved_at,
                    approve_comment_id, update_failures, update_from_head,
-                   update_failed_job, generation, review_round
+                   update_failed_job, generation, review_round, queue_hold_head
             FROM ticket_state
             WHERE {_MEMBER}
         """

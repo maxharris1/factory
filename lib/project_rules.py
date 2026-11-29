@@ -7,7 +7,9 @@ read-only dashboard reads the rows back for status.json's `projects`; it
 never fetches or parses a factory.md itself. A factory.md the poller could
 not read is a row with the reason and no values, never a default. Each
 cycle replaces every row, so a project dropped from orch.yml loses its row
-and a failed read replaces an older good one.
+and a failed read replaces an older good one. `project_routing` holds the
+fields routing reads (RepoRouting) for each project read this cycle, which
+the Role routing panel shows.
 """
 
 from __future__ import annotations
@@ -17,8 +19,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from lib.factory_md import FactoryConfig
+from lib.role_router import RepoRouting
 
 TABLE = "project_rules"
+ROUTING_TABLE = "project_routing"
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,9 @@ def ensure_table(connection: sqlite3.Connection) -> None:
         )
         """
     )
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {ROUTING_TABLE} (repo TEXT PRIMARY KEY, routing TEXT NOT NULL)"
+    )
 
 
 def record_reads(
@@ -82,6 +89,11 @@ def record_reads(
             for read in reads
         ],
     )
+    connection.execute(f"DELETE FROM {ROUTING_TABLE}")
+    connection.executemany(
+        f"INSERT INTO {ROUTING_TABLE} (repo, routing) VALUES (?, ?)",
+        [(read.repo, RepoRouting.of(read.config).to_json()) for read in reads if read.config is not None],
+    )
 
 
 def read_rows(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]:
@@ -97,3 +109,15 @@ def read_rows(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]:
     )
     cursor.row_factory = sqlite3.Row  # type: ignore[assignment]
     return {str(row["repo"]): row for row in cursor.fetchall()}
+
+
+def read_routing(connection: sqlite3.Connection) -> dict[str, RepoRouting]:
+    """Repo -> the factory.md fields routing reads, for each project the poller last read. Empty when the
+    table does not exist yet."""
+    present = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (ROUTING_TABLE,)
+    ).fetchone()
+    if not present:
+        return {}
+    rows = connection.execute(f"SELECT repo, routing FROM {ROUTING_TABLE} ORDER BY repo").fetchall()
+    return {str(repo): RepoRouting.from_json(text) for repo, text in rows}

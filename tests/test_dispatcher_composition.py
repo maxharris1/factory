@@ -4,14 +4,24 @@ import ast
 import dataclasses
 import inspect
 import json
-from collections.abc import Callable, Sequence
+import re
+import types
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 import pytest
 
-from lib.dispatch import review
+from lib import job_detail
+from lib.dispatch import eval_log, followups, inbox, linear_states, qa, review
+from lib.dispatch.eval_log import EvalLog, EvalLogPort
+from lib.dispatch.followups import Followups, FollowupsPort
+from lib.dispatch.inbox import InboxCoordinator, InboxPort
+from lib.dispatch.linear_states import LinearStates, LinearStatesPort
+from lib.dispatch.qa import QaCoordinator, QaPort
 from lib.dispatch.review import ReviewCoordinator, ReviewPort
 from lib.dispatcher import Dispatcher
+from lib.update_check import HeadDiff
+from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_dispatcher import VERDICT
 from tests.test_first_cap_grant import rows
 from tests.test_round_grant import fix_keys
@@ -173,31 +183,217 @@ def self_attributes(node: ast.AST, owner: str = "self") -> set[str]:
     }
 
 
-def test_the_review_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
-    tmp_path: Path,
+def init_assigned_attributes(coordinator: ast.ClassDef) -> set[str]:
+    init = next(
+        node for node in coordinator.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+    )
+    assigned: set[str] = set()
+    for node in ast.walk(init):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Attribute) and ast.unparse(target.value) == "self":
+                assigned.add(target.attr)
+    return assigned
+
+
+@dataclasses.dataclass(frozen=True)
+class CollaboratorCase:
+    attr: str
+    module: types.ModuleType
+    cls: type
+    port_cls: type
+    params: tuple[str, ...]
+    own_state: frozenset[str] = frozenset()
+
+
+COLLABORATORS = [
+    CollaboratorCase("review", review, ReviewCoordinator, ReviewPort, ("queue", "connect", "port")),
+    CollaboratorCase("inbox", inbox, InboxCoordinator, InboxPort, ("queue", "connect", "port")),
+    CollaboratorCase("eval_log", eval_log, EvalLog, EvalLogPort, ("state_path", "connect", "port")),
+    CollaboratorCase("followups", followups, Followups, FollowupsPort, ("queue", "connect", "port")),
+    CollaboratorCase(
+        "linear_states",
+        linear_states,
+        LinearStates,
+        LinearStatesPort,
+        ("queue", "connect", "log", "port"),
+        frozenset({"fresh"}),
+    ),
+]
+
+
+@pytest.mark.parametrize("case", COLLABORATORS, ids=lambda case: case.attr)
+def test_collaborator_reaches_the_dispatcher_only_through_its_port(
+    tmp_path: Path, case: CollaboratorCase
 ) -> None:
     dispatcher = EngineFlow(tmp_path, 0).dispatcher
-    assert type(dispatcher.review) is ReviewCoordinator
-    assert dispatcher.review.port is dispatcher
-    assert ReviewCoordinator not in Dispatcher.__mro__
-    assert [base for base in Dispatcher.__mro__ if base.__module__ == review.__name__] == []
-    assert len(Dispatcher.__bases__) == 22
-    assert isinstance(dispatcher, ReviewPort)
+    collaborator = getattr(dispatcher, case.attr)
+    assert type(collaborator) is case.cls
+    assert collaborator.port is dispatcher
+    assert case.cls not in Dispatcher.__mro__
+    assert [base for base in Dispatcher.__mro__ if base.__module__ == case.module.__name__] == []
+    assert isinstance(dispatcher, case.port_cls)
 
-    signature = inspect.signature(ReviewCoordinator.__init__, eval_str=True)
+    signature = inspect.signature(case.cls.__init__, eval_str=True)
     fields = list(signature.parameters.values())[1:]
-    assert [field.name for field in fields] == ["queue", "connect", "port"]
-    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 3
+    assert [field.name for field in fields] == list(case.params)
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * len(fields)
     assert all(field.annotation is not inspect.Parameter.empty for field in fields)
-    assert signature.parameters["port"].annotation is ReviewPort
+    assert signature.parameters["port"].annotation is case.port_cls
 
-    tree = ast.parse(Path(review.__file__).read_text())
+    assert case.module.__file__ is not None
+    tree = ast.parse(Path(case.module.__file__).read_text())
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
-    assert set(classes) == {"ReviewPort", "ReviewCoordinator"}
-    coordinator = classes["ReviewCoordinator"]
+    assert {case.port_cls.__name__, case.cls.__name__} <= set(classes)
+    assert [name for name in classes if name.endswith("Mixin")] == []
+    coordinator = classes[case.cls.__name__]
     methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
-    declared = {node.name for node in classes["ReviewPort"].body if isinstance(node, ast.FunctionDef)}
+    declared = {node.name for node in classes[case.port_cls.__name__].body if isinstance(node, ast.FunctionDef)}
+    assert case.own_state <= init_assigned_attributes(coordinator)
+    assert self_attributes(coordinator) - {field.name for field in fields} - methods - case.own_state == set()
+    assert self_attributes(coordinator, "self.port") == declared
+    outside = [node for node in tree.body if node not in (classes[case.port_cls.__name__], coordinator)]
+    assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
+
+
+def test_dispatcher_base_count() -> None:
+    assert len(Dispatcher.__bases__) == 17
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FENCED_CODE = re.compile(r"^```.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
+PRIVATE_REF = re.compile(r"`(_[A-Za-z][A-Za-z0-9_]*)`")
+MIXIN_REF = re.compile(r"`([A-Za-z][A-Za-z0-9_]*Mixin)`")
+
+
+def python_names(paths: Iterable[Path]) -> set[str]:
+    names: set[str] = set()
+    for path in paths:
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                names.add(node.attr)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name)
+    return names
+
+
+def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
+    lib_names = python_names((REPO_ROOT / "lib").rglob("*.py"))
+    dispatch_names = python_names((REPO_ROOT / "lib/dispatch").rglob("*.py"))
+
+    _, marker, live_spec = (REPO_ROOT / "docs/SPEC.md").read_text().partition("\n## 1. Goals\n")
+    assert marker
+    docs = {
+        "docs/SPEC.md": (FENCED_CODE.sub("", live_spec), lib_names),
+        "lib/dispatch/README.md": (
+            FENCED_CODE.sub("", (REPO_ROOT / "lib/dispatch/README.md").read_text()),
+            dispatch_names,
+        ),
+        "README.md": (FENCED_CODE.sub("", (REPO_ROOT / "README.md").read_text()), lib_names),
+    }
+
+    owner_classes: dict[str, type] = {
+        "Dispatcher": Dispatcher,
+        "QaCoordinator": QaCoordinator,
+        **{case.cls.__name__: case.cls for case in COLLABORATORS},
+    }
+    collaborator_attrs = {"qa", *(case.attr for case in COLLABORATORS)}
+    attr_classes = {case.attr: case.cls for case in COLLABORATORS if case.attr != "review"}
+    class_attr_ref = re.compile(rf"`({'|'.join(owner_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
+    attr_method_ref = re.compile(rf"`({'|'.join(attr_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
+
+    missing: list[str] = []
+    for doc_name, (text, scope_names) in docs.items():
+        for name in sorted(set(PRIVATE_REF.findall(text))):
+            if name not in scope_names:
+                missing.append(f"{doc_name}: `{name}`")
+        for name in sorted(set(MIXIN_REF.findall(text))):
+            if name not in dispatch_names:
+                missing.append(f"{doc_name}: `{name}`")
+        for cls_name, attr in sorted(set(class_attr_ref.findall(text))):
+            if not (
+                hasattr(owner_classes[cls_name], attr) or (cls_name == "Dispatcher" and attr in collaborator_attrs)
+            ):
+                missing.append(f"{doc_name}: `{cls_name}.{attr}`")
+        for attr, method in sorted(set(attr_method_ref.findall(text))):
+            if method != "py" and not hasattr(attr_classes[attr], method):
+                missing.append(f"{doc_name}: `{attr}.{method}`")
+    assert missing == []
+
+    dispatch_readme = docs["lib/dispatch/README.md"][0]
+    for case in COLLABORATORS:
+        assert f"`{case.cls.__name__}`" in dispatch_readme
+        assert f"`{case.port_cls.__name__}`" in dispatch_readme
+
+
+def no_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
+    raise AssertionError("the wiring test reads no diff")
+
+
+def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
+    tmp_path: Path,
+) -> None:
+    dispatcher = Harness(tmp_path, None, qa_diff=no_diff).dispatcher
+    assert type(dispatcher.qa) is QaCoordinator
+    assert dispatcher.qa.port is dispatcher
+    assert dispatcher.qa.qa_diff is no_diff
+    assert QaCoordinator not in Dispatcher.__mro__
+    assert [base for base in Dispatcher.__mro__ if base.__module__ == qa.__name__] == []
+    assert isinstance(dispatcher, QaPort)
+
+    signature = inspect.signature(QaCoordinator.__init__, eval_str=True)
+    fields = list(signature.parameters.values())[1:]
+    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "port"]
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 4
+    assert all(field.annotation is not inspect.Parameter.empty for field in fields)
+    assert signature.parameters["port"].annotation is QaPort
+
+    tree = ast.parse(Path(qa.__file__).read_text())
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    coordinator = classes["QaCoordinator"]
+    port = classes["QaPort"]
+    methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
+    declared = {node.name for node in port.body if isinstance(node, ast.FunctionDef)}
     assert self_attributes(coordinator) - {field.name for field in fields} - methods == set()
     assert self_attributes(coordinator, "self.port") == declared
-    outside = [node for node in tree.body if node not in classes.values()]
+    outside = [node for node in tree.body if node not in (coordinator, port)]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_a_revise_under_a_blocking_qa_gate_queues_the_review_fix_with_the_qa_failure(tmp_path: Path) -> None:
+    run = Harness(tmp_path, dataclasses.replace(qa_config(), gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("q1", qa_report(HEAD_A, "FAIL", body="| qa-1 | ac-1 | Failed | https://example.test/run/1 |\n"))
+    run.finish("qa", "q1")
+    run.poll()
+    run.post("v1", verdict(HEAD_A, "REVISE"))
+    run.poll(3)
+
+    assert run.rows("SELECT head, arm, result FROM qa_runs") == [(HEAD_A, "primary", "FAIL")]
+    with run.queue.connect() as connection:
+        [fix] = connection.execute(
+            "SELECT id, recipient, head, source_comment_id, detail FROM jobs WHERE action = 'fix'"
+        ).fetchall()
+        detail = json.loads(job_detail.load_row(connection, fix["id"], fix["detail"]))
+    assert (fix["recipient"], fix["head"], fix["source_comment_id"]) == ("claude", HEAD_A, "v1")
+    assert detail["instruction"] == "comment:v1"
+    assert detail["qa_findings"]["failed"] == ["qa-1"]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("fixing", 1)]

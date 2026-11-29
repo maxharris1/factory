@@ -98,7 +98,7 @@ class ResumeMixin:
             if stopped is None:
                 return None
         self._write_state_label(ticket, "review")
-        self._queue_qa(ticket, comment, head=ticket.current_head, review_round=stopped)
+        self.qa.enqueue(ticket, comment, head=ticket.current_head, review_round=stopped)
         return True, "overruled-finding"
 
     def _resume_after_cap(
@@ -200,7 +200,7 @@ class ResumeMixin:
             self.clear_attention(ticket.repo, ticket.ticket_id, "ready-after-cap")
             self.clear_attention(ticket.repo, ticket.ticket_id, UNANNOUNCED_AFTER_CAP)
         if reopened:
-            self._reopen_linear(ticket)
+            self.linear_states.reopen(ticket)
         self._write_state_label(ticket, "fixing")
 
     def _apply_round_grant(
@@ -390,7 +390,7 @@ class ResumeMixin:
             self._wake_comment_problem(ticket, comment, outcome, outcome)
             return True, outcome
         self._write_state_label(ticket, "review")
-        self._queue_qa(
+        self.qa.enqueue(
             ticket,
             comment,
             head=ticket.current_head,

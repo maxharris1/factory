@@ -537,7 +537,7 @@ def test_a_reopen_moves_the_linear_issue_back_before_ready_for_review(
 ) -> None:
     dispatcher, queue, gh, requests, snapshot = t4_setup(tmp_path, issue)
 
-    dispatcher._reopen_linear(snapshot)
+    dispatcher.linear_states.reopen(snapshot)
 
     assert [request["variables"] for request in requests] == [
         {"issue": "issue-id", "state": state_id}
@@ -551,7 +551,7 @@ def test_a_reopen_on_a_team_with_no_state_to_return_to_flags_it(tmp_path: Path) 
         tmp_path, team_issue(TODO_STATE, IN_REVIEW, IN_QA)
     )
 
-    dispatcher._reopen_linear(snapshot)
+    dispatcher.linear_states.reopen(snapshot)
 
     assert requests == []
     assert attention(queue) == [
@@ -568,7 +568,7 @@ def test_a_reopen_that_linear_does_not_confirm_is_flagged_and_logged(tmp_path: P
         tmp_path, team_issue(TODO_STATE, IN_PROGRESS, IN_QA), success=False
     )
 
-    dispatcher._reopen_linear(snapshot)
+    dispatcher.linear_states.reopen(snapshot)
 
     assert [request["variables"] for request in requests] == [
         {"issue": "issue-id", "state": "doing"}
@@ -584,7 +584,7 @@ def test_a_reopen_leaves_linear_alone_when_the_factory_may_not_move_it(
         tmp_path, team_issue(TODO_STATE, IN_PROGRESS, IN_QA), move_ready_for_review=False
     )
 
-    dispatcher._reopen_linear(snapshot)
+    dispatcher.linear_states.reopen(snapshot)
 
     assert requests == []
     assert attention(queue) == []
@@ -644,7 +644,7 @@ def test_a_reopened_issue_returns_to_ready_for_review_on_approve_whatever_the_st
             "UPDATE ticket_state SET reopen_hold = 'Ready for Review' WHERE ticket_id = '42'"
         )
 
-    dispatcher._reopen_linear(snapshot)
+    dispatcher.linear_states.reopen(snapshot)
     linear["state"] = by_id[requests[-1]["variables"]["state"]]
     dispatcher.process(read(TicketRef(repo="owner/repo", ticket_id="42", tracker="linear")))
 
