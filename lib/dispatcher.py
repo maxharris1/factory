@@ -159,7 +159,6 @@ from lib.dispatch.ship import (
     ReviewShipper,
     ShipMixin,
 )
-from lib.dispatch.linear_states import LinearStatesMixin
 from lib.dispatch.tracking import (
     TrackingMixin,
 )
@@ -241,7 +240,6 @@ class Dispatcher(
     JobsMixin,
     DetailMixin,
     TrackingMixin,
-    LinearStatesMixin,
     PollMixin,
     SchemaMixin,
     DispatcherBase,

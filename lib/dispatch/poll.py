@@ -91,8 +91,8 @@ class PollMixin:
         tracked: tuple[TrackedTicket, ...] = ()
         read_from = self.queue.now()
         with self._phase("linear-states"):
-            self._read_linear_states(source)
-            self._apply_linear_moves()
+            self.linear_states.read(source)
+            self.linear_states.apply_moves()
         with self._phase("feed"):
             self._feed(source)
         with self._phase("github-candidates"):
@@ -156,7 +156,7 @@ class PollMixin:
                 except Exception as exc:
                     self._record_poll_error(ticket, exc)
         with self._phase("linear-moves"):
-            self._apply_linear_moves(only=self._polled)
+            self.linear_states.apply_moves(only=self._polled)
         with self._phase("merge-queue"):
             self._advance_merge_queues()
         with self._phase("verify-handoffs"):

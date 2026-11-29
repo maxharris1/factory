@@ -200,7 +200,7 @@ class ResumeMixin:
             self.clear_attention(ticket.repo, ticket.ticket_id, "ready-after-cap")
             self.clear_attention(ticket.repo, ticket.ticket_id, UNANNOUNCED_AFTER_CAP)
         if reopened:
-            self._reopen_linear(ticket)
+            self.linear_states.reopen(ticket)
         self._write_state_label(ticket, "fixing")
 
     def _apply_round_grant(
