@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, codex_app_server, lane_limit, schema, self_deploy, usage_readings, usage_refresh
+from lib import cli, codex_app_server, dashboard_usage, lane_limit, schema, self_deploy, usage_readings, usage_refresh
 from lib.device_pool import DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -258,6 +258,48 @@ def test_codex_falls_back_to_the_rollout_when_the_live_read_gives_no_number(worl
     _, connection, _ = world
     assert stored(connection)[("codex-default", "far", "seven_day")][:3] == ("codex", "codex-bot", 0.5)
     assert codex_reads(transport) == 1
+
+
+def reported(world: tuple[SQLiteJobQueue, sqlite3.Connection, Path], transport: Transport,
+             now: float) -> usage_refresh.PairUsage:
+    _, connection, _ = world
+    results = list(refresh(world, transport, now).values())
+    pairs = usage_refresh.report(results, usage_readings.stored(connection) or [], now)
+    return next(pair for pair in pairs if (pair.account, pair.device) == ("codex-default", "far"))
+
+
+def dashboard_source(world: tuple[SQLiteJobQueue, sqlite3.Connection, Path], now: float) -> tuple[object, object]:
+    _, connection, path = world
+    usage = dashboard_usage.read_usage(connection, now, config_of(path))
+    entry = next(entry for entry in usage["accounts"] if entry["account"] == "codex-default")
+    return entry["five_hour"]["used"], entry["source"]
+
+
+@pytest.mark.parametrize("later", [
+    Exchanged(1, b"", ""),
+    b'{"rateLimits": null, "why": "timed out"}\n' + rollout(96),
+])
+def test_a_live_reading_a_later_pass_keeps_is_still_shown_as_live(world, later: bytes | Exchanged) -> None:
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = live(12) + rollout(96)
+    first = reported(world, transport, NOW)
+    assert (first.five_hour, first.reading_age, first.source) == (0.12, 0, "live")
+    assert dashboard_source(world, NOW) == (0.12, "live")
+
+    transport.usage["far-codex-bot", None] = later
+    kept = reported(world, transport, NOW + 60)
+    assert (kept.five_hour, kept.reading_age, kept.source) == (0.12, 60, "live")
+    assert dashboard_source(world, NOW + 60) == (0.12, "live")
+
+
+def test_a_rollout_reading_that_replaces_a_live_one_is_shown_as_rollout(world) -> None:
+    transport = Transport()
+    assert reported(world, transport, NOW - 7200).source == "live"
+
+    transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n' + rollout(50)
+    replaced = reported(world, transport, NOW)
+    assert (replaced.five_hour, replaced.reading_age, replaced.source) == (0.5, 3600, "rollout")
+    assert dashboard_source(world, NOW) == (0.5, "rollout")
 
 
 def test_codex_with_no_live_number_and_no_rollout_is_a_failed_probe(world) -> None:
