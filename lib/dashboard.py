@@ -44,7 +44,8 @@ Health tab, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; they flag nothing.
+with null numbers; they flag nothing. `health.components[].heal` is the
+self-heal decision for each component (#2331, heal.published).
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
@@ -247,6 +248,7 @@ from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
 from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib import heal
 from lib.heal import POLLER_SERVICE
 from lib.job_state import (
     DEAD,
@@ -1066,7 +1068,8 @@ def collect_snapshot(
             },
         },
         "driver_inbox": db["driver_inbox"],
-        "health": {**_without_checkout_paths(component_health.report_json(report, now)),
+        "health": {**_with_heal(_without_checkout_paths(component_health.report_json(report, now)),
+                                db_path, now),
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
         "feeder": db["feeder"],
@@ -1093,6 +1096,17 @@ def waiter_argv() -> dict[str, tuple[str, ...] | None]:
         except WaiterError:
             found[bot] = None
     return found
+
+
+def _with_heal(health: dict, db_path: Path, now: float) -> dict:
+    try:
+        rows, error = heal.read_decisions(db_path), None
+    except (sqlite3.Error, OSError) as exc:
+        rows, error = {}, type(exc).__name__
+    for component in health["components"]:
+        key = (component["component"], component["device"], component["bot"])
+        component["heal"] = heal.published(component, rows.get(key), error, now)
+    return health
 
 
 def _without_checkout_paths(health: dict) -> dict:

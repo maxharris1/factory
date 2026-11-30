@@ -84,6 +84,14 @@ when a backoff ends (`until`), when a settling component was restarted
 (`restarted_at`) and a restart's exit code. It never creates the health file,
 and a failed write is one log line; the pass and its state are unchanged.
 
+Published decisions (#2331): the dashboard snapshot reads the table once
+(read_decisions) and gives each health component a `heal` value (published):
+the decision, its code and reason, `until` and how long ago it was decided.
+A component self-heal never restarts is `none`. It is `unknown`, with the
+reason, when the table cannot be read, no pass on its device owns its
+service, a row fails validation (any bot account can write the file), or
+the last pass is older than PUBLISHED_STALE_SECONDS.
+
 `orch heal deploy` (lib/self_deploy.py, #219) is the step before: it moves
 the checkout to origin/main, so this pass sees the stale code. `orch heal
 devices` (lib/device_deploy.py, #297) then brings each remote device's
@@ -94,6 +102,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -437,6 +446,12 @@ def decisions(report: Mapping, actions: Sequence[Action], states: Mapping[str, K
             for row in rows]
 
 
+_COLUMNS = (*Decision._fields, "pass_at")
+PASS_SECONDS = 120
+# Long enough that a pass blocked on a 900 s restart never reads as unknown.
+PUBLISHED_STALE_SECONDS = COMMAND_TIMEOUT + 3 * PASS_SECONDS
+
+
 def publish(rows: Sequence[Decision], facts: Facts, now: float,
             log: Callable[[str], None]) -> None:
     """Replace this account's rows in the health file's decision table.
@@ -445,7 +460,7 @@ def publish(rows: Sequence[Decision], facts: Facts, now: float,
         return
     path = health.health_path(facts.db)
     owned = sorted(facts.owned)
-    columns = ", ".join((*Decision._fields, "pass_at"))
+    columns = ", ".join(_COLUMNS)
     try:
         if not path.is_file():
             return
@@ -459,12 +474,53 @@ def publish(rows: Sequence[Decision], facts: Facts, now: float,
                 f"AND service IN ({', '.join('?' * len(owned))})", (facts.device, *owned))
             connection.executemany(
                 f"INSERT INTO {health.HEAL_TABLE} ({columns}) "
-                f"VALUES ({', '.join('?' * (len(Decision._fields) + 1))})",
+                f"VALUES ({', '.join('?' * len(_COLUMNS))})",
                 [(*row, now) for row in rows])
             connection.execute("COMMIT")
         health.share_sidecars(path)
     except (sqlite3.Error, OSError) as exc:
         log(f"decisions not recorded ({type(exc).__name__})")
+
+
+def read_decisions(db: Path) -> dict[tuple[str, str, str], tuple]:
+    """Every recorded decision row in _COLUMNS order, keyed by (component,
+    device, bot). Raises sqlite3.Error or OSError; never creates the file."""
+    path = health.health_path(db)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                 timeout=health.BUSY_SECONDS)) as connection:
+        rows = connection.execute(f"SELECT {', '.join(_COLUMNS)} FROM {health.HEAL_TABLE}")
+        return {tuple(row[:3]): tuple(row) for row in rows}
+
+
+def _number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _valid(row: Sequence, service: str) -> bool:
+    _, _, _, row_service, decision, code, until, _, _, pass_at = row
+    return (code in _CODES and decision == _CODES[code][0]
+            and row_service == service and _number(pass_at)
+            and (until is None or _number(until)))
+
+
+def published(item: Mapping, row: Sequence | None, error: str | None, now: float) -> dict:
+    """The snapshot's `heal` value for one health component."""
+    service = service_of(item.get("component", ""), item.get("bot", ""))
+    if service is None:
+        return {"decision": "none", "reason": "self-heal does not restart this component"}
+    if error is not None:
+        reason = f"self-heal state unreadable: {error}"
+    elif row is None:
+        reason = f"no self-heal pass on {item.get('device')} owns {service}"
+    elif not _valid(row, service):
+        reason = "self-heal state unreadable: bad row"
+    elif now - row[-1] > PUBLISHED_STALE_SECONDS:
+        reason = f"self-heal last reported {health.age_text(now - row[-1])} ago"
+    else:
+        _, _, _, _, decision, code, until, _, _, pass_at = row
+        return {"decision": decision, "code": code, "reason": HEAL_REASONS[code], "until": until,
+                "decided_age_seconds": int(max(0, now - pass_at))}
+    return {"decision": "unknown", "reason": reason}
 
 
 # --- state and log ---------------------------------------------------------------------------
