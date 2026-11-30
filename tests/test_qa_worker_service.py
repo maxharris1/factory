@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import reap_home, sandbox_env
-from tests.procs import alive
+from tests.procs import alive, open_files
 from tests.test_host_pidns import fake_proc
 from tests.test_oom import linux
 from tests.test_poller_service import fake_systemd, scope_units
@@ -48,13 +48,25 @@ def test_unit_holds_no_credentials_and_nothing_installs_it() -> None:
 SERVICE = ROOT / "deploy" / "qa-worker-service.sh"
 
 FAKE_ORCH = """#!/usr/bin/env python3
-import os, signal, sys, time
+import fcntl, os, signal, sys, time
 from pathlib import Path
 
 assert sys.argv[1:] == ["qa-worker"], sys.argv
-with (Path(os.environ["HOME"]) / "starts").open("a") as handle:
+starts = Path(os.environ["HOME"]) / "starts"
+with starts.open("a") as handle:
     handle.write(f"{os.getpid()} {os.environ.get('ORCH_DB', '')}\\n")
+lock = open(os.environ["ORCH_DB"] + ".qa-worker.lock", "a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("another qa worker holds this database", file=sys.stderr)
+    sys.exit(1)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+plan = Path(os.environ["HOME"]) / "plan"
+if plan.exists():
+    runs = plan.read_text().split()
+    time.sleep(float(runs[min(len(starts.read_text().splitlines()), len(runs)) - 1]))
+    sys.exit(1)
 while True:
     time.sleep(0.2)
 """
@@ -165,6 +177,25 @@ def test_a_killed_worker_is_restarted_by_the_same_supervisor(home: Path) -> None
     assert second != first and alive(second)
     assert _supervisor(home) == supervisor and alive(supervisor)
     assert "restarting in 0.2s" in (_state(home) / "qa-worker.log").read_text()
+
+
+def _restart_pauses(home: Path) -> list[str]:
+    log = _state(home) / "qa-worker.log"
+    return re.findall(r"restarting in (\S+)s", log.read_text()) if log.exists() else []
+
+
+def test_a_failing_worker_restarts_after_doubling_pauses_up_to_the_cap(home: Path) -> None:
+    (home / "plan").write_text("0\n")
+    assert _service(home, "start", ORCH_QA_WORKER_RESTART_MAX="0.8", ORCH_QA_WORKER_POLL_SEC="0.1").returncode == 0
+    pauses = _wait_for(lambda: len(_restart_pauses(home)) >= 4 and _restart_pauses(home))
+    assert pauses[:4] == ["0.2", "0.4", "0.8", "0.8"]
+
+
+def test_a_worker_that_ran_stably_restarts_after_the_base_pause_again(home: Path) -> None:
+    (home / "plan").write_text("0\n0\n1.5\n0\n")
+    assert _service(home, "start", ORCH_QA_WORKER_STABLE_SEC="1", ORCH_QA_WORKER_POLL_SEC="0.1").returncode == 0
+    pauses = _wait_for(lambda: len(_restart_pauses(home)) >= 3 and _restart_pauses(home))
+    assert pauses[:3] == ["0.2", "0.4", "0.2"]
 
 
 def test_the_default_restart_pause_is_five_seconds(home: Path) -> None:
@@ -349,6 +380,63 @@ def test_ensure_after_the_supervisor_is_killed_brings_back_a_new_one(home: Path)
     assert again != supervisor and alive(again)
     _wait_for(lambda: len(_starts(home)) == 2)
     assert _service(home, "status").returncode == 0
+
+
+@linux
+def test_stop_kills_the_worker_a_killed_supervisor_left_behind(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    orphan = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    os.kill(supervisor, signal.SIGKILL)
+    _wait_for(lambda: not alive(supervisor))
+
+    assert _service(home, "ensure").returncode == 0
+    _wait_for(lambda: len(_starts(home)) >= 3)
+    assert "another qa worker holds this database" in (_state(home) / "qa-worker.log").read_text()
+    assert alive(orphan)
+
+    stopped = _service(home, "stop")
+    assert stopped.returncode == 0, stopped.stderr
+    assert f"stopped orphaned orch qa-worker (pid {orphan})" in stopped.stdout
+    assert [pid for pid in _starts(home) if alive(pid)] == []
+    assert not (_state(home) / "qa-worker-child.pid").exists()
+
+
+DECOY_ORCH = """#!/usr/bin/env python3
+import os, time
+lock = open(os.environ["DECOY_LOCK"], "a")
+time.sleep(60)
+"""
+
+
+@linux
+def test_stop_spares_workers_of_other_states_and_unrelated_child_pids(home: Path, tmp_path: Path) -> None:
+    decoy = tmp_path / "decoy" / "orch"
+    decoy.parent.mkdir()
+    decoy.write_text(DECOY_ORCH, encoding="utf-8")
+    decoy.chmod(0o755)
+    other = tmp_path / "other-state"
+    other.mkdir()
+    lock = tmp_path / "x.qa-worker.lock"
+    _state(home).mkdir(parents=True)
+    with (other / "qa-worker.log").open("a") as out:
+        worker = subprocess.Popen(
+            [str(decoy), "qa-worker"], stdout=out,
+            env={**os.environ, "HOME": str(home), "DECOY_LOCK": str(lock)},
+        )
+    sleeper = subprocess.Popen(["sleep", "60"], env={**os.environ, "HOME": str(home)})
+    try:
+        _wait_for(lambda: str(lock) in open_files(worker.pid))
+        (_state(home) / "qa-worker-child.pid").write_text(f"{sleeper.pid}\n")
+
+        stopped = _service(home, "stop")
+        assert stopped.returncode == 0, stopped.stderr
+        assert "orphaned" not in stopped.stdout
+        assert alive(worker.pid) and alive(sleeper.pid)
+    finally:
+        for process in (worker, sleeper):
+            process.kill()
+            process.wait()
 
 
 @linux

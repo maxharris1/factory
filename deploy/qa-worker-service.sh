@@ -36,6 +36,8 @@ fi
 PROC="${ORCH_PROC_DIR:-/proc}"
 CONFIG="${HOME}/.config/factory"
 RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
+RESTART_MAX="${ORCH_QA_WORKER_RESTART_MAX:-60}"
+STABLE_SEC="${ORCH_QA_WORKER_STABLE_SEC:-30}"
 START_WAIT="${ORCH_QA_WORKER_START_WAIT:-15}"
 STOP_WAIT="${ORCH_QA_WORKER_STOP_WAIT:-60}"
 POLL_SEC="${ORCH_QA_WORKER_POLL_SEC:-0.5}"
@@ -70,6 +72,25 @@ running_pid() {
     printf '%s\n' "$pid"
 }
 
+orch_qa_worker_on_log() {
+    local pid="$1" out i
+    local -a argv=()
+    if [[ -d "$PROC" ]]; then
+        [[ -r "${PROC}/${pid}/cmdline" ]] || return 1
+        mapfile -d '' -t argv <"${PROC}/${pid}/cmdline" || return 1
+        out="$(readlink "${PROC}/${pid}/fd/1" 2>/dev/null)" || return 1
+    else
+        read -r -a argv <<<"$(ps -ww -p "$pid" -o command= 2>/dev/null)" || return 1
+        command -v lsof >/dev/null 2>&1 || return 1
+        out="$(lsof -a -p "$pid" -d 1 -Fn 2>/dev/null | sed -n 's/^n//p')" || return 1
+    fi
+    [[ "$out" == "$LOG" ]] || return 1
+    for ((i = 0; i + 1 < ${#argv[@]}; i++)); do
+        [[ "${argv[i]##*/}" == orch && "${argv[i + 1]}" == qa-worker ]] && return 0
+    done
+    return 1
+}
+
 owns_pidfile() {
     [[ "$(head -n 1 "$PIDFILE" 2>/dev/null || true)" == "$$" ]]
 }
@@ -96,6 +117,7 @@ use_state() {
     LOG="${STATE}/qa-worker.log"
     STOPPED="${STATE}/qa-worker.stopped"
     SERVICE_LOCK="${STATE}/qa-worker-service.lock"
+    CHILD_PIDFILE="${STATE}/qa-worker-child.pid"
 }
 
 service_lock() {
@@ -130,8 +152,14 @@ run_while_wanted() {
     done
 }
 
+now() {
+    local t="${EPOCHREALTIME:-}"
+    [[ -n "$t" ]] || t="$(date +%s)"
+    printf '%s\n' "${t/,/.}"
+}
+
 supervise() {
-    local worker="" pause="" status
+    local worker="" pause="" status started delay="$RESTART_SEC"
     stopping=""
     # The launcher's service lock arrives on fd 9; the launcher holds it until
     # this pidfile appears. Closing it with `9>&-` on the launch instead leaks
@@ -149,14 +177,24 @@ supervise() {
             break
         fi
         say "starting orch qa-worker"
+        started="$(now)"
         "${HOME}/.local/bin/orch" qa-worker &
         worker=$!
+        printf '%s\n' "$worker" >"${CHILD_PIDFILE}.$$"
+        mv -f "${CHILD_PIDFILE}.$$" "$CHILD_PIDFILE"
         run_while_wanted "$worker"
+        if [[ "$(head -n 1 "$CHILD_PIDFILE" 2>/dev/null || true)" == "$worker" ]]; then
+            rm -f "$CHILD_PIDFILE"
+        fi
         worker=""
         should_run || break
-        say "orch qa-worker exited ${status}; restarting in ${RESTART_SEC}s"
-        sleep "$RESTART_SEC" &
+        if awk -v started="$started" -v ended="$(now)" -v stable="$STABLE_SEC" 'BEGIN { exit !(ended - started >= stable) }'; then
+            delay="$RESTART_SEC"
+        fi
+        say "orch qa-worker exited ${status}; restarting in ${delay}s"
+        sleep "$delay" &
         run_while_wanted $!
+        delay="$(awk -v delay="$delay" -v max="$RESTART_MAX" 'BEGIN { delay *= 2; print (delay < max ? delay : max) }')"
     done
     if [[ -z "$stopping" && ! -e "$STOPPED" ]] && ! owns_pidfile; then
         say "${PIDFILE} no longer names this supervisor (pid $$); exiting"
@@ -222,18 +260,58 @@ stop() {
     : >"$STOPPED"
     if ! pid="$(running_pid)"; then
         echo "qa worker supervisor is not running"
-        return 0
+        stop_orphans
+        return
     fi
     kill -TERM "$pid" 2>/dev/null || true
     for ((i = 0; i < STOP_WAIT * 10; i++)); do
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "stopped qa worker supervisor (pid ${pid})"
-            return 0
+            stop_orphans
+            return
         fi
         sleep 0.1
     done
     echo "qa worker supervisor (pid ${pid}) did not exit within ${STOP_WAIT}s" >&2
     return 1
+}
+
+stop_orphans() {
+    local pid fd candidates="" orphans="" left i
+    candidates="$(head -n 1 "$CHILD_PIDFILE" 2>/dev/null || true)"
+    if [[ -d "$PROC" ]]; then
+        while IFS= read -r fd; do
+            pid="${fd#"$PROC"/}"
+            pid="${pid%%/*}"
+            if [[ -O "${PROC}/${pid}" ]]; then
+                candidates="${candidates} ${pid}"
+            fi
+        done < <(find "$PROC"/[0-9]*/fd -maxdepth 1 -lname '*.qa-worker.lock' 2>/dev/null || true)
+    fi
+    for pid in $candidates; do
+        [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "$$" ]] || continue
+        case " ${orphans} " in *" ${pid} "*) continue ;; esac
+        orch_qa_worker_on_log "$pid" || continue
+        kill -TERM "$pid" 2>/dev/null || true
+        orphans="${orphans} ${pid}"
+    done
+    i=0
+    while :; do
+        left=""
+        for pid in $orphans; do
+            kill -0 "$pid" 2>/dev/null && left="${left} ${pid}"
+        done
+        [[ -n "$left" ]] && ((i++ < STOP_WAIT * 10)) || break
+        sleep 0.1
+    done
+    for pid in $orphans; do
+        case " ${left} " in
+            *" ${pid} "*) echo "orphaned orch qa-worker (pid ${pid}) did not exit within ${STOP_WAIT}s" >&2 ;;
+            *) echo "stopped orphaned orch qa-worker (pid ${pid})" ;;
+        esac
+    done
+    [[ -z "$left" ]] || return 1
+    rm -f "$CHILD_PIDFILE"
 }
 
 restart() {
