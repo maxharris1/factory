@@ -671,6 +671,16 @@ def test_help_lists_db_backup(capsys) -> None:
 SQLITE = b"SQLite format 3\x00"
 
 
+@pytest.fixture(autouse=True)
+def _scan_only_this_process(tmp_path_factory, monkeypatch) -> None:
+    from lib import job_cleanup
+
+    proc = tmp_path_factory.mktemp("proc")
+    (proc / "self").symlink_to(f"/proc/{os.getpid()}")
+    (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+    monkeypatch.setattr(job_cleanup, "PROC", proc)
+
+
 def _db_file(path: Path, age: timedelta, body: bytes = b"") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(SQLITE + body + path.name.encode())
@@ -892,6 +902,24 @@ def test_unlabelled_keeps_a_copy_held_open(tmp_path: Path, hold) -> None:
     assert set(removed) == {copies[5]}
     assert kept[held] == "held-open"
     assert all(path.exists() for path in held_files)
+
+
+def test_unlabelled_holding_one_copy_keeps_no_other_copy_sharing_its_prefix(
+    tmp_path: Path,
+) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for index in range(5):
+        _sqlite_copy(state / f"orch.db.bak-new-{index}", timedelta(hours=80 + index))
+    extra = _sqlite_copy(state / "orch.db.bak-20260901-extra", timedelta(hours=85))
+    unopened = _sqlite_copy(state / "orch.db.bak-20260901", timedelta(hours=86))
+
+    with closing(_hold_with_sqlite(extra)):
+        removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {unopened}
+    assert not unopened.exists()
+    assert kept[extra] == "held-open"
+    assert extra.exists()
 
 
 def test_unlabelled_removes_nothing_when_the_held_scan_fails(tmp_path: Path, monkeypatch) -> None:

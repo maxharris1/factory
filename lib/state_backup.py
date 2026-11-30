@@ -546,7 +546,7 @@ def prune_unlabelled(
         for path in candidates:
             if held is None:
                 kept[path] = "held-scan-failed"
-            elif any(name == path.name or name.startswith(f"{path.name}-") for name in held):
+            elif held & {path.name + suffix for suffix in _DB_FILES}:
                 kept[path] = "held-open"
             else:
                 removed[path] = sum(entries[file].st_blocks * 512 for file in copies[path])
