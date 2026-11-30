@@ -4,6 +4,7 @@ and restored when it is missing."""
 from __future__ import annotations
 
 import gc
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -20,9 +21,11 @@ from lib.state_backup import (
     BackupError,
     CycleBackup,
     backup,
+    backup_every,
     default_backup_path,
     labelled_backup,
     prune_labelled,
+    prune_snapshots,
     restore,
     weekly_snapshot,
 )
@@ -342,7 +345,7 @@ def test_poll_reads_orch_db_backup_every(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ORCH_DB_BACKUP_EVERY")
     assert _poll_once(monkeypatch, dispatcher, queue.path, tmp_path / "share" / "orch.db") == 0
 
-    assert built == [900, 0]
+    assert built == [900, 21600]
 
 
 @pytest.mark.parametrize("value", ["abc", "-1", "1.5"])
@@ -663,3 +666,159 @@ def test_db_backup_command_refuses_a_bad_label(tmp_path: Path, capsys) -> None:
 def test_help_lists_db_backup(capsys) -> None:
     assert cli.main(["--help"]) == 0
     assert "db-backup <label> [--db PATH] [--dir PATH]" in capsys.readouterr().out
+
+
+def test_backup_every_defaults_to_six_hours() -> None:
+    assert backup_every({}) == 21600
+    assert backup_every({"ORCH_DB_BACKUP_EVERY": ""}) == 21600
+    assert backup_every({"ORCH_DB_BACKUP_EVERY": "0"}) == 0
+    assert backup_every({"ORCH_DB_BACKUP_EVERY": "900"}) == 900
+
+
+def _detail(db: Path, name: str, body: bytes, mtime: int) -> Path:
+    path = db.parent / "job-detail" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_backup_skips_job_detail_files_whose_size_and_mtime_match(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    dest = tmp_path / "share" / "backup" / "orch.db"
+    source = _detail(queue.path, "a.json", b'{"a": 1}', 1_700_000_000)
+    backup(queue.path, dest)
+    copied = dest.parent / "job-detail" / "a.json"
+    assert copied.read_bytes() == b'{"a": 1}'
+    assert int(copied.stat().st_mtime) == int(source.stat().st_mtime)
+
+    copied.write_bytes(b'{"a": 9}')
+    os.utime(copied, (1_700_000_000, 1_700_000_000))
+    backup(queue.path, dest)
+
+    assert copied.read_bytes() == b'{"a": 9}'
+
+
+def test_backup_recopies_job_detail_files_whose_size_or_mtime_differ(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    dest = tmp_path / "share" / "backup" / "orch.db"
+    _detail(queue.path, "a.json", b'{"a": 1}', 1_700_000_000)
+    _detail(queue.path, "b.json", b'{"b": 1}', 1_700_000_000)
+    backup(queue.path, dest)
+
+    _detail(queue.path, "a.json", b'{"a": 22}', 1_700_000_000)
+    _detail(queue.path, "b.json", b'{"b": 2}', 1_700_000_100)
+    backup(queue.path, dest)
+
+    assert (dest.parent / "job-detail" / "a.json").read_bytes() == b'{"a": 22}'
+    assert (dest.parent / "job-detail" / "b.json").read_bytes() == b'{"b": 2}'
+
+
+def test_retention_counts_gzipped_weekly_snapshots(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    weekly = tmp_path / "share" / "backup" / "weekly"
+    weekly.mkdir(parents=True)
+    for day in ("10-05", "10-12", "10-19"):
+        (weekly / f"orch-2026-{day}.db.gz").write_bytes(b"")
+    (weekly / "orch-2026-11-16.db.gz").write_bytes(b"")
+
+    assert weekly_snapshot(queue.path, weekly, datetime(2026, 11, 16, 0, 5, tzinfo=ET)) == (
+        weekly / "orch-2026-11-16.db.gz"
+    )
+
+    assert sorted(path.name for path in weekly.iterdir()) == [
+        "orch-2026-10-19.db.gz",
+        "orch-2026-11-16.db.gz",
+    ]
+
+
+def test_prune_counts_gzipped_labelled_backups(tmp_path: Path) -> None:
+    manual = tmp_path / "manual"
+    names = _make(manual, *(timedelta(days=days) for days in range(3, 10)))
+    for name in names[3:]:
+        (manual / name).rename(manual / f"{name}.gz")
+
+    deleted = prune_labelled(manual, NOW)
+
+    assert sorted(path.name for path in deleted) == sorted(f"{name}.gz" for name in names[5:])
+    assert _names(manual) == sorted([*names[:3], *(f"{name}.gz" for name in names[3:5])])
+
+
+def test_prune_snapshots_keeps_the_newest_five_and_recent_ones(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    root.mkdir()
+    old = [f"orch-202611{day:02d}T000000Z.db" for day in range(1, 10)]
+    for name in old:
+        (root / name).write_bytes(b"")
+    kept_fixed = [
+        "orch.db",
+        "orch.db.tmp",
+        "orch.db-wal",
+        "orch.db-shm",
+        "orch-notes.db",
+        "notes-20200101.db",
+        "orch-20200101T000000Z.db.tmp",
+    ]
+    for name in kept_fixed:
+        (root / name).write_bytes(b"")
+    (root / "weekly").mkdir()
+    (root / "weekly" / "orch-2020-01-06.db").write_bytes(b"")
+    (root / "manual").mkdir()
+    (root / "job-detail").mkdir()
+    for name in old[:2]:
+        (root / f"{name}-wal").write_bytes(b"")
+
+    deleted = prune_snapshots(root / "orch.db", NOW)
+
+    assert sorted(path.name for path in deleted) == sorted(old[:4])
+    assert _names(root) == sorted([*old[4:], *kept_fixed, "job-detail", "manual", "weekly"])
+    assert _names(root / "weekly") == ["orch-2020-01-06.db"]
+
+
+def test_prune_snapshots_reads_dated_names_in_several_shapes(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    root.mkdir()
+    shapes = [
+        "orch-2026-10-01.db",
+        "orch.db.20261002",
+        "orch-20261003-120000.db.gz",
+        "orch.db.bak-2026-10-04T12-00-00",
+        "orch-pre-move-20261005T120000Z.db",
+        "orch-2026-11-16.db",
+        "orch-20261117T000000Z.db",
+    ]
+    for name in shapes:
+        (root / name).write_bytes(b"")
+    for name in shapes[:2]:
+        (root / f"{name}-shm").write_bytes(b"")
+
+    prune_snapshots(root / "orch.db", NOW)
+
+    assert _names(root) == sorted(shapes[2:])
+
+
+def test_prune_snapshots_never_deletes_the_rolling_backup(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    root.mkdir()
+    rolling = root / "orch-2020-01-01.db"
+    rolling.write_bytes(b"")
+    for day in range(1, 8):
+        (root / f"orch-2026-10-{day:02d}.db").write_bytes(b"")
+
+    prune_snapshots(rolling, NOW)
+
+    assert rolling.exists()
+
+
+def test_cycle_prunes_stale_root_snapshots_once_a_day(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    dest = tmp_path / "share" / "backup" / "orch.db"
+    dest.parent.mkdir(parents=True)
+    stale = [f"orch-2026-10-{day:02d}.db" for day in range(1, 8)]
+    for name in stale:
+        (dest.parent / name).write_bytes(b"")
+
+    assert _cycle(queue, dest, NOW) == []
+
+    assert sorted(path.name for path in dest.parent.glob("orch-*.db")) == stale[2:]
+    assert dest.exists()
