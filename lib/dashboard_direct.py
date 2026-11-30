@@ -74,19 +74,15 @@ class DirectSnapshot:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
         if name not in SNAPSHOT_FILES:
             return None
-        build = self._current()
-        body = build.bodies.get(name)
-        if body is None:
-            body = build.bodies[name] = snapshot_text(build.snapshot, name).encode("utf-8")
-        return body
-
-    def _current(self) -> _Build:
         with self._lock:
             if self._clock() >= self._due:
                 self._rebuild()
             if self._build is None:
                 raise SnapshotUnavailable(f"dashboard snapshot unavailable: {self._error}")
-            return self._build
+            bodies = self._build.bodies
+            if name not in bodies:
+                bodies[name] = snapshot_text(self._build.snapshot, name).encode("utf-8")
+            return bodies[name]
 
     def _rebuild(self) -> None:
         try:

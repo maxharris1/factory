@@ -6,6 +6,9 @@ import json
 import os
 import sqlite3
 import threading
+import time
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,37 +143,78 @@ def test_builds_are_cached_for_the_ttl(tmp_path: Path, monkeypatch: pytest.Monke
     assert builds == [100.0, 103.0]
 
 
+class HandoffLock:
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._owner: int | None = None
+        self._queue: deque[int] = deque()
+
+    @property
+    def blocked(self) -> int:
+        with self._cond:
+            return len(self._queue)
+
+    def __enter__(self) -> HandoffLock:
+        me = threading.get_ident()
+        with self._cond:
+            if self._owner is None:
+                self._owner = me
+            else:
+                self._queue.append(me)
+                self._cond.wait_for(lambda: self._owner == me)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        with self._cond:
+            self._owner = self._queue.popleft() if self._queue else None
+            self._cond.notify_all()
+
+
+def until(done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, "schedule did not settle"
+        time.sleep(0.001)
+
+
 def test_concurrent_reads_past_the_ttl_build_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     where = state(tmp_path)
     builds: list[int] = []
-    started = threading.Event()
+    renders: list[int] = []
     gate = threading.Event()
-    real = dashboard_direct.collect
+    real_collect = dashboard_direct.collect
+    real_render = dashboard_direct.snapshot_text
 
-    def slow(*args, **kwargs):
+    def counting(*args, **kwargs):
         builds.append(1)
-        started.set()
-        gate.wait(10)
-        return real(*args, **kwargs)
+        return real_collect(*args, **kwargs)
 
-    monkeypatch.setattr(dashboard_direct, "collect", slow)
+    def held(*args, **kwargs):
+        renders.append(1)
+        if len(renders) == 1:
+            assert gate.wait(10)
+        return real_render(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "collect", counting)
+    monkeypatch.setattr(dashboard_direct, "snapshot_text", held)
     clock = Clock()
     source = direct(where, clock=clock)
+    lock = source._lock = HandoffLock()
     for expected in (1, 2):
         bodies: list[bytes] = []
         threads = [threading.Thread(target=lambda: bodies.append(source.read("status.json")))
                    for _ in range(8)]
         for thread in threads:
             thread.start()
-        assert started.wait(10)
+        until(lambda: len(renders) > 1 or (len(renders) == 1 and lock.blocked == 7))
         gate.set()
         for thread in threads:
             thread.join(10)
-        assert len(builds) == expected
-        assert len(bodies) == 8 and len(set(map(id, bodies))) == 1
-        started.clear()
+        assert (len(builds), len(renders)) == (expected, 1)
+        assert len(bodies) == 8 and len({id(body) for body in bodies}) == 1
+        renders.clear()
         gate.clear()
         clock.now += TTL_SECONDS
 
