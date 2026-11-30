@@ -47,9 +47,9 @@ class T4Mixin:
         if current_head is None:
             return False, "pr-head-unavailable"
         ship = ticket.factory.ship
-        intent = self._ship_intent(ticket, comment.id)
+        intent = self.ship.intent(ticket, comment.id)
         if intent is not None:
-            return self._replay_ship_intent(
+            return self.ship.replay_intent(
                 ticket,
                 comment,
                 current_head,
@@ -80,7 +80,7 @@ class T4Mixin:
             return False, "waiting-max-qa"
         if state == "fixing" and self._carry_waits(ticket, approved_head):
             return False, "approve-carry-waits"
-        if stale_state and self._reconcile_handoff(ticket, reading_comment_id=comment.id):
+        if stale_state and self.ship.reconcile_handoff(ticket, reading_comment_id=comment.id):
             return True, "handed-off-reconciled"
         if stale_state or reported_round != review_round + 1:
             self._wake_comment_problem(
@@ -98,7 +98,7 @@ class T4Mixin:
             if held is not None:
                 return held
         if not _is_full_sha(current_head):
-            self._wake_ship_failed(
+            self.ship.wake_failed(
                 ticket,
                 comment,
                 f"PR head {current_head!r} is not a lowercase 40-character SHA",
@@ -215,16 +215,16 @@ class T4Mixin:
         with self._connect() as connection:
             self.followups.record(connection, ticket, comment, reported_round)
             connection.commit()
-        intent_status, replay = self._prepare_ship_intent(
+        intent_status, replay = self.ship.prepare_intent(
             ticket,
             comment.id,
             current_head,
             ship,
         )
         if replay:
-            intent = self._ship_intent(ticket, comment.id)
+            intent = self.ship.intent(ticket, comment.id)
             assert intent is not None
-            return self._replay_ship_intent(
+            return self.ship.replay_intent(
                 ticket,
                 comment,
                 current_head,
@@ -236,14 +236,14 @@ class T4Mixin:
         if ship == "merge":
             actions = self._review_actions(ticket)
             if actions.is_merged(ticket, current_head):
-                self._complete_ship_intent(ticket, comment.id, "merged")
+                self.ship.complete_intent(ticket, comment.id, "merged")
                 self._write_state_label(ticket, "merged")
                 self._wake_done(ticket, comment, "merged")
                 return True, "merge-confirmed"
             if watch:
                 return self._enter_merge_queue(ticket, comment, current_head)
             self.holds.ship_head(ticket, current_head)
-            self._complete_ship_intent(ticket, comment.id, "merged")
+            self.ship.complete_intent(ticket, comment.id, "merged")
             self._write_state_label(ticket, "merged")
             self._wake_done(ticket, comment, "merged")
             return True, "merged"
@@ -251,19 +251,19 @@ class T4Mixin:
             try:
                 note = self._review_actions(ticket).handoff(ticket, current_head)
             except AlreadyMergedShip:
-                self._complete_ship_intent(ticket, comment.id, "merged")
+                self.ship.complete_intent(ticket, comment.id, "merged")
                 self._write_state_label(ticket, "merged")
                 self._wake_done(ticket, comment, "merged", note=MERGED_BEFORE_HANDOFF)
                 return True, "merge-confirmed"
             if watch:
                 return self._enter_merge_queue(ticket, comment, current_head)
-            self._complete_ship_intent(ticket, comment.id, "handed-off")
+            self.ship.complete_intent(ticket, comment.id, "handed-off")
             self._write_state_label(ticket, "handed-off")
             self._wake_done(ticket, comment, "handed-off", note=note)
             return True, "handed-off"
         approver = ship.removeprefix("after:")
         self._review_actions(ticket).await_approver(ticket, current_head, approver)
-        self._complete_ship_intent(
+        self.ship.complete_intent(
             ticket,
             comment.id,
             "waiting-external",
@@ -282,10 +282,10 @@ class T4Mixin:
     ) -> tuple[bool, str]:
         """Ship the red-CI APPROVE a ready covers (T2, #493), with T4's
         intent replay and failure handling kept on the APPROVE."""
-        intent = self._ship_intent(ticket, approve.id)
+        intent = self.ship.intent(ticket, approve.id)
         try:
             if intent is not None:
-                return self._replay_ship_intent(
+                return self.ship.replay_intent(
                     ticket, approve, head, ticket.factory.ship, intent
                 )
             if self._review_context(ticket)[0] == "awaiting-ok":
@@ -296,7 +296,7 @@ class T4Mixin:
                 ticket, approve, approved_head, head, approved_round
             )
         except RetryableShipError:
-            self._discard_pending_ship_intent(ticket, approve.id, "fixing")
+            self.ship.discard_pending_intent(ticket, approve.id, "fixing")
             raise
         except RetryableStateError:
             raise

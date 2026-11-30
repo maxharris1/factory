@@ -216,7 +216,7 @@ def test_programming_error_in_comment_dispatch_is_not_swallowed(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# 3. _redrive_handoffs respects qa.gate: block
+# 3. ship.redrive_handoffs respects qa.gate: block
 # ---------------------------------------------------------------------------
 
 

@@ -39,6 +39,7 @@ from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.review import ReviewCoordinator
+from lib.dispatch.ship import ShipCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib import routing_settings
 from lib.factory_md import family_findings
@@ -190,6 +191,7 @@ class DispatcherBase:
         self.eval_log = EvalLog(state_path=state_path, connect=self._connect, port=self)
         self.followups = Followups(queue=queue, connect=self._connect, port=self)
         self.linear_states = LinearStates(queue=queue, connect=self._connect, log=log, port=self)
+        self.ship = ShipCoordinator(queue=queue, connect=self._connect, port=self)
         self._initialize()
         for hook in self.hooks:
             hook.initialize(self)

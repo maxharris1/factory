@@ -376,7 +376,7 @@ class MergeQueueMixin:
         """#130: a covered APPROVE on a finish_line: merge project. The
         ticket waits in merge-queue, watched every poll, until the queue
         step merges it or its PR closes. The done wake comes with the merge."""
-        self._complete_ship_intent(
+        self.ship.complete_intent(
             ticket, comment.id, "merge-queue", approval=(head, comment)
         )
         self._write_state_label(ticket, "merge-queue")

@@ -231,6 +231,7 @@ class CollaboratorCase:
     port_cls: type
     params: tuple[str, ...]
     own_state: frozenset[str] = frozenset()
+    extra_classes: frozenset[str] = frozenset()
 
 
 COLLABORATORS = [
@@ -246,7 +247,14 @@ COLLABORATORS = [
         ("queue", "connect", "log", "port"),
         frozenset({"fresh"}),
     ),
-    CollaboratorCase("ship", ship, ShipCoordinator, ShipPort, ("queue", "connect", "port")),
+    CollaboratorCase(
+        "ship",
+        ship,
+        ShipCoordinator,
+        ShipPort,
+        ("queue", "connect", "port"),
+        extra_classes=frozenset({"ReviewShipper"}),
+    ),
 ]
 
 
@@ -280,7 +288,8 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
     assert case.own_state <= init_assigned_attributes(coordinator)
     assert self_attributes(coordinator) - {field.name for field in fields} - methods - case.own_state == set()
     assert self_attributes(coordinator, "self.port") == declared
-    outside = [node for node in tree.body if node not in (classes[case.port_cls.__name__], coordinator)]
+    allowed = {classes[case.port_cls.__name__], coordinator, *(classes[name] for name in case.extra_classes)}
+    outside = [node for node in tree.body if node not in allowed]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
 
 

@@ -307,14 +307,14 @@ def test_a_ship_failed_flag_survives_a_restart_while_locked_after_the_failure(
 
     dispatcher, queue = setup(tmp_path, review_actions=FailingHandoff())
     seed_review_job(dispatcher, queue, HEAD)
-    wake = dispatcher._wake_ship_failed
+    wake = dispatcher.ship.wake_failed
     locks: list[sqlite3.Connection] = []
 
     def lock_after_waking(*args, **kwargs):
         wake(*args, **kwargs)
         locks.append(hold_lock(queue.path))
 
-    dispatcher._wake_ship_failed = lock_after_waking
+    dispatcher.ship.wake_failed = lock_after_waking
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         dispatcher.process(approve_snapshot())
     locks[0].execute("ROLLBACK")

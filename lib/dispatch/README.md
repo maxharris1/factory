@@ -11,10 +11,10 @@ No module here imports `lib.dispatcher` at run time, and no mixin imports
 another mixin: shared code lives in `core.py`, `helpers.py`, `constants.py`, `decisions.py`,
 `types.py` and `errors_text.py`.
 
-`review.py`, `holds.py`, `qa.py`, `inbox.py`, `eval_log.py`, `followups.py` and
-`linear_states.py` are not mixins. `DispatcherBase.__init__` builds each as a composed
+`review.py`, `holds.py`, `qa.py`, `inbox.py`, `eval_log.py`, `followups.py`,
+`linear_states.py` and `ship.py` are not mixins. `DispatcherBase.__init__` builds each as a composed
 collaborator held on `Dispatcher` (`review`, `holds`, `qa`, `inbox`, `eval_log`,
-`followups` and `linear_states`), reaching the dispatcher only through its typed
+`followups`, `linear_states` and `ship`), reaching the dispatcher only through its typed
 `Protocol` port.
 
 The caps rules live in the `caps/` package, one module per rule. For a change
@@ -71,7 +71,7 @@ under it, whether review rounds continue or stop.
 | Merge queue | `merge_queue.py` (`MergeQueueMixin`) | `_enter_merge_queue`, `_advance_merge_queue(s)`, base updates, `_settle_update`, `_classify_update`, `_update_failed` |
 | Holds | `holds.py` (`HoldCoordinator`, `HoldPort`) | Held as `Dispatcher.holds`, not a base; it reaches the dispatcher only through `HoldPort`. `gate`, `base_update`, `replay_base_update`, `resume_after_hold`, `decision` (with factory.md `rule_engine: on`, its coverage check asks `_rule_on_moved_head`, the moved-head site that rules whether an ok given at one head lands at the PR head, with the hold's paths and `ALWAYS_HELD` as the held paths), `read_moved_head`, `clear_moved_heads`, `held`, `in_play`, `read_ok` (an approver's `kind=ok`: `hold-ok`, `hold-ok-other-head`, `ok-no-hold`), `note_ok` (the note and `ok-without-approve` flag on an ok that moves nothing, #1419), `may_approve`, `approver_go`, `may_approve_go`, `may_lift_cap`, `ship_head` |
 | Ok note | `ok_note.py` (pure, no mixin) | `no_hold_body`, `other_head_body`, `ok_marker`: the text of the note on an ok that cannot move the ticket, from a table of stop labels and a table of what moves each state forward (#1419) |
-| Ship | `ship.py` (`ShipMixin`, `ReviewShipper`) | ship intents, handoff redrive, external ships |
+| Ship | `ship.py` (`ShipCoordinator`, `ShipPort`, `ReviewShipper`) | Held as `Dispatcher.ship`, not a base; it reaches the dispatcher only through `ShipPort` (`holds`, `qa`, `_review_context`, `_write_state_label`, `_review_actions`, `_record_approval`, `clear_attention`, `flag_attention`, `_latest_review_verdict`, `_approval_carries`, `_approve_qa`, `_wake_done`, `_enter_merged`, `_is_stuck`, `_handled_outcome`, `_approve_refusal`, `_over_cap`, `wake_grok_once`, `_project_wake_detail`). Ship intents: `intent`, `replay_intent`, `prepare_intent`, `complete_intent`, `discard_pending_intent`, `mark_intent_failed`, `wake_failed`. Handoff redrive: `redrive_handoffs`, `reconcile_handoff`. External ships: `has_completed_intent`, `prepare_external`, `finish_external`, `try_settle_external`, `settle_external_ships`. `ReviewShipper` is T8's shipper for an `after:<approver>` ok |
 | Questions (T5) | `questions.py` (`QuestionsMixin`) | `_t5_questions`, `_t5_answers`, `_resume_paused` (records `decisions_of` the answer; `_resume_step` writes the resume in the caller's transaction), `_decisions`, `_answered_by`, cancel and requeue of answered jobs |
 | Plan | `plan.py` (`PlanMixin`) | `_t_plan`, `_latest_plan_step` |
 | Retry (TR) | `retry.py` (`RetryMixin`) | `_t_retry`, `_retry_step` (the resume table), `ticket_retries` rows |
