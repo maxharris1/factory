@@ -202,7 +202,7 @@ _OUTAGE_PATTERNS = (
     ),
 )
 _ACCESS_DENIED_PATTERN = re.compile(
-    r"\b(?:permission denied|authentication failed|repository not found|access denied|"
+    r"\b(?:permission denied|authentication failed|repository(?:\s+<location>)?\s+not\s+found|access denied|"
     r"could not read (?:username|password)|terminal prompts disabled|host key verification failed)\b",
     re.IGNORECASE,
 )
@@ -308,6 +308,21 @@ def _is_access_denied(text: str) -> bool:
 def _is_git_transport_failure(text: str) -> bool:
     plain = _message_text(text)
     return _GIT_TRANSPORT_PATTERN.search(plain) is not None
+
+
+def _is_missing_remote_ref(text: str, ref: str) -> bool:
+    plain = _message_text(text)
+    if _is_access_denied(plain) or _is_outage(plain) or _is_git_transport_failure(plain):
+        return False
+    raw = _strip_ansi(text)
+    return (
+        re.search(
+            rf"(?:^|\n)\s*(?:fatal|error):\s+(?:couldn't find remote ref|no such remote ref)\s+{re.escape(ref)}(?:\s|$)",
+            raw,
+            re.IGNORECASE,
+        )
+        is not None
+    )
 
 
 def _is_already_ended(text: str, *, under_launch_account: bool) -> bool:
@@ -1003,14 +1018,15 @@ class ClaudeCloudRunner:
                 self._git_ok("remote", "set-url", "origin", remote_url, cwd=repo_cache)
 
             if _SHA.fullmatch(lane.base_ref):
+                branch_ref = f"refs/heads/{lane.base_ref}"
                 branch_proc = self._git(
-                    "fetch", "origin", f"+refs/heads/{lane.base_ref}:{temp_ref}", cwd=repo_cache
+                    "fetch", "origin", f"+{branch_ref}:{temp_ref}", cwd=repo_cache
                 )
                 if branch_proc.returncode == 0:
                     is_branch = True
                 else:
                     combined = "\n".join(part for part in (branch_proc.stderr, branch_proc.stdout) if part)
-                    if _is_access_denied(combined) or _is_outage(combined) or _is_git_transport_failure(combined):
+                    if not _is_missing_remote_ref(combined, branch_ref):
                         self._raise_git_failure("fetch", branch_proc)
                     self._git_ok("fetch", "origin", f"+{lane.base_ref}:{temp_ref}", cwd=repo_cache)
                     is_branch = False

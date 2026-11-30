@@ -1643,3 +1643,137 @@ def test_stop_unreadable_checkout_fails_even_when_is_dir_returns_false(
 
     assert resp["ok"] is False
     assert resp["kind"] == "os_error"
+
+
+def _warm_sha_cache(tmp_path: Path) -> tuple[Path, str, dict[str, object]]:
+    home = tmp_path / "home"
+    home.mkdir()
+    source, commit_sha = _create_source_repo(tmp_path)
+    request: dict[str, object] = {
+        "op": "launch",
+        "repo": "acme/app",
+        "base_ref": commit_sha,
+        "remote_url": str(source),
+        "brief": "sha probe",
+        "work_root": str(tmp_path / "work"),
+        "repo_cache": str(tmp_path / "cache"),
+        "lane_id": "lane-warm",
+        "config_dir": str(tmp_path / "cfg"),
+        "claude_binary": str(_write_fake_claude(tmp_path / "bin", tmp_path / "state")),
+    }
+    resp = mod.dispatch(request, environ=_poisoned_env(home), home=home)
+    assert resp["ok"] is True, resp
+    return home, commit_sha, request
+
+
+def test_sha_branch_probe_http_404_never_falls_back_to_raw_sha(tmp_path: Path) -> None:
+    import contextlib
+    import socket
+    import threading
+
+    home, commit_sha, request = _warm_sha_cache(tmp_path)
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    requests: list[bytes] = []
+    stopping = threading.Event()
+
+    def _serve() -> None:
+        while not stopping.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.0)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    try:
+                        chunk = conn.recv(4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                if data:
+                    requests.append(data)
+                    status = "404 Not Found" if len(requests) == 1 else "503 Service Unavailable"
+                    with contextlib.suppress(OSError):
+                        conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        resp = mod.dispatch(
+            {**request, "remote_url": f"http://127.0.0.1:{port}/acme/app.git", "lane_id": "lane-404"},
+            environ={**_poisoned_env(home), "GIT_TERMINAL_PROMPT": "0"},
+            home=home,
+        )
+    finally:
+        stopping.set()
+        listener.close()
+        thread.join(timeout=2)
+    assert resp["ok"] is False
+    assert resp["kind"] == "git_error"
+    assert "503" not in str(resp["stderr"])
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "stderr_msg",
+    [
+        "ERROR: Repository not found.\nfatal: Could not read from remote repository.",
+        "fatal: repository 'ssh://git@repo.invalid/acme/app.git/' not found",
+        "remote: GitLab: You are not allowed to download code from this project.\n"
+        "fatal: Could not read from remote repository.",
+        "remote: rate limit exceeded (429)\nfatal: Could not read from remote repository.",
+        "fatal: protocol error: bad pack header",
+        "remote: fatal: couldn't find remote ref refs/heads/{sha}\nfatal: Could not read from remote repository.",
+    ],
+    ids=["repo-not-found", "repository-location-not-found", "gitlab-denied", "ssh-429", "protocol-error", "spoofed-sideband"],
+)
+def test_sha_branch_probe_ssh_failure_other_than_missing_ref_never_falls_back(tmp_path: Path, stderr_msg: str) -> None:
+    home, commit_sha, request = _warm_sha_cache(tmp_path)
+    call_log = tmp_path / "ssh-calls.log"
+    fake_ssh = tmp_path / "fake-ssh"
+    fake_ssh.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{call_log}"\n'
+        "cat <<'EOF' >&2\n"
+        f"{stderr_msg.format(sha=commit_sha)}\n"
+        "EOF\n"
+        "exit 128\n",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+
+    resp = mod.dispatch(
+        {**request, "remote_url": "ssh://git@repo.invalid/acme/app.git", "lane_id": "lane-ssh"},
+        environ={**_poisoned_env(home), "GIT_SSH_COMMAND": str(fake_ssh)},
+        home=home,
+    )
+    assert resp["ok"] is False
+    assert resp["kind"] == "git_error"
+    upload_packs = [line for line in call_log.read_text(encoding="utf-8").splitlines() if "git-upload-pack" in line]
+    assert len(upload_packs) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "fatal: repository 'https://github.com/acme/app.git/' not found",
+        "fatal: repository 'ssh://git@repo.invalid/acme/app.git/' not found",
+        "ERROR: Repository not found.",
+        "fatal: unable to access 'https://x/': The requested URL returned error: 503",
+        "fatal: couldn't find remote ref refs/heads/main",
+    ],
+)
+def test_git_error_classifiers_match_claude_cloud(text: str) -> None:
+    from lib.qa_runners import claude_cloud
+
+    assert mod._is_access_denied(text) == claude_cloud._is_access_denied(text)
+    assert mod._is_missing_remote_ref(text, "refs/heads/main") == claude_cloud._is_missing_remote_ref(
+        text, "refs/heads/main"
+    )

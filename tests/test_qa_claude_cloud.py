@@ -1625,6 +1625,146 @@ def test_missing_session_marker_recovery_serializes_against_concurrent_stop(
     assert len(stop_calls) == 1
 
 
+# --- Issue #1848 follow-up from #1835 ----------------------------------------
+
+
+def test_sha_branch_probe_http_404_on_warm_cache_does_not_fallback_to_raw_sha(tmp_path: Path) -> None:
+    """f-1: a 404 on the 40-char SHA branch probe raises LaunchFailed immediately with no second fetch."""
+    source, commit1 = _source_repo(tmp_path, branch="main")
+    (source / "second.txt").write_text("second\n", encoding="utf-8")
+    _git("add", "second.txt", cwd=source)
+    _git("commit", "-m", "second", cwd=source)
+    commit2 = _git("rev-parse", "HEAD", cwd=source)
+    _git("branch", commit1, commit2, cwd=source)
+
+    # Warm the bare repo cache first so the next launch goes straight to `fetch origin`.
+    warm_runner, _ = _runner(tmp_path, source=source)
+    warm_runner.launch(_lane("lane-warm-cache", base_ref=commit1))
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    requests: list[bytes] = []
+    stopping = threading.Event()
+
+    def _serve() -> None:
+        while not stopping.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.0)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    try:
+                        chunk = conn.recv(4096)
+                    except (TimeoutError, OSError):
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                if data:
+                    requests.append(data)
+                    # First request returns 404; any spurious fallback fetch would hit 503 (RunnerOutage).
+                    status = "404 Not Found" if len(requests) == 1 else "503 Service Unavailable"
+                    with contextlib.suppress(OSError):
+                        conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        http_runner = ClaudeCloudRunner(
+            ClaudeCloudConfig(
+                config_dir=warm_runner.config.config_dir,
+                work_root=warm_runner.config.work_root,
+                repo_cache_root=warm_runner.config.repo_cache_root,
+                claude_binary=warm_runner.config.claude_binary,
+                repo_url_template=f"http://127.0.0.1:{port}/{{repo}}.git",
+                environments=warm_runner.config.environments,
+            ),
+            home=tmp_path / "home",
+            environ={**warm_runner._environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        with pytest.raises(LaunchFailed):
+            http_runner.launch(_lane("lane-404-no-fallback", base_ref=commit1))
+        assert len(requests) == 1
+    finally:
+        stopping.set()
+        listener.close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    "stderr_msg",
+    [
+        "ERROR: Repository not found.\nfatal: Could not read from remote repository.",
+        "remote: GitLab: You are not allowed to download code from this project.\nfatal: Could not read from remote repository.",
+        "remote: rate limit exceeded (429)\nfatal: Could not read from remote repository.",
+        "fatal: protocol error: bad pack header",
+        "remote: fatal: couldn't find remote ref refs/heads/{sha}\nfatal: Could not read from remote repository.",
+    ],
+    ids=["repo-not-found", "gitlab-denied", "ssh-429", "protocol-error", "spoofed-remote-sideband"],
+)
+def test_sha_branch_probe_non_missing_ref_error_never_falls_back_to_raw_sha(
+    tmp_path: Path, stderr_msg: str
+) -> None:
+    """f-1: unrecognized SSH/protocol/sideband errors on a warm cache never trigger a raw-SHA fallback fetch."""
+    source, commit1 = _source_repo(tmp_path, branch="main")
+    (source / "second.txt").write_text("second\n", encoding="utf-8")
+    _git("add", "second.txt", cwd=source)
+    _git("commit", "-m", "second", cwd=source)
+    commit2 = _git("rev-parse", "HEAD", cwd=source)
+    _git("branch", commit1, commit2, cwd=source)
+
+    warm_runner, _ = _runner(tmp_path, source=source)
+    warm_runner.launch(_lane("lane-warm-ssh", base_ref=commit1))
+
+    call_log = tmp_path / "ssh-calls.log"
+    fake_ssh = tmp_path / "fake-ssh"
+    rendered = stderr_msg.format(sha=commit1)
+    fake_ssh.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{call_log}"\n'
+        "cat <<'EOF' >&2\n"
+        f"{rendered}\n"
+        "EOF\n"
+        "exit 128\n",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+
+    fetch_argvs: list[list[str]] = []
+
+    def _recording_run(argv, **kwargs):
+        if len(argv) >= 2 and argv[1] == "fetch":
+            fetch_argvs.append(list(argv))
+        return _default_run(argv, **kwargs)
+
+    ssh_runner = ClaudeCloudRunner(
+        ClaudeCloudConfig(
+            config_dir=warm_runner.config.config_dir,
+            work_root=warm_runner.config.work_root,
+            repo_cache_root=warm_runner.config.repo_cache_root,
+            claude_binary=warm_runner.config.claude_binary,
+            repo_url_template="ssh://git@repo.invalid/{repo}.git",
+            environments=warm_runner.config.environments,
+        ),
+        run=_recording_run,
+        home=tmp_path / "home",
+        environ={**warm_runner._environ, "GIT_SSH_COMMAND": str(fake_ssh)},
+    )
+    with pytest.raises((LaunchFailed, RunnerOutage)):
+        ssh_runner.launch(_lane("lane-ssh-no-fallback", base_ref=commit1))
+    assert len(fetch_argvs) == 1
+    assert any(arg.startswith(f"+refs/heads/{commit1}:") for arg in fetch_argvs[0])
+    upload_pack_calls = [
+        line for line in call_log.read_text(encoding="utf-8").splitlines() if "git-upload-pack" in line
+    ]
+    assert len(upload_pack_calls) == 1
 BOT_TARGET = BotSshTarget("pc", "pc-wsl-claude-bot", "claude-bot", "/home/claude-bot/factory-work")
 MACHINES_PC = """\
 orch_host: pc

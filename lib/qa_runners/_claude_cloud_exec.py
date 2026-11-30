@@ -141,7 +141,7 @@ _OUTAGE_PATTERNS = (
     ),
 )
 _ACCESS_DENIED_PATTERN = re.compile(
-    r"\b(?:permission denied|authentication failed|repository not found|access denied|"
+    r"\b(?:permission denied|authentication failed|repository(?:\s+<location>)?\s+not\s+found|access denied|"
     r"could not read (?:username|password)|terminal prompts disabled|host key verification failed)\b",
     re.IGNORECASE,
 )
@@ -324,6 +324,21 @@ def _is_access_denied(text: str) -> bool:
 
 def _is_git_transport_failure(text: str) -> bool:
     return _GIT_TRANSPORT_PATTERN.search(_message_text(text)) is not None
+
+
+def _is_missing_remote_ref(text: str, ref: str) -> bool:
+    plain = _message_text(text)
+    if _is_access_denied(plain) or _is_outage(plain) or _is_git_transport_failure(plain):
+        return False
+    raw = _strip_ansi(text)
+    return (
+        re.search(
+            rf"(?:^|\n)\s*(?:fatal|error):\s+(?:couldn't find remote ref|no such remote ref)\s+{re.escape(ref)}(?:\s|$)",
+            raw,
+            re.IGNORECASE,
+        )
+        is not None
+    )
 
 
 def _bounded_text(value: str | bytes | None) -> str:
@@ -963,14 +978,15 @@ def _prepare_checkout(
             git_ok("remote", "set-url", "origin", "--", req.remote_url, cwd=repo_cache)
 
         if _SHA.fullmatch(req.base_ref):
-            branch_proc = git("fetch", "origin", f"+refs/heads/{req.base_ref}:{temp_ref}", cwd=repo_cache)
+            branch_ref = f"refs/heads/{req.base_ref}"
+            branch_proc = git("fetch", "origin", f"+{branch_ref}:{temp_ref}", cwd=repo_cache)
             if branch_proc.returncode == 0:
                 is_branch = True
             else:
                 combined = "\n".join(
                     part for part in (_bounded_text(branch_proc.stderr), _bounded_text(branch_proc.stdout)) if part
                 )
-                if _is_access_denied(combined) or _is_outage(combined) or _is_git_transport_failure(combined):
+                if not _is_missing_remote_ref(combined, branch_ref):
                     _raise_git_error("fetch", branch_proc)
                 git_ok("fetch", "origin", f"+{req.base_ref}:{temp_ref}", cwd=repo_cache)
                 is_branch = False
