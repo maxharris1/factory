@@ -449,5 +449,48 @@ def test_onboarding_worker_commands_are_ones_the_service_script_accepts() -> Non
     section = ONBOARDING.read_text(encoding="utf-8").split("\n## 5. Run the QA worker\n", 1)[1]
     commands = set(re.findall(r"deploy/qa-worker-service\.sh ([a-z-]+)", section))
     assert commands == accepted
-    for phrase in ("ORCH_QA_CLOUD_ENV_FILE", "0600", "`orch qa smoke --repo <owner>/<repo> --runner claude-cloud`"):
+    for phrase in ("ORCH_QA_CLOUD_ENV_FILE", "0600", "orch qa smoke --repo <owner>/<repo> --runner claude-cloud`"):
         assert phrase in section, phrase
+
+
+def _worker_section() -> str:
+    return ONBOARDING.read_text(encoding="utf-8").split("\n## 5. Run the QA worker\n", 1)[1]
+
+
+def test_onboarding_smoke_command_runs_with_the_qa_cloud_env(tmp_path: Path) -> None:
+    smoke = _worker_section().split("\n### Smoke\n", 1)[1]
+    command = next(span for span in re.findall(r"`([^`]+)`", smoke) if "qa smoke" in span)
+    home = tmp_path / "home"
+    (home / ".local/bin").mkdir(parents=True)
+    (home / ".config/factory").mkdir(parents=True)
+    (home / "factory").symlink_to(ROOT)
+    env_file = home / ".config/factory/qa-cloud.env"
+    env_file.write_text("ORCH_QA_CLAUDE_CONFIG_DIR=/srv/claude-config\n", encoding="utf-8")
+    env_file.chmod(0o600)
+    orch = home / ".local/bin/orch"
+    orch.write_text('#!/bin/sh\necho "$* config=${ORCH_QA_CLAUDE_CONFIG_DIR:-unset}"\n', encoding="utf-8")
+    orch.chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/bin:/bin"}
+    result = subprocess.run(
+        ["bash", "-c", command.replace("<owner>/<repo>", "o/r")],
+        env=env, text=True, capture_output=True, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "qa smoke --repo o/r --runner claude-cloud config=/srv/claude-config\n"
+
+
+def _sentences(text: str, word: str) -> list[str]:
+    flat = " ".join(text.split())
+    return [sentence for sentence in re.split(r"(?<=\.) ", flat) if word in sentence]
+
+
+def test_onboarding_names_every_condition_for_claude_cloud_ssh_mode() -> None:
+    [condition] = _sentences(_worker_section(), "orch_host")
+    for word in ("local: true", "claude", "another user"):
+        assert word in condition, word
+
+
+def test_onboarding_scopes_the_env_file_override_to_the_shell_service() -> None:
+    [override] = _sentences(_worker_section(), "ORCH_QA_CLOUD_ENV_FILE")
+    assert "qa-worker-service.sh" in override
+    assert "orch-qa-worker.service" in override

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import threading
@@ -55,6 +56,13 @@ def test_unit_comment_documents_the_factory_user_wiring() -> None:
     comment = "".join(line for line in UNIT.read_text(encoding="utf-8").splitlines(True) if line.startswith("#"))
     for word in ("factory", "claude-bot", "0600", "ORCH_QA_CLAUDE_CONFIG_DIR", "qa-worker-service.sh"):
         assert word in comment, word
+
+
+def test_unit_comment_names_every_condition_for_claude_cloud_ssh_mode() -> None:
+    comment = " ".join(line.lstrip("# ") for line in UNIT.read_text(encoding="utf-8").splitlines() if line.startswith("#"))
+    condition = next(sentence for sentence in comment.split(". ") if "orch_host" in sentence)
+    for word in ("local: true", "claude", "another user"):
+        assert word in condition, word
 
 
 SERVICE = ROOT / "deploy" / "qa-worker-service.sh"
@@ -745,6 +753,38 @@ def test_install_autostart_adds_tagged_cron_lines_and_remove_drops_them(home: Pa
     assert result.returncode == 0, result.stderr
     assert table.read_text().splitlines() == ["0 1 * * * keep-me", waiter]
     assert not marker.exists()
+
+
+def test_autostart_keeps_a_line_whose_tag_only_starts_with_its_own(home: Path, tmp_path: Path) -> None:
+    table = tmp_path / "crontab.txt"
+    other = "@daily /usr/local/bin/qa-report # factory-qa-worker-report"
+    crontab = str(_fake_crontab(tmp_path, table))
+    for command in ("install-autostart", "remove-autostart"):
+        table.write_text(f"{other}\n", encoding="utf-8")
+        result = _service(home, command, ORCH_CRONTAB=crontab)
+        assert result.returncode == 0, result.stderr
+        assert table.read_text().splitlines().count(other) == 1, command
+
+
+def test_the_reboot_line_reaches_ensure_after_an_install_time_state_dir_is_gone(
+    home: Path, tmp_path: Path
+) -> None:
+    table = tmp_path / "crontab.txt"
+    table.write_text("", encoding="utf-8")
+    custom = tmp_path / "custom-state"
+    result = _service(
+        home, "install-autostart", ORCH_CRONTAB=str(_fake_crontab(tmp_path, table)), ORCH_STATE_DIR=str(custom)
+    )
+    assert result.returncode == 0, result.stderr
+    reboot = next(line for line in table.read_text().splitlines() if line.startswith("@reboot "))
+    shutil.rmtree(custom, ignore_errors=True)
+    (home / ".config/factory/orch-retired").write_text("moved\n", encoding="utf-8")
+    env = {name: value for name, value in sandbox_env(home, PATH="/usr/bin:/bin").items() if name != "ORCH_STATE_DIR"}
+    cron = subprocess.run(
+        ["sh", "-c", reboot.removeprefix("@reboot ")], env=env, text=True, capture_output=True, timeout=60, check=False
+    )
+    assert cron.returncode == 79, cron.stderr
+    assert "refusing to ensure" in (_state(home) / "qa-worker-service.log").read_text()
 
 
 @pytest.mark.parametrize("command", ["install-autostart", "remove-autostart"])

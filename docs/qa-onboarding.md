@@ -278,13 +278,13 @@ Preconditions:
 
 `orch qa-worker` claims queued QA jobs and starts their cloud lanes. It runs on the orch host as the `factory` OS user. That user owns `orch.db`, the evidence root, the QA cloud env file and orch's `gh` sign-in.
 
-`factory` holds no Claude sign-in. When `machines.yml` names an `orch_host` that lists a `claude` harness, `claude-cloud` reaches `claude-bot` over the SSH path that build jobs use. It launches Claude there under `claude-bot`'s sign-in. `claude-bot` sees none of `factory`'s secrets. Checkouts go under `claude-bot`'s `<workdir_root>/qa-claude/checkouts/`.
+`factory` holds no Claude sign-in. When `machines.yml` names an `orch_host` that is not `local: true` and lists a `claude` harness, and the worker runs as another user than that harness's bot, `claude-cloud` reaches `claude-bot` over the SSH path that build jobs use. It launches Claude there under `claude-bot`'s sign-in. `claude-bot` sees none of `factory`'s secrets. Checkouts go under `claude-bot`'s `<workdir_root>/qa-claude/checkouts/`.
 
 Before the first `claude-cloud` lane, sign in as `claude-bot` and accept Claude Code folder trust once for checkouts under `/home/claude-bot/factory-work/qa-claude/checkouts/`. A launch that meets the trust dialog fails with `LaunchFailed`. It never accepts the dialog.
 
 ### QA cloud env file
 
-The worker reads `~/.config/factory/qa-cloud.env`. `ORCH_QA_CLOUD_ENV_FILE` overrides the path. The file is owned by `factory` with mode `0600`. Run `chmod 600 ~/.config/factory/qa-cloud.env` after you write it. Each line is `KEY=VALUE`. The file is parsed, never sourced. Values in it win over `orch-poll.env`.
+The worker reads `~/.config/factory/qa-cloud.env`. `ORCH_QA_CLOUD_ENV_FILE` overrides the path for `deploy/qa-worker-service.sh` and the smoke command below, but not for `deploy/orch-qa-worker.service`, whose `EnvironmentFile` path is fixed. The file is owned by `factory` with mode `0600`. Run `chmod 600 ~/.config/factory/qa-cloud.env` after you write it. Each line is `KEY=VALUE`. The file is parsed, never sourced. Values in it win over `orch-poll.env`.
 
 Required names:
 
@@ -315,10 +315,10 @@ On a host without a systemd user session, run these as `factory`:
 
 `start`, `restart` and `ensure` exit 78 on a bad env file. On a host retired as the orch host they start nothing and exit 79.
 
-Autostart writes `~/.config/factory/qa-worker-autostart`, which records the choice. Cron is what starts the worker. When `crontab` exists, `install-autostart` adds an `@reboot` line and a 5-minute line that run `ensure`, both tagged `# factory-qa-worker`. `remove-autostart` deletes the marker and the tagged lines. The cron lines use the default state directory, so they ignore an `ORCH_STATE_DIR` set when you ran the command.
+Autostart writes `~/.config/factory/qa-worker-autostart`, which records the choice. Cron is what starts the worker. When `crontab` exists, `install-autostart` adds an `@reboot` line and a 5-minute line that run `ensure`, both tagged `# factory-qa-worker`. `remove-autostart` deletes the marker and the tagged lines. Only lines that end in that tag change. The cron lines use the default state directory `~/.local/state/factory` and log to `qa-worker-service.log` there, so they ignore an `ORCH_STATE_DIR` set when you ran the command.
 
 On a host with a systemd user session, install `deploy/orch-qa-worker.service` as a user unit instead.
 
 ### Smoke
 
-As `factory`, run `orch qa smoke --repo <owner>/<repo> --runner claude-cloud`. Every line must start with `ok`.
+`orch` alone does not read the QA cloud env file, so run the smoke through the same parser the service uses. As `factory`, run `python3 -I ~/factory/lib/qa_env.py --optional-env ~/.config/factory/orch-poll.env exec -- ~/.local/bin/orch qa smoke --repo <owner>/<repo> --runner claude-cloud`. Every line must start with `ok`. The parser exits 78 on a bad env file and runs nothing.

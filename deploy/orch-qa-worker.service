@@ -9,15 +9,15 @@
 #
 # Run it as the factory OS user. That user owns orch.db, the evidence root,
 # qa-cloud.env and orch's gh sign-in. When machines.yml names an orch_host
-# that lists a claude harness and the worker runs as another user,
-# claude-cloud reaches claude-bot over the build jobs' SSH path and uses
+# that is not local: true and lists a claude harness, and the worker runs as
+# another user than that harness's bot, claude-cloud reaches claude-bot over the build jobs' SSH path and uses
 # claude-bot's Claude sign-in. Checkouts then go under the bot's
 # <workdir_root>/qa-claude/checkouts/.
 #
 # The QA cloud env file is ~/.config/factory/qa-cloud.env with mode 0600.
 # It loads after orch-poll.env, so it wins on a shared name. systemd does
-# not check its mode or owner. deploy/qa-worker-service.sh refuses any other
-# mode with exit 78.
+# not check its mode or owner, and ORCH_QA_CLOUD_ENV_FILE does not move it.
+# deploy/qa-worker-service.sh refuses any other mode with exit 78.
 #
 # Required names. The two variables that the project's
 # qa_storage.access_key_env and secret_key_env name in orch.local.yml

@@ -21,8 +21,10 @@
 # Autostart: install-autostart writes ~/.config/factory/qa-worker-autostart,
 # which records the choice. When `crontab` exists it also installs an
 # @reboot line and a 5-minute `ensure` watchdog, tagged "# factory-qa-worker"
-# and replaced, never duplicated, on every run. Cron is what starts the
-# worker. ORCH_CRONTAB names the crontab command (default: crontab on PATH).
+# and replaced, never duplicated, on every run. Only lines that end in that
+# tag are replaced or removed. Cron is what starts the worker. The cron lines
+# use the default state directory and log there, whatever ORCH_STATE_DIR was
+# at install time. ORCH_CRONTAB names the crontab command (default: crontab on PATH).
 # If the current crontab cannot be read (anything but "no crontab for
 # <user>"), install-autostart and remove-autostart change nothing and exit 1.
 set -euo pipefail
@@ -40,7 +42,8 @@ CONTAIN="${HERE}/contain.sh"
 # shellcheck source=deploy/host-pidns.sh
 . "${HERE}/host-pidns.sh"
 
-STATE="${ORCH_STATE_DIR:-${HOME}/.local/state/factory}"
+DEFAULT_STATE="${HOME}/.local/state/factory"
+STATE="${ORCH_STATE_DIR:-${DEFAULT_STATE}}"
 if [[ "$COMMAND" == _supervise ]]; then
     (($# >= 2)) || usage
     STATE="$2"
@@ -138,7 +141,6 @@ use_state() {
     LOG="${STATE}/qa-worker.log"
     STOPPED="${STATE}/qa-worker.stopped"
     SERVICE_LOCK="${STATE}/qa-worker-service.lock"
-    SERVICE_LOG="${STATE}/qa-worker-service.log"
     CHILD_PIDFILE="${STATE}/qa-worker-child.pid"
 }
 
@@ -396,7 +398,7 @@ crontab_without_marker() {
     fi
     rm -f "$errors"
     [[ -n "$current" ]] || return 0
-    grep -vF -- "$MARKER" <<<"$current" || true
+    grep -v -- " ${MARKER}\$" <<<"$current" || true
 }
 
 have_crontab() {
@@ -404,11 +406,13 @@ have_crontab() {
 }
 
 install_autostart() {
-    local kept="" job="${SELF} ensure >>${SERVICE_LOG} 2>&1 ${MARKER}"
+    local kept="" log="${DEFAULT_STATE}/qa-worker-service.log"
+    local job="${SELF} ensure >>${log} 2>&1 ${MARKER}"
     if have_crontab; then
         plain_path "$SELF"
-        plain_path "$SERVICE_LOG"
+        plain_path "$log"
         kept="$(crontab_without_marker)" || exit 1
+        mkdir -p "$DEFAULT_STATE"
     fi
     mkdir -p "$CONFIG"
     : >"$AUTOSTART"
@@ -449,7 +453,7 @@ case "$COMMAND" in
     restart) factory_host_pidns_or_refuse restart && refuse_if_retired restart && use_state create && service_lock && refuse_if_retired restart && restart ;;
     ensure) factory_host_pidns_or_refuse ensure && refuse_if_retired ensure && use_state create && service_lock && refuse_if_retired ensure && ensure ;;
     status) use_state && status ;;
-    install-autostart) use_state create && install_autostart ;;
-    remove-autostart) use_state && remove_autostart ;;
+    install-autostart) install_autostart ;;
+    remove-autostart) remove_autostart ;;
     *) usage ;;
 esac
