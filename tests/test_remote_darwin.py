@@ -618,9 +618,10 @@ def test_a_remote_job_gets_a_private_temp_dir_beside_its_folder(tmp_path: Path) 
         env={"PATH": mac.path(os.environ["PATH"]), "TMPDIR": "/tmp"}, start_new_session=True,
     )
     assert result.returncode == 0, result.stderr
-    temp = t.job_dir + remote.JOB_TMP
+    temp = f"{t.job_dir}{remote.JOB_TMP}/{TAG}"
     assert json.loads(report.read_text(encoding="utf-8")) == dict.fromkeys(("TMPDIR", "TMP", "TEMP"), temp)
     assert os.stat(temp).st_mode & 0o777 == 0o700
+    assert os.stat(os.path.dirname(temp)).st_mode & 0o777 == 0o700
     assert not any(tmp_path.rglob("pwn*"))
 
 

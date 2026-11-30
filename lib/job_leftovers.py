@@ -7,15 +7,14 @@ regular file that HEAD does not track, every `.orch-worker*` record, and the
 same one level down in a subfolder that is a checkout (the local layout's
 `repo/`). `venv/` and `interrogate-*` trees are scratch and never kept, even
 when they hold their own `.git`. Other trees, symlinks and the checkout itself
-are not kept. Before a finish saves the folder's work, `strip_artifacts`
-deletes every HEAVY_TREES directory (dependencies, build output, caches) in it
-that holds no file git tracks. The record goes to `kept.json.tmp`
-before the folder is deleted and is renamed to `kept.json` last, so a
-`kept.json` means the archive is whole. Retiring with the siblings also deletes
-the job's temp dir `jobs/<id>.tmp`. A crash after the `.gone` rename leaves
-`jobs/<id>.gone` or a `kept.json.tmp` behind for the next pass to finish.
-`prune_kept` keeps a bot's KEPT_KEEP newest whole archives, none older than
-KEPT_MAX_AGE_SECONDS, and never touches another bot's.
+are not kept, and a worktree's saved patch leaves out the files git does not
+track under its dependency, build and cache trees (worktrees.ARTIFACT_TREES).
+The record goes to `kept.json.tmp` before the folder is deleted and is renamed
+to `kept.json` last, so a `kept.json` means the archive is whole. Retiring with
+the siblings also deletes the job's temp dir `jobs/<id>.tmp`. A crash after the
+`.gone` rename leaves `jobs/<id>.gone` or a `kept.json.tmp` behind for the next
+pass to finish. `prune_kept` deletes every whole archive older than
+KEPT_MAX_AGE_SECONDS and all but the KEPT_KEEP newest of each bot's.
 """
 
 from __future__ import annotations
@@ -38,8 +37,6 @@ WORKER_RECORD = ".orch-worker"
 ARCHIVED_SIBLINGS = (".run", ".brief.md", ".launched")
 DELETED_SIBLINGS = (".claimed",)
 SCRATCH_TREES = ("venv", "interrogate-*")
-HEAVY_TREES = ("node_modules", ".next", ".nuxt", "dist", "build", ".turbo", ".supabase", ".venv",
-               "__pycache__", ".pytest_cache")
 KEPT_KEEP = 15
 KEPT_MAX_AGE_SECONDS = 24 * 3600.0
 
@@ -92,27 +89,6 @@ def _free(path: Path) -> Path:
         n += 1
         candidate = path.with_name(f"{path.name}.{n}")
     return candidate
-
-
-def _tracks_files(folder: Path) -> bool:
-    try:
-        listed = subprocess.run(["git", "-C", str(folder), "ls-files", "-z"],
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
-                                check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return listed.returncode == 0 and bool(listed.stdout)
-
-
-def strip_artifacts(folder: Path) -> None:
-    for base, directories, _ in os.walk(folder):
-        for name in list(directories):
-            path = Path(base, name)
-            if name == ".git" or path.is_symlink():
-                directories.remove(name)
-            elif name in HEAVY_TREES and not _tracks_files(path):
-                directories.remove(name)
-                scratch.remove(path)
 
 
 def save_work(root: Path, job_id: str, folder: Path) -> None:
@@ -184,7 +160,8 @@ def _archived_at(entry: Path) -> float:
 
 
 def prune_kept(root: Path, *, now: float, owned: frozenset[str] | None = None,
-               keep: int = KEPT_KEEP, max_age: float = KEPT_MAX_AGE_SECONDS) -> int:
+               bots: tuple[frozenset[str], ...] = (), keep: int = KEPT_KEEP,
+               max_age: float = KEPT_MAX_AGE_SECONDS) -> int:
     kept_root = root / KEPT_ROOT
     if not kept_root.is_dir():
         return 0
@@ -193,5 +170,7 @@ def prune_kept(root: Path, *, now: float, owned: frozenset[str] | None = None,
          if (owned is None or entry.name in owned) and not entry.is_symlink()
          and (entry / KEPT_JSON).is_file() and not os.path.lexists(entry / PENDING)),
         reverse=True)
-    doomed = [entry for n, (at, entry) in enumerate(entries) if n >= keep or at < now - max_age]
-    return sum(scratch.remove(entry) is None for entry in doomed)
+    doomed = {entry for at, entry in entries if at < now - max_age}
+    for ids in bots:
+        doomed.update([entry for _, entry in entries if entry.name in ids][keep:])
+    return sum(scratch.remove(entry) is None for entry in sorted(doomed))

@@ -190,6 +190,8 @@ MIRROR_LOCK_SECONDS = 300
 PID_FILE = ".orch-worker.pid"
 # #2297: a job's TMPDIR sits beside its folder, not in it, because with
 # --worktree the folder is the checkout and `git add -A` would take it in.
+# Each start gets `<job_dir>.tmp/<tag>`, so one start's exit never deletes
+# the next start's.
 JOB_TMP = ".tmp"
 TEMP_VARIABLES = ("TMPDIR", "TMP", "TEMP")
 # #94: every command orch runs for a job on a device (the preflight, the
@@ -694,11 +696,11 @@ def start_script(
     With report_env, the start first prints the WORKER_ENV_MARK line, or
     writes it to env_file (mode 600) when one is given. Each name in unset
     is dropped after the profile, as TOKEN_VARIABLES are; one the profile
-    cannot drop refuses the start. TMPDIR, TMP and TEMP name the job's own
-    mode 700 `<job_dir>.tmp`, made before the harness runs, whatever env
-    says. On Linux (#1222) the start pins itself to cpu_cap CPUs before it
-    execs, so the harness and its descendants inherit the pin; where it
-    cannot, one line on stderr says so.
+    cannot drop refuses the start. TMPDIR, TMP and TEMP name this start's
+    own mode 700 temp_dir, made before the harness runs, whatever env says.
+    On Linux (#1222) the start pins itself to cpu_cap CPUs before it execs,
+    so the harness and its descendants inherit the pin; where it cannot, one
+    line on stderr says so.
     """
     tag = target.require_tag()
     if not command:
@@ -715,7 +717,7 @@ def start_script(
     dropped = (*TOKEN_VARIABLES, *unset)
     assignments = [f"{name}={shlex.quote(value)}" for name, value in sorted(env.items())]
     assignments += ['ORCH_JOB_WORKDIR="$d"', f"{TAG_ENV}={tag}"]
-    assignments += [f'{name}="$d{JOB_TMP}"' for name in TEMP_VARIABLES]
+    assignments += [f'{name}="$d{JOB_TMP}/{tag}"' for name in TEMP_VARIABLES]
     count = len(assignments)
     argv = " ".join(shlex.quote(part) for part in command)
     # #94: the harness runs under the bot's login shell, so its own PATH (gh,
@@ -738,7 +740,7 @@ def start_script(
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
         + shared_cache_sh()
-        + f'mkdir -m 700 -p -- "$TMPDIR" || exit {START_REFUSED}; '
+        + f'mkdir -m 700 -p -- "${{TMPDIR%/*}}" "$TMPDIR" || exit {START_REFUSED}; '
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")
         + 'command -v "$1" >/dev/null 2>&1 '
@@ -794,6 +796,16 @@ def start_script(
         f'exec "$@" {login}'
     )
     return f"exec env {TAG_ENV}={tag} sh -c {shlex.quote(inner)}"
+
+
+def temp_dir(target: RemoteTarget) -> str:
+    """The start's TMPDIR on the device."""
+    return f"{target.job_dir}{JOB_TMP}/{target.require_tag()}"
+
+
+def drop_temp_script(target: RemoteTarget) -> str:
+    """Delete the start's temp_dir, then the job's `.tmp` once no other start's is in it."""
+    return f"p={shlex.quote(temp_dir(target))}; {_DROP_TEMP}"
 
 
 def check_script(target: RemoteTarget) -> str:
@@ -1036,10 +1048,16 @@ _DEADLINE = (
     'while live; do sh -c "$5"; sleep 1; done'
 )
 
+# #2297: $p a start's temp_dir.
+_DROP_TEMP = (
+    'chmod -R u+rwx -- "$p" 2>/dev/null; rm -rf -- "$p"; rmdir -- "${p%/*}" 2>/dev/null || :; '
+)
+
 # #1210: the wrapper's last step. $1 the run's directory, $2 the start's
 # status, $3 and $4 the kill and check scripts, $5 the launch call's pid.
 # The launch call carries the tag, so the kill would end it: it waits for
 # that call first. TERM and INT stay ignored across the wrapper's exec.
+# Once nothing of the run is left it deletes the start's temp_dir.
 _FINISH = (
     'T=$1; r=$2; K=$3; C=$4; L=$5; k=0; '
     'while [ -n "$L" ] && kill -0 "$L" 2>/dev/null && [ "$k" -lt 100 ]; do '
@@ -1047,7 +1065,8 @@ _FINISH = (
     'while :; do sh -c "$K" > /dev/null 2>&1; sh -c "$C" > /dev/null 2>&1; '
     f'[ $? -ne 0 ] && [ "$k" -lt {WRAPPER_KILL_ROUNDS} ] || break; '
     "k=$((k + 1)); sleep 1; done; "
-    f"awk {shlex.quote(HANDOFF_AWK)} "
+    'p=${T%/*}; p=${p%.run}' + JOB_TMP + '/${T##*/}; ' + _DROP_TEMP
+    + f"awk {shlex.quote(HANDOFF_AWK)} "
     '"$T/log" > "$T/handoff.tmp" 2>/dev/null; mv -f -- "$T/handoff.tmp" "$T/handoff"; '
     'printf "%s\\n" "$r" > "$T/exit.tmp" && mv -f -- "$T/exit.tmp" "$T/exit"'
 )
