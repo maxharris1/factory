@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Machine</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.in{box-sizing:border-box;padding:5px 8px;border:1px solid #414868;background:#0e0e14;color:#c0caf5;font:12px/1.4 'JetBrains Mono',ui-monospace,monospace}
+.fix{flex:1 1 220px;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:10px 12px;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);font-size:13px;line-height:1.5;color:#a9b1d6}
+.kv{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:8px 0;border-top:1px solid #24283b;font-size:13px;color:#a9b1d6}
+.k{flex:0 0 118px;font:12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="machine" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Machine</h1>
+<nav aria-label="Machine sections" style="display: flex; flex-wrap: wrap"><a class="btn" href="Machine.dc.html" style="border-color: #9ece6a; color: #9ece6a">Health and devices</a><a class="btn" href="Settings.dc.html" style="margin-left: -1px">Accounts</a><a class="btn" href="Settings.dc.html#routing" style="margin-left: -1px">Routing</a><a class="btn" href="Settings.dc.html#rules" style="margin-left: -1px">Rules</a></nav>
+<span style="font-size: 13px; color: #a9b1d6">What is wrong, and a way to fix it from here.</span>
+<span class="m" style="margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 12px; color: #8b93b8">signed in as maxharris1<button type="button" class="btn">Sign out</button></span>
+</div>
+
+<section class="pan" style="box-shadow: 0 0 0 1px rgba(247,118,142,.5)">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #f7768e"></span>Needs fixing</span><span class="sub">3 things · worst first</span></h2>
+
+<div style="display: flex; flex-direction: column; gap: 10px; padding: 12px 0 16px; border-top: 1px solid #24283b">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px"><span aria-hidden="true" style="width: 12px; height: 12px; background: repeating-conic-gradient(#f7768e 0 25%, #5a2c3a 0 50%) 0 0 / 6px 6px"></span><b style="font-size: 17px">box cannot be reached</b><span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.4); background: rgba(247,118,142,.09)">4 components down</span><span class="m" style="font-size: 12px; color: #a9b1d6">2 slots out of the pool</span></div>
+<p style="margin: 0; max-width: 900px; font-size: 14px; color: #a9b1d6">The host cannot reach the device, so everything on it reads as down: the claude, codex and cursor waiters and the device probe. Self-heal runs on box itself, so from here there is no telling whether it is working.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<div class="fix"><span style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><b class="m" style="font-size: 13px; color: #c0caf5">Tried every 60 s</b><dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></span>Last try 40s ago, next in 20s. [what the device answered, word for word]</div>
+<div class="fix"><button type="button" class="btn" style="border-color: #ff9e64; color: #ff9e64">Take box out of the pool</button>Disables it. The factory stops placing work there and stops counting its components as down.</div>
+<div class="fix"><span style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><button type="button" class="btn">Hand it to the driver</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></span>Sends this fault and its log lines to the operator session to work through.</div>
+<div class="fix"><button type="button" class="btn" disabled="{{ true }}" style="color: #8b93b8; cursor: not-allowed">Restart its waiters</button>Not possible while box is out of reach. While the probe keeps failing, box is off, asleep or off the tailnet, and that needs someone at the machine.</div>
+</div>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 20px; padding: 12px 0; border-top: 1px solid #24283b">
+<div style="flex: 2 1 420px; min-width: 0"><div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px"><span aria-hidden="true" style="width: 10px; height: 10px; background: #ff9e64"></span><b style="font-size: 15px">12 components run old code</b></div><p style="margin: 4px 0 0; font-size: 14px; color: #a9b1d6">They run 6450e95 and the code is at 63a5ee2. Self-heal updates each one on its next pass, every 2 minutes, with at most 3 restarts in 30 minutes for a component.</p></div>
+<div class="fix"><span style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><b class="m" style="font-size: 13px; color: #c0caf5">Why not yet</b><dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></span>[for each one: finishing a claim first · in backoff until a time · held stopped by you · owned by another account]</div>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 20px; padding: 12px 0 0; border-top: 1px solid #24283b">
+<div style="flex: 2 1 420px; min-width: 0"><div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px"><span aria-hidden="true" style="width: 10px; height: 10px; background: #ff9e64"></span><b style="font-size: 15px">The CI runner pool cannot be read</b></div><p style="margin: 4px 0 0; font-size: 14px; color: #a9b1d6">The poller gets GitHubAdapterError when it reads the runners for maxharris1/factory. <a href="Floor.dc.html" style="color: #ff9e64">11 Aut0 PRs are waiting on a runner →</a></p></div>
+<div class="fix"><span style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><b class="m" style="font-size: 13px; color: #c0caf5">Read on every poll</b><dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></span>Last tried 2m ago. [the full error, word for word]</div>
+</div>
+</section>
+
+<p style="margin: 0; padding: 10px 14px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07); font-size: 13px; color: #a9b1d6"><b style="color: #c0caf5">How a fix gets there.</b> A button sends a request to the dashboard on pc. pc carries it out on the device over the tailnet, the path Disable, Drain and account sign-in already use, and the row shows queued, then the result. So it works from a phone. A settings change or a restart applies within about 2 minutes; a sign-in starts within seconds. It cannot work when pc is down or the device is out of reach.</p>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Devices</span><span class="sub">3 devices · 24 slots · 18 components · health and levers together</span></h2>
+<div style="display: flex; flex-wrap: wrap; gap: 12px">
+<sc-for list="{{ devices }}" as="d" hint-placeholder-count="3">
+<div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px; background: #1a1b26; box-shadow: 0 0 0 1px {{ d.line }}">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px"><b class="m" style="font-size: 18px">{{ d.label }}</b><span class="chip" style="color: #8b93b8; border-color: rgba(139,147,184,.4); background: rgba(139,147,184,.09)">{{ d.role }}</span><span class="chip" style="color: {{ d.ink }}; border-color: {{ d.ink }}; background: #1a1b26">{{ d.reach }}</span><span class="m" style="margin-left: auto; font-size: 12px; color: #a9b1d6">{{ d.held }}</span></div>
+<div style="display: flex; flex-wrap: wrap; gap: 4px 6px">
+<sc-for list="{{ d.comps }}" as="c" hint-placeholder-count="4"><span class="m" style="display: inline-flex; align-items: center; gap: 6px; padding: 1px 7px; box-shadow: 0 0 0 1px rgba(255,255,255,.1); font-size: 12px; color: {{ c.ink }}"><span aria-hidden="true" style="width: 7px; height: 7px; background: {{ c.sq }}"></span>{{ c.label }}</span></sc-for>
+</div>
+<span class="m" style="font-size: 12px; color: #8b93b8">{{ d.note }}</span>
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 10px; border-top: 1px solid #24283b; font-size: 12px; color: #a9b1d6">
+<label style="display: flex; align-items: center; gap: 6px">slots<input class="in" type="number" defaultValue="{{ d.max }}" style="width: 56px"></label><button type="button" class="btn">Apply</button><button type="button" class="btn">Drain</button><button type="button" class="btn" style="border-color: #ff9e64; color: #ff9e64">Disable</button>
+</div>
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: #a9b1d6">
+<label style="display: flex; align-items: center; gap: 6px">restart<select class="in"><option>a component…</option><option>all waiters</option><option>everything here</option></select></label><button type="button" class="btn">Restart</button><button type="button" class="btn">Update code</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import>
+</div>
+</div>
+</sc-for>
+</div>
+</section>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+<section class="pan" style="flex: 2 1 480px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #ff9e64"></span>Plumbing</span><span class="sub">how tickets get in and out</span></h2>
+<div class="kv" style="border-top: 0"><span class="k">poll</span><span class="chip" style="color: #9ece6a; border-color: rgba(158,206,106,.4); background: rgba(158,206,106,.09)">ok</span><span style="flex: 1 1 200px">last cycle 39s ago · cycles took 163 to 247 s tonight</span></div>
+<div class="kv"><span class="k">poll errors</span><span style="flex: 1 1 200px"><b class="m" style="color: #9ece6a">0</b> in the last hour · <b class="m" style="color: #c0caf5">11</b> in 24 h · latest: PollCycleError 6h 22m ago</span></div>
+<div class="kv"><span class="k">Linear budget</span><span class="chip" style="color: #ff9e64; border-color: rgba(255,158,100,.4); background: rgba(255,158,100,.09)">deferring</span><span style="flex: 1 1 200px"><b class="m" style="color: #ff9e64">11</b> deferrals in the last hour · 0 limit hits · 1,250 req/h, 1,500,000 complexity/h</span></div>
+<div class="kv"><span class="k">Linear webhook</span><span class="chip" style="color: #8b93b8; border-color: rgba(139,147,184,.4); background: rgba(139,147,184,.09)">quiet</span><span style="flex: 1 1 200px">last received 1d 14h ago (Attachment.update) · nothing missed by the last reconcile</span></div>
+<div class="kv"><span class="k">feeder</span><span class="chip" style="color: #9ece6a; border-color: rgba(158,206,106,.4); background: rgba(158,206,106,.09)">ok</span><span style="flex: 1 1 200px">110 fed · 197 labelled ready · dirty queue 0</span></div>
+<div class="kv"><span class="k">dashboard</span><span class="chip" style="color: #9ece6a; border-color: rgba(158,206,106,.4); background: rgba(158,206,106,.09)">ok</span><span style="flex: 1 1 200px">dashboard and dashboard-push are up · the log was written 0s before this snapshot</span></div>
+</section>
+
+<section class="pan" style="flex: 3 1 560px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>poller.log</span><span class="sub">newest first, redacted · errors and warnings only</span></h2>
+<div class="m" style="padding: 10px 12px; background: #0e0e14; box-shadow: 0 0 0 1px rgba(255,255,255,.07); font-size: 12px; line-height: 1.6; color: #a9b1d6; overflow-wrap: anywhere">
+<div style="color: #ff9e64">ci board: maxharris1/factory runners unavailable: GitHubAdapterError</div>
+<div style="color: #ff9e64">ci board: aut0-code/aut0 run 45756814271 jobs unavailable: GitHubAdapterError</div>
+<div>job eb385139 maxharris1/factory#2101 review: requeued-lagging: pc codex-bot at 48d4ddc5e1fb, box at 6450e9518d50; requeued, no round or attempt charged</div>
+<div>memory read mac: /proc/meminfo and /proc/pressure/memory missing</div>
+<div style="color: #f7768e">memory read box: ConnectionError: exited 124: orch-checkout: timed out after 10 seconds</div>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px"><button type="button" class="btn">Show all 50 lines</button></div>
+</section>
+</div>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1540}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var OK = '#9ece6a', BAD = '#f7768e';
+    var comps = function (names, up) {
+      return names.map(function (n) { return { label: n, sq: up ? OK : BAD, ink: up ? '#c0caf5' : BAD }; });
+    };
+    var devices = [
+      { label: 'pc', role: 'local · orch host', reach: 'reachable', ink: OK, line: 'rgba(255,255,255,0.07)', held: '2 of 14 slots held', max: '14',
+        comps: comps(['poller', 'waiter claude', 'waiter codex', 'waiter cursor', 'waiter gemini', 'linear-listener', 'tunnel', 'dashboard', 'dashboard-push', 'device-probe', 'signin-broker'], true),
+        note: '11 of 11 up · no changes yet' },
+      { label: 'mac', role: 'remote', reach: 'reachable', ink: OK, line: 'rgba(255,255,255,0.07)', held: '2 of 8 slots held', max: '8',
+        comps: comps(['waiter claude', 'waiter codex', 'device-probe'], true),
+        note: '3 of 3 up · last change refused: slot_max 4 → 6 · Nov 26 · slot_max is set in machines.local.yml' },
+      { label: 'box', role: 'remote', reach: 'out of reach', ink: BAD, line: 'rgba(247,118,142,0.5)', held: '0 of 2 slots held', max: '2',
+        comps: comps(['waiter claude', 'waiter codex', 'waiter cursor', 'device-probe'], false),
+        note: '0 of 4 up · last change refused: slot_max 2 → 2 · Nov 26 · slot_max is set in machines.local.yml' }
+    ];
+    return { devices: devices };
+  }
+}
+</script>
+</body>
+</html>

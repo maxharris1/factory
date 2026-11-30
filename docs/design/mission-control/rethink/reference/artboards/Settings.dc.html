@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Machine: accounts, routing and rules</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;padding:5px 10px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.in{box-sizing:border-box;padding:5px 8px;border:1px solid #414868;background:#0e0e14;color:#c0caf5;font:12px/1.4 'JetBrains Mono',ui-monospace,monospace}
+.r{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:10px 0;border-top:1px solid #24283b;font:12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.dv{display:inline-flex;align-items:center;gap:6px;margin-right:12px}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="machine" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Machine</h1>
+<nav aria-label="Machine sections" style="display: flex; flex-wrap: wrap"><a class="btn" href="Machine.dc.html">Health and devices</a><a class="btn" href="#accounts" style="margin-left: -1px; border-color: #9ece6a; color: #9ece6a; position: relative">Accounts</a><a class="btn" href="#routing" style="margin-left: -1px">Routing</a><a class="btn" href="#rules" style="margin-left: -1px">Rules</a></nav>
+<span class="m" style="margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 12px; color: #8b93b8">signed in as maxharris1<button type="button" class="btn">Sign out</button></span>
+</div>
+
+<section class="pan" id="accounts">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Accounts</span><span class="sub">5 subscriptions · each one belongs on every device that runs its harness</span></h2>
+<sc-for list="{{ accounts }}" as="a" hint-placeholder-count="5">
+<div class="r">
+<span style="flex: 0 0 190px; display: flex; align-items: center; gap: 8px"><span class="chip" style="color: {{ a.tint }}; border-color: {{ a.line }}; background: {{ a.wash }}">{{ a.bot }}</span><b style="font-size: 13px; color: #c0caf5">{{ a.label }}</b></span>
+<span style="flex: 0 0 140px; display: flex; align-items: center; gap: 8px"><span aria-hidden="true" style="display: block; width: 80px; height: 8px"><dc-import name="PixelStrip" effect="meter" tint="{{ a.ink }}" used="{{ a.cells }}" slots="20" still="{{ true }}" strip-height="8" cell="2" hint-size="80px,8px"></dc-import></span><b style="color: {{ a.ink }}">{{ a.left }}</b></span>
+<span style="flex: 1 1 200px; min-width: 0">{{ a.windows }}</span>
+<span style="flex: 0 1 250px; min-width: 0"><sc-for list="{{ a.devs }}" as="v" hint-placeholder-count="3"><span class="dv" style="color: {{ v.ink }}"><span aria-hidden="true" style="width: 8px; height: 8px; background: {{ v.sq }}"></span>{{ v.label }}</span></sc-for></span>
+<sc-if value="{{ a.editable }}" hint-placeholder-val="{{ true }}">
+<span style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px"><button type="button" class="btn" style="border-color: {{ a.signLine }}; color: {{ a.signInk }}">{{ a.sign }}</button><button type="button" class="btn">Check sign-in</button><button type="button" class="btn">Pause</button><label style="display: flex; align-items: center; gap: 6px">max jobs<input class="in" type="number" placeholder="none" style="width: 58px"></label><button type="button" class="btn" aria-label="More: sign out everywhere, remove">···</button></span>
+</sc-if>
+<sc-if value="{{ a.locked }}" hint-placeholder-val="{{ false }}"><span class="chip" style="color: #8b93b8; border-color: rgba(139,147,184,.4); background: rgba(139,147,184,.09)">read-only: a device&#39;s own login</span></sc-if>
+</div>
+</sc-for>
+
+<div style="display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; padding-top: 14px; border-top: 1px solid #24283b">
+<div style="flex: 3 1 440px; min-width: 0; padding: 12px 14px; background: #1a1b26; box-shadow: inset 0 0 0 1px #7dcfff">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px"><b style="font-size: 15px">Sign in everywhere: claude-max-2</b><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></div>
+<div class="m" style="margin-top: 8px; font-size: 12px; line-height: 1.9; color: #a9b1d6">
+<div><span class="dv" style="color: #9ece6a"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>pc</span>signed in · checked 7m 34s ago</div>
+<div><span class="dv" style="color: #9ece6a"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>mac</span>signed in · checked 43s ago</div>
+<div><span class="dv" style="color: #f7768e"><span aria-hidden="true" style="width: 8px; height: 8px; background: #f7768e"></span>box</span>out of reach · it joins the list when box answers again</div>
+</div>
+<p style="margin: 8px 0 0; font-size: 13px; color: #a9b1d6">One press works through every device that is missing a sign-in, one after another. For each, this card shows the provider&#39;s link; you sign in to this account&#39;s own subscription and paste the code back (Claude) or enter the code shown (Codex). The factory checks the result before it moves to the next device.</p>
+</div>
+<div style="flex: 2 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07)">
+<b style="font-size: 15px">Add an account</b>
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: #a9b1d6"><label style="display: flex; align-items: center; gap: 6px">id<input class="in" type="text" placeholder="account id" style="width: 130px"></label><label style="display: flex; align-items: center; gap: 6px">harness<select class="in"><option>claude</option><option>codex</option></select></label><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Add and sign in everywhere</button></div>
+<p style="margin: 0; font-size: 13px; color: #a9b1d6">No device boxes to tick. A new account goes on every device that runs its harness, and the sign-in walk starts straight away.</p>
+<p style="margin: 0; font-size: 13px; color: #8b93b8">Check sign-in is today&#39;s Run doctor: it asks the harness on each device whether the account is signed in and on which plan. It changes nothing.</p>
+</div>
+</div>
+</section>
+
+<section class="pan" id="routing">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Routing: which model does which job</span><span class="sub" style="display: flex; align-items: center; gap: 10px">medium budget · effort up to high<dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<div style="flex: 1 1 360px; max-width: 460px; min-width: 0; display: flex; flex-direction: column">
+<sc-for list="{{ roles }}" as="o" hint-placeholder-count="6">
+<button type="button" onClick="{{ o.pick }}" style="display: flex; flex-direction: column; gap: 5px; padding: 9px 12px 10px; border: 0; border-top: 1px solid #24283b; background: {{ o.bg }}; box-shadow: {{ o.ring }}; color: #c0caf5; text-align: left; font: inherit; cursor: pointer">
+<span style="display: flex; align-items: baseline; gap: 10px"><b class="m" style="flex: 0 0 96px; font-size: 13px">{{ o.role }}</b><span class="m" style="font-size: 12px; color: #a9b1d6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ o.text }}</span></span>
+<span aria-hidden="true" style="display: flex; height: 6px; background: #414868"><sc-for list="{{ o.segs }}" as="g" hint-placeholder-count="2"><span style="width: {{ g.w }}; background: {{ g.c }}"></span></sc-for></span>
+</button>
+</sc-for>
+</div>
+
+<div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 16px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07)">
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px"><b class="m" style="font-size: 18px">{{ cur.role }}</b><span style="font-size: 14px; color: #a9b1d6">{{ cur.lead }}</span></div>
+<div aria-hidden="true" class="m" style="display: flex; height: 30px; background: #414868; font-size: 12px; font-weight: 600; line-height: 30px; color: #0c0e10"><sc-for list="{{ cur.segs }}" as="g" hint-placeholder-count="2"><span style="width: {{ g.w }}; background: {{ g.c }}; box-shadow: inset -2px 0 0 #1a1b26; padding-left: 8px; box-sizing: border-box; white-space: nowrap; overflow: hidden">{{ g.label }}</span></sc-for></div>
+<div>
+<sc-for list="{{ cur.rows }}" as="w" hint-placeholder-count="3">
+<div class="r">
+<span class="chip" style="flex: none; color: {{ w.tint }}; border-color: {{ w.line }}; background: {{ w.wash }}">{{ w.bot }}</span>
+<span class="in" style="flex: 1 1 170px; min-width: 0; color: #c0caf5">{{ w.model }} ▾</span>
+<span class="in" style="flex: 0 0 84px">{{ w.effort }} ▾</span>
+<sc-if value="{{ w.hasLean }}" hint-placeholder-val="{{ true }}"><span class="in" style="flex: 0 0 128px; white-space: nowrap">{{ w.lean }} ▾</span></sc-if>
+<span style="display: flex; align-items: center; gap: 6px"><button type="button" class="btn" onClick="{{ w.less }}" aria-label="{{ w.lessAria }}">{{ w.lessLabel }}</button><b style="flex: 0 0 44px; text-align: center; font-size: 14px; color: {{ w.ink }}">{{ w.share }}</b><button type="button" class="btn" onClick="{{ w.more }}" aria-label="{{ w.moreAria }}">{{ w.moreLabel }}</button></span>
+<span style="flex: 1 1 150px; min-width: 0; color: #8b93b8">{{ w.note }}</span>
+</div>
+</sc-for>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px"><button type="button" class="btn">+ Add a harness</button><label class="m" style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #a9b1d6">a harness drops out below<input class="in" type="number" defaultValue="15" style="width: 54px">% headroom</label></div>
+<p style="margin: 0; font-size: 13px; color: #a9b1d6">{{ cur.rule }}</p>
+<p style="margin: 0; font-size: 13px; color: #8b93b8">One model for each harness on a role. Saved changes apply within about 2 minutes, to tickets routed after that.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 12px; border-top: 1px solid #24283b">
+<label class="m" style="flex: 1 1 260px; display: flex; align-items: center; gap: 8px; font-size: 12px; color: #a9b1d6">name this mix<input class="in" type="text" placeholder="for example: gemini on a quarter of builds" style="flex: 1 1 auto; min-width: 0"></label>
+<button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Save</button><button type="button" class="btn">Discard</button><button type="button" class="btn">Reset to defaults</button>
+</div>
+<p style="margin: 0; font-size: 13px; color: #a9b1d6">From the moment you save, the <a href="Report.dc.html" style="color: #7dcfff">Report</a> compares these models on build and review: first-review approvals, rounds, cycle time and cost for each, within each risk band.</p>
+</div>
+</div>
+</section>
+
+<section class="pan" id="rules">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Rules and limits</span><span class="sub">read-only · set in code and in each project&#39;s factory.md</span></h2>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0 24px">
+<div class="r" style="align-items: baseline"><b style="flex: 0 0 90px; color: #c0caf5">stuck</b><span style="flex: 1 1 200px; font: 13px/1.5 'Geist', sans-serif">a job dies twice, or CI is red three times</span></div>
+<div class="r" style="align-items: baseline"><b style="flex: 0 0 90px; color: #c0caf5">plan-check</b><span style="flex: 1 1 200px; font: 13px/1.5 'Geist', sans-serif">sends work back when an acceptance criterion is unmapped; a second gap is stuck</span></div>
+<div class="r" style="align-items: baseline"><b style="flex: 0 0 90px; color: #c0caf5">rounds</b><span style="flex: 1 1 200px; font: 13px/1.5 'Geist', sans-serif">a REVISE under the cap goes to a fix; at the cap it is capped, unless Max okays one more</span></div>
+<div class="r" style="align-items: baseline"><b style="flex: 0 0 90px; color: #c0caf5">ship</b><span style="flex: 1 1 200px; font: 13px/1.5 'Geist', sans-serif">merge, handoff, or after an approver, when QA covers the head</span></div>
+<div class="r" style="align-items: baseline"><b style="flex: 0 0 90px; color: #c0caf5">approver</b><span style="flex: 1 1 200px; font: 13px/1.5 'Geist', sans-serif">a third decline from an external approver is stuck</span></div>
+<div class="r" style="align-items: baseline"><b style="flex: 0 0 90px; color: #c0caf5">self-heal</b><span style="flex: 1 1 200px; font: 13px/1.5 'Geist', sans-serif">every 2 minutes; at most 3 restarts of a component in 30 minutes; never overrides an operator&#39;s stop</span></div>
+</div>
+</section>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1580}}'>
+class Component extends DCLogic {
+  mixDefaults() {
+    var row = function (bot, model, effort, share, lean) { return { bot: bot, model: model, effort: effort, share: share, lean: lean || 'any ticket' }; };
+    return {
+      build: [row('claude', 'claude-opus-5-5', 'medium', 75), row('gemini', 'gemini-4-neon', 'high', 25, 'easy tickets'), row('codex', 'gpt-6.2-astra', 'high', 0), row('cursor', 'claude-opus-4-6', 'high', 0)],
+      review: [row('codex', 'gpt-6.2-sol', 'high', 75), row('gemini', 'gemini-4-neon', 'high', 25), row('claude', 'claude-opus-5-5', 'medium', 0), row('cursor', 'gpt-5.4', 'high', 0)],
+      plan: [row('claude', 'claude-opus-5-5', 'high', 0), row('codex', 'gpt-6.2-astra', 'high', 0), row('gemini', 'gemini-4-neon', 'high', 0)],
+      orchestrate: [row('claude', 'claude-opus-5-5', 'medium', 0), row('gemini', 'gemini-4-neon', 'high', 0), row('codex', 'gpt-6.2-astra', 'high', 0)],
+      qa: [row('claude', 'claude-opus-5-5', 'medium', 0), row('codex', 'gpt-6.2-astra', 'high', 0), row('gemini', 'gemini-4-neon', 'medium', 0)]
+    };
+  }
+
+  isDrawn(role) { return role === 'build' || role === 'review'; }
+
+  reorder(role, index, by) {
+    var mix = (this.state || {}).mix || this.mixDefaults();
+    var to = index + by;
+    if (to < 0 || to >= mix[role].length) return;
+    var rows = mix[role].slice();
+    var held = rows[index];
+    rows[index] = rows[to];
+    rows[to] = held;
+    var next = {};
+    for (var k in mix) next[k] = mix[k];
+    next[role] = rows;
+    this.setState({ mix: next });
+  }
+
+  bump(role, index, by) {
+    var mix = (this.state || {}).mix || this.mixDefaults();
+    var rows = mix[role].map(function (r) { return { bot: r.bot, model: r.model, effort: r.effort, share: r.share, lean: r.lean }; });
+    var other = -1;
+    rows.forEach(function (r, i) { if (i !== index && (other < 0 || r.share > rows[other].share)) other = i; });
+    if (other < 0) return;
+    if (by > 0 && rows[other].share < by) return;
+    if (by < 0 && rows[index].share < -by) return;
+    rows[index].share += by;
+    rows[other].share -= by;
+    var next = {};
+    for (var k in mix) next[k] = mix[k];
+    next[role] = rows;
+    this.setState({ mix: next });
+  }
+
+  renderVals() {
+    var self = this;
+    var st = this.state || {};
+    var mix = st.mix || this.mixDefaults();
+    var role = st.role || 'build';
+    var RGB = { claude: '224,175,104', codex: '122,162,247', cursor: '187,154,247', gemini: '169,177,214' };
+    var HEX = { claude: '#e0af68', codex: '#7aa2f7', cursor: '#bb9af7', gemini: '#a9b1d6' };
+    var segs = function (rows) {
+      return rows.filter(function (r) { return r.share > 0; }).map(function (r) {
+        return { w: r.share + '%', c: HEX[r.bot], label: r.share >= 20 ? r.model + ' · ' + r.share : String(r.share) };
+      });
+    };
+    var PLACE = ['1st', '2nd', '3rd', '4th', '5th'];
+    var RULES = {
+      build: 'Lean sends a harness the hard tickets, the easy ones, or any. A share of 0 is a fallback. Each ticket’s draw is fixed by its repo and number, so the same ticket always lands the same way under a given mix.',
+      review: 'A reviewer never comes from the builder’s model family, so a share here is of the reviews that harness may take. A mix that leaves a builder with no reviewer is refused.',
+      order: 'No ratio is drawn for this role today: the first harness in the list with headroom takes the job. Reorder the list to change who goes first.'
+    };
+    var roles = Object.keys(mix).map(function (name) {
+      var rows = mix[name];
+      var drawn = self.isDrawn(name);
+      var text = drawn
+        ? rows.filter(function (r) { return r.share > 0; }).map(function (r) { return r.bot + ' ' + r.share; }).join(' · ')
+        : rows.map(function (r) { return r.bot; }).join(' › ');
+      var bar = drawn ? segs(rows) : [{ w: '100%', c: HEX[rows[0].bot], label: rows[0].model + ' · first' }];
+      return { role: name, text: text, segs: bar, bg: name === role ? '#292e42' : 'transparent', ring: name === role ? 'inset 0 0 0 1px #7dcfff' : 'none', pick: function () { self.setState({ role: name }); } };
+    });
+    var drawn = this.isDrawn(role);
+    var cur = {
+      role: role,
+      lead: drawn ? 'Out of every 100 ' + role + ' jobs, this is who gets them.' : 'In this order. The first one with headroom takes every ' + role + ' job.',
+      rule: drawn ? RULES[role] : RULES.order,
+      segs: drawn ? segs(mix[role]) : [{ w: '100%', c: HEX[mix[role][0].bot], label: mix[role][0].model + ' · first' }],
+      rows: mix[role].map(function (r, i) {
+        var live = drawn ? r.share > 0 : i === 0;
+        return {
+          bot: r.bot, tint: HEX[r.bot], line: 'rgba(' + RGB[r.bot] + ',0.4)', wash: 'rgba(' + RGB[r.bot] + ',0.09)',
+          model: r.model, effort: r.effort, lean: r.lean, hasLean: role === 'build',
+          share: drawn ? r.share + '%' : PLACE[i], ink: live ? '#c0caf5' : '#8b93b8',
+          note: drawn ? (r.share > 0 ? r.share + ' of every 100 jobs' : 'fallback only') : (i === 0 ? 'takes the job' : 'only when those above have no headroom'),
+          lessLabel: drawn ? '−' : '↓', moreLabel: drawn ? '+' : '↑',
+          lessAria: drawn ? '5 fewer in 100' : 'move down', moreAria: drawn ? '5 more in 100' : 'move up',
+          less: drawn ? function () { self.bump(role, i, -5); } : function () { self.reorder(role, i, 1); },
+          more: drawn ? function () { self.bump(role, i, 5); } : function () { self.reorder(role, i, -1); }
+        };
+      })
+    };
+    var acct = function (bot, label, pct, windows, devs, locked, tone, sign) {
+      var ink = tone === 'bad' ? '#f7768e' : tone === 'none' ? '#8b93b8' : '#9ece6a';
+      return {
+        bot: bot, tint: HEX[bot], line: 'rgba(' + RGB[bot] + ',0.4)', wash: 'rgba(' + RGB[bot] + ',0.09)', label: label,
+        left: pct === null ? 'n/a' : pct + '%', cells: pct === null ? 0 : Math.round(pct / 5), ink: ink, windows: windows,
+        devs: devs.map(function (d) { return { label: d[0], sq: d[1] === 'ok' ? '#9ece6a' : '#f7768e', ink: d[1] === 'ok' ? '#a9b1d6' : '#f7768e' }; }),
+        locked: locked, editable: !locked, sign: sign, signLine: sign === 'signed in everywhere' ? '#414868' : '#ff9e64', signInk: sign === 'signed in everywhere' ? '#8b93b8' : '#ff9e64'
+      };
+    };
+    var accounts = [
+      acct('claude', 'claude-max-2', 87, 'max · 7d 13% used · 3 running', [['pc', 'ok'], ['mac', 'ok'], ['box', 'out']], false, 'ok', 'Sign in on 1 device'),
+      acct('codex', 'codex-default', 82, '7d 18% used', [['pc', 'ok'], ['mac', 'ok'], ['box', 'out']], true, 'ok', ''),
+      acct('claude', 'claude-default', 38, '7d 62% used', [['pc', 'ok'], ['mac', 'ok'], ['box', 'out']], true, 'ok', ''),
+      acct('gemini', 'gemini-ultra', 13, 'ultra · 5h 4% · 7d 87% used · resets 1h 43m', [['pc', 'ok']], false, 'bad', 'signed in everywhere'),
+      acct('cursor', 'cursor-ultra', null, 'ultra · last read 2d 6h ago at 31% used', [['pc', 'ok'], ['box', 'out']], false, 'none', 'box: sign in at the device')
+    ];
+    return { roles: roles, cur: cur, accounts: accounts };
+  }
+}
+</script>
+</body>
+</html>

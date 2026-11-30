@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Report</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.tile{flex:1 1 220px;min-width:0;display:flex;flex-direction:column;gap:2px;padding:12px 14px 14px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.big{font:600 30px/1.15 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.cap{font:12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid #24283b;font-size:13px;color:#a9b1d6}
+.g7{display:grid;grid-template-columns:90px minmax(140px,1.3fr) 60px 60px repeat(3,minmax(0,1fr));gap:0 12px;padding:7px 0;border-top:1px solid #24283b;font:12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:right}
+.g6{display:grid;grid-template-columns:84px 56px repeat(3,minmax(0,1fr)) 110px;gap:0 12px;padding:7px 0;border-top:1px solid #24283b;font:12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:right}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="report" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Report</h1>
+<div style="display: flex"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">week of Nov 25</button><button type="button" class="btn" style="margin-left: -1px">last 4 weeks</button><button type="button" class="btn" style="margin-left: -1px">all time</button></div>
+<span style="font-size: 13px; color: #a9b1d6">Is the factory getting better? One weekly report so far, so the change-since-last-week marks start next week.</span>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; gap: 12px">
+<div class="tile"><span class="lab">Does it ship without me?</span><span class="big" style="color: #ff9e64">193</span><span class="cap">times Max stepped in · this week</span></div>
+<div class="tile"><span class="lab">Right the first time?</span><span class="big">38%</span><span class="cap">approved on the first review · lifetime</span></div>
+<div class="tile"><span class="lab">How fast?</span><span class="big">0.9 h</span><span class="cap">median intake to ship · 3.3 h at the 90th</span></div>
+<div class="tile"><span class="lab">What did it cost?</span><span class="big">$3,111.35</span><span class="cap">last 7 days · 2,210 jobs · claude only reports cost</span></div>
+<div class="tile"><span class="lab">How much was wasted?</span><span class="big">2.4%</span><span class="cap">$140.82 wasted of $5,831.58 spent</span></div>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<section class="pan" style="flex: 3 1 520px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Rounds before a ticket ships</span><span class="sub">1,363 shipped tickets</span></h2>
+<sc-for list="{{ rounds }}" as="r" hint-placeholder-count="5">
+<div class="m" style="display: flex; align-items: center; gap: 12px; padding: 5px 0; font-size: 12px; color: #a9b1d6">
+<span style="flex: 0 0 76px">{{ r.label }}</span>
+<span aria-hidden="true" style="flex: 1 1 auto; height: 12px"><span style="display: block; width: {{ r.w }}; height: 12px; background: {{ r.c }}"></span></span>
+<span style="flex: 0 0 92px; text-align: right"><b style="color: {{ r.ink }}">{{ r.n }}</b> · {{ r.share }}</span>
+</div>
+</sc-for>
+<div style="margin-top: 10px">
+<div class="kv"><span>Reviews that hit their round cap</span><b class="m" style="color: #c0caf5">20%</b></div>
+<div class="kv"><span>Failed jobs this week</span><b class="m" style="color: #c0caf5">92</b></div>
+<div class="kv"><span>Stuck jobs this week</span><b class="m" style="color: #9ece6a">0</b></div>
+<div class="kv"><span>Poll errors this week</span><b class="m" style="color: #c0caf5">714</b></div>
+<div class="kv"><span>Lifetime</span><span class="m" style="font-size: 12px"><b style="color: #9ece6a">9,193</b> jobs done · <b style="color: #f7768e">506</b> failed · 95% of 9,699 finished</span></div>
+</div>
+</section>
+
+<section class="pan" style="flex: 2 1 440px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Who hands work to whom</span><span class="sub">scripted / (scripted + grok wakes)</span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px 24px">
+<div aria-hidden="true" style="flex: none; display: grid; grid-template-columns: repeat(10, 10px); gap: 2px"><sc-for list="{{ waffle }}" as="w" hint-placeholder-count="100"><span style="width: 10px; height: 10px; background: {{ w.c }}"></span></sc-for></div>
+<div style="display: flex; flex-direction: column"><span class="big">80%</span><span class="cap">handed on by a script, no bot woken</span></div>
+</div>
+<div style="margin-top: 12px">
+<div class="kv"><span>Scripted handoffs</span><b class="m" style="color: #c0caf5">7,323</b></div>
+<div class="kv"><span>Bot to bot, through a grok wake</span><b class="m" style="color: #73daca">1,870</b></div>
+<div class="kv"><span>Handled by the rule engine</span><b class="m" style="color: #c0caf5">9</b></div>
+<div class="kv"><span>Escalated by the rule engine</span><b class="m" style="color: #c0caf5">14</b></div>
+<div class="kv"><span>Wakes that were wasted this week</span><b class="m" style="color: #c0caf5">14</b></div>
+</div>
+</section>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<section class="pan" style="flex: 3 1 560px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Where the tokens went</span><span class="sub">last 7 days, as each harness reports it</span></h2>
+<div style="overflow-x: auto"><div style="min-width: 560px">
+<div class="g6" style="border-top: 0; color: #8b93b8"><span style="text-align: left">harness</span><span>jobs</span><span>tokens in</span><span>cached</span><span>tokens out</span><span>cost</span></div>
+<div class="g6"><span style="text-align: left; color: #e0af68">claude</span><span>1,181</span><span>4,480,782,936</span><span>4,292,221,818</span><span>35,830,520</span><b>$3,111.35</b></div>
+<div class="g6"><span style="text-align: left; color: #7aa2f7">codex</span><span>865</span><span>4,690,538,121</span><span>4,537,144,960</span><span>17,669,713</span><span style="color: #8b93b8">not reported</span></div>
+<div class="g6"><span style="text-align: left; color: #a9b1d6">gemini</span><span>164</span><span>29,668,351</span><span>528,123,669</span><span>4,881,581</span><span style="color: #8b93b8">not reported</span></div>
+<div class="g6"><span style="text-align: left; color: #c0caf5">all</span><span>2,210</span><span>9.201B</span><span></span><span>58.38M</span><b>$3,111.35</b></div>
+</div></div>
+<p class="m" style="margin: 10px 0 0; font-size: 12px; color: #8b93b8">1,083 jobs report no cost (codex 865, gemini 164, claude 54) · 38 report no token usage</p>
+</section>
+
+<section class="pan" style="flex: 2 1 400px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Shipped per day</span><dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></h2>
+<div style="display: flex; align-items: center; justify-content: center; min-height: 132px; padding: 12px; background: #0e0e14; box-shadow: 0 0 0 1px rgba(255,255,255,.07)"><span class="m" style="font-size: 12px; color: #8b93b8; text-align: center">[one bar per day for the last 14 days, from each ticket&#39;s shipped time]</span></div>
+<p style="margin: 10px 0 0; font-size: 13px; color: #a9b1d6">This week&#39;s report has no throughput figure. Every shipped ticket already carries its ship time, so the dashboard can count them itself.</p>
+</section>
+</div>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Model against model, on the same job</span><span class="sub" style="display: flex; align-items: center; gap: 10px">from the mixes saved in Machine › Routing<dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></span></h2>
+<div style="overflow-x: auto"><div style="min-width: 760px">
+<div class="g7" style="border-top: 0; color: #8b93b8"><span style="text-align: left">role</span><span style="text-align: left">model</span><span>share</span><span>jobs</span><span>approved first review</span><span>rounds to ship</span><span>cost per shipped ticket</span></div>
+<sc-for list="{{ models }}" as="x" hint-placeholder-count="4">
+<div class="g7"><b style="text-align: left">{{ x.role }}</b><span style="text-align: left; color: {{ x.tint }}">{{ x.model }}</span><span>{{ x.share }}</span><span style="color: #8b93b8">[n]</span><span style="color: #8b93b8">[%]</span><span style="color: #8b93b8">[n]</span><span style="color: #8b93b8">[$]</span></div>
+</sc-for>
+</div></div>
+<p style="margin: 10px 0 0; font-size: 13px; color: #a9b1d6">Each row counts only the jobs that model did on that role since the mix was saved, so two models are compared on like work.</p>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Worth measuring next</span><span class="sub" style="display: flex; align-items: center; gap: 10px">not in the weekly report yet<dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></span></h2>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 8px">
+<sc-for list="{{ ideas }}" as="i" hint-placeholder-count="6">
+<div style="min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 10px 12px 12px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07)"><span class="lab">{{ i.q }}</span><b style="font-size: 15px">{{ i.metric }}</b><span class="m" style="font-size: 12px; color: #a9b1d6">{{ i.now }}</span></div>
+</sc-for>
+</div>
+</section>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1540}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var rounds = [
+      ['0 rounds', 535, '39%'], ['1 round', 514, '38%'], ['2 rounds', 187, '14%'], ['3 rounds', 94, '7%'], ['4 or more', 33, '2%']
+    ].map(function (r, i) {
+      return { label: r[0], n: String(r[1]), share: r[2], w: Math.round(r[1] / 535 * 100) + '%', c: i === 0 ? '#9ece6a' : '#a9b1d6', ink: i === 0 ? '#9ece6a' : '#c0caf5' };
+    });
+    var waffle = [];
+    for (var i = 0; i < 100; i++) waffle.push({ c: i < 80 ? '#a9b1d6' : '#73daca' });
+    var models = [
+      ['build', 'claude-opus-5-5 · medium', '75%', '#e0af68'], ['build', 'gemini-4-neon · high', '25%', '#a9b1d6'],
+      ['review', 'gpt-6.2-sol · high', '75%', '#7aa2f7'], ['review', 'gemini-4-neon · high', '25%', '#a9b1d6']
+    ].map(function (m) { return { role: m[0], model: m[1], share: m[2], tint: m[3] }; });
+    var ideas = [
+      ['How long do I hold things up?', 'Time a ticket waits on you', 'now: 15 waiting, the oldest for 6d 2h'],
+      ['How much of a ticket is waiting?', 'Working time against total time', 'now: [not derived]'],
+      ['Is the capacity used?', 'Share of slots busy', 'now: 4 of 24 busy, with 73 tickets behind gates'],
+      ['How much work is thrown away?', 'Share of tickets abandoned', 'now: 209 of 1,604 tracked, 13%'],
+      ['Does CI slow the line?', 'Wait for a runner, and red runs', 'now: 11 PRs waiting about 4d · 2 red in 24 h'],
+      ['Did shipped work hold?', 'Fixes or reverts within 7 days of ship', 'now: [not recorded]']
+    ].map(function (i) { return { q: i[0], metric: i[1], now: i[2] }; });
+    return { rounds: rounds, waffle: waffle, models: models, ideas: ideas };
+  }
+}
+</script>
+</body>
+</html>

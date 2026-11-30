@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slot tile for one running job</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<a href="Ticket.dc.html" style="display: block; box-sizing: border-box; min-width: 0; background: #24283b; color: #c0caf5; text-decoration: none; font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums">
+<span aria-hidden="true" style="display: block; height: 16px"><dc-import name="PixelStrip" effect="{{ effect }}" tint="{{ tint }}" progress="{{ progress }}" beat="{{ beat }}" seed="{{ seed }}" strip-height="16" hint-size="100%,16px"></dc-import></span>
+<span style="display: flex; flex-direction: column; gap: 3px; padding: 8px 10px 9px">
+<span style="display: flex; align-items: center; gap: 8px"><span style="padding: 0 6px; border: 1px solid {{ line }}; background: {{ wash }}; color: {{ tint }}; font-size: 11px; line-height: 1.6; font-weight: 500">{{ bot }}</span><b style="font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ ticket }}</b></span>
+<span style="display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 600">
+<span aria-hidden="true" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; width: 9px; height: 9px"><span style="background: {{ q.a }}"></span><span style="background: {{ q.b }}"></span><span style="background: {{ q.d }}"></span><span style="background: {{ q.c }}"></span></span>
+<span style="display: flex"><sc-for list="{{ letters }}" as="l" hint-placeholder-count="8"><span style="color: {{ l.c }}">{{ l.ch }}</span></sc-for></span>
+</span>
+<span style="display: flex; align-items: center; gap: 8px; color: #a9b1d6">{{ action }}<span aria-hidden="true" style="display: flex; gap: 2px"><sc-for list="{{ pips }}" as="p" hint-placeholder-count="3"><span style="width: 6px; height: 6px; background: {{ p.c }}"></span></sc-for></span><span style="color: #8b93b8">{{ round }}</span><span style="margin-left: auto; color: #8b93b8">T+ <b style="color: #c0caf5">{{ t }}</b></span></span>
+<span style="color: #8b93b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ model }}</span>
+<span style="display: flex; align-items: center; gap: 8px; color: #8b93b8"><span aria-hidden="true" style="flex: 1 1 auto; height: 3px; background: #414868"><span style="display: block; width: 9%; height: 3px; background: #9ece6a"></span></span>hb {{ hb }}</span>
+</span>
+</a>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"bot":{"editor":"enum","options":["claude","codex","cursor","gemini","grok"],"default":"claude"},"effect":{"editor":"enum","options":["field","fill","scan","patch"],"default":"patch"},"ticket":{"editor":null,"default":"factory#2125"},"action":{"editor":null,"default":"fix"},"round":{"editor":null,"default":"2/3"},"model":{"editor":null,"default":"claude-opus-5-5 · medium"},"t":{"editor":null,"default":"4m 04s"},"hb":{"editor":null,"default":"32s"},"seed":{"editor":null,"default":1},"$preview":{"width":220,"height":132}}'>
+class Component extends DCLogic {
+  componentDidMount() {
+    var self = this;
+    var mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    if (mq && mq.matches) return;
+    this._timer = window.setInterval(function () {
+      self.setState({ tick: ((self.state || {}).tick || 0) + 1 });
+    }, 250);
+  }
+
+  componentWillUnmount() {
+    if (this._timer) window.clearInterval(this._timer);
+  }
+
+  renderVals() {
+    var p = this.props;
+    var tick = (this.state || {}).tick || 0;
+    var tints = { claude: [224, 175, 104], codex: [122, 162, 247], cursor: [187, 154, 247], grok: [115, 218, 202], gemini: [169, 177, 214] };
+    var bot = String(p.bot || 'claude');
+    var rgb = tints[bot] || tints.claude;
+    var tint = 'rgb(' + rgb.join(',') + ')';
+    var hex = '#' + rgb.map(function (n) { return ('0' + n.toString(16)).slice(-2); }).join('');
+    var effect = String(p.effect || 'patch');
+    var verbs = {
+      field: ['Pondering', 'Sketching', 'Scheming'],
+      fill: ['Assembling', 'Stacking', 'Forging'],
+      scan: ['Scrutinizing', 'Combing', 'Squinting'],
+      patch: ['Patching', 'Mending', 'Tinkering']
+    };
+    var list = verbs[effect] || verbs.patch;
+    var seed = Number(p.seed) || 1;
+    var verb = list[(Math.floor(tick / 16) + seed) % list.length] + '…';
+    var lit = tick % (verb.length + 4);
+    var letters = verb.split('').map(function (ch, i) { return { ch: ch, c: i === lit ? '#ffffff' : '#c0caf5' }; });
+    var step = tick % 4;
+    var dim = '#414868';
+    var parts = String(p.round || '').split('/');
+    var now = Number(parts[0]) || 0, total = Number(parts[1]) || 0, pips = [];
+    for (var i = 1; i <= total; i++) pips.push({ c: i < now ? '#c0caf5' : i === now ? '#7dcfff' : dim });
+    return {
+      bot: bot, tint: hex, line: 'rgba(' + rgb.join(',') + ',0.4)', wash: 'rgba(' + rgb.join(',') + ',0.09)',
+      effect: effect, progress: 0.55, seed: seed, beat: Math.floor(tick / 60),
+      ticket: p.ticket || '', action: p.action || '', round: p.round || '', model: p.model || '', t: p.t || '', hb: p.hb || '',
+      q: { a: step === 0 ? hex : dim, b: step === 1 ? hex : dim, c: step === 2 ? hex : dim, d: step === 3 ? hex : dim },
+      letters: letters, pips: pips
+    };
+  }
+}
+</script>
+</body>
+</html>

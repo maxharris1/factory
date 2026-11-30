@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Status line</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<footer style="display: flex; flex-wrap: wrap; align-items: stretch; background: #13141c; border-top: 1px solid #24283b; color: #a9b1d6; font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums">
+<a href="Machine.dc.html" style="padding: 5px 10px; background: #9ece6a; color: #0c0e10; font-weight: 600; text-decoration: none">factory</a>
+<span style="padding: 5px 10px; border-right: 1px solid #24283b">pc <b style="color: #c0caf5">2/14</b></span>
+<span style="padding: 5px 10px; border-right: 1px solid #24283b; color: #f7768e">box <b>unreachable</b></span>
+<span style="padding: 5px 10px; border-right: 1px solid #24283b">mac <b style="color: #c0caf5">2/8</b></span>
+<span style="padding: 5px 10px">queue <b style="color: #c0caf5">0</b></span>
+<span style="margin-left: auto; display: flex; flex-wrap: wrap">
+<a href="Machine.dc.html" style="display: flex; align-items: center; gap: 7px; padding: 5px 10px; border-left: 1px solid #24283b; color: #ff9e64; text-decoration: none"><span aria-hidden="true" style="width: 7px; height: 7px; background: #ff9e64"></span>linear deferring</a>
+<a href="Machine.dc.html" style="display: flex; align-items: center; gap: 7px; padding: 5px 10px; border-left: 1px solid #24283b; color: #f7768e; text-decoration: none"><span aria-hidden="true" style="width: 7px; height: 7px; background: #f7768e"></span>14 / 18 up</a>
+<a href="Machine.dc.html" style="display: flex; align-items: center; gap: 7px; padding: 5px 10px; border-left: 1px solid #24283b; color: #ff9e64; text-decoration: none"><span aria-hidden="true" style="width: 7px; height: 7px; background: #ff9e64"></span>6450e95 · 12 behind</a>
+<a href="Machine.dc.html" style="display: flex; align-items: center; gap: 7px; padding: 5px 10px; border-left: 1px solid #24283b; color: #a9b1d6; text-decoration: none"><span aria-hidden="true" style="width: 7px; height: 7px; background: #9ece6a"></span>4 ok · poll 39s · webhook · feeder · poll errors</a>
+</span>
+</footer>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":40}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

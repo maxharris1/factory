@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Floor on a phone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:12px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0 0 8px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;white-space:nowrap}
+.tab{flex:1 1 0;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:52px;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+</style>
+</helmet>
+<div style="width: 390px; min-height: 1500px; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="floor" compact="{{ true }}" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; padding: 14px 12px 20px; display: flex; flex-direction: column; gap: 12px">
+
+<section class="pan">
+<h2 class="h2"><span>The line</span><span class="sub">38 open · 4 being worked</span></h2>
+<sc-for list="{{ stages }}" as="s" hint-placeholder-count="8">
+<div style="display: grid; grid-template-columns: 74px 58px minmax(0, 1fr); align-items: center; gap: 2px 10px; min-height: 44px; padding: 4px 0; border-top: 1px solid #24283b">
+<span class="lab" style="color: {{ s.ink }}">{{ s.label }}</span>
+<b class="m" style="font-size: 20px; letter-spacing: -0.03em; color: {{ s.ink }}">{{ s.n }}</b>
+<span style="min-width: 0; display: flex; flex-direction: column; gap: 3px"><span aria-hidden="true" style="display: block; height: 8px"><dc-import name="PixelStrip" effect="{{ s.effect }}" tint="{{ s.tint }}" done="{{ s.done }}" seed="{{ s.seed }}" strip-height="8" hint-size="100%,8px"></dc-import></span><span class="m" style="font-size: 11px; color: #8b93b8">{{ s.note }}</span></span>
+</div>
+</sc-for>
+</section>
+
+<a href="InboxPhone.dc.html" class="m" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px; background: #1f2230; box-shadow: 0 0 0 1px rgba(255,158,100,.5); font-size: 13px; color: #ff9e64"><span aria-hidden="true" style="width: 8px; height: 8px; background: #ff9e64"></span><b>15</b> wait on you<span style="margin-left: auto">open the inbox →</span></a>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 8px">
+<h2 class="h2" style="margin: 0"><span>Working now</span><span class="sub">4 running · 20 idle</span></h2>
+<div class="m" style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #8b93b8"><b style="font-size: 14px; color: #c0caf5">pc</b>2 / 14 slots · 12 idle<span aria-label="12 idle slots" style="display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-left: auto"><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span></span></div>
+<dc-import name="SlotTile" bot="claude" effect="patch" ticket="factory#2125" action="fix" round="2/3" model="claude-opus-5-5 · medium" t="4m 04s" hb="32s" seed="1" hint-size="100%,132px"></dc-import>
+<dc-import name="SlotTile" bot="claude" effect="patch" ticket="factory#1587" action="fix" round="3/3" model="claude-opus-5-5 · medium" t="10m 28s" hb="25s" seed="2" hint-size="100%,132px"></dc-import>
+<div class="m" style="display: flex; align-items: center; gap: 8px; padding-top: 4px; font-size: 12px; color: #8b93b8"><b style="font-size: 14px; color: #c0caf5">mac</b>2 / 8 slots · 6 idle<span aria-label="6 idle slots" style="display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-left: auto"><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span><span aria-hidden="true" style="box-sizing: border-box; width: 8px; height: 8px; border: 1px dashed #414868"></span></span></div>
+<dc-import name="SlotTile" bot="codex" effect="scan" ticket="factory#2112" action="review" round="2/3" model="gpt-6.2-sol · high" t="4m 02s" hb="30s" seed="3" hint-size="100%,132px"></dc-import>
+<dc-import name="SlotTile" bot="claude" effect="patch" ticket="factory#2045" action="fix" round="2/3" model="claude-opus-5-5 · medium" t="13m 46s" hb="21s" seed="4" hint-size="100%,132px"></dc-import>
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 4px; font-size: 12px; color: #8b93b8"><b style="font-size: 14px; color: #c0caf5">box</b><span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.4); background: rgba(247,118,142,.09)">probe down</span>2 slots out of reach</div>
+</section>
+
+</main>
+<nav aria-label="Screens" style="position: sticky; bottom: 0; display: flex; background: #13141c; border-top: 1px solid #24283b">
+<a class="tab" href="FloorPhone.dc.html" style="color: #9ece6a; box-shadow: inset 0 2px 0 #9ece6a">Floor</a>
+<a class="tab" href="InboxPhone.dc.html">Inbox <b style="color: #ff9e64">15</b></a>
+<a class="tab" href="Tickets.dc.html">Tickets</a>
+<a class="tab" href="Machine.dc.html" style="color: #f7768e">Machine <b>4</b></a>
+</nav>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":1500}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var stage = function (label, n, note, effect, tint, ink, done) {
+      return { label: label, n: n, note: note, effect: effect, tint: tint, ink: ink || (n === '0' ? '#8b93b8' : '#c0caf5'), done: !!done, seed: label.length };
+    };
+    var stages = [
+      stage('Backlog', '73', 'none can start · 10 fed today', 'conveyor', '#8b93b8'),
+      stage('Queue', '0', '20 slots idle', 'off', '#8b93b8'),
+      stage('Plan', '0', 'nothing in plan', 'off', '#8b93b8'),
+      stage('Build', '3', 'three fix rounds · claude', 'patch', '#e0af68'),
+      stage('CI', '13', 'slowest point · 11 with no runner, 4d', 'static', '#ff9e64', '#ff9e64'),
+      stage('Review', '1', 'round 2 of 3 · codex', 'scan', '#7aa2f7'),
+      stage('Ship', '0', 'merge queue empty', 'off', '#8b93b8'),
+      stage('Shipped', '1,364', '10 in the last 75m', 'off', '#9ece6a', '#9ece6a', true)
+    ];
+    return { stages: stages };
+  }
+}
+</script>
+</body>
+</html>
