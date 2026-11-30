@@ -111,6 +111,12 @@ URL or code outside the harness's pattern is dropped). POST
 /api/accounts/signin/code writes one Claude paste code, once, as `<id>.code`;
 /api/accounts/signin/cancel writes `<id>.cancel`. A code the broker has not
 taken is removed after 120 seconds.
+
+GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
+(session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
+in wait.comment_id, read with his token: id, author, created_at, url, text
+(the body cut to 8000 characters) and truncated. An unnamed id is 404 before
+GitHub is called.
 """
 
 from __future__ import annotations
@@ -992,6 +998,10 @@ class GitHubClient:
         return self._call("POST", f"{self.config.api_base}/repos/{repo}/issues/{number}/comments",
                           token=token, payload={"body": body})
 
+    def issue_comment(self, token: str, repo: str, comment_id: str) -> dict:
+        return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/comments/{comment_id}",
+                          token=token)
+
 
 TAILSCALED_UID = 0
 TCP_ESTABLISHED = "01"
@@ -1355,6 +1365,14 @@ class Actions:
                 self.sign_out(session.session_id)
             raise github_failure(exc) from None
 
+    def comment(self, session: Session, repo: str, comment_id: str) -> dict:
+        try:
+            return self.github.issue_comment(session.token, repo, comment_id)
+        except GitHubError as exc:
+            if exc.status == 401:
+                self.sign_out(session.session_id)
+            raise github_failure(exc) from None
+
 
 def _number(value: object) -> int:
     if isinstance(value, bool):
@@ -1667,6 +1685,42 @@ def comment_target(row: dict) -> Target | None:
     return None
 
 
+MAX_ASK_TEXT = 8000
+
+
+class Ask(NamedTuple):
+    id: str
+    author: str
+    created_at: str
+    url: str
+    text: str
+    truncated: bool
+    parsed: dict
+
+
+def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
+    tickets = status.get("tickets")
+    return any(
+        isinstance(row, dict)
+        and isinstance(row.get("repo"), str)
+        and row["repo"].casefold() == repo.casefold()
+        and isinstance(row.get("wait"), dict)
+        and row["wait"].get("comment_id") == comment_id
+        for row in (tickets if isinstance(tickets, list) else [])
+    )
+
+
+def read_ask(comment_id: str, comment: dict) -> Ask:
+    user = comment.get("user")
+    author = user.get("login") if isinstance(user, dict) else None
+    created_at, url, body = comment.get("created_at"), comment.get("html_url"), comment.get("body")
+    if not (isinstance(author, str) and isinstance(created_at, str)
+            and isinstance(url, str) and isinstance(body, str)):
+        raise ApiError(502, "github")
+    return Ask(comment_id, author, created_at, url, body[:MAX_ASK_TEXT],
+               len(body) > MAX_ASK_TEXT, {})
+
+
 def _audit_value(value: object) -> str | None:
     return value if isinstance(value, str) and len(value) <= 256 else None
 
@@ -1960,16 +2014,16 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             session = self._session(actions) if needs_session else None
             status, body, cookies = handler(self, actions, session, payload)
         except ApiError as exc:
-            cookies: list[str] = []
-            if exc.body.get("github_status") == 401 or exc.body.get("error") == "wrong-author":
-                self._renewal_cookies = []
-                session_path = "/" if actions.config.require_auth_reads else "/api"
-                cookies = [
-                    cookie("factory_session", "", 0, secure=self._is_https(), path=session_path)
-                ]
-            self._json(exc.status, exc.body, cookies)
+            self._json(exc.status, exc.body, self._ended_session_cookies(actions, exc))
             return
         self._json(status, body, cookies)
+
+    def _ended_session_cookies(self, actions: Actions, exc: ApiError) -> list[str]:
+        if exc.body.get("github_status") != 401 and exc.body.get("error") != "wrong-author":
+            return []
+        self._renewal_cookies = []
+        session_path = "/" if actions.config.require_auth_reads else "/api"
+        return [cookie("factory_session", "", 0, secure=self._is_https(), path=session_path)]
 
     def _api_get(self) -> bool:
         actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
@@ -1989,11 +2043,33 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 self._json(
                     200, {"signed_in": True, "login": session.login, "csrf": session.csrf, **signin}
                 )
+        elif path == "/api/ask":
+            self._ask(actions)
         elif path == "/api/accounts/signin" and relay is not None:
             self._signin_status(actions, relay)
         else:
             self._json(404, {"error": "not-found"})
         return True
+
+    def _ask(self, actions: Actions) -> None:
+        query = urllib.parse.parse_qs(urlsplit(self.path).query)
+        repos, ids = query.get("repo", []), query.get("id", [])
+        try:
+            if len(repos) != 1 or REPO.fullmatch(repos[0]) is None:
+                raise ApiError(400, "bad-repo")
+            if len(ids) != 1 or COMMENT_ID.fullmatch(ids[0]) is None:
+                raise ApiError(400, "bad-id")
+            repo, comment_id = repos[0], ids[0]
+            session = self._session(actions)
+            require_approver(actions, session)
+            status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
+            if not snapshot_names_comment(status, repo, comment_id):
+                raise ApiError(404, "not-in-snapshot")
+            ask = read_ask(comment_id, actions.comment(session, repo, comment_id))
+        except ApiError as exc:
+            self._json(exc.status, exc.body, self._ended_session_cookies(actions, exc))
+            return
+        self._json(200, ask._asdict())
 
     def _signin_status(self, actions: Actions, relay: RelayDir) -> None:
         query = urllib.parse.parse_qs(urlsplit(self.path).query)
