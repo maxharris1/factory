@@ -1245,6 +1245,7 @@ from types import SimpleNamespace  # noqa: E402
 
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
+from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
 
 LINEAR_REPO = "maxharris1/aut0"
 
@@ -1553,6 +1554,16 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
         {"text": "Does the log keep the query?", "options": [], "default": None, "tag": "observable"},
         {"text": "Is 60 seconds long enough?", "options": [], "default": None, "tag": None},
     ]}
+
+
+def test_a_written_question_handoff_leaves_its_restatement_out(ask_client: Client, fake_github) -> None:
+    body = questions_comment("The ticket asks: Which export format should the report use?",
+                             [ClassifiedQuestion("Should the export include headers?", "product")])
+    assert parse_comment(body).as_dict()["kind"] == "questions"
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["parsed"]) == (200, {"kind": "questions", "questions": [
+        {"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"}]})
 
 
 @pytest.mark.parametrize(("asked_body", "questions"), [
