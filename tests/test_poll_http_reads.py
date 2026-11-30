@@ -16,7 +16,7 @@ from lib.commands import qa as qa_command
 from lib.dispatch.cycle_clock import CycleClock
 from lib.github_actions import GhResult, GitHubAdapterError
 from lib.github_http import GitHubHttp
-from lib.poll_source import GhCacheExpiries, LivePollSource, RateWindow
+from lib.poll_source import GhCacheExpiries, LivePollSource, RateWindow, RetryablePollSourceError, _BudgetSpent
 from tests.test_github_actions import pr
 from tests.test_github_http import (
     JSON,
@@ -49,9 +49,11 @@ class Forks:
     def __init__(self, prints: Callable[[list[str], float], GhResult] = lambda argv, timeout: GhResult(0, "{}", "")):
         self.prints = prints
         self.calls: list[list[str]] = []
+        self.timeouts: list[float] = []
 
     def __call__(self, argv, timeout: float) -> GhResult:
         self.calls.append(list(argv))
+        self.timeouts.append(timeout)
         return self.prints(list(argv), timeout)
 
 
@@ -64,12 +66,13 @@ def poller(
     timeout: float = 5.0,
     gh_cache: GhCacheExpiries | None = None,
     wall: Callable[[], float] = lambda: WALL,
+    clock: Callable[[], float] = lambda: MONO,
 ) -> tuple[LivePollSource, list[str]]:
     source = LivePollSource(
         source_config or config(),
         environ={} if environ is None else environ,
         gh_runner=gh_runner,
-        clock=lambda: MONO,
+        clock=clock,
         wall=wall,
         sleep=lambda seconds: None,
         gh_call_timeout_seconds=timeout,
@@ -99,6 +102,64 @@ def test_rest_reads_and_the_rate_probe_are_served_without_forking_gh(server: Ser
 
     assert server.paths() == [f"/{PULL}", f"/{PULL}", "/rate_limit"]
     assert source._rate_windows == {None: RateWindow(5000, 4000, RESET)}
+    assert forks.calls == []
+
+
+def refused_after(now: list[float], seconds: float):
+    def connect(timeout: float):
+        now[0] += seconds
+        raise ConnectionRefusedError
+    return connect
+
+
+def test_a_failed_http_attempt_leaves_the_gh_fork_only_the_rest_of_the_read_timeout(server: Server) -> None:
+    now = [MONO]
+    forks = Forks()
+    source, _ = poller(forks, client(server.port, connect=refused_after(now, 0.4)), timeout=0.6, clock=lambda: now[0])
+
+    source._gh_call(PULL)
+
+    assert forks.timeouts == [pytest.approx(0.2)]
+
+
+def test_a_failed_http_attempt_and_a_gh_fork_cannot_outlast_the_tracked_read_budget(server: Server) -> None:
+    now = [MONO]
+
+    def slow_gh(argv: list[str], timeout: float) -> GhResult:
+        now[0] += min(0.4, timeout)
+        if timeout < 0.4:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return GhResult(0, PULL_BODY, "")
+
+    forks = Forks(slow_gh)
+    source, _ = poller(forks, client(server.port, connect=refused_after(now, 0.4)), clock=lambda: now[0])
+    source._budget_deadline = MONO + 0.6
+
+    with pytest.raises(_BudgetSpent):
+        source._gh_call(PULL)
+    assert forks.timeouts and max(forks.timeouts) <= 0.2 + 1e-9
+
+
+def test_the_rate_probe_fork_gets_only_the_rest_of_the_read_timeout(server: Server) -> None:
+    now = [MONO]
+    forks = Forks(lambda argv, timeout: GhResult(0, RATE, ""))
+    source, _ = poller(forks, client(server.port, connect=refused_after(now, 0.4)), timeout=0.6, clock=lambda: now[0])
+
+    source._probe_rate_window(None)
+
+    assert forks.timeouts == [pytest.approx(0.2)]
+    assert source._rate_windows == {None: RateWindow(5000, 4000, RESET)}
+
+
+def test_an_http_attempt_that_spends_the_whole_timeout_forks_no_gh(server: Server) -> None:
+    now = [MONO]
+    forks = Forks()
+    source, _ = poller(forks, client(server.port, connect=refused_after(now, 0.6)), timeout=0.6, clock=lambda: now[0])
+
+    with pytest.raises(RetryablePollSourceError):
+        source._gh_call(PULL)
+    source._probe_rate_window(None)
+
     assert forks.calls == []
 
 
@@ -153,6 +214,22 @@ def test_a_repeat_read_revalidates_with_its_etag_and_counts_a_304(server: Server
     assert calls_line(source) == (
         "core 1 [GET pulls/<value> 1], free 1 (304 1, cached 0), graphql 0"
     )
+
+
+def test_repeat_reads_whose_etag_changes_keep_one_cache_entry(server: Server) -> None:
+    now = [MONO]
+    server.script(
+        f"/{PULL}", *(Reply(body=PULL_BODY, headers=(("Content-Type", JSON), ("ETag", f'"p{n}"'))) for n in range(8))
+    )
+    http = client(server.port, clock=lambda: now[0])
+    source, _ = poller(Forks(), http, clock=lambda: now[0])
+
+    for _ in range(8):
+        assert source._gh_call(PULL) == PULL_BODY
+        now[0] += 61
+
+    assert server.header(7, "If-None-Match") == ['"p6"']
+    assert len(http._cache) == 1
 
 
 @pytest.mark.parametrize("date_age", [None, 0, 3600], ids=["no-date", "fresh-date", "old-date"])
@@ -276,6 +353,15 @@ CASES = {
         "gh: API rate limit exceeded for installation ID 1. (HTTP 403)\n",
         ("X-Ratelimit-Limit", "5000"), ("X-Ratelimit-Remaining", "0"), ("X-Ratelimit-Reset", str(RESET)),
     ),
+    "403-primary-unmetered": http_case(
+        403, '{"message":"API rate limit exceeded for installation ID 1."}',
+        "gh: API rate limit exceeded for installation ID 1. (HTTP 403)\n",
+    ),
+    "403-primary-remaining": http_case(
+        403, '{"message":"API rate limit exceeded for installation ID 1."}',
+        "gh: API rate limit exceeded for installation ID 1. (HTTP 403)\n",
+        ("X-Ratelimit-Limit", "5000"), ("X-Ratelimit-Remaining", "12"), ("X-Ratelimit-Reset", str(RESET)),
+    ),
     "403-secondary": http_case(
         403, '{"message":"You have exceeded a secondary rate limit. Please wait."}',
         "gh: You have exceeded a secondary rate limit. Please wait. (HTTP 403)\n",
@@ -291,6 +377,20 @@ CASES = {
     "unresolved": Case(None, gh_cannot_connect, connect=unresolvable),
     "refused": Case(None, gh_cannot_connect, connect=lambda timeout: local(closed_port())(timeout), served=False),
 }
+
+
+def test_the_parity_table_covers_each_403_rate_limit_shape() -> None:
+    def shape(case: Case) -> tuple[str, bool] | None:
+        if case.reply is None or case.reply.status != 403:
+            return None
+        body = str(case.reply.body)
+        kind = "primary" if "API rate limit exceeded" in body else "secondary" if "secondary rate limit" in body else None
+        return kind, ("X-Ratelimit-Remaining", "0") in case.reply.headers
+
+    shapes = {shape(case) for case in CASES.values()}
+    assert {("primary", True), ("primary", False)} <= shapes
+    assert any(found is not None and found[0] == "secondary" for found in shapes)
+
 
 READS = {
     "adapter": lambda source: source.github.pull_head(REPO, "12"),

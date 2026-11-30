@@ -2966,9 +2966,7 @@ class LivePollSource:
                 timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
                 started_wall = self.wall()
                 try:
-                    result = self._served(argv, account, timeout)
-                    if result is None:
-                        result = self.gh_runner(self._for_reads(argv, account), timeout)
+                    result = self._read(argv, self._for_reads(argv, account), account, timeout)
                 except subprocess.TimeoutExpired:
                     self._require_budget()
                     pause = GH_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
@@ -2988,10 +2986,17 @@ class LivePollSource:
                 self.sleep(pause)
                 attempt += 1
 
-    def _served(self, argv: list[str], account: Account, timeout: float) -> GhResult | None:
+    def _read(self, read: list[str], forked: list[str], account: Account, timeout: float) -> GhResult:
         if self.github_http is None:
-            return None
-        return self.github_http.run(argv[argv.index("gh") + 1 :], account, timeout)
+            return self.gh_runner(forked, timeout)
+        ends = self.clock() + timeout
+        result = self.github_http.run(read[read.index("gh") + 1 :], account, timeout)
+        if result is not None:
+            return result
+        left = ends - self.clock()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(forked, timeout)
+        return self.gh_runner(forked, left)
 
     def _for_reads(self, argv: list[str], account: Account) -> list[str]:
         if account is LOGIN:
@@ -3136,14 +3141,12 @@ class LivePollSource:
 
     def _probe_rate_window(self, account: Account) -> None:
         read = [*self.gh, "api", "rate_limit"]
+        forked = self._for_reads(read, account)
+        if account is not LOGIN:
+            # rate_limit names no owner, so the helper takes it from GH_REPO.
+            forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
         try:
-            result = self._served(read, account, self.gh_call_timeout_seconds)
-            if result is None:
-                argv = self._for_reads(read, account)
-                if account is not LOGIN:
-                    # rate_limit names no owner, so the helper takes it from GH_REPO.
-                    argv.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
-                result = self.gh_runner(argv, self.gh_call_timeout_seconds)
+            result = self._read(read, forked, account, self.gh_call_timeout_seconds)
         except (subprocess.TimeoutExpired, OSError):
             return
         if result.returncode != 0:
