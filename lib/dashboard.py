@@ -90,13 +90,16 @@ is stored, since redaction
 hides every URL: the pages build the github.com PR, commit, job log and
 issue-search links from these parts.
 
-CI pool (#823): `ci_pool` is {state, age_seconds, runners} from the
+CI pool (#823): `ci_pool` is {state, age_seconds, reads, runners} from the
 ci_runners table: the self-hosted runners of each project whose factory.md
 sets ci_runner, as the poller last read them. A runner is {repo, name, os,
 status, busy, labels}, ordered by repo then name; status is online or
 offline. age_seconds is the age of the oldest repo's read. state is unread
 with no rows, live while age_seconds is at most CI_POOL_STALE_SECONDS,
 else stale.
+`reads` (#2329) is one {repo, read_at, age_seconds, ok, error} per
+project from the ci_pool_reads table: the poller's last pool read, and
+the redacted error text when it failed.
 
 CI attention (#955): `ci_attention` is {base_red, stale}: base_red counts
 the open tickets whose red CI is held because the PR base fails the same
@@ -203,7 +206,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from lib import account_doctor, attention, epoch, exposure
+from lib import account_doctor, attention, disk_wake, epoch, exposure
 from lib import health as component_health
 from lib import live_settings, routing_settings
 from lib.config_overlay import apply_overlay
@@ -234,7 +237,7 @@ from lib.dispatch.constants import (
 )
 from lib.ci_lane import ci_lane
 from lib.dispatch.types import CHECK_FAILED
-from lib.dashboard_page import PAGES, STATIC_ASSETS, render_pages, render_static_assets
+from lib.dashboard_page import PAGES, STATIC_ASSETS, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
 from lib.dashboard_pages import qa_evidence
 from lib.dispatch.questions import extract_open_questions
@@ -323,7 +326,7 @@ ATTENTION_REASONS = (
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
-    attention.DRIVER_WAKE_UNANSWERED,
+    attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH,
 )
 DRIVER_INBOX_LIMIT = 200
 PULL_STATES = ("queued", "claimed", "acked", "done")
@@ -1262,14 +1265,32 @@ def _ci_labels(text: object) -> list[str]:
     return [_clean(label, 64) for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
 
 
-def _ci_pool(connection: sqlite3.Connection, now: float) -> dict:
-    rows = connection.execute("SELECT * FROM ci_runners ORDER BY repo, name").fetchall()
+def _ci_pool_reads(connection: sqlite3.Connection, now: float) -> list[dict]:
+    return [
+        {
+            "repo": _clean(row["repo"], 100),
+            "read_at": epoch.read(row["read_at"]),
+            "age_seconds": _age(now, row["read_at"]),
+            "ok": bool(row["ok"]),
+            "error": None if row["error"] is None else _clean(row["error"]),
+        }
+        for row in connection.execute("SELECT * FROM ci_pool_reads ORDER BY repo")
+    ]
+
+
+def _ci_pool(connection: sqlite3.Connection, now: float, tables: set[str]) -> dict:
+    reads = _ci_pool_reads(connection, now) if "ci_pool_reads" in tables else []
+    rows = (
+        connection.execute("SELECT * FROM ci_runners ORDER BY repo, name").fetchall()
+        if "ci_runners" in tables else []
+    )
     if not rows:
-        return {"state": "unread", "age_seconds": None, "runners": []}
+        return {"state": "unread", "age_seconds": None, "reads": reads, "runners": []}
     age = _age(now, min(epoch.read(row["seen_at"]) for row in rows))
     return {
         "state": "live" if age is not None and age <= CI_POOL_STALE_SECONDS else "stale",
         "age_seconds": age,
+        "reads": reads,
         "runners": [
             {
                 "repo": _clean(row["repo"], 100),
@@ -2384,10 +2405,7 @@ def _read_db(
         _ci_runs(connection, now, sources, {key: info.tracker for key, info in ticket_info.items()})
         if "ci_jobs" in tables else {"runs": [], "failures": []}
     )
-    ci_pool = (
-        _ci_pool(connection, now)
-        if "ci_runners" in tables else {"state": "unread", "age_seconds": None, "runners": []}
-    )
+    ci_pool = _ci_pool(connection, now, tables)
     ticket_of = {id(item): (repo.casefold(), ticket_id) for item, repo, ticket_id in active}
     ticket_jobs: dict[tuple[str, str], list[dict]] = {}
     for item in [*sorted(running, key=lambda item: item["elapsed_seconds"]), *queued]:
@@ -3034,13 +3052,7 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
     order, then tickets.json and evals.json.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    paged = {key: value for key, value in snapshot.items() if key != RECORDS}
-    status = {key: value for key, value in paged.items() if key != EVALS}
-    texts = {"status.json": json.dumps(status, indent=2, sort_keys=True, allow_nan=False) + "\n"}
-    texts.update(render_static_assets(status))
-    texts.update(render_pages(paged))
-    texts["tickets.json"] = tickets_json(snapshot)
-    texts["evals.json"] = evals_json(snapshot.get(EVALS), snapshot.get("generated_at_epoch"))
+    texts = {name: snapshot_text(snapshot, name) for name in SNAPSHOT_FILES}
     targets = [out_dir / name for name in texts]
     temps: list[str] = []
     try:
@@ -3068,6 +3080,25 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
             except FileNotFoundError:
                 pass
     return tuple(targets)
+
+
+SNAPSHOT_FILES = ("status.json", *STATIC_ASSETS, *PAGES, "tickets.json", "evals.json")
+
+
+def snapshot_text(snapshot: dict, name: str) -> str:
+    paged = {key: value for key, value in snapshot.items() if key != RECORDS}
+    status = {key: value for key, value in paged.items() if key != EVALS}
+    if name == "status.json":
+        return json.dumps(status, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    if name in STATIC_ASSETS:
+        return render_static_assets(status)[name]
+    if name in PAGES:
+        return render_page(paged, name)
+    if name == "tickets.json":
+        return tickets_json(snapshot)
+    if name == "evals.json":
+        return evals_json(snapshot.get(EVALS), snapshot.get("generated_at_epoch"))
+    raise KeyError(name)
 
 
 def tickets_json(snapshot: dict) -> str:
@@ -3113,6 +3144,7 @@ def render_html(snapshot: dict) -> str:
 
 __all__ = [
     "PAGES",
+    "SNAPSHOT_FILES",
     "STATIC_ASSETS",
     "DashboardError",
     "collect_snapshot",
@@ -3120,6 +3152,7 @@ __all__ = [
     "render_html",
     "render_pages",
     "render_static_assets",
+    "snapshot_text",
     "write_snapshot",
     "write_snapshot_pages",
 ]

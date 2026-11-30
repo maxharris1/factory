@@ -612,8 +612,9 @@ class JobsMixin:
         drop in the same poll. #679: machines.yml is reloaded first. #1226:
         each device's memory is read and an over-limit device held. #1101:
         the account doctor runs when due. #2092: then each device probe down
-        past the health threshold queues one Grok wake. A failure of any step
-        is recorded and never stops the poll.
+        past the health threshold queues one Grok wake. #2283: then, hourly,
+        the orch host's disk use raises or clears its flag. A failure of any
+        step is recorded and never stops the poll.
         """
         if self.devices is None:
             return
@@ -647,6 +648,12 @@ class JobsMixin:
                 check_reachability(self.queue.now())
             except Exception as exc:
                 self.record_poll_error("devices", "-", exc, prefix="device wake:")
+        check_disk = getattr(self.devices, "check_disk", None)
+        if check_disk is not None:
+            try:
+                check_disk(self.queue.now())
+            except Exception as exc:
+                self.record_poll_error("devices", "-", exc, prefix="disk wake:")
 
     def _check_job_states(self) -> None:
         """#75: requeue jobs claimed but never started; fail dead jobs.
@@ -1019,7 +1026,8 @@ class JobsMixin:
         if job.request.recipient == QA_RECIPIENT:
             self.qa.job_failed(job)
             return
-        if job.request.action in ("stuck", "account-signin", "usage-record", "device-unreachable"):
+        if job.request.action in ("stuck", "account-signin", "usage-record", "device-unreachable",
+                                   "disk-usage-high"):
             self.queue.mark_failure_handled(job.id)
             return
         if job.request.recipient != "grok" and self._finished_identity(

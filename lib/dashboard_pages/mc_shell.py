@@ -11,12 +11,15 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from lib.dashboard_pages.cockpit import inbox_tickets
-from lib.dashboard_pages.common import _e
+from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.shell import _band, document, px_strip
+from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
 
+SHIPPED_WINDOW_SECONDS = 24 * 3600
+
 CSS = read_asset("css/mc_shell.css")
-SCRIPT = read_asset("js/mc_shell.js")
+SCRIPT = read_asset("js/mc_shell.js").replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
 
 
 class McPage(NamedTuple):
@@ -24,6 +27,24 @@ class McPage(NamedTuple):
     key: str
     label: str
     nav: str
+    pulse: bool = True
+
+
+class Slowest(NamedTuple):
+    stage: str
+    waiting: int
+    seconds: int
+    runner: bool
+
+
+class Pulse(NamedTuple):
+    working: int
+    waiting: int
+    shipped: int
+    slowest: Slowest | None
+    you: int
+    driver: int | None
+    down: int | None
 
 
 MC_NAV = (
@@ -35,7 +56,7 @@ MC_NAV = (
 )
 
 MC_PAGES = (
-    McPage("floor.html", "floor", "Floor", "floor"),
+    McPage("floor.html", "floor", "Floor", "floor", pulse=False),
     McPage("inbox.html", "inbox", "Inbox", "inbox"),
     McPage("backlog.html", "backlog", "Backlog", "tickets"),
     McPage("tickets.html", "tickets", "Tickets", "tickets"),
@@ -44,6 +65,69 @@ MC_PAGES = (
     McPage("machine.html", "machine", "Machine", "machine"),
     McPage("accounts.html", "accounts", "Accounts", "machine"),
 )
+
+
+def driver_waiting(snapshot: dict) -> int | None:
+    rows = snapshot.get("driver_inbox")
+    if not isinstance(rows, list):
+        return None
+    return len(rows) + ((snapshot.get("attention") or {}).get("driver") or {}).get("more", 0)
+
+
+def _stage(name: str, ages: list[int | None], runner: bool = False) -> Slowest | None:
+    known = sorted(age for age in ages if age is not None)
+    return Slowest(name, len(ages), known[(len(known) - 1) // 2], runner) if known else None
+
+
+def _slowest(snapshot: dict, columns: list[dict]) -> Slowest | None:
+    stages = [_stage(col["name"], [card["ticket"].get("state_age_seconds") for card in col["cards"]
+                                   if card["kind"] not in ("live", "stale")]) for col in columns]
+    ci = [card for card in snapshot["ci_lane"]["cards"].values() if card["wait"]]
+    stages.append(_stage("CI", [card["wait"]["waiting_seconds"] for card in ci],
+                         all(card["status"] == "queued" for card in ci)))
+    return max(filter(None, stages), key=lambda stage: stage.seconds, default=None)
+
+
+def pulse_model(snapshot: dict) -> Pulse:
+    tickets = board(snapshot)
+    columns = [col for col in tickets["columns"] if col["phase"] != "Stop"]
+    health = snapshot.get("health") or {}
+    rows = [row for row in health.get("components") or [] if row.get("configured") is not False]
+    return Pulse(
+        working=len(snapshot["running"]),
+        waiting=sum(card["kind"] not in ("live", "stale") for col in columns for card in col["cards"]),
+        shipped=sum(card["ago"] is not None and 0 <= card["ago"] <= SHIPPED_WINDOW_SECONDS
+                    for card in tickets["shelf"]["tiles"]),
+        slowest=_slowest(snapshot, columns),
+        you=len(inbox_tickets(snapshot)),
+        driver=driver_waiting(snapshot),
+        down=sum(row["state"] == "down" for row in rows) if health.get("known") else None,
+    )
+
+
+def _pulse(snapshot: dict) -> str:
+    pulse = pulse_model(snapshot)
+    links = [
+        ("working", "floor.html", f"<b>{pulse.working}</b> working"),
+        ("waiting", "floor.html", f"<b>{pulse.waiting}</b> waiting"),
+        ("shipped", "tickets.html", f"<b>{pulse.shipped}</b> shipped in 24h"),
+    ]
+    if pulse.slowest:
+        stage = pulse.slowest
+        runner = " for a runner" if stage.runner else ""
+        links.append(("slowest", "floor.html", f"slowest point: {_e(stage.stage)} · <b>{stage.waiting}</b> waiting "
+                                               f"<b>{_e(duration(stage.seconds))}</b>{runner}"))
+    links.append(("you", "inbox.html", f"you <b>{pulse.you}</b>"))
+    if pulse.driver is not None:
+        links.append(("driver", "inbox.html", f"driver <b>{pulse.driver}</b>"))
+    machine = "unknown" if pulse.down is None else f"<b>{pulse.down}</b> down" if pulse.down else "ok"
+    links.append(("machine", "machine.html", f"machine {machine}"))
+    sep = '<span class="mc-sep" aria-hidden="true"> · </span>'
+    return (
+        '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">'
+        + sep.join(f'<a href="{href}" data-metric="{metric}">{text}</a>' for metric, href, text in links)
+        + "</nav>"
+    )
 
 
 def _inbox_link(count: int) -> str:
@@ -79,6 +163,7 @@ def _mc_topbar(snapshot: dict, page: McPage) -> str:
         '<div class="fresh-bar" id="fresh-bar" hidden><span class="fresh-blk" aria-hidden="true"></span>'
         '<b id="fresh-head" aria-hidden="true"></b><span id="fresh-text" aria-hidden="true"></span>'
         '<span class="vh" id="fresh-say" role="alert"></span></div>'
+        f"{_pulse(snapshot) if page.pulse else ''}"
         "</header>"
     )
 

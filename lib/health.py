@@ -126,6 +126,12 @@ mounted), and free space and use of the orch host's checkout filesystem and
 each probed device's workdir_root. A failed, stale (3 * DISK_SECONDS),
 never-made or unprobed measurement is `no reading` with its reason, never a
 number. Disk rows change no exit status and raise no attention item.
+
+Self-heal decisions (#2330): each self-heal pass (lib/heal.py) writes one row
+per component it owns on its device into the `self_heal` table
+(HEAL_SCHEMA): the decision, a reason code from heal.HEAL_REASONS, and the
+numbers behind it (backoff end, last restart, restart exit code), never free
+text. Each account replaces only the rows of the services it owns.
 """
 
 from __future__ import annotations
@@ -391,7 +397,7 @@ def _create(path: Path, like: Path) -> None:
         os.close(fd)
 
 
-def _share_sidecars(path: Path) -> None:
+def share_sidecars(path: Path) -> None:
     """Give the -wal and -shm files the health file's permission bits and group."""
     mode, gid = _sharing(path)
     for suffix in ("-wal", "-shm"):
@@ -438,7 +444,7 @@ class HealthStore:
         """First open: WAL, so a reader never blocks a beat, and the columns an
         older file lacks."""
         connection.execute("PRAGMA journal_mode = WAL")
-        _share_sidecars(self.path)
+        share_sidecars(self.path)
         with connection:
             connection.execute(_SCHEMA)
             connection.execute(_DISK_SCHEMA)
@@ -1601,6 +1607,20 @@ def read_device_sync(db: Path) -> list[device_sync.Row]:
 
 INODE_ALERT_PERCENT = 85
 STORAGE_TIMEOUT = 15.0
+DISK_ALERT_GIB = 300
+
+
+def disk_alert_bytes(environ: Mapping[str, str] = os.environ) -> int:
+    try:
+        gib = float(environ.get("ORCH_DISK_ALERT_GIB", DISK_ALERT_GIB))
+    except ValueError:
+        gib = DISK_ALERT_GIB
+    if not 0 < gib < math.inf:
+        gib = DISK_ALERT_GIB
+    return int(gib * 2**30)
+
+
+DISK_ALERT_BYTES = disk_alert_bytes()
 
 
 @dataclass(frozen=True)
@@ -1611,6 +1631,7 @@ class Storage:
     inodes: int | None
     free: int | None = None
     error: str | None = None
+    used_bytes: int | None = None
 
     @property
     def alert(self) -> bool:
@@ -1645,7 +1666,8 @@ def box_storage(device: str, paths: Iterable[Path],
         found.append(Storage(device, str(mount),
                              _df_percent(st.f_blocks - st.f_bfree, st.f_bavail),
                              _df_percent(st.f_files - st.f_ffree, st.f_ffree),
-                             st.f_bavail * st.f_frsize))
+                             st.f_bavail * st.f_frsize,
+                             used_bytes=(st.f_blocks - st.f_bfree) * st.f_frsize))
     return found
 
 
@@ -1732,6 +1754,22 @@ CREATE TABLE IF NOT EXISTS {DISK_TABLE} (
     measured_at REAL NOT NULL,
     error TEXT,
     PRIMARY KEY (device, kind)
+)
+"""
+HEAL_TABLE = "self_heal"
+HEAL_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {HEAL_TABLE} (
+    component TEXT NOT NULL,
+    device TEXT NOT NULL,
+    bot TEXT NOT NULL DEFAULT '',
+    service TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    code TEXT NOT NULL,
+    until REAL,
+    restarted_at REAL,
+    exit_code INTEGER,
+    pass_at REAL NOT NULL,
+    PRIMARY KEY (component, device, bot)
 )
 """
 _DISK_COLUMNS = "device, kind, size_bytes, free_bytes, used_percent, measured_at, error"

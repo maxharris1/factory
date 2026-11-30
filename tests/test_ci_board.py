@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from lib.ci_lane import ci_lane
-from lib.dashboard import _ci_pool, _ci_runs, collect_snapshot
+from lib.dashboard import _ci_pool, _ci_runs, _tables, collect_snapshot
 from lib.dashboard_pages.ci import ci_popup
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatch.types import (
@@ -175,7 +175,7 @@ class Board:
 
     def pool(self) -> dict:
         with self.queue.connect() as connection:
-            return _ci_pool(connection, self.now[0])
+            return _ci_pool(connection, self.now[0], _tables(connection))
 
     def rows(self) -> list[dict[str, object]]:
         with self.queue.connect() as connection:
@@ -947,6 +947,7 @@ def test_a_ci_runner_project_shows_one_slot_per_runner_in_its_pool(tmp_path: Pat
     assert board.pool() == {
         "state": "live",
         "age_seconds": 0,
+        "reads": [{"repo": POOL_REPO, "read_at": 1000.0, "age_seconds": 0, "ok": True, "error": None}],
         "runners": [
             {"repo": POOL_REPO, "name": "box-1", "os": "Linux", "status": "offline",
              "busy": False, "labels": list(LINUX)},
@@ -967,7 +968,7 @@ def test_a_project_without_ci_runner_never_reads_the_pool(tmp_path: Path) -> Non
     board.pool_cycle(project(ci_runner=None), FactoryRead("Owner/Broken", None, "unreadable"))
 
     assert board.github.pool_reads == []
-    assert board.pool() == {"state": "unread", "age_seconds": None, "runners": []}
+    assert board.pool() == {"state": "unread", "age_seconds": None, "reads": [], "runners": []}
 
 
 def test_a_failed_read_keeps_the_last_pool_until_a_good_read_replaces_it(tmp_path: Path) -> None:
@@ -990,6 +991,44 @@ def test_a_failed_read_keeps_the_last_pool_until_a_good_read_replaces_it(tmp_pat
     assert board.pool()["age_seconds"] == 0
 
 
+def test_a_failed_read_carries_its_error_and_time_until_a_good_read_clears_it(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = RuntimeError("HTTP 502")
+    board.pool_cycle(project())
+
+    board.now[0] += 30
+    assert board.pool() == {
+        "state": "unread",
+        "age_seconds": None,
+        "reads": [{"repo": POOL_REPO, "read_at": 1000.0, "age_seconds": 30, "ok": False,
+                   "error": "RuntimeError: HTTP 502"}],
+        "runners": [],
+    }
+
+    board.github.pool[POOL_REPO] = POOL
+    board.pool_cycle(project())
+
+    assert board.pool()["reads"] == [
+        {"repo": POOL_REPO, "read_at": 1030.0, "age_seconds": 0, "ok": True, "error": None}
+    ]
+
+
+def test_a_read_error_is_redacted_and_capped(tmp_path: Path) -> None:
+    token = "ghp_" + "Q7x" * 8
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = RuntimeError(
+        f"gh api https://api.github.com/repos/owner/repo/actions/runners with {token} " + "x" * 600
+    )
+    board.pool_cycle(project())
+
+    (read,) = board.pool()["reads"]
+    assert token not in read["error"] and "api.github.com" not in read["error"]
+    assert read["error"].startswith("RuntimeError: gh api [redacted-url] with [redacted-token] x")
+    with board.queue.connect() as connection:
+        (stored,) = connection.execute("SELECT error FROM ci_pool_reads").fetchone()
+    assert len(stored) == 500
+
+
 def test_a_pool_goes_stale_after_five_minutes_and_drops_after_a_day(tmp_path: Path) -> None:
     board = Board(tmp_path)
     board.github.pool[POOL_REPO] = POOL
@@ -1003,7 +1042,7 @@ def test_a_pool_goes_stale_after_five_minutes_and_drops_after_a_day(tmp_path: Pa
 
     board.now[0] += DAY
     board.pool_cycle(project(ci_runner=None))
-    assert board.pool() == {"state": "unread", "age_seconds": None, "runners": []}
+    assert board.pool() == {"state": "unread", "age_seconds": None, "reads": [], "runners": []}
 
 
 def test_a_broken_pool_never_fails_the_poll_cycle(tmp_path: Path) -> None:

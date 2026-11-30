@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
-from lib import device_wake, health, linear_webhook, usage_readings, usage_refresh, worktrees
+from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, worktrees
 from lib.dashboard_push import LivePusher, PollPusher, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
@@ -206,6 +206,7 @@ def _runtime(
                 memory=functools.partial(read_memory, transport),
                 sign_ins=functools.partial(usage_refresh.poll_pass, queue, SshTransport(), repo),
                 device_wake=functools.partial(device_wake.announce, queue, repo),
+                disk_wake=functools.partial(disk_wake.announce, queue, repo),
             )
     feeder = None
     if not create and any(project.intake is not None for project in config.projects):

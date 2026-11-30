@@ -451,6 +451,9 @@ def test_orchestrator_skill_pinned_and_matches_full_wake_table() -> None:
     unreachable = next(line for line in text.splitlines() if line.startswith("| `device-unreachable` |"))
     for phrase in ("`ssh@<device>`", "Tell Max once", "fix SSH", "Never run ssh"):
         assert phrase in unreachable
+    disk = next(line for line in text.splitlines() if line.startswith("| `disk-usage-high` |"))
+    for phrase in ("`disk@<host>`", "`ORCH_DISK_ALERT_GIB`", "one wake a day", "Tell Max once", "Never delete files"):
+        assert phrase in disk
 
     unit = ROOT / "deploy" / "orch-orchestrator.service"
     assert unit.is_file()

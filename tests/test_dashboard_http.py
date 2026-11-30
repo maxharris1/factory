@@ -324,6 +324,8 @@ class FakeGitHub(ThreadingHTTPServer):
         self.calls: list[str] = []
         self.fail: int | None = None
         self.lock = threading.Lock()
+        self.comment_hold: threading.Event | None = None
+        self.comment_held = threading.Event()
 
     @property
     def base(self) -> str:
@@ -376,7 +378,13 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             return
         found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/comments/(\d+)", self.path)
         if found and self._token() in IDENTITIES and (found[1], found[2]) in fake.comments:
-            self._reply(200, fake.comments[(found[1], found[2])])
+            with fake.lock:
+                payload = fake.comments[(found[1], found[2])]
+                hold, fake.comment_hold = fake.comment_hold, None
+            if hold is not None:
+                fake.comment_held.set()
+                assert hold.wait(5)
+            self._reply(200, payload)
             return
         self._reply(404, {"message": "Not Found"})
 
@@ -1091,11 +1099,12 @@ def test_no_credential_reaches_a_response_page_or_log(
     assert act(client, "43", "answer", "canary run", expect_state="capped")[0] == 409
     assert act(client, "12", "ok", head=HEAD)[0] == 201
     fake_github.comments[(REPO, ASK_ID)] = github_comment("canary run")
-    assert ask(client)[0] == 200
-    assert ask(client, f"repo={REPO}&id=9004")[0] == 404
     fake_github.fail = 403
     assert ask(client)[0] == 502
     fake_github.fail = None
+    assert ask(client)[0] == 200
+    assert ask(client)[0] == 200
+    assert ask(client, f"repo={REPO}&id=9004")[0] == 404
     settings_from = len(client.seen)
     assert change(client)[0] == 202
     assert change(client, expect=5)[0] == 409
@@ -1443,6 +1452,13 @@ def ask_client(serve_actions, fake_github, actions_site: Path) -> Client:
     return client
 
 
+@pytest.fixture
+def ask_clock(ask_client: Client) -> list[float]:
+    now = [1000.0]
+    ask_client.server.actions.asks.clock = lambda: now[0]
+    return now
+
+
 def test_the_approver_reads_a_comment_the_snapshot_names(ask_client: Client, fake_github) -> None:
     fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour should the widget be?")
     assert ask(ask_client) == (200, {
@@ -1453,10 +1469,13 @@ def test_the_approver_reads_a_comment_the_snapshot_names(ask_client: Client, fak
     assert comment_reads(fake_github) == [f"GET /repos/{REPO}/issues/comments/{ASK_ID}"]
 
 
-def test_a_long_comment_is_cut_to_8000_characters(ask_client: Client, fake_github) -> None:
+def test_a_long_comment_is_cut_to_8000_characters(
+    ask_client: Client, fake_github, ask_clock: list[float]
+) -> None:
     fake_github.comments[(REPO, ASK_ID)] = github_comment("q" * 8001)
     status, reply = ask(ask_client)
     assert (status, reply["text"], reply["truncated"]) == (200, "q" * 8000, True)
+    ask_clock[0] += 60
     fake_github.comments[(REPO, ASK_ID)] = github_comment("q" * 8000)
     status, reply = ask(ask_client)
     assert (status, reply["text"], reply["truncated"]) == (200, "q" * 8000, False)
@@ -1569,6 +1588,106 @@ def test_github_401_reading_a_comment_ends_the_session_and_clears_the_cookie(
     ), set_cookies
     assert "factory_session" not in client.cookies
     assert client.session() == {"signed_in": False, "account_signin": False}
+
+
+def test_ask_caches_a_comment_for_60_seconds(
+    ask_client: Client, fake_github, ask_clock: list[float]
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?")
+    assert ask(ask_client)[1]["text"] == "Which colour?"
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour, edited?")
+    ask_clock[0] += 59.9
+    assert ask(ask_client)[1]["text"] == "Which colour?"
+    assert ask(ask_client, f"repo={REPO.upper()}&id={ASK_ID}")[1]["text"] == "Which colour?"
+    assert len(comment_reads(fake_github)) == 1
+    ask_clock[0] += 0.1
+    assert ask(ask_client)[1]["text"] == "Which colour, edited?"
+    assert len(comment_reads(fake_github)) == 2
+
+
+def test_a_cached_comment_still_needs_the_approver_and_the_snapshot(
+    ask_client: Client, fake_github, actions_site: Path, ask_clock: list[float]
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?")
+    assert ask(ask_client)[0] == 200
+    assert ask(Client(ask_client.port)) == (401, {"error": "no-session"})
+    _forge(ask_client, "someone-else")
+    assert ask(ask_client) == (403, {"error": "not-approver"})
+    assert ask(ask_client, f"repo={REPO}&id=9004") == (403, {"error": "not-approver"})
+    assert len(comment_reads(fake_github)) == 1
+
+
+def test_a_cached_comment_is_refused_once_the_snapshot_drops_it(
+    ask_client: Client, fake_github, actions_site: Path, ask_clock: list[float]
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?")
+    assert ask(ask_client)[0] == 200
+    (actions_site / "status.json").write_text(json.dumps({**SNAPSHOT, "tickets": []}), "utf-8")
+    assert ask(ask_client) == (404, {"error": "not-in-snapshot"})
+    assert len(comment_reads(fake_github)) == 1
+
+
+def test_a_failed_read_is_not_cached(
+    ask_client: Client, fake_github, ask_clock: list[float]
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?")
+    fake_github.fail = 403
+    assert ask(ask_client)[0] == 502
+    fake_github.fail = None
+    assert ask(ask_client)[1]["text"] == "Which colour?"
+    assert len(comment_reads(fake_github)) == 2
+
+
+def test_an_older_overlapping_read_does_not_replace_a_newer_cached_comment(
+    ask_client: Client, fake_github, ask_clock: list[float]
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("old")
+    release = threading.Event()
+    fake_github.comment_hold = release
+    first: list[tuple[int, dict]] = []
+    slow = threading.Thread(target=lambda: first.append(ask(ask_client)))
+    slow.start()
+    try:
+        assert fake_github.comment_held.wait(5)
+        fake_github.comments[(REPO, ASK_ID)] = github_comment("edited")
+        assert ask(ask_client)[1]["text"] == "edited"
+    finally:
+        release.set()
+        slow.join(5)
+    assert first[0][1]["text"] == "old"
+    assert ask(ask_client)[1]["text"] == "edited"
+    assert len(comment_reads(fake_github)) == 2
+
+
+def test_ask_caps_github_reads_per_session_per_minute(
+    ask_client: Client, fake_github, actions_site: Path, ask_clock: list[float]
+) -> None:
+    ids = [str(9100 + n) for n in range(32)]
+    rows = [_row(str(100 + n), "waiting-max", "question", ["answer"], comment_id=comment_id)
+            for n, comment_id in enumerate(ids)]
+    (actions_site / "status.json").write_text(json.dumps({**SNAPSHOT, "tickets": rows}), "utf-8")
+    for comment_id in ids:
+        fake_github.comments[(REPO, comment_id)] = github_comment(f"ask {comment_id}")
+    for comment_id in ids[:30]:
+        ask_clock[0] += 1
+        assert ask(ask_client, f"repo={REPO}&id={comment_id}")[0] == 200
+    assert ask(ask_client, f"repo={REPO}&id={ids[30]}") == (
+        429, {"error": "rate-limited", "retry_after": 31})
+    assert len(comment_reads(fake_github)) == 30
+    assert ask(ask_client, f"repo={REPO}&id={ids[29]}")[1]["text"] == f"ask {ids[29]}"
+    assert len(comment_reads(fake_github)) == 30
+
+    other = Client(ask_client.port)
+    other.server = ask_client.server
+    assert other.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert ask(other, f"repo={REPO}&id={ids[30]}")[0] == 200
+    assert len(comment_reads(fake_github)) == 31
+
+    ask_clock[0] = 1061
+    assert ask(ask_client, f"repo={REPO}&id={ids[31]}")[0] == 200
+    assert ask(ask_client, f"repo={REPO}&id={ids[0]}") == (
+        429, {"error": "rate-limited", "retry_after": 1})
+    assert len(comment_reads(fake_github)) == 32
 
 
 def test_gh_result_renders_the_github_status_and_hint(tmp_path: Path) -> None:

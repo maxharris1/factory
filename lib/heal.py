@@ -76,6 +76,14 @@ Each restart and escalation is one line in self-heal.log; a skip, a
 deferral or a drain is logged only when a component's decision changes.
 State is self-heal.state.json beside it, written atomically.
 
+Recorded decisions (#2330): after saving its state, a pass that is not a dry
+run replaces this account's rows in the `self_heal` table of orch.health.db
+(health.HEAL_SCHEMA) with one row per component it considered: its decision
+(restart, skip, defer, drain, settling or none), a code from HEAL_REASONS,
+when a backoff ends (`until`), when a settling component was restarted
+(`restarted_at`) and a restart's exit code. It never creates the health file,
+and a failed write is one log line; the pass and its state are unchanged.
+
 `orch heal deploy` (lib/self_deploy.py, #219) is the step before: it moves
 the checkout to origin/main, so this pass sees the stale code. `orch heal
 devices` (lib/device_deploy.py, #297) then brings each remote device's
@@ -95,7 +103,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TextIO
+from typing import NamedTuple, TextIO
 
 from lib import account_doctor, health
 from lib.grok_delivery import GrokDeliveryError, WebhookResult, authorization, send_webhook
@@ -124,6 +132,11 @@ DEFER = "defer"
 DRAIN = "drain"
 ESCALATE = "escalate"
 SIGNIN_HELD = "stale code, a sign-in or sign-out holds a pair"
+LISTENER_BUSY = "stale code, busy with a delivery"
+HELD_STOPPED = "held stopped"
+NOT_RESTARTING = "not restarting: "
+SHARED_BACKOFF = "shared with a component in backoff"
+DRAINING = "stale code, waiting for the waiter to stop claiming"
 DRAIN_ESCALATE_SECONDS = 2 * 60 * 60
 ACK_POLLS = 20
 ACK_POLL_SECONDS = 0.5
@@ -178,6 +191,36 @@ class KeyState:
     restarted_at: float | None = None
 
 
+_CODES: dict[str, tuple[str, str]] = {
+    "restarted": (RESTART, "restarted"),
+    "restart-failed": (RESTART, "restart command failed"),
+    "held-stopped": (SKIP, HELD_STOPPED),
+    "port-held": (SKIP, "port held by another owner, a restart cannot win it"),
+    "backoff": (SKIP, f"{MAX_ATTEMPTS} restarts in {WINDOW_SECONDS // 60}m, backing off"),
+    "backoff-shared": (SKIP, f"restart {SHARED_BACKOFF}"),
+    "listener-busy": (DEFER, LISTENER_BUSY),
+    "signin-held": (DEFER, SIGNIN_HELD),
+    "draining": (DRAIN, DRAINING),
+    "settling": ("settling", "restarted recently, waiting for it to come up"),
+    "ok": ("none", "nothing to do"),
+}
+HEAL_REASONS: dict[str, str] = {code: text for code, (_, text) in _CODES.items()}
+
+
+class Decision(NamedTuple):
+    """One component's row in health.HEAL_TABLE, less the pass time."""
+
+    component: str
+    device: str
+    bot: str
+    service: str
+    decision: str
+    code: str
+    until: float | None = None
+    restarted_at: float | None = None
+    exit_code: int | None = None
+
+
 def service_of(component: str, bot: str) -> str | None:
     """The service id that restarts a component, or None (the dashboard
     writer and device probes have none)."""
@@ -206,6 +249,11 @@ def service_log(service: str, state_dir: Path) -> Path:
 
 def port_held(item: Mapping) -> bool:
     return item.get("state") == health.DOWN and str(item.get("reason") or "").startswith(health.PORT_HELD)
+
+
+def _acts_on(item: Mapping, service: str | None, facts: Facts) -> bool:
+    return (service is not None and item.get("device") == facts.device
+            and bool(item.get("configured", True)) and service in facts.owned)
 
 
 def _recent(times: Sequence[float], now: float) -> list[float]:
@@ -247,12 +295,7 @@ def decide(
     spent: set[str] = set()
     for item in report.get("components") or ():
         service = service_of(item.get("component", ""), item.get("bot", ""))
-        if (
-            service is None
-            or item.get("device") != facts.device
-            or not item.get("configured", True)
-            or service not in facts.owned
-        ):
+        if not _acts_on(item, service, facts):
             continue
         label = item["label"]
         key = states.get(label, KeyState())
@@ -270,12 +313,12 @@ def decide(
             need = None
         if service in facts.held:
             if need is not None:
-                actions.append(act(SKIP, "held stopped"))
+                actions.append(act(SKIP, HELD_STOPPED))
             continue
         if port_held(item):
             if key.alerted != item["reason"]:
                 actions.append(act(ESCALATE, item["reason"]))
-            actions.append(act(SKIP, f"not restarting: {item['reason']}"))
+            actions.append(act(SKIP, f"{NOT_RESTARTING}{item['reason']}"))
             continue
         escalation = _escalation(key, attempts, now, broken=need is not None)
         if escalation is not None:
@@ -284,7 +327,7 @@ def decide(
         if need is None or (restarts and now - max(restarts) < SETTLE_SECONDS):
             continue
         if item.get("state") != health.DOWN and service == LISTENER_SERVICE and facts.listener_busy:
-            actions.append(act(DEFER, "stale code, busy with a delivery"))
+            actions.append(act(DEFER, LISTENER_BUSY))
             continue
         if item.get("state") != health.DOWN and service == SIGNIN_BROKER_SERVICE and facts.signin_busy:
             actions.append(act(DEFER, SIGNIN_HELD))
@@ -294,7 +337,7 @@ def decide(
             acked = bool(report.get("code_version")) and (
                 facts.drain_acked.get(bot) == str(report.get("code_version")))
             if not acked:
-                actions.append(act(DRAIN, "stale code, waiting for the waiter to stop claiming"))
+                actions.append(act(DRAIN, DRAINING))
                 since = facts.drain_since.get(bot)
                 if (escalation is None and since is not None
                         and now - since >= DRAIN_ESCALATE_SECONDS
@@ -310,8 +353,7 @@ def decide(
             continue
         actions.append(act(RESTART, need))
     return [
-        replace(a, kind=SKIP, reason=f"backoff: {a.service} shared with a component "
-                                     f"in backoff ({a.reason})")
+        replace(a, kind=SKIP, reason=f"backoff: {a.service} {SHARED_BACKOFF} ({a.reason})")
         if a.kind == RESTART and a.service in spent else a
         for a in actions
     ]
@@ -342,6 +384,87 @@ def _record_restart(key: KeyState, action: Action, version: str, code: int, now:
         if pending is None:
             return
     key.attempts = _recent(key.attempts, now) + [now]
+
+
+def _code(action: Action, exit_code: int | None) -> str:
+    if action.kind == RESTART:
+        return "restarted" if exit_code == 0 else "restart-failed"
+    if action.kind == DRAIN:
+        return "draining"
+    if action.kind == DEFER:
+        return "signin-held" if action.reason == SIGNIN_HELD else "listener-busy"
+    if action.reason == HELD_STOPPED:
+        return "held-stopped"
+    if action.reason.startswith(NOT_RESTARTING):
+        return "port-held"
+    return "backoff-shared" if SHARED_BACKOFF in action.reason else "backoff"
+
+
+def decisions(report: Mapping, actions: Sequence[Action], states: Mapping[str, KeyState],
+              facts: Facts, exits: Mapping[str, int], now: float) -> list[Decision]:
+    """One row per component `decide` considers: what this pass did with it
+    and why. `exits` holds each restarted service's exit code."""
+    chosen = {a.label: a for a in actions if a.kind != ESCALATE}
+    rows: list[Decision] = []
+    for item in report.get("components") or ():
+        service = service_of(item.get("component", ""), item.get("bot", ""))
+        if not _acts_on(item, service, facts):
+            continue
+        key = states.get(item["label"], KeyState())
+        action = chosen.get(item["label"])
+        until = restarted_at = exit_code = None
+        if action is None:
+            restarts = _restarts(key)
+            broken = item.get("state") == health.DOWN or item.get("stale_code")
+            settling = bool(broken and restarts) and now - max(restarts) < SETTLE_SECONDS
+            code = "settling" if settling else "ok"
+            restarted_at = max(restarts) if settling else None
+        else:
+            code = _code(action, exits.get(service))
+            if action.kind == RESTART:
+                exit_code = exits.get(service)
+            if code == "backoff":
+                attempts = sorted(_recent(key.attempts, now))
+                until = attempts[len(attempts) - MAX_ATTEMPTS] + WINDOW_SECONDS
+        rows.append(Decision(item.get("component", ""), item["device"], item.get("bot", ""),
+                             service, _CODES[code][0], code, until, restarted_at, exit_code))
+    # A shared restart resumes only once every component on it is out of backoff.
+    ends: dict[str, float] = {}
+    for row in rows:
+        if row.code == "backoff":
+            ends[row.service] = max(ends.get(row.service, row.until), row.until)
+    return [row._replace(until=ends.get(row.service)) if row.code == "backoff-shared" else row
+            for row in rows]
+
+
+def publish(rows: Sequence[Decision], facts: Facts, now: float,
+            log: Callable[[str], None]) -> None:
+    """Replace this account's rows in the health file's decision table.
+    Best effort: never creates the file, never raises."""
+    if facts.db is None:
+        return
+    path = health.health_path(facts.db)
+    owned = sorted(facts.owned)
+    columns = ", ".join((*Decision._fields, "pass_at"))
+    try:
+        if not path.is_file():
+            return
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True,
+                                     timeout=health.BUSY_SECONDS,
+                                     isolation_level=None)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(health.HEAL_SCHEMA)
+            connection.execute(
+                f"DELETE FROM {health.HEAL_TABLE} WHERE device = ? "
+                f"AND service IN ({', '.join('?' * len(owned))})", (facts.device, *owned))
+            connection.executemany(
+                f"INSERT INTO {health.HEAL_TABLE} ({columns}) "
+                f"VALUES ({', '.join('?' * (len(Decision._fields) + 1))})",
+                [(*row, now) for row in rows])
+            connection.execute("COMMIT")
+        health.share_sidecars(path)
+    except (sqlite3.Error, OSError) as exc:
+        log(f"decisions not recorded ({type(exc).__name__})")
 
 
 # --- state and log ---------------------------------------------------------------------------
@@ -586,6 +709,8 @@ def heal(
         key.attempts = _recent(key.attempts, now)
         key.failures = _recent(key.failures, now)
     save_state(state_dir / STATE_NAME, states)
+    if report.get("known") and not dry_run:
+        publish(decisions(report, actions, states, facts, done, now), facts, now, log)
     return actions
 
 

@@ -77,6 +77,7 @@ ACTIONS = (
     "account-signin",
     "usage-record",
     "device-unreachable",
+    "disk-usage-high",
 )
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
 QA_RECIPIENT = "qa"

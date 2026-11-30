@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import json
 import os
 import signal
@@ -15,7 +16,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import get_args
 
-from lib import health, linear_webhook, usage_readings, usage_record, usage_refresh
+from lib import (
+    account_doctor,
+    account_home,
+    health,
+    linear_webhook,
+    usage_readings,
+    usage_record,
+    usage_refresh,
+)
 from lib.eval_report import (
     EvalError,
     append_message,
@@ -299,3 +308,69 @@ def _usage_line(pair: usage_refresh.PairUsage) -> str:
     return (
         f"{pair.account}@{pair.device} {pair.status} 5h {percent(pair.five_hour)} 7d {percent(pair.seven_day)} {tail}"
     ).rstrip()
+
+
+def _accounts(argv: list[str]) -> int:
+    if argv[:1] == ["signin-broker"]:
+        from lib import signin_broker
+
+        return signin_broker.main(argv[1:])
+    parser = _Parser(prog="orch accounts", add_help=True, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    prepare = commands.add_parser("prepare", allow_abbrev=False)
+    prepare.add_argument("--device", required=True)
+    prepare.add_argument("--account")
+    prepare.add_argument("--machines", type=Path)
+    prepare.set_defaults(run=_accounts_prepare)
+    doctor = commands.add_parser("doctor", allow_abbrev=False)
+    doctor.add_argument("--db", type=Path)
+    doctor.add_argument("--machines", type=Path)
+    doctor.add_argument("--json", action="store_true")
+    doctor.set_defaults(run=_accounts_doctor)
+    args = parser.parse_args(argv)
+    return args.run(args, f"orch accounts {args.command}")
+
+
+def _accounts_prepare(args: argparse.Namespace, prog: str) -> int:
+    try:
+        machines = _machines_config(args.machines, required=True)
+        assert machines is not None
+        changes = account_home.prepare(
+            machines, args.device, getpass.getuser(), Path.home(), args.account
+        )
+    except ValueError as exc:
+        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 1
+    for change in changes:
+        print(f"{change.action} {change.path}" + (f" ({change.detail})" if change.detail else ""))
+    if not changes:
+        print("ok: nothing to change")
+    return 1 if any(change.action == "conflict" for change in changes) else 0
+
+
+def _accounts_doctor(args: argparse.Namespace, prog: str) -> int:
+    from lib import self_deploy
+
+    try:
+        path = _db_path(args.db)
+        machines = _machines_config(args.machines, required=True)
+        assert machines is not None
+        with contextlib.closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as connection:
+            rows = account_doctor.run(
+                connection, machines, SshTransport(), time.time(), self_deploy.own_repo(ROOT)
+            )
+    except (ValueError, WaitError) as exc:
+        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError) as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps([asdict(row) for row in rows]))
+        return 0
+    for row in rows:
+        print(f"{row.account}@{row.device} {row.status} {row.auth_method or '-'} {row.detail}".rstrip())
+    return 0
