@@ -1316,13 +1316,15 @@ _FLOCK_ON_START_OR_LOGIN_PATH = (
 # (`fetch --prune`, under `flock` on `<mirror>.lock`, made whole in
 # `<mirror>.new` and moved in) and borrows its objects through
 # `.git/objects/info/alternates`, as `clone --reference-if-able` does, so the
-# job's fetch copies only what the mirror lacks. The mirror never collects
-# garbage, so no borrower loses an object. No flock, a lock timeout, a mirror
-# that cannot be made or fetched, or any failed step of the borrowed checkout
-# falls back to the plain clone; only a `.git` this run made is removed first.
+# job's fetch copies only what the mirror lacks. The mirror keeps
+# lib/worktrees.py's `origin` layout, so either may find the other's clone,
+# and never collects garbage, so no borrower loses an object. No flock, a lock
+# timeout, a mirror that cannot be made or fetched, or a borrowed head whose
+# history or files cannot be read (checked before any file is written) falls
+# back to the plain clone; only a `.git` this run made is removed first.
 # A `.git` a rerun finds is never removed: it is reused or fetched into.
 _CHECKOUT = (
-    'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; f=; '
+    'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; '
     f"fail() {{ printf '{_CHECKOUT_MARK} %s\\n' \"$*\" >&2; exit 3; }}; "
     "export GIT_TERMINAL_PROMPT=0; "
     'lk=$(command -v flock 2>/dev/null); '
@@ -1340,16 +1342,13 @@ _CHECKOUT = (
     "if [ -d .git ] && t=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null); then "
     'exclude || fail "cannot write .git/info/exclude"; '
     f"printf '{_CHECKOUT_MARK} ok %s reused\\n' \"$t\"; exit 0; fi; "
+    'keep() { git --git-dir="$1" config gc.auto 0 && git --git-dir="$1" config gc.pruneExpire never '
+    '&& git --git-dir="$1" fetch -q --prune origin; }; '
     'refresh() { if [ -e "$c" ] || [ -L "$c" ]; then '
     '[ "$(git --git-dir="$c" rev-parse --is-bare-repository 2>/dev/null)" = true ] '
-    '&& git --git-dir="$c" config remote.origin.url "$u" '
-    '&& git --git-dir="$c" fetch -q --prune origin; '
+    '&& git --git-dir="$c" remote set-url origin "$u" && keep "$c"; '
     'else rm -rf -- "$c.new" && git init -q --bare "$c.new" >/dev/null '
-    '&& git --git-dir="$c.new" config gc.auto 0 '
-    '&& git --git-dir="$c.new" config gc.pruneExpire never '
-    '&& git --git-dir="$c.new" config remote.origin.url "$u" '
-    "&& git --git-dir=\"$c.new\" config remote.origin.fetch '+refs/heads/*:refs/heads/*' "
-    '&& git --git-dir="$c.new" fetch -q --prune origin && mv -- "$c.new" "$c"; fi; }; '
+    '&& git --git-dir="$c.new" remote add origin "$u" && keep "$c.new" && mv -- "$c.new" "$c"; fi; }; '
     'mirror() { [ -n "$lk" ] && mkdir -p -- "${c%/*}" '
     '&& { "$lk" -w "$w" 8 && refresh; } 8>>"$c.lock"; }; '
     'place() { why="git init failed"; git init -q . >/dev/null || return 1; '
@@ -1369,16 +1368,18 @@ _CHECKOUT = (
     'git remote set-head origin --auto >/dev/null 2>&1 || return 1; '
     "t=$(git rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}') || return 1; "
     "fi; "
+    'if [ -n "$1" ]; then why="cannot read $t from $1"; '
+    'git rev-list "$t" >/dev/null && git archive "$t" >/dev/null || return 1; fi; '
     'why="git checkout failed"; '
     'if [ -n "$n" ] && [ -n "$h" ] '
     '&& [ "$(git rev-parse -q --verify "refs/remotes/origin/$n^{commit}")" = "$t" ]; then '
-    'git checkout -q $f -B "$n" "$t" && git branch -q --set-upstream-to="origin/$n" "$n" || return 1; '
+    'git checkout -q -B "$n" "$t" && git branch -q --set-upstream-to="origin/$n" "$n" || return 1; '
     "else "
-    'git checkout -q $f --detach "$t" || return 1; '
+    'git checkout -q --detach "$t" || return 1; '
     "fi; }; "
     'via=clone; '
     'if [ -n "$c" ] && [ ! -e .git ] && [ ! -L .git ] && mirror; then '
-    'if place "$c"; then via=mirror; else rm -rf -- "$d/.git"; f=-f; fi; fi; '
+    'if place "$c"; then via=mirror; else rm -rf -- "$d/.git"; fi; fi; '
     '[ "$via" = mirror ] || place "" || fail "$why"; '
     'exclude || fail "cannot write .git/info/exclude"; '
     f"printf '{_CHECKOUT_MARK} ok %s new %s\\n' \"$t\" \"$via\""

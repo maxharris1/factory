@@ -718,7 +718,7 @@ def test_a_new_checkout_borrows_the_mirrors_objects_and_copies_none(tmp_path: Pa
     assert m.checkout("job1") == f"orch-checkout: ok {head} new mirror"
 
     assert git("rev-parse", "--is-bare-repository", cwd=m.mirror) == "true"
-    assert git("rev-parse", "refs/heads/main", cwd=m.mirror) == head
+    assert git("rev-parse", "refs/remotes/origin/main", cwd=m.mirror) == head
     assert m.alternates("job1") == f"{m.mirror}/objects\n"
     assert m.own_objects("job1")["count"] == "0"
     assert m.own_objects("job1")["in-pack"] == "0"
@@ -731,14 +731,14 @@ def test_a_new_checkout_borrows_the_mirrors_objects_and_copies_none(tmp_path: Pa
 def test_the_next_checkout_fetches_the_mirror_with_prune(tmp_path: Path) -> None:
     m = Mirrored(tmp_path)
     m.checkout("job1")
-    assert git("rev-parse", "refs/heads/gone", cwd=m.mirror)
+    assert git("rev-parse", "refs/remotes/origin/gone", cwd=m.mirror)
     newer = m.commit("CHANGE", "two\n")
     git("branch", "-D", "gone", cwd=m.origin)
 
     assert m.checkout("job2") == f"orch-checkout: ok {newer} new mirror"
 
-    assert git("rev-parse", "refs/heads/main", cwd=m.mirror) == newer
-    assert "refs/heads/gone" not in git("for-each-ref", cwd=m.mirror)
+    assert git("rev-parse", "refs/remotes/origin/main", cwd=m.mirror) == newer
+    assert "refs/remotes/origin/gone" not in git("for-each-ref", cwd=m.mirror)
     assert m.own_objects("job2")["count"] == "0"
     assert git("config", "gc.auto", cwd=m.mirror) == "0"
     assert git("config", "gc.pruneExpire", cwd=m.mirror) == "never"
@@ -771,7 +771,7 @@ def test_a_held_mirror_lock_times_out_to_the_plain_clone_and_the_mirror_is_untou
         started = time.monotonic()
         assert m.checkout("job2", wait=1) == f"orch-checkout: ok {newer} new clone"
         assert time.monotonic() - started < 30
-        assert git("rev-parse", "refs/heads/main", cwd=m.mirror) != newer
+        assert git("rev-parse", "refs/remotes/origin/main", cwd=m.mirror) != newer
     assert m.alternates("job2") is None
     assert git("rev-parse", "HEAD", cwd=m.job("job2")) == newer
 
@@ -820,7 +820,7 @@ def test_a_corrupt_mirror_falls_back_to_the_plain_clone_and_is_left_alone(tmp_pa
 def test_a_failed_checkout_with_alternates_falls_back_to_the_plain_clone(tmp_path: Path) -> None:
     m = Mirrored(tmp_path)
     m.checkout("job1")
-    blob = git("rev-parse", "main:README", cwd=m.mirror)
+    blob = git("rev-parse", "origin/main:README", cwd=m.mirror)
     loose = m.mirror / "objects" / blob[:2] / blob[2:]
     loose.chmod(0o644)
     loose.write_bytes(b"corrupt")
@@ -832,6 +832,36 @@ def test_a_failed_checkout_with_alternates_falls_back_to_the_plain_clone(tmp_pat
     assert (m.job("job2") / "README").read_text(encoding="utf-8") == "one\n"
     assert git("status", "--porcelain", "--untracked-files=all", cwd=m.job("job2")) == ""
     git("fsck", cwd=m.job("job2"))
+
+
+def test_an_existing_clone_at_the_mirror_path_is_borrowed_and_kept_from_gc(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    m.mirror.parent.mkdir(parents=True)
+    git("init", "--bare", "-q", str(m.mirror))
+    git("remote", "add", "origin", "file:///elsewhere", cwd=m.mirror)
+    head = git("rev-parse", "main", cwd=m.origin)
+
+    assert m.checkout("job1") == f"orch-checkout: ok {head} new mirror"
+
+    assert git("remote", "get-url", "origin", cwd=m.mirror) == f"file://{m.origin}"
+    assert git("config", "gc.auto", cwd=m.mirror) == "0"
+    assert git("config", "gc.pruneExpire", cwd=m.mirror) == "never"
+    assert m.own_objects("job1")["count"] == "0"
+
+
+def test_a_file_in_the_way_is_kept_and_fails_the_checkout_as_the_plain_clone_does(
+    tmp_path: Path,
+) -> None:
+    m = Mirrored(tmp_path)
+    m.job("job1").mkdir(parents=True)
+    (m.job("job1") / "README").write_text("mine\n", encoding="utf-8")
+
+    proc = m.start("job1")
+    out, err = proc.communicate(timeout=60)
+
+    assert proc.returncode == 3, out
+    assert "orch-checkout: git checkout failed" in err
+    assert (m.job("job1") / "README").read_text(encoding="utf-8") == "mine\n"
 
 
 def test_a_reruns_existing_git_is_never_wiped(tmp_path: Path) -> None:
