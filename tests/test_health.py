@@ -938,7 +938,7 @@ def test_health_text_lists_disk_after_storage_when_heartbeats_are_known() -> Non
         disk("mac", "device", at=None, error="not probed")))
     lines = health.render_lines(report, NOW)
     assert lines[-5:] == ["  storage pc /work: disk 40% (512 B free), inodes 10%",
-                          "  disk pc vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 1.2 TiB",
+                          "  disk pc vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 1.2 TiB (alert: at or over 400 GB)",
                           "  disk pc windows B:: 312.0 GiB free, 40% used",
                           "  disk box device: 67.1 GiB free, 48% used",
                           "  disk mac device: no reading (not probed)"]
@@ -1017,7 +1017,7 @@ def test_a_disk_reading_shows_bytes_and_a_missing_one_shows_no_reading_never_zer
 
     lines, data = shown(read)
     assert lines == ["  disk box vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 4.0 KiB",
-                     "  disk box windows B:: 2.3 MiB free, 40% used"]
+                     "  disk box windows B:: 2.3 MiB free, 40% used (alert: under 200 GB free)"]
     assert [(d["size_bytes"], d["free_bytes"], d["used_percent"], d["reading"]) for d in data] == [
         (4096, None, None, True), (None, 600 * 4096, 40, True)]
 
@@ -1147,6 +1147,82 @@ def test_the_poller_measures_disk_and_every_health_reader_shows_it(tmp_path: Pat
                                       (2**40 * 6 // 5, "1.2 TiB")])
 def test_bytes_are_shown_in_binary_units(n: int, shown: str) -> None:
     assert health._bytes(n) == shown
+
+
+GIB = 2**30
+
+
+@pytest.mark.parametrize("reading, alert", [
+    (disk("box", "vhdx", size=400 * GIB), "at or over 400 GB"),
+    (disk("box", "vhdx", size=400 * GIB - 1), None),
+    (disk("box", "windows", free=199 * GIB, used=90), "under 200 GB free"),
+    (disk("box", "windows", free=200 * GIB, used=90), None),
+    (disk("box", "device", free=100 * GIB, used=85), "at or over 85% used"),
+    (disk("box", "device", free=20 * GIB, used=84), None),
+    (disk("box", "device", free=19 * GIB, used=84), "under 20 GB free"),
+    (disk("box", "device", free=19 * GIB, used=95), "at or over 85% used, under 20 GB free"),
+    (disk("box", "device", at=NOW - 3 * health.DISK_SECONDS - 1, error="stale"), None),
+    (disk("box", "windows", at=None, error="never measured"), None),
+    (disk("box", "vhdx", error="not mounted"), None),
+])
+def test_a_disk_reading_alerts_only_past_its_kinds_line(reading: health.DiskReading, alert: str | None) -> None:
+    assert reading.alert == alert
+    assert health.HealthReport(known=True, disk=(reading,)).disk_alerts == ((reading,) if alert else ())
+
+
+def test_disk_rows_show_whole_gb_rounded_down_and_never_a_missing_number_as_zero() -> None:
+    rows = (disk("box", "vhdx", size=400 * GIB - 1), disk("box", "windows", free=346 * GIB + GIB // 2, used=81),
+            disk("pc", "device", free=120 * GIB, used=52),
+            disk("pc", "device", error="df exited 255"), disk("mac", "device", at=None))
+    data = health.report_json(health.HealthReport(known=True, disk=rows), NOW)["disk"]
+    assert [(d["label"], d["figure"], d["alert"], d["anchor"]) for d in data] == [
+        ("Ubuntu-24.04 VHDX", "399 GB", None, "disk-box-vhdx"),
+        ("B: (Windows volume)", "81% used, 346 GB free", None, "disk-box-windows"),
+        ("disk", "52% used, 120 GB free", None, "disk-pc-device"),
+        ("disk", "no reading (df exited 255)", None, "disk-pc-device"),
+        ("disk", "no reading", None, "disk-mac-device"),
+    ]
+    assert all("0 GB" not in d["figure"] for d in data[3:])
+
+
+def test_orch_health_names_each_disk_alert_and_keeps_its_exit_status(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    store(db).record_disk([disk("box", "vhdx", size=410 * GIB, at=NOW - 60),
+                           disk("box", "windows", free=150 * GIB, used=80, at=NOW - 60),
+                           disk("box", "device", free=300 * GIB, used=40, at=NOW - 60)])
+    report = health.load_report(db, NOW, machines=machines_config(tmp_path), root=tmp_path / "no-checkout")
+    assert [d.alert for d in report.disk_alerts] == ["at or over 400 GB", "under 200 GB free"]
+    lines = health.render_lines(report, NOW)
+    assert "  disk box vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 410.0 GiB (alert: at or over 400 GB)" in lines
+    assert "  disk box windows B:: 150.0 GiB free, 80% used (alert: under 200 GB free)" in lines
+    assert "  disk box device: 300.0 GiB free, 40% used" in lines
+    data = health.report_json(report, NOW)
+    assert data["disk_alerts"] == 2
+    assert [d["alert"] for d in data["disk"][:3]] == ["at or over 400 GB", "under 200 GB free", None]
+    assert {key: data["thresholds"][key] for key in (
+        "disk_vhdx_alert_gb", "disk_windows_free_alert_gb", "disk_device_used_alert_percent",
+        "disk_device_free_alert_gb")} == {
+        "disk_vhdx_alert_gb": 400, "disk_windows_free_alert_gb": 200, "disk_device_used_alert_percent": 85,
+        "disk_device_free_alert_gb": 20}
+
+
+def test_a_disk_alert_leaves_orch_healths_exit_status_at_zero(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(health, "box_storage", functools.partial(
+        health.box_storage, statvfs=lambda path: statvfs(inodes_used=120)))
+    db, _ = make_db(tmp_path)
+    now = time.time()
+    for component, device in (("poller", "box"), ("device-probe", "pc")):
+        store(db, now).beat(component, device, pid=101, started_at=now, version="unknown")
+    for pid, bot in enumerate(("codex-bot", "claude-bot", "cursor-bot"), start=102):
+        store(db, now).beat("waiter", "box", bot=bot, pid=pid, started_at=now, version="unknown")
+    store(db, now).beat("dashboard", "box", pid=105, started_at=now, version="unknown")
+    store(db, now).record_disk([disk("box", "vhdx", size=410 * GIB, at=now)])
+    df = GNU_DF.replace("1740800 307200   85%", "1000000 1048000   49%")
+    transport = DfTransport({"pc-wsl-codex-bot": Exchanged(0, df.encode(), "")})
+    args = ["--db", str(db), "--machines", str(machines_file(tmp_path)), "--orch", str(ORCH_EXAMPLE)]
+    out = io.StringIO()
+    assert health.main(args, stdout=out, transport=transport) == 0
+    assert "(alert: at or over 400 GB)" in out.getvalue()
 
 
 GERMAN_DF = """\
