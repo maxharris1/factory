@@ -1,6 +1,6 @@
 # F2-03 self-hosted runner checklist (for Max)
 
-This is the registration checklist from docs/SPEC.md F2-03 and docs/PLAN.md
+This is the registration checklist from docs/SPEC.md F2-03 and docs/archive/PLAN-2026-11.md
 Phase 2 item 17, updated for #711 (see
 [docs/decisions/711-self-hosted-runners.md](decisions/711-self-hosted-runners.md)).
 **Max does every step that touches a token.** The factory never creates,

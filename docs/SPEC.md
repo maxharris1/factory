@@ -1,8 +1,8 @@
 # Factory specification, plan and to-do
 
-Status: **draft specification** for [maxharris1/factory](https://github.com/maxharris1/factory). Nothing is built yet. This document is the full spec, plan and to-do list for the simplified factory. It is based on [docs/PLAN.md](PLAN.md) at `aa941d27`, [docs/AUT0-CLEANUP.md](AUT0-CLEANUP.md), the approved state chart, and Max's decisions on 2026-11-10 (America/New_York). It does not invent decisions. Anything still open is in [Open questions](#16-open-questions). Technical decisions by Factory are recorded as "Factory decided (technical)" in the Decisions table and in the section they affect.
+Status: **draft specification** for [maxharris1/factory](https://github.com/maxharris1/factory). Nothing is built yet. This document is the full spec, plan and to-do list for the simplified factory. It is based on [docs/archive/PLAN-2026-11.md](archive/PLAN-2026-11.md) at `aa941d27`, [docs/AUT0-CLEANUP.md](AUT0-CLEANUP.md), the approved state chart, and Max's decisions on 2026-11-10 (America/New_York). It does not invent decisions. Anything still open is in [Open questions](#16-open-questions). Technical decisions by Factory are recorded as "Factory decided (technical)" in the Decisions table and in the section they affect.
 
-Shorter companion: [docs/PLAN.md](PLAN.md). Aut0 cleanup detail: [docs/AUT0-CLEANUP.md](AUT0-CLEANUP.md).
+Shorter companion: [docs/archive/PLAN-2026-11.md](archive/PLAN-2026-11.md). Aut0 cleanup detail: [docs/AUT0-CLEANUP.md](AUT0-CLEANUP.md).
 
 ## Decisions on 2026-11-10 (ET)
 New decisions go in `docs/decisions/`, one file per decision.
@@ -2066,7 +2066,7 @@ factory/
   machines.yml           # Phase 2 device pool (F2-01) and SSH aliases (F2-02)
   model/                 # TLA+ model + Mermaid statechart of the orchestrator loop
   docs/SPEC.md           # this file
-  docs/PLAN.md           # shorter plan
+  docs/archive/PLAN-2026-11.md  # archived shorter plan
   docs/AUT0-CLEANUP.md
   docs/factory.example.md
   tests/                 # fake GitHub + fake bots, one test per transition row
@@ -2100,7 +2100,7 @@ Do not start F1-11, F1-12, or F1-10's Aut0 ticket until Max says go on the Linea
 #### F1-02 — pstack source and pin
 
 - **Description:** `skills/` in this repo, a `skills.lock` with the commit and sha256 of each file, `orch install-skills`, and `orch doctor` with a load canary in Claude Code, Codex and Cursor, each started by that harness's own bot.
-- **Acceptance criteria:** Install symlinks or vendors the pinned files to the paths in [docs/PLAN.md](PLAN.md) section 9. The canary asks the harness to name poteto-mode and quote a token from the pinned skill, and fails if any harness did not load that version. A pin bump is one PR that updates the pin and the lock together.
+- **Acceptance criteria:** Install symlinks or vendors the pinned files to the paths in [docs/archive/PLAN-2026-11.md](archive/PLAN-2026-11.md) section 9. The canary asks the harness to name poteto-mode and quote a token from the pinned skill, and fails if any harness did not load that version. A pin bump is one PR that updates the pin and the lock together.
 - **Depends on:** F1-01 (can start in parallel once the repo layout exists).
 - **Size:** M.
 

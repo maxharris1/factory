@@ -1,4 +1,4 @@
-"""Pinned pstack source (docs/SPEC.md F1-02, docs/PLAN.md section 9).
+"""Pinned pstack source (docs/SPEC.md F1-02, docs/archive/PLAN-2026-11.md section 9).
 
 skills/pstack is the vendored tree, skills/factory holds the factory's
 router skills, and skills/cursor-team-kit holds the skills vendored from

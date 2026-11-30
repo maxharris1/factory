@@ -1834,7 +1834,7 @@ def test_spec_states_the_new_harness_rule_and_keeps_the_poller_rule() -> None:
     assert "`orch wait <bot> --autostart`" in security
     assert "The dispatcher, `orch poll` and `orch wait` never exec" not in spec
     assert "Let the waiter start the harness itself".lower() in spec.lower()
-    plan = (ROOT / "docs" / "PLAN.md").read_text(encoding="utf-8")
+    plan = (ROOT / "docs" / "archive" / "PLAN-2026-11.md").read_text(encoding="utf-8")
     assert "The dispatcher and `orch poll` exec no harness" in plan
 
 
