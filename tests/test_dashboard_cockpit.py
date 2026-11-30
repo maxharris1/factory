@@ -679,9 +679,7 @@ def test_held_merge_queue_ticket_surfaces_in_needs_max_and_accepts_ok_endpoints(
     assert len(fake_github.posts) == 2
 
 
-def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
-    tmp_path: Path,
-) -> None:
+def _run_cockpit_js(tmp_path: Path, body: str) -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
@@ -714,11 +712,26 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         + "\n"
         + COCKPIT_SCRIPT
         + "\n"
-        "var queued = [];\n"
-        "ghPost = function () { return Promise.resolve(queued.shift()); };\n"
+        "var queued = []; var posted = [];\n"
+        "ghPost = function (path, body) {\n"
+        "  posted.push({path: path, body: body}); return Promise.resolve(queued.shift());\n"
+        "};\n"
         "GH.on = true; GH.login = 'maxharris1'; GH.csrf = 'tok';\n"
+        + body
+        + "run().catch(function (e) { console.error(e); process.exit(1); });\n"
+    )
+    script = tmp_path / "cockpit_harness.js"
+    script.write_text(harness, encoding="utf-8")
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)
+    return json.loads(run.stdout.strip())
+
+
+def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
+    tmp_path: Path,
+) -> None:
+    result = _run_cockpit_js(
+        tmp_path,
         "async function run() {\n"
-        "  // 1) Plain merge-queue hold: neutral copy + 401 expiry UX with Sign in again button\n"
         "  var stPlain = ckEnsureState('index:plain');\n"
         "  stPlain.ticket = {repo: 'maxharris1/factory', ticket_id: '2036', pr: '2036',\n"
         "    state: 'merge-queue', wait: {why: 'awaiting-ok'}};\n"
@@ -730,7 +743,6 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         "  var expiredClass = stPlain.out.className;\n"
         "  stPlain.out.children[1].listeners.click();\n"
         "\n"
-        "  // 2) Non-401 GitHub error shows status + hint\n"
         "  var st403 = ckEnsureState('index:403');\n"
         "  st403.ticket = stPlain.ticket;\n"
         "  queued.push({ok: false, status: 502, error: 'github', data: {github_status: 403, hint: 'SSO required'}});\n"
@@ -738,7 +750,6 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         "  await Promise.resolve(); await Promise.resolve();\n"
         "  var text403 = st403.out.textContent;\n"
         "\n"
-        "  // 3) Plain ok vs visual-qa-review button labels and prefills\n"
         "  var stOk = ckEnsureState('index:ok');\n"
         "  stOk.ticket = stPlain.ticket;\n"
         "  queued.push({ok: true, status: 200, data: {head: 'a'.repeat(40)}});\n"
@@ -761,12 +772,7 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         "    prefillVis: prefillVis, visBtn: visBtn\n"
         "  }));\n"
         "}\n"
-        "run().catch(function (e) { console.error(e); process.exit(1); });\n"
     )
-    script = tmp_path / "cockpit_401.js"
-    script.write_text(harness, encoding="utf-8")
-    run = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)
-    result = json.loads(run.stdout.strip())
     assert result == {
         "prefillPlain": "Merge OK from Mission Control.",
         "expiredTexts": ["GitHub session expired — ", "Sign in again"],
@@ -776,4 +782,68 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         "plainBtn": "Merge OK aaaaaaa",
         "prefillVis": "Visual QA approved from Mission Control.",
         "visBtn": "Approve & Ship bbbbbbb",
+    }
+
+
+def test_cockpit_generated_approval_note_follows_hold_type_until_operator_edits_it(
+    tmp_path: Path,
+) -> None:
+    result = _run_cockpit_js(
+        tmp_path,
+        "var PLAIN = {repo: 'maxharris1/factory', ticket_id: '7', pr: '7',\n"
+        "  state: 'awaiting-ok', wait: {why: 'awaiting-ok'}, actions: ['ok', 'rerun-qa']};\n"
+        "var VISUAL = {repo: 'maxharris1/factory', ticket_id: '7', pr: '7',\n"
+        "  state: 'awaiting-ok', wait: {why: 'visual-qa-review'}, actions: ['ok', 'rerun-qa']};\n"
+        "var HEAD = {ok: true, status: 200, data: {head: 'a'.repeat(40)}};\n"
+        "async function settle() { await Promise.resolve(); await Promise.resolve(); }\n"
+        "async function openWithHead(st, ticket, action) {\n"
+        "  st.ticket = ticket; queued.push(HEAD); ckOpenAction(st, action); await settle();\n"
+        "}\n"
+        "async function submit(st) {\n"
+        "  queued.push({ok: true, status: 201, data: {}}); ckSubmit(st); await settle();\n"
+        "  var last = posted[posted.length - 1].body;\n"
+        "  return {why: last.expect_why, words: last.words};\n"
+        "}\n"
+        "async function flip(key, first, second, edit) {\n"
+        "  var st = ckEnsureState(key);\n"
+        "  await openWithHead(st, first, 'ok');\n"
+        "  if (edit) st.text.value = edit;\n"
+        "  ckOpenAction(st, 'ok');\n"
+        "  await openWithHead(st, second, 'ok');\n"
+        "  var button = st.send.textContent;\n"
+        "  var sent = await submit(st);\n"
+        "  return {button: button, why: sent.why, words: sent.words};\n"
+        "}\n"
+        "async function run() {\n"
+        "  var toVisual = await flip('t:a', PLAIN, VISUAL);\n"
+        "  var toPlain = await flip('t:b', VISUAL, PLAIN);\n"
+        "  var edited = await flip('t:c', PLAIN, VISUAL, 'Ship it, checked by hand.');\n"
+        "  var stQa = ckEnsureState('t:d');\n"
+        "  await openWithHead(stQa, PLAIN, 'rerun-qa');\n"
+        "  await openWithHead(stQa, PLAIN, 'ok');\n"
+        "  var fromRerun = stQa.text.value;\n"
+        "  await openWithHead(stQa, PLAIN, 'request-changes');\n"
+        "  var toChanges = stQa.text.value;\n"
+        "  console.log(JSON.stringify({toVisual: toVisual, toPlain: toPlain, edited: edited,\n"
+        "    fromRerun: fromRerun, toChanges: toChanges}));\n"
+        "}\n",
+    )
+    assert result == {
+        "toVisual": {
+            "button": "Approve & Ship aaaaaaa",
+            "why": "visual-qa-review",
+            "words": "Visual QA approved from Mission Control.",
+        },
+        "toPlain": {
+            "button": "Merge OK aaaaaaa",
+            "why": "awaiting-ok",
+            "words": "Merge OK from Mission Control.",
+        },
+        "edited": {
+            "button": "Approve & Ship aaaaaaa",
+            "why": "visual-qa-review",
+            "words": "Ship it, checked by hand.",
+        },
+        "fromRerun": "Merge OK from Mission Control.",
+        "toChanges": "",
     }
