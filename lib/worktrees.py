@@ -13,6 +13,13 @@ the clone lock, right before removing, so a job re-run that takes the
 worktree over in between keeps it. gc removes only a worktree of the clone
 derived from the record's repo, never one the record merely names.
 
+The clone lock is waited on for at most CLONE_LOCK_WAIT_SECONDS. When that
+wait runs out, or the clone is corrupt while other worktrees depend on it,
+`prepare` makes a standalone clone at `<root>/jobs/<job-id>` instead, with
+`"standalone": true` in its record and its own `<job-id>.git.lock`. finish,
+gc, owns and keep_work handle it like a worktree; keep_work saves its
+unpushed commits as `unpushed.bundle`, since no shared clone can pin them.
+
 Nothing here is project-specific: the remote URL comes from a `{repo}`
 template (default GitHub HTTPS), and git authenticates the usual way. A
 template carrying credentials is refused, so no secret reaches git's argv or
@@ -32,7 +39,7 @@ import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -43,9 +50,12 @@ DEFAULT_URL_TEMPLATE = "https://github.com/{repo}.git"
 DEFAULT_GC_HOURS = 24.0
 NETWORK_TIMEOUT_SECONDS = 900.0
 LOCAL_TIMEOUT_SECONDS = 120.0
+# Above NETWORK_TIMEOUT_SECONDS, which one git call may hold the lock for.
+CLONE_LOCK_WAIT_SECONDS = 1200.0
 KEPT_REF = "refs/orch-kept/{job_id}"
 PATCH = "worktree.patch"
 INDEX_PATCH = "index.patch"
+BUNDLE = "unpushed.bundle"
 _SET_ASIDE = (".cleanup", ".gone")
 _OPERATION_STATE = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 
@@ -60,6 +70,10 @@ class WorktreeError(Exception):
     """A job worktree could not be created. The message is one line."""
 
 
+class _LockTimeout(WorktreeError):
+    pass
+
+
 @dataclass(frozen=True)
 class JobCheckout:
     job_id: str
@@ -68,6 +82,11 @@ class JobCheckout:
     clone: Path
     record: Path
     start: str | None = None
+    standalone: bool = False
+
+    @property
+    def git_dir(self) -> Path:
+        return self.path / ".git" if self.standalone else self.clone
 
 
 def work_root(explicit: Path | None) -> Path:
@@ -145,13 +164,24 @@ def prepare(
     url = url_template.format(repo=repo)
     check_remote_url(url)
     jobs.mkdir(parents=True, exist_ok=True)
-    with _clone_lock(clone):
-        try:
-            return _prepare_locked(root, checkout, url, head, pid, adopt, log)
-        except WorktreeError as exc:
-            if not _set_aside_corrupt_locked(root, repo, clone, exc, log):
-                raise
-        return _prepare_locked(root, checkout, url, head, pid, adopt, log)
+    loaded = _named_record(root, checkout.record)
+    if (loaded is not None and loaded[0].standalone and loaded[0].repo == repo
+            and (checkout.path / ".git").is_dir()):
+        reused = loaded[0]
+        with _checkout_lock(reused):
+            _write_record(reused, pid)
+        return reused
+    try:
+        with _clone_lock(clone):
+            try:
+                return _prepare_locked(root, checkout, url, head, pid, adopt, log)
+            except WorktreeError as exc:
+                reason = _corrupt_clone_locked(root, checkout, exc, log)
+                if reason is None:
+                    return _prepare_locked(root, checkout, url, head, pid, adopt, log)
+    except _LockTimeout as exc:
+        reason = _one_line(exc)
+    return _prepare_standalone(checkout, url, head, pid, reason, log)
 
 
 def _prepare_locked(
@@ -187,22 +217,62 @@ def _prepare_locked(
     return checkout
 
 
-def _set_aside_corrupt_locked(
-    root: Path, repo: str, clone: Path, error: WorktreeError, log: Log | None
-) -> bool:
-    if not clone.exists() or _clone_sound(clone) or _clone_in_use(root, repo, clone):
-        return False
-    broken = clone.with_name(f"{clone.name}.broken-{time.time_ns()}")
-    clone.rename(broken)
-    if log is not None:
-        log(f"set aside corrupt clone {clone} as {broken}: {_one_line(error)}")
-    return True
+def _corrupt_clone_locked(
+    root: Path, checkout: JobCheckout, error: WorktreeError, log: Log | None
+) -> str | None:
+    """Set a corrupt clone aside and return None, or say why the job needs a
+    standalone checkout. Re-raises error when the clone is not the problem
+    or a rerun's worktree depends on it.
+    """
+    clone = checkout.clone
+    if not clone.exists() or _clone_sound(clone):
+        raise error
+    if not _clone_in_use(root, checkout.repo, clone):
+        broken = clone.with_name(f"{clone.name}.broken-{time.time_ns()}")
+        clone.rename(broken)
+        if log is not None:
+            log(f"set aside corrupt clone {clone} as {broken}: {_one_line(error)}")
+        return None
+    if os.path.lexists(checkout.path):
+        raise error
+    return f"corrupt clone {clone} is in use: {_one_line(error)}"
+
+
+def _prepare_standalone(
+    checkout: JobCheckout,
+    url: str,
+    head: str | None,
+    pid: int | None,
+    reason: str,
+    log: Log | None,
+) -> JobCheckout:
+    standalone = replace(checkout, standalone=True)
+    path = standalone.path
+    with _checkout_lock(standalone):
+        if os.path.lexists(path):
+            raise WorktreeError(f"{path} exists and is not this job's checkout")
+        if log is not None:
+            log(f"standalone checkout {path}: {reason}")
+        # The record's live owner is what keeps job cleanup off a folder in use.
+        _write_record(standalone, pid)
+        try:
+            _git(path.parent, "clone", "--no-checkout", "--quiet", url, str(path), network=True)
+            target = _target(path, head)
+            start = _git(path, "rev-parse", "--verify", f"{target}^{{commit}}").strip()
+            _git(path, "checkout", "--detach", "--quiet", start)
+        except WorktreeError:
+            shutil.rmtree(path, ignore_errors=True)
+            standalone.record.unlink(missing_ok=True)
+            raise
+        standalone = replace(standalone, start=start)
+        _write_record(standalone, pid)
+    return standalone
 
 
 def _clone_in_use(root: Path, repo: str, clone: Path) -> bool:
     for record in (root / "jobs").glob("*.json"):
         data = _read_record(record)
-        if data is not None and data.get("repo") == repo:
+        if data is not None and data.get("repo") == repo and data.get("standalone") is not True:
             return True
     for gitdir in clone.glob("worktrees/*/gitdir"):
         try:
@@ -316,7 +386,7 @@ def finish(checkout: JobCheckout, log: Log) -> bool:
     Decided under the clone lock: if another live `orch job run` has taken
     the worktree over (its record names another live owner), it is kept.
     """
-    with _clone_lock(checkout.clone):
+    with _checkout_lock(checkout):
         reason = None
         data = _read_record(checkout.record)
         if data is not None:
@@ -411,7 +481,8 @@ def gc(
             log(f"skipped mismatched job record {record}")
             problems += 1
             continue
-        clones.add(checkout.clone)
+        if not checkout.standalone:
+            clones.add(checkout.clone)
         age = current - created
         if age < cutoff:
             continue
@@ -424,7 +495,7 @@ def gc(
                 log(f"would remove job worktree {checkout.path} {detail}")
             continue
         try:
-            with _clone_lock(checkout.clone):
+            with _checkout_lock(checkout):
                 # Decide under the lock, from the record as it is now: a
                 # job re-run may have taken the worktree over since the scan.
                 fresh = _load_record(root, record)
@@ -461,7 +532,7 @@ def owns(root: Path, record: Path, folder: Path) -> bool:
     if loaded is None:
         return False
     try:
-        _require_worktree_of(folder, loaded[0].clone)
+        _require_checkout_of(folder, loaded[0])
     except WorktreeError:
         return False
     return True
@@ -474,7 +545,8 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
     first free `.1`, `.2` name; one already holding the same patch is kept),
     applicable with `git apply` on HEAD. Staged content that differs from it
     goes to `dest/index.patch` the same way. Unpushed commits are pinned by
-    `_pin_if_unpushed`. A nested git repository, conflict stages in the index,
+    `_pin_if_unpushed`, or for a standalone checkout saved to `dest/unpushed.bundle`
+    the same way as the patches. A nested git repository, conflict stages in the index,
     or a merge, rebase, cherry-pick or revert in progress raises before
     anything is saved: no patch can hold that work.
     """
@@ -482,8 +554,8 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
     if loaded is None:
         raise WorktreeError(f"unreadable job record {record}")
     checkout = loaded[0]
-    with _clone_lock(checkout.clone):
-        _require_worktree_of(folder, checkout.clone)
+    with _checkout_lock(checkout):
+        _require_checkout_of(folder, checkout)
         unsavable = _unsavable_state(folder)
         if unsavable is not None:
             raise WorktreeError(f"{folder} has {unsavable}")
@@ -498,11 +570,14 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
             patch = _git_bytes(folder, "diff", "--cached", "--binary", "HEAD", env=index)
         staged = _git_bytes(folder, "diff", "--cached", "--binary", "HEAD")
         if patch:
-            _save_patch(dest, PATCH, patch)
+            _save_kept(dest, PATCH, patch)
         if staged and staged != patch:
-            _save_patch(dest, INDEX_PATCH, staged)
+            _save_kept(dest, INDEX_PATCH, staged)
         head = _git(folder, "rev-parse", "--verify", "HEAD").strip()
-        _pin_if_unpushed(checkout.clone, checkout.job_id, head, checkout.start)
+        if checkout.standalone:
+            _bundle_if_unpushed(folder, head, checkout.start, dest)
+        else:
+            _pin_if_unpushed(checkout.clone, checkout.job_id, head, checkout.start)
 
 
 def retire_record(root: Path, record: Path) -> None:
@@ -516,11 +591,13 @@ def retire_record(root: Path, record: Path) -> None:
     if loaded is None:
         return
     checkout, data, _created = loaded
-    with _clone_lock(checkout.clone):
+    with _checkout_lock(checkout):
         if (_load_record(root, record) != loaded or _live_owner(data) is not None
                 or os.path.lexists(checkout.path)):
             return
-        if checkout.clone.is_dir():
+        if checkout.standalone:
+            _standalone_lock(checkout).unlink(missing_ok=True)
+        elif checkout.clone.is_dir():
             _pin_then_prune_locked(checkout.clone)
         record.unlink(missing_ok=True)
 
@@ -575,16 +652,26 @@ def _pin_if_unpushed(clone: Path, job_id: str, head: str, start: str | None) -> 
             return
 
 
-def _save_patch(dest: Path, name: str, patch: bytes) -> None:
+def _bundle_if_unpushed(folder: Path, head: str, start: str | None, dest: Path) -> None:
+    excluded = ["--remotes"] + ([start] if start else [])
+    if _git(folder, "rev-list", "--count", head, "--not", *excluded).strip() == "0":
+        return
+    with tempfile.TemporaryDirectory(prefix="orch-bundle-") as scratch:
+        bundle = Path(scratch) / BUNDLE
+        _git(folder, "bundle", "create", "--quiet", str(bundle), "HEAD", "--not", *excluded)
+        _save_kept(dest, BUNDLE, bundle.read_bytes())
+
+
+def _save_kept(dest: Path, name: str, content: bytes) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     target, n = dest / name, 0
     while os.path.lexists(target):
-        if target.is_file() and target.read_bytes() == patch:
+        if target.is_file() and target.read_bytes() == content:
             return
         n += 1
         target = dest / f"{name}.{n}"
     pending = dest / f".{name}.tmp"
-    pending.write_bytes(patch)
+    pending.write_bytes(content)
     os.replace(pending, target)
 
 
@@ -609,6 +696,7 @@ def _load_record(root: Path, record: Path) -> tuple[JobCheckout, dict, float] | 
             clone=_clone_path(root, repo),
             record=record,
             start=_valid_start(data.get("start")),
+            standalone=data.get("standalone") is True,
         )
         created = float(data["created_at"])
     except (ValueError, KeyError, TypeError, WorktreeError):
@@ -625,17 +713,29 @@ def _read_record(record: Path) -> dict | None:
 
 
 def _remove_locked(checkout: JobCheckout) -> None:
-    """Remove the worktree; the caller holds the clone lock."""
+    """Remove the checkout; the caller holds its lock."""
     if checkout.path.is_symlink():
         raise WorktreeError(f"{checkout.path} is a symlink, not a job worktree")
+    if checkout.standalone:
+        if checkout.path.exists():
+            _require_checkout_of(checkout.path, checkout)
+            shutil.rmtree(checkout.path)
+        checkout.record.unlink(missing_ok=True)
+        _standalone_lock(checkout).unlink(missing_ok=True)
+        return
     if checkout.path.exists():
-        _require_worktree_of(checkout.path, checkout.clone)
+        _require_checkout_of(checkout.path, checkout)
         # keep_reason found nothing to keep; --force only lets git also
         # drop ignored build output, which `worktree remove` refuses.
         _git(checkout.clone, "worktree", "remove", "--force", str(checkout.path))
     if checkout.clone.is_dir():
         _pin_then_prune_locked(checkout.clone)
     checkout.record.unlink(missing_ok=True)
+
+
+def _require_checkout_of(folder: Path, checkout: JobCheckout) -> None:
+    # folder may be the checkout renamed aside, so a standalone's git dir comes from folder.
+    _require_worktree_of(folder, folder / ".git" if checkout.standalone else checkout.clone)
 
 
 def _require_worktree_of(path: Path, clone: Path) -> None:
@@ -708,10 +808,12 @@ def _write_record(checkout: JobCheckout, pid: int | None) -> None:
     data = {
         "job_id": checkout.job_id,
         "repo": checkout.repo,
-        "clone": str(checkout.clone),
+        "clone": str(checkout.git_dir),
         "created_at": created,
         "pid": owner,
     }
+    if checkout.standalone:
+        data["standalone"] = True
     if checkout.start is not None:
         data["start"] = checkout.start
     start = _process_start(owner)
@@ -848,12 +950,35 @@ def _ps_stat(pid: int) -> _ProcStat | None:
 
 
 @contextmanager
-def _clone_lock(clone: Path) -> Iterator[None]:
-    clone.parent.mkdir(parents=True, exist_ok=True)
-    lock = clone.with_name(clone.name + ".lock")
+def _flock(lock: Path) -> Iterator[None]:
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    wait = CLONE_LOCK_WAIT_SECONDS
+    deadline = time.monotonic() + wait
     with lock.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise _LockTimeout(f"{lock} stayed locked for {wait:g}s") from None
+                time.sleep(0.1)
         yield
+
+
+def _clone_lock(clone: Path) -> AbstractContextManager[None]:
+    return _flock(clone.with_name(clone.name + ".lock"))
+
+
+def _standalone_lock(checkout: JobCheckout) -> Path:
+    # Not <job-id>.lock: job cleanup holds that one while it calls keep_work.
+    return checkout.path.with_name(f"{checkout.job_id}.git.lock")
+
+
+def _checkout_lock(checkout: JobCheckout) -> AbstractContextManager[None]:
+    if checkout.standalone:
+        return _flock(_standalone_lock(checkout))
+    return _clone_lock(checkout.clone)
 
 
 def _git(cwd: Path, *args: str, network: bool = False, env: dict[str, str] | None = None) -> str:
@@ -891,6 +1016,8 @@ def _one_line(exc: BaseException) -> str:
 
 
 __all__ = [
+    "BUNDLE",
+    "CLONE_LOCK_WAIT_SECONDS",
     "DEFAULT_GC_HOURS",
     "INDEX_PATCH",
     "JobCheckout",

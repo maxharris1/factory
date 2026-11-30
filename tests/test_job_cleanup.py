@@ -1463,6 +1463,59 @@ def test_a_dead_owners_clean_worktree_is_retired_with_its_record(tmp_path: Path)
     assert git_out(root / CLONE, "for-each-ref", "refs/orch-kept/") == ""
 
 
+def stale_standalone(tmp_path: Path, root: Path, monkeypatch) -> Path:
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.2)
+    (root / CLONE).parent.mkdir(parents=True)
+    holder = hold_lock(root / CLONE.with_name("widgets.git.lock"), 60)
+    try:
+        folder = stale_worktree(tmp_path, root)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert json.loads((root / "jobs" / "j.json").read_text())["standalone"] is True
+    assert (folder / ".git").is_dir()
+    return folder
+
+
+def assert_standalone_retired(root: Path, report: job_cleanup.Report) -> None:
+    jobs = root / "jobs"
+    assert set(report.removed) == {"j"} and report.kept == {}
+    assert not (jobs / "j").exists() and not (jobs / "j.json").exists()
+    assert not (jobs / "j.git.lock").exists()
+    assert not (root / CLONE).exists()
+
+
+def test_a_dead_owners_standalone_checkout_with_an_unpushed_commit_is_retired_and_bundled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_standalone(tmp_path, root, monkeypatch)
+    make_work(folder, "unpushed-commit")
+    commit = git_out(folder, "rev-parse", "HEAD")
+
+    assert_standalone_retired(root, collect_stale(tmp_path, root))
+
+    bundle = root / "jobs-kept" / "j" / worktrees.BUNDLE
+    fresh = tmp_path / "fresh"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin"), str(fresh)], check=True)
+    git_out(fresh, "bundle", "verify", str(bundle))
+    git_out(fresh, "fetch", "-q", str(bundle), "HEAD")
+    assert git_out(fresh, "rev-parse", "FETCH_HEAD") == commit
+    assert git_out(fresh, "show", f"{commit}:tracked.txt") == "committed, never pushed"
+
+
+def test_a_dead_owners_clean_standalone_checkout_is_retired_with_its_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = work_root(tmp_path)
+    stale_standalone(tmp_path, root, monkeypatch)
+
+    assert_standalone_retired(root, collect_stale(tmp_path, root))
+
+    assert not (root / "jobs-kept" / "j" / worktrees.BUNDLE).exists()
+    assert not (root / "jobs-kept" / "j" / "worktree.patch").exists()
+
+
 def test_a_requeued_job_retired_twice_keeps_both_pins_and_both_patches(tmp_path: Path) -> None:
     root = work_root(tmp_path)
     folder = stale_worktree(tmp_path, root)
