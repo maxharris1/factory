@@ -1719,7 +1719,10 @@ class AskedQuestion(NamedTuple):
 ORCH_HEADER = re.compile(r"<!--\s*orch:v1\b\s*(.*?)\s*-->|`orch:v1\b\s*(.*?)\s*`")
 LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 TAGGED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
-DEFAULT_LINE = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
+DEFAULT_LINE = re.compile(r"^(\s*)(?:(?:[-*]|[0-9]+[.)])\s+)?Default:\s*(\S.*?)\s*$")
+FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+QUESTIONS_HEADING = re.compile(r"(?:#{1,6}\s*)?(?:\*\*)?questions(?::\*\*|\*\*:?|:)?", re.IGNORECASE)
+NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
 
 
 def is_question_handoff(first_line: str) -> bool:
@@ -1727,15 +1730,35 @@ def is_question_handoff(first_line: str) -> bool:
     return header is not None and "kind=questions" in (header.group(1) or header.group(2) or "").split()
 
 
-def asked_question(item: str, indent: int, following: list[str]) -> AskedQuestion:
+def collapse_fences(lines: list[str]) -> list[str | None]:
+    collapsed: list[str | None] = []
+    index = 0
+    while index < len(lines):
+        opening = FENCE_OPEN.match(lines[index])
+        if opening:
+            fence = opening.group(1)
+            closing = re.compile(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+            end = next((j for j in range(index + 1, len(lines)) if closing.fullmatch(lines[j])), None)
+            if end is not None:
+                collapsed.append(None)
+                index = end + 1
+                continue
+        collapsed.append(lines[index])
+        index += 1
+    return collapsed
+
+
+def asked_question(item: str, indent: int, following: list[str | None]) -> AskedQuestion:
     tagged = TAGGED.fullmatch(item)
     tag, text = tagged.groups() if tagged else (None, item)
     options: list[str] = []
     default = None
     for line in following:
-        item_match = LIST_ITEM.match(line)
+        if line is None:
+            break
         default_match = DEFAULT_LINE.match(line)
-        found = item_match or default_match
+        item_match = None if default_match else LIST_ITEM.match(line)
+        found = default_match or item_match
         if found is None:
             if line.strip():
                 break
@@ -1749,19 +1772,32 @@ def asked_question(item: str, indent: int, following: list[str]) -> AskedQuestio
     return AskedQuestion(text, tuple(options), default, tag)
 
 
+def is_none_marker(text: str) -> bool:
+    return text.strip("*: \t").rstrip(".").lower() in NO_QUESTIONS
+
+
 def parse_questions(body: str) -> list[AskedQuestion] | None:
-    first, *lines = body.splitlines() or [""]
+    first, *rest = body.splitlines() or [""]
     if not is_question_handoff(first):
         return None
-    marker = next((i for i, line in enumerate(lines) if line.strip() == "**Questions**"), None)
-    if marker is not None:
-        lines = lines[marker + 1:]
-    items = [(i, match) for i, line in enumerate(lines) if (match := LIST_ITEM.match(line))]
-    if not items:
-        return []
-    top = min(len(match.group(1)) for _, match in items)
-    return [asked_question(match.group(2), top, lines[i + 1:])
-            for i, match in items if len(match.group(1)) == top]
+    lines = collapse_fences(rest)
+    headings = [i for i, line in enumerate(lines) if line is not None and QUESTIONS_HEADING.fullmatch(line.strip())]
+    if headings:
+        lines = lines[headings[-1] + 1:]
+    items = [(i, match) for i, line in enumerate(lines)
+             if line is not None and not DEFAULT_LINE.match(line) and (match := LIST_ITEM.match(line))]
+    questions: list[AskedQuestion] = []
+    if items:
+        top = min(len(match.group(1)) for _, match in items)
+        questions = [asked_question(match.group(2), top, lines[i + 1:])
+                     for i, match in items if len(match.group(1)) == top]
+    if not any(q.tag or "?" in q.text or q.options or q.default for q in questions):
+        prose = [i for i, line in enumerate(lines)
+                 if line and line.strip() and not LIST_ITEM.match(line) and not DEFAULT_LINE.match(line)]
+        asking = [i for i in prose if "?" in lines[i]] or prose[:1]
+        if asking:
+            questions = [asked_question(lines[i].strip(), -1, lines[i + 1:]) for i in asking]
+    return [q for q in questions if not is_none_marker(q.text)]
 
 
 def parse_ask(body: str) -> dict:
