@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Run `orch qa-worker` under a restart supervisor, on a host without a systemd
 # user session. A small supervisor loop owns the worker and starts it again
-# whenever it exits or is killed.
+# whenever it exits or is killed. deploy/contain.sh puts the supervisor in a
+# user scope of its own, qa-worker-<epoch>-<pid>.scope, where systemd has one.
 #
 #   qa-worker-service.sh start               start unless running; clears a stop
 #   qa-worker-service.sh stop                stop the supervisor and its worker,
 #                                            and hold them stopped
+#   qa-worker-service.sh restart             stop, then start
+#   qa-worker-service.sh ensure              start unless running or held stopped
 #   qa-worker-service.sh status              exit 0 if running, 3 if not
+#
+# start, stop, restart and ensure take qa-worker-service.lock, so a stop
+# cannot interleave with an ensure about to launch.
 set -euo pipefail
 
 usage() {
-    echo "usage: qa-worker-service.sh {start|stop|status}" >&2
+    echo "usage: qa-worker-service.sh {start|stop|restart|ensure|status}" >&2
     exit 2
 }
 
@@ -18,6 +24,7 @@ COMMAND="${1:-}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="${HERE}/$(basename "${BASH_SOURCE[0]}")"
+CONTAIN="${HERE}/contain.sh"
 # shellcheck source=deploy/host-pidns.sh
 . "${HERE}/host-pidns.sh"
 
@@ -27,7 +34,7 @@ if [[ "$COMMAND" == _supervise ]]; then
     STATE="$2"
 fi
 case "$COMMAND" in
-    start | stop) mkdir -p "$STATE" ;;
+    start | stop | restart | ensure) mkdir -p "$STATE" ;;
 esac
 if [[ -d "$STATE" ]]; then
     STATE="$(cd "$STATE" && pwd -P)"
@@ -112,6 +119,10 @@ run_while_wanted() {
 supervise() {
     local worker="" pause="" status
     stopping=""
+    # The launcher's service lock arrives on fd 9; the launcher holds it until
+    # this pidfile appears. Closing it with `9>&-` on the launch instead leaks
+    # bash 3.2's saved copy of fd 9 here, and every later command then blocks.
+    exec 9>&-
     trap 'stopping=1; kill -TERM ${worker} ${pause} 2>/dev/null || true' TERM INT HUP
     mkdir -p "$STATE"
     printf '%s\n' "$$" >"${PIDFILE}.$$"
@@ -120,7 +131,7 @@ supervise() {
     export PYTHONUNBUFFERED=1
     while should_run; do
         say "starting orch qa-worker"
-        "${HOME}/.local/bin/orch" qa-worker 9>&- &
+        "${HOME}/.local/bin/orch" qa-worker &
         worker=$!
         run_while_wanted "$worker"
         worker=""
@@ -139,14 +150,18 @@ supervise() {
 }
 
 start() {
-    local pid child i
     mkdir -p "$STATE"
     rm -f "$STOPPED"
+    launch
+}
+
+launch() {
+    local pid child i
     if pid="$(running_pid)"; then
         echo "qa worker supervisor already running (pid ${pid})"
         return 0
     fi
-    factory_detach bash "$SELF" _supervise "$STATE" >>"$LOG" 2>&1 </dev/null 9>&-
+    factory_detach "$CONTAIN" qa-worker bash "$SELF" _supervise "$STATE" >>"$LOG" 2>&1 </dev/null
     child=$!
     for ((i = 0; i < START_WAIT * 10; i++)); do
         if pid="$(running_pid)"; then
@@ -183,6 +198,26 @@ stop() {
     return 1
 }
 
+# A restart whose stop times out drops the hold that stop just wrote, so
+# ensure still sees a service to recover; a hold that was already there (an
+# operator's stop) stays.
+restart() {
+    local held=""
+    [[ -e "$STOPPED" ]] && held=1
+    stop && start && return 0
+    [[ -n "$held" ]] || rm -f "$STOPPED"
+    return 1
+}
+
+ensure() {
+    [[ -e "$STOPPED" ]] && return 0
+    running_pid >/dev/null && return 0
+    # Re-check right before launching: a hold written without the lock may
+    # have just landed.
+    [[ -e "$STOPPED" ]] && return 0
+    launch
+}
+
 status() {
     local pid
     if pid="$(running_pid)"; then
@@ -201,6 +236,8 @@ case "$COMMAND" in
     _supervise) supervise ;;
     start) service_lock && start ;;
     stop) service_lock && stop ;;
+    restart) service_lock && restart ;;
+    ensure) service_lock && ensure ;;
     status) status ;;
     *) usage ;;
 esac

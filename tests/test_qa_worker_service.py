@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import time
@@ -13,6 +14,8 @@ import pytest
 
 from tests.conftest import reap_home, sandbox_env
 from tests.procs import alive
+from tests.test_oom import linux
+from tests.test_poller_service import fake_systemd, scope_units
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "orch-qa-worker.service"
@@ -260,6 +263,106 @@ def test_a_pidfile_naming_another_states_supervisor_is_never_signalled(home: Pat
         _assert_spared(home, foreign)
     finally:
         _service(home, "stop", ORCH_STATE_DIR=str(other))
+
+
+def test_restart_replaces_the_supervisor_and_leaves_one_live_worker(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+
+    restarted = _service(home, "restart")
+    assert restarted.returncode == 0, restarted.stderr
+    again = _supervisor(home)
+    assert again != supervisor and alive(again)
+    assert f"started qa worker supervisor (pid {again})" in restarted.stdout
+    assert not alive(supervisor) and not alive(worker)
+    assert not (_state(home) / "qa-worker.stopped").exists()
+    _wait_for(lambda: len(_starts(home)) == 2)
+    assert [pid for pid in _starts(home) if alive(pid)] == [_starts(home)[1]]
+
+
+def test_a_restart_whose_stop_times_out_drops_only_the_hold_it_wrote(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    supervisor = _supervisor(home)
+
+    restarted = _service(home, "restart", ORCH_QA_WORKER_STOP_WAIT="0")
+    assert restarted.returncode != 0
+    assert "did not exit" in restarted.stderr
+    assert not (_state(home) / "qa-worker.stopped").exists()
+    _wait_for(lambda: not alive(supervisor))
+
+
+def test_a_restart_whose_stop_times_out_keeps_a_hold_that_was_already_there(home: Path) -> None:
+    assert _service(home, "start", ORCH_QA_WORKER_POLL_SEC="30").returncode == 0
+    _wait_for(lambda: _starts(home))
+    supervisor = _supervisor(home)
+    (_state(home) / "qa-worker.stopped").touch()
+
+    restarted = _service(home, "restart", ORCH_QA_WORKER_STOP_WAIT="0")
+    assert restarted.returncode != 0
+    assert (_state(home) / "qa-worker.stopped").exists()
+    _wait_for(lambda: not alive(supervisor))
+
+
+def test_ensure_launches_when_nothing_runs_and_nothing_holds_it(home: Path) -> None:
+    ensured = _service(home, "ensure")
+    assert ensured.returncode == 0, ensured.stderr
+    _wait_for(lambda: _starts(home))
+    supervisor = _supervisor(home)
+    assert alive(supervisor)
+
+    again = _service(home, "ensure")
+    assert again.returncode == 0, again.stderr
+    time.sleep(0.6)
+    assert _supervisor(home) == supervisor
+    assert len(_starts(home)) == 1
+    assert (_state(home) / "qa-worker-service.lock").exists()
+
+
+def test_ensure_after_stop_stays_stopped(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    _wait_for(lambda: _starts(home))
+    assert _service(home, "stop").returncode == 0
+
+    ensured = _service(home, "ensure")
+    assert ensured.returncode == 0, ensured.stderr
+    assert _service(home, "status").returncode == 3
+    assert (_state(home) / "qa-worker.stopped").exists()
+    time.sleep(0.6)
+    assert len(_starts(home)) == 1
+
+
+def test_ensure_after_the_supervisor_is_killed_brings_back_a_new_one(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    _wait_for(lambda: _starts(home))
+    supervisor = _supervisor(home)
+    os.kill(supervisor, signal.SIGKILL)
+    _wait_for(lambda: not alive(supervisor))
+    assert _service(home, "status").returncode == 3
+
+    ensured = _service(home, "ensure")
+    assert ensured.returncode == 0, ensured.stderr
+    again = _supervisor(home)
+    assert again != supervisor and alive(again)
+    _wait_for(lambda: len(_starts(home)) == 2)
+    assert _service(home, "status").returncode == 0
+
+
+@linux
+def test_start_and_restart_run_the_supervisor_in_a_new_user_scope(home: Path, tmp_path: Path) -> None:
+    path, log = fake_systemd(tmp_path, "yes")
+    started = _service(home, "start", PATH=path)
+    assert started.returncode == 0, started.stderr
+    restarted = _service(home, "restart", PATH=path)
+    assert restarted.returncode == 0, restarted.stderr
+    supervisor = _supervisor(home)
+    assert f"started qa worker supervisor (pid {supervisor})" in restarted.stdout
+
+    units = scope_units(log)
+    assert len(units) == 2 and units[0] != units[1], units
+    assert all(re.fullmatch(r"qa-worker-\d+-\d+\.scope", unit) for unit in units), units
+    assert _service(home, "status", PATH=path).returncode == 0
+    assert "uncontained" not in (_state(home) / "qa-worker.log").read_text()
 
 
 def test_an_unknown_command_exits_2(home: Path) -> None:
