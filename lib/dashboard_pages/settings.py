@@ -188,6 +188,7 @@ def _sign_in(entry: dict) -> str:
         + (_span("ac-when", "checked " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(checked)))
            if checked is not None else "")
         + (_span(read[1], read[0].format(duration(entry.get("reading_age")))) if read else "")
+        + (_span("muted", entry["reading_reason"]) if entry.get("reading_reason") else "")
         + (_span(None, "same login as " + ", ".join(same)) if same else "")
         + (f'<span class="ac-sign">{_e(sign_in_label(entry))}<code class="ac-cmd">{_e(command)}</code></span>'
            if command is not None else "")

@@ -15,6 +15,7 @@ from lib.device_pool import FLOOR
 from lib.usage_readings import UNREAD, Freshness, Reading, StoredRow, freshness_by_pair
 from tests.test_dashboard import add_job, make_db
 from tests.test_remote_start import config_of
+from tests.test_usage_readings import reply
 
 NOW = 1_800_000_000.0
 FIVE_HOUR_RESET = int(NOW) + 3600
@@ -176,6 +177,29 @@ def stale_world(tmp_path: Path) -> tuple[Path, Path]:
     return db, machines
 
 
+def empty_reply_world(tmp_path: Path) -> tuple[Path, Path]:
+    db, machines = world(tmp_path)
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device="pc", job_id="j",
+                             readings=[Reading("seven_day", 0.61, SEVEN_DAY_RESET, NOW - 120)])
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device="box", job_id="j",
+                             readings=[usage_readings.missing("five_hour", NOW - 30),
+                                       usage_readings.missing("seven_day", NOW - 30)])
+    return db, machines
+
+
+def half_reset_world(tmp_path: Path) -> tuple[Path, Path]:
+    db, machines = world(tmp_path)
+    limits = {"five_hour": {"utilization": 10, "resets_at": "2027-01-15T09:00:00+00:00"},
+              "seven_day": {"utilization": 70}}
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device="pc", job_id="j",
+                             readings=[Reading("seven_day", 0.61, SEVEN_DAY_RESET, NOW - 120)])
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device="box", job_id="j",
+                             readings=usage_readings.parse_get_usage(reply(limits), NOW - 30))
+    return db, machines
+
+
 def snapshot_accounts(tmp_path: Path, **kwargs: object) -> list[dict]:
     db, machines = world(tmp_path, **kwargs)
     return collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)["accounts"]
@@ -212,6 +236,7 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
             "login": "claude-bot",
             "reading": "no reading",
             "reading_age": None,
+            "reading_reason": None,
         },
         {
             "device": "mac",
@@ -224,6 +249,7 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
             "login": "claude-bot",
             "reading": "no reading",
             "reading_age": None,
+            "reading_reason": None,
         },
     ]
     default = accounts["claude-default"]["signed_in_on"]
@@ -240,7 +266,7 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
 
 
 ENTRY_KEYS = ["device", "status", "auth_method", "subscription_type", "checked_at", "same_login_as", "command",
-              "login", "reading", "reading_age"]
+              "login", "reading", "reading_age", "reading_reason"]
 ACCOUNT_KEYS = ["id", "harness", "plan", "not_tracked", "max_jobs", "paused", "read_only", "signed_in_on",
                 "five_hour_used", "seven_day_used", "headroom", "floor", "running"]
 
@@ -266,6 +292,28 @@ def test_a_pair_with_no_row_says_no_reading_and_an_old_one_says_stale(tmp_path: 
     assert (default["five_hour_used"], default["seven_day_used"]) == (0.25, 0.6)
     assert [(d["device"], d["reading"], d["reading_age"]) for d in accounts["claude-b"]["signed_in_on"]] == [
         ("pc", "no reading", None), ("mac", "no reading", None)]
+
+
+def test_a_pair_whose_reply_had_no_numbers_says_why_while_the_other_device_keeps_its_number(
+    tmp_path: Path,
+) -> None:
+    db, machines = empty_reply_world(tmp_path)
+    default = by_id(collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)["accounts"])[
+        "claude-default"]
+    assert [(d["device"], d["reading"], d["reading_age"], d["reading_reason"]) for d in default["signed_in_on"]] == [
+        ("box", "no reading", 30, "get_usage replied without usable rate limits"),
+        ("pc", "ok", 120, None),
+        ("mac", "no reading", None, None)]
+    assert default["seven_day_used"] == 0.61
+
+
+def test_a_pair_with_one_window_unusable_says_which_beside_its_ok(tmp_path: Path) -> None:
+    db, machines = half_reset_world(tmp_path)
+    default = by_id(collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)["accounts"])[
+        "claude-default"]
+    assert [(d["device"], d["reading"], d["reading_reason"]) for d in default["signed_in_on"]][0] == (
+        "box", "ok", "get_usage replied without a usable seven_day limit")
+    assert default["seven_day_used"] == 0.61
 
 
 def test_each_account_carries_its_usage_floor_and_running_jobs(tmp_path: Path) -> None:
@@ -335,10 +383,10 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
         {"device": "box", "status": "signed-out", "auth_method": None, "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot",
          "command": "env -u CURSOR_API_KEY -u CURSOR_AUTH_TOKEN -u CURSOR_CONFIG_DIR cursor-agent login",
-         "reading": None, "reading_age": None},
+         "reading": None, "reading_age": None, "reading_reason": None},
         {"device": "pc", "status": "ok", "auth_method": "login", "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot", "command": None,
-         "reading": None, "reading_age": None},
+         "reading": None, "reading_age": None, "reading_reason": None},
     ]
 
 
@@ -458,7 +506,8 @@ def test_a_device_that_stops_taking_work_keeps_its_account_sign_in_and_running_j
         "claude-default",
         [{"device": "box", "status": "signed-out", "auth_method": "none", "subscription_type": None,
           "checked_at": NOW - 300, "same_login_as": [], "command": "env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude auth login",
-          "login": "claude-bot", "reading": "no reading", "reading_age": None}],
+          "login": "claude-bot", "reading": "no reading", "reading_age": None,
+          "reading_reason": None}],
         [{"ticket": "17", "kind": "build", "device": "box"}],
     )]
 
@@ -500,7 +549,8 @@ DAY = 86_400
       stored_row("seven_day", 0.4, int(NOW) - 60, NOW - 72_000)],
      {("claude-default", "box"): Freshness("stale", 72_000)}),
     ([stored_row("seven_day", 0.4, SEVEN_DAY_RESET, NOW - DAY)], {("claude-default", "box"): Freshness("ok", DAY)}),
-    ([stored_row("five_hour", None, None, NOW - 60), stored_row("seven_day", None, None, NOW - 60)], {}),
+    ([stored_row("five_hour", None, None, NOW - 60), stored_row("seven_day", None, None, NOW - 60)],
+     {("claude-default", "box"): Freshness("no reading", 60, "get_usage replied without usable rate limits")}),
     ([stored_row("five_hour", 0.2, FIVE_HOUR_RESET, NOW + 30)], {("claude-default", "box"): Freshness("ok", 0)}),
     ([stored_row("hourly", 0.2, FIVE_HOUR_RESET, NOW - 60), stored_row("five_hour", 0.2, FIVE_HOUR_RESET, "soon"),
       stored_row("five_hour", 0.2, FIVE_HOUR_RESET, NOW - 60, account=7),

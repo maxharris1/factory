@@ -35,7 +35,11 @@ A missing or invalid used value stays None, never 0. A source that answers
 without a window (a null or missing window, a login without limits, a
 `token_count` with no `rate_limits`, or a reset time not within
 RESET_HORIZON_SECONDS of now) gives that window an explicit no-reading
-(`used` and `resets_at` None), which replaces any older numbers. A Codex
+(`used` and `resets_at` None), which replaces that device's older numbers.
+Across the account's devices it never hides another device's fresh number
+unless it is a newer Codex omission, and a number wins a tie
+(`account_reading`). Its pair reads `no reading` with why, or names the
+window beside the pair's numbers. A Codex
 reading is observed at its event's own time, so rereading the same event
 never makes it fresher. A window the account's readings, on any of its
 devices, leave out of its newest NOT_ON_PLAN_READINGS distinct source
@@ -71,7 +75,7 @@ import json
 import math
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -808,36 +812,70 @@ def headroom(readings: list[Reading], now: float) -> float | None:
     return round(min(fresh), 6) if fresh else None
 
 
-def newest_by_account(rows: Iterable[StoredRow]) -> dict[str, dict[str, Reading]]:
-    """Each account's newest valid reading per window, across its devices."""
-    found = [(str(row.account), row.reading()) for row in rows]
-    newest: dict[str, dict[str, Reading]] = {}
-    for account, reading in sorted(
-        ((a, r) for a, r in found if r is not None), key=lambda pair: pair[1].observed_at
-    ):
-        newest.setdefault(account, {})[reading.window] = reading
-    return newest
+def account_reading(readings: Sequence[Reading], now: float, harness: object) -> Reading:
+    """The reading an account shows for one window across its devices: the
+    newest, a number first at the same time. A reply with no number never
+    hides a fresh number, unless it is a PLAN_INFERRED omission (a window
+    the reply left out)."""
+    if any(r.used is not None and window_state(r, now) == "ok" for r in readings):
+        omits = harness in PLAN_INFERRED
+        readings = [r for r in readings if r.used is not None or (omits and r.absent)]
+    return max(reversed(readings), key=lambda r: (r.observed_at, r.used is not None))
+
+
+def measured_at(readings: Iterable[Reading]) -> float | None:
+    """When the newest of these readings that holds a number was observed."""
+    return max((r.observed_at for r in readings if r.used is not None), default=None)
+
+
+def newest_by_account(rows: Iterable[StoredRow], now: float) -> dict[str, dict[str, Reading]]:
+    """Each account's reading per window across its devices (`account_reading`)."""
+    found: dict[str, dict[str, list[Reading]]] = {}
+    harnesses: dict[str, object] = {}
+    for row in rows:
+        reading = row.reading()
+        if reading is not None:
+            harnesses.setdefault(str(row.account), row.harness)
+            found.setdefault(str(row.account), {}).setdefault(reading.window, []).append(reading)
+    return {
+        account: {window: account_reading(readings, now, harnesses[account]) for window, readings in windows.items()}
+        for account, windows in found.items()
+    }
 
 
 class Freshness(NamedTuple):
     state: Literal["ok", "stale", "no reading"]
     age: int | None
+    reason: str | None = None
 
 
 UNREAD = Freshness("no reading", None)
 
 
 def freshness_by_pair(rows: Iterable[StoredRow], now: float) -> dict[tuple[str, str], Freshness]:
-    found: dict[tuple[str, str], list[Reading]] = {}
+    """Each account-device pair's state from its numbers. A pair whose rows
+    hold no number is `no reading` with the age of its newest row and why;
+    one with numbers names any window that gave none (a window not on the
+    plan is not one)."""
+    found: dict[tuple[str, str], list[tuple[Reading, str | None, object]]] = {}
     for row in rows:
         reading = row.reading()
-        if reading is not None and reading.used is not None and isinstance(row.account, str) \
-                and isinstance(row.device, str):
-            found.setdefault((row.account, row.device), []).append(reading)
-    return {
-        pair: Freshness(
-            "ok" if any(window_state(r, now) == "ok" for r in readings) else "stale",
-            int(max(0.0, now - max(r.observed_at for r in readings))),
+        if reading is not None and isinstance(row.account, str) and isinstance(row.device, str):
+            found.setdefault((row.account, row.device), []).append((reading, row.source_name(), row.harness))
+    return {pair: _freshness(readings, now) for pair, readings in found.items()}
+
+
+def _freshness(found: list[tuple[Reading, str | None, object]], now: float) -> Freshness:
+    numbers = [reading for reading, _, _ in found if reading.used is not None]
+    if numbers:
+        reason = next((f"{source or 'its source'} replied without a usable {r.window} limit"
+                       for r, source, harness in found
+                       if r.used is None and window_state(r, now, harness) != "not on plan"), None)
+        return Freshness(
+            "ok" if any(window_state(r, now) == "ok" for r in numbers) else "stale",
+            int(max(0.0, now - max(r.observed_at for r in numbers))),
+            reason,
         )
-        for pair, readings in found.items()
-    }
+    newest, source, _ = max(found, key=lambda pair: pair[0].observed_at)
+    reason = f"{source or 'its source'} replied without usable rate limits"
+    return Freshness("no reading", int(max(0.0, now - newest.observed_at)), reason)

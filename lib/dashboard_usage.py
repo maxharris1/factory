@@ -14,7 +14,9 @@ device uses (external ones included), then any account that only stored
 readings name, with the devices its rows name. A row on the reserved device
 `external` (an `orch usage record` reading) adds no device or bot, so an
 external account has none and a cursor account keeps its logins'. Each
-window holds the newest reading across the account's rows and is `ok`,
+window holds the account's reading across its rows (lib/usage_readings.py
+`account_reading`: the newest, but a reply with no number never hides a
+fresh number unless it is a newer Codex omission) and is `ok`,
 `stale` (the window has reset or the reading is older than STALE_SECONDS,
 and `used` is then null, except that a NOT_TRACKED harness's window that has
 not reset keeps its recorded `used`), `not on plan` (Codex only: left out of
@@ -22,8 +24,9 @@ NOT_ON_PLAN_READINGS fresh readings in a row that report other limits) or
 `no reading`. An account is `not tracked` (its harness is in NOT_TRACKED
 and it has no stored reading; `not_tracked` says why), `no reading` (no row
 yet), `no telemetry` (no table: an older database, or telemetry never on),
-`stale` or `ok`. Its `source` names the reading that gave its
-`observed_at`, else its harness's usual source. Its
+`stale` or `ok`. Its `observed_at` is its newest window with a number, else
+its newest window, and `source` names that reading, else its harness's
+usual source. Its
 limit is its own lane pause, else an older recipient-wide pause on its
 harness. No value is guessed: a missing utilization stays null. Each entry
 also carries what placement reads (lib/device_pool.py account_loads): its
@@ -47,6 +50,7 @@ from lib.usage_readings import (
     SOURCES,
     WINDOWS,
     Reading,
+    account_reading,
     headroom,
     stored,
     window_state,
@@ -95,7 +99,7 @@ def _configured(machines: MachinesConfig | None) -> dict[str, _Account]:
     return found
 
 
-def _rows(connection: sqlite3.Connection) -> dict[str, _Account] | None:
+def _rows(connection: sqlite3.Connection, now: float) -> dict[str, _Account] | None:
     try:
         rows = stored(connection, limit=ROW_LIMIT)
     except sqlite3.OperationalError:
@@ -103,6 +107,7 @@ def _rows(connection: sqlite3.Connection) -> dict[str, _Account] | None:
     if rows is None:
         return None
     found: dict[str, _Account] = {}
+    candidates: dict[str, dict[str, list[tuple[Reading, str | None]]]] = {}
     for row in rows:
         if row.harness not in ROW_HARNESSES or not _names(row.account, row.device, row.bot):
             continue
@@ -112,10 +117,15 @@ def _rows(connection: sqlite3.Connection) -> dict[str, _Account] | None:
         account = found.setdefault(str(row.account), _Account(str(row.harness)))
         if row.harness != EXTERNAL and row.device != EXTERNAL_DEVICE:
             account.used_by(str(row.device), str(row.bot))
-        kept = account.windows.get(reading.window)
-        if kept is None or reading.observed_at > kept.observed_at:
-            account.windows[reading.window] = reading
-            account.sources[reading.window] = row.source_name()
+        candidates.setdefault(str(row.account), {}).setdefault(reading.window, []).append(
+            (reading, row.source_name())
+        )
+    for account_id, windows in candidates.items():
+        account = found[account_id]
+        for window, readings in windows.items():
+            chosen = account_reading([reading for reading, _ in readings], now, account.harness)
+            account.windows[window] = chosen
+            account.sources[window] = next(source for reading, source in readings if reading is chosen)
     return found
 
 
@@ -147,7 +157,7 @@ def _entry(
     held = kept or _Account(harness)
     windows = held.windows
     not_tracked = None if windows else NOT_TRACKED.get(harness)
-    newest = max(windows.values(), key=lambda r: r.observed_at, default=None)
+    newest = max(windows.values(), key=lambda r: (r.used is not None, r.observed_at), default=None)
     observed = None if newest is None else newest.observed_at
     declared = None if machines is None else machines.account(account_id)
     entry = {
@@ -191,7 +201,7 @@ def read_usage(
     connection: sqlite3.Connection, now: float, machines: MachinesConfig | None
 ) -> dict:
     """The snapshot's `usage`: {state, accounts: [...]}, one entry per account."""
-    stored = _rows(connection)
+    stored = _rows(connection, now)
     accounts = _configured(machines)
     for account_id in sorted(stored or {}):
         accounts.setdefault(account_id, stored[account_id])

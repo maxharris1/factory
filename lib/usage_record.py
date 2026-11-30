@@ -172,7 +172,7 @@ def due(connection: sqlite3.Connection, config: MachinesConfig, now: float) -> l
     today = _day(now)
     stamped = dict(connection.execute(f"SELECT account, day FROM {REMINDER_TABLE}").fetchall())
     return [
-        record for record in _newest(connection, config)
+        record for record in _newest(connection, config, now)
         if stamped.get(record.account) != today
         and (now - record.observed_at > STALE_SECONDS or _day(record.observed_at) < today)
     ]
@@ -207,7 +207,7 @@ def remind(queue: SQLiteJobQueue, config: MachinesConfig, repo: str | None, now:
     return jobs
 
 
-def _newest(connection: sqlite3.Connection, config: MachinesConfig) -> list[Record]:
+def _newest(connection: sqlite3.Connection, config: MachinesConfig, now: float) -> list[Record]:
     manual = {account.id: account.harness for account in config.accounts if account.harness in NOT_TRACKED}
     return [
         Record(
@@ -216,7 +216,7 @@ def _newest(connection: sqlite3.Connection, config: MachinesConfig) -> list[Reco
             max(reading.observed_at for reading in windows.values()),
             windows["seven_day"].used if "seven_day" in windows else None,
         )
-        for account, windows in sorted(newest_by_account(stored(connection) or []).items())
+        for account, windows in sorted(newest_by_account(stored(connection) or [], now).items())
         if account in manual
     ]
 

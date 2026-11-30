@@ -347,7 +347,7 @@ class JobsMixin:
             with self.queue.connect() as connection:
                 loads = account_loads(connection, config, now)
                 lane_held = lane_limit.active(connection, harness, now) is not None
-                newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [])
+                newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [], now)
                 (builds,) = connection.execute(
                     """
                     SELECT COUNT(DISTINCT lower(repo) || '#' || ticket_id) FROM jobs
