@@ -16,7 +16,8 @@ from lib.device_monitor import DeviceMonitor
 from lib.grok_delivery import PullDriverDelivery
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
-from lib.signin_wake import announce, announce_unreachable
+from lib.device_wake import announce as announce_unreachable
+from lib.signin_wake import announce
 from tests.test_account_doctor import (
     CLAUDE_B_HOME,
     KEY,

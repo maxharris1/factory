@@ -87,7 +87,7 @@ each manually recorded Cursor reading that went stale.
 
 Reachability. After the sign-in check, `check_reachability` queues one
 `device-unreachable` Grok wake per down stretch for each device probe
-down past the health threshold (lib/signin_wake.py).
+down past the health threshold (lib/device_wake.py).
 
 Memory. After reconcile and before `check_sign_ins`, `check_memory` reads
 /proc/meminfo and /proc/pressure/memory on each enabled device not
