@@ -104,7 +104,6 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
-import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -209,7 +208,7 @@ def read_memory(
 ) -> MemoryReading:
     """Device's memory from /proc on Linux, or from sysctl and vm_stat on macOS."""
     if on_host and darwin:
-        return darwin_reading(*(_run_text(command) for command in _DARWIN_MEMORY.values()))
+        return darwin_reading(*(_run_text(transport, command) for command in _DARWIN_MEMORY.values()))
     if on_host:
         return linux_reading(_read_text(proc / "meminfo"), _read_text(proc / "pressure/memory"))
     target = next(
@@ -249,14 +248,9 @@ def _marked(commands: Mapping[str, str]) -> str:
     )
 
 
-def _run_text(command: str) -> str | None:
-    try:
-        result = subprocess.run(
-            command.split(), capture_output=True, text=True, timeout=READ_TIMEOUT_SECONDS, check=False
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return result.stdout if result.returncode == 0 else None
+def _run_text(transport: CaptureTransport, command: str) -> str | None:
+    result = transport.call(command.split(), timeout=READ_TIMEOUT_SECONDS)
+    return result.stdout if result.code == 0 else None
 
 
 def _read_text(path: Path) -> str | None:

@@ -3653,7 +3653,7 @@ def fake_tools(root: Path, **outputs: str | None) -> Path:
 
 
 class MemoryTransport(FakeTransport):
-    """Runs each SSH script locally with /proc swapped for a fake device's dir and `bin` first on PATH."""
+    """Runs SSH scripts locally with /proc swapped for a fake device's dir, other argv as given, `bin` first on PATH."""
 
     def __init__(self, proc: Path, bin: Path | None = None):
         super().__init__()
@@ -3667,7 +3667,7 @@ class MemoryTransport(FakeTransport):
         if self.code is not None:
             return remote.Called(self.code, "", "ssh: connect to host fakepc: timed out")
         result = subprocess.run(
-            ["sh", "-c", argv[-1].replace("/proc/", f"{self.proc}/")],
+            ["sh", "-c", argv[-1].replace("/proc/", f"{self.proc}/")] if argv[0] == "ssh" else list(argv),
             capture_output=True, text=True, timeout=timeout, check=False,
             env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"},
         )
@@ -3697,7 +3697,7 @@ def real_reader_setup(tmp_path: Path):
         DevicePool(queue, config),
         config,
         transport,
-        memory=functools.partial(device_monitor.read_memory, transport, proc=box),
+        memory=functools.partial(device_monitor.read_memory, transport, proc=box, darwin=False),
     )
     return queue, monitor, transport, box, pc, now
 
@@ -3869,7 +3869,7 @@ def test_a_mac_orch_host_runs_sysctl_and_vm_stat_itself(
     device = config_of(machines_file(tmp_path)).devices[0]
 
     assert device_monitor.read_memory(transport, device, True, darwin=True) == reading
-    assert transport.captured == []
+    assert [argv for argv, _ in transport.captured] == [["sysctl", "-n", "hw.memsize"], ["vm_stat"]]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads the real Mac's sysctl and vm_stat")
@@ -3886,7 +3886,7 @@ def test_real_mac_memory_reads_on_the_host_and_over_ssh(tmp_path: Path) -> None:
         assert reading.total == memsize
         assert reading.available is not None and 0 < reading.available <= memsize
         assert reading.missing == () and reading.psi_avg10 is None
-    assert len(over_ssh.captured) == 1
+    assert [argv[0] for argv, _ in over_ssh.captured] == ["sysctl", "vm_stat", "ssh"]
 
 
 def test_the_poll_checks_memory_and_logs_each_enter_and_leave(tmp_path: Path) -> None:
@@ -4020,7 +4020,7 @@ devices:
     transport = MemoryTransport(fake_proc(tmp_path / "ssh-proc", AMPLE, CALM))
     now = [1000.0]
     dispatcher = memory_poller(
-        tmp_path, now, config, functools.partial(device_monitor.read_memory, transport, proc=host_proc)
+        tmp_path, now, config, functools.partial(device_monitor.read_memory, transport, proc=host_proc, darwin=False)
     )
 
     dispatcher.reconcile_jobs()
