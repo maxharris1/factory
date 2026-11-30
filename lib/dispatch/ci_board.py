@@ -9,6 +9,7 @@ from lib.dispatch.types import CHECK_FAILED, CheckRow, PoolRunner, RunJob, Track
 RETAIN_SECONDS = 24 * 60 * 60
 RUN_READS = 3
 LOG_READS = 1
+ERROR_LIMIT = 500
 
 _FAILED = "conclusion IN ({})".format(", ".join(f"'{conclusion}'" for conclusion in CHECK_FAILED))
 _NOT_FAILED = f"NOT COALESCE({_FAILED}, 0)"
@@ -16,6 +17,7 @@ _NOT_SEEN_THIS_CYCLE = "seen_at < ?"
 # A rerun at the same head is a new check run (a new job id) under the same
 # name: the lookups made for the old attempt no longer hold.
 _SAME_JOB = "ci_jobs.job_id IS excluded.job_id"
+_READ = "INSERT OR REPLACE INTO ci_pool_reads VALUES (?, ?, ?, ?)"
 _UPSERT = f"""
     INSERT INTO ci_jobs (
         repo, ticket_id, head, workflow, check_name, pr, run_id, job_id, log_url,
@@ -229,9 +231,12 @@ def read_pool(
             pool = runners(repo)
         except Exception as exc:
             _say(log, f"ci board: {repo} runners unavailable: {type(exc).__name__}")
+            with connect() as connection:
+                connection.execute(_READ, (repo, now, 0, _error(exc)))
             continue
         with connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            connection.execute(_READ, (repo, now, 1, None))
             connection.execute("DELETE FROM ci_runners WHERE repo = ?", (repo,))
             connection.executemany(
                 "INSERT OR REPLACE INTO ci_runners VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -251,6 +256,11 @@ def read_pool(
             connection.commit()
     with connect() as connection:
         connection.execute("DELETE FROM ci_runners WHERE seen_at < ?", (now - RETAIN_SECONDS,))
+        connection.execute("DELETE FROM ci_pool_reads WHERE read_at < ?", (now - RETAIN_SECONDS,))
+
+
+def _error(exc: Exception) -> str:
+    return (f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)[:ERROR_LIMIT]
 
 
 def _say(log: Callable[[str], None] | None, line: str) -> None:

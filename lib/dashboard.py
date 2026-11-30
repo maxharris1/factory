@@ -90,13 +90,16 @@ is stored, since redaction
 hides every URL: the pages build the github.com PR, commit, job log and
 issue-search links from these parts.
 
-CI pool (#823): `ci_pool` is {state, age_seconds, runners} from the
+CI pool (#823): `ci_pool` is {state, age_seconds, reads, runners} from the
 ci_runners table: the self-hosted runners of each project whose factory.md
 sets ci_runner, as the poller last read them. A runner is {repo, name, os,
 status, busy, labels}, ordered by repo then name; status is online or
 offline. age_seconds is the age of the oldest repo's read. state is unread
 with no rows, live while age_seconds is at most CI_POOL_STALE_SECONDS,
 else stale.
+`reads` (#2329) is one {repo, read_at, age_seconds, ok, error} per
+project from the ci_pool_reads table: the poller's last pool read, and
+the redacted error text when it failed.
 
 CI attention (#955): `ci_attention` is {base_red, stale}: base_red counts
 the open tickets whose red CI is held because the PR base fails the same
@@ -1262,14 +1265,32 @@ def _ci_labels(text: object) -> list[str]:
     return [_clean(label, 64) for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
 
 
-def _ci_pool(connection: sqlite3.Connection, now: float) -> dict:
-    rows = connection.execute("SELECT * FROM ci_runners ORDER BY repo, name").fetchall()
+def _ci_pool_reads(connection: sqlite3.Connection, now: float) -> list[dict]:
+    return [
+        {
+            "repo": _clean(row["repo"], 100),
+            "read_at": epoch.read(row["read_at"]),
+            "age_seconds": _age(now, row["read_at"]),
+            "ok": bool(row["ok"]),
+            "error": None if row["error"] is None else _clean(row["error"]),
+        }
+        for row in connection.execute("SELECT * FROM ci_pool_reads ORDER BY repo")
+    ]
+
+
+def _ci_pool(connection: sqlite3.Connection, now: float, tables: set[str]) -> dict:
+    reads = _ci_pool_reads(connection, now) if "ci_pool_reads" in tables else []
+    rows = (
+        connection.execute("SELECT * FROM ci_runners ORDER BY repo, name").fetchall()
+        if "ci_runners" in tables else []
+    )
     if not rows:
-        return {"state": "unread", "age_seconds": None, "runners": []}
+        return {"state": "unread", "age_seconds": None, "reads": reads, "runners": []}
     age = _age(now, min(epoch.read(row["seen_at"]) for row in rows))
     return {
         "state": "live" if age is not None and age <= CI_POOL_STALE_SECONDS else "stale",
         "age_seconds": age,
+        "reads": reads,
         "runners": [
             {
                 "repo": _clean(row["repo"], 100),
@@ -2384,10 +2405,7 @@ def _read_db(
         _ci_runs(connection, now, sources, {key: info.tracker for key, info in ticket_info.items()})
         if "ci_jobs" in tables else {"runs": [], "failures": []}
     )
-    ci_pool = (
-        _ci_pool(connection, now)
-        if "ci_runners" in tables else {"state": "unread", "age_seconds": None, "runners": []}
-    )
+    ci_pool = _ci_pool(connection, now, tables)
     ticket_of = {id(item): (repo.casefold(), ticket_id) for item, repo, ticket_id in active}
     ticket_jobs: dict[tuple[str, str], list[dict]] = {}
     for item in [*sorted(running, key=lambda item: item["elapsed_seconds"]), *queued]:
