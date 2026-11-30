@@ -335,6 +335,8 @@ projects:
 # poller_reads_app: claude-bot  # issue #1128, optional, box poller only: its gh reads run through the lib/github_app_token.py gh helper with this bot's App token (ORCH_APP_TOKEN_ROOT, default ${ORCH_STATE_DIR}/app-tokens like deploy/app-token-service.sh, ORCH_STATE_DIR defaulting to ~/.local/state/factory); writes stay on the gh login. Needs github_app.apps.<bot>; absent means every call uses the login
 ```
 
+In the example, "QA storage" is [QA storage and evidence intake](architecture/qa.md#qa-storage-and-evidence-intake), and "Project devices" is [Project devices](architecture/routing.md#project-devices).
+
 Phase 1 polls from the box, using the existing `gh` login and the Linear key
 named by `linear.api_key_env`. The key name is configuration; the key value is
 only read from that environment variable at request time. A missing key fails

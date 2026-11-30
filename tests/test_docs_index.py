@@ -126,10 +126,38 @@ def test_every_guide_section_has_an_index_link(guide):
     assert [name for name in sections if f"architecture/{guide.name}#{name}" not in links] == []
 
 
+DIRECTION = re.compile(r'"([^"]+)" (below|above)')
+
+
+def stale_directions(path: Path) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    errors = []
+    for i, line in enumerate(lines):
+        for name, way in DIRECTION.findall(line):
+            ahead = lines[i + 1:] if way == "below" else lines[:i]
+            target = re.compile(rf"^(#+ |\s*- \*\*).*{re.escape(name)}|\[[^\]]*{re.escape(name)}[^\]]*\]\((?!#)")
+            if not any(target.search(other) for other in ahead):
+                errors.append(f"{path.relative_to(ROOT)}:{i + 1}: nothing named {name!r} {way}")
+    return errors
+
+
+@pytest.mark.parametrize("path", CHECKED, ids=lambda p: str(p.relative_to(ROOT)))
+def test_quoted_below_and_above_find_their_target(path):
+    assert stale_directions(path) == []
+
+
 def write_doc(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_an_index_link_above_does_not_answer_a_below(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    doc = write_doc(tmp_path / "doc.md", '[Devices](guide.md#devices)\n\nSee "Devices" below.\n')
+    assert stale_directions(doc) == ["doc.md:3: nothing named 'Devices' below"]
+    write_doc(doc, 'See "Devices" below.\n\n"Devices" is [Devices](guide.md#devices).\n')
+    assert stale_directions(doc) == []
 
 
 def test_link_after_a_code_span_that_crosses_a_line_is_checked(tmp_path):
