@@ -5,6 +5,7 @@ import http.client
 import http.server
 import json
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -421,6 +422,13 @@ def test_redirects_and_missing_tokens_are_left_to_gh(server: Server) -> None:
     assert client(server.port).run(["api", "repos/o/r"], None, 5) is None
     assert client(server.port, FakeGh(returncode=1)).run(["api", "repos/o/other"], None, 5) is None
     assert server.paths() == ["/repos/o/r"]
+
+
+def test_a_trust_store_that_cannot_verify_github_is_left_to_gh() -> None:
+    def unverifiable(timeout: float) -> http.client.HTTPConnection:
+        raise ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get local issuer certificate")
+
+    assert client(0, connect=unverifiable).run(["api", "repos/o/r"], None, 5) is None
 
 
 def test_github_host_set_to_github_dot_com_is_served(server: Server) -> None:

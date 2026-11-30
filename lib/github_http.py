@@ -268,6 +268,8 @@ class GitHubHttp:
                     response = self._exchange(read, fresh, deadline)
         except TimeoutError:
             raise subprocess.TimeoutExpired(cmd=["gh", "api", read.path], timeout=timeout) from None
+        except ssl.SSLCertVerificationError:
+            return None
         except _FAILURES as error:
             return _unreachable(read.path, error)
         if 300 <= response.status < 400 and response.status != 304:
