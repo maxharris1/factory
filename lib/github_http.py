@@ -115,13 +115,13 @@ def _error_message(response: Response) -> str | None:
     content_type = dict(response.headers).get("Content-Type", "")
     message = None
     if response.status >= 400 and _JSON_TYPE.search(content_type):
-        message = _json_message(response.body, response.status)
+        message = _parse_error_response(response.body, response.status)
     if not message and response.status > 299:
         return f"HTTP {response.status}"
     return message
 
 
-class _Unrenderable(Exception):
+class _GoUnmarshalError(Exception):
     pass
 
 
@@ -130,14 +130,14 @@ class _Object(tuple):
 
 
 def _reject(constant: str) -> object:
-    raise _Unrenderable
+    raise _GoUnmarshalError
 
 
 def _named(key: str, name: str) -> bool:
     if key.isascii():
         return key.lower() == name
     if key.casefold() == name:
-        raise _Unrenderable
+        raise _GoUnmarshalError
     return False
 
 
@@ -145,20 +145,19 @@ def _text(value: object, current: str) -> str:
     if value is None:
         return current
     if not isinstance(value, str):
-        raise _Unrenderable
+        raise _GoUnmarshalError
     return value
 
 
-def _json_message(body: str, status: int) -> str | None:
-    """Port of gh's parseErrorResponse. _Unrenderable marks where Go's json.Unmarshal fails."""
+def _parse_error_response(body: str, status: int) -> str | None:
     try:
         data = json.loads(body, object_pairs_hook=_Object, parse_constant=_reject)
     except (ValueError, RecursionError):
-        raise _Unrenderable from None
+        raise _GoUnmarshalError from None
     if data is None:
         return None
     if not isinstance(data, _Object):
-        raise _Unrenderable
+        raise _GoUnmarshalError
     message, errors = "", None
     for key, value in data:
         if _named(key, "message"):
@@ -357,7 +356,7 @@ class GitHubHttp:
             raise
         except socket.gaierror:
             return GhResult(1, "", _UNRESOLVED, replayed=False)
-        except (_Unrenderable, *_FAILURES):
+        except (_GoUnmarshalError, *_FAILURES):
             return None
 
     def close(self) -> None:
