@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from lib import cli
+from lib.commands import wait as wait_command
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake
 from lib.orchestrator_runner import run_wakes
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -81,7 +82,7 @@ def unit_argv():
 
 def run_unit(db, config, *extra):
     stderr = io.StringIO()
-    with patch.object(cli, "_retired", return_value=None), contextlib.redirect_stderr(stderr):
+    with patch.object(wait_command, "_retired", return_value=None), contextlib.redirect_stderr(stderr):
         code = cli.main([*unit_argv(), "--db", str(db), "--harness-config", str(config), "--once", *extra])
     return code, stderr.getvalue()
 
@@ -155,14 +156,14 @@ def test_once_with_empty_inbox_returns_without_harness(tmp_path):
 def test_harness_config_needs_autostart(tmp_path):
     db, _ = paid_wake(tmp_path)
     config, _ = harness_config(tmp_path)
-    with patch.object(cli, "_retired", return_value=None), contextlib.redirect_stderr(io.StringIO()):
+    with patch.object(wait_command, "_retired", return_value=None), contextlib.redirect_stderr(io.StringIO()):
         code = cli.main(["wait", "orchestrator", "--db", str(db), "--harness-config", str(config), "--once"])
     assert code == 2
 
 
 def test_autostart_refuses_missing_harness_config(tmp_path):
     db, _ = paid_wake(tmp_path)
-    with patch.object(cli, "_retired", return_value=None), contextlib.redirect_stderr(io.StringIO()):
+    with patch.object(wait_command, "_retired", return_value=None), contextlib.redirect_stderr(io.StringIO()):
         code = cli.main(["wait", "orchestrator", "--autostart", "--db", str(db),
                          "--harness-config", str(tmp_path / "missing.yml"), "--once"])
     assert code == 2
