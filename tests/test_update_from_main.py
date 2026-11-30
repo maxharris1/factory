@@ -367,6 +367,7 @@ def test_one_failed_update_counts_once_and_its_retry_still_runs(
         board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
     board.poll()
     if not exit_before_poll:
+        assert [job["state"] for job in board.jobs("update-from-main")] == ["running"]
         board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
         board.poll()
     board.poll()
@@ -382,8 +383,11 @@ def test_one_failed_update_counts_once_and_its_retry_still_runs(
 
 def test_the_retrys_own_old_head_ready_is_the_second_failure(tmp_path: Path) -> None:
     board, pr, _approve = conflicted(tmp_path)
-    board.claim("claude")
+    first = board.claim("claude")
     board.ready(pr, sha(1), "first-old-ready")
+    board.poll()
+    assert board.queue.claim("claude") is None
+    board.queue.finish(first.id, owner="claude", handoff_comment_id="first-old-ready")
     board.poll()
     board.claim("claude")
     board.ready(pr, sha(1), "retry-old-ready")

@@ -494,6 +494,40 @@ def test_update_job_still_running_after_its_entry_leaves_the_queue_blocks_the_ne
     assert _active_updates(board) == [("1", "queued")]
 
 
+@pytest.mark.parametrize(
+    ("ready", "outcome"),
+    [("new-dirty-head", "update-conflicts-anew"), ("old-head", "update-failed-1")],
+)
+def test_retry_behind_a_held_head_waits_for_its_own_running_update(
+    tmp_path: Path, ready: str, outcome: str
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, first, second = _queue_of(board, "1", "2", "3")
+    head.labels = ("factory:hold",)
+    first.conflict()
+    second.conflict()
+    board.poll()
+    job = board.claim("claude")
+
+    if ready == "new-dirty-head":
+        second.mergeable, second.mergeable_state = True, "clean"
+        board.poll()
+        assert board.state("3")["workflow_state"] == "merged"
+        first.push(sha(24), state="dirty")
+        comment = board.ready(first, sha(24), "update-ready")
+    else:
+        comment = board.ready(first, first.head, "update-ready")
+    board.poll()
+
+    assert board.outcome(comment) == outcome
+    assert _active_updates(board) == [("2", "running")]
+    assert board.queue.claim("claude") is None
+
+    board.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    board.poll()
+    assert _active_updates(board) == [("2", "queued")]
+
+
 def _fresh_override(board: Board, number: str, **changes) -> None:
     snapshot = board.snapshot
 

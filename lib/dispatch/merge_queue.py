@@ -404,11 +404,8 @@ class MergeQueueMixin:
         for repo, (head, *behind) in queues.items():
             self._settle_behind_updates(behind)
             updating = any(row["workflow_state"] == "updating" for row in behind)
-            running = self._update_job_tickets(repo)
             try:
-                head_wait = self._advance_merge_queue(
-                    head, update_out=updating or bool(running - {str(head["ticket_id"])})
-                )
+                head_wait = self._advance_merge_queue(head, update_out=updating)
             except Exception as exc:
                 self._record_queue_error(head, exc)
                 continue
@@ -417,8 +414,13 @@ class MergeQueueMixin:
                 merged_or_stopped = self._merge_first_ready(
                     head, behind, reads, head_held=head_wait == "held"
                 )
-                if head_wait == "held" and not merged_or_stopped and not updating:
-                    self._update_oldest_behind(behind, reads, running)
+                if (
+                    head_wait == "held"
+                    and not merged_or_stopped
+                    and not updating
+                    and not self._update_job_in_flight(repo)
+                ):
+                    self._update_oldest_behind(behind, reads)
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self.record_poll_error(
@@ -695,6 +697,8 @@ class MergeQueueMixin:
                 self._settle_failed_update_head(ticket)
 
     def _maybe_queue_base_update(self, ticket: TrackedTicket, row: sqlite3.Row) -> bool:
+        if self._update_job_in_flight(ticket.repo):
+            return False
         if ticket.mergeable_state in ("dirty", "behind") and not self._base_update_out(ticket):
             self._queue_update(ticket, row)
             return True
@@ -735,12 +739,9 @@ class MergeQueueMixin:
         self,
         rows: list[sqlite3.Row],
         reads: dict[tuple[str, str], TrackedTicket | None],
-        running: frozenset[str],
     ) -> None:
         for row in rows:
             if row["workflow_state"] not in ("merge-queue", "waiting-external"):
-                continue
-            if running - {str(row["ticket_id"])}:
                 continue
             key = (str(row["repo"]), str(row["ticket_id"]))
             try:
@@ -1170,17 +1171,17 @@ class MergeQueueMixin:
             ).fetchall()
         return any(_merge_only(row["detail"]) for row in rows)
 
-    def _update_job_tickets(self, repo: str) -> frozenset[str]:
+    def _update_job_in_flight(self, repo: str) -> bool:
         with self._connect() as connection:
-            rows = connection.execute(
+            return connection.execute(
                 """
-                SELECT DISTINCT ticket_id FROM jobs
+                SELECT 1 FROM jobs
                 WHERE lower(repo) = ? AND action = 'update-from-main'
                   AND state IN ('queued', 'running')
+                LIMIT 1
                 """,
                 (repo.lower(),),
-            ).fetchall()
-        return frozenset(str(row["ticket_id"]) for row in rows)
+            ).fetchone() is not None
 
     def _queue_update(
         self, ticket: TrackedTicket, row: sqlite3.Row, why: str | None = None
