@@ -337,3 +337,40 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
 
     assert result.returncode != 0
     assert message in result.stderr
+
+
+@pytest.mark.parametrize("rule", ["ConvergenceDecided", "StalledStops", "ContinueNeverCaps"])
+@pytest.mark.parametrize(
+    ("report", "marker"),
+    [("phase 1", "T1KindGo"), ("T9-enabled", "T9Decided")],
+    ids=["phase-1", "t9-enabled"],
+)
+def test_check_sh_fails_when_a_report_leaves_out_a_convergence_rule(
+    tmp_path: Path,
+    rule: str,
+    report: str,
+    marker: str,
+) -> None:
+    _bin_dir, env = sandbox(tmp_path)
+    text = FAKE_STATECHART.format(
+        chart=ROOT / "model" / "chart.mmd",
+        t1_steps="1. brief and acceptance criteria posted: questions",
+        qa_guard=QA_GUARD_BREAKS,
+        trb=TRB_BREAKS,
+        **fixture_breaks(),
+    )
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        "\n".join(
+            line.replace(f"{rule}, ", "") if marker in line else line
+            for line in text.split("\n")
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert f"{report} report did not check {rule}" in result.stderr
