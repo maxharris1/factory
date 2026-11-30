@@ -2399,3 +2399,75 @@ def test_a_bad_job_time_leaves_orch_status_and_the_dashboard_unchanged(
     store_bad_time(db, "j1")
     assert run_health(args)[0] == 3
     assert views() == before
+
+
+PC_PROBE = health.Expected(
+    (health.Slot("device-probe", ("pc",)), health.Slot("device-probe", ("mac",))),
+    frozenset({"device-probe"}))
+
+
+def probe(device: str = "pc", **overrides) -> health.Heartbeat:
+    return row(component="device-probe", device=device, bot="", pid=1, interval_seconds=60.0,
+               **overrides)
+
+
+def test_the_device_unreachable_threshold_is_longer_than_a_probe_takes_to_go_down() -> None:
+    assert health.DEVICE_UNREACHABLE_SECONDS > health.DOWN_BEATS * health.PROBE_SECONDS
+
+
+@pytest.mark.parametrize("probe_row, attention", [
+    (probe(last_seen=NOW - 14 * 60, checked_at=NOW - 5), []),
+    (probe(last_seen=NOW - 16 * 60, checked_at=NOW - 5),
+     [health.Attention("device-unreachable", "device-probe @ pc",
+                       "unreachable, last reached 16m ago", NOW - 16 * 60,
+                       "health-device-probe-pc")]),
+    (probe(last_seen=None, checked_at=NOW - 5, down_since=NOW - 14 * 60), []),
+    (probe(last_seen=None, checked_at=NOW - 5, down_since=NOW - 16 * 60),
+     [health.Attention("device-unreachable", "device-probe @ pc", "never reached",
+                       NOW - 16 * 60, "health-device-probe-pc")]),
+], ids=["down-under-threshold", "down-over-threshold", "never-reached-under", "never-reached-over"])
+def test_a_device_probe_down_longer_than_the_threshold_needs_attention(probe_row, attention) -> None:
+    assert health.DEVICE_UNREACHABLE_SECONDS == 15 * 60
+    report = health.build_report((probe_row, probe("mac")), NOW, expected=PC_PROBE)
+    assert [c.state for c in report.components if c.device == "pc"] == ["down"]
+    assert list(report.attention) == attention
+
+
+def test_a_device_probe_with_no_check_at_all_has_no_item() -> None:
+    report = health.build_report([probe("mac")], NOW, expected=PC_PROBE)
+    assert [(c.device, c.state) for c in report.components] == [("mac", "up"), ("pc", "down")]
+    assert report.attention == ()
+
+
+def test_a_down_tunnel_still_needs_attention_beside_an_unreachable_device() -> None:
+    rows = (row(component="tunnel", bot="", last_seen=NOW - 31 * 60, checked_at=NOW - 5),
+            probe(last_seen=NOW - 16 * 60, checked_at=NOW - 5))
+    expected = health.Expected(TUNNEL_SLOT.slots + PC_PROBE.slots[:1],
+                               frozenset({"tunnel", "device-probe"}))
+    report = health.build_report(rows, NOW, expected=expected, tunnel_alert_seconds=30 * 60)
+    assert [(a.kind, a.label) for a in report.attention] == [
+        ("tunnel-down", "tunnel @ box"), ("device-unreachable", "device-probe @ pc")]
+
+
+@pytest.mark.parametrize("probe_row, reason", [
+    (probe(last_seen=NOW - 9 * 60, checked_at=NOW - 5), "device unreachable, last reached 9m ago"),
+    (probe(last_seen=None, checked_at=NOW - 5, down_since=NOW - 60), "device never reached"),
+], ids=["unreachable", "never-reached"])
+def test_waiters_on_an_unreachable_device_are_not_up(tmp_path: Path, probe_row, reason) -> None:
+    rows = (row(component="poller", bot=""), probe_row, probe("mac"),
+            row(device="pc"), row(device="mac", bot="claude-bot"), row(device="box"))
+    report = health.build_report(rows, NOW, expected=PC_PROBE, queued=[("j1", "codex")],
+                                 eligible={"codex": frozenset({"pc"})})
+    waiters = {(c.device, c.bot): (c.state, c.reason)
+               for c in report.components if c.component == "waiter"}
+    assert waiters == {("pc", "codex-bot"): ("down", reason),
+                       ("mac", "claude-bot"): ("up", ""),
+                       ("box", "codex-bot"): ("up", "")}
+    assert [n.harness for n in report.no_waiter] == ["codex"]
+
+
+def test_a_reachable_device_keeps_its_waiters_up() -> None:
+    rows = (probe(), row(device="pc"))
+    report = health.build_report(rows, NOW, expected=PC_PROBE)
+    assert [(c.component, c.device, c.state) for c in report.components if c.device == "pc"] == [
+        ("waiter", "pc", "up"), ("device-probe", "pc", "up")]
