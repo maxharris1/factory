@@ -48,6 +48,7 @@ SHARED_CACHES = MappingProxyType(
         "NODE_COMPILE_CACHE": "node-compile",
     }
 )
+_OVERRIDDEN_BY = MappingProxyType({"npm_config_cache": ("npm_config_cache", "NPM_CONFIG_CACHE")})
 NEVER_INDEX = ".metadata_never_index"
 
 _BY_HARNESS = {
@@ -99,14 +100,19 @@ def _usable_dir(path: str) -> bool:
     return os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
 
 
+def _overridden_by(name: str) -> tuple[str, ...]:
+    return _OVERRIDDEN_BY.get(name, (name,))
+
+
 def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
-    root = shared_cache_root(environ, platform)
+    root = os.path.abspath(shared_cache_root(environ, platform))
     if not _usable_dir(root):
         return {}
     env = {}
     for name, sub in SHARED_CACHES.items():
         path = os.path.join(root, sub)
-        if name not in environ and (not os.path.exists(path) or _usable_dir(path)):
+        overridden = any(alias in environ for alias in _overridden_by(name))
+        if not overridden and (not os.path.lexists(path) or _usable_dir(path)):
             env[name] = path
     return env
 
@@ -114,8 +120,9 @@ def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -
 def shared_cache_sh() -> str:
     usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
     exports = "".join(
-        f'p="$r"/{shlex.quote(sub)}; [ -z "${{{name}+x}}" ] '
-        f'&& {{ [ ! -e "$p" ] || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
+        f'p="$r"/{shlex.quote(sub)}; '
+        + "".join(f'[ -z "${{{alias}+x}}" ] && ' for alias in _overridden_by(name))
+        + f'{{ {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
         for name, sub in SHARED_CACHES.items()
     )
     return (
@@ -123,6 +130,7 @@ def shared_cache_sh() -> str:
         f'local p r="${{{SHARED_CACHE_ENV}:-}}"; '
         f'[ -n "$r" ] || {{ [ "$(uname -s 2>/dev/null)" = Darwin ] '
         f"&& r={shlex.quote(SHARED_CACHE_DARWIN)} || r={shlex.quote(SHARED_CACHE_DEFAULT)}; }}; "
+        'case "$r" in /*) ;; *) r="$PWD/$r" ;; esac; '
         f"{usable.format('$r')} || return 0; "
         f"{exports}return 0; }}; "
         "_orch_shared_cache; unset -f _orch_shared_cache; "

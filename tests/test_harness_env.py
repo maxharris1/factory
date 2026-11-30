@@ -174,8 +174,23 @@ def _npm_is_a_file(tmp_path: Path) -> dict[str, str]:
     return environ
 
 
+def _npm_uppercase_override(tmp_path: Path) -> dict[str, str]:
+    return {**_usable(tmp_path), "NPM_CONFIG_CACHE": str(tmp_path / "custom")}
+
+
+def _npm_dangling_link(tmp_path: Path) -> dict[str, str]:
+    environ = _usable(tmp_path)
+    (Path(environ[SHARED_CACHE_ENV]) / "npm").symlink_to(tmp_path / "removed-volume" / "npm")
+    return environ
+
+
+def _relative_root(tmp_path: Path) -> dict[str, str]:
+    (tmp_path / "cache").mkdir()
+    return {SHARED_CACHE_ENV: "cache"}
+
+
 def _under(environ: dict[str, str], skip: tuple[str, ...] = ()) -> dict[str, str]:
-    root = environ[SHARED_CACHE_ENV]
+    root = os.path.abspath(environ[SHARED_CACHE_ENV])
     return {name: os.path.join(root, sub) for name, sub in SHARED_CACHES.items() if name not in skip}
 
 
@@ -191,6 +206,9 @@ CACHE_CASES = [
     pytest.param(_read_only_root, lambda e: {}, id="read-only-root", marks=ROOTLESS),
     pytest.param(_read_only_npm, lambda e: _under(e, ("npm_config_cache",)), id="read-only-subdir", marks=ROOTLESS),
     pytest.param(_npm_is_a_file, lambda e: _under(e, ("npm_config_cache",)), id="subdir-is-a-file"),
+    pytest.param(_npm_uppercase_override, lambda e: _under(e, ("npm_config_cache",)), id="npm-uppercase-override"),
+    pytest.param(_npm_dangling_link, lambda e: _under(e, ("npm_config_cache",)), id="dangling-subdir-link"),
+    pytest.param(_relative_root, lambda e: _under(e), id="relative-root-is-absolute"),
 ]
 
 
@@ -212,8 +230,9 @@ def _shell_caches(environ: dict[str, str]) -> dict[str, str]:
 @pytest.mark.parametrize("caches", [_python_caches, _shell_caches], ids=["python", "shell"])
 @pytest.mark.parametrize(("arrange", "expected"), CACHE_CASES)
 def test_shared_caches_follow_one_rule_in_python_and_shell(
-    tmp_path: Path, caches, arrange, expected
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caches, arrange, expected
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     environ = arrange(tmp_path)
     assert caches(environ) == expected(environ)
 
