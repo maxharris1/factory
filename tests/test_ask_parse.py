@@ -66,6 +66,69 @@ def test_parse_questions_reads_only_the_questions_section_of_questions_comment(v
     ]
 
 
+HEADER = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("Which head should I review?", [asked("Which head should I review?")]),
+    ("\nShould Cursor run as a build harness?\n- Yes, allow Cursor\n- No, review only\n",
+     [asked("Should Cursor run as a build harness?", ["Yes, allow Cursor", "No, review only"])]),
+    ("The plan names two heads.\nWhich head should I review?\n- The first\n- The second\n"
+     "Should I wait for CI?\n",
+     [asked("Which head should I review?", ["The first", "The second"]),
+      asked("Should I wait for CI?")]),
+    ("Pick the format for the export.\n- CSV\n- JSON\n",
+     [asked("Pick the format for the export.", ["CSV", "JSON"])]),
+    ("No questions.", []),
+    ("**Questions**\nNone.\n", []),
+])
+def test_parse_questions_keeps_a_prose_question_and_its_options(body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == expected
+
+
+def test_parse_questions_reads_a_bulleted_default_apart_from_the_options() -> None:
+    body = (HEADER + "\n"
+            "- [observable] Does foo.py exist?\n"
+            "- [product] Which Gemini auth mode should we use?\n"
+            "  - Google sign-in OAuth\n"
+            "  - API key\n"
+            "- [default-able] Retry backoff seconds?\n"
+            "  - Default: 5s\n"
+            "- Which cache size?\n"
+            "  1. Small\n"
+            "  2. Large\n"
+            "  * Default: Small\n")
+    assert server.parse_questions(body) == [
+        asked("Does foo.py exist?", tag="observable"),
+        asked("Which Gemini auth mode should we use?", ["Google sign-in OAuth", "API key"], tag="product"),
+        asked("Retry backoff seconds?", default="5s", tag="default-able"),
+        asked("Which cache size?", ["Small", "Large"], "Small"),
+    ]
+
+
+@pytest.mark.parametrize("fence", ["~~~", "```", "````"])
+def test_parse_questions_skips_a_questions_section_quoted_in_a_fenced_example(fence: str) -> None:
+    body = questions_comment(
+        f"Previous example:\n{fence}\n**Questions**\n- Obsolete question?\n{fence}",
+        [ClassifiedQuestion("Which format?", "product")],
+    )
+    assert server.parse_questions(body) == [asked("Which format?", tag="product")]
+
+
+def test_parse_questions_skips_a_fenced_example_without_a_questions_heading() -> None:
+    body = (HEADER + "An earlier handoff asked:\n```\n- [product] Obsolete question?\n```\n"
+            "- [product] Which format?\n  - CSV\n  - JSON\n")
+    assert server.parse_questions(body) == [asked("Which format?", ["CSV", "JSON"], tag="product")]
+
+
+def test_parse_questions_reads_the_last_questions_heading() -> None:
+    body = questions_comment(
+        "The old handoff read:\n**Questions**\n- Obsolete question?",
+        [ClassifiedQuestion("Which format?", "product")],
+    )
+    assert server.parse_questions(body) == [asked("Which format?", tag="product")]
+
+
 def test_a_questions_comment_with_none_asked_parses_to_no_questions() -> None:
     assert server.parse_questions(questions_comment("Nothing is open.", [])) == []
 
