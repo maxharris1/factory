@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tokenize
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 TYPE_ALIAS = getattr(ast, "TypeAlias", ())
@@ -162,7 +162,6 @@ def is_python(root: Path, path: str) -> bool:
 
 
 SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 UNBOUND = ""
 Values = frozenset[str | None]
 State = dict[str, Values] | None
@@ -195,7 +194,10 @@ class ModuleUses(ast.NodeVisitor):
         self.function_bodies: list[tuple[list[Scope], ast.AST, list[str]]] = []
         self.queued: set[int] = set()
         self.uses: dict[tuple[int, int, str], bool] = {}
-        self.children: set[str] = set()
+        self.calls: dict[str, list[State]] = {}
+        self.escaped: set[str] = set()
+        self.children_imported_later: set[str] = set()
+        self.lazy_annotations = False
 
     @property
     def scope(self) -> Scope:
@@ -236,8 +238,8 @@ class ModuleUses(ast.NodeVisitor):
         self.chain.append(scope)
         return scope
 
-    def bind(self, name: str, value: str | None = None) -> None:
-        scope = self.scope
+    def bind(self, name: str, value: str | None = None, scope: Scope | None = None) -> None:
+        scope = scope or self.scope
         if name not in scope.declared and scope.state is not None:
             scope.state = {**scope.state, name: frozenset({value})}
 
@@ -271,11 +273,27 @@ class ModuleUses(ast.NodeVisitor):
         key = (node.lineno, node.col_offset, name)
         self.uses[key] = self.uses.get(key, False) or imported
 
+    def child_imported(self, child: str) -> bool:
+        key = f"import {child}"
+        return any(scope.state and key in scope.state and UNBOUND not in scope.state[key] for scope in self.chain)
+
+    def attribute_use(self, node: ast.Attribute) -> None:
+        if self.module in self.resolve(node.value):
+            self.use(node, node.attr, self.child_imported(node.attr))
+
+    def in_function(self) -> bool:
+        return any(scope.kind == "function" for scope in self.chain)
+
+    def import_child(self, node: ast.stmt, child: str) -> None:
+        self.use(node, child, True)
+        if self.in_function():
+            self.children_imported_later.add(child)
+        else:
+            self.bind(f"import {child}", child, self.chain[0])
+
     def submodule(self, node: ast.stmt, name: str) -> None:
         if name.startswith(f"{self.module}."):
-            child = name[len(self.module) + 1:].split(".")[0]
-            self.children.add(child)
-            self.use(node, child, True)
+            self.import_child(node, name[len(self.module) + 1:].split(".")[0])
 
     def run(self, body: Iterable[ast.stmt]) -> None:
         for stmt in body:
@@ -293,11 +311,23 @@ class ModuleUses(ast.NodeVisitor):
         self.scope.state = merge(self.scope.state, *self.scope.exits)
 
     def visit_Module(self, node: ast.Module) -> None:
-        self.enter("module", node.body)
+        self.lazy_annotations = any(
+            isinstance(s, ast.ImportFrom) and s.module == "__future__" and any(a.name == "annotations" for a in s.names)
+            for s in node.body
+        )
+        functions = [fn for fn in ast.walk(node) if isinstance(fn, (*FUNCTIONS, ast.Lambda))]
+        names_read_in_functions = {
+            n.id for fn in functions for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        }
+        module = self.enter("module", node.body)
         self.finish(node.body)
         while self.function_bodies:
             chain, fn, params = self.function_bodies.pop(0)
-            self.chain = list(chain)
+            marker = f"def {id(fn)}"
+            states = self.calls.get(marker, [])
+            if not states or marker in self.escaped or getattr(fn, "name", None) in names_read_in_functions:
+                states = [*states, module.state]
+            self.chain = [replace(module, state=merge(*states), loops=[], trys=[], exits=[]), *chain[1:]]
             body = fn.body if isinstance(fn.body, list) else [fn.body]
             self.enter("function", body, params)
             if isinstance(fn.body, list):
@@ -319,37 +349,61 @@ class ModuleUses(ast.NodeVisitor):
             if alias.name == "*":
                 continue
             if source == self.module:
-                self.children.add(alias.name)
-                self.use(node, alias.name, True)
+                self.import_child(node, alias.name)
             self.bind(alias.asname or alias.name, f"{source}.{alias.name}")
         self.submodule(node, source)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if self.module in self.resolve(node.value):
-            self.use(node, node.attr, False)
+        if not isinstance(node.ctx, ast.Store):
+            self.attribute_use(node)
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if not isinstance(node.ctx, ast.Load):
+        if isinstance(node.ctx, ast.Load):
+            self.escaped.update(self.lookup(node.id))
+        else:
             self.bind(node.id)
 
+    def visit_Call(self, node: ast.Call) -> None:
+        if not isinstance(node.func, ast.Name) or self.in_function():
+            self.generic_visit(node)
+            return
+        for target in self.lookup(node.func.id):
+            self.calls.setdefault(target, []).append(self.chain[0].state)
+        for arg in [*node.args, *node.keywords]:
+            self.visit(arg)
+
     def visit_Assign(self, node: ast.Assign | ast.AugAssign | ast.AnnAssign | ast.NamedExpr) -> None:
-        for expr in [getattr(node, "annotation", None), node.value, *getattr(node, "targets", [getattr(node, "target", None)])]:
+        targets = getattr(node, "targets", [getattr(node, "target", None)])
+        if isinstance(node, ast.AnnAssign) and node.value is None and isinstance(node.target, ast.Name):
+            targets = []
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Attribute):
+            self.attribute_use(node.target)
+        annotation = getattr(node, "annotation", None)
+        if self.lazy_annotations or self.scope.kind == "function":
+            annotation = None
+        for expr in [annotation, node.value, *targets]:
             if expr is not None:
                 self.visit(expr)
 
     visit_AugAssign = visit_AnnAssign = visit_NamedExpr = visit_Assign
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
-        for expr in [*getattr(node, "decorator_list", []), node.args, *filter(None, [getattr(node, "returns", None)])]:
-            self.visit(expr)
         args = node.args
-        params = [a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg] if a]
+        arguments = [a for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg] if a]
+        annotations = [] if self.lazy_annotations else [a.annotation for a in arguments] + [getattr(node, "returns", None)]
+        decorators = getattr(node, "decorator_list", [])
+        for expr in [*decorators, *args.defaults, *args.kw_defaults, *annotations]:
+            if expr is not None:
+                self.visit(expr)
+        params = [a.arg for a in arguments]
         if id(node) not in self.queued:
             self.queued.add(id(node))
             self.function_bodies.append((list(self.chain), node, params))
+        if decorators:
+            self.escaped.add(f"def {id(node)}")
         if not isinstance(node, ast.Lambda):
-            self.bind(node.name)
+            self.bind(node.name, f"def {id(node)}")
 
     visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
 
@@ -391,7 +445,8 @@ class ModuleUses(ast.NodeVisitor):
             self.run(node.body)
             breaks, continues = self.scope.loops.pop()
             entry = merge(start, self.scope.state, *continues)
-        self.scope.state = merge(self.branch(entry, node.orelse), *breaks)
+        endless = isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and bool(node.test.value)
+        self.scope.state = merge(*([] if endless else [self.branch(entry, node.orelse)]), *breaks)
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
         self.visit(node.iter)
@@ -491,9 +546,8 @@ def check_exports(root: Path, module: str) -> bool:
             continue
         visitor = ModuleUses(path, module)
         visitor.visit(tree)
-        # Importing a child module sets it as an attribute of the package; a bare attribute read does not.
         uses.extend(
-            (path, line, name, imported or name in visitor.children)
+            (path, line, name, imported or name in visitor.children_imported_later)
             for (line, _, name), imported in sorted(visitor.uses.items())
         )
     sys.path.insert(0, str(root))

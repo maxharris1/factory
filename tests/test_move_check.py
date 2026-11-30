@@ -362,3 +362,63 @@ def test_identical_markdown_with_any_line_ending_passes(tmp_path):
         result = run(root, "--base", "HEAD", "--from", "base.md", "--to", "pkg")
         assert result.returncode == 0, result.stdout
         assert result.stdout.splitlines()[-1] == "missing lines: 0"
+
+
+def feeder_package(tmp_path: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    base = {"lib/__init__.py": "", "lib/feeder/__init__.py": "existing = 1\n", "lib/feeder/core.py": "existing = 1\n"}
+    return run(repo(tmp_path, {**base, **files}), "--exports", "lib.feeder")
+
+
+def unresolved(result: subprocess.CompletedProcess[str]) -> set[str]:
+    return {line for line in result.stdout.splitlines() if line.startswith("unresolved")}
+
+
+def test_only_statements_that_assign_a_value_rebind_a_name(tmp_path):
+    result = feeder_package(tmp_path, {
+        "annotated.py": "import lib.feeder as f\nf: object\nprint(f.removed)\n",
+        "class_annotated.py": "import lib.feeder as f\n\n\nclass C:\n    f: object\n    x = f.in_class\n",
+        "stored.py": "import lib.feeder as f\nf.added = 1\nf.added_too: int = 2\nf.counter += 1\n",
+        "local_annotation.py": "import lib.feeder as f\ndef g():\n    x: f.unevaluated = 1\n    return x\ng()\n",
+        "lazy_annotations.py": "from __future__ import annotations\nimport lib.feeder as f\nx: f.lazy = 1\ndef g(a: f.lazy_arg) -> f.lazy_return:\n    return a\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert unresolved(result) == {
+        "unresolved annotated.py:3 lib.feeder.removed",
+        "unresolved class_annotated.py:6 lib.feeder.in_class",
+        "unresolved stored.py:4 lib.feeder.counter",
+    }
+
+
+def test_a_function_sees_the_bindings_of_the_moment_it_is_called(tmp_path):
+    result = feeder_package(tmp_path, {
+        "called_early.py": "import math as f\ndef use():\n    return f.sqrt(4)\nprint(use())\nimport lib.feeder as f\n",
+        "called_late.py": "import math as f\ndef use():\n    return f.late\nimport lib.feeder as f\nprint(use())\n",
+        "escapes.py": "import math as f\ndef use():\n    return f.escaped\nprint(use())\nhandlers = [use]\nimport lib.feeder as f\n",
+        "called_inside.py": "import math as f\ndef use():\n    return f.inside\nprint(use())\ndef later():\n    return use()\nimport lib.feeder as f\n",
+        "decorated.py": "import math as f\nhandlers = []\n@handlers.append\ndef use():\n    return f.decorated\nimport lib.feeder as f\n",
+        "nested.py": "import math\nimport lib.feeder as f\ndef outer():\n    def inner():\n        return f.sqrt(4)\n    return inner\ng = outer()\nf = math\ng()\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert unresolved(result) == {
+        "unresolved called_late.py:3 lib.feeder.late",
+        "unresolved escapes.py:3 lib.feeder.escaped",
+        "unresolved called_inside.py:3 lib.feeder.inside",
+        "unresolved decorated.py:5 lib.feeder.decorated",
+    }
+
+
+def test_a_submodule_attribute_needs_its_import_to_run_first(tmp_path):
+    result = feeder_package(tmp_path, {
+        "before.py": "import lib.feeder\nprint(lib.feeder.core)\nimport lib.feeder.core\n",
+        "one_branch.py": "import sys\nimport lib.feeder\nif sys.argv:\n    import lib.feeder.core\nprint(lib.feeder.core)\n",
+        "after.py": "import lib.feeder\nfrom lib.feeder import core\nprint(lib.feeder.core.existing)\n",
+        "called_after.py": "import lib.feeder\ndef g():\n    return lib.feeder.core\nimport lib.feeder.core\ng()\n",
+        "in_function.py": "import lib.feeder\ndef load():\n    import lib.feeder.core\nload()\nprint(lib.feeder.core.existing)\n",
+        "in_class.py": "import lib.feeder\nclass C:\n    import lib.feeder.core\nprint(lib.feeder.core.existing)\n",
+        "in_endless_loop.py": "import lib.feeder\nwhile True:\n    import lib.feeder.core\n    break\nprint(lib.feeder.core.existing)\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert unresolved(result) == {
+        "unresolved before.py:2 lib.feeder.core",
+        "unresolved one_branch.py:5 lib.feeder.core",
+    }
