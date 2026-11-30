@@ -130,7 +130,10 @@ def render_static_assets(snapshot: dict) -> dict[str, str]:
 
 def render_pages(snapshot: dict) -> dict[str, str]:
     """Every page, by file name. Every value is escaped and already redacted."""
-    return {
-        **{name: _page(snapshot, name) for name in LIVE_PAGES},
-        **{mc.name: mc_page(snapshot, mc) for mc in MC_PAGES},
-    }
+    return {name: render_page(snapshot, name) for name in PAGES}
+
+
+def render_page(snapshot: dict, name: str) -> str:
+    """One page of PAGES."""
+    mc = next((mc for mc in MC_PAGES if mc.name == name), None)
+    return _page(snapshot, name) if mc is None else mc_page(snapshot, mc)
