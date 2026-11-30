@@ -286,3 +286,79 @@ def test_non_ascii_filenames_are_scanned(tmp_path):
     result = run(root, "--exports", "lib.feeder")
     assert result.returncode == 1, result.stdout
     assert "unresolved café.py:1 lib.feeder.removed" in result.stdout
+
+
+def test_logical_line_breaks_are_part_of_a_definition(tmp_path):
+    cases = [
+        ("f", "def f():\n    return \\\n    1\n", "def f():\n    return\n    1\n"),
+        ("g", "def g():\n    a = 1; b = 2\n", "def g():\n    a = 1\n    b = 2\n"),
+    ]
+    for n, (key, base, dest) in enumerate(cases):
+        result = move_one(tmp_path / str(n), base, dest)
+        assert result.returncode == 1, result.stdout
+        assert f"changed  {key}  pkg/part.py" in result.stdout
+
+
+def test_line_endings_alone_do_not_change_a_definition(tmp_path):
+    base = 'def f():\n    return """a\n    b"""\n'
+    result = move_one(tmp_path, base, base.replace("\n", "\r\n"))
+    assert result.returncode == 0, result.stdout
+    assert "moved-unchanged  f  pkg/part.py" in result.stdout
+
+
+def test_a_later_binding_replaces_an_earlier_one(tmp_path):
+    root = repo(tmp_path, {
+        "lib/__init__.py": "",
+        "lib/feeder.py": "existing = 1\n",
+        "rebound_to_module.py": "import math as lib\nimport lib.feeder\nprint(lib.feeder.removed)\n",
+        "rebound_away.py": "import lib.feeder as f\nimport math as f\nprint(f.sqrt(4))\n",
+        "used_before_rebind.py": "import lib.feeder as f\nf.early\nimport math as f\nf.sqrt(4)\n",
+        "closure_sees_final.py": "import lib.feeder as f\n\n\ndef g():\n    return f.sqrt(4)\n\n\nimport math as f\n",
+        "closure_sees_module.py": "import math as f\n\n\ndef g():\n    return f.late\n\n\nimport lib.feeder as f\n",
+        "either_branch.py": "import sys\nif sys.argv:\n    import lib.feeder as f\nelse:\n    import math as f\nf.branch\n",
+        "loop_carried.py": "import math as f\nfor _ in range(2):\n    f.looped\n    import lib.feeder as f\n",
+        "after_raise.py": "try:\n    import lib.feeder as f\n    import math as f\nexcept ImportError:\n    f.handled\n",
+        "closure_after_exit.py": "import lib.feeder as f\n\n\ndef g():\n    return f.after_exit\n\n\nraise SystemExit(0)\n",
+        "returned.py": "def h(x):\n    import lib.feeder as f\n    if x:\n        import math as f\n        return f.sqrt(4)\n    return f.existing\n",
+    })
+    result = run(root, "--exports", "lib.feeder")
+    assert result.returncode == 1, result.stdout
+    unresolved = {line for line in result.stdout.splitlines() if line.startswith("unresolved")}
+    assert unresolved == {
+        "unresolved rebound_to_module.py:3 lib.feeder.removed",
+        "unresolved used_before_rebind.py:2 lib.feeder.early",
+        "unresolved closure_sees_module.py:5 lib.feeder.late",
+        "unresolved either_branch.py:6 lib.feeder.branch",
+        "unresolved loop_carried.py:3 lib.feeder.looped",
+        "unresolved after_raise.py:5 lib.feeder.handled",
+        "unresolved closure_after_exit.py:5 lib.feeder.after_exit",
+    }
+
+
+def test_attribute_access_needs_the_submodule_imported(tmp_path):
+    root = repo(tmp_path, {
+        "lib/__init__.py": "",
+        "lib/feeder/__init__.py": "",
+        "lib/feeder/core.py": "existing = 1\n",
+        "lib/feeder/extra.py": "existing = 1\n",
+        "consumer.py": "import lib.feeder\nprint(lib.feeder.core)\n",
+        "imported.py": "import lib.feeder.extra\nprint(lib.feeder.extra.existing)\n",
+    })
+    result = run(root, "--exports", "lib.feeder")
+    assert result.returncode == 1, result.stdout
+    unresolved = [line for line in result.stdout.splitlines() if line.startswith("unresolved")]
+    assert unresolved == ["unresolved consumer.py:2 lib.feeder.core"]
+
+
+def test_identical_markdown_with_any_line_ending_passes(tmp_path):
+    for n, ending in enumerate([b"\r\n", b"\r", b"\n"]):
+        body = ending.join([b"# title", b"body", b""])
+        root = tmp_path / str(n)
+        root.mkdir()
+        (root / "base.md").write_bytes(body)
+        repo(root, {})
+        (root / "pkg").mkdir()
+        (root / "pkg/part.md").write_bytes(body)
+        result = run(root, "--base", "HEAD", "--from", "base.md", "--to", "pkg")
+        assert result.returncode == 0, result.stdout
+        assert result.stdout.splitlines()[-1] == "missing lines: 0"

@@ -17,10 +17,12 @@ import importlib
 import importlib.util
 import io
 import os
+import re
 import subprocess
 import sys
 import tokenize
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 TYPE_ALIAS = getattr(ast, "TypeAlias", ())
@@ -38,7 +40,7 @@ def target_key(targets: Sequence[ast.expr]) -> str:
     return ",".join(names)
 
 
-SKIPPED_TOKENS = {tokenize.ENCODING, tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER}
+SKIPPED_TOKENS = {tokenize.ENCODING, tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.ENDMARKER}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 Fingerprint = list[tuple[int, str, int, int]]
 
@@ -67,7 +69,12 @@ def definitions(data: bytes) -> dict[str, list[Fingerprint]]:
             if any(a <= t.start < b for a, b in holes):
                 continue
             row = t.start[0] - sum(max(0, min(b[0], t.start[0] - 1) - a[0] + 1) for a, b in holes)
-            kept.append((t.type, t.string, row - begin[0], t.start[1] - col0))
+            if t.type == tokenize.NEWLINE:
+                kept.append((t.type, "", row - begin[0], 0))
+            else:
+                # The compiler reads \r\n and \r in source as \n, so a literal spanning lines keeps its value.
+                text = t.string.replace("\r\n", "\n").replace("\r", "\n")
+                kept.append((t.type, text, row - begin[0], t.start[1] - col0))
         return kept
 
     found: dict[str, list[Fingerprint]] = {}
@@ -127,10 +134,15 @@ def check_python(base_data: bytes, root: Path, dests: list[Path], allow: set[str
     return counts["changed"] + counts["missing"] + counts["duplicated"] == 0
 
 
-def check_markdown(base_text: str, root: Path, dests: list[Path]) -> bool:
-    present = {line for dest in dests for line in (root / dest).read_text(encoding="utf-8").split("\n")}
+def markdown_lines(data: bytes) -> list[str]:
+    # CommonMark ends a line at \n, \r\n, or a lone \r.
+    return re.split(r"\r\n|\r|\n", data.decode("utf-8"))
+
+
+def check_markdown(base_data: bytes, root: Path, dests: list[Path]) -> bool:
+    present = {line for dest in dests for line in markdown_lines((root / dest).read_bytes())}
     missing = 0
-    for n, line in enumerate(base_text.split("\n"), 1):
+    for n, line in enumerate(markdown_lines(base_data), 1):
         if line.strip() and line not in present:
             missing += 1
             print(f"missing line {n}: {line}")
@@ -150,118 +162,315 @@ def is_python(root: Path, path: str) -> bool:
 
 
 SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-Scope = tuple[dict[str, str | None], bool]
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+UNBOUND = ""
+Values = frozenset[str | None]
+State = dict[str, Values] | None
+
+
+def merge(*states: State) -> State:
+    live = [state for state in states if state is not None]
+    if not live:
+        return None
+    keys = {key for state in live for key in state}
+    return {key: frozenset().union(*(state.get(key, {UNBOUND}) for state in live)) for key in keys}
+
+
+@dataclass
+class Scope:
+    kind: str
+    names: set[str]
+    declared: dict[str, str]
+    state: State
+    loops: list[tuple[list[State], list[State]]] = field(default_factory=list)
+    trys: list[list[State]] = field(default_factory=list)
+    exits: list[State] = field(default_factory=list)
 
 
 class ModuleUses(ast.NodeVisitor):
     def __init__(self, path: str, module: str) -> None:
         self.package = Path(path).parent.parts
         self.module = module
-        self.scopes: list[Scope] = []
-        self.uses: list[tuple[int, str]] = []
+        self.chain: list[Scope] = []
+        self.function_bodies: list[tuple[list[Scope], ast.AST, list[str]]] = []
+        self.queued: set[int] = set()
+        self.uses: dict[tuple[int, int, str], bool] = {}
+        self.children: set[str] = set()
+
+    @property
+    def scope(self) -> Scope:
+        return self.chain[-1]
 
     def source(self, node: ast.ImportFrom) -> str:
         base = self.package[:max(0, len(self.package) - node.level + 1)] if node.level else ()
         return ".".join([*base, *([node.module] if node.module else [])])
 
-    def bindings(self, nodes: Iterable[ast.AST], seed: Iterable[str] = ()) -> dict[str, str | None]:
-        plain: dict[str, str | None] = dict.fromkeys(seed)
-        imports: dict[str, str | None] = {}
-        declared: set[str] = set()
+    def local_names(self, nodes: Iterable[ast.AST]) -> tuple[set[str], dict[str, str]]:
+        names: set[str] = set()
+        declared: dict[str, str] = {}
         stack = list(nodes)
         while stack:
             node = stack.pop()
             if isinstance(node, ast.Import):
-                imports.update((a.asname, a.name) if a.asname else (a.name.split(".")[0],) * 2 for a in node.names)
+                names.update(a.asname or a.name.split(".")[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom):
-                source = self.source(node)
-                imports.update((a.asname or a.name, f"{source}.{a.name}") for a in node.names if a.name != "*")
+                names.update(a.asname or a.name for a in node.names if a.name != "*")
             elif isinstance(node, (ast.Global, ast.Nonlocal)):
-                declared.update(node.names)
+                declared.update(dict.fromkeys(node.names, "global" if isinstance(node, ast.Global) else "nonlocal"))
             elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-                plain[node.id] = None
+                names.add(node.id)
             elif isinstance(node, (*FUNCTIONS, ast.ClassDef)):
-                plain[node.name] = None
+                names.add(node.name)
             elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
-                plain[node.name] = None
+                names.add(node.name)
             elif isinstance(node, ast.MatchMapping) and node.rest:
-                plain[node.rest] = None
+                names.add(node.rest)
             if not isinstance(node, SCOPES):
                 stack.extend(ast.iter_child_nodes(node))
-        return {name: path for name, path in {**plain, **imports}.items() if name not in declared}
+        return names - set(declared), declared
 
-    def scoped(self, nodes: Sequence[ast.AST], seed: Iterable[str] = (), is_class: bool = False) -> None:
-        self.scopes.append((self.bindings(nodes, seed), is_class))
-        for node in nodes:
-            self.visit(node)
-        self.scopes.pop()
+    def enter(self, kind: str, nodes: Sequence[ast.AST], params: Sequence[str] = ()) -> Scope:
+        names, declared = self.local_names(nodes)
+        bound = [name for name in params if name not in declared]
+        scope = Scope(kind, names | set(bound), declared, dict.fromkeys(bound, frozenset({None})))
+        self.chain.append(scope)
+        return scope
 
-    def lookup(self, name: str) -> str | None:
-        for depth, (names, is_class) in enumerate(reversed(self.scopes)):
-            if name in names and not (is_class and depth):
-                return names[name]
-        return None
+    def bind(self, name: str, value: str | None = None) -> None:
+        scope = self.scope
+        if name not in scope.declared and scope.state is not None:
+            scope.state = {**scope.state, name: frozenset({value})}
 
-    def resolve(self, node: ast.expr) -> str | None:
+    def values(self, scope: Scope, name: str) -> Values:
+        return frozenset() if scope.state is None else scope.state.get(name, frozenset({UNBOUND}))
+
+    def lookup(self, name: str) -> set[str]:
+        for depth, scope in enumerate(reversed(self.chain)):
+            if depth and scope.kind == "class":
+                continue
+            kind = scope.declared.get(name)
+            if kind == "global":
+                return {v for v in self.values(self.chain[0], name) if v}
+            if kind == "nonlocal" or name not in scope.names:
+                continue
+            found = self.values(scope, name)
+            hits = {v for v in found if v}
+            if UNBOUND in found and scope.kind == "class":
+                hits |= {v for v in self.values(self.chain[0], name) if v}
+            return hits
+        return set()
+
+    def resolve(self, node: ast.expr) -> set[str]:
         if isinstance(node, ast.Name):
             return self.lookup(node.id)
-        if isinstance(node, ast.Attribute) and (prefix := self.resolve(node.value)):
-            return f"{prefix}.{node.attr}"
-        return None
+        if isinstance(node, ast.Attribute):
+            return {f"{prefix}.{node.attr}" for prefix in self.resolve(node.value)}
+        return set()
 
-    def submodule(self, lineno: int, name: str) -> None:
+    def use(self, node: ast.AST, name: str, imported: bool) -> None:
+        key = (node.lineno, node.col_offset, name)
+        self.uses[key] = self.uses.get(key, False) or imported
+
+    def submodule(self, node: ast.stmt, name: str) -> None:
         if name.startswith(f"{self.module}."):
-            self.uses.append((lineno, name[len(self.module) + 1:].split(".")[0]))
+            child = name[len(self.module) + 1:].split(".")[0]
+            self.children.add(child)
+            self.use(node, child, True)
+
+    def run(self, body: Iterable[ast.stmt]) -> None:
+        for stmt in body:
+            self.visit(stmt)
+            for collected in self.scope.trys:
+                collected.append(self.scope.state)
+
+    def branch(self, start: State, body: Iterable[ast.stmt]) -> State:
+        self.scope.state = start
+        self.run(body)
+        return self.scope.state
+
+    def finish(self, body: Iterable[ast.stmt]) -> None:
+        self.run(body)
+        self.scope.state = merge(self.scope.state, *self.scope.exits)
 
     def visit_Module(self, node: ast.Module) -> None:
-        self.scoped(node.body)
+        self.enter("module", node.body)
+        self.finish(node.body)
+        while self.function_bodies:
+            chain, fn, params = self.function_bodies.pop(0)
+            self.chain = list(chain)
+            body = fn.body if isinstance(fn.body, list) else [fn.body]
+            self.enter("function", body, params)
+            if isinstance(fn.body, list):
+                self.finish(body)
+            else:
+                self.visit(fn.body)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self.submodule(node.lineno, alias.name)
+            self.submodule(node, alias.name)
+            if alias.asname:
+                self.bind(alias.asname, alias.name)
+            else:
+                self.bind(alias.name.split(".")[0], alias.name.split(".")[0])
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         source = self.source(node)
-        if source == self.module:
-            self.uses.extend((node.lineno, a.name) for a in node.names if a.name != "*")
-        self.submodule(node.lineno, source)
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            if source == self.module:
+                self.children.add(alias.name)
+                self.use(node, alias.name, True)
+            self.bind(alias.asname or alias.name, f"{source}.{alias.name}")
+        self.submodule(node, source)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if self.resolve(node.value) == self.module:
-            self.uses.append((node.lineno, node.attr))
+        if self.module in self.resolve(node.value):
+            self.use(node, node.attr, False)
         self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if not isinstance(node.ctx, ast.Load):
+            self.bind(node.id)
+
+    def visit_Assign(self, node: ast.Assign | ast.AugAssign | ast.AnnAssign | ast.NamedExpr) -> None:
+        for expr in [getattr(node, "annotation", None), node.value, *getattr(node, "targets", [getattr(node, "target", None)])]:
+            if expr is not None:
+                self.visit(expr)
+
+    visit_AugAssign = visit_AnnAssign = visit_NamedExpr = visit_Assign
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
         for expr in [*getattr(node, "decorator_list", []), node.args, *filter(None, [getattr(node, "returns", None)])]:
             self.visit(expr)
         args = node.args
         params = [a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg] if a]
-        self.scoped(node.body if isinstance(node.body, list) else [node.body], params)
+        if id(node) not in self.queued:
+            self.queued.add(id(node))
+            self.function_bodies.append((list(self.chain), node, params))
+        if not isinstance(node, ast.Lambda):
+            self.bind(node.name)
 
     visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for expr in [*node.decorator_list, *node.bases, *node.keywords]:
             self.visit(expr)
-        self.scoped(node.body, is_class=True)
+        self.enter("class", node.body)
+        self.run(node.body)
+        self.chain.pop()
+        self.bind(node.name)
 
     def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
         first, *rest = node.generators
         self.visit(first.iter)
         targets = [n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)]
-        self.scopes.append((dict.fromkeys(targets), False))
+        self.chain.append(Scope("comprehension", set(targets), {}, dict.fromkeys(targets, frozenset({None}))))
         parts = [first.target, *first.ifs, *rest, *(getattr(node, f) for f in ("elt", "key", "value") if hasattr(node, f))]
         for part in parts:
             self.visit(part)
-        self.scopes.pop()
+        self.chain.pop()
 
     visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
 
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        start = self.scope.state
+        taken = self.branch(start, node.body)
+        self.scope.state = merge(taken, self.branch(start, node.orelse))
 
-def resolves(loaded: object, module: str, name: str) -> bool:
+    def loop(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
+        start = entry = self.scope.state
+        for _ in range(2):
+            self.scope.state = entry
+            if isinstance(node, ast.While):
+                self.visit(node.test)
+            else:
+                self.visit(node.target)
+            self.scope.loops.append(([], []))
+            self.run(node.body)
+            breaks, continues = self.scope.loops.pop()
+            entry = merge(start, self.scope.state, *continues)
+        self.scope.state = merge(self.branch(entry, node.orelse), *breaks)
+
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        self.loop(node)
+
+    visit_AsyncFor = visit_For
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        self.loop(node)
+
+    def visit_Break(self, node: ast.Break) -> None:
+        self.scope.loops[-1][0].append(self.scope.state)
+        self.scope.state = None
+
+    def visit_Continue(self, node: ast.Continue) -> None:
+        self.scope.loops[-1][1].append(self.scope.state)
+        self.scope.state = None
+
+    def visit_Return(self, node: ast.Return | ast.Raise) -> None:
+        self.generic_visit(node)
+        self.scope.exits.append(self.scope.state)
+        self.scope.state = None
+
+    visit_Raise = visit_Return
+
+    def visit_Try(self, node: ast.Try) -> None:
+        start = self.scope.state
+        self.scope.trys.append([start])
+        self.run(node.body)
+        raised = merge(*self.scope.trys.pop())
+        ends = [self.branch(self.scope.state, node.orelse)]
+        for handler in node.handlers:
+            self.scope.state = raised
+            if handler.type:
+                self.visit(handler.type)
+            if handler.name:
+                self.bind(handler.name)
+            self.run(handler.body)
+            ends.append(self.scope.state)
+        self.scope.state = merge(*ends)
+        if node.finalbody:
+            self.scope.state = self.branch(merge(*ends, raised), node.finalbody)
+
+    visit_TryStar = visit_Try
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        for item in node.items:
+            self.visit(item)
+        self.run(node.body)
+
+    visit_AsyncWith = visit_With
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        start = self.scope.state
+        ends = [start]
+        for case in node.cases:
+            self.scope.state = start
+            self.visit(case.pattern)
+            if case.guard:
+                self.visit(case.guard)
+            self.run(case.body)
+            ends.append(self.scope.state)
+        self.scope.state = merge(*ends)
+
+    def visit_MatchAs(self, node: ast.MatchAs | ast.MatchStar | ast.MatchMapping) -> None:
+        self.generic_visit(node)
+        name = node.rest if isinstance(node, ast.MatchMapping) else node.name
+        if name:
+            self.bind(name)
+
+    visit_MatchStar = visit_MatchMapping = visit_MatchAs
+
+
+def resolves(loaded: object, module: str, name: str, child_ok: bool) -> bool:
     if hasattr(loaded, name):
         return True
-    if not hasattr(loaded, "__path__"):
+    if not child_ok or not hasattr(loaded, "__path__"):
         return False
     try:
         return importlib.util.find_spec(f"{module}.{name}") is not None
@@ -270,7 +479,7 @@ def resolves(loaded: object, module: str, name: str) -> bool:
 
 
 def check_exports(root: Path, module: str) -> bool:
-    uses: list[tuple[str, int, str]] = []
+    uses: list[tuple[str, int, str, bool]] = []
     listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")
     for path in map(os.fsdecode, filter(None, listed)):
         if not (root / path).is_file() or not is_python(root, path):
@@ -282,17 +491,21 @@ def check_exports(root: Path, module: str) -> bool:
             continue
         visitor = ModuleUses(path, module)
         visitor.visit(tree)
-        uses.extend((path, line, name) for line, name in visitor.uses)
+        # Importing a child module sets it as an attribute of the package; a bare attribute read does not.
+        uses.extend(
+            (path, line, name, imported or name in visitor.children)
+            for (line, _, name), imported in sorted(visitor.uses.items())
+        )
     sys.path.insert(0, str(root))
     try:
         loaded = importlib.import_module(module)
     except Exception as error:
         print(f"import {module} failed: {error!r}")
         return False
-    misses = [(path, line, name) for path, line, name in uses if not resolves(loaded, module, name)]
+    misses = [(path, line, name) for path, line, name, child_ok in uses if not resolves(loaded, module, name, child_ok)]
     for path, line, name in misses:
         print(f"unresolved {path}:{line} {module}.{name}")
-    print(f"exports: {len({name for _, _, name in uses})} names, {len(misses)} unresolved")
+    print(f"exports: {len({name for _, _, name, _ in uses})} names, {len(misses)} unresolved")
     return not misses
 
 
@@ -316,7 +529,7 @@ def main(argv: Sequence[str]) -> int:
         source = (cwd / args.source).resolve().relative_to(root)
         base_data = git(root, "show", f"{args.base}:{source.as_posix()}")
         if source.suffix == ".md":
-            ok &= check_markdown(base_data.decode("utf-8"), root, destination_files(root, cwd, args.to, ".md"))
+            ok &= check_markdown(base_data, root, destination_files(root, cwd, args.to, ".md"))
         else:
             dests = destination_files(root, cwd, args.to, ".py")
             ok &= check_python(base_data, root, dests, set(args.allow))
