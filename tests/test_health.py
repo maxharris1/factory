@@ -794,6 +794,11 @@ def test_a_filesystem_without_inode_counts_reports_unknown_not_an_alert(tmp_path
     assert entry.inodes is None and not entry.alert
 
 
+def disk(device: str, kind: str, *, size: int | None = None, free: int | None = None,
+         used: int | None = None, at: float | None = NOW, error: str | None = None) -> health.DiskReading:
+    return health.DiskReading(device, health.DiskKind(kind), size, free, used, at, error)
+
+
 class DfTransport:
     def __init__(self, outputs: dict[str, Exchanged]):
         self.outputs = outputs
@@ -836,7 +841,6 @@ def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path:
                                                                        monkeypatch) -> None:
     monkeypatch.setattr(health, "box_storage", functools.partial(
         health.box_storage, statvfs=lambda path: statvfs(inodes_used=120)))
-    monkeypatch.setattr(health, "read_vhdx", functools.partial(health.read_vhdx, mounts=tmp_path / "mnt"))
     db, _ = make_db(tmp_path)
     now = time.time()
     for component, device in (("poller", "box"), ("device-probe", "pc")):
@@ -855,7 +859,7 @@ def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path:
     box_mount = health._mount(health.ROOT)
     assert f"\n  storage box {box_mount}: disk 30% (2.7 MiB free), inodes 12%\n" in text
     assert "\n  storage pc /home/codex-bot/factory-work: disk 48% (67.1 GiB free), inodes 49%" in text
-    assert "\n  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size unknown, B: free unknown (FileNotFoundError)" in text
+    assert "\n  disk box vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: no reading (never measured)" in text
     assert "inode alert" not in text
 
     transport.outputs["pc-wsl-codex-bot"] = Exchanged(0, GNU_DF.encode(), "")
@@ -876,8 +880,12 @@ def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path:
             "error": None} in data["storage"]
     assert data["storage"][0]["device"] == "box" and data["storage"][0]["alert"] is False
     assert data["storage"][0]["free_bytes"] == 700 * 4096
-    assert data["vhdx"] == {"path": health.VHDX_PATH, "size_bytes": None,
-                            "volume_free_bytes": None, "error": "FileNotFoundError"}
+    assert "vhdx" not in data
+    assert data["thresholds"]["disk_seconds"] == health.DISK_SECONDS
+    assert [(d["device"], d["kind"], d["reading"], d["error"]) for d in data["disk"]] == [
+        ("box", "vhdx", False, "never measured"), ("box", "windows", False, "never measured"),
+        ("box", "device", False, "never measured"), ("pc", "device", False, "never measured"),
+        ("mac", "device", False, "not probed")]
 
 
 def test_orch_health_alerts_when_the_box_reaches_85_percent_inodes(tmp_path: Path, monkeypatch) -> None:
@@ -914,65 +922,225 @@ def test_orch_health_shows_storage_alerts_before_any_heartbeat(tmp_path: Path, m
     health.HealthReport(known=False),
     health.HealthReport(known=False, error="health table unreadable"),
 ])
-def test_every_health_text_lists_storage(report) -> None:
+def test_every_health_text_lists_storage_and_disk(report) -> None:
     storage = (health.Storage("pc", "/work", 40, 90),)
-    vhdx = health.Vhdx(health.VHDX_PATH, 3 * 2**30, None, "PermissionError")
-    lines = health.render_lines(replace(report, storage=storage, vhdx=vhdx), NOW)
+    rows = (disk("box", "vhdx", size=3 * 2**30), disk("box", "windows", error="PermissionError"))
+    lines = health.render_lines(replace(report, storage=storage, disk=rows), NOW)
     assert "  storage pc /work: disk 40%, inodes 90% (inode alert: at or over 85%)" in lines
-    assert "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size 3.0 GiB, B: free unknown (PermissionError)" in lines
+    assert "  disk box vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 3.0 GiB" in lines
+    assert "  disk box windows B:: no reading (PermissionError)" in lines
 
 
-def test_health_text_lists_the_vhdx_after_storage_when_heartbeats_are_known() -> None:
-    report = health.HealthReport(known=True, storage=(health.Storage("pc", "/work", 40, 10, 512),),
-                                 vhdx=health.Vhdx(health.VHDX_PATH, 2**40 * 6 // 5, 312 * 2**30))
+def test_health_text_lists_disk_after_storage_when_heartbeats_are_known() -> None:
+    report = health.HealthReport(known=True, storage=(health.Storage("pc", "/work", 40, 10, 512),), disk=(
+        disk("pc", "vhdx", size=2**40 * 6 // 5), disk("pc", "windows", free=312 * 2**30, used=40),
+        disk("box", "device", free=70381688 * 1024, used=48),
+        disk("mac", "device", at=None, error="not probed")))
     lines = health.render_lines(report, NOW)
-    assert lines[-2:] == ["  storage pc /work: disk 40% (512 B free), inodes 10%",
-                          "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size 1.2 TiB, B: free 312.0 GiB"]
+    assert lines[-5:] == ["  storage pc /work: disk 40% (512 B free), inodes 10%",
+                          "  disk pc vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 1.2 TiB",
+                          "  disk pc windows B:: 312.0 GiB free, 40% used",
+                          "  disk box device: 67.1 GiB free, 48% used",
+                          "  disk mac device: no reading (not probed)"]
 
 
 def vhdx_file(mounts: Path, size: int) -> Path:
     path = mounts / "b" / "WSL" / "Ubuntu-24.04" / "ext4.vhdx"
-    path.parent.mkdir(parents=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"\0" * size)
     return path
 
 
-def test_read_vhdx_measures_the_file_and_the_volume_holding_it(tmp_path: Path) -> None:
-    path = vhdx_file(tmp_path, 3000)
-    seen = []
-
-    def volume(target):
-        seen.append(Path(target))
-        return SimpleNamespace(f_bavail=700, f_frsize=4096)
-
-    vhdx = health.read_vhdx(mounts=tmp_path, statvfs=volume)
-    assert vhdx == health.Vhdx(health.VHDX_PATH, 3000, 700 * 4096)
-    assert seen == [path]
-    lines = health.render_lines(health.HealthReport(known=False, vhdx=vhdx), NOW)
-    assert "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size 2.9 KiB, B: free 2.7 MiB" in lines
+def volume(target: object = None) -> SimpleNamespace:
+    """A B: volume of 1000 4 KiB blocks, 400 used."""
+    return SimpleNamespace(f_blocks=1000, f_bfree=600, f_bavail=600, f_frsize=4096)
 
 
-def test_a_missing_vhdx_reports_unknown_never_zero(tmp_path: Path) -> None:
-    def volume(target):
-        raise AssertionError(f"statvfs of {target} would measure the mount point, not the B: volume")
-
-    vhdx = health.read_vhdx(mounts=tmp_path, statvfs=volume)
-    assert vhdx.size is None and vhdx.volume_free is None
-    assert vhdx.error == "FileNotFoundError"
-    [line] = [x for x in health.render_lines(health.HealthReport(known=False, vhdx=vhdx), NOW)
-              if x.startswith("  vhdx")]
-    assert line == "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size unknown, B: free unknown (FileNotFoundError)"
-    assert "0 B" not in line
+def never(target: object) -> None:
+    raise AssertionError(f"{target} is not on B: while B: is not mounted")
 
 
-def test_an_unreadable_vhdx_volume_keeps_the_size_and_reports_free_unknown(tmp_path: Path) -> None:
+def test_read_vhdx_reads_the_image_size_and_the_b_volumes_free_space(tmp_path: Path) -> None:
+    vhdx_file(tmp_path, 3000)
+    b = os.path.realpath(tmp_path / "b")
+    rows = health.read_vhdx("pc", NOW, mounts=tmp_path, statvfs=volume, ismount=lambda path: path == b)
+    assert rows == (health.DiskReading("pc", health.DiskKind.VHDX, 3000, None, None, NOW),
+                    health.DiskReading("pc", health.DiskKind.WINDOWS, None, 600 * 4096, 40, NOW))
+
+
+def test_a_mounted_b_without_the_image_still_reads_b_free(tmp_path: Path) -> None:
+    (tmp_path / "b").mkdir()
+    image, windows = health.read_vhdx("pc", NOW, mounts=tmp_path, statvfs=volume, ismount=lambda path: True)
+    assert image == health.DiskReading("pc", health.DiskKind.VHDX, None, None, None, NOW, "FileNotFoundError")
+    assert windows == health.DiskReading("pc", health.DiskKind.WINDOWS, None, 600 * 4096, 40, NOW)
+
+
+def test_an_unmounted_b_directory_with_a_stale_image_reads_nothing(tmp_path: Path) -> None:
+    vhdx_file(tmp_path, 10)
+    rows = health.read_vhdx("pc", NOW, mounts=tmp_path, stat=never, statvfs=never)
+    assert rows == (health.DiskReading("pc", health.DiskKind.VHDX, None, None, None, NOW, "not mounted"),
+                    health.DiskReading("pc", health.DiskKind.WINDOWS, None, None, None, NOW, "not mounted"))
+
+
+def test_a_symlink_to_a_mounted_b_counts_as_mounted(tmp_path: Path) -> None:
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    mounts = tmp_path / "mnt"
+    mounts.mkdir()
+    (mounts / "b").symlink_to(drive)
+    vhdx_file(mounts, 4096)
+    rows = health.read_vhdx("pc", NOW, mounts=mounts, statvfs=volume,
+                            ismount=lambda path: Path(path) == drive.resolve())
+    assert [(r.size_bytes, r.free_bytes, r.error) for r in rows] == [(4096, None, None), (None, 600 * 4096, None)]
+
+
+def test_an_unreadable_b_volume_keeps_the_image_size(tmp_path: Path) -> None:
     vhdx_file(tmp_path, 512)
 
-    def volume(target):
+    def unreadable(target):
         raise PermissionError(target)
 
-    vhdx = health.read_vhdx(mounts=tmp_path, statvfs=volume)
-    assert vhdx == health.Vhdx(health.VHDX_PATH, 512, None, "PermissionError")
+    image, windows = health.read_vhdx("pc", NOW, mounts=tmp_path, statvfs=unreadable, ismount=lambda path: True)
+    assert image == health.DiskReading("pc", health.DiskKind.VHDX, 512, None, None, NOW)
+    assert windows == health.DiskReading("pc", health.DiskKind.WINDOWS, None, None, None, NOW, "PermissionError")
+
+
+def test_a_disk_reading_shows_bytes_and_a_missing_one_shows_no_reading_never_zero(tmp_path: Path) -> None:
+    mounts = tmp_path / "mnt"
+    vhdx_file(mounts, 4096)
+    read = health.read_vhdx("box", NOW, mounts=mounts, statvfs=volume, ismount=lambda path: True)
+    missing = health.read_vhdx("box", NOW, mounts=tmp_path / "unmounted")
+
+    def shown(rows) -> tuple[list[str], list[dict]]:
+        report = health.HealthReport(known=False, disk=rows)
+        return ([line for line in health.render_lines(report, NOW) if line.startswith("  disk")],
+                health.report_json(report, NOW)["disk"])
+
+    lines, data = shown(read)
+    assert lines == ["  disk box vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: 4.0 KiB",
+                     "  disk box windows B:: 2.3 MiB free, 40% used"]
+    assert [(d["size_bytes"], d["free_bytes"], d["used_percent"], d["reading"]) for d in data] == [
+        (4096, None, None, True), (None, 600 * 4096, 40, True)]
+
+    lines, data = shown(missing)
+    assert lines == ["  disk box vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: no reading (not mounted)",
+                     "  disk box windows B:: no reading (not mounted)"]
+    assert all("0 B" not in line and "0%" not in line for line in lines)
+    assert [(d["size_bytes"], d["free_bytes"], d["used_percent"], d["reading"], d["error"]) for d in data] == [
+        (None, None, None, False, "not mounted")] * 2
+
+
+@pytest.mark.parametrize("reading", [
+    health.DiskReading("laptop", health.DiskKind.DEVICE, None, 1, 1, NOW),
+    health.DiskReading("box", "tape", None, 1, 1, NOW),
+    health.DiskReading("box", health.DiskKind.DEVICE, None, -1, 1, NOW),
+    health.DiskReading("box", health.DiskKind.DEVICE, None, 1, True, NOW),
+    health.DiskReading("box", health.DiskKind.VHDX, 1.5, None, None, NOW),
+    health.DiskReading("box", health.DiskKind.DEVICE, None, None, None, NOW, "df; rm -rf /"),
+    health.DiskReading("box", health.DiskKind.DEVICE, None, None, None, NOW, "x" * 41),
+])
+def test_record_disk_refuses_anything_outside_the_allowlist(tmp_path: Path, reading) -> None:
+    db, _ = make_db(tmp_path)
+    with pytest.raises(health.HealthError):
+        store(db).record_disk([reading])
+    assert health.read_disk(db) == ()
+
+
+def test_the_health_report_marks_disk_rows_stale_never_measured_or_not_probed(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    old = NOW - 3 * health.DISK_SECONDS - 1
+    store(db).record_disk([disk("box", "vhdx", size=4096, at=NOW - 60),
+                           disk("box", "device", free=1, used=2, at=old),
+                           disk("pc", "device", free=0, used=100, at=NOW - 60),
+                           disk("mac", "device", free=5, used=5, at=NOW - 60)])
+    report = health.load_report(db, NOW, machines=machines_config(tmp_path), root=tmp_path / "no-checkout")
+    assert report.disk == (
+        disk("box", "vhdx", size=4096, at=NOW - 60),
+        disk("box", "windows", at=None, error="never measured"),
+        disk("box", "device", at=old, error="stale"),
+        disk("pc", "device", free=0, used=100, at=NOW - 60),
+        disk("mac", "device", at=None, error="not probed"))
+    assert report.disk[3].reading and not report.disk[2].reading
+
+
+def test_unreadable_heartbeats_still_list_the_disk_rows(tmp_path: Path, monkeypatch) -> None:
+    db, _ = make_db(tmp_path)
+    store(db).record_disk([disk("box", "device", free=1, used=2, at=NOW - 60)])
+
+    def unreadable(db: Path):
+        raise sqlite3.DatabaseError("heartbeats damaged")
+
+    monkeypatch.setattr(health, "read_heartbeats", unreadable)
+    report = health.load_report(db, NOW, machines=machines_config(tmp_path, ONLY_CODEX),
+                                root=tmp_path / "no-checkout")
+    assert report.error is not None
+    assert report.disk == (disk("box", "vhdx", at=None, error="never measured"),
+                           disk("box", "windows", at=None, error="never measured"),
+                           disk("box", "device", free=1, used=2, at=NOW - 60))
+
+
+def test_a_failing_disk_probe_records_its_error_and_never_stops_the_others(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    store(db).record_disk([disk("pc", "device", free=9, used=9, at=NOW - 60)])
+    logs: list[str] = []
+    transport = DfTransport({"pc-wsl-codex-bot": Exchanged(255, b"", "")})
+    beats = health.poller_beats(db, machines_file(tmp_path), transport=transport, log=logs.append)
+
+    def broken(device, now):
+        raise PermissionError("/mnt/b")
+
+    beats.disk.read_vhdx = broken
+    beats.disk.statvfs = lambda path: statvfs(inodes_used=10)
+    beats.disk.measure_once()
+    beats.disk.measure_once()
+    rows = {(r.device, r.kind): r for r in health.read_disk(db)}
+    assert {key: (r.size_bytes, r.free_bytes, r.used_percent, r.error) for key, r in rows.items()} == {
+        ("box", "vhdx"): (None, None, None, "PermissionError"),
+        ("box", "windows"): (None, None, None, "PermissionError"),
+        ("box", "device"): (None, 700 * 4096, 30, None),
+        ("pc", "device"): (None, None, None, "df exited 255"),
+    }
+    assert logs == ["health: disk vhdx on box failed: PermissionError"]
+
+
+def test_the_poller_measures_disk_and_every_health_reader_shows_it(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    machines = machines_file(tmp_path)
+    transport = DfTransport({"pc-wsl-codex-bot": Exchanged(0, GNU_DF.encode(), "")})
+    beats = health.poller_beats(db, machines, transport=transport, log=lambda line: None)
+    mounts = tmp_path / "mnt"
+    vhdx_file(mounts, 4096)
+    beats.disk.read_vhdx = functools.partial(health.read_vhdx, mounts=mounts, statvfs=volume,
+                                             ismount=lambda path: True)
+    beats.disk.statvfs = lambda path: statvfs(inodes_used=10)
+    beats.disk.measure_once()
+    now = time.time()
+    expected = [
+        {"device": "box", "kind": "vhdx", "size_bytes": 4096, "free_bytes": None, "used_percent": None,
+         "reading": True, "error": None},
+        {"device": "box", "kind": "windows", "size_bytes": None, "free_bytes": 600 * 4096, "used_percent": 40,
+         "reading": True, "error": None},
+        {"device": "box", "kind": "device", "size_bytes": None, "free_bytes": 700 * 4096, "used_percent": 30,
+         "reading": True, "error": None},
+        {"device": "pc", "kind": "device", "size_bytes": None, "free_bytes": 70381688 * 1024,
+         "used_percent": 48, "reading": True, "error": None},
+        {"device": "mac", "kind": "device", "size_bytes": None, "free_bytes": None, "used_percent": None,
+         "reading": False, "error": "not probed"},
+    ]
+
+    def shown(rows: list[dict]) -> list[dict]:
+        return [{key: row[key] for key in expected[0]} for row in rows]
+
+    report = health.load_report(db, now, machines=machines_config(tmp_path))
+    assert [(d.device, d.size_bytes, d.free_bytes) for d in report.disk][:2] == [
+        ("box", 4096, None), ("box", None, 600 * 4096)]
+    assert shown(health.report_json(report, now)["disk"]) == expected
+
+    out = io.StringIO()
+    health.main(["--db", str(db), "--machines", str(machines), "--json"], stdout=out, transport=transport)
+    assert shown(json.loads(out.getvalue())["disk"]) == expected
+
+    assert shown(snapshot(tmp_path, db, now)["health"]["disk"]) == expected
 
 
 @pytest.mark.parametrize("n, shown", [(0, "0 B"), (512, "512 B"), (1023, "1023 B"), (1024, "1.0 KiB"),
