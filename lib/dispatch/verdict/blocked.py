@@ -40,8 +40,8 @@ class BlockedMixin:
             if not self._record_blocked_review(ticket, comment, reported_round):
                 return True, "stale-blocked"
         head = _matching_head(reported_head, ticket.current_head) or reported_head
-        if isinstance(self._qa_gate(ticket, "BLOCKED", head), CancelQa):
-            self._cancel_open_qa(ticket, "blocked")
+        if isinstance(self.qa.gate(ticket, "BLOCKED", head), CancelQa):
+            self.qa.cancel_open(ticket, "blocked")
         self.wake_grok_once(
             ticket,
             reason="blocked",

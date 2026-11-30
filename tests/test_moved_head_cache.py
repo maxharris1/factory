@@ -57,13 +57,13 @@ def test_one_poll_reads_a_moved_head_once_and_the_next_poll_reads_it_again(
     built = dispatcher(tmp_path, probe, [])
     tracked = ticket(head=HEAD)
 
-    assert built._moved_head(tracked, OK, HEAD) == READ
-    assert built._moved_head(ticket(head=HEAD, repo="Owner/Repo"), OK, HEAD) == READ
+    assert built.holds.read_moved_head(tracked, OK, HEAD) == READ
+    assert built.holds.read_moved_head(ticket(head=HEAD, repo="Owner/Repo"), OK, HEAD) == READ
     assert probe.calls == [("owner/repo", "main", OK, HEAD)]
 
     built.poll_once(FakeSource())
 
-    assert built._moved_head(tracked, OK, HEAD) == READ
+    assert built.holds.read_moved_head(tracked, OK, HEAD) == READ
     assert len(probe.calls) == 2
 
 
@@ -72,14 +72,14 @@ def test_a_probe_that_raises_is_unknown_and_logged(tmp_path: Path, error: Except
     log: list[str] = []
     built = dispatcher(tmp_path, CountingProbe(error), log)
 
-    assert built._moved_head(ticket(head=HEAD), OK, HEAD) is None
+    assert built.holds.read_moved_head(ticket(head=HEAD), OK, HEAD) is None
     assert [line for line in log if "moved head" in line] == [
         f"moved head unread: owner/repo#42: {type(error).__name__}"
     ]
 
 
 def test_no_probe_is_unknown(tmp_path: Path) -> None:
-    assert dispatcher(tmp_path, None, [])._moved_head(ticket(head=HEAD), OK, HEAD) is None
+    assert dispatcher(tmp_path, None, []).holds.read_moved_head(ticket(head=HEAD), OK, HEAD) is None
 
 
 def test_the_live_probe_reads_the_fetched_clone_against_origin_base(

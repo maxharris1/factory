@@ -600,7 +600,9 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
         qa_diff=lambda _repo, _base, _since, sha: HeadDiff(patch_ids[sha], (("src/page.tsx", 500),)),
     )
     run.actions.patch_ids.update(patch_ids)
-    run.dispatcher.hold_carry = lambda _repo, _base, old, new: merge_update(repo / ".git", old, new, "main")
+    carry = lambda _repo, _base, old, new: merge_update(repo / ".git", old, new, "main")
+    run.dispatcher.hold_carry = carry
+    run.dispatcher.holds.hold_carry = carry
     run.post("r1", ready(approved, body=scenarios("qa-1")), head=approved)
     run.poll()
     run.finish("codex", "v1")

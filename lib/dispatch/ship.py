@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from lib.approve_rule import ApproveRefusal
 from lib.dispatch.constants import (
     HARNESS_WORK,
     MERGED_BEFORE_HANDOFF,
@@ -21,6 +23,8 @@ from lib.dispatch.helpers import (
     _ship_state,
     ship_mode,
 )
+from lib.dispatch.holds import HoldCoordinator
+from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     AlreadyMergedShip,
@@ -28,24 +32,135 @@ from lib.dispatch.types import (
     Comment,
     PollSource,
     RetryableStateError,
+    ReviewActions,
     RouteError,
     ShipError,
     ShipRequest,
     TicketRef,
     TrackedTicket,
 )
+from lib.queue import SQLiteJobQueue
 
 if TYPE_CHECKING:
     from lib.dispatcher import Dispatcher
 
 
-class ShipMixin:
-    def _ship_intent(
+@runtime_checkable
+class ShipPort(Protocol):
+    holds: HoldCoordinator
+    qa: QaCoordinator
+
+    def _review_context(self, ticket: TrackedTicket) -> tuple[str | None, int]: ...
+
+    def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
+
+    def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
+
+    def _record_approval(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        head: str,
+        comment: Comment,
+    ) -> None: ...
+
+    def clear_attention(
+        self,
+        repo: str,
+        ticket_id: str,
+        reason: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> None: ...
+
+    def flag_attention(
+        self,
+        repo: str,
+        ticket_id: str,
+        reason: str,
+        detail: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> None: ...
+
+    def _latest_review_verdict(
+        self,
+        ticket: TrackedTicket,
+    ) -> tuple[Comment, dict[str, str]] | None: ...
+
+    def _approval_carries(
+        self, ticket: TrackedTicket, approved_head: str, head: str
+    ) -> bool: ...
+
+    def _approve_qa(
+        self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None
+    ) -> tuple[bool, str] | None: ...
+
+    def _wake_done(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        outcome: str,
+        *,
+        note: str | None = None,
+    ) -> None: ...
+
+    def _enter_merged(
+        self,
+        connection: sqlite3.Connection,
+        repo: str,
+        ticket_id: str,
+        reason: str,
+    ) -> bool: ...
+
+    def _is_stuck(self, ticket: TrackedTicket) -> bool: ...
+
+    def _handled_outcome(self, ticket: TrackedTicket, comment_id: str) -> str | None: ...
+
+    def _approve_refusal(
+        self, comment: Comment, fields: Mapping[str, str]
+    ) -> ApproveRefusal | None: ...
+
+    def _over_cap(self, ticket: TrackedTicket, reported_round: int | None) -> bool: ...
+
+    def wake_grok_once(
+        self,
+        ticket: TrackedTicket,
+        *,
+        reason: str,
+        source_comment_id: str,
+        detail: str,
+        head: str | None = None,
+        once_key: str | None = None,
+    ) -> None: ...
+
+    def _project_wake_detail(
+        self,
+        ticket: TrackedTicket,
+        detail: str,
+        *,
+        question: str | None = None,
+    ) -> str: ...
+
+
+class ShipCoordinator:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        port: ShipPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.port = port
+
+    def intent(
         self,
         ticket: TrackedTicket,
         comment_id: str,
     ) -> tuple[str, str, str] | None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT head, policy, status FROM ship_intents
@@ -57,7 +172,7 @@ class ShipMixin:
             return None
         return str(row["head"]), str(row["policy"]), str(row["status"])
 
-    def _replay_ship_intent(
+    def replay_intent(
         self,
         ticket: TrackedTicket,
         comment: Comment,
@@ -69,7 +184,7 @@ class ShipMixin:
         if intent_head != current_head or intent_policy != policy:
             raise RuntimeError("ship intent does not match approval")
         if status == "completed":
-            current = self._review_context(ticket)[0]
+            current = self.port._review_context(ticket)[0]
             if current in ("merged", *WATCHED_STATES):
                 state = current
             else:
@@ -78,29 +193,29 @@ class ShipMixin:
                     ticket, intent_head
                 ):
                     state = "merged"
-            self._write_state_label(ticket, state)
+            self.port._write_state_label(ticket, state)
             return True, f"ship-already-completed-{policy}"
         if status == "pending":
-            if policy == "merge" and self._review_actions(ticket).is_merged(
+            if policy == "merge" and self.port._review_actions(ticket).is_merged(
                 ticket,
                 current_head,
             ):
-                self._complete_ship_intent(ticket, comment.id, "merged")
-                self._write_state_label(ticket, "merged")
+                self.complete_intent(ticket, comment.id, "merged")
+                self.port._write_state_label(ticket, "merged")
                 return True, "merge-confirmed"
-            self._hold_ship_intent(ticket, comment.id)
-            self._wake_ship_failed(ticket, comment, f"{policy} ship is unconfirmed")
+            self._hold_intent(ticket, comment.id)
+            self.wake_failed(ticket, comment, f"{policy} ship is unconfirmed")
             return True, "ship-unconfirmed"
         if status == "unconfirmed":
-            self._wake_ship_failed(ticket, comment, f"{policy} ship is unconfirmed")
+            self.wake_failed(ticket, comment, f"{policy} ship is unconfirmed")
             return True, "ship-unconfirmed"
         if status == "failed":
-            self._wake_ship_failed(ticket, comment, f"{policy} ship failed")
+            self.wake_failed(ticket, comment, f"{policy} ship failed")
             return True, "ship-failed"
         raise RuntimeError(f"unknown ship intent status {status!r}")
 
     def _external_ship_completed(self, ticket: TrackedTicket, head: str) -> bool:
-        with self._connect() as connection:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT 1 FROM external_ship_intents
@@ -111,14 +226,14 @@ class ShipMixin:
             ).fetchone()
         return row is not None
 
-    def _prepare_ship_intent(
+    def prepare_intent(
         self,
         ticket: TrackedTicket,
         comment_id: str,
         head: str,
         policy: str,
     ) -> tuple[str, bool]:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 """
@@ -157,12 +272,12 @@ class ShipMixin:
             connection.commit()
         return "pending", False
 
-    def _hold_ship_intent(
+    def _hold_intent(
         self,
         ticket: TrackedTicket,
         comment_id: str,
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
@@ -183,7 +298,7 @@ class ShipMixin:
             )
             connection.commit()
 
-    def _complete_ship_intent(
+    def complete_intent(
         self,
         ticket: TrackedTicket,
         comment_id: str,
@@ -191,7 +306,7 @@ class ShipMixin:
         *,
         approval: tuple[str, Comment] | None = None,
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
@@ -203,13 +318,13 @@ class ShipMixin:
             )
             self._enter_ship_state(connection, ticket.repo, ticket.ticket_id, state)
             if approval is not None:
-                self._record_approval(connection, ticket, *approval)
-            self.clear_attention(
+                self.port._record_approval(connection, ticket, *approval)
+            self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
             connection.commit()
 
-    def _mark_ship_intent_failed(
+    def mark_intent_failed(
         self,
         ticket: TrackedTicket,
         comment_id: str,
@@ -221,7 +336,7 @@ class ShipMixin:
         """pending -> failed. A handoff that failed before any confirmed
         write, or a merge that failed with a retryable error (issue #83), is
         marked redrive='eligible' for one re-drive."""
-        with self._connect() as connection:
+        with self.connect() as connection:
             changed = connection.execute(
                 """
                 UPDATE ship_intents
@@ -242,7 +357,7 @@ class ShipMixin:
                 ),
             ).rowcount
             if changed == 1 and ship_failed_detail is not None:
-                self.flag_attention(
+                self.port.flag_attention(
                     ticket.repo,
                     ticket.ticket_id,
                     "ship-failed",
@@ -251,7 +366,7 @@ class ShipMixin:
                 )
         return changed == 1
 
-    def _redrive_handoffs(self, ticket: TrackedTicket) -> None:
+    def redrive_handoffs(self, ticket: TrackedTicket) -> None:
         """Re-drive, once, a ship that failed in a way that may be retried.
 
         A handoff that failed before any confirmed write, or (issue #83) a
@@ -288,7 +403,7 @@ class ShipMixin:
         policy = ticket.factory.ship
         if policy not in ("handoff", "merge"):
             return
-        with self._connect() as connection:
+        with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT comment_id, head FROM ship_intents
@@ -301,7 +416,7 @@ class ShipMixin:
         if not rows:
             return
         by_id = {comment.id: comment for comment in ticket.comments}
-        in_force = self._latest_review_verdict(ticket)
+        in_force = self.port._latest_review_verdict(ticket)
         approve_in_force = (
             in_force
             if in_force is not None and in_force[1].get("verdict") == "APPROVE"
@@ -315,10 +430,10 @@ class ShipMixin:
             if (
                 approve_in_force is None
                 or comment_id != approve_in_force[0].id
-                or self._review_context(ticket)[0]
+                or self.port._review_context(ticket)[0]
                 in ("merged", "handed-off", "done", *WATCHED_STATES)
                 or self._has_completed_ship_at(ticket, str(row["head"]), policy)
-                or not self._approval_carries(
+                or not self.port._approval_carries(
                     ticket, approve_in_force[1].get("head", ""), str(row["head"])
                 )
             ):
@@ -336,14 +451,14 @@ class ShipMixin:
             if not ci.clears:
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
-            if self._held(ticket, head):
+            if self.port.holds.held(ticket, head):
                 # Issue #86 on the #83 re-drive: a hold that applies at this
                 # head (a label put back after the OK, or an unread hold
                 # input) keeps the ship waiting; the re-drive is kept.
                 continue
             if ticket.factory.qa is not None and ticket.factory.qa.gate == "block":
-                self._record_unhandled_qa(ticket)
-                gated = self._approve_qa(
+                self.port.qa.record_unhandled(ticket)
+                gated = self.port._approve_qa(
                     ticket,
                     comment,
                     head,
@@ -364,23 +479,23 @@ class ShipMixin:
             try:
                 if policy == "handoff":
                     try:
-                        note = self._review_actions(ticket).handoff(ticket, head)
+                        note = self.port._review_actions(ticket).handoff(ticket, head)
                     except AlreadyMergedShip:
                         self._complete_redrive(ticket, comment_id, "merged")
-                        self._wake_done(
+                        self.port._wake_done(
                             ticket, comment, "merged", note=MERGED_BEFORE_HANDOFF
                         )
                         continue
                 else:
                     note = None
-                    if not self._review_actions(ticket).is_merged(ticket, head):
-                        self._ship_head(ticket, head)
+                    if not self.port._review_actions(ticket).is_merged(ticket, head):
+                        self.port.holds.ship_head(ticket, head)
             except RetryableStateError:
                 self._set_redrive(ticket, comment_id, "eligible", "spent")
                 raise
             except Exception as exc:
                 error = safe_ship_error(exc)
-                with self._connect() as connection:
+                with self.connect() as connection:
                     connection.execute(
                         """
                         UPDATE ship_intents SET error = ?
@@ -389,14 +504,14 @@ class ShipMixin:
                         """,
                         (error, ticket.repo.lower(), ticket.ticket_id, comment_id),
                     )
-                    self.flag_attention(
+                    self.port.flag_attention(
                         ticket.repo,
                         ticket.ticket_id,
                         "ship-failed",
                         f"{policy} ship failed again on its one retry: {error}",
                         connection=connection,
                     )
-                self._wake_ship_failed(
+                self.wake_failed(
                     ticket,
                     comment,
                     f"{policy} re-drive raised {error}",
@@ -409,7 +524,7 @@ class ShipMixin:
                 )
                 continue
             self._complete_redrive(ticket, comment_id, state)
-            self._wake_done(ticket, comment, state, note=note)
+            self.port._wake_done(ticket, comment, state, note=note)
 
     def _complete_redrive(
         self,
@@ -426,7 +541,7 @@ class ShipMixin:
         write fails. One transaction, so a crash leaves neither half.
         """
         scope = (ticket.repo.lower(), ticket.ticket_id)
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
@@ -438,7 +553,7 @@ class ShipMixin:
             )
             self._enter_ship_state(connection, ticket.repo, ticket.ticket_id, state)
             if approval is not None:
-                self._record_approval(connection, ticket, *approval)
+                self.port._record_approval(connection, ticket, *approval)
             connection.execute(
                 """
                 DELETE FROM handled_comments
@@ -458,7 +573,7 @@ class ShipMixin:
                 "DELETE FROM handled_times WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
                 (*scope, comment_id),
             )
-            self.clear_attention(
+            self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
             connection.commit()
@@ -473,7 +588,7 @@ class ShipMixin:
         """A completed ship's state: merged goes through _enter_merged; any
         other ship state never overwrites merged or done."""
         if state == "merged":
-            self._enter_merged(connection, repo, ticket_id, "shipped")
+            self.port._enter_merged(connection, repo, ticket_id, "shipped")
             return
         write_workflow_state(
             connection,
@@ -486,7 +601,7 @@ class ShipMixin:
             guard=_NOT_FINISHED,
         )
 
-    def _reconcile_handoff(
+    def reconcile_handoff(
         self,
         ticket: TrackedTicket,
         *,
@@ -496,7 +611,7 @@ class ShipMixin:
             return False
         if ticket.draft is not False:
             return False
-        if self._review_context(ticket)[0] != "building" or self._is_stuck(ticket):
+        if self.port._review_context(ticket)[0] != "building" or self.port._is_stuck(ticket):
             return False
         if self._has_open_factory_work(ticket, reading_comment_id):
             return False
@@ -507,11 +622,11 @@ class ShipMixin:
         if approve is not None:
             if head is None:
                 return False
-            intent = self._ship_intent(ticket, approve.id)
+            intent = self.intent(ticket, approve.id)
             if intent is not None and intent[2] != "completed":
                 return False
-        self._write_state_label(ticket, "handed-off")
-        with self._connect() as connection:
+        self.port._write_state_label(ticket, "handed-off")
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if approve is not None:
                 connection.execute(
@@ -539,18 +654,18 @@ class ShipMixin:
         return written
 
     def _standing_approval(self, ticket: TrackedTicket) -> Comment | None:
-        latest = self._latest_review_verdict(ticket)
+        latest = self.port._latest_review_verdict(ticket)
         if latest is None:
             return None
         comment, fields = latest
         if fields.get("verdict") != "APPROVE" or comment.edited_at is not None:
             return None
-        outcome = self._handled_outcome(ticket, comment.id)
+        outcome = self.port._handled_outcome(ticket, comment.id)
         if outcome is not None and outcome.startswith(("rejected-", "superseded-")):
             return None
-        if self._approve_refusal(comment, fields) is not None:
+        if self.port._approve_refusal(comment, fields) is not None:
             return None
-        if self._over_cap(ticket, _round_number(fields.get("round"))):
+        if self.port._over_cap(ticket, _round_number(fields.get("round"))):
             return None
         return comment
 
@@ -558,7 +673,7 @@ class ShipMixin:
         self, ticket: TrackedTicket, reading_comment_id: str | None
     ) -> bool:
         scope = (ticket.repo.lower(), ticket.ticket_id)
-        with self._connect() as connection:
+        with self.connect() as connection:
             row = connection.execute(
                 f"""
                 SELECT 1 FROM jobs
@@ -586,7 +701,7 @@ class ShipMixin:
         head: str,
         policy: str = "handoff",
     ) -> bool:
-        with self._connect() as connection:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT 1 FROM ship_intents
@@ -604,7 +719,7 @@ class ShipMixin:
         value: str,
         expected: str,
     ) -> bool:
-        with self._connect() as connection:
+        with self.connect() as connection:
             changed = connection.execute(
                 """
                 UPDATE ship_intents SET redrive = ?
@@ -615,13 +730,13 @@ class ShipMixin:
             ).rowcount
         return changed == 1
 
-    def _discard_pending_ship_intent(
+    def discard_pending_intent(
         self,
         ticket: TrackedTicket,
         comment_id: str,
         state: str = "review",
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             changed = connection.execute(
                 """
@@ -642,23 +757,23 @@ class ShipMixin:
                 )
             connection.commit()
 
-    def _wake_ship_failed(
+    def wake_failed(
         self,
         ticket: TrackedTicket,
         comment: Comment,
         detail: str,
     ) -> None:
-        self.wake_grok_once(
+        self.port.wake_grok_once(
             ticket,
             reason="ship-failed",
             source_comment_id=comment.id,
-            detail=self._project_wake_detail(ticket, detail),
+            detail=self.port._project_wake_detail(ticket, detail),
         )
 
-    def _has_completed_ship_intent(
+    def has_completed_intent(
         self, repo: str, ticket_id: str, comment_id: str, policy: str
     ) -> bool:
-        with self._connect() as connection:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT 1 FROM ship_intents
@@ -669,8 +784,8 @@ class ShipMixin:
             ).fetchone()
         return row is not None
 
-    def _prepare_external_ship(self, request: ShipRequest) -> tuple[str, bool]:
-        with self._connect() as connection:
+    def prepare_external(self, request: ShipRequest) -> tuple[str, bool]:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 """
@@ -700,13 +815,13 @@ class ShipMixin:
             connection.commit()
         return "pending", True
 
-    def _finish_external_ship(
+    def finish_external(
         self,
         request: ShipRequest,
         status: str,
         error: str | None,
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
@@ -729,12 +844,12 @@ class ShipMixin:
         ticket: TrackedTicket,
         source_comment_id: str,
     ) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._enter_merged(connection, ticket.repo, ticket.ticket_id, "shipped")
+            self.port._enter_merged(connection, ticket.repo, ticket.ticket_id, "shipped")
             connection.commit()
-        self._write_state_label(ticket, "merged")
-        with self._connect() as connection:
+        self.port._write_state_label(ticket, "merged")
+        with self.connect() as connection:
             connection.execute(
                 """
                 UPDATE external_ship_intents SET settled = 1
@@ -743,8 +858,8 @@ class ShipMixin:
                 (ticket.repo.lower(), ticket.ticket_id, source_comment_id),
             )
 
-    def _settle_external_ships(self, ticket: TrackedTicket) -> None:
-        with self._connect() as connection:
+    def settle_external_ships(self, ticket: TrackedTicket) -> None:
+        with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT source_comment_id FROM external_ship_intents
@@ -754,9 +869,9 @@ class ShipMixin:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchall()
         for row in rows:
-            self._try_settle_external_ship(ticket, str(row["source_comment_id"]))
+            self.try_settle_external(ticket, str(row["source_comment_id"]))
 
-    def _try_settle_external_ship(
+    def try_settle_external(
         self,
         ticket: TrackedTicket,
         source_comment_id: str,
@@ -764,7 +879,7 @@ class ShipMixin:
         try:
             self._settle_external_ship(ticket, source_comment_id)
         except Exception as exc:
-            with self._connect() as connection:
+            with self.connect() as connection:
                 connection.execute(
                     """
                     UPDATE external_ship_intents
@@ -783,11 +898,11 @@ class ShipMixin:
                     ).fetchone()[0]
                 )
             if failures >= SETTLE_FAILURES_TO_WAKE:
-                self.wake_grok_once(
+                self.port.wake_grok_once(
                     ticket,
                     reason="ship-failed",
                     source_comment_id=source_comment_id,
-                    detail=self._project_wake_detail(
+                    detail=self.port._project_wake_detail(
                         ticket,
                         (
                             f"merged, but the merged state or label write failed "
@@ -836,7 +951,7 @@ class ReviewShipper:
         policy = f"after:{request.approver}"
         if not _is_full_sha(head):
             raise ShipError(f"ship head {head!r} is not a 40-character SHA")
-        if not dispatcher._has_completed_ship_intent(
+        if not dispatcher.ship.has_completed_intent(
             request.repo, request.ticket_id, request.approve_comment_id, policy
         ):
             raise ShipError(f"no completed {policy} ship intent for {head}")
@@ -872,7 +987,7 @@ class ReviewShipper:
         result = ticket.ci.get(head)
         if result is None or not result.clears:
             raise ShipError(f"CI on {head} is not green")
-        status, fresh = dispatcher._prepare_external_ship(request)
+        status, fresh = dispatcher.ship.prepare_external(request)
         if status == "pending":
             if ship_mode(ticket.factory.ship) == "fast-forward":
                 self._fast_forward(request, ticket, fresh)
@@ -882,19 +997,19 @@ class ReviewShipper:
                 raise ShipError(f"ship of {head} has no recorded result")
             else:
                 try:
-                    dispatcher._ship_head(ticket, head)
+                    dispatcher.holds.ship_head(ticket, head)
                 except Exception as exc:
-                    dispatcher._finish_external_ship(
+                    dispatcher.ship.finish_external(
                         request,
                         "failed",
                         safe_ship_error(exc),
                     )
                     raise
-            dispatcher._finish_external_ship(request, "completed", None)
+            dispatcher.ship.finish_external(request, "completed", None)
         elif status != "completed":
             raise ShipError(f"ship of {head} is {status}; not shipping again")
         try:
-            dispatcher._try_settle_external_ship(ticket, request.source_comment_id)
+            dispatcher.ship.try_settle_external(ticket, request.source_comment_id)
         except Exception:
             # The completed write has committed; Dispatcher.process retries.
             pass
@@ -924,7 +1039,7 @@ class ReviewShipper:
                 raise ShipError(
                     f"{branch} is {tip}, not {head}; the PR was merged another way"
                 )
-            self.dispatcher._ship_head(ticket, head)
+            self.dispatcher.holds.ship_head(ticket, head)
             try:
                 tip = actions.branch_tip(ticket, branch)
             except Exception as exc:
@@ -940,7 +1055,7 @@ class ReviewShipper:
                 raise ShipError(f"{branch} is {tip}, not {head}, after fast-forward")
         except Exception as exc:
             if fresh:
-                self.dispatcher._finish_external_ship(
+                self.dispatcher.ship.finish_external(
                     request,
                     "failed",
                     safe_ship_error(exc),

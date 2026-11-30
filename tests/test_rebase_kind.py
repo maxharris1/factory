@@ -125,7 +125,9 @@ def test_untrusted_rebase_is_refused_with_no_job(tmp_path: Path, author: str, bo
 
 def test_approver_rebase_queues_with_the_app_switch_on(tmp_path: Path) -> None:
     flow = in_review(tmp_path)
-    flow.dispatcher.approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
     before = len(fixes(flow))
 
     assert flow.post("rebase-42", REBASE, "max-login") == "queued-rebase"

@@ -159,13 +159,20 @@ def test_create_passes_account_states_only_to_runners_that_accept_them() -> None
     assert seen == [reader, None]
 
 
+MACHINES_YML_ALLOWED = {"claude_cloud.py", "__init__.py"}
+
+
 def test_qa_runners_never_imports_the_database_or_machines_config() -> None:
     package = Path(qa_runners.__file__).parent
     for path in package.glob("*.py"):
         tree = ast.parse(path.read_text())
         imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
         imported |= {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-        assert not any(name.split(".")[-1] in {"sqlite3", "machines_yml"} for name in imported), path.name
+        leaves = {name.split(".")[-1] for name in imported}
+        assert "sqlite3" not in leaves, path.name
+        if path.name not in MACHINES_YML_ALLOWED:
+            assert "machines_yml" not in leaves, path.name
+    assert (package / "pool.py").exists()
 
 
 class CursorShapedRunner:

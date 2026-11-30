@@ -15,7 +15,7 @@ from tests.test_approver_credential import MAX, AppFlow
 from tests.test_dispatcher import handled_outcome
 from tests.test_repeat import OVERRULE, capped_stop, repeat_stop, work
 
-DECIDING = ("_held_stop", "_capped_stop", "_may_lift_cap", "_stop_decision")
+DECIDING = (("_held_stop", None), ("_capped_stop", None), ("may_lift_cap", "holds"), ("_stop_decision", None))
 
 
 @pytest.fixture
@@ -121,15 +121,16 @@ def test_the_overrule_opens_no_connection_and_decides_nothing_inside_its_write_t
         return connection
 
     monkeypatch.setattr(flow.queue, "connect", tracked_connect)
-    for name in DECIDING:
-        original = getattr(flow.dispatcher, name)
+    for name, owner in DECIDING:
+        target = flow.dispatcher if owner is None else getattr(flow.dispatcher, owner)
+        original = getattr(target, name)
 
         def deciding(*args, _name=name, _original=original, **kwargs):
             if writing():
                 nested.append(_name)
             return _original(*args, **kwargs)
 
-        monkeypatch.setattr(flow.dispatcher, name, deciding)
+        monkeypatch.setattr(target, name, deciding)
     overrule_stop = flow.dispatcher._overrule_stop
 
     def watched(ticket, comment):

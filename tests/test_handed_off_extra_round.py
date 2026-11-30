@@ -93,7 +93,9 @@ def test_an_untrusted_go_changes_nothing(tmp_path: Path) -> None:
 def test_with_the_app_switch_only_an_approver_go_grants_the_round(tmp_path: Path) -> None:
     flow = Flow(tmp_path)
     flow.hand_off_at(3)
-    flow.dispatcher.approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
     before = observed(flow)
     fixes_before = len(fixes(flow))
 
@@ -158,10 +160,10 @@ def test_a_reopen_holds_the_linear_state_it_saw_and_a_stale_handoff_read_keeps_t
         )
 
     assert flow.go("go-2") == "queued-fix"
-    flow.dispatcher._linear_fresh = {
+    flow.dispatcher.linear_states.fresh = {
         (REPO.lower(), TICKET): LinearState("Ready for Review", "started", True)
     }
-    flow.dispatcher._apply_linear_moves()
+    flow.dispatcher.linear_states.apply_moves()
 
     row = flow.state()
     assert (row["workflow_state"], row["reopen_hold"]) == ("fixing", "Ready for Review")
@@ -219,7 +221,9 @@ def test_with_the_app_switch_a_non_approver_go_under_the_cap_is_go_not_from_appr
 ) -> None:
     flow = Flow(tmp_path)
     flow.hand_off_at(2)
-    flow.dispatcher.approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
     before = observed(flow)
 
     assert flow.go("go-2") == "go-not-from-approver"
@@ -301,7 +305,9 @@ def test_a_go_replayed_after_a_failed_label_write_reopens_linear_once(tmp_path: 
 def capped_after_a_reopen_then_handed_off(tmp_path: Path) -> Flow:
     """APPROVE round 1, reopen, REVISE rounds 2 and 3 to the cap, then a manual handoff."""
     flow = Flow(tmp_path)
-    flow.dispatcher.approvals = Approvals(logins=frozenset({"grok-login"}))
+    approvals = Approvals(logins=frozenset({"grok-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
     flow.hand_off_at(1)
     assert flow.go("go-reopen") == "queued-fix"
     for number in (2, 3):
@@ -401,7 +407,9 @@ def test_a_trusted_changes_requested_review_under_the_cap_reopens_like_a_go(
 def test_an_approvers_changes_requested_review_reopens(tmp_path: Path) -> None:
     flow = Flow(tmp_path)
     flow.hand_off_at(2)
-    flow.dispatcher.approvals = Approvals(logins=frozenset({"max-login"}))
+    approvals = Approvals(logins=frozenset({"max-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
 
     reviewed(flow, "902", author="max-login")
 

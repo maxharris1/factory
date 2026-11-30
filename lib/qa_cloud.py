@@ -32,10 +32,10 @@ from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
 from lib.qa_evidence import (
-    MANIFEST_NAME, EvidenceRefused, collect, lane_dir, record_evidence_dir, recycle, run_dir, stored,
+    CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, collect, lane_dir, record_evidence_dir, recycle, run_dir, stored,
 )
 from lib.qa_runners import Lane, Runner, RunnerOutage, UsageLimit
-from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key
+from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
 
 SliceKind = Literal["head", "regression", "base-check"]
 Result = Literal["PASS", "FAIL", "BLOCKED"]
@@ -47,6 +47,8 @@ FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
 BACKOFF_SECONDS = 300
+BUCKET_BACKOFF_SECONDS = 900
+BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
@@ -440,6 +442,7 @@ class QaWorker:
     _low_disk: set[str] = field(default_factory=set)
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
+    _bucket_retry_at: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         with self.queue.connect() as connection:
@@ -489,6 +492,47 @@ class QaWorker:
                 if (run_id, reason) not in self._skips_logged:
                     self._skips_logged.add((run_id, reason))
                     self.log(f"qa recycle {repo}: skipped run {run_id}: {reason}")
+
+    def sweep_bucket(self) -> None:
+        if self.storage is None:
+            return
+        closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
+        open_lanes = ", ".join(f"'{state}'" for state in OPEN)
+        for repo in self.evidence:
+            now = self.queue.now()
+            if now < self._bucket_retry_at.get(repo, 0):
+                continue
+            run_id = None
+            try:
+                with self.queue.connect() as connection:
+                    rows = connection.execute(
+                        f"""
+                        SELECT r.run_id, j.repo FROM qa_runs r JOIN jobs j ON j.id = r.job_id
+                        WHERE r.repo = ? AND r.bucket_deleted_at IS NULL AND j.state NOT IN ('queued', 'running')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM qa_lanes l WHERE l.run_id = r.run_id AND l.state IN ({open_lanes})
+                            )
+                            AND EXISTS (
+                                SELECT 1 FROM ticket_state s
+                                WHERE lower(s.repo) = r.repo AND s.ticket_id = r.ticket_id
+                                    AND s.workflow_state IN ({closed})
+                            )
+                        ORDER BY r.started_at, r.rowid LIMIT ?
+                        """,
+                        (repo, BUCKET_DELETES_PER_TICK),
+                    ).fetchall()
+                for run_id, job_repo in rows:
+                    count = self.storage(repo).delete_prefix(run_prefix(job_repo, run_id))
+                    with self.queue.connect() as connection:
+                        connection.execute(
+                            "UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (self.queue.now(), run_id)
+                        )
+                    self.log(f"qa bucket {repo}: deleted run {run_id} ({count} objects)")
+            except Exception as exc:
+                text = str(exc) if isinstance(exc, StorageError) else type(exc).__name__
+                where = "" if run_id is None else f"run {run_id} "
+                self.log(f"qa bucket {repo}: {where}delete failed: {text}")
+                self._bucket_retry_at[repo] = now + BUCKET_BACKOFF_SECONDS
 
     def _disk_low(self, repo: str) -> bool:
         entry = self.evidence.get(repo)

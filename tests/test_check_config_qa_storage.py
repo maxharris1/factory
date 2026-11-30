@@ -181,3 +181,39 @@ def test_an_unknown_shared_account_runner_fails_check_config(
 
     assert status != 0
     assert "qa.shares_usage_with has unknown runner 'gpu-cloud'" in capsys.readouterr().err
+
+
+def test_lifecycle_days_defaults_to_30(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY))
+
+    assert findings == []
+    assert config.projects[0].qa_storage.lifecycle_days == 30
+
+
+def test_lifecycle_days_parses_as_days(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY + "      lifecycle_days: 7\n"))
+
+    assert findings == []
+    assert config.projects[0].qa_storage.lifecycle_days == 7
+
+
+@pytest.mark.parametrize("value", ["0", "-3", '"30"', "true", "1.5"])
+def test_a_bad_lifecycle_days_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    orch = write_orch(tmp_path, ENTRY + f"      lifecycle_days: {value}\n")
+    message = "qa_storage.lifecycle_days must be a positive integer (days)"
+
+    config, findings = load_orch_yml(orch)
+
+    assert config is None
+    assert message in [finding.message for finding in findings]
+    assert cli.main(["check-config", "--orch", str(orch)]) == 1
+    assert message in capsys.readouterr().err
+
+
+def test_a_misspelled_lifecycle_days_is_refused(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY + "      lifecycle_dayz: 30\n"))
+
+    assert config is None
+    assert "unknown field 'projects[0].qa_storage.lifecycle_dayz'" in [finding.message for finding in findings]

@@ -108,6 +108,12 @@ def find(name: str | None) -> HarnessDriver | None:
     return _REGISTRY.get(name)
 
 
+def takes_harness_flags(name: str | None, basename: str) -> bool:
+    """True when a command whose argv[0] has this basename is ``name``'s own binary or its known wrapper."""
+    driver = find(name)
+    return driver is not None and (driver.matches_binary(basename) or basename in driver.wrapper_binaries)
+
+
 def all_drivers() -> tuple[HarnessDriver, ...]:
     """Return all registered drivers in deterministic name order."""
     return tuple(_REGISTRY[name] for name in sorted(_REGISTRY))

@@ -418,7 +418,7 @@ class RebaseMixin:
     ) -> tuple[bool, str]:
         if not (
             self._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
-            or self._approver_go(comment, fields)
+            or self.holds.approver_go(comment, fields)
         ):
             return True, "rejected-rebase-author"
         ticket = self._fresh_issue(ticket)

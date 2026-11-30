@@ -35,7 +35,7 @@ class PendingApprovalMixin:
     def _shipping_approval(self, ticket: TrackedTicket, approve_id: str) -> bool:
         """A covered ready already took this APPROVE to the ship gate: a hold
         parked it at awaiting-ok, or its ship intent is open."""
-        if self._ship_intent(ticket, approve_id) is not None:
+        if self.ship.intent(ticket, approve_id) is not None:
             return True
         with self._connect() as connection:
             row = connection.execute(

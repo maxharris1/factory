@@ -616,3 +616,64 @@ def test_carried_gallery_survives_rerun_qa_while_replacement_runs(tmp_path: Path
     assert ticket_after["visual_qa"] is not None
     assert "".join(ticket_after["visual_qa"]["run"]) == source_run_id
     assert ["".join(m["path_parts"]) for m in ticket_after["visual_qa"]["media"]] == ["qa-1/screen.png"]
+
+
+def test_held_merge_queue_ticket_surfaces_in_needs_max_and_accepts_ok_endpoints(
+    serve_actions, fake_github, actions_site: Path, tmp_path: Path
+) -> None:
+    held_row = {
+        "repo": "maxharris1/factory",
+        "ticket_id": "42",
+        "pr": "42",
+        "source": "#42",
+        "state": "merge-queue",
+        "waiting_on": "maxharris1",
+        "wait": {"why": "awaiting-ok", "comment_id": "55", "detail": None},
+        "actions": ["ok", "close"],
+        "state_age_seconds": 120,
+    }
+    unheld_row = {
+        "repo": "maxharris1/factory",
+        "ticket_id": "43",
+        "pr": "43",
+        "source": "#43",
+        "state": "merge-queue",
+        "wait": None,
+        "actions": [],
+        "state_age_seconds": 60,
+    }
+    snap = {"schema": "factory-dashboard/v1", "tickets": [held_row, unheld_row]}
+    assert [row["ticket_id"] for row in inbox_tickets(snap)] == ["42"]
+    html = _needs_max(snap)
+    assert 'data-ck-group="merge-ok"' in html
+    assert "maxharris1/factory#42" in html
+    assert "maxharris1/factory#43" not in html
+
+    (actions_site / "status.json").write_text(json.dumps(snap), encoding="utf-8")
+    fake_github.heads[("maxharris1/factory", 42)] = HEAD_A
+    fake_github.heads[("maxharris1/factory", 43)] = HEAD_A
+    audit = tmp_path / "actions-audit.jsonl"
+    client = serve_actions(audit=audit)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+
+    ok_status, _ = client.post("/api/ok", {"repo": "maxharris1/factory", "pr": 42, "head": HEAD_A})
+    assert ok_status == 201
+    act_status, _ = client.post(
+        "/api/act",
+        {
+            "repo": "maxharris1/factory",
+            "ticket_id": "42",
+            "action": "ok",
+            "expect_state": "merge-queue",
+            "expect_why": "awaiting-ok",
+            "head": HEAD_A,
+            "words": "Looks good after update.",
+        },
+    )
+    assert act_status == 201
+    unheld_status, unheld_body = client.post(
+        "/api/ok", {"repo": "maxharris1/factory", "pr": 43, "head": HEAD_A}
+    )
+    assert unheld_status == 409
+    assert unheld_body["error"] == "not-awaiting-ok"
+    assert len(fake_github.posts) == 2
