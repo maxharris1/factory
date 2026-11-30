@@ -1319,10 +1319,14 @@ _FLOCK_ON_START_OR_LOGIN_PATH = (
 # job's fetch copies only what the mirror lacks. The mirror keeps
 # lib/worktrees.py's `origin` layout, so either may find the other's clone,
 # and never collects garbage, so no borrower loses an object. No flock, a lock
-# timeout, a mirror that cannot be made or fetched, or a borrowed head whose
-# history or files cannot be read (checked before any file is written) falls
-# back to the plain clone; only a `.git` this run made is removed first.
-# A `.git` a rerun finds is never removed: it is reused or fetched into.
+# timeout, a mirror that cannot be made or fetched, or a borrowed object that
+# is missing, unreadable or fails its hash (`rev-list --verify-objects` over
+# every ref, before any file is written) falls back to the plain clone. Only a
+# `.git` this run made is removed first, with the head's files a failed
+# borrowed checkout wrote, and only when none of them existed before it.
+# A `.git` a rerun finds is never removed: it is reused or fetched into, and
+# when its borrowed objects no longer verify it drops the alternates and
+# refetches them all from origin (`fetch --refetch`, git 2.36).
 _CHECKOUT = (
     'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; '
     f"fail() {{ printf '{_CHECKOUT_MARK} %s\\n' \"$*\" >&2; exit 3; }}; "
@@ -1339,7 +1343,13 @@ _CHECKOUT = (
     )
     + '; do grep -qxF -- "$p" .git/info/exclude 2>/dev/null '
     '|| printf \'%s\\n\' "$p" >> .git/info/exclude || return 1; done; }; '
+    'whole() { e=$(LC_ALL=C git rev-list --objects --verify-objects "$@" 2>&1 >/dev/null) '
+    '&& case $e in *error:*) return 1;; esac; }; '
+    'unborrow() { [ -e .git/objects/info/alternates ] || return 0; '
+    'rm -f .git/objects/info/alternates && git fetch -q --refetch --prune origin; }; '
     "if [ -d .git ] && t=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null); then "
+    'if [ -e .git/objects/info/alternates ] && ! whole HEAD --all; then '
+    'unborrow && whole HEAD --all || fail "cannot read $t without the mirror"; fi; '
     'exclude || fail "cannot write .git/info/exclude"; '
     f"printf '{_CHECKOUT_MARK} ok %s reused\\n' \"$t\"; exit 0; fi; "
     'keep() { git --git-dir="$1" config gc.auto 0 && git --git-dir="$1" config gc.pruneExpire never '
@@ -1351,11 +1361,12 @@ _CHECKOUT = (
     '&& git --git-dir="$c.new" remote add origin "$u" && keep "$c.new" && mv -- "$c.new" "$c"; fi; }; '
     'mirror() { [ -n "$lk" ] && mkdir -p -- "${c%/*}" '
     '&& { "$lk" -w "$w" 8 && refresh; } 8>>"$c.lock"; }; '
-    'place() { why="git init failed"; git init -q . >/dev/null || return 1; '
+    'place() { fresh=; why="git init failed"; git init -q . >/dev/null || return 1; '
     'if [ -n "$1" ]; then why="cannot borrow $1"; '
     "printf '%s/objects\\n' \"$1\" > .git/objects/info/alternates || return 1; fi; "
     "git remote remove origin >/dev/null 2>&1; "
     'why="git remote add failed"; git remote add origin "$u" || return 1; '
+    'if [ -z "$1" ]; then why="cannot drop the borrowed objects"; unborrow || return 1; fi; '
     'why="git fetch failed"; git fetch -q --prune origin || return 1; '
     'if [ -n "$h" ]; then why="cannot fetch $h"; '
     'if ! git cat-file -e "$h^{commit}" 2>/dev/null; then '
@@ -1368,8 +1379,10 @@ _CHECKOUT = (
     'git remote set-head origin --auto >/dev/null 2>&1 || return 1; '
     "t=$(git rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}') || return 1; "
     "fi; "
-    'if [ -n "$1" ]; then why="cannot read $t from $1"; '
-    'git rev-list "$t" >/dev/null && git archive "$t" >/dev/null || return 1; fi; '
+    'if [ -n "$1" ]; then why="cannot read $t from $1"; whole --all "$t" || return 1; '
+    'git ls-tree -r -z --name-only "$t" > .git/orch-paths || return 1; '
+    "xargs -0 sh -c 'for p do [ -e \"$p\" ] || [ -L \"$p\" ] && exit 1; done; exit 0' sh "
+    '< .git/orch-paths && fresh=1; fi; '
     'why="git checkout failed"; '
     'if [ -n "$n" ] && [ -n "$h" ] '
     '&& [ "$(git rev-parse -q --verify "refs/remotes/origin/$n^{commit}")" = "$t" ]; then '
@@ -1379,7 +1392,8 @@ _CHECKOUT = (
     "fi; }; "
     'via=clone; '
     'if [ -n "$c" ] && [ ! -e .git ] && [ ! -L .git ] && mirror; then '
-    'if place "$c"; then via=mirror; else rm -rf -- "$d/.git"; fi; fi; '
+    'if place "$c"; then via=mirror; rm -f .git/orch-paths; else '
+    '[ -z "$fresh" ] || xargs -0 rm -f -- < .git/orch-paths; rm -rf -- "$d/.git"; fi; fi; '
     '[ "$via" = mirror ] || place "" || fail "$why"; '
     'exclude || fail "cannot write .git/info/exclude"; '
     f"printf '{_CHECKOUT_MARK} ok %s new %s\\n' \"$t\" \"$via\""
