@@ -60,7 +60,7 @@ from lib.dashboard_cli import main as dashboard_main
 from lib.dispatch.constants import HARNESS_WORK
 from lib.dispatch.helpers import _retry_of
 from lib.dispatch.poll import sleep_on_either_clock
-from lib.dispatcher import Dispatcher, ReviewShipper, ShipError
+from lib.dispatcher import Dispatcher, ReviewShipper
 from lib.eval_report import (
     EvalError,
     append_message,
@@ -75,7 +75,7 @@ from lib.eval_report import (
 from lib import qa_runners, qa_smoke
 from lib.factory_md import EXAMPLE_PATHS, QA_RUNNERS, FactoryConfig, load_factory_md
 from lib.github_actions import GitHubAdapterError, _status as gh_status
-from lib.grok_delivery import GrokDeliveryError, wake_delivery
+from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
 from lib.harness_env import CPU_CAP, account_environ, harness_env
 from lib.harnesses import all_drivers
@@ -109,7 +109,6 @@ from lib.poll_source import (
     GhCacheExpiries,
     IntakeRisks,
     LivePollSource,
-    PollSourceError,
     RequiredGlobs,
 )
 from lib.linear_upload import HttpLinear
@@ -152,13 +151,11 @@ from lib.remote import SshTransport
 from lib.role_router import RoutingError, load_routing_yml, routing_argv_for_detail
 from lib.state_backup import (
     BackupError,
-    backup,
     check_manifest,
     db_facts,
     default_backup_path,
     labelled_backup,
     merge_job_detail,
-    restore,
     write_manifest,
 )
 from lib.status import main as status_main
@@ -215,6 +212,12 @@ from lib.commands.qa import (
     _qa,
     _qa_runtime,
     _qa_worker,
+)
+from lib.commands.db import (
+    _backup_db,
+    _db_backup,
+    _init_db,
+    _restore_db,
 )
 from lib.commands.poll import (
     _AfterPoll,
@@ -1256,64 +1259,6 @@ def _wait_autostart(
         return 1
 
 
-def _init_db(argv: list[str]) -> int:
-    parser = _Parser(prog="orch init-db", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--orch", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        _runtime(args.db, args.orch, create=True)
-    except (
-        GrokDeliveryError,
-        PollSourceError,
-        QueueError,
-        ShipError,
-        WaitError,
-        OSError,
-        sqlite3.Error,
-        ValueError,
-    ) as exc:
-        print(f"orch init-db: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print("ok")
-    return 0
-
-
-def _backup_db(argv: list[str]) -> int:
-    parser = _Parser(prog="orch backup-db", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--backup", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        dest = args.backup or default_backup_path()
-        backup(path, dest)
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch backup-db: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print(f"backed up {path} to {dest}")
-    return 0
-
-
-def _db_backup(argv: list[str]) -> int:
-    parser = _Parser(prog="orch db-backup", add_help=True)
-    parser.add_argument("label")
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--dir", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        directory = args.dir or default_backup_path().parent / "manual"
-        target, pruned = labelled_backup(path, directory, args.label, datetime.now(timezone.utc))
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch db-backup: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print(f"backed up {path} to {target}")
-    for old in pruned:
-        print(f"pruned {old}")
-    return 0
-
-
 def _usage_migrate(args: argparse.Namespace) -> int:
     try:
         path = _db_path(args.db)
@@ -1325,26 +1270,6 @@ def _usage_migrate(args: argparse.Namespace) -> int:
         print(f"migrated {path}")
     else:
         print(f"{path} already migrated")
-    return 0
-
-
-def _restore_db(argv: list[str]) -> int:
-    """Exit 0 restored, 3 no backup, 1 the database exists or the backup is bad."""
-    parser = _Parser(prog="orch restore-db", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--backup", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        source = args.backup or default_backup_path()
-        taken = restore(source, path)
-    except FileNotFoundError as exc:
-        print(f"orch restore-db: {exc}", file=sys.stderr)
-        return 3
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch restore-db: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print(f"restored {path} from {source} (backup taken {taken:%Y-%m-%d %H:%M:%S} UTC)")
     return 0
 
 
