@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -48,10 +51,13 @@ def test_unit_holds_no_credentials_and_nothing_installs_it() -> None:
 SERVICE = ROOT / "deploy" / "qa-worker-service.sh"
 
 FAKE_ORCH = """#!/usr/bin/env python3
-import fcntl, os, signal, sys, time
+import fcntl, json, os, signal, sys, time
 from pathlib import Path
 
 assert sys.argv[1:] == ["qa-worker"], sys.argv
+seen = {k: v for k, v in os.environ.items() if k.startswith("QA_") or k == "SHARED"}
+with (Path(os.environ["HOME"]) / "env-seen").open("a") as handle:
+    handle.write(json.dumps(seen) + "\\n")
 starts = Path(os.environ["HOME"]) / "starts"
 with starts.open("a") as handle:
     handle.write(f"{os.getpid()} {os.environ.get('ORCH_DB', '')}\\n")
@@ -61,7 +67,18 @@ try:
 except BlockingIOError:
     print("another qa worker holds this database", file=sys.stderr)
     sys.exit(1)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+drain = Path(os.environ["HOME"]) / "drain"
+
+
+def on_term(*_):
+    if drain.exists():
+        (drain.parent / "draining").touch()
+        while drain.exists():
+            time.sleep(0.05)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, on_term)
 plan = Path(os.environ["HOME"]) / "plan"
 if plan.exists():
     runs = plan.read_text().split()
@@ -77,7 +94,15 @@ def _make_home(home: Path) -> Path:
     orch.parent.mkdir(parents=True)
     orch.write_text(FAKE_ORCH, encoding="utf-8")
     orch.chmod(0o755)
+    _write_env(home / ".config/factory/qa-cloud.env", "", 0o600)
     return home
+
+
+def _write_env(path: Path, text: str, mode: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
 
 
 @pytest.fixture
@@ -674,3 +699,118 @@ def test_the_service_script_is_strict_bash() -> None:
     text = SERVICE.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env bash\n")
     assert "set -euo pipefail" in text
+
+
+def _env_seen(home: Path) -> list[dict[str, str]]:
+    path = home / "env-seen"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_the_worker_gets_env_file_values_only_through_its_environment(home: Path, tmp_path: Path) -> None:
+    token, poll_only, shared = (secrets.token_hex(16) for _ in range(3))
+    shell = "$(touch $HOME/pwned)"
+    cloud = _write_env(
+        tmp_path / "cloud" / "qa-cloud.env",
+        f"QA_TOKEN={token}\nQA_SHELL='{shell}'\nSHARED=cloud-{shared}\n",
+        0o600,
+    )
+    _write_env(home / ".config/factory/orch-poll.env", f"QA_POLL_ONLY={poll_only}\nSHARED=poll-{shared}\n", 0o644)
+    env = {"ORCH_QA_CLOUD_ENV_FILE": str(cloud)}
+
+    started = _service(home, "start", **env)
+    assert started.returncode == 0, started.stderr
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    assert (_state(home) / "qa-worker-child.pid").read_text().strip() == str(worker)
+    assert _env_seen(home)[0] == {
+        "QA_TOKEN": token, "QA_SHELL": shell, "QA_POLL_ONLY": poll_only, "SHARED": f"cloud-{shared}",
+    }
+    assert not (home / "pwned").exists()
+
+    exposed = [
+        Path(f"/proc/{worker}/cmdline").read_bytes(),
+        Path(f"/proc/{supervisor}/cmdline").read_bytes(),
+        Path(f"/proc/{supervisor}/environ").read_bytes(),
+    ]
+    status = _service(home, "status", **env)
+    assert status.returncode == 0, status.stdout
+    stopped = _service(home, "stop", **env)
+    assert stopped.returncode == 0, stopped.stderr
+    exposed += [
+        (_state(home) / "qa-worker.log").read_bytes(),
+        *(stream.encode() for run in (started, status, stopped) for stream in (run.stdout, run.stderr)),
+    ]
+    for value in (token, poll_only, shared, shell):
+        for text in exposed:
+            assert value.encode() not in text, value
+
+
+@pytest.mark.parametrize("command", ["start", "restart", "ensure"])
+def test_a_0644_env_file_is_refused_with_78_and_starts_nothing(home: Path, command: str) -> None:
+    value = secrets.token_hex(16)
+    cloud = _write_env(home / ".config/factory/qa-cloud.env", f"QA_TOKEN={value}\n", 0o644)
+    hold = _state(home) / "qa-worker.stopped"
+    if command == "start":
+        hold.parent.mkdir(parents=True)
+        hold.touch()
+
+    result = _service(home, command)
+
+    assert result.returncode == 78, result.stderr
+    assert str(cloud) in result.stderr
+    assert value not in result.stdout + result.stderr
+    assert _starts(home) == []
+    assert not (_state(home) / "qa-worker.pid").exists()
+    assert _service(home, "status").returncode == 3
+    log = _state(home) / "qa-worker.log"
+    assert not log.exists() or value not in log.read_text()
+    if command == "start":
+        assert hold.exists()
+
+
+def test_a_restart_refused_for_a_0644_env_file_leaves_the_running_worker_alone(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    (home / ".config/factory/qa-cloud.env").chmod(0o644)
+
+    restarted = _service(home, "restart")
+
+    assert restarted.returncode == 78, restarted.stderr
+    assert alive(supervisor) and alive(worker)
+    assert _supervisor(home) == supervisor
+    assert _starts(home) == [worker]
+
+
+def test_the_script_never_sources_or_evals_an_env_file() -> None:
+    lines = SERVICE.read_text(encoding="utf-8").splitlines()
+    assert not [line for line in lines if re.search(r"\beval\b", line)]
+    assert [line.strip() for line in lines if re.match(r"^\s*(source|\.)\s", line)] == ['. "${HERE}/host-pidns.sh"']
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_restart_whose_env_file_goes_bad_during_the_drain_exits_78_and_starts_nothing(
+    home: Path, held: bool,
+) -> None:
+    (home / "drain").touch()
+    assert _service(home, "start").returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    hold = _state(home) / "qa-worker.stopped"
+    if held:
+        hold.touch()
+    cloud = home / ".config/factory/qa-cloud.env"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        restarting = pool.submit(_service, home, "restart")
+        _wait_for(lambda: (home / "draining").exists())
+        cloud.chmod(0o644)
+        (home / "drain").unlink()
+        restarted = restarting.result()
+
+    assert restarted.returncode == 78, restarted.stderr
+    assert str(cloud) in restarted.stderr
+    assert not alive(supervisor) and not alive(worker)
+    assert _starts(home) == [worker]
+    assert _service(home, "status").returncode == 3
+    assert hold.exists() == held
