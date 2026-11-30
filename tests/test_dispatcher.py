@@ -920,7 +920,7 @@ def test_plan_handler_rejects_missing_or_invalid_ac(
     if ac is not None:
         fields["ac"] = ac
 
-    handled, outcome = dispatcher._t_plan(
+    handled, outcome = dispatcher.plan.record(
         ticket(go),
         comment("plan-1", "unused", author="claude-login"),
         fields,
@@ -1176,7 +1176,7 @@ def test_plan_stuck_event_replay_restores_stuck_without_duplicate_wake(
 
     actions.state_failures.clear()
     before = len(actions.states)
-    handled, outcome = dispatcher._t_plan(
+    handled, outcome = dispatcher.plan.record(
         ticket(go, first_gap, second_gap),
         second_gap,
         parse_comment(second_gap.body).as_dict(),
@@ -2945,7 +2945,7 @@ def test_stop_wakes_carry_the_configured_project_bot(tmp_path: Path) -> None:
     failed = comment("failed", "not parsed", author="codex-login")
 
     dispatcher.review.wake_capped(tracked, capped)
-    dispatcher._wake_ship_failed(tracked, failed, "handoff failed")
+    dispatcher.ship.wake_failed(tracked, failed, "handoff failed")
 
     wakes = [queue.claim("grok"), queue.claim("grok")]
     assert all(wake is not None for wake in wakes)
@@ -2988,7 +2988,7 @@ def drive_wake_sites(
     trusted = comment("trusted", "not parsed", author="codex-login")
 
     dispatcher.review.wake_capped(tracked, trusted)
-    dispatcher._wake_ship_failed(tracked, trusted, "handoff failed")
+    dispatcher.ship.wake_failed(tracked, trusted, "handoff failed")
     dispatcher._wake_comment_problem(
         tracked,
         trusted,

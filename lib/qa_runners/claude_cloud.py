@@ -19,6 +19,10 @@ issue #780 (recorded in PR #1664):
   (dropping ambient API/OAuth tokens and worker secrets) and never opens, reads,
   or lists files inside that directory. No brief text, upload link, or
   credential is logged or written to disk markers.
+- A runner built with a `remote` target (such as `remote_target_from_machines`)
+  sends `ping`, `describe`, `launch` and `stop` to that bot's sign-in over the
+  build jobs' SSH path by piping one JSON request to the stdlib exec helper run
+  under the login shell.
 """
 
 from __future__ import annotations
@@ -29,8 +33,10 @@ import hashlib
 import json
 import os
 import pty
+import pwd
 import re
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -41,12 +47,13 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
 
 from lib.harness_env import account_environ
+from lib.machines_yml import MachinesConfig, is_placeholder
 from lib.qa_runners import (
     AgentInfo,
     AgentStatus,
@@ -56,6 +63,19 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     register,
+)
+from lib.qa_runners import _claude_cloud_exec
+from lib.qa_runners._claude_cloud_exec import LaunchRequest, StopRequest, VersionRequest
+from lib.remote import (
+    LOGIN_NAME,
+    LOGIN_SHELL,
+    SSH_UNREACHABLE,
+    ByteTransport,
+    Exchanged,
+    RemoteError,
+    RemoteTarget,
+    SshTransport,
+    ssh_argv,
 )
 from lib.worktrees import WorktreeError, check_remote_url
 
@@ -83,6 +103,18 @@ _PTY_ROWS = 40
 _PTY_COLS = 500
 _MAX_OUTPUT_BYTES = 256 * 1024
 _KILL_GRACE_SECONDS = 1.0
+# Linux caps one execve argument at 131072 bytes; the helper source rides in one.
+_MAX_HELPER_SCRIPT_BYTES = 120_000
+_HELPER_SOURCE = Path(_claude_cloud_exec.__file__)
+_HELPER_OPS: dict[type, str] = {VersionRequest: "version", LaunchRequest: "launch", StopRequest: "stop"}
+_SSH_JOB_ID = "qa-claude"
+_SSH_SLACK_SECONDS = 15
+_LAUNCH_GIT_STEPS = 3
+_SSH_AUTH_REFUSED = re.compile(
+    r"permission denied|host key verification failed|remote host identification has changed|"
+    r"too many authentication failures|no supported authentication methods",
+    re.IGNORECASE,
+)
 
 _FORBIDDEN_HOST_SUBPATHS = (
     Path(".local") / "state" / "factory",
@@ -105,12 +137,6 @@ _URL_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.DOTALL)
 _REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
 
 _ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", re.DOTALL)
-_VIEW_URL = re.compile(r"^[ \t]*View:[ \t]*(https://\S+)", re.MULTILINE)
-_RESUME_ID = re.compile(
-    r"^[ \t]*Resume with:[ \t]*claude[ \t]+--teleport[ \t]+([A-Za-z0-9][A-Za-z0-9._-]{0,127})", re.MULTILINE
-)
-_SESSION_FROM_URL = re.compile(r"/code/(session_[A-Za-z0-9._-]+)")
-_MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
 
 _URL_IN_TEXT = re.compile(r"(?:https?|s3)://\S+", re.IGNORECASE)
@@ -198,6 +224,18 @@ _SESSION_NOT_FOUND_PATTERNS = (
     re.compile(r"\bsession(?:\s+[A-Za-z0-9._-]+)?\s+(?:is\s+)?not\s+found\b", re.IGNORECASE),
 )
 
+
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    return re.compile(r"\s*".join(re.escape(word) for word in phrase.split()), re.IGNORECASE)
+
+
+# Claude Code's PTY renderer can drop the spaces between words, never the letters inside one.
+_TRUST_PROMPT_MARKERS = (
+    (_phrase_pattern("quick safety check"), _phrase_pattern("trust this folder")),
+    (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),
+    (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
+)
+_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session\s*:", re.IGNORECASE)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
@@ -225,10 +263,11 @@ def _strip_ansi(text: str) -> str:
 
 
 def _looks_like_trust_prompt(text: str) -> bool:
-    low = _strip_ansi(text).lower()
-    if "quick safety check" in low and ("trust this folder" in low or "project you created" in low):
-        return True
-    return "yes, i trust this folder" in low and "no, exit" in low
+    plain = _strip_ansi(text)
+    if plain.lstrip().startswith("{"):
+        return False
+    before_launch = _CLOUD_SESSION_CREATED.split(plain, maxsplit=1)[0]
+    return any(all(marker.search(before_launch) for marker in group) for group in _TRUST_PROMPT_MARKERS)
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 160) -> str:
@@ -305,6 +344,14 @@ def _classify_cli_failure(prefix: str, text: str, returncode: int) -> LaunchFail
     if _is_outage(plain):
         return RunnerOutage(f"{prefix}: {detail}")
     return LaunchFailed(f"{prefix}: {detail}")
+
+
+def _git_failure(prefix: str, stdout: str, stderr: str, returncode: int) -> LaunchFailed | RunnerOutage:
+    combined = "\n".join(part for part in (stderr, stdout) if part)
+    err = _sanitize_error_text(combined) or f"exit {returncode}"
+    if not _is_access_denied(combined) and (_is_outage(combined) or _is_git_transport_failure(combined)):
+        return RunnerOutage(f"{prefix}: {err}")
+    return LaunchFailed(f"{prefix}: {err}")
 
 
 def _assert_safe_host_path(path: Path, *, home: Path) -> Path:
@@ -570,33 +617,7 @@ def _default_run_pty(
 
 def parse_launch_output(output: str) -> tuple[Launched, str]:
     """Parse session ID, URL, and optional machine from `claude --cloud` output."""
-    plain = _strip_ansi(output).strip()
-    machine = "unknown"
-    if plain.startswith("{"):
-        try:
-            data = json.loads(plain)
-        except ValueError:
-            data = None
-        if isinstance(data, dict):
-            sid = data.get("session_id")
-            url = data.get("url")
-            raw_machine = data.get("machine")
-            if isinstance(raw_machine, str) and raw_machine.strip():
-                machine = raw_machine.strip()
-            if isinstance(sid, str) and isinstance(url, str):
-                return _validated_launched(sid, url), machine
-
-    view_match = _VIEW_URL.search(plain)
-    resume_match = _RESUME_ID.search(plain)
-    url = view_match.group(1).rstrip(".,;)") if view_match else None
-    agent_id = resume_match.group(1) if resume_match else None
-    if agent_id is None and url is not None:
-        from_url = _SESSION_FROM_URL.search(url)
-        if from_url:
-            agent_id = from_url.group(1)
-    machine_match = _MACHINE_LINE.search(plain)
-    if machine_match:
-        machine = machine_match.group(1)
+    agent_id, url, machine = _claude_cloud_exec.launch_fields(output)
     if not agent_id or not url:
         raise LaunchFailed("claude --cloud did not print a session id and view URL")
     return _validated_launched(agent_id, url), machine
@@ -607,10 +628,170 @@ def _validated_launched(agent_id: str, url: str) -> Launched:
         raise LaunchFailed(f"claude --cloud returned an unsafe session id: {agent_id!r}")
     if not url.startswith("https://") or any(ch.isspace() for ch in url):
         raise LaunchFailed("claude --cloud returned an invalid session URL")
-    from_url = _SESSION_FROM_URL.search(url)
+    from_url = _claude_cloud_exec._SESSION_FROM_URL.search(url)
     if from_url and from_url.group(1) != agent_id:
         raise LaunchFailed("claude --cloud session link and session id disagree")
     return Launched(agent_id=agent_id, url=url)
+
+
+@dataclass(frozen=True)
+class BotSshTarget:
+    device: str
+    alias: str
+    user: str
+    workdir_root: str
+
+    def __post_init__(self) -> None:
+        self._remote_target()
+
+    def _remote_target(self) -> RemoteTarget:
+        try:
+            return RemoteTarget(self.device, self.alias, self.user, self.workdir_root, job_id=_SSH_JOB_ID)
+        except RemoteError as exc:
+            raise LaunchFailed(f"claude bot on {self.device}: {exc}") from None
+
+    @property
+    def label(self) -> str:
+        return f"{self.user}@{self.alias}"
+
+    @property
+    def work_root(self) -> str:
+        return f"{self.workdir_root}/qa-claude"
+
+    @property
+    def repo_cache(self) -> str:
+        return f"{self.workdir_root}/qa-claude/repos"
+
+    def argv(self, script: str) -> list[str]:
+        return ssh_argv(self._remote_target(), script)
+
+
+def _no_remote() -> BotSshTarget | None:
+    return None
+
+
+def remote_target_from_machines(
+    machines: MachinesConfig, *, current_user: str | None = None
+) -> BotSshTarget | None:
+    device = machines.device(machines.orch_host)
+    if device is None or device.local or "claude" not in device.harnesses:
+        return None
+    user = pwd.getpwuid(os.geteuid()).pw_name if current_user is None else current_user
+    if user == device.harnesses["claude"]:
+        return None
+    fields = {
+        "ssh_alias": device.ssh_alias_for("claude"),
+        "ssh_user": device.login_for("claude"),
+        "workdir_root": device.workdir_for("claude"),
+    }
+    for name, value in fields.items():
+        if not value or is_placeholder(value):
+            raise LaunchFailed(f"machines.yml device {device.name} has no usable {name} for the claude bot")
+    return BotSshTarget(device.name, fields["ssh_alias"], fields["ssh_user"], fields["workdir_root"])
+
+
+def _helper_script() -> str:
+    source = _HELPER_SOURCE.read_text(encoding="utf-8")
+    inner = shlex.quote('echo; exec python3 -I -S -c "$1"')
+    script = f"exec {LOGIN_SHELL} -lc {inner} {LOGIN_NAME} {shlex.quote(source)}"
+    if len(script.encode("utf-8")) > _MAX_HELPER_SCRIPT_BYTES:
+        raise LaunchFailed(f"claude exec helper exceeds {_MAX_HELPER_SCRIPT_BYTES} bytes as one ssh argument")
+    return script
+
+
+def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
+    return RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {_reply_error(reply)}")
+
+
+def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
+    return LaunchFailed(f"claude helper on {label} failed ({reply.get('kind')}): {_reply_error(reply)}")
+
+
+def _helper_trust_prompt(label: str, reply: Mapping[str, object]) -> Exception:
+    return LaunchFailed(
+        f"claude workspace trust is not accepted for {reply.get('checkout')} on {label}; "
+        "pre-trust this folder once with the QA worker's Claude config directory"
+    )
+
+
+def _helper_git_error(label: str, reply: Mapping[str, object]) -> Exception:
+    return _git_failure(
+        f"git {_reply_text(reply, 'subcommand')} failed on {label}",
+        _reply_text(reply, "stdout"),
+        _reply_text(reply, "stderr"),
+        _reply_returncode(reply),
+    )
+
+
+_HELPER_FAILURES: dict[str, Callable[[str, Mapping[str, object]], Exception]] = {
+    "trust_prompt": _helper_trust_prompt,
+    "timeout": _helper_outage,
+    "not_found": _helper_outage,
+    "os_error": _helper_outage,
+    "git_timeout": _helper_outage,
+    "git_error": _helper_git_error,
+}
+
+
+def _reply_text(reply: Mapping[str, object], key: str) -> str:
+    value = reply.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _reply_stdout(reply: Mapping[str, object]) -> str:
+    return _reply_text(reply, "stdout") or _reply_text(reply, "output")
+
+
+def _reply_error(reply: Mapping[str, object]) -> str:
+    return _sanitize_error_text(_reply_text(reply, "error")) or "no detail"
+
+
+def _reply_returncode(reply: Mapping[str, object]) -> int:
+    code = reply.get("returncode")
+    return code if type(code) is int and code != 0 else 1
+
+
+def _helper_reply(label: str, result: Exchanged) -> Mapping[str, object]:
+    stderr = _sanitize_error_text(result.stderr)
+    if result.timed_out:
+        raise RunnerOutage(f"cannot reach {label} over ssh: {stderr or 'timed out'}")
+    if result.code == SSH_UNREACHABLE:
+        if _SSH_AUTH_REFUSED.search(result.stderr):
+            raise LaunchFailed(f"ssh to {label} was refused: {stderr}")
+        raise RunnerOutage(f"cannot reach {label} over ssh: {stderr or f'exit {SSH_UNREACHABLE}'}")
+    if result.code != 0:
+        raise LaunchFailed(f"claude helper on {label} exited {result.code}: {stderr or 'no detail'}")
+    lines = [line for line in result.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    try:
+        reply = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        raise LaunchFailed(f"claude helper on {label} did not answer with a JSON reply")
+    return reply
+
+
+@dataclass(frozen=True)
+class _RemoteHelper:
+    target: BotSshTarget
+    transport: ByteTransport
+
+    def run(
+        self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float
+    ) -> tuple[subprocess.CompletedProcess[str], Mapping[str, object]]:
+        argv = self.target.argv(_helper_script())
+        payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
+        reply = _helper_reply(self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload))
+        if reply.get("ok") is True:
+            return subprocess.CompletedProcess(argv, 0, _reply_stdout(reply), _reply_text(reply, "stderr")), reply
+        kind = reply.get("kind")
+        if kind == "cli_error":
+            proc = subprocess.CompletedProcess(
+                argv, _reply_returncode(reply), _reply_stdout(reply), _reply_text(reply, "stderr")
+            )
+            return proc, reply
+        failure = _HELPER_FAILURES.get(kind, _helper_refused) if isinstance(kind, str) else _helper_refused
+        raise failure(self.target.label, reply)
 
 
 @dataclass(frozen=True)
@@ -659,6 +840,8 @@ class ClaudeCloudRunner:
         run_pty: RunPtyCommand = _default_run_pty,
         home: Path | None = None,
         environ: Mapping[str, str] | None = None,
+        remote: Callable[[], BotSshTarget | None] = _no_remote,
+        transport: ByteTransport | None = None,
     ) -> None:
         self.config = config or ClaudeCloudConfig.from_env(environ)
         self._run = run
@@ -667,6 +850,17 @@ class ClaudeCloudRunner:
         self._environ = os.environ if environ is None else environ
         self._by_lane: dict[str, Launched] = {}
         self._version: str | None = None
+        self._remote = remote
+        self._transport = transport or SshTransport()
+        self._remote_helper: _RemoteHelper | None = None
+        self._remote_resolved = False
+
+    def _helper(self) -> _RemoteHelper | None:
+        if not self._remote_resolved:
+            target = self._remote()
+            self._remote_helper = None if target is None else _RemoteHelper(target, self._transport)
+            self._remote_resolved = True
+        return self._remote_helper
 
     def _work_root(self) -> Path:
         return _assert_safe_host_path(self.config.work_root, home=self._home)
@@ -800,11 +994,7 @@ class ClaudeCloudRunner:
             raise LaunchFailed(f"git invocation failed: {exc}") from None
 
     def _raise_git_failure(self, subcommand: str, proc: subprocess.CompletedProcess[str]) -> None:
-        combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
-        err = _sanitize_error_text(combined) or f"exit {proc.returncode}"
-        if not _is_access_denied(combined) and (_is_outage(combined) or _is_git_transport_failure(combined)):
-            raise RunnerOutage(f"git {subcommand} failed: {err}")
-        raise LaunchFailed(f"git {subcommand} failed: {err}")
+        raise _git_failure(f"git {subcommand} failed", proc.stdout or "", proc.stderr or "", proc.returncode)
 
     def _git_ok(self, *args: str, cwd: Path | None = None, timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS) -> str:
         proc = self._git(*args, cwd=cwd, timeout=timeout)
@@ -937,19 +1127,22 @@ class ClaudeCloudRunner:
         lane: Lane,
         launched: Launched,
         *,
-        checkout: Path,
+        checkout: str,
         machine: str,
         config_dir: str,
+        host: str | None,
     ) -> None:
-        record = {
+        record: dict[str, object] = {
             "agent_id": launched.agent_id,
-            "checkout": str(checkout),
+            "checkout": checkout,
             "config_dir": config_dir,
             "lane_id": lane.lane_id,
             "machine": machine,
             "state": "running",
             "url": launched.url,
         }
+        if host is not None:
+            record["host"] = host
         _write_json_atomic(self._session_marker(launched.agent_id), record)
         _write_json_atomic(self._lane_marker(lane.lane_id), _lane_record(record))
 
@@ -967,31 +1160,14 @@ class ClaudeCloudRunner:
 
             remote_url = self._validate_lane(lane)
             cli_environment, resolved_config_dir = self._resolve_environment(lane)
-            cli_env = self._cli_env(resolved_config_dir)
-            checkout = self.checkout_path_for(lane.repo, lane.base_ref)
-            checkout_lock = checkout.parent / f"{checkout.name}.lock"
-
-            with self._lock(checkout_lock):
-                self._prepare_checkout(lane, remote_url)
-                argv = self.build_launch_argv(lane, cli_environment=cli_environment)
-                try:
-                    proc = self._run_pty(
-                        argv,
-                        cwd=checkout,
-                        env=cli_env,
-                        timeout=self.config.launch_timeout_seconds,
-                    )
-                except _TrustPromptError:
-                    raise LaunchFailed(
-                        f"claude workspace trust is not accepted for {checkout}; "
-                        "pre-trust this folder once with the QA worker's Claude config directory"
-                    ) from None
-                except FileNotFoundError:
-                    raise RunnerOutage("claude binary is not installed") from None
-                except subprocess.TimeoutExpired:
-                    raise RunnerOutage("claude --cloud launch timed out") from None
-                except OSError as exc:
-                    raise RunnerOutage(f"claude invocation failed: {exc}") from None
+            helper = self._helper()
+            if helper is None:
+                proc, checkout = self._local_launch(lane, remote_url, cli_environment, resolved_config_dir)
+                launch_config_dir = resolved_config_dir
+            else:
+                proc, checkout, launch_config_dir = self._remote_launch(
+                    helper, lane, remote_url, cli_environment, resolved_config_dir
+                )
 
             combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
             if _looks_like_trust_prompt(combined):
@@ -1001,15 +1177,9 @@ class ClaudeCloudRunner:
                 )
             if proc.returncode != 0:
                 raise _classify_cli_failure("claude --cloud failed", combined, proc.returncode)
-            stripped = _strip_ansi(combined).strip()
-            if stripped.startswith("{"):
-                try:
-                    payload = json.loads(stripped)
-                except ValueError:
-                    payload = None
-                if isinstance(payload, dict) and payload.get("ok") is False:
-                    err_text = str(payload.get("error") or payload.get("message") or combined)
-                    raise _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
+            err_text = _claude_cloud_exec.launch_payload_error(combined)
+            if err_text is not None:
+                raise _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
 
             launched, machine = parse_launch_output(combined)
             self._persist_markers(
@@ -1017,10 +1187,72 @@ class ClaudeCloudRunner:
                 launched,
                 checkout=checkout,
                 machine=machine,
-                config_dir=resolved_config_dir,
+                config_dir=launch_config_dir,
+                host=None if helper is None else helper.target.label,
             )
             self._by_lane[lane.lane_id] = launched
             return launched
+
+    def _local_launch(
+        self, lane: Lane, remote_url: str, cli_environment: str | None, config_dir: str
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        cli_env = self._cli_env(config_dir)
+        checkout = self.checkout_path_for(lane.repo, lane.base_ref)
+        checkout_lock = checkout.parent / f"{checkout.name}.lock"
+
+        with self._lock(checkout_lock):
+            self._prepare_checkout(lane, remote_url)
+            argv = self.build_launch_argv(lane, cli_environment=cli_environment)
+            try:
+                proc = self._run_pty(
+                    argv,
+                    cwd=checkout,
+                    env=cli_env,
+                    timeout=self.config.launch_timeout_seconds,
+                )
+            except _TrustPromptError:
+                raise LaunchFailed(
+                    f"claude workspace trust is not accepted for {checkout}; "
+                    "pre-trust this folder once with the QA worker's Claude config directory"
+                ) from None
+            except FileNotFoundError:
+                raise RunnerOutage("claude binary is not installed") from None
+            except subprocess.TimeoutExpired:
+                raise RunnerOutage("claude --cloud launch timed out") from None
+            except OSError as exc:
+                raise RunnerOutage(f"claude invocation failed: {exc}") from None
+        return proc, str(checkout)
+
+    def _remote_launch(
+        self,
+        helper: _RemoteHelper,
+        lane: Lane,
+        remote_url: str,
+        cli_environment: str | None,
+        config_dir: str,
+    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        launch_timeout = self.config.launch_timeout_seconds
+        proc, reply = helper.run(
+            LaunchRequest(
+                repo=lane.repo,
+                base_ref=lane.base_ref,
+                remote_url=remote_url,
+                brief=lane.brief,
+                work_root=helper.target.work_root,
+                repo_cache=helper.target.repo_cache,
+                lane_id=lane.lane_id,
+                config_dir=config_dir,
+                cli_environment=cli_environment,
+                model=lane.model,
+                claude_binary=self.config.claude_binary,
+                git_binary=self.config.git_binary,
+                timeout=float(launch_timeout),
+                git_timeout=float(DEFAULT_GIT_TIMEOUT_SECONDS),
+            ),
+            timeout=launch_timeout + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS + _SSH_SLACK_SECONDS,
+        )
+        launch_config_dir = reply.get("config_dir", config_dir)
+        return proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.
@@ -1054,28 +1286,15 @@ class ClaudeCloudRunner:
                 return
 
             saved_config = saved.get("config_dir")
-            under_launch_account = isinstance(saved_config, str) and bool(saved_config)
-            cli_env = self._cli_env(saved_config if under_launch_account else None)
-            checkout_raw = saved.get("checkout")
-            cwd: Path | None = None
-            if isinstance(checkout_raw, str) and checkout_raw:
-                candidate = Path(checkout_raw)
-                if candidate.is_dir():
-                    cwd = candidate
-
-            try:
-                proc = self._run(
-                    self.build_stop_argv(agent_id),
-                    cwd=cwd,
-                    env=cli_env,
-                    timeout=self.config.stop_timeout_seconds,
-                )
-            except FileNotFoundError:
-                raise RunnerOutage("claude binary is not installed") from None
-            except subprocess.TimeoutExpired:
-                raise RunnerOutage("claude stop command timed out") from None
-            except OSError as exc:
-                raise RunnerOutage(f"claude stop invocation failed: {exc}") from None
+            has_launch_account = isinstance(saved_config, str) and bool(saved_config)
+            launched_locally = has_launch_account and "host" not in saved
+            helper = None if launched_locally else self._helper()
+            same_host = saved.get("host") == (helper.target.label if helper is not None else None)
+            under_launch_account = same_host and has_launch_account
+            if helper is None:
+                proc = self._local_stop(agent_id, saved, saved_config if under_launch_account else None)
+            else:
+                proc = self._remote_stop(helper, agent_id, saved, saved_config if under_launch_account else None)
 
             combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
             if proc.returncode == 0:
@@ -1099,9 +1318,52 @@ class ClaudeCloudRunner:
                 return
             raise _classify_cli_failure("claude stop failed", combined, proc.returncode)
 
-    def _cli_version(self) -> str:
+    def _local_stop(
+        self, agent_id: str, saved: Mapping[str, object], config_dir: str | None
+    ) -> subprocess.CompletedProcess[str]:
+        cli_env = self._cli_env(config_dir)
+        checkout_raw = saved.get("checkout")
+        cwd: Path | None = None
+        if isinstance(checkout_raw, str) and checkout_raw and "host" not in saved:
+            candidate = Path(checkout_raw)
+            if candidate.is_dir():
+                cwd = candidate
+
         try:
-            proc = self._run(
+            return self._run(
+                self.build_stop_argv(agent_id),
+                cwd=cwd,
+                env=cli_env,
+                timeout=self.config.stop_timeout_seconds,
+            )
+        except FileNotFoundError:
+            raise RunnerOutage("claude binary is not installed") from None
+        except subprocess.TimeoutExpired:
+            raise RunnerOutage("claude stop command timed out") from None
+        except OSError as exc:
+            raise RunnerOutage(f"claude stop invocation failed: {exc}") from None
+
+    def _remote_stop(
+        self, helper: _RemoteHelper, agent_id: str, saved: Mapping[str, object], config_dir: str | None
+    ) -> subprocess.CompletedProcess[str]:
+        checkout = saved.get("checkout")
+        same_host = saved.get("host") == helper.target.label and isinstance(checkout, str) and checkout
+        proc, _reply = helper.run(
+            StopRequest(
+                agent_id=agent_id,
+                stop_message=self.config.stop_message,
+                claude_binary=self.config.claude_binary,
+                config_dir=self._config_dir() if config_dir is None else config_dir,
+                checkout=checkout if same_host else None,
+                timeout=float(self.config.stop_timeout_seconds),
+            ),
+            timeout=self.config.stop_timeout_seconds + _SSH_SLACK_SECONDS,
+        )
+        return proc
+
+    def _local_version(self) -> subprocess.CompletedProcess[str]:
+        try:
+            return self._run(
                 [self.config.claude_binary, "--version"],
                 env=self._cli_env(),
                 timeout=DEFAULT_VERSION_TIMEOUT_SECONDS,
@@ -1112,6 +1374,20 @@ class ClaudeCloudRunner:
             raise RunnerOutage("claude --version timed out") from None
         except OSError as exc:
             raise RunnerOutage(f"claude --version failed: {exc}") from None
+
+    def _cli_version(self) -> str:
+        helper = self._helper()
+        if helper is None:
+            proc = self._local_version()
+        else:
+            proc, _reply = helper.run(
+                VersionRequest(
+                    claude_binary=self.config.claude_binary,
+                    config_dir=self._config_dir(),
+                    timeout=float(DEFAULT_VERSION_TIMEOUT_SECONDS),
+                ),
+                timeout=DEFAULT_VERSION_TIMEOUT_SECONDS + _SSH_SLACK_SECONDS,
+            )
         if proc.returncode != 0:
             combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
             raise RunnerOutage(
@@ -1141,4 +1417,8 @@ class ClaudeCloudRunner:
         return self._cli_version()
 
 
-register(RUNNER_NAME, ClaudeCloudRunner)
+def _for_host(machines: MachinesConfig) -> ClaudeCloudRunner:
+    return ClaudeCloudRunner(remote=lambda: remote_target_from_machines(machines))
+
+
+register(RUNNER_NAME, ClaudeCloudRunner, for_host=_for_host)

@@ -29,10 +29,13 @@ A card shows these facts:
   command and the login to run it as. The reading age is one of three texts.
   `read 4m 12s ago` means a usage number from that device is still live.
   `stale, read 1d 1h ago` means its newest number is older than 24 hours or
-  every window it reported has reset. `no reading` means no job there has
-  reported a number yet. For Codex the age is the age of the session event
-  the number came from, so an idle Codex device ages even when it is read
-  again. A Cursor row shows no reading age.
+  every window it reported has reset. `no reading` means no job or refresh
+  there has reported a number yet. A Codex number the refresh pass read live
+  is dated at that read, so each refresh makes it fresh again. A Codex number
+  from a rollout, a job's own read or the refresh pass's fallback when the
+  live read gives no number, is dated by the session event it came from, so
+  it ages even when the device is read again. A Cursor row shows no reading
+  age.
 - The account's last 5 settings results. A change that a later change
   replaced reads `superseded by <id>`.
 
@@ -550,8 +553,17 @@ orch usage refresh [--db PATH] [--machines PATH] [--json]
 
 It runs the same doctor pass as `orch accounts doctor`, so it rewrites the
 sign-in rows and raises or clears `account-signin` flags. Then it reads
-usage for each pair the doctor judged `ok`, with the scripts a job's start
-uses: Claude's `get_usage`, the Codex rollout and Gemini's `agy /usage`.
+usage for each pair the doctor judged `ok`: Claude's `get_usage` and
+Gemini's `agy /usage`, as a job's start sends them, and Codex live. For
+Codex it asks `codex app-server` for `account/rateLimits/read`, with no
+model turn, then reads the account's newest rollout. The live numbers win.
+When the live read gives no number, the rollout's reading is stored, and
+`--json` gives the pair source `rollout` and a detail such as
+`live: timed out`. A live read gives source `live`. A job's own Codex reads
+stay on the rollout. Each stored reading keeps the source that read it, and
+the printed and dashboard source is that of the reading shown, so a pass
+that stores nothing newer keeps showing the earlier reading's source. A
+reading an older `orch` binary stored shows its harness's usual source.
 The reads run in parallel under one 30 second deadline. It stores each
 reading under its own account and device and creates no job row.
 

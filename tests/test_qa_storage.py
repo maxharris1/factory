@@ -9,7 +9,7 @@ import logging
 import socket
 import traceback
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit
 
@@ -21,8 +21,11 @@ from lib.qa_storage import (
     LaneLinks,
     S3Storage,
     StorageError,
+    _header_signature,
     _presign_query,
     links_for_lane,
+    run_prefix,
+    sweep,
 )
 from tests.qa_support import FakeStorage
 
@@ -337,3 +340,190 @@ def test_from_entry_signs_with_env_keys_and_default_endpoint():
     assert link.url.startswith("https://s3.eu-west-1.amazonaws.com/qa-bucket/packs/p1?")
     assert "AKIDVALUE123%2F20261117%2Feu-west-1" in link.url
     assert _signature(link.url) == _expected_get_signature(link.url, "SECRETVALUE456")
+
+
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _expected_header_signature(request, secret: str) -> str:
+    parts = urlsplit(request.full_url)
+    headers = {k.lower(): v for k, v in request.header_items()}
+    credential = dict(item.split("=", 1) for item in
+                      headers["authorization"].split(" ", 1)[1].split(", "))
+    signed = credential["SignedHeaders"].split(";")
+    query = "&".join(f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+                     for k, v in sorted(parse_qsl(parts.query, keep_blank_values=True)))
+    path = quote(unquote_to_bytes(parts.path), safe="/-._~")
+    canonical = "\n".join([request.get_method(), path, query,
+                           *(f"{name}:{headers[name]}" for name in signed), "",
+                           ";".join(signed), headers["x-amz-content-sha256"]])
+    _, date, region, _, _ = credential["Credential"].split("/")
+    to_sign = (f"AWS4-HMAC-SHA256\n{headers['x-amz-date']}\n{date}/{region}/s3/aws4_request\n"
+               f"{hashlib.sha256(canonical.encode()).hexdigest()}")
+    return hmac.new(_signing_key(secret, date, region), to_sign.encode(), hashlib.sha256).hexdigest()
+
+
+S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
+LIST_XMLNS = {"aws": S3_XMLNS, "gcs-interop": "http://doc.s3.amazonaws.com/2006-03-01",
+              "gcs-native": "http://doc.storage.googleapis.com/2010-03-01", "none": None}
+
+
+class FakeS3:
+    def __init__(self, keys: list[str], page: int = 1, xmlns: str | None = S3_XMLNS,
+                 modified: dict[str, str] | None = None) -> None:
+        self.keys = set(keys)
+        self.modified = modified or {}
+        self.page = page
+        self.xmlns = xmlns
+        self.requests: list[tuple[str, str]] = []
+        self.prefixes: list[str] = []
+
+    def __call__(self, request, timeout: float) -> FakeResponse:
+        assert timeout > 0
+        headers = {k.lower(): v for k, v in request.header_items()}
+        assert headers["authorization"].endswith(
+            "Signature=" + _expected_header_signature(request, AWS_SECRET))
+        assert headers["x-amz-content-sha256"] == EMPTY_SHA256
+        parts = urlsplit(request.full_url)
+        method = request.get_method()
+        self.requests.append((method, parts.path))
+        assert parts.path.startswith("/qa-bucket")
+        if method == "DELETE":
+            self.keys.discard(unquote_to_bytes(parts.path.removeprefix("/qa-bucket/")).decode())
+            return FakeResponse(b"")
+        assert method == "GET" and parts.path == "/qa-bucket"
+        query = dict(parse_qsl(parts.query))
+        assert query["list-type"] == "2"
+        self.prefixes.append(query["prefix"])
+        matching = sorted(k for k in self.keys if k.startswith(query["prefix"]))
+        start = int(query.get("continuation-token", "0"))
+        chunk = matching[start:start + self.page]
+        more = start + self.page < len(matching)
+        body = ['<?xml version="1.0" encoding="UTF-8"?>',
+                f'<ListBucketResult xmlns="{self.xmlns}">' if self.xmlns else "<ListBucketResult>",
+                f"<IsTruncated>{'true' if more else 'false'}</IsTruncated>"]
+        body += [f"<Contents><Key>{key}</Key>"
+                 f"<LastModified>{self.modified.get(key, '2026-10-01T12:00:00.000Z')}</LastModified>"
+                 "<Size>1</Size></Contents>" for key in chunk]
+        if more:
+            body.append(f"<NextContinuationToken>{start + self.page}</NextContinuationToken>")
+        body.append("</ListBucketResult>")
+        return FakeResponse("".join(body).encode())
+
+
+RUN_KEYS = ["qa/widgets/run-7/lane-1/result.json", "qa/widgets/run-7/lane-1/bundle.tar.gz",
+            "qa/widgets/run-7/lane-2/result.json"]
+KEPT_KEYS = ["qa/widgets/run-70/lane-1/result.json", "qa/widgets/run-8/lane-1/result.json",
+             "packs/pack-a"]
+
+
+@pytest.mark.parametrize("dialect", sorted(LIST_XMLNS))
+def test_ac1_delete_prefix_removes_only_that_runs_objects_and_repeats_cleanly(dialect):
+    bucket = FakeS3(RUN_KEYS + KEPT_KEYS, xmlns=LIST_XMLNS[dialect])
+    storage = _storage(bucket)
+    prefix = run_prefix("acme/widgets", "run-7")
+
+    assert prefix == "qa/widgets/run-7/"
+    assert sorted(storage.list_keys(prefix)) == sorted(RUN_KEYS)
+    assert storage.delete_prefix(prefix) == len(RUN_KEYS)
+    assert bucket.keys == set(KEPT_KEYS)
+
+    assert storage.delete_prefix(prefix) == 0
+    assert bucket.keys == set(KEPT_KEYS)
+    assert storage.list_keys(prefix) == []
+
+
+@pytest.mark.parametrize("body", [
+    b"<Error><Code>InternalError</Code><Message>boom</Message></Error>",
+    b'<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>SlowDown</Code></Error>',
+    b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>",
+    b"not xml",
+])
+def test_list_and_delete_refuse_a_response_that_is_not_a_bucket_listing(body):
+    requests = []
+
+    def opener(request, timeout):
+        requests.append(request.get_method())
+        return FakeResponse(body)
+
+    for call in (S3Storage.list_keys, S3Storage.delete_prefix):
+        with pytest.raises(StorageError, match="qa/widgets/run-7/: bad response"):
+            call(_storage(opener), "qa/widgets/run-7/")
+    assert requests == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("prefix", ["", "qa/widgets/run-7", "../qa/", "/qa/"])
+def test_delete_prefix_refuses_a_prefix_that_is_not_a_folder(prefix):
+    bucket = FakeS3(RUN_KEYS)
+
+    with pytest.raises(ValueError):
+        _storage(bucket).delete_prefix(prefix)
+    assert bucket.requests == [] and bucket.keys == set(RUN_KEYS)
+
+
+def test_list_keys_signature_matches_aws_published_list_example():
+    signature = _header_signature(
+        method="GET", host="examplebucket.s3.amazonaws.com", encoded_path="/",
+        query={"max-keys": "2", "prefix": "J"}, region="us-east-1", secret_key=AWS_SECRET,
+        amz_date="20130524T000000Z", payload_sha256=EMPTY_SHA256)
+
+    assert signature == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+
+
+@pytest.mark.parametrize("name", sorted(FAILURES))
+def test_delete_prefix_failures_raise_storage_error_without_the_request(name):
+    def opener(request, timeout):
+        raise FAILURES[name](request.full_url)
+
+    with pytest.raises(StorageError) as caught:
+        _storage(opener).delete_prefix("qa/widgets/run-7/")
+
+    err = caught.value
+    assert "qa/widgets/run-7/" in str(err)
+    assert err.__cause__ is None and err.__context__ is None
+    assert AWS_SECRET not in "".join(traceback.format_exception(err))
+
+
+def _iso(when: datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+SWEEP_AGES = {"qa/widgets/run-old/lane-1/result.json": 31, "qa/widgets/run-new/lane-1/result.json": 29,
+              "packs/pack-a": 400, "qa/other/run-1/lane-1/result.json": 400}
+
+
+def _sweep_bucket(xmlns: str | None = S3_XMLNS) -> FakeS3:
+    return FakeS3(list(SWEEP_AGES), xmlns=xmlns,
+                  modified={key: _iso(NOW - timedelta(days=age)) for key, age in SWEEP_AGES.items()})
+
+
+@pytest.mark.parametrize("dialect", sorted(LIST_XMLNS))
+def test_ac4_sweep_removes_only_old_qa_objects(dialect):
+    bucket = _sweep_bucket(LIST_XMLNS[dialect])
+
+    old = sweep(_storage(bucket), "acme/widgets", NOW - timedelta(days=30))
+
+    assert old == ["qa/widgets/run-old/lane-1/result.json"]
+    assert bucket.keys == set(SWEEP_AGES) - set(old)
+    assert bucket.prefixes and all(prefix == "qa/widgets/" for prefix in bucket.prefixes)
+    assert ("DELETE", "/qa-bucket/packs/pack-a") not in bucket.requests
+
+
+def test_sweep_dry_run_names_old_objects_and_deletes_nothing():
+    bucket = _sweep_bucket()
+
+    old = sweep(_storage(bucket), "acme/widgets", NOW - timedelta(days=30), dry_run=True)
+
+    assert old == ["qa/widgets/run-old/lane-1/result.json"]
+    assert bucket.keys == set(SWEEP_AGES)
+    assert all(method == "GET" for method, _ in bucket.requests)
+
+
+@pytest.mark.parametrize("stamp", ["yesterday", ""])
+def test_a_listing_with_a_bad_last_modified_is_refused(stamp):
+    bucket = FakeS3(["qa/widgets/run-1/lane-1/result.json"],
+                    modified={"qa/widgets/run-1/lane-1/result.json": stamp})
+
+    with pytest.raises(StorageError, match="list qa/widgets/: bad response"):
+        sweep(_storage(bucket), "acme/widgets", NOW)
+    assert bucket.keys == {"qa/widgets/run-1/lane-1/result.json"}

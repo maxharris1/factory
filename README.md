@@ -72,7 +72,7 @@ Mac ships `enabled: false` until Max turns it on.
     (`maxharris1` here) counts, and only while that login may approve. That
     is a `trusted_logins` key while `github_app.enabled` is false, and a
     login in `approver_logins` once it is true
-    ([`lib/dispatch/holds.py`](lib/dispatch/holds.py) `_may_approve`). It
+    ([`lib/dispatch/holds.py`](lib/dispatch/holds.py) `HoldCoordinator.may_approve`). It
     clears the hold for that head, or for a moved head with an equal
     `git patch-id --stable`, so the poller can ship once the rest of the
     ship rule holds. An edited `/ok` does not count.
@@ -1909,7 +1909,12 @@ CLI's own output, captured by `orch job run` for every job and stored in
   `window_minutes` (300, 10080). A reading is dated by its event's own
   timestamp, so rereading an old event never makes it fresh. A newer
   `token_count` whose `rate_limits` is null or missing, or that leaves a
-  window out, reads that window as `no reading`.
+  window out, reads that window as `no reading`. The usage refresh pass
+  reads Codex live instead. It asks `codex app-server` for
+  `account/rateLimits/read` with no model turn (`lib/codex_app_server.py`),
+  matches windows by `windowDurationMins` and dates the reading now. When
+  that read gives no number, it falls back to the account's newest rollout.
+  The reads at a job's start and end stay on the rollout.
 - **Gemini:** at a gemini job's start, `orch job run` runs `agy -p /usage
   --output-format json` (on the job's device, as gemini-bot, with the same
   Google/Gemini overrides the account doctor unsets; agy answers the slash
@@ -2102,10 +2107,14 @@ bin/orch usage refresh [--db PATH] [--machines PATH] [--json]
 ```
 
 It runs the account doctor, then reads usage for each signed-in Claude,
-Codex and Gemini pair with the scripts a job's start uses, and stores the
-readings. It creates no job row. It prints one line per account and device
-pair: the sign-in status, the 5-hour and 7-day percentages, and `read now`,
-the reading's age and source, or why the pair was not read. A count line
+Codex and Gemini pair, and stores the readings. Claude and Gemini are read
+with the scripts a job's start uses. Codex is read live from `codex
+app-server` with no model turn, and falls back to the newest rollout when
+that read gives no number. A job's own Codex reads stay on the rollout. It
+creates no job row. It prints one line per account and device pair: the
+sign-in status, the 5-hour and 7-day percentages, and `read now`,
+the stored reading's age and the source that read it, or why the pair was
+not read. A count line
 follows, and `--json` prints the pairs as a list. Cursor is not read and
 stays on `orch usage record`. The command reads no credential file and
 signs nothing in. "Usage refresh" in [docs/ACCOUNTS.md](docs/ACCOUNTS.md)
@@ -2653,7 +2662,14 @@ cannot reach the orch host, and the orch host's credentials stay there:
    not signed in on (404), a `<harness>-default` account (declared or not)
    or an external account (403), or a stale `expect` or existing id (409).
    A `max_jobs` value must be 1-64; its `expect` may be any declared value.
-   [docs/ACCOUNTS.md](docs/ACCOUNTS.md) lists every op and code. Without the
+   [docs/ACCOUNTS.md](docs/ACCOUNTS.md) lists every op and code. A body
+   with `target: "routing"` saves or resets the routing shares:
+   `{target, op: "save"|"reset", expect, value}`, `value` only for a save.
+   The server checks only its shape (400 `bad-op`, `bad-keys` or
+   `bad-value`), that `status.json` has a `routing_editor` (404
+   `not-in-snapshot`) and that `expect` is still its `version` (409
+   `changed`). The orch host judges totals, harness names and pools and
+   keeps the audit. Without the
    variable, `/api/settings` is 404; setting it without
    `DASHBOARD_GITHUB_CLIENT_ID` is a configuration error. At most 20
    requests wait at once.

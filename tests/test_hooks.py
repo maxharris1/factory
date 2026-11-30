@@ -1780,7 +1780,7 @@ def test_review_shipper_keeps_a_confirmed_merge_when_settling_fails(
         def fail(*_args: object) -> None:
             raise RuntimeError("state write failed")
 
-        monkeypatch.setattr(dispatcher, "_settle_external_ship", fail)
+        monkeypatch.setattr(dispatcher.ship, "_settle_external_ship", fail)
 
     dispatcher.poll_once(source)
 
@@ -2073,7 +2073,7 @@ def test_ff_ship_head_refuses_a_sha_that_is_not_full_lowercase(
     dispatcher, _queue = setup(tmp_path, actions=actions)
 
     with pytest.raises(ShipError, match="not a 40-character SHA"):
-        dispatcher._ship_head(ticket(head=head), head)
+        dispatcher.holds.ship_head(ticket(head=head), head)
 
     assert actions.fast_forwards == []
     assert actions.branches == {"main": BASE}
@@ -2239,7 +2239,7 @@ def test_m4_comment_loop_error_survives_a_failing_settle(
         settles.append(ticket.ticket_id)
         raise ValueError("settle failed")
 
-    monkeypatch.setattr(dispatcher, "_settle_external_ships", fail)
+    monkeypatch.setattr(dispatcher.ship, "settle_external_ships", fail)
 
     with pytest.raises(RuntimeError, match="comment loop failed") as raised:
         dispatcher.process(ticket(say("any-1", BRIEF, "grok-login", 0)))
@@ -2343,7 +2343,7 @@ def test_r2m2_t8_refuses_tied_ok_9_before_approve_10(tmp_path: Path) -> None:
     in_review(queue, HEAD_A)
     dispatcher.poll_once(source)
     assert outcomes(queue)["10"] == "waiting-external"
-    assert dispatcher._ship_intent(ticket(), "10") == (
+    assert dispatcher.ship.intent(ticket(), "10") == (
         HEAD_A,
         "after:tracy-site",
         "completed",

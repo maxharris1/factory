@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 import sys
-from collections.abc import Callable, Container
-from typing import Literal
+from collections.abc import Callable, Container, Mapping
+from typing import Literal, Protocol, runtime_checkable
 
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, SETTLE_CLEARS, TERMINAL_STATES
 from lib.dispatch.rebase import newest_rebase
@@ -12,18 +12,14 @@ from lib.dispatch.types import (
     LinearState,
     LinearStateRead,
     PollSource,
+    ReviewActions,
     TicketRef,
     TrackedTicket,
 )
 from lib.max_actions import past_go
+from lib.queue import SQLiteJobQueue
 
 LinearMove = Literal["hand-off", "resume", "done", "canceled"]
-_LINEAR_MOVES: dict[LinearMove, str] = {
-    "hand-off": "_hand_off_externally",
-    "resume": "_resume_external",
-    "done": "_linear_done",
-    "canceled": "_linear_canceled",
-}
 
 HANDOFF_SOURCES = frozenset(
     {
@@ -64,13 +60,56 @@ def linear_move(
     return "hand-off"
 
 
-class LinearStatesMixin:
-    def _read_linear_states(self, source: PollSource) -> None:
-        self._linear_fresh: dict[tuple[str, str], LinearState] = {}
+@runtime_checkable
+class LinearStatesPort(Protocol):
+    @property
+    def _polled(self) -> Mapping[tuple[str, str], TrackedTicket]: ...
+
+    @property
+    def _fresh_reader(self) -> Callable[[TicketRef], TrackedTicket | None] | None: ...
+
+    def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
+
+    def _enter_merged(
+        self, connection: sqlite3.Connection, repo: str, ticket_id: str, reason: str
+    ) -> bool: ...
+
+    def _settle(
+        self,
+        repo: str,
+        ticket_id: str,
+        reason: str,
+        write: Callable[[sqlite3.Connection], bool],
+    ) -> bool: ...
+
+    def record_poll_exception(
+        self, repo: str, ticket_id: str, exc: BaseException, *, prefix: str = ""
+    ) -> None: ...
+
+    def flag_attention(self, repo: str, ticket_id: str, reason: str, detail: str) -> None: ...
+
+
+class LinearStates:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        log: Callable[[str], None] | None,
+        port: LinearStatesPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.log = log
+        self.port = port
+        self.fresh: dict[tuple[str, str], LinearState] = {}
+
+    def read(self, source: PollSource) -> None:
+        self.fresh = {}
         reader = getattr(source, "linear_states", None)
         if reader is None:
             return
-        refs = self._linear_state_refs()
+        refs = self._state_refs()
         if not refs:
             return
         try:
@@ -82,7 +121,7 @@ class LinearStatesMixin:
             return
         now = self.queue.now()
         started: list[tuple[str, str, str]] = []
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             for ref in refs:
                 key = (ref.repo.lower(), ref.ticket_id)
@@ -101,7 +140,7 @@ class LinearStatesMixin:
                         """,
                         (*key, state.name, state.type, now),
                     )
-                    self._linear_fresh[key] = state
+                    self.fresh[key] = state
                     continue
                 error = read.errors.get(ref.ticket_id)
                 if error is None:
@@ -132,8 +171,8 @@ class LinearStatesMixin:
                 flush=True,
             )
 
-    def _linear_state_refs(self) -> tuple[TicketRef, ...]:
-        with self._connect() as connection:
+    def _state_refs(self) -> tuple[TicketRef, ...]:
+        with self.connect() as connection:
             rows = connection.execute(
                 f"""
                 SELECT tracked.repo, tracked.ticket_id
@@ -152,11 +191,17 @@ class LinearStatesMixin:
             for row in rows
         )
 
-    def _apply_linear_moves(self, only: Container[tuple[str, str]] | None = None) -> None:
-        for (repo, ticket_id), linear in sorted(self._linear_fresh.items()):
+    def apply_moves(self, only: Container[tuple[str, str]] | None = None) -> None:
+        moves: dict[LinearMove, Callable[[str, str, str, bool], bool]] = {
+            "hand-off": self._hand_off_externally,
+            "resume": self._resume_external,
+            "done": self._linear_done,
+            "canceled": self._linear_canceled,
+        }
+        for (repo, ticket_id), linear in sorted(self.fresh.items()):
             if only is not None and (repo, ticket_id) not in only:
                 continue
-            with self._connect() as connection:
+            with self.connect() as connection:
                 row = connection.execute(
                     """
                     SELECT workflow_state, stuck, paused_action, reopen_hold FROM ticket_state
@@ -173,27 +218,27 @@ class LinearStatesMixin:
                 stuck,
                 row["paused_action"],
                 linear,
-                (repo, ticket_id) in self._polled,
+                (repo, ticket_id) in self.port._polled,
                 row["reopen_hold"] or ("rebase" if rebasing else None),
             )
             if move is None:
                 continue
             try:
-                moved = getattr(self, _LINEAR_MOVES[move])(repo, ticket_id, state, stuck)
+                moved = moves[move](repo, ticket_id, state, stuck)
             except Exception as exc:
-                self.record_poll_exception(repo, ticket_id, exc, prefix="linear-move:")
+                self.port.record_poll_exception(repo, ticket_id, exc, prefix="linear-move:")
                 continue
             if moved and self.log is not None:
                 self.log(f"linear {move}: {repo}#{ticket_id} ({linear.name})")
 
-    def _reopen_linear(self, ticket: TrackedTicket) -> None:
+    def reopen(self, ticket: TrackedTicket) -> None:
         try:
-            note = self._review_actions(ticket).reopen_linear(ticket)
+            note = self.port._review_actions(ticket).reopen_linear(ticket)
         except Exception as exc:
-            self.record_poll_exception(
+            self.port.record_poll_exception(
                 ticket.repo, ticket.ticket_id, exc, prefix="linear-reopen:"
             )
-            self.flag_attention(
+            self.port.flag_attention(
                 ticket.repo,
                 ticket.ticket_id,
                 "linear-reopen-failed",
@@ -201,13 +246,13 @@ class LinearStatesMixin:
             )
             return
         if note is not None:
-            self.flag_attention(ticket.repo, ticket.ticket_id, "linear-not-reopened", note)
+            self.port.flag_attention(ticket.repo, ticket.ticket_id, "linear-not-reopened", note)
 
     def _hand_off_externally(
         self, repo: str, ticket_id: str, state: str, stuck: bool
     ) -> bool:
         now = self.queue.now()
-        return self._settle(
+        return self.port._settle(
             repo,
             ticket_id,
             HANDED_OFF_EXTERNALLY,
@@ -232,7 +277,7 @@ class LinearStatesMixin:
     def _resume_external(
         self, repo: str, ticket_id: str, state: str, stuck: bool
     ) -> bool:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
@@ -264,7 +309,7 @@ class LinearStatesMixin:
         return resumed
 
     def _linear_done(self, repo: str, ticket_id: str, state: str, stuck: bool) -> bool:
-        reader = getattr(self, "_fresh_reader", None)
+        reader = self.port._fresh_reader
         merged = False
         if reader is not None:
             ticket = reader(
@@ -272,12 +317,12 @@ class LinearStatesMixin:
             )
             merged = ticket is not None and bool(ticket.merged)
         if merged:
-            with self._connect() as connection:
+            with self.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                entered = self._enter_merged(connection, repo, ticket_id, "linear-done")
+                entered = self.port._enter_merged(connection, repo, ticket_id, "linear-done")
                 connection.commit()
             return entered
-        return self._settle(
+        return self.port._settle(
             repo,
             ticket_id,
             "linear-done",
@@ -297,8 +342,8 @@ class LinearStatesMixin:
     def _linear_canceled(
         self, repo: str, ticket_id: str, state: str, stuck: bool
     ) -> bool:
-        closed_at = self._linear_fresh[(repo, ticket_id)].closed_at
-        return self._settle(
+        closed_at = self.fresh[(repo, ticket_id)].closed_at
+        return self.port._settle(
             repo,
             ticket_id,
             "linear-canceled",
@@ -314,37 +359,3 @@ class LinearStatesMixin:
                 guard_args=(state,),
             ),
         )
-
-    def _settle(
-        self,
-        repo: str,
-        ticket_id: str,
-        reason: str,
-        write: Callable[[sqlite3.Connection], bool],
-    ) -> bool:
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if not write(connection):
-                connection.rollback()
-                return False
-            connection.execute(
-                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ?",
-                (repo, ticket_id),
-            )
-            self._cancel_queued(connection, repo, ticket_id, reason)
-            connection.commit()
-        return True
-
-    def _cancel_queued(
-        self, connection: sqlite3.Connection, repo: str, ticket_id: str, reason: str
-    ) -> None:
-        rows = connection.execute(
-            """
-            SELECT id FROM jobs
-            WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
-            ORDER BY created_at, id
-            """,
-            (repo, ticket_id),
-        ).fetchall()
-        for row in rows:
-            self.queue.cancel(str(row["id"]), reason, connection=connection)

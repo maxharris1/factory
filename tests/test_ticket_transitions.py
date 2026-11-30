@@ -273,11 +273,11 @@ def test_a_legacy_tickets_first_row_keeps_the_older_review_on_its_own_visit(
     board.poll()
     board.finish("codex")
     ticket = board.snapshot(pr)
-    board.dispatcher._prepare_ship_intent(ticket, "approval", pr.head, "handoff")
+    board.dispatcher.ship.prepare_intent(ticket, "approval", pr.head, "handoff")
     with board.queue.connect() as connection:
         connection.execute("DELETE FROM ticket_transitions")
     board.now[0] += 100
-    board.dispatcher._discard_pending_ship_intent(ticket, "approval")
+    board.dispatcher.ship.discard_pending_intent(ticket, "approval")
 
     with board.queue.connect() as connection:
         jobs = [

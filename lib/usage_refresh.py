@@ -1,11 +1,15 @@
 """One usage refresh pass over every account and device pair (issue #1837).
 
 `run` runs the account doctor (lib/account_doctor.py), then reads usage for
-each pair it judged `ok`, with no job row and no model turn, using the
-scripts lib/usage_probe.py sends at a job's start. The reads run in parallel
-under one DEADLINE_SECONDS deadline, and nothing here reads a credential
-file: the CLI or the rollout reader runs as the account and only its stdout
-comes back. Every reading is stored through `usage_readings.store` in one
+each pair it judged `ok`, with no job row and no model turn. Claude and
+Gemini use the scripts lib/usage_probe.py sends at a job's start. Codex is
+read live from `codex app-server` (lib/codex_app_server.py) and, in the same
+exchange, from its newest rollout: a live number gives source `live`, else
+the rollout's readings give source `rollout` and a detail naming why the
+live read gave none. A job's own Codex reads stay on the rollout. The reads
+run in parallel under one DEADLINE_SECONDS deadline, and nothing here reads
+a credential file: the CLI or the Codex readers run as the account and only
+its stdout comes back. Every reading is stored through `usage_readings.store` in one
 transaction, under its own account and device, with JOB_ID and the
 harness's bot user.
 
@@ -27,9 +31,9 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
-from lib import account_doctor, harnesses, signin_wake, usage_probe, usage_readings
+from lib import account_doctor, codex_app_server, harnesses, signin_wake, usage_probe, usage_readings
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
 from lib.remote import ByteTransport
@@ -54,26 +58,58 @@ _STAMP = (f"INSERT INTO {TABLE} (id, started_at) VALUES (1, ?) "
 Outcome = Literal["read", "signed-out", "mismatch", "unreachable", "not tracked", "probe failed"]
 
 
+class Parsed(NamedTuple):
+    readings: list[Reading]
+    source: str
+    detail: str
+
+
 @dataclass(frozen=True)
 class Reader:
     script: Callable[[str | None], str]
     stdin: bytes
-    parse: Callable[[bytes, float], list[Reading]]
+    parse: Callable[[bytes, float], Parsed]
 
 
-def _parse_rollout(stdout: bytes, now: float) -> list[Reading]:
-    lines = stdout.strip().splitlines()
-    try:
-        found = json.loads(lines[-1]) if lines else None
-    except ValueError:
-        return []
-    return usage_readings.parse_codex(found, now)
+def _sourced(harness: str, parse: Callable[[bytes, float], list[Reading]]) -> Callable[[bytes, float], Parsed]:
+    def parsed(stdout: bytes, now: float) -> Parsed:
+        readings = parse(stdout, now)
+        return Parsed(readings, SOURCES[harness], "" if readings else NO_READING)
+
+    return parsed
+
+
+def _parse_codex(stdout: bytes, now: float) -> Parsed:
+    lines = []
+    for line in stdout.splitlines():
+        try:
+            decoded = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(decoded, dict):
+            lines.append(decoded)
+    driven = next((line for line in lines if "rateLimits" in line), None)
+    found = next((line for line in reversed(lines) if "rateLimits" not in line), None)
+    if driven is None:
+        why = "no reply"
+    else:
+        readings = usage_readings.parse_codex_live(driven, now)
+        if any(reading.used is not None for reading in readings):
+            return Parsed(readings, usage_readings.LIVE, "")
+        said = driven.get("why")
+        why = said if driven["rateLimits"] is None and said in codex_app_server.WHY else "no number"
+    rollout = usage_readings.parse_codex(found, now)
+    return Parsed(rollout, "rollout", f"live: {why}" if rollout else f"live: {why}; rollout: {NO_READING}")
 
 
 READERS: dict[str, Reader] = {
-    "claude": Reader(usage_probe.claude_remote_script, usage_probe.REQUEST, usage_readings.parse_get_usage),
-    "codex": Reader(lambda home: usage_probe.codex_remote_script(None, home), b"", _parse_rollout),
-    "gemini": Reader(lambda _home: usage_probe.gemini_remote_script(), b"", usage_readings.parse_agy_usage),
+    "claude": Reader(
+        usage_probe.claude_remote_script, usage_probe.REQUEST, _sourced("claude", usage_readings.parse_get_usage)
+    ),
+    "codex": Reader(usage_probe.codex_usage_remote_script, b"", _parse_codex),
+    "gemini": Reader(
+        lambda _home: usage_probe.gemini_remote_script(), b"", _sourced("gemini", usage_readings.parse_agy_usage)
+    ),
 }
 
 
@@ -155,7 +191,7 @@ def run(
     wait(futures, timeout=DEADLINE_SECONDS)
     pool.shutdown(wait=False, cancel_futures=True)
 
-    stored: list[tuple[_Pair, list[Reading]]] = []
+    stored: list[tuple[_Pair, Parsed]] = []
     for future, pair in futures.items():
         key = (pair.account, pair.device)
         try:
@@ -168,25 +204,26 @@ def run(
         except Exception as exc:
             results[key] = Result(*key, pair.harness, "probe failed", detail=type(exc).__name__)
             continue
-        readings = READERS[pair.harness].parse(stdout, now)
-        if not readings:
-            results[key] = Result(*key, pair.harness, "probe failed", detail=NO_READING)
+        parsed = READERS[pair.harness].parse(stdout, now)
+        if not parsed.readings:
+            results[key] = Result(*key, pair.harness, "probe failed", detail=parsed.detail)
             continue
-        results[key] = Result(*key, pair.harness, "read", source=SOURCES[pair.harness])
-        stored.append((pair, readings))
+        results[key] = Result(*key, pair.harness, "read", source=parsed.source, detail=parsed.detail)
+        stored.append((pair, parsed))
 
     connection.execute("BEGIN IMMEDIATE")
     try:
-        for pair, readings in stored:
+        for pair, parsed in stored:
             usage_readings.store(
                 connection,
                 harness=pair.harness,
                 bot=harnesses.get(pair.harness).bot_user,
                 device=pair.device,
                 job_id=JOB_ID,
-                readings=readings,
+                readings=parsed.readings,
                 account=pair.account,
                 own_login=pair.own_login,
+                source=parsed.source,
             )
         connection.execute("COMMIT")
     except BaseException:
@@ -252,6 +289,6 @@ def report(results: list[Result], rows: list[usage_readings.StoredRow], now: flo
             used.get("five_hour"),
             used.get("seven_day"),
             None if newest is None else int(now - newest[1].observed_at),
-            None if newest is None else SOURCES.get(str(newest[0].harness)),
+            None if newest is None else newest[0].source_name(),
         ))
     return pairs

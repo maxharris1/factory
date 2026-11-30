@@ -336,32 +336,32 @@ class JobsMixin:
             if project.devices is not None
         }
 
-    def _gemini_guards(self, ticket: TrackedTicket) -> Callable[[], GuardFacts] | None:
+    def _guards(self, ticket: TrackedTicket) -> Callable[[str], GuardFacts] | None:
         config = getattr(self.devices, "config", None)
         if config is None:
             return None
         allowed = self._pins().get(ticket.repo.lower())
 
-        def read() -> GuardFacts:
+        def read(harness: str) -> GuardFacts:
             now = self.queue.now()
             with self.queue.connect() as connection:
                 loads = account_loads(connection, config, now)
-                lane_held = lane_limit.active(connection, "gemini", now) is not None
+                lane_held = lane_limit.active(connection, harness, now) is not None
                 newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [])
                 (builds,) = connection.execute(
                     """
                     SELECT COUNT(DISTINCT lower(repo) || '#' || ticket_id) FROM jobs
-                    WHERE recipient = 'gemini' AND action IN ('plan', 'build', 'fix')
+                    WHERE recipient = ? AND action IN ('plan', 'build', 'fix')
                       AND state IN ('queued', 'running')
                       AND NOT (lower(repo) = ? AND ticket_id = ?)
                     """,
-                    (ticket.repo.lower(), ticket.ticket_id),
+                    (harness, ticket.repo.lower(), ticket.ticket_id),
                 ).fetchone()
             signed_in = {
                 account
                 for device in config.devices
-                if device.takes_new("gemini") and (allowed is None or device.name in allowed)
-                for account in loads.signed_in_on(config, device.name, "gemini")
+                if device.takes_new(harness) and (allowed is None or device.name in allowed)
+                for account in loads.signed_in_on(config, device.name, harness)
             }
             paused = {item.id for item in config.accounts if item.paused}
             unheld = signed_in - (loads.held | paused)
@@ -373,7 +373,7 @@ class JobsMixin:
             roomiest = min(room, key=lambda account: (-room[account], account), default=None)
             windows = newest.get(roomiest, {}) if roomiest is not None else {}
             return GuardFacts(
-                refused="gemini" in self.refused_harnesses,
+                refused=harness in self.refused_harnesses,
                 signed_out=not signed_in,
                 usage_held=bool(signed_in) and (lane_held or not unheld),
                 readings=tuple(
@@ -514,7 +514,7 @@ class JobsMixin:
             self._t6(job)
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)
-        self._drain_driver_inbox()
+        self.inbox.drain()
 
     def _close_abandoned_jobs(self) -> None:
         """#109: a queued job on an abandoned ticket never starts.
@@ -1010,7 +1010,7 @@ class JobsMixin:
         # One dispatcher runs T6 at a time: orch poll holds the single-poller
         # flock (lib/cli.py _poll_lock), so these reads and writes do not race.
         if job.request.recipient == QA_RECIPIENT:
-            self._qa_job_failed(job)
+            self.qa.job_failed(job)
             return
         if job.request.action in ("stuck", "account-signin"):
             self.queue.mark_failure_handled(job.id)
@@ -1526,7 +1526,7 @@ class JobsMixin:
                     continue
             elif kind == "plan":
                 reported = _round_number(fields.get("round"))
-                if reported != plan_round(job.request.detail) or not self._t1p_accepted_or_accepts_plan(
+                if reported != plan_round(job.request.detail) or not self.plan.accepted_or_accepts(
                     ticket, item, reported
                 ):
                     continue
