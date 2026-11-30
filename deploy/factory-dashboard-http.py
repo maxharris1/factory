@@ -1782,8 +1782,13 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
         return None
     lines = collapse_fences(rest)
     headings = [i for i, line in enumerate(lines) if line is not None and QUESTIONS_HEADING.fullmatch(line.strip())]
-    if headings:
-        lines = lines[headings[-1] + 1:]
+    if not headings:
+        return section_questions(lines)
+    return [question for start, end in zip(headings, [*headings[1:], len(lines)])
+            for question in section_questions(lines[start + 1:end])]
+
+
+def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
     items = [(i, match) for i, line in enumerate(lines)
              if line is not None and not DEFAULT_LINE.match(line) and (match := LIST_ITEM.match(line))]
     questions: list[AskedQuestion] = []

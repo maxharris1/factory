@@ -121,12 +121,22 @@ def test_parse_questions_skips_a_fenced_example_without_a_questions_heading() ->
     assert server.parse_questions(body) == [asked("Which format?", ["CSV", "JSON"], tag="product")]
 
 
-def test_parse_questions_reads_the_last_questions_heading() -> None:
-    body = questions_comment(
-        "The old handoff read:\n**Questions**\n- Obsolete question?",
-        [ClassifiedQuestion("Which format?", "product")],
-    )
-    assert server.parse_questions(body) == [asked("Which format?", tag="product")]
+@pytest.mark.parametrize(("body", "expected"), [
+    ("## Questions\n- Which export format?\n  - CSV\n  - JSON\n\n"
+     "## Questions\n- Which cache size?\n  - Small\n  - Large\n",
+     [asked("Which export format?", ["CSV", "JSON"]), asked("Which cache size?", ["Small", "Large"])]),
+    ("The plan is open.\n**Questions**\n- [product] Which format?\n"
+     "**Questions:**\nWhich head should I review?\n- The first\n- The second\n",
+     [asked("Which format?", tag="product"),
+      asked("Which head should I review?", ["The first", "The second"])]),
+    ("**Questions**\nNone.\n\n## Questions\n- Which cache size?\n",
+     [asked("Which cache size?")]),
+    ("Restated:\n```\n## Questions\n- Obsolete question?\n```\n"
+     "## Questions\n- Which export format?\n\n## Questions\n- Which cache size?\n",
+     [asked("Which export format?"), asked("Which cache size?")]),
+])
+def test_parse_questions_reads_every_questions_section_outside_fences(body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == expected
 
 
 def test_a_questions_comment_with_none_asked_parses_to_no_questions() -> None:

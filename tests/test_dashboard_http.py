@@ -1566,6 +1566,10 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
     ("**Restatement**\nPrevious example:\n~~~\n**Questions**\n- Obsolete question?\n~~~\n\n"
      "**Questions**\n- [product] Which format?\n",
      [{"text": "Which format?", "options": [], "default": None, "tag": "product"}]),
+    ("## Questions\n- Which export format?\n  - CSV\n  - JSON\n\n"
+     "## Questions\n- Which cache size?\n  - Small\n  - Large\n",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": None}]),
 ])
 def test_every_accepted_question_handoff_comes_back_whole(
         ask_client: Client, fake_github, asked_body: str, questions: list) -> None:
