@@ -38,7 +38,6 @@ from lib import (
     exposure,
     harness_report,
     health,
-    job_detail,
     job_run,
     job_token,
     linear_webhook,
@@ -135,7 +134,6 @@ from lib.pre_ready import (
     first_failure,
 )
 from lib.queue import (
-    BUSY_TIMEOUT_SECONDS,
     MAX_INVALID_HANDOFFS,
     SLOTS_TABLE,
     SUBMITTED_INVALID,
@@ -153,8 +151,6 @@ from lib.state_backup import (
     BackupError,
     check_manifest,
     db_facts,
-    default_backup_path,
-    labelled_backup,
     merge_job_detail,
     write_manifest,
 )
@@ -193,7 +189,6 @@ from lib.commands.common import (
     _device_pool,
     _exit_on_term,
     _held_locks,
-    _held_waiter_locks,
     _lock_path,
     _machines_config,
     _machines_path,
@@ -216,6 +211,7 @@ from lib.commands.qa import (
 from lib.commands.db import (
     _backup_db,
     _db_backup,
+    _db_spill_detail,
     _init_db,
     _restore_db,
 )
@@ -1271,92 +1267,6 @@ def _usage_migrate(args: argparse.Namespace) -> int:
     else:
         print(f"{path} already migrated")
     return 0
-
-
-def _db_spill_detail(argv: list[str]) -> int:
-    parser = _Parser(prog="orch db-spill-detail", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--dir", type=Path)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true")
-    mode.add_argument("--vacuum", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        if args.dry_run:
-            connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-            try:
-                _print_survey(job_detail.survey(connection))
-            finally:
-                connection.close()
-            return 0
-        with _poll_lock(path):
-            held = _held_waiter_locks(path) if args.vacuum else []
-            for lock in held:
-                print(f"orch db-spill-detail: a waiter holds {lock}; stop it before --vacuum", file=sys.stderr)
-            if held:
-                return 1
-            directory = args.dir or default_backup_path().parent / "manual"
-            backup, pruned = labelled_backup(path, directory, "pre-spill", datetime.now(timezone.utc))
-            for old in pruned:
-                print(f"pruned {old}")
-            _check_integrity(backup)
-            connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
-            try:
-                inline = _inline_bytes(connection)
-                by_key = job_detail.spill_existing(connection)
-                cold = job_detail.spill_cold(connection)
-                print(f"moved {by_key} jobs by key, {cold} cold jobs")
-                print(f"moved {inline - _inline_bytes(connection)} inline bytes")
-                print(f"backup: {backup}")
-                print(f"restore with: orch restore-db --db {path} --backup {backup}")
-                if args.vacuum:
-                    before = _file_bytes(path)
-                    connection.execute("VACUUM")
-                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    print(f"vacuumed {path}: {before} -> {_file_bytes(path)} bytes")
-            finally:
-                connection.close()
-    except (BackupError, ValueError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch db-spill-detail: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _print_survey(survey: job_detail.Survey) -> None:
-    for name in job_detail.CLASSES:
-        share = survey.classes[name]
-        print(f"{name}: {share.rows} rows, {share.inline_bytes} inline bytes")
-    print(f"would move: {survey.movable_bytes} bytes")
-    print(f"non-object rows: {survey.non_object}")
-    print("largest inline keys:")
-    width = max((len(key) for key, _size in survey.largest_keys), default=0)
-    for key, size in survey.largest_keys:
-        print(f"  {key:<{width}}  {size}")
-
-
-def _check_integrity(backup: Path) -> None:
-    try:
-        connection = sqlite3.connect(f"{backup.resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            result = connection.execute("PRAGMA integrity_check").fetchall()
-        finally:
-            connection.close()
-    except sqlite3.Error as exc:
-        raise BackupError(f"backup {backup} failed integrity_check: {exc}") from exc
-    if result != [("ok",)]:
-        raise BackupError(f"backup {backup} failed integrity_check: {result[0][0]}")
-
-
-def _inline_bytes(connection: sqlite3.Connection) -> int:
-    return connection.execute(
-        "SELECT coalesce(sum(length(CAST(detail AS BLOB))), 0) FROM jobs"
-    ).fetchone()[0]
-
-
-def _file_bytes(database: Path) -> int:
-    wal = Path(f"{database.resolve()}-wal")
-    return database.stat().st_size + (wal.stat().st_size if wal.exists() else 0)
 
 
 def _job(argv: list[str]) -> int:
