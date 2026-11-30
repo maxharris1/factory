@@ -294,7 +294,7 @@ def test_a_remote_hash_mismatch_fails(
     assert detail_of(device.db, job_id)["skill_preflight"]["error"] == error
 
 
-def test_with_everything_present_the_job_detail_lists_paths_and_hashes(
+def test_with_everything_present_the_job_detail_records_a_compact_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path
 ) -> None:
     device = Device(tmp_path, monkeypatch, remote=True)
@@ -313,9 +313,67 @@ def test_with_everything_present_the_job_detail_lists_paths_and_hashes(
         "root": "~/.claude/skills",
         "checkout": str(device.checkout),
         "commit": "a" * 40,
-        "files": {f"~/.claude/skills/{rel}": _sha(text) for rel, text in sorted(INSTALLED.items())}
-        | checkout_files(device.checkout),
+        "ok": True,
+        "checked_count": len(INSTALLED) + len(checkout_files(device.checkout)),
     }
+
+
+def test_a_failing_job_detail_lists_only_the_bad_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path
+) -> None:
+    device = Device(tmp_path, monkeypatch, remote=True)
+    install(device.home, change="arena/references/rounds.md")
+    deploy(device.checkout, skip="skills/pstack/docs/harness/claude-code.md")
+
+    job_id, started = device.run_one()
+
+    assert started is None
+    assert detail_of(device.db, job_id)["skill_preflight"] == {
+        "device": "pc",
+        "root": "~/.claude/skills",
+        "checkout": str(device.checkout),
+        "commit": "a" * 40,
+        "ok": False,
+        "error": f"preflight-missing: {device.checkout}/skills/pstack/docs/harness/claude-code.md",
+        "checked_count": len(INSTALLED) + len(checkout_files(device.checkout)),
+        "missing": [f"{device.checkout}/skills/pstack/docs/harness/claude-code.md"],
+        "mismatched": ["~/.claude/skills/arena/references/rounds.md"],
+    }
+
+
+def _report(**fields: object) -> skill_preflight.Report:
+    base: dict[str, object] = dict(
+        device="pc", skills_dir=".claude/skills", checkout="/f", commit="c", checked_count=1500,
+        missing=(), mismatched=(), error=None, account_home=None,
+    )
+    return skill_preflight.Report(**(base | fields))  # type: ignore[arg-type]
+
+
+def test_a_passing_entry_has_no_paths() -> None:
+    entry = _report(account_home="/h/.factory-accounts/a").entry()
+
+    assert entry == {
+        "device": "pc", "root": "~/.claude/skills", "checkout": "/f", "commit": "c",
+        "ok": True, "checked_count": 1500, "account_home": "/h/.factory-accounts/a",
+    }
+
+
+def test_a_wiped_install_records_the_first_paths_and_the_count() -> None:
+    missing = tuple(f"/f/skills/{n:04}.md" for n in range(1500))
+
+    entry = _report(missing=missing, error=f"preflight-missing: {missing[0]}").entry()
+
+    assert entry["ok"] is False
+    assert entry["missing"] == list(missing[:20])
+    assert entry["missing_count"] == 1500
+    assert "mismatched" not in entry and "mismatched_count" not in entry
+
+
+def test_a_short_failure_list_carries_no_count() -> None:
+    entry = _report(mismatched=("/f/a",), error="preflight-hash: /f/a").entry()
+
+    assert entry["mismatched"] == ["/f/a"]
+    assert "mismatched_count" not in entry and "missing" not in entry
 
 
 def test_remote_preflight_is_one_ssh_round_trip_before_the_launch(
@@ -617,9 +675,9 @@ def test_a_complete_box_starts_and_records(
     entry = detail_of(device.db, job_id)["skill_preflight"]
     assert entry["device"] == "box"
     assert entry["checkout"] == str(lock_root.resolve())
-    assert set(entry["files"]) == {f"~/.claude/skills/{rel}" for rel in INSTALLED} | set(
-        checkout_files(lock_root.resolve())
-    )
+    assert entry["ok"] is True
+    assert entry["checked_count"] == len(INSTALLED) + len(checkout_files(lock_root.resolve()))
+    assert "files" not in entry
 
 
 def test_the_box_checks_its_checkout_in_place(
@@ -771,9 +829,9 @@ def test_a_missing_remote_checkout_is_refused_by_name_before_any_hash(
 
     assert started is None
     assert state(device.db, job_id) == "failed"
-    assert detail_of(device.db, job_id)["skill_preflight"]["error"] == (
-        f"preflight-no-checkout: pc claude-bot {device.checkout}"
-    )
+    assert detail_of(device.db, job_id)["skill_preflight"] == {
+        "device": "pc", "ok": False, "error": f"preflight-no-checkout: pc claude-bot {device.checkout}",
+    }
     assert [row[2] for row in sync_rows(device.db)] == ["lagging"]
 
 
@@ -1041,9 +1099,7 @@ def test_an_account_folder_passes_after_prepare(
     entry = detail_of(device.db, job_id)["skill_preflight"]
     assert "error" not in entry
     assert entry["account_home"] == str(folder)
-    assert {path: digest for path, digest in entry["files"].items() if ".factory-accounts" in path} == {
-        f"{folder}/skills/{rel}": _sha(text) for rel, text in INSTALLED.items()
-    }
+    assert entry["checked_count"] == 2 * len(INSTALLED) + len(checkout_files(device.checkout))
 
 
 @pytest.mark.parametrize("remote", [False, True], ids=["box", "pc"])
@@ -1061,9 +1117,7 @@ def test_a_default_account_job_checks_exactly_todays_paths(
     assert started == job_id
     entry = detail_of(device.db, job_id)["skill_preflight"]
     assert "account_home" not in entry
-    assert set(entry["files"]) == {f"~/.claude/skills/{rel}" for rel in INSTALLED} | set(
-        checkout_files(checkout if remote else checkout.resolve())
-    )
+    assert entry["checked_count"] == len(INSTALLED) + len(checkout_files(checkout))
 
 
 def test_a_codex_account_folder_adds_no_path(tmp_path: Path, lock_root: Path) -> None:
@@ -1081,6 +1135,5 @@ def test_a_codex_account_folder_adds_no_path(tmp_path: Path, lock_root: Path) ->
     )
 
     assert report.error is None
-    assert set(report.found) == {f"~/.agents/skills/{rel}" for rel in INSTALLED} | set(
-        checkout_files(Path(checkout))
-    )
+    assert report.checked_count == len(INSTALLED) + len(checkout_files(Path(checkout)))
+    assert report.missing == report.mismatched == ()
