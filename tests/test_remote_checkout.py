@@ -633,3 +633,227 @@ def test_run_records_survive_git_clean_in_new_and_reused_checkouts(tmp_path: Pat
     assert [name for name in records if not (job_dir / name).exists()] == []
     excludes = (job_dir / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
     assert len(excludes) == len(set(excludes))
+
+
+# --- #2323: the per-repo mirror the checkout borrows from ---------------------
+
+FLOCK_SHIM = """#!{python}
+import fcntl, sys, time
+args = sys.argv[1:]
+wait = float(args[1]) if args[:1] == ["-w"] else 1e9
+deadline = time.monotonic() + wait
+while True:
+    try:
+        fcntl.flock(int(args[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.05)
+"""
+
+
+class Mirrored:
+    """An origin, a device root and the job checkouts made from them."""
+
+    def __init__(self, tmp_path: Path):
+        self.tmp = tmp_path
+        self.origin = tmp_path / "origin"
+        self.origin.mkdir()
+        git("init", "-q", "-b", "main", cwd=self.origin)
+        self.commit("README", "one\n")
+        git("branch", "gone", cwd=self.origin)
+        self.root = tmp_path / "w"
+        self.mirror = self.root / "clones" / "owner" / "repo.git"
+        self.path = os.environ["PATH"]
+        if _which("flock") is None:
+            shim = tmp_path / "shim"
+            shim.mkdir()
+            (shim / "flock").write_text(FLOCK_SHIM.format(python=sys.executable), encoding="utf-8")
+            (shim / "flock").chmod(0o755)
+            self.path = f"{shim}{os.pathsep}{self.path}"
+
+    def commit(self, name: str, text: str) -> str:
+        (self.origin / name).write_text(text, encoding="utf-8")
+        git("add", ".", cwd=self.origin)
+        git("commit", "-q", "-m", name, cwd=self.origin)
+        return git("rev-parse", "HEAD", cwd=self.origin)
+
+    def script(self, job_id: str, *, wait: int = 30) -> str:
+        target = remote.RemoteTarget("pc", "a", "codex-bot", str(self.root), job_id)
+        return remote.checkout_script(
+            target, url=f"file://{self.origin}", head=None, base_branch="main", branch=None,
+            brief=False, repo="owner/repo", mirror_wait=wait,
+        )
+
+    def start(self, job_id: str, *, path: str | None = None, wait: int = 30) -> subprocess.Popen:
+        env = {**os.environ, **GIT_ENV, "HOME": str(self.tmp), "PATH": path or self.path}
+        return subprocess.Popen(
+            ["sh", "-c", self.script(job_id, wait=wait)], env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def checkout(self, job_id: str, **options) -> str:
+        proc = self.start(job_id, **options)
+        out, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, err
+        return out.strip()
+
+    def job(self, job_id: str) -> Path:
+        return self.root / "jobs" / job_id
+
+    def alternates(self, job_id: str) -> str | None:
+        found = self.job(job_id) / ".git" / "objects" / "info" / "alternates"
+        return found.read_text(encoding="utf-8") if found.exists() else None
+
+    def own_objects(self, job_id: str) -> dict[str, str]:
+        lines = git("count-objects", "-v", cwd=self.job(job_id)).splitlines()
+        return dict(line.split(": ", 1) for line in lines)
+
+
+def test_a_new_checkout_borrows_the_mirrors_objects_and_copies_none(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    head = git("rev-parse", "main", cwd=m.origin)
+
+    assert m.checkout("job1") == f"orch-checkout: ok {head} new mirror"
+
+    assert git("rev-parse", "--is-bare-repository", cwd=m.mirror) == "true"
+    assert git("rev-parse", "refs/heads/main", cwd=m.mirror) == head
+    assert m.alternates("job1") == f"{m.mirror}/objects\n"
+    assert m.own_objects("job1")["count"] == "0"
+    assert m.own_objects("job1")["in-pack"] == "0"
+    assert git("rev-parse", "HEAD", cwd=m.job("job1")) == head
+    assert git("status", "--porcelain", "--untracked-files=all", cwd=m.job("job1")) == ""
+    assert (m.job("job1") / "README").read_text(encoding="utf-8") == "one\n"
+    assert not m.mirror.with_name("repo.git.new").exists()
+
+
+def test_the_next_checkout_fetches_the_mirror_with_prune(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    m.checkout("job1")
+    assert git("rev-parse", "refs/heads/gone", cwd=m.mirror)
+    newer = m.commit("CHANGE", "two\n")
+    git("branch", "-D", "gone", cwd=m.origin)
+
+    assert m.checkout("job2") == f"orch-checkout: ok {newer} new mirror"
+
+    assert git("rev-parse", "refs/heads/main", cwd=m.mirror) == newer
+    assert "refs/heads/gone" not in git("for-each-ref", cwd=m.mirror)
+    assert m.own_objects("job2")["count"] == "0"
+    assert git("config", "gc.auto", cwd=m.mirror) == "0"
+    assert git("config", "gc.pruneExpire", cwd=m.mirror) == "never"
+
+
+def test_concurrent_checkouts_share_one_mirror_under_its_lock(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    head = git("rev-parse", "main", cwd=m.origin)
+    procs = {f"job{i}": m.start(f"job{i}") for i in range(4)}
+    for job_id, proc in procs.items():
+        out, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, err
+        assert out.strip() == f"orch-checkout: ok {head} new mirror", job_id
+        assert m.own_objects(job_id)["count"] == "0"
+        assert git("rev-parse", "HEAD", cwd=m.job(job_id)) == head
+    git("fsck", cwd=m.mirror)
+    assert sorted(p.name for p in m.mirror.parent.iterdir()) == ["repo.git", "repo.git.lock"]
+
+
+def test_a_held_mirror_lock_times_out_to_the_plain_clone_and_the_mirror_is_untouched(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+
+    m = Mirrored(tmp_path)
+    m.checkout("job1")
+    newer = m.commit("CHANGE", "two\n")
+    with open(f"{m.mirror}.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        started = time.monotonic()
+        assert m.checkout("job2", wait=1) == f"orch-checkout: ok {newer} new clone"
+        assert time.monotonic() - started < 30
+        assert git("rev-parse", "refs/heads/main", cwd=m.mirror) != newer
+    assert m.alternates("job2") is None
+    assert git("rev-parse", "HEAD", cwd=m.job("job2")) == newer
+
+
+def test_with_no_flock_the_checkout_is_the_plain_clone(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    bare = tmp_path / "no-flock-bin"
+    bare.mkdir()
+    for name in ("sh", "bash", "git", "cat", "mkdir", "grep", "touch", "mv", "rm", "ls"):
+        found = _which(name)
+        if found:
+            (bare / name).symlink_to(found)
+    head = git("rev-parse", "main", cwd=m.origin)
+
+    assert m.checkout("job1", path=str(bare)) == f"orch-checkout: ok {head} new clone"
+
+    assert not m.mirror.exists()
+    assert m.alternates("job1") is None
+
+
+def test_a_mirror_that_cannot_be_made_falls_back_to_the_plain_clone(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    m.root.mkdir()
+    (m.root / "clones").write_text("not a folder\n", encoding="utf-8")
+    head = git("rev-parse", "main", cwd=m.origin)
+
+    assert m.checkout("job1") == f"orch-checkout: ok {head} new clone"
+
+    assert m.alternates("job1") is None
+    assert (m.root / "clones").read_text(encoding="utf-8") == "not a folder\n"
+
+
+def test_a_corrupt_mirror_falls_back_to_the_plain_clone_and_is_left_alone(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    m.mirror.mkdir(parents=True)
+    (m.mirror / "HEAD").write_text("garbage\n", encoding="utf-8")
+    head = git("rev-parse", "main", cwd=m.origin)
+
+    assert m.checkout("job1") == f"orch-checkout: ok {head} new clone"
+
+    assert m.alternates("job1") is None
+    assert (m.mirror / "HEAD").read_text(encoding="utf-8") == "garbage\n"
+    assert git("rev-parse", "HEAD", cwd=m.job("job1")) == head
+
+
+def test_a_failed_checkout_with_alternates_falls_back_to_the_plain_clone(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    m.checkout("job1")
+    blob = git("rev-parse", "main:README", cwd=m.mirror)
+    loose = m.mirror / "objects" / blob[:2] / blob[2:]
+    loose.chmod(0o644)
+    loose.write_bytes(b"corrupt")
+    head = git("rev-parse", "main", cwd=m.origin)
+
+    assert m.checkout("job2") == f"orch-checkout: ok {head} new clone"
+
+    assert m.alternates("job2") is None
+    assert (m.job("job2") / "README").read_text(encoding="utf-8") == "one\n"
+    assert git("status", "--porcelain", "--untracked-files=all", cwd=m.job("job2")) == ""
+    git("fsck", cwd=m.job("job2"))
+
+
+def test_a_reruns_existing_git_is_never_wiped(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    head = git("rev-parse", "main", cwd=m.origin)
+    m.job("partial").mkdir(parents=True)
+    git("init", "-q", cwd=m.job("partial"))
+    (m.job("partial") / ".git" / "marker").write_text("kept\n", encoding="utf-8")
+
+    assert m.checkout("partial") == f"orch-checkout: ok {head} new clone"
+    assert (m.job("partial") / ".git" / "marker").read_text(encoding="utf-8") == "kept\n"
+    assert m.alternates("partial") is None
+
+    assert m.checkout("job1") == f"orch-checkout: ok {head} new mirror"
+    (m.job("job1") / ".git" / "marker").write_text("kept\n", encoding="utf-8")
+    assert m.checkout("job1") == f"orch-checkout: ok {head} reused"
+    assert (m.job("job1") / ".git" / "marker").read_text(encoding="utf-8") == "kept\n"
+    assert m.alternates("job1") == f"{m.mirror}/objects\n"
+
+
+def test_the_mirror_path_is_only_a_plain_owner_and_name() -> None:
+    target = remote.RemoteTarget("pc", "a", "codex-bot", "/home/codex-bot/w/", "job1")
+    assert remote.mirror_dir(target, "owner/repo") == "/home/codex-bot/w/clones/owner/repo.git"
+    for bad in (None, "", "repo", "o/r/x", "../r", "o/..", "o/.hidden", "-o/r", "o/r;rm"):
+        assert remote.mirror_dir(target, bad) == ""

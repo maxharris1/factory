@@ -213,6 +213,7 @@ class PlacedRun:
                 base_branch=base,
                 branch=branch,
                 brief=brief,
+                repo=repo,
             )
         except RemoteError as exc:
             raise CheckoutError(_line(exc)) from exc
