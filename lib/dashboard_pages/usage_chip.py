@@ -13,7 +13,13 @@ OPEN = '<a class="uchip" id="usage-chip" href="efficiency.html#headroom"'
 def _segment(harness: str, views: list[dict], now: float) -> dict:
     fresh = [view for view in views if view["entry"]["headroom"] is not None]
     if not fresh:
-        return {"harness": harness, "pct": None}
+        kept = [v["entry"]["seven_day"] for v in views
+                if v["entry"]["seven_day"]["state"] == "stale" and v["entry"]["seven_day"]["used"] is not None]
+        if not kept:
+            return {"harness": harness, "pct": None}
+        newest = max(kept, key=lambda w: w["observed_at"])
+        return {"harness": harness, "pct": None, "stale_used": efficiency._half_up(newest["used"] * 100),
+                "age": duration(now - newest["observed_at"])}
     if len(fresh) == 1:
         pct, tone = efficiency._half_up(fresh[0]["entry"]["headroom"] * 100), fresh[0]["tone"]
     else:
@@ -64,7 +70,8 @@ def _segment_html(segment: dict, phone: bool = False) -> str:
     name = f'<span class="uc-name">{harness}</span>' if phone else f'<span class="uc-name {harness}">{harness}</span>'
     pct = segment["pct"]
     if pct is None:
-        return f'<span class="{seg} stale">{name}<span class="uc-stale">stale</span></span>'
+        text = f"{segment['stale_used']}% used · stale {segment['age']}" if "stale_used" in segment else "stale"
+        return f'<span class="{seg} stale">{name}<span class="uc-stale">{_e(text)}</span></span>'
     reset = "" if segment["resets"] is None else f'<span class="uc-reset">{segment["resets"]}</span>'
     return (
         f'<span class="{seg} {segment["tone"]}">{name}'
