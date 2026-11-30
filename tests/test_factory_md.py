@@ -1324,7 +1324,7 @@ def test_lenient_bad_qa_block_turns_qa_off() -> None:
 
 
 def _with_root_qa(text: str, qa: str) -> str:
-    return text.replace("---\n", f"---\n{qa}", 1)
+    return re.sub(r"^qa:\n(?:  .*\n)*", "", text, count=1, flags=re.M).replace("---\n", f"---\n{qa}", 1)
 
 
 def test_trust_change_when_only_qa_differs() -> None:
@@ -1485,6 +1485,15 @@ def test_this_repo_turns_the_rule_engine_on() -> None:
     assert findings == []
     assert config is not None
     assert config.rule_engine == "on"
+
+
+def test_this_repo_runs_live_app_qa_in_report_mode() -> None:
+    config, findings = parse_factory_md(ROOT_FACTORY_MD)
+    assert findings == []
+    qa = config.qa
+    assert (qa.gate, qa.visual_hold) == ("report", False)
+    assert [(runner.name, runner.environment) for runner in qa.runners] == [("claude-cloud", "factory-qa")]
+    assert qa.lane.base_url.startswith("http://127.0.0.1:")
 
 
 def test_human_reviewers_are_logins_and_a_trust_field(tmp_path: Path) -> None:

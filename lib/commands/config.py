@@ -74,7 +74,9 @@ def _check_config(argv: list[str]) -> int:
             findings = (
                 findings
                 + hold_approver_findings(orch_config, factory.hold)
-                + qa_storage_findings(orch_config, repo, factory.qa)
+                + qa_storage_findings(
+                    orch_config, repo, factory.qa, allow_placeholders=args.allow_placeholders
+                )
                 + refused_harness_findings(orch_config, factory)
             )
         failed = _report(path, findings) or failed

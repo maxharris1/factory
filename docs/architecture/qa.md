@@ -134,6 +134,8 @@ entry. Pass the file as `--factory owner/name=PATH` so `check-config` knows
 the project. It then refuses the file when that project has no `qa_storage`
 entry, and refuses an unpaired path to a file with qa enabled. A plain
 `--factory PATH` with qa off checks as before.
+Under `--allow-placeholders` it warns instead of refusing on a missing
+`qa_storage` entry or an unpaired path, since the entry is a host-local value.
 
 **Key layout.** The bucket is per owner, so keys carry the repo name.
 `run_id`, `pack_id` and `ticket` must match `[A-Za-z0-9._-]{1,64}` and must

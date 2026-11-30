@@ -75,6 +75,35 @@ def test_qa_enabled_on_an_unpaired_path_asks_for_the_repo(
     assert "--factory owner/name=PATH" in capsys.readouterr().err
 
 
+def test_placeholder_mode_accepts_a_missing_storage_entry_with_a_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orch = write_orch(tmp_path)
+    factory = qa_factory_md(tmp_path)
+
+    status = cli._check_config(
+        ["--orch", str(orch), "--factory", f"owner/repo={factory}", "--allow-placeholders"]
+    )
+
+    out = capsys.readouterr()
+    assert status == 0, out.err
+    assert "warning: accepted: qa.enabled is true but owner/repo has no qa_storage entry" in out.err
+
+
+def test_placeholder_mode_accepts_an_unpaired_path_with_a_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orch = write_orch(tmp_path)
+    factory = qa_factory_md(tmp_path)
+
+    status = cli._check_config(["--orch", str(orch), "--factory", str(factory), "--allow-placeholders"])
+
+    out = capsys.readouterr()
+    assert status == 0, out.err
+    assert "warning: accepted: qa.enabled is true" in out.err
+    assert "--factory owner/name=PATH" in out.err
+
+
 def test_qa_enabled_with_a_storage_entry_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

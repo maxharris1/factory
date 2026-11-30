@@ -2505,7 +2505,6 @@ class SnapshotServer(ThreadingHTTPServer):
 def make_server(
     host: str, port: int, root: Path, actions: ActionsConfig | None = None
 ) -> SnapshotServer:
-    """Serve `root` on host:port. Callers outside tests go through load_config."""
     return SnapshotServer((host, port), root, actions)
 
 

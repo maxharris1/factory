@@ -482,30 +482,32 @@ def hold_approver_findings(config: OrchConfig, hold: HoldConfig | None) -> list[
 
 
 def qa_storage_findings(
-    config: OrchConfig, repo: str | None, qa: QaConfig | None
+    config: OrchConfig,
+    repo: str | None,
+    qa: QaConfig | None,
+    *,
+    allow_placeholders: bool = False,
 ) -> list[Finding]:
     if qa is None:
         return []
     if repo is None:
-        return [
-            Finding(
-                "error",
-                "qa.enabled is true: pass --factory owner/name=PATH so check-config "
-                "can find the project's qa_storage entry",
-            )
-        ]
-    project = next(
-        (item for item in config.projects if item.repo.lower() == repo.lower()), None
-    )
-    if project is None or project.qa_storage is None:
-        return [
-            Finding(
-                "error",
-                f"qa.enabled is true but {repo} has no qa_storage entry "
-                "(set it under its project in orch.local.yml)",
-            )
-        ]
-    return []
+        message = (
+            "qa.enabled is true: pass --factory owner/name=PATH so check-config "
+            "can find the project's qa_storage entry"
+        )
+    else:
+        project = next(
+            (item for item in config.projects if item.repo.lower() == repo.lower()), None
+        )
+        if project is not None and project.qa_storage is not None:
+            return []
+        message = (
+            f"qa.enabled is true but {repo} has no qa_storage entry "
+            "(set it under its project in orch.local.yml)"
+        )
+    if allow_placeholders:
+        return [Finding("warning", f"accepted: {message}; qa_storage is host-local")]
+    return [Finding("error", message)]
 
 
 def refused_harness_findings(config: OrchConfig, factory: object) -> list[Finding]:
