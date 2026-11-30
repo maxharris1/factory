@@ -4,6 +4,8 @@ and restored when it is missing."""
 from __future__ import annotations
 
 import gc
+import hashlib
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -23,6 +25,7 @@ from lib.state_backup import (
     default_backup_path,
     labelled_backup,
     prune_labelled,
+    prune_unlabelled,
     restore,
     weekly_snapshot,
 )
@@ -663,3 +666,206 @@ def test_db_backup_command_refuses_a_bad_label(tmp_path: Path, capsys) -> None:
 def test_help_lists_db_backup(capsys) -> None:
     assert cli.main(["--help"]) == 0
     assert "db-backup <label> [--db PATH] [--dir PATH]" in capsys.readouterr().out
+
+
+SQLITE = b"SQLite format 3\x00"
+
+
+def _db_file(path: Path, age: timedelta, body: bytes = b"") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(SQLITE + body + path.name.encode())
+    stamp = (NOW - age).timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _unlabelled_layout(tmp_path: Path, rolling_age: timedelta = timedelta(hours=1)):
+    state = tmp_path / "state"
+    root = tmp_path / "backup"
+    live = _db_file(state / "orch.db", timedelta(days=30))
+    for suffix in ("-wal", "-shm", ".tmp"):
+        _db_file(state / f"orch.db{suffix}", timedelta(days=30))
+    rolling = _db_file(root / "orch.db", rolling_age)
+    _db_file(root / "weekly" / "orch-2020-01-06.db", timedelta(days=900))
+    _db_file(root / "manual" / "orch-20200101T000000Z-x.db", timedelta(days=900))
+    return state, root, live, rolling
+
+
+def _digests(directory: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_unlabelled_keeps_newest_five_and_under_48h(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    old = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 11)]
+    young = [_db_file(root / f"orch.db.pre-{hours}h", timedelta(hours=hours)) for hours in (1, 47)]
+    old_in_root = [
+        _db_file(root / f"pre-cursor-usage-{days}", timedelta(days=days)) for days in range(3, 9)
+    ]
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {*old[5:], *old_in_root[3:]}
+    for path in [*old[:5], *young, *old_in_root[:3]]:
+        assert path.exists(), path
+        assert kept[path] in {"newest", "young"}
+    assert kept[young[1]] == "young"
+    for path in [*old[5:], *old_in_root[3:]]:
+        assert not path.exists(), path
+
+
+def test_unlabelled_age_is_the_newest_of_copy_wal_and_shm(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 9)]
+    _db_file(state / "orch.db.bak-8-wal", timedelta(hours=2))
+
+    removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {copies[4]}
+    assert kept[copies[5]] in {"newest", "young"}
+
+
+def test_unlabelled_never_touches_live_wal_shm_tmp_rolling(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 12):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+        _db_file(root / f"orch.db.bak-{days}", timedelta(days=days))
+    _db_file(root / "orch.db.tmp", timedelta(days=30))
+    protected = [live, *(state / f"orch.db{s}" for s in ("-wal", "-shm", ".tmp")), rolling,
+                 root / "orch.db.tmp"]
+    before = {path: path.read_bytes() for path in protected}
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert removed
+    assert {path: path.read_bytes() for path in protected} == before
+    assert not set(removed) & set(protected)
+
+
+def test_unlabelled_leaves_weekly_and_manual(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    _db_file(root / "weekly" / "orch.db.bak-old", timedelta(days=900))
+    _db_file(root / "manual" / "orch.db.bak-old", timedelta(days=900))
+    for days in range(3, 12):
+        _db_file(root / f"orch.db.bak-{days}", timedelta(days=days))
+    weekly, manual = _digests(root / "weekly"), _digests(root / "manual")
+
+    prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert _digests(root / "weekly") == weekly
+    assert _digests(root / "manual") == manual
+
+
+def test_unlabelled_takes_wal_shm_with_copy(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 10)]
+    for copy in copies:
+        for suffix in ("-wal", "-shm"):
+            _db_file(copy.with_name(copy.name + suffix), timedelta(days=60))
+
+    removed, _ = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == set(copies[5:])
+    for copy in copies[5:]:
+        assert removed[copy] > 0
+        assert not any(copy.with_name(copy.name + s).exists() for s in ("", "-wal", "-shm"))
+    for copy in copies[:5]:
+        assert all(copy.with_name(copy.name + s).exists() for s in ("", "-wal", "-shm"))
+
+
+def test_unrecognised_name_kept_and_reported(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    odd = [
+        _db_file(state / "orch.db.weird", timedelta(days=90)),
+        _db_file(state / "orch.db.bak", timedelta(days=90)),
+        _db_file(root / "orch-copy.db", timedelta(days=90)),
+        _db_file(root / "orch.db.bak-x.lock", timedelta(days=90)),
+    ]
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert removed == {}
+    for path in odd:
+        assert path.exists()
+        assert kept[path] == "unrecognised"
+
+
+def test_non_sqlite_match_kept(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 10):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+    text = state / "orch.db.bak-notes"
+    text.write_bytes(b"not a database at all")
+    os.utime(text, ((NOW - timedelta(days=99)).timestamp(),) * 2)
+
+    removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert text.exists()
+    assert text not in removed
+    assert kept[text] == "not-sqlite"
+
+
+def test_hardlink_to_live_kept(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 10):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+    linked = state / "orch.db.bak-linked"
+    os.link(live, linked)
+    rolling_link = root / "orch.db.pre-rolling"
+    os.link(rolling, rolling_link)
+    for days in range(3, 10):
+        _db_file(root / f"orch.db.bak-{days}", timedelta(days=days))
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert linked.exists() and rolling_link.exists()
+    assert kept[linked] == "live"
+    assert kept[rolling_link] == "rolling"
+    assert live.read_bytes().startswith(SQLITE)
+
+
+@pytest.mark.parametrize("rolling_age", [timedelta(hours=24, seconds=1), None])
+def test_stale_rolling_backup_blocks_prune(tmp_path: Path, rolling_age) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path, rolling_age or timedelta(0))
+    if rolling_age is None:
+        rolling.unlink()
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 12)]
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert removed == {}
+    assert all(copy.exists() for copy in copies)
+    assert {kept[copy] for copy in copies[5:]} == {"rolling-backup-stale"}
+
+
+def test_unlabelled_dry_run_deletes_nothing(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 12):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+        _db_file(root / f"orch.db.pre-{days}", timedelta(days=days))
+    before = _digests(tmp_path)
+
+    dry, dry_kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling, dry_run=True)
+
+    assert _digests(tmp_path) == before
+    assert len(dry) == 8
+    real, real_kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+    assert real == dry
+    assert real_kept == dry_kept
+
+
+def test_unlabelled_of_a_missing_directory_removes_nothing(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+
+    assert prune_unlabelled([tmp_path / "absent"], NOW, live=live, rolling=rolling) == ({}, {})
+
+
+def test_unlabelled_policy_no_looser_than_labelled() -> None:
+    from lib import state_backup
+
+    assert state_backup.KEEP_LABELLED == 5
+    assert state_backup.LABELLED_MIN_AGE == timedelta(hours=48)

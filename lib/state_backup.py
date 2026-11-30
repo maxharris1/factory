@@ -20,6 +20,15 @@ stamp already taken moves to the next free second, so no copy replaces another.
 Each one, and the poller once a day, keeps the newest KEEP_LABELLED and any
 younger than LABELLED_MIN_AGE and deletes the rest with their -wal and -shm
 files. The stamp in the name, not the mtime, is a copy's age.
+
+prune_unlabelled clears the hand-made copies (orch.db.bak-*, orch.db.pre-*,
+pre-*) left beside the live database and the rolling copy (#2264);
+CycleBackup does not call it. It keeps the same newest
+KEEP_LABELLED and those younger than LABELLED_MIN_AGE, by the newest mtime of
+the copy and its -wal and -shm, and removes nothing while the rolling copy is
+missing or older than ROLLING_MAX_AGE. It deletes only regular SQLite files
+whose name matches, never the live or rolling database or a hard link to one,
+and reports every other file it kept with the reason.
 """
 
 from __future__ import annotations
@@ -29,9 +38,10 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -58,6 +68,13 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _STAMP = "%Y%m%dT%H%M%SZ"
 _LABELLED_NAME = re.compile(rf"orch-(\d{{8}}T\d{{6}}Z)-({_LABEL.pattern})\.db")
 _SIBLINGS_THEN_BACKUP = ("-wal", "-shm", "")
+ROLLING_MAX_AGE = timedelta(hours=24)
+_UNLABELLED_NAME = re.compile(
+    r"orch\.db\.(?:bak|pre)[-._][A-Za-z0-9._-]{1,96}|pre-[A-Za-z0-9._-]{1,96}"
+)
+_NOT_A_COPY = ("-wal", "-shm", ".tmp", ".lock", "-journal")
+_DB_FILES = ("", "-wal", "-shm", ".tmp", "-journal")
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 class BackupError(RuntimeError):
@@ -450,6 +467,115 @@ def _labelled_stamp(name: str) -> datetime | None:
     try:
         return datetime.strptime(match.group(1), _STAMP).replace(tzinfo=UTC)
     except ValueError:
+        return None
+
+
+def prune_unlabelled(
+    directories: Iterable[Path],
+    now: datetime,
+    *,
+    live: Path,
+    rolling: Path,
+    dry_run: bool = False,
+) -> tuple[dict[Path, int], dict[Path, str]]:
+    """Prune the hand-made copies in directories by the policy above, deleting
+    nothing when dry_run; return the copies removed with the bytes freed, and
+    every other file kept with its reason."""
+    rolling_stat = _stat(rolling)
+    stale = (
+        rolling_stat is None
+        or now - datetime.fromtimestamp(rolling_stat.st_mtime, UTC) > ROLLING_MAX_AGE
+    )
+    inodes = {
+        (found.st_dev, found.st_ino): reason
+        for reason, db in (("live", live), ("rolling", rolling))
+        if (found := _stat(db)) is not None
+    }
+    removed: dict[Path, int] = {}
+    kept: dict[Path, str] = {}
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        names = {
+            db.name + suffix: reason
+            for reason, db in (("live", live), ("rolling", rolling))
+            if db.parent.resolve() == directory.resolve()
+            for suffix in _DB_FILES
+        }
+        entries = {path: found for path in directory.iterdir() if (found := _lstat(path))}
+        reasons = {
+            path: _unlabelled_reason(path, found, names, inodes)
+            for path, found in entries.items()
+            if not stat.S_ISDIR(found.st_mode)
+        }
+        copies = {
+            path: [
+                file
+                for suffix in _SIBLINGS_THEN_BACKUP
+                if (file := path.with_name(path.name + suffix)) == path
+                or reasons.get(file) == "unrecognised"
+            ]
+            for path, reason in reasons.items()
+            if reason == "copy"
+        }
+        for files in copies.values():
+            for file in files:
+                del reasons[file]
+        kept.update(reasons)
+        ages = {
+            path: datetime.fromtimestamp(max(entries[file].st_mtime for file in files), UTC)
+            for path, files in copies.items()
+        }
+        for rank, path in enumerate(sorted(ages, key=ages.__getitem__, reverse=True)):
+            if now - ages[path] < LABELLED_MIN_AGE:
+                kept[path] = "young"
+            elif rank < KEEP_LABELLED:
+                kept[path] = "newest"
+            elif stale:
+                kept[path] = "rolling-backup-stale"
+            else:
+                removed[path] = sum(entries[file].st_blocks * 512 for file in copies[path])
+                if not dry_run:
+                    for file in copies[path]:
+                        file.unlink(missing_ok=True)
+    return removed, kept
+
+
+def _unlabelled_reason(
+    path: Path,
+    found: os.stat_result,
+    names: dict[str, str],
+    inodes: dict[tuple[int, int], str],
+) -> str:
+    protected = names.get(path.name) or inodes.get((found.st_dev, found.st_ino))
+    if protected is not None:
+        return protected
+    if _UNLABELLED_NAME.fullmatch(path.name) is None or path.name.endswith(_NOT_A_COPY):
+        return "unrecognised"
+    if not stat.S_ISREG(found.st_mode) or _header(path) != _SQLITE_HEADER:
+        return "not-sqlite"
+    return "copy"
+
+
+def _header(path: Path) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(_SQLITE_HEADER))
+    except OSError:
+        return b""
+
+
+def _stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except OSError:
         return None
 
 
