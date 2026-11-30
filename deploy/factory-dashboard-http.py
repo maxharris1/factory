@@ -1960,7 +1960,14 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             session = self._session(actions) if needs_session else None
             status, body, cookies = handler(self, actions, session, payload)
         except ApiError as exc:
-            self._json(exc.status, exc.body)
+            cookies: list[str] = []
+            if exc.body.get("github_status") == 401 or exc.body.get("error") == "wrong-author":
+                self._renewal_cookies = []
+                session_path = "/" if actions.config.require_auth_reads else "/api"
+                cookies = [
+                    cookie("factory_session", "", 0, secure=self._is_https(), path=session_path)
+                ]
+            self._json(exc.status, exc.body, cookies)
             return
         self._json(status, body, cookies)
 
