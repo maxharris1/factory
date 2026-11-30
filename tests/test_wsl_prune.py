@@ -160,6 +160,12 @@ def snapshot(top: Path) -> dict[str, tuple[int, int, int, int]]:
     return found
 
 
+def without_reader_mark(found: dict[str, tuple[int, int, int, int]]) -> dict:
+    """SQLite moves orch.db-shm's mtime whenever any reader opens the live db."""
+    ino, size, _, mode = found.pop("orch.db-shm")
+    return {**found, "orch.db-shm": (ino, size, mode)}
+
+
 def test_dry_run_changes_no_inode(tmp_path: Path, capsys) -> None:
     both_classes(tmp_path)
     poller = sqlite3.connect(tmp_path / "orch.db")
@@ -171,7 +177,7 @@ def test_dry_run_changes_no_inode(tmp_path: Path, capsys) -> None:
     poller.close()
 
     assert code == 0, out
-    assert after == before
+    assert without_reader_mark(after) == without_reader_mark(before)
     assert freed(out, "job-checkouts") > 0 and freed(out, "db-copies") > 0
     assert "would free" in class_line(out, "db-copies")
 
