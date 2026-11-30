@@ -260,16 +260,24 @@ def repo_policy_claims(text: str) -> list[str]:
     return [claim for sentence in re.findall(r"This repo sets ([^.]*(?:\.[^\s.][^.]*)*)\.", text) for claim in re.findall(r"`([^`]+)`", sentence)]
 
 
+def wrong_policy_claims(front: dict, claims: list[str]) -> list[str]:
+    wrong = []
+    for claim in claims:
+        parsed = yaml.safe_load(claim)
+        if not isinstance(parsed, dict) or len(parsed) != 1:
+            wrong.append(f"{claim} is not one `key: value` setting")
+            continue
+        (key, value), = parsed.items()
+        if front_matter_values(front, key) != [value]:
+            wrong.append(f"{claim} but factory.md has {front_matter_values(front, key)}")
+    return wrong
+
+
 def test_config_guide_states_this_repos_actual_settings():
     front = yaml.safe_load((ROOT / "factory.md").read_text(encoding="utf-8").split("---\n")[1])
     claims = repo_policy_claims((DOCS / "architecture" / "config.md").read_text(encoding="utf-8"))
     assert len(claims) >= 10
-    wrong = []
-    for claim in claims:
-        (key, value), = yaml.safe_load(claim).items()
-        if front_matter_values(front, key) != [value]:
-            wrong.append(f"{claim} but factory.md has {front_matter_values(front, key)}")
-    assert wrong == []
+    assert wrong_policy_claims(front, claims) == []
 
 
 def archive_descriptions() -> dict[str, str]:
