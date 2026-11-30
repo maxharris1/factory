@@ -203,7 +203,7 @@ def _link_then_parent(tmp_path: Path, decoy: bool = True) -> dict[str, str]:
 
 
 def _under(environ: dict[str, str], skip: tuple[str, ...] = ()) -> dict[str, str]:
-    root = os.path.join(os.getcwd(), environ[SHARED_CACHE_ENV])
+    root = os.path.realpath(environ[SHARED_CACHE_ENV])
     return {name: os.path.join(root, sub) for name, sub in SHARED_CACHES.items() if name not in skip}
 
 
@@ -263,7 +263,7 @@ def test_injected_caches_sit_in_the_configured_root_through_a_symlink(
     injected = caches(environ)
     assert set(injected) == set(SHARED_CACHES)
     for path in injected.values():
-        assert os.path.samefile(environ[SHARED_CACHE_ENV], Path(path).parent)
+        assert Path(path).parent == (tmp_path / "volume" / "cache").resolve()
 
 
 def test_shell_resolves_a_relative_root_from_an_inherited_logical_directory(tmp_path: Path) -> None:
@@ -301,6 +301,25 @@ def test_npm_keeps_an_override_spelled_in_any_case(tmp_path: Path, caches, spell
     }
     injected = {**environ, **caches(environ)}
     assert _npm_cache(injected) == _npm_cache(environ) == str(tmp_path / "custom")
+
+
+@pytest.mark.skipif(NPM is None, reason="needs npm")
+@pytest.mark.parametrize("caches", [_python_caches, _shell_caches], ids=["python", "shell"])
+def test_npm_writes_its_cache_in_the_root_a_symlink_parent_path_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caches
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    environ = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "NPM_CONFIG_USERCONFIG": str(tmp_path / "npmrc"),
+        "NPM_CONFIG_GLOBALCONFIG": str(tmp_path / "global-npmrc"),
+        **_link_then_parent(tmp_path, decoy=False),
+    }
+    injected = {**environ, **caches(environ)}
+    subprocess.run([NPM, "cache", "verify"], env=injected, capture_output=True, check=True, timeout=60)
+    assert (tmp_path / "volume" / "cache" / "npm").is_dir()
+    assert not (tmp_path / "cache").exists()
 
 
 def test_the_shared_cache_root_is_the_override_then_the_platform_default() -> None:

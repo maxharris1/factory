@@ -115,7 +115,7 @@ def _unset_sh(name: str) -> str:
 
 
 def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
-    root = os.path.join(os.getcwd(), shared_cache_root(environ, platform))
+    root = os.path.realpath(shared_cache_root(environ, platform))
     if not _usable_dir(root):
         return {}
     env = {}
@@ -139,7 +139,8 @@ def shared_cache_sh() -> str:
         f'local p r="${{{SHARED_CACHE_ENV}:-}}"; '
         f'[ -n "$r" ] || {{ [ "$(uname -s 2>/dev/null)" = Darwin ] '
         f"&& r={shlex.quote(SHARED_CACHE_DARWIN)} || r={shlex.quote(SHARED_CACHE_DEFAULT)}; }}; "
-        'case "$r" in /*) ;; *) r="$PWD/$r" ;; esac; '
+        'case "$r" in /*) ;; *) r="$(env pwd -P)/$r" ;; esac; '
+        'r=$(CDPATH= cd -P -- "$r" 2>/dev/null && pwd -P) || return 0; '
         f"{usable.format('$r')} || return 0; "
         f"{exports}return 0; }}; "
         "_orch_shared_cache; unset -f _orch_shared_cache; "
