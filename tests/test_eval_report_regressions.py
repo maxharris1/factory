@@ -343,7 +343,7 @@ def test_a_hold_from_before_the_acceptance_table_keeps_its_acceptance(tmp_path):
     with board.queue.connect() as db:
         held = db.execute("SELECT approve_comment_id, held_at FROM ship_holds").fetchone()
         db.execute("DROP TABLE verdict_acceptances")
-    board.dispatcher._initialize()
+    board.dispatcher.schema.initialize()
     with board.queue.connect() as db:
         assert [
             tuple(row) for row in db.execute("SELECT comment_id, accepted_at FROM verdict_acceptances")
@@ -387,11 +387,11 @@ def test_an_upgrade_cut_after_the_acceptance_table_still_backfills_the_hold(tmp_
         connection.row_factory = sqlite3.Row
         return connection
 
-    monkeypatch.setattr(board.dispatcher, "_connect", cut_connect)
+    monkeypatch.setattr(board.dispatcher.schema, "connect", cut_connect)
     with pytest.raises(RuntimeError, match="interrupted"):
-        board.dispatcher._initialize()
+        board.dispatcher.schema.initialize()
     monkeypatch.undo()
-    board.dispatcher._initialize()
+    board.dispatcher.schema.initialize()
 
     with board.queue.connect() as db:
         assert [

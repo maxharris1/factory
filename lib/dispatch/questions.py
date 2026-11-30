@@ -434,7 +434,7 @@ class QuestionsMixin:
             f"{comment.id if grant is None else grant.key}"
         )
         if step.action == "qa":
-            self._resume_qa_in_transaction(
+            self.qa.resume_in_transaction(
                 connection, ticket, comment, step.head, step.generation, dedupe_key
             )
         else:
@@ -584,7 +584,7 @@ class QuestionsMixin:
                 _round_number(fields.get("round")) != plan_round
                 or not (
                     (unhandled_plan_by_round and handled is None)
-                    or self._t1p_accepted_or_accepts_plan(ticket, item, plan_round)
+                    or self.plan.accepted_or_accepts(ticket, item, plan_round)
                 )
             ):
                 continue

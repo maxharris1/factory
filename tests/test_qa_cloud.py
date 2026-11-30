@@ -26,7 +26,7 @@ from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     Decision, LaneRow, QaWorker, Stale, audited, decide, newest, plan_slices, qa_id, render_comment, s_id, save_name,
 )
-from lib.qa_evidence import collect, record_evidence_dir, run_dir
+from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
@@ -1633,6 +1633,187 @@ def test_worker_recycles_each_tick(tmp_path: Path) -> None:
     assert lines == [f"qa recycle {REPO.lower()}: removed run run-41 for the budget"]
 
 
+def closed_run(lab: Lab, *, run_id: str, ticket: str, repo: str, runner: str = "claude-cloud") -> Path:
+    job_id = lab.enqueue(ticket=ticket, runner=runner, repo=repo)
+    folder = run_dir(lab.root, REPO, ticket, run_id)
+    (folder / "lane-1").mkdir(parents=True)
+    (folder / "lane-1" / MANIFEST_NAME).write_text("{}")
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, ?, ?, 1, 'full', ?, 'primary', ?, 'reported', 1.0)",
+            (run_id, REPO.lower(), ticket, HEAD_A, runner, job_id),
+        )
+        record_evidence_dir(connection, run_id, folder)
+        connection.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (job_id,))
+    name = repo.split("/")[-1]
+    for item in (RESULT_NAME, BUNDLE_NAME):
+        lab.storage.objects[f"qa/{name}/{run_id}/lane-1/{item}"] = b"x"
+    return folder / "lane-1" / MANIFEST_NAME
+
+
+def ticket_state(lab: Lab, ticket: str, state: str) -> None:
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)", (REPO, ticket, state)
+        )
+
+
+def bucket_deleted(lab: Lab) -> dict[str, bool]:
+    return {run_id: at is not None for run_id, at in lab.run.rows("SELECT run_id, bucket_deleted_at FROM qa_runs")}
+
+
+@pytest.mark.parametrize("state", ["merged", "done", "abandoned"])
+def test_ac2_closed_ticket_runs_leave_the_bucket(tmp_path: Path, state: str) -> None:
+    lab = Lab(tmp_path)
+    lab.worker.runners = {}
+    manifests = [
+        closed_run(lab, run_id="run-41-a", ticket="41", repo="MaxHarris1/Factory"),
+        closed_run(lab, run_id="run-41-b", ticket="41", repo="MaxHarris1/Factory", runner="cursor-cloud"),
+        closed_run(lab, run_id="run-42", ticket="42", repo=REPO),
+    ]
+    lab.storage.objects["packs/p1"] = b"pack"
+    ticket_state(lab, "41", state)
+    ticket_state(lab, "42", "building")
+    lab.worker.sweep_bucket()
+
+    assert sorted(lab.storage.objects) == [
+        "packs/p1", f"qa/factory/run-42/lane-1/{BUNDLE_NAME}", f"qa/factory/run-42/lane-1/{RESULT_NAME}",
+    ]
+    assert all(path.exists() for path in manifests)
+    assert bucket_deleted(lab) == {"run-41-a": True, "run-41-b": True, "run-42": False}
+    assert [line for line in lab.logs if line.startswith("qa bucket")] == [
+        f"qa bucket {REPO.lower()}: deleted run run-41-a (2 objects)",
+        f"qa bucket {REPO.lower()}: deleted run run-41-b (2 objects)",
+    ]
+
+    listed = list(lab.storage.listed)
+    lab.worker.sweep_bucket()
+    assert lab.storage.listed == listed
+
+
+def test_ac2_failed_bucket_delete_is_logged_and_never_blocks(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.worker.runners = {}
+    closed_run(lab, run_id="run-41", ticket="41", repo=REPO)
+    ticket_state(lab, "41", "merged")
+    objects = dict(lab.storage.objects)
+    lab.storage.delete_fail = [StorageError("delete qa/factory/run-41/: HTTP 403"),
+                               ConnectionError(f"{STORE}/x?sig={SIGNATURE}")]
+
+    def bucket_lines() -> list[str]:
+        return [line for line in lab.logs if line.startswith("qa bucket")]
+
+    lab.worker.sweep_bucket()
+    assert bucket_lines() == [f"qa bucket {REPO.lower()}: run run-41 delete failed: delete qa/factory/run-41/: HTTP 403"]
+    assert lab.storage.objects == objects
+    assert bucket_deleted(lab) == {"run-41": False}
+
+    lab.worker.sweep_bucket()
+    assert len(lab.storage.delete_fail) == 1
+    assert len(bucket_lines()) == 1
+
+    lab.run.now[0] += 900
+    lab.worker.sweep_bucket()
+    assert bucket_lines()[1:] == [f"qa bucket {REPO.lower()}: run run-41 delete failed: ConnectionError"]
+    assert [line for line in lab.logs if SIGNATURE in line or STORE in line] == []
+    assert lab.storage.objects == objects
+
+    lab.run.now[0] += 900
+    lab.worker.sweep_bucket()
+    assert bucket_lines()[2:] == [f"qa bucket {REPO.lower()}: deleted run run-41 (2 objects)"]
+    assert lab.storage.objects == {}
+    assert bucket_deleted(lab) == {"run-41": True}
+
+
+def run_cleanup_row(lab: Lab) -> list[tuple]:
+    return lab.run.rows(
+        "SELECT s.workflow_state, r.state, j.state, r.bucket_deleted_at FROM qa_runs r"
+        " JOIN jobs j ON j.id = r.job_id JOIN ticket_state s ON s.ticket_id = r.ticket_id"
+    )
+
+
+def run_objects(lab: Lab, run: str) -> list[str]:
+    return [key for key in lab.storage.objects if f"/{run}/" in key]
+
+
+def test_ac2_an_abandoned_tickets_finished_run_leaves_the_bucket(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    run = _ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    lab.run.poll()
+    lab.run.thread.base = replace(lab.run.thread.base, closed=True)
+    lab.run.poll()
+    lab.silent.clear()
+    lab.tick(2)
+    lab.run.post("q1", lab.only_comment())
+    for _ in range(3):
+        lab.run.poll()
+        lab.worker.sweep_bucket()
+        lab.tick()
+
+    assert [row[:3] for row in run_cleanup_row(lab)] == [("abandoned", "running", "done")]
+    assert run_cleanup_row(lab)[0][3] is not None
+    assert run_objects(lab, run) == []
+
+
+def test_ac2_a_run_is_swept_only_after_its_lanes_stop(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    run = _ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    _cancel_by_new_head(lab)
+    lab.run.dispatcher.record_terminal(REPO, lab.run.thread.base.ticket_id, "merged")
+    lab.fakes["claude-cloud"].stop_errors.append(ConnectionError("reset"))
+    lab.tick()
+    lab.worker.sweep_bucket()
+
+    assert lab.run.rows("SELECT state, bucket_deleted_at FROM qa_runs WHERE run_id = ?", run) == [("cancelled", None)]
+    assert [row[3] for row in lab.lanes()] == ["running"]
+
+    lab.silent.clear()
+    lab.storage._upload(f"qa/factory/{run}/lane-1")
+    assert run_objects(lab, run) != []
+    for _ in range(3):
+        lab.tick()
+        lab.worker.sweep_bucket()
+
+    assert [row[3] for row in lab.lanes()] == ["cancelled"]
+    assert run_objects(lab, run) == []
+    assert lab.run.rows("SELECT bucket_deleted_at IS NOT NULL FROM qa_runs WHERE run_id = ?", run) == [(1,)]
+
+
+def test_ac2_a_slow_bucket_sweep_never_fails_a_new_qa_job(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    for n in range(20):
+        closed_run(lab, run_id=f"run-old-{n}", ticket=f"old-{n}", repo=REPO)
+        ticket_state(lab, f"old-{n}", "merged")
+    run = _ready_thread(lab)
+    delete_prefix = lab.storage.delete_prefix
+    deleting: list[str] = []
+
+    def slow_delete(prefix: str) -> int:
+        count = delete_prefix(prefix)
+        lab.run.now[0] += 15
+        if not deleting:
+            deleting.append(prefix)
+            lab.worker.tick()
+            deleting.clear()
+        lab.run.dispatcher.reconcile_jobs()
+        return count
+
+    lab.storage.delete_prefix = slow_delete
+    lab.worker.tick()
+    lab.run.dispatcher.reconcile_jobs()
+    lab.worker.sweep_bucket()
+
+    assert len(lab.launched()) == 1
+    assert [key for key in lab.storage.objects if "/run-old-" in key] == []
+    assert lab.run.rows("SELECT j.state, r.reason FROM qa_runs r JOIN jobs j ON j.id = r.job_id WHERE r.run_id = ?", run) \
+        == [("done", None)]
+
+
 @pytest.mark.parametrize("unreadable", [False, True])
 def test_low_disk_claims_nothing_and_logs_once(tmp_path: Path, unreadable: bool) -> None:
     lab = Lab(tmp_path, lanes=1)
@@ -1754,18 +1935,44 @@ def test_qa_worker_gets_each_project_storage(tmp_path: Path, monkeypatch: pytest
     config, findings = load_orch_yml(orch)
     assert findings == []
 
-    class Source:
-        def __init__(self, config: object) -> None:
-            pass
-
-        def review_actions_by_repo(self) -> dict:
-            return {}
-
-    monkeypatch.setattr(cli, "LivePollSource", Source)
+    monkeypatch.setattr(cli, "LivePollSource", _NoPollSource)
     worker = cli._qa_runtime(Lab(tmp_path).run.queue.path, config)
 
     assert worker.evidence == {"owner/repo": config.projects[0].qa_storage}
     assert worker.evidence["owner/repo"].evidence_budget_gib == 40
+
+
+class _NoPollSource:
+    def __init__(self, config: object) -> None:
+        pass
+
+    def review_actions_by_repo(self) -> dict:
+        return {}
+
+
+@pytest.mark.parametrize("over_ssh", [True, False])
+def test_qa_worker_builds_claude_cloud_from_machines_yml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over_ssh: bool
+) -> None:
+    from tests.test_qa_claude_cloud import SSH_VERSION, _assert_one_ssh_version, _bot_machines, _host_env
+
+    transport = _host_env(tmp_path, monkeypatch)
+    machines = _bot_machines() if over_ssh else None
+    monkeypatch.setattr(cli, "_machines_config", lambda path, *, required: machines)
+    monkeypatch.setattr(cli, "LivePollSource", _NoPollSource)
+    orch = tmp_path / "orch.yml"
+    orch.write_text("poll_seconds: 30\ntrusted_logins:\n  maxharris1: [grok-bot]\nprojects:\n  - repo: owner/repo\n")
+    config, findings = load_orch_yml(orch)
+    assert findings == []
+
+    worker = cli._qa_runtime(Lab(tmp_path).run.queue.path, config)
+
+    if over_ssh:
+        assert worker.runners["claude-cloud"].ping() == SSH_VERSION
+        _assert_one_ssh_version(transport)
+    else:
+        assert worker.runners["claude-cloud"].ping() == "2.1.323"
+        assert transport.calls == []
 
 
 def test_reported_lane_evidence_is_stored(tmp_path: Path) -> None:

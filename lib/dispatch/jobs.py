@@ -514,7 +514,7 @@ class JobsMixin:
             self._t6(job)
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)
-        self._drain_driver_inbox()
+        self.inbox.drain()
 
     def _close_abandoned_jobs(self) -> None:
         """#109: a queued job on an abandoned ticket never starts.
@@ -1010,7 +1010,7 @@ class JobsMixin:
         # One dispatcher runs T6 at a time: orch poll holds the single-poller
         # flock (lib/cli.py _poll_lock), so these reads and writes do not race.
         if job.request.recipient == QA_RECIPIENT:
-            self._qa_job_failed(job)
+            self.qa.job_failed(job)
             return
         if job.request.action in ("stuck", "account-signin"):
             self.queue.mark_failure_handled(job.id)
@@ -1526,7 +1526,7 @@ class JobsMixin:
                     continue
             elif kind == "plan":
                 reported = _round_number(fields.get("round"))
-                if reported != plan_round(job.request.detail) or not self._t1p_accepted_or_accepts_plan(
+                if reported != plan_round(job.request.detail) or not self.plan.accepted_or_accepts(
                     ticket, item, reported
                 ):
                     continue

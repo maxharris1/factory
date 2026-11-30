@@ -310,7 +310,7 @@ def _fix_running_on_pc(tmp_path: Path, *, answers: bool) -> tuple[Board, PR, Dev
     pool.attach_worker(job.id, owner="claude", remote=True, tag="e" * 32)
     (tmp_path / "now").mkdir()
     now_config = config_of(machines_file(tmp_path / "now", box_enabled=False))
-    b.dispatcher.devices = DeviceMonitor(
+    b.dispatcher.devices = b.dispatcher.retry.devices = DeviceMonitor(
         pool, now_config, FakeTransport(check=1 if answers else 255), alive=lambda *_: True
     )
     b.poll()
@@ -446,7 +446,7 @@ def test_retry_of_a_stranded_job_that_posted_its_ready_settles_it_instead_of_rer
     b.poll()
     config = config_of(machines_file(tmp_path))
     pool = DevicePool(b.queue, config)
-    b.dispatcher.devices = DeviceMonitor(
+    b.dispatcher.devices = b.dispatcher.retry.devices = DeviceMonitor(
         pool, config, FakeTransport(check=255), alive=lambda *_: True
     )
     claimed = pool.claim("claude")
@@ -479,7 +479,7 @@ def _running_with_leftovers(
     config = config_of(machines_file(tmp_path))
     pool = DevicePool(b.queue, config)
     transport = FakeTransport(check=1)
-    b.dispatcher.devices = DeviceMonitor(pool, config, transport, alive=lambda *_: False)
+    b.dispatcher.devices = b.dispatcher.retry.devices = DeviceMonitor(pool, config, transport, alive=lambda *_: False)
     claimed = pool.claim(recipient)
     assert claimed is not None
     job, placed = claimed

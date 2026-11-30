@@ -21,7 +21,8 @@ NOT_ON_PLAN_READINGS fresh readings in a row that report other limits) or
 `no reading`. An account is `not tracked` (its harness is in NOT_TRACKED
 and it has no stored reading; `not_tracked` says why), `no reading` (no row
 yet), `no telemetry` (no table: an older database, or telemetry never on),
-`stale` or `ok`. Its
+`stale` or `ok`. Its `source` names the reading that gave its
+`observed_at`, else its harness's usual source. Its
 limit is its own lane pause, else an older recipient-wide pause on its
 harness. No value is guessed: a missing utilization stays null. Each entry
 also carries what placement reads (lib/device_pool.py account_loads): its
@@ -63,6 +64,7 @@ class _Account:
     devices: list[str] = field(default_factory=list)
     bots: list[str] = field(default_factory=list)
     windows: dict[str, Reading] = field(default_factory=dict)
+    sources: dict[str, str | None] = field(default_factory=dict)
 
     def used_by(self, device: str, bot: str) -> None:
         if device not in self.devices:
@@ -112,6 +114,7 @@ def _rows(connection: sqlite3.Connection) -> dict[str, _Account] | None:
         kept = account.windows.get(reading.window)
         if kept is None or reading.observed_at > kept.observed_at:
             account.windows[reading.window] = reading
+            account.sources[reading.window] = row.source_name()
     return found
 
 
@@ -130,7 +133,7 @@ def _window(reading: Reading | None, now: float, harness: str) -> dict:
 def _entry(
     account_id: str,
     account: _Account,
-    readings: dict[str, Reading] | None,
+    kept: _Account | None,
     now: float,
     machines: MachinesConfig | None,
     loads: device_pool.AccountLoads,
@@ -138,15 +141,17 @@ def _entry(
     statuses: dict[tuple[str, str], str],
 ) -> dict:
     harness = account.harness
-    windows = readings or {}
+    held = kept or _Account(harness)
+    windows = held.windows
     not_tracked = None if windows else NOT_TRACKED.get(harness)
-    observed = max((r.observed_at for r in windows.values()), default=None)
+    newest = max(windows.values(), key=lambda r: r.observed_at, default=None)
+    observed = None if newest is None else newest.observed_at
     declared = None if machines is None else machines.account(account_id)
     entry = {
         "account": account_id,
         "plan": None if declared is None else safe_text(declared.plan),
         "label": None if declared is None else safe_text(declared.label),
-        "source": SOURCES.get(harness),
+        "source": SOURCES.get(harness) if newest is None else held.sources[newest.window],
         "not_tracked": not_tracked,
         "bot": account.bots[0] if account.bots else None,
         "bots": account.bots,
@@ -168,7 +173,7 @@ def _entry(
     states = {entry[window]["state"] for window in WINDOWS}
     if not_tracked is not None:
         state = "not tracked"
-    elif readings is None:
+    elif kept is None:
         state = "no telemetry"
     elif "ok" in states:
         state = "ok"
@@ -199,7 +204,7 @@ def read_usage(
             _entry(
                 account_id,
                 account,
-                None if stored is None else stored.get(account_id, _Account(account.harness)).windows,
+                None if stored is None else stored.get(account_id, _Account(account.harness)),
                 now,
                 machines,
                 loads,

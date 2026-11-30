@@ -1,6 +1,6 @@
-# QA: cloud lane measurements (#780)
+# QA: cloud lane measurements (#780, #781)
 
-Operator task #780, recorded by Grok Bot (Factory) on 2026-11-25 and extended by Claude Bot the same night and on 2026-11-28. Times below are America/New_York (ET). This file is what #785 (the Claude cloud runner) and #786 (the Cursor cloud runner) should build to. No secret value was read or recorded.
+Operator task #780 (and the `claude-cloud` half of #781), recorded by Grok Bot (Factory) on 2026-11-25 and extended by Claude Bot the same night and on 2026-11-28. Times below are America/New_York (ET). This file is what #785 (the Claude cloud runner) and #786 (the Cursor cloud runner) should build to. No secret value was read or recorded.
 
 Sources:
 
@@ -294,7 +294,7 @@ The 2026-11-25 probe without a key got the same `401` body on all four calls; it
 - The explicit-repo form with `autoCreatePR: false` works: `201` with an agent id and a run id, in 7.8s. The launch without `env` resolved by itself to the repo's unnamed environment (`0e477120-dca1-11f1-8120-06b44be262b7`), so the runner does not have to name one.
 - Basic and Bearer auth both work. Without a key every call returns `401`.
 - A cancel `200` is not proof of cancellation. Here it returned `200` while the run ended `FINISHED`. The runner has to read `GET /v1/agents/{id}/runs/{runId}` after a cancel and accept `FINISHED` or `CANCELLED` as terminal. A second cancel on a terminal run returns `409 run_not_cancellable`, which the runner should treat as already stopped.
-- Timeouts for #786: the one launch took 7.8s, the cancel 1.4s, and every other call 0.2s to 0.7s. The 30s `--max-time` is the probe's configured deadline, not a measured limit. Size the launch timeout from the 7.8s sample with headroom, and the status and cancel timeouts from the sub-1.5s ones.
+- Timeouts for #786: the one launch took 7.8s, the cancel 1.4s, and every other authenticated call 0.2s to 0.7s (the unauthenticated GET in call 9 returned `401` in 0.057s). The 30s `--max-time` is the probe's configured deadline, not a measured limit. Size the launch timeout from the 7.8s sample with headroom, and the status and cancel timeouts from the sub-1.5s ones.
 
 ### Substitute: Grok Bot's built-in cloud-agent launcher
 
@@ -404,3 +404,43 @@ What was not verified: whether the launching account has connectors configured i
 
 - **#785 (Claude cloud runner):** a scripted launch needs a PTY wrapper, an outer `timeout`, pre-accepted folder trust for the checkout, and a Claude config directory that has completed onboarding. `claude --cloud` with no TTY exits `1`; `-p --cloud` cannot start a new session; an untrusted folder blocks on the trust dialog until the timeout kills it (exit `124`). After trust is in place, `timeout 180s script -qec 'claude --cloud "<task>"' <typescript>` returns a session ID and URL in about 9s and exits, measured twice. Stop is `timeout 60s claude -p "stop" --cloud <id> --output-format json < /dev/null`, which is fire-and-forget: it queues and returns `{ok:true,...}` immediately, and does not wait for a reply or confirm that the session has stopped. A fresh session starts with no claude.ai connectors (`ListConnectors` returned `[]`) and one MCP server, `claude-code-remote`. Tool lists in this file are session replies read through teleport and `/export`, not an observed init schema.
 - **#786 (Cursor cloud runner):** the authenticated REST calls (8:07 PM ET, 2026-11-28) are recorded above, each with the exact `curl` command that ran and its captured output. Load the key from `~/.config/factory/qa-cloud.env` into `CURSOR_API_KEY` and send it as Basic (`-u "$CURSOR_API_KEY:"`) or Bearer; both were accepted. Build the runner to the explicit-repo form: `POST /v1/agents` with `repos` and `autoCreatePR: false`, which returned `201` in 7.8s and resolved the repo's unnamed environment by itself. Do not rely on `env` name `factory`: it returns `400` because no such environment exists. A named environment would only work for the names that exist, `maxharris1/cleffy` and `aut0-code/aut0`. Take the run id from the launch body's `run.id` (or the agent's `latestRunId`). Status read (`GET /v1/agents/{id}`) returned `200` in about 0.4s. Cancel returned `200` in 1.4s, but the run it named ended `FINISHED`, not `CANCELLED`, so the runner must confirm the outcome with `GET /v1/agents/{id}/runs/{runId}` and treat a `409 run_not_cancellable` as already stopped. Without a key (call 9) the API returns `401 {"code":"error","message":"Invalid User API Key"}`, so a missing or rejected key is detectable from the status code. The substitute launcher results are a different interface (no HTTP codes, no `autoCreatePR`, no `runId`, no named-environment form, cancel and completion share `finished`). Do not build the runner to the substitute.
+
+## Full lane in an allowlist-only environment (#781)
+
+### Claude cloud (2026-11-28)
+
+Recorded by Grok Bot (Factory) on 2026-11-28, 9:57–9:58 PM ET (source record: `maxharris1/factory#781#issuecomment-7249793376`) from a scripted `claude --cloud` launch through the factory's `claude-cloud` runner, as `claude-bot` on the PC, with `CLAUDE_CONFIG_DIR=/home/claude-bot/.claude` and the host-local `factory-qa` environment (Limited network access, Allow package managers off). No secret values, signed URLs, or credentials are recorded. The Cursor half of #781 waits on #786.
+
+#### Allowlist
+
+Environment `factory-qa` was created as Limited, with **Allow package managers unchecked**, and only these hosts listed:
+
+- `storage.googleapis.com` — required for the signed upload of `result.json` and `bundle.tar.gz` to bucket `maxharris-factory-qa`
+- `registry.npmjs.org` — listed in case the lane had to install a browser library; not used on this run
+
+GitHub and the Anthropic API were not listed (they stay reachable outside the session allowlist). Playwright browser CDN hosts were not listed; the session used the VM's preinstalled Chrome.
+
+What this run actually needed and what was denied, as reported in the uploaded `result.json`:
+
+- `hosts_needed`: `storage.googleapis.com`
+- `hosts_denied`: none
+
+`registry.npmjs.org` was not contacted: Playwright was already on the VM and drove the preinstalled Chrome, so no `npm install` and no `playwright install` were required.
+
+#### End to end
+
+- **Commit tested:** `95a6da9bb26a60471d43c34cd00c56bb266f4ea0` (`maxharris1/factory` `main` at the time of the run)
+- **Runner / CLI:** `claude-cloud` / Claude Code 2.1.332
+- **Session:** `session_01Fy3jwQXZ3WUpiYre2CZZbN` — https://claude.ai/code/session_01Fy3jwQXZ3WUpiYre2CZZbN
+- **Launch (local `claude --cloud` until session id and URL):** 5.69s (started 9:57:04 PM ET)
+- **End to end (launch start until `result.json` was fetched back):** 86.3s
+- **Boot, uncached (first start of a stdlib fixture server to "ready"):** 0.099s
+- **Boot, cached (second start in the same worktree):** 0.071s
+- **Peak memory:** 780 MiB (peak VM-wide `used` from `free -m` during the browser run)
+- **Peak disk:** 9042 MiB (peak `df` used on `/`)
+- **Drive method:** Playwright, against the preinstalled Chrome; UI file upload ok; video ok (`video.webm`)
+- **Evidence fetched:** `result.json` (765 bytes), `bundle.tar.gz` (24710 bytes) containing `after-screenshot.png`, `video.webm`, `result.json`, and `pass-test-output.txt`
+- **Scratch prefix:** `qa/_scratch/781/20261129T025704Z/` — both objects deleted (HTTP 204, 204); list afterward had 0 keys
+- **Lane result:** `PASS`
+
+Notes from the lane: a `git fetch` of the SHA printed a remote access warning, but the commit was already present locally and `HEAD` on the second worktree was verified. Memory and disk figures are VM-wide, not process-only. Earlier attempts the same evening were blocked on (1) the first-run theme picker when `CLAUDE_CONFIG_DIR` was set, and (2) the folder-trust prompt for the runner checkout `/home/claude-bot/.local/share/factory/qa-claude-work/checkouts/maxharris1__factory/main`; both were completed once by Max before this passing run, and fast-fail trust-prompt detection on packed PTY text landed in #2048 (#2049).

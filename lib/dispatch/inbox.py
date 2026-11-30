@@ -3,14 +3,15 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import Protocol, runtime_checkable
 
 from lib.dispatch.errors_text import poll_error_text
-from lib.dispatch.types import IssueComments
+from lib.dispatch.types import IssueComments, ReviewActions, TrackedTicket
 from lib.orch_yml import DriverInbox, Project
 from lib.orchestrator_pull import enqueue_pull_wake
 from lib.pr_title import SOURCES_TABLE
-from lib.queue import Job
+from lib.queue import Job, SQLiteJobQueue
 from lib.schema import AUT0_REPO
 
 DRAIN_LIMIT = 10
@@ -23,15 +24,40 @@ def inbox_marker(job_id: str) -> str:
     return f"<!-- orch:inbox job={job_id} -->"
 
 
-class InboxMixin:
-    wake_routes: Mapping[str, Project]
+@runtime_checkable
+class InboxPort(Protocol):
+    @property
+    def wake_routes(self) -> Mapping[str, Project]: ...
 
-    def _wake_route(self, job: Job) -> Project | None:
-        return self.wake_routes.get(job.request.repo.lower())
+    @property
+    def review_actions(self) -> ReviewActions | Mapping[str, ReviewActions]: ...
 
-    def _queue_inbox_post(self, job: Job, inbox: DriverInbox) -> None:
-        body = self._inbox_body(job, inbox)
-        with self._connect() as connection:
+    @property
+    def _polled(self) -> Mapping[tuple[str, str], TrackedTicket]: ...
+
+    def record_poll_exception(
+        self, repo: str, ticket_id: str, exc: BaseException, *, prefix: str = ""
+    ) -> None: ...
+
+
+class InboxCoordinator:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        port: InboxPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.port = port
+
+    def wake_route(self, job: Job) -> Project | None:
+        return self.port.wake_routes.get(job.request.repo.lower())
+
+    def queue_post(self, job: Job, inbox: DriverInbox) -> None:
+        body = self._body(job, inbox)
+        with self.connect() as connection:
             connection.execute(
                 """
                 INSERT OR IGNORE INTO driver_inbox (
@@ -41,11 +67,11 @@ class InboxMixin:
                 (job.id, inbox.repo, inbox.number, body, self.queue.now()),
             )
 
-    def _queue_pull_wake(
+    def queue_pull_wake(
         self, job: Job, logical_key: str, inbox: DriverInbox | None = None
     ) -> None:
-        body = self._inbox_body(job, inbox) if inbox is not None else ""
-        with self._connect() as connection:
+        body = self._body(job, inbox) if inbox is not None else ""
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             enqueue_pull_wake(
                 connection,
@@ -57,7 +83,7 @@ class InboxMixin:
             )
             connection.commit()
 
-    def _inbox_body(self, job: Job, inbox: DriverInbox) -> str:
+    def _body(self, job: Job, inbox: DriverInbox) -> str:
         request = job.request
         try:
             parsed = json.loads(request.detail or "")
@@ -76,20 +102,20 @@ class InboxMixin:
         return "\n".join(
             (
                 f"**Wake: {request.action}** on {request.repo} {request.ticket_id}",
-                f"PR: {self._inbox_pr_link(request.repo, request.ticket_id)}",
+                f"PR: {self._pr_link(request.repo, request.ticket_id)}",
                 f"Cause: {cause}",
                 f"Detail: {detail}",
                 inbox_marker(job.id),
             )
         )
 
-    def _inbox_pr_link(self, repo: str, ticket_id: str) -> str:
+    def _pr_link(self, repo: str, ticket_id: str) -> str:
         number: str | None = ticket_id if ticket_id.isdigit() else None
         if number is None:
-            ticket = self._polled.get((repo.lower(), ticket_id))
+            ticket = self.port._polled.get((repo.lower(), ticket_id))
             number = ticket.pr_number if ticket is not None else None
         if number is None:
-            with self._connect() as connection:
+            with self.connect() as connection:
                 row = connection.execute(
                     f"SELECT pr_number FROM {SOURCES_TABLE} WHERE repo = ? AND ticket_id = ?",
                     (repo.casefold(), ticket_id),
@@ -99,8 +125,8 @@ class InboxMixin:
             return "unknown"
         return f"https://github.com/{repo}/pull/{number}"
 
-    def _drain_driver_inbox(self) -> None:
-        with self._connect() as connection:
+    def drain(self) -> None:
+        with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT job_id, inbox_repo, inbox_number, body, status FROM driver_inbox
@@ -112,22 +138,22 @@ class InboxMixin:
         for row in rows:
             repo, number = row["inbox_repo"], int(row["inbox_number"])
             try:
-                poster = self._inbox_poster(repo)
+                poster = self._poster(repo)
                 if not _posted_before_a_crash(poster, row):
-                    self._mark_inbox(row["job_id"], "sending")
+                    self._mark(row["job_id"], "sending")
                     poster.post_issue_comment(repo, number, row["body"])
-                self._mark_inbox(row["job_id"], "posted")
+                self._mark(row["job_id"], "posted")
             except Exception as exc:
-                with self._connect() as connection:
+                with self.connect() as connection:
                     connection.execute(
                         "UPDATE driver_inbox SET last_error = ? WHERE job_id = ?",
                         (poll_error_text(exc), row["job_id"]),
                     )
-                self.record_poll_exception(repo, str(number), exc, prefix="driver-inbox:")
+                self.port.record_poll_exception(repo, str(number), exc, prefix="driver-inbox:")
                 return
 
-    def _mark_inbox(self, job_id: str, status: str) -> None:
-        with self._connect() as connection:
+    def _mark(self, job_id: str, status: str) -> None:
+        with self.connect() as connection:
             if status == "sending":
                 connection.execute(
                     """
@@ -146,10 +172,11 @@ class InboxMixin:
                     (self.queue.now(), job_id),
                 )
 
-    def _inbox_poster(self, repo: str) -> IssueComments:
-        if isinstance(self.review_actions, Mapping):
-            return self.review_actions[repo.lower()]
-        return self.review_actions
+    def _poster(self, repo: str) -> IssueComments:
+        actions = self.port.review_actions
+        if isinstance(actions, Mapping):
+            return actions[repo.lower()]
+        return actions
 
 
 def _posted_before_a_crash(poster: IssueComments, row: sqlite3.Row) -> bool:

@@ -215,11 +215,6 @@ def test_programming_error_in_comment_dispatch_is_not_swallowed(tmp_path: Path) 
     assert handled == []
 
 
-# ---------------------------------------------------------------------------
-# 3. _redrive_handoffs respects qa.gate: block
-# ---------------------------------------------------------------------------
-
-
 def test_redrive_handoff_respects_blocking_qa_gate(tmp_path: Path) -> None:
     run = Harness(tmp_path, replace(qa_config(), gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)

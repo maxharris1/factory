@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+if TYPE_CHECKING:
+    from lib.machines_yml import MachinesConfig
 
 AgentStatus = Literal["running", "ended"]
 
@@ -69,10 +72,15 @@ class Runner(Protocol):
 
 
 _REGISTRY: dict[str, Callable[[], Runner]] = {}
+_FOR_HOST: dict[str, Callable[[MachinesConfig], Runner]] = {}
 
 
-def register(name: str, factory: Callable[[], Runner]) -> None:
+def register(
+    name: str, factory: Callable[[], Runner], *, for_host: Callable[[MachinesConfig], Runner] | None = None
+) -> None:
     _REGISTRY[name] = factory
+    if for_host is not None:
+        _FOR_HOST[name] = for_host
 
 
 def registered() -> tuple[str, ...]:
@@ -84,6 +92,12 @@ def create(name: str) -> Runner:
         return _REGISTRY[name]()
     except KeyError:
         raise KeyError(f"no QA runner named {name!r}") from None
+
+
+def create_for_host(name: str, machines: MachinesConfig | None) -> Runner:
+    if machines is None or name not in _FOR_HOST:
+        return create(name)
+    return _FOR_HOST[name](machines)
 
 
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: E402, F401

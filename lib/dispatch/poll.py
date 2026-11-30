@@ -78,7 +78,7 @@ class PollMixin:
         self._ci_log_failures = set()
         self._ci_step_failures = set()
         self._base_checks = {}
-        self._moved_heads = {}
+        self.holds.clear_moved_heads()
         self._read_started = None
         self._merged_repos = set()
         self.merged_this_poll = set()
@@ -91,8 +91,8 @@ class PollMixin:
         tracked: tuple[TrackedTicket, ...] = ()
         read_from = self.queue.now()
         with self._phase("linear-states"):
-            self._read_linear_states(source)
-            self._apply_linear_moves()
+            self.linear_states.read(source)
+            self.linear_states.apply_moves()
         with self._phase("feed"):
             self._feed(source)
         with self._phase("github-candidates"):
@@ -156,7 +156,7 @@ class PollMixin:
                 except Exception as exc:
                     self._record_poll_error(ticket, exc)
         with self._phase("linear-moves"):
-            self._apply_linear_moves(only=self._polled)
+            self.linear_states.apply_moves(only=self._polled)
         with self._phase("merge-queue"):
             self._advance_merge_queues()
         with self._phase("verify-handoffs"):
@@ -191,7 +191,7 @@ class PollMixin:
             reads = self._record_factory_reads(source)
         with self._phase("ci-pool"):
             self._read_ci_pool(reads)
-        self._export_eval_log()
+        self.eval_log.export()
         self._prune_poll_errors()
         if not self._send_attention(None):
             self.lock_ledger.missed("attention")

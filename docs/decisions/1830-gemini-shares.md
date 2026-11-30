@@ -74,3 +74,5 @@ A guard skips the draw. The role keeps its list order, and the first guard that 
 A share of 0 stops the draw, not Gemini. Gemini stays a fallback in the `build` and `review` lists, so it still runs a job when every candidate above it is refused, unavailable or same-family: a build when `claude` and `codex` are refused, or a review of a Claude-built ticket when `codex` is refused. To keep Gemini off every job, add `gemini` to `orch.yml` `refused_harnesses`.
 
 A ticket already routed keeps its stored route either way.
+
+#1833 made these shares editable from the dashboard. A saved override replaces them until Reset to defaults, as [the routing shares editor decision](1833-routing-shares-editor.md) records.

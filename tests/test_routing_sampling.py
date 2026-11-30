@@ -504,7 +504,8 @@ def _read_usage(queue: SQLiteJobQueue, harness: str, account: str, used: float) 
         for window in usage_readings.WINDOWS:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, harness, f"{harness}-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60),
+                (account, "box", window, harness, f"{harness}-bot", used, int(NOW) + 3600, NOW - 60, "probe", 0, NOW - 60,
+                 None, None),
             )
 
 
@@ -1080,6 +1081,124 @@ def test_a_save_routes_the_next_new_ticket_and_a_reset_restores_the_defaults(
         assert {"seed", "draw", "share", "skipped_reason"} <= drawn.keys()
         assert drawn["seed"] == f"owner/repo#43:{role}"
     assert _build_routing(queue, "42") == saved
+
+
+def _central_without(role: str, harness: str):
+    config = central_routing()
+    roles = {
+        slot: tuple(c for c in pool if c.harness != harness) if slot.split(":")[0] == role else pool
+        for slot, pool in config.roles.items()
+    }
+    return replace(config, roles=roles)
+
+
+_GEMINI_REVIEWS = _override(claude={"build": 100}, codex={"review": 0}, gemini={"review": 100})
+
+
+def test_a_reviewer_dropped_from_routing_yml_keeps_its_range_and_the_ticket_takes_the_list_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _GEMINI_REVIEWS)
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("review", "gemini"))
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    review = routing["sample"]["review"]
+    assert (review["harness"], review["share"], review["chance"], review["picked"]) == ("gemini", 1.0, 1.0, True)
+    assert review["model"] is None
+    assert routing["reviewer"] == "codex"
+
+
+def test_a_builder_dropped_from_routing_yml_leaves_the_build_draw_and_the_others_rescale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(codex={"build": 50}, gemini={"build": 50}, claude={"review": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["share"], build["chance"], build["picked"]) == ("codex", 0.5, 1.0, True)
+    assert routing["builder"] == "codex"
+
+
+def test_a_builder_drift_leaving_only_zero_shares_draws_nobody_and_takes_the_list_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(codex={"build": 0}, gemini={"build": 100}, claude={"review": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["share"], build["chance"], build["picked"]) == ("codex", 0.0, 0.0, False)
+    assert build["skipped_reason"] is None
+    assert routing["builder"] == "codex"
+
+
+def test_a_builder_drift_leaving_only_zero_shares_records_the_last_entrys_guard_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    reviews = {"build": 0, "review": 50}
+    _change(tmp_path, "save", None, _override(claude=reviews, codex=reviews, gemini={"build": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+    _HARD_SKIPS["usage-held"](dispatcher, queue, "codex")
+
+    routing = _new_ticket(dispatcher, queue, "43")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["share"], build["chance"], build["picked"]) == ("codex", 0.0, 0.0, False)
+    assert build["skipped_reason"] == "usage-held"
+    assert routing["builder"] == "claude"
+
+
+def test_a_builder_drift_leaving_no_build_entry_on_queues_the_ticket_stuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(gemini={"build": 100}, claude={"review": 100}))
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("build", "gemini"))
+
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    with queue.connect() as connection:
+        jobs = connection.execute("SELECT action, recipient, detail FROM jobs").fetchall()
+    assert [(job["action"], job["recipient"]) for job in jobs] == [("stuck", "grok")]
+    assert "no eligible candidate for role 'build' (toggled off:" in json.loads(jobs[0]["detail"])["detail"]
+
+
+def test_a_guard_skipped_build_draw_leaves_every_review_chance_uncorrected(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    minor = {"build": 10, "review": 10}
+    _change(tmp_path, "save", None, _override(claude={"build": 80, "review": 80}, codex=minor, gemini=minor))
+    _HARD_SKIPS["usage-held"](dispatcher, queue, "claude")
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    build = routing["sample"]["build"]
+    assert (build["harness"], build["skipped_reason"]) == ("claude", "usage-held")
+    assert routing["builder"] == "codex"
+    review = routing["sample"]["review"]
+    assert (review["harness"], review["share"], review["chance"]) == ("claude", 0.8, 0.8)
+
+
+def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    version = _change(tmp_path, "save", None, _GEMINI_REVIEWS)
+    monkeypatch.setattr(helpers, "central_routing", lambda: _central_without("review", "gemini"))
+    assert _change(tmp_path, "reset", version) is None
+
+    routing = _new_ticket(dispatcher, queue, "42")
+
+    for role in ("build", "review"):
+        drawn = routing["sample"][role]
+        assert (drawn["shares_version"], drawn["off"], drawn["share"]) == ("defaults", [], 0.25)
 
 
 def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(

@@ -284,9 +284,9 @@ def test_report_mode_never_reads_the_qa_status(tmp_path: Path, monkeypatch: pyte
     run = Harness(tmp_path, qa_config())
 
     def refuse(*_args: object) -> None:
-        raise AssertionError("_qa_status read under gate: report")
+        raise AssertionError("qa.status read under gate: report")
 
-    monkeypatch.setattr(run.dispatcher, "_qa_status", refuse)
+    monkeypatch.setattr(run.dispatcher.qa, "status", refuse)
     _approved(run, qa_result="FAIL")
     run.poll(12)
 

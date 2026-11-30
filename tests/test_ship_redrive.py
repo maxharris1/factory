@@ -280,7 +280,7 @@ def test_re_drive_writes_nothing_unless_head_ci_and_policy_still_hold(
     dispatcher.process(approve_snapshot())
     calls = len(gh.calls)
 
-    dispatcher._redrive_handoffs(snapshot)
+    dispatcher.ship.redrive_handoffs(snapshot)
 
     assert len(gh.calls) == calls
     assert (intent(queue)["status"], intent(queue)["redrive"]) == ("failed", redrive)

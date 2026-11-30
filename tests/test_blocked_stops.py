@@ -415,7 +415,9 @@ def test_blocked_at_the_wrong_round_or_head_is_stale(
 
 def _blocked_review(tmp_path: Path):
     dispatcher, queue, actions = _reviewing(tmp_path)
-    dispatcher.approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    dispatcher.approvals = approvals
+    dispatcher.holds.approvals = approvals
     snapshot = _verdict_ticket("blocked-1", "BLOCKED")
     review = _claim(queue, "codex")
     queue.finish(review.id, owner="codex", handoff_comment_id="blocked-1")
