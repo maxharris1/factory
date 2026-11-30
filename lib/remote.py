@@ -1325,8 +1325,14 @@ _FLOCK_ON_START_OR_LOGIN_PATH = (
 # `.git` this run made is removed first, with the head's files a failed
 # borrowed checkout wrote, and only when none of them existed before it.
 # A `.git` a rerun finds is never removed: it is reused or fetched into, and
-# when its borrowed objects no longer verify it drops the alternates and
-# refetches them all from origin (`fetch --refetch`, git 2.36).
+# when its borrowed objects no longer verify it refetches them from origin:
+# the branches, then its HEAD and the job's head by sha, since a pull head may
+# be on no branch. They land in a scratch bare repo, `.git/orch-refetch`,
+# because git can neither fetch past a HEAD it cannot read nor index a pack
+# that repeats an object its alternate holds corrupt. Their packs move into
+# `.git`, the alternates file moves aside to `.git/orch-alternates`, and the
+# objects are verified. Any failure puts the alternates back, so a later run,
+# seeing either file, repairs again.
 _CHECKOUT = (
     'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; '
     f"fail() {{ printf '{_CHECKOUT_MARK} %s\\n' \"$*\" >&2; exit 3; }}; "
@@ -1345,11 +1351,17 @@ _CHECKOUT = (
     '|| printf \'%s\\n\' "$p" >> .git/info/exclude || return 1; done; }; '
     'whole() { e=$(LC_ALL=C git rev-list --objects --verify-objects "$@" 2>&1 >/dev/null) '
     '&& case $e in *error:*) return 1;; esac; }; '
-    'unborrow() { [ -e .git/objects/info/alternates ] || return 0; '
-    'rm -f .git/objects/info/alternates && git fetch -q --refetch --prune origin; }; '
+    'repair() { a=.git/objects/info/alternates; s=.git/orch-alternates; r=.git/orch-refetch; '
+    '[ ! -e "$s" ] || mv -f -- "$s" "$a" || return 1; [ -e "$a" ] || return 0; '
+    'rm -rf -- "$r" && git init -q --bare "$r" >/dev/null '
+    "&& git --git-dir=\"$r\" -c fetch.unpackLimit=1 fetch -q \"$u\" '+refs/heads/*:refs/heads/*' "
+    '&& for x do git --git-dir="$r" -c fetch.unpackLimit=1 fetch -q "$u" "$x" 2>/dev/null || :; done '
+    '&& mv -f -- "$r"/objects/pack/* .git/objects/pack/ && mv -f -- "$a" "$s" '
+    '&& git fetch -q --prune origin && whole --all && rm -f -- "$s" && rm -rf -- "$r" && return 0; '
+    'rm -rf -- "$r"; [ ! -e "$s" ] || mv -f -- "$s" "$a"; return 1; }; '
     "if [ -d .git ] && t=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null); then "
-    'if [ -e .git/objects/info/alternates ] && ! whole HEAD --all; then '
-    'unborrow && whole HEAD --all || fail "cannot read $t without the mirror"; fi; '
+    'if [ -e .git/orch-alternates ] || { [ -e .git/objects/info/alternates ] && ! whole --all; }; then '
+    'repair "$t" ${h:+"$h"} || fail "cannot read $t without the mirror"; fi; '
     'exclude || fail "cannot write .git/info/exclude"; '
     f"printf '{_CHECKOUT_MARK} ok %s reused\\n' \"$t\"; exit 0; fi; "
     'keep() { git --git-dir="$1" config gc.auto 0 && git --git-dir="$1" config gc.pruneExpire never '
@@ -1366,7 +1378,7 @@ _CHECKOUT = (
     "printf '%s/objects\\n' \"$1\" > .git/objects/info/alternates || return 1; fi; "
     "git remote remove origin >/dev/null 2>&1; "
     'why="git remote add failed"; git remote add origin "$u" || return 1; '
-    'if [ -z "$1" ]; then why="cannot drop the borrowed objects"; unborrow || return 1; fi; '
+    'if [ -z "$1" ]; then why="cannot drop the borrowed objects"; repair ${h:+"$h"} || return 1; fi; '
     'why="git fetch failed"; git fetch -q --prune origin || return 1; '
     'if [ -n "$h" ]; then why="cannot fetch $h"; '
     'if ! git cat-file -e "$h^{commit}" 2>/dev/null; then '

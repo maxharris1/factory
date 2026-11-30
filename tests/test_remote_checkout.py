@@ -680,17 +680,19 @@ class Mirrored:
         git("commit", "-q", "-m", name, cwd=self.origin)
         return git("rev-parse", "HEAD", cwd=self.origin)
 
-    def script(self, job_id: str, *, wait: int = 30) -> str:
+    def script(self, job_id: str, *, wait: int = 30, head: str | None = None) -> str:
         target = remote.RemoteTarget("pc", "a", "codex-bot", str(self.root), job_id)
         return remote.checkout_script(
-            target, url=f"file://{self.origin}", head=None, base_branch="main", branch=None,
+            target, url=f"file://{self.origin}", head=head, base_branch="main", branch=None,
             brief=False, repo="owner/repo", mirror_wait=wait,
         )
 
-    def start(self, job_id: str, *, path: str | None = None, wait: int = 30) -> subprocess.Popen:
+    def start(
+        self, job_id: str, *, path: str | None = None, wait: int = 30, head: str | None = None,
+    ) -> subprocess.Popen:
         env = {**os.environ, **GIT_ENV, "HOME": str(self.tmp), "PATH": path or self.path}
         return subprocess.Popen(
-            ["sh", "-c", self.script(job_id, wait=wait)], env=env, text=True,
+            ["sh", "-c", self.script(job_id, wait=wait, head=head)], env=env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
@@ -899,6 +901,53 @@ def test_a_rerun_whose_mirror_turned_unreadable_keeps_its_git_and_stops_borrowin
     assert (m.job("job1") / ".git" / "marker").read_text(encoding="utf-8") == "kept\n"
     assert_whole_plain_checkout(m, "job1", head)
     assert git("status", "--porcelain", "--untracked-files=all", cwd=m.job("job1")) == ""
+
+
+def test_a_rerun_that_cannot_reach_origin_keeps_borrowing_until_a_later_rerun_repairs_it(
+    tmp_path: Path,
+) -> None:
+    m = Mirrored(tmp_path)
+    m.checkout("job1")
+    (m.job("job1") / "mine").write_text("local\n", encoding="utf-8")
+    git("add", "mine", cwd=m.job("job1"))
+    git("commit", "-q", "-m", "mine", cwd=m.job("job1"))
+    local = git("rev-parse", "HEAD", cwd=m.job("job1"))
+    m.damage("origin/main:README", "garbage")
+    away = tmp_path / "origin-away"
+    m.origin.rename(away)
+
+    proc = m.start("job1")
+    out, err = proc.communicate(timeout=60)
+
+    assert proc.returncode == 3, out
+    assert f"orch-checkout: cannot read {local} without the mirror" in err
+    assert m.alternates("job1") == f"{m.mirror}/objects\n"
+    away.rename(m.origin)
+
+    assert m.checkout("job1") == f"orch-checkout: ok {local} reused"
+
+    assert_whole_plain_checkout(m, "job1", local)
+    assert (m.job("job1") / "README").read_text(encoding="utf-8") == "one\n"
+    assert not (m.job("job1") / ".git" / "orch-alternates").exists()
+    assert not (m.job("job1") / ".git" / "orch-refetch").exists()
+
+
+def test_a_rerun_refetches_its_head_when_only_a_pull_ref_still_holds_it(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    git("checkout", "-q", "-b", "feature", cwd=m.origin)
+    feature = m.commit("feature-file", "feature\n")
+    git("update-ref", "refs/pull/1/head", feature, cwd=m.origin)
+    git("checkout", "-q", "main", cwd=m.origin)
+    assert m.checkout("job1", head=feature) == f"orch-checkout: ok {feature} new mirror"
+    git("branch", "-D", "feature", cwd=m.origin)
+    m.checkout("job2")
+    assert "refs/remotes/origin/feature" not in git("for-each-ref", cwd=m.mirror)
+    m.damage(f"{feature}:feature-file", "garbage")
+
+    assert m.checkout("job1", head=feature) == f"orch-checkout: ok {feature} reused"
+
+    assert_whole_plain_checkout(m, "job1", feature)
+    assert (m.job("job1") / "feature-file").read_text(encoding="utf-8") == "feature\n"
 
 
 def test_a_partial_git_left_borrowing_an_unreadable_mirror_stops_borrowing(tmp_path: Path) -> None:
