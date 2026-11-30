@@ -110,13 +110,15 @@ SYNC_GRACE_SECONDS lagging or deploying; the box needs attention whenever its
 HEAD is not origin/main, since it has no `since` to wait on. Devices out of
 sync never change `orch health`'s exit status.
 
-Storage (#395): `orch health` alone (not `orch status` or the dashboard)
-measures disk and inode use where it runs: on the box with statvfs, for
-each filesystem holding the checkout, the database or /tmp; on each probed
-remote device with one `df` over SSH of its workdir_root. Inode use at
-INODE_ALERT_PERCENT (85) or more needs attention and makes `orch health`
-exit 3; a device that cannot be measured says so and leaves the exit status
-to its device probe.
+Storage (#395, #2275): `orch health` alone (not `orch status` or the
+dashboard) measures disk use, free bytes and inode use where it runs: on the
+box with statvfs, for each filesystem holding the checkout, the database or
+/tmp; on each probed remote device with one `df` over SSH of its
+workdir_root. It also reads the size of the WSL disk image at VHDX_PATH and
+the free bytes on the Windows volume holding it, through that volume's WSL
+mount. Inode use at INODE_ALERT_PERCENT (85) or more needs attention and
+makes `orch health` exit 3; a device or image that cannot be measured shows
+`unknown` and leaves the exit status alone.
 """
 
 from __future__ import annotations
@@ -139,7 +141,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, NamedTuple, TextIO
 
 from lib import device_sync, job_times
@@ -1247,6 +1249,7 @@ class HealthReport:
     devices: tuple[DeviceSync, ...] = ()
     storage: tuple[Storage, ...] = ()
     attention: tuple[Attention, ...] = ()
+    vhdx: Vhdx | None = None
 
     @property
     def down(self) -> tuple[Component, ...]:
@@ -1572,6 +1575,7 @@ class Storage:
     path: str
     disk: int | None
     inodes: int | None
+    free: int | None = None
     error: str | None = None
 
     @property
@@ -1602,11 +1606,12 @@ def box_storage(device: str, paths: Iterable[Path],
             seen.add(mount)
             st = statvfs(mount)
         except OSError as exc:
-            found.append(Storage(device, str(path), None, None, type(exc).__name__))
+            found.append(Storage(device, str(path), None, None, error=type(exc).__name__))
             continue
         found.append(Storage(device, str(mount),
                              _df_percent(st.f_blocks - st.f_bfree, st.f_bavail),
-                             _df_percent(st.f_files - st.f_ffree, st.f_ffree)))
+                             _df_percent(st.f_files - st.f_ffree, st.f_ffree),
+                             st.f_bavail * st.f_frsize))
     return found
 
 
@@ -1615,9 +1620,16 @@ def df_script(directory: str) -> str:
     return f"exec env -u DF_BLOCK_SIZE -u BLOCK_SIZE -u BLOCKSIZE LC_ALL=C sh -c {shlex.quote(f'df -Pk {path} && df -i {path}')}"
 
 
-def parse_df(text: str) -> tuple[int | None, int | None]:
+class DfReading(NamedTuple):
+    disk: int | None
+    inodes: int | None
+    free: int | None
+
+
+def parse_df(text: str) -> DfReading:
     """The filesystem and mount names may both hold spaces."""
     columns: dict[str, str] = {}
+    free_bytes = None
     for table in re.split(r"^(?=Filesystem)", text, flags=re.MULTILINE):
         lines = table.split("\n", 1)
         if len(lines) < 2:
@@ -1630,8 +1642,15 @@ def parse_df(text: str) -> tuple[int | None, int | None]:
                        " ".join(lines[1].split()))
         if row is None:
             continue
-        for name, found in zip(names, row.group(1).split()):
+        table_columns = dict(zip(names, row.group(1).split()))
+        for name, found in table_columns.items():
             columns.setdefault(name, found)
+        # BSD's `df -i` table reports `available` in 512-byte blocks; only `df -Pk`'s counts are KiB.
+        if "1024-blocks" in table_columns and free_bytes is None:
+            try:
+                free_bytes = max(0, int(table_columns.get("available", table_columns.get("avail", "")))) * 1024
+            except ValueError:
+                pass
 
     def pair(used: str, free: tuple[str, ...]) -> int | None:
         spare = next((columns[f] for f in free if f in columns), None)
@@ -1642,17 +1661,17 @@ def parse_df(text: str) -> tuple[int | None, int | None]:
         except ValueError:
             return None
 
-    return pair("used", ("available", "avail")), pair("iused", ("ifree",))
+    return DfReading(pair("used", ("available", "avail")), pair("iused", ("ifree",)), free_bytes)
 
 
 def remote_storage(transport: ByteTransport, item: ProbeTarget,
                    timeout: float = STORAGE_TIMEOUT) -> Storage:
     path = item.target.workdir_root
     result = transport.exchange(ssh_argv(item.target, df_script(path)), timeout=timeout)
-    disk, inodes = parse_df(result.stdout.decode("utf-8", "replace"))
+    disk, inodes, free = parse_df(result.stdout.decode("utf-8", "replace"))
     if result.code != 0 or (disk is None and inodes is None):
-        return Storage(item.device, path, disk, inodes, f"df exited {result.code}")
-    return Storage(item.device, path, disk, inodes)
+        return Storage(item.device, path, disk, inodes, free, f"df exited {result.code}")
+    return Storage(item.device, path, disk, inodes, free)
 
 
 def measure_storage(machines: MachinesConfig | None, db: Path,
@@ -1663,6 +1682,33 @@ def measure_storage(machines: MachinesConfig | None, db: Path,
         return tuple(box)
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         return (*box, *pool.map(lambda item: remote_storage(transport, item), targets))
+
+
+VHDX_PATH = r"B:\WSL\Ubuntu-24.04\ext4.vhdx"
+
+
+@dataclass(frozen=True)
+class Vhdx:
+    path: str
+    size: int | None
+    volume_free: int | None
+    error: str | None = None
+
+
+def read_vhdx(path: str = VHDX_PATH, mounts: Path = Path("/mnt"),
+              stat: Callable[[Path], os.stat_result] = os.stat,
+              statvfs: Callable[[Path], os.statvfs_result] = os.statvfs) -> Vhdx:
+    windows = PureWindowsPath(path)
+    local = mounts.joinpath(windows.drive[0].lower(), *windows.parts[1:])
+    try:
+        size = stat(local).st_size
+    except OSError as exc:
+        return Vhdx(path, None, None, type(exc).__name__)
+    try:
+        st = statvfs(local)
+    except OSError as exc:
+        return Vhdx(path, size, None, type(exc).__name__)
+    return Vhdx(path, size, st.f_bavail * st.f_frsize)
 
 
 # --- text ------------------------------------------------------------------------------------
@@ -1704,6 +1750,8 @@ def render_lines(report: HealthReport, now: float) -> list[str]:
     """The Health section of `orch status` and `orch health`."""
     devices = [_device_line(d) for d in report.devices if d.state != device_sync.SYNCED]
     storage = [_storage_line(s) for s in report.storage]
+    if report.vhdx is not None:
+        storage.append(_vhdx_line(report.vhdx))
     if report.error is not None:
         return ["Health", f"  unknown: {report.error}", *storage, *devices]
     if not report.known:
@@ -1743,10 +1791,31 @@ def _storage_line(s: Storage) -> str:
     def shown(value: int | None) -> str:
         return "unknown" if value is None else f"{value}%"
 
-    line = f"  storage {s.device} {s.path}: disk {shown(s.disk)}, inodes {shown(s.inodes)}"
+    free = f" ({_bytes(s.free)} free)" if s.free is not None else ""
+    line = f"  storage {s.device} {s.path}: disk {shown(s.disk)}{free}, inodes {shown(s.inodes)}"
     if s.alert:
         line += f" (inode alert: at or over {INODE_ALERT_PERCENT}%)"
     return line + (f" ({s.error})" if s.error else "")
+
+
+def _vhdx_line(v: Vhdx) -> str:
+    def shown(value: int | None) -> str:
+        return "unknown" if value is None else _bytes(value)
+
+    drive = PureWindowsPath(v.path).drive
+    line = f"  vhdx {v.path}: size {shown(v.size)}, {drive} free {shown(v.volume_free)}"
+    return line + (f" ({v.error})" if v.error else "")
+
+
+def _bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    value = float(n)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024
+        if value < 1024:
+            break
+    return f"{value:.1f} {unit}"
 
 
 def _device_line(d: DeviceSync) -> str:
@@ -1807,9 +1876,12 @@ def report_json(report: HealthReport, now: float) -> dict:
         "attention": len(report.attention),
         "storage": [
             {"device": s.device, "path": s.path, "disk_percent": s.disk,
-             "inode_percent": s.inodes, "alert": s.alert, "error": s.error}
+             "inode_percent": s.inodes, "free_bytes": s.free, "alert": s.alert, "error": s.error}
             for s in report.storage
         ],
+        "vhdx": None if report.vhdx is None else {
+            "path": report.vhdx.path, "size_bytes": report.vhdx.size,
+            "volume_free_bytes": report.vhdx.volume_free, "error": report.vhdx.error},
         "storage_alerts": len(report.storage_alerts),
         "down": len(report.down),
         "stale_code": len(report.stale_code),
@@ -1922,7 +1994,7 @@ def _report(argv: list[str], out: TextIO, clock: Callable[[], float],
         from lib.remote import SshTransport
 
         transport = SshTransport()
-    report = replace(report, storage=measure_storage(machines, db, transport))
+    report = replace(report, storage=measure_storage(machines, db, transport), vhdx=read_vhdx())
     if args.json:
         data = report_json(report, now)
         data["needs_attention"] += _bad_time_items(bad)

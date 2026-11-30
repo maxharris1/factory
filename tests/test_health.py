@@ -760,22 +760,22 @@ Filesystem      Inodes IUsed IFree IUse% Mounted on
 
 
 @pytest.mark.parametrize("text, expected", [
-    (GNU_DF, (48, 85)),
-    (GNU_DF_OVERFULL, (102, 90)),
-    (GNU_DF_WRAPPED, (90, 50)),
-    (BSD_DF, (42, 10)),
-    (BSD_DF_OVERFULL, (102, 90)),
-    (BSD_DF_SPACED_MOUNT, (30, 90)),
-    (GNU_DF_SPACED_NAMES, (30, 86)),
-    ("df: /nowhere: No such file or directory\n", (None, None)),
+    (GNU_DF, (48, 85, 70381688 * 1024)),
+    (GNU_DF_OVERFULL, (102, 90, 0)),
+    (GNU_DF_WRAPPED, (90, 50, 100 * 1024)),
+    (BSD_DF, (42, 10, 571350180 * 1024)),
+    (BSD_DF_OVERFULL, (102, 90, 0)),
+    (BSD_DF_SPACED_MOUNT, (30, 90, 700 * 1024)),
+    (GNU_DF_SPACED_NAMES, (30, 86, 700 * 1024)),
+    ("df: /nowhere: No such file or directory\n", (None, None, None)),
 ])
-def test_parse_df_reads_disk_and_inode_use_from_gnu_and_bsd_df(text: str, expected) -> None:
+def test_parse_df_reads_disk_inode_use_and_free_bytes_from_gnu_and_bsd_df(text: str, expected) -> None:
     assert health.parse_df(text) == expected
 
 
 def statvfs(*, inodes_used: int, files: int = 1000, used_blocks: int = 300) -> SimpleNamespace:
     return SimpleNamespace(f_blocks=1000, f_bfree=1000 - used_blocks, f_bavail=1000 - used_blocks,
-                           f_files=files, f_ffree=files - inodes_used)
+                           f_frsize=4096, f_files=files, f_ffree=files - inodes_used)
 
 
 @pytest.mark.parametrize("used, percent, alert", [(840, 84, False), (841, 85, True), (850, 85, True),
@@ -785,6 +785,7 @@ def test_box_storage_alerts_at_85_percent_inode_use(tmp_path: Path, used: int, p
     [entry] = health.box_storage("box", [tmp_path, tmp_path / ".."],
                                  statvfs=lambda path: statvfs(inodes_used=used))
     assert (entry.device, entry.disk, entry.inodes, entry.alert) == ("box", 30, percent, alert)
+    assert entry.free == 700 * 4096
     assert Path(entry.path) == health._mount(tmp_path)
 
 
@@ -807,7 +808,7 @@ def test_remote_storage_runs_df_over_ssh_in_the_devices_workdir(tmp_path: Path) 
     transport = DfTransport({"pc-wsl-codex-bot": Exchanged(0, GNU_DF.encode(), "")})
     [target] = health.probe_targets(machines_config(tmp_path))
     entry = health.remote_storage(transport, target)
-    assert entry == health.Storage("pc", "/home/codex-bot/factory-work", 48, 85)
+    assert entry == health.Storage("pc", "/home/codex-bot/factory-work", 48, 85, 70381688 * 1024)
     assert entry.alert
     argv = transport.calls[0]
     assert argv[0] == "ssh" and "BatchMode=yes" in argv
@@ -826,12 +827,16 @@ def test_an_unreachable_device_reports_unknown_storage_without_an_alert(tmp_path
     [target] = health.probe_targets(machines_config(tmp_path))
     entry = health.remote_storage(transport, target)
     assert (entry.disk, entry.inodes, entry.alert, entry.error) == (None, None, False, "df exited 255")
+    assert entry.free is None
+    assert health._storage_line(entry) == (
+        "  storage pc /home/codex-bot/factory-work: disk unknown, inodes unknown (df exited 255)")
 
 
 def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path: Path,
                                                                        monkeypatch) -> None:
     monkeypatch.setattr(health, "box_storage", functools.partial(
         health.box_storage, statvfs=lambda path: statvfs(inodes_used=120)))
+    monkeypatch.setattr(health, "read_vhdx", functools.partial(health.read_vhdx, mounts=tmp_path / "mnt"))
     db, _ = make_db(tmp_path)
     now = time.time()
     for component, device in (("poller", "box"), ("device-probe", "pc")):
@@ -848,8 +853,9 @@ def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path:
     assert health.main(args, stdout=out, transport=transport) == 0
     text = out.getvalue()
     box_mount = health._mount(health.ROOT)
-    assert f"\n  storage box {box_mount}: disk 30%, inodes 12%\n" in text
-    assert "\n  storage pc /home/codex-bot/factory-work: disk 48%, inodes 49%" in text
+    assert f"\n  storage box {box_mount}: disk 30% (2.7 MiB free), inodes 12%\n" in text
+    assert "\n  storage pc /home/codex-bot/factory-work: disk 48% (67.1 GiB free), inodes 49%" in text
+    assert "\n  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size unknown, B: free unknown (FileNotFoundError)" in text
     assert "inode alert" not in text
 
     transport.outputs["pc-wsl-codex-bot"] = Exchanged(0, GNU_DF.encode(), "")
@@ -857,7 +863,7 @@ def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path:
     assert health.main(args, stdout=out, transport=transport) == 3
     text = out.getvalue()
     assert ", 1 inode alert)" in text.splitlines()[0]
-    assert ("  storage pc /home/codex-bot/factory-work: disk 48%, inodes 85% "
+    assert ("  storage pc /home/codex-bot/factory-work: disk 48% (67.1 GiB free), inodes 85% "
             "(inode alert: at or over 85%)") in text
 
     out = io.StringIO()
@@ -866,8 +872,12 @@ def test_orch_health_reports_box_and_device_inode_use_and_alerts_at_85(tmp_path:
     assert data["storage_alerts"] == 1
     assert data["thresholds"]["inode_alert_percent"] == 85
     assert {"device": "pc", "path": "/home/codex-bot/factory-work", "disk_percent": 48,
-            "inode_percent": 85, "alert": True, "error": None} in data["storage"]
+            "inode_percent": 85, "free_bytes": 70381688 * 1024, "alert": True,
+            "error": None} in data["storage"]
     assert data["storage"][0]["device"] == "box" and data["storage"][0]["alert"] is False
+    assert data["storage"][0]["free_bytes"] == 700 * 4096
+    assert data["vhdx"] == {"path": health.VHDX_PATH, "size_bytes": None,
+                            "volume_free_bytes": None, "error": "FileNotFoundError"}
 
 
 def test_orch_health_alerts_when_the_box_reaches_85_percent_inodes(tmp_path: Path, monkeypatch) -> None:
@@ -881,7 +891,8 @@ def test_orch_health_alerts_when_the_box_reaches_85_percent_inodes(tmp_path: Pat
     code = health.main(["--db", str(db), "--machines", str(machines_file(tmp_path, ONLY_CODEX))],
                        stdout=out, transport=DfTransport({}))
     assert code == 3
-    assert f"  storage box {health._mount(health.ROOT)}: disk 30%, inodes 90% (inode alert" in out.getvalue()
+    assert (f"  storage box {health._mount(health.ROOT)}: disk 30% (2.7 MiB free), inodes 90% (inode alert"
+            in out.getvalue())
 
 
 def test_orch_health_shows_storage_alerts_before_any_heartbeat(tmp_path: Path, monkeypatch) -> None:
@@ -895,8 +906,8 @@ def test_orch_health_shows_storage_alerts_before_any_heartbeat(tmp_path: Path, m
     text = out.getvalue()
     assert code == 3
     assert "no heartbeats recorded yet" in text
-    assert f"  storage box {health._mount(health.ROOT)}: disk 30%, inodes 90% (inode alert" in text
-    assert "  storage pc /home/codex-bot/factory-work: disk 102%, inodes 90% (inode alert" in text
+    assert f"  storage box {health._mount(health.ROOT)}: disk 30% (2.7 MiB free), inodes 90% (inode alert" in text
+    assert "  storage pc /home/codex-bot/factory-work: disk 102% (0 B free), inodes 90% (inode alert" in text
 
 
 @pytest.mark.parametrize("report", [
@@ -905,8 +916,70 @@ def test_orch_health_shows_storage_alerts_before_any_heartbeat(tmp_path: Path, m
 ])
 def test_every_health_text_lists_storage(report) -> None:
     storage = (health.Storage("pc", "/work", 40, 90),)
-    lines = health.render_lines(replace(report, storage=storage), NOW)
+    vhdx = health.Vhdx(health.VHDX_PATH, 3 * 2**30, None, "PermissionError")
+    lines = health.render_lines(replace(report, storage=storage, vhdx=vhdx), NOW)
     assert "  storage pc /work: disk 40%, inodes 90% (inode alert: at or over 85%)" in lines
+    assert "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size 3.0 GiB, B: free unknown (PermissionError)" in lines
+
+
+def test_health_text_lists_the_vhdx_after_storage_when_heartbeats_are_known() -> None:
+    report = health.HealthReport(known=True, storage=(health.Storage("pc", "/work", 40, 10, 512),),
+                                 vhdx=health.Vhdx(health.VHDX_PATH, 2**40 * 6 // 5, 312 * 2**30))
+    lines = health.render_lines(report, NOW)
+    assert lines[-2:] == ["  storage pc /work: disk 40% (512 B free), inodes 10%",
+                          "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size 1.2 TiB, B: free 312.0 GiB"]
+
+
+def vhdx_file(mounts: Path, size: int) -> Path:
+    path = mounts / "b" / "WSL" / "Ubuntu-24.04" / "ext4.vhdx"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\0" * size)
+    return path
+
+
+def test_read_vhdx_measures_the_file_and_the_volume_holding_it(tmp_path: Path) -> None:
+    path = vhdx_file(tmp_path, 3000)
+    seen = []
+
+    def volume(target):
+        seen.append(Path(target))
+        return SimpleNamespace(f_bavail=700, f_frsize=4096)
+
+    vhdx = health.read_vhdx(mounts=tmp_path, statvfs=volume)
+    assert vhdx == health.Vhdx(health.VHDX_PATH, 3000, 700 * 4096)
+    assert seen == [path]
+    lines = health.render_lines(health.HealthReport(known=False, vhdx=vhdx), NOW)
+    assert "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size 2.9 KiB, B: free 2.7 MiB" in lines
+
+
+def test_a_missing_vhdx_reports_unknown_never_zero(tmp_path: Path) -> None:
+    def volume(target):
+        raise AssertionError(f"statvfs of {target} would measure the mount point, not the B: volume")
+
+    vhdx = health.read_vhdx(mounts=tmp_path, statvfs=volume)
+    assert vhdx.size is None and vhdx.volume_free is None
+    assert vhdx.error == "FileNotFoundError"
+    [line] = [x for x in health.render_lines(health.HealthReport(known=False, vhdx=vhdx), NOW)
+              if x.startswith("  vhdx")]
+    assert line == "  vhdx B:\\WSL\\Ubuntu-24.04\\ext4.vhdx: size unknown, B: free unknown (FileNotFoundError)"
+    assert "0 B" not in line
+
+
+def test_an_unreadable_vhdx_volume_keeps_the_size_and_reports_free_unknown(tmp_path: Path) -> None:
+    vhdx_file(tmp_path, 512)
+
+    def volume(target):
+        raise PermissionError(target)
+
+    vhdx = health.read_vhdx(mounts=tmp_path, statvfs=volume)
+    assert vhdx == health.Vhdx(health.VHDX_PATH, 512, None, "PermissionError")
+
+
+@pytest.mark.parametrize("n, shown", [(0, "0 B"), (512, "512 B"), (1023, "1023 B"), (1024, "1.0 KiB"),
+                                      (2867200, "2.7 MiB"), (312 * 2**30 + 2**29, "312.5 GiB"),
+                                      (2**40 * 6 // 5, "1.2 TiB")])
+def test_bytes_are_shown_in_binary_units(n: int, shown: str) -> None:
+    assert health._bytes(n) == shown
 
 
 GERMAN_DF = """\
@@ -929,7 +1002,7 @@ def test_df_reads_english_headers_whatever_the_devices_locale(tmp_path: Path) ->
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8"}
     run = subprocess.run(["sh", "-c", health.df_script("/work")], env=env, capture_output=True,
                          text=True, check=True)
-    assert health.parse_df(run.stdout) == (48, 85)
+    assert health.parse_df(run.stdout) == (48, 85, 70381688 * 1024)
 
 
 
