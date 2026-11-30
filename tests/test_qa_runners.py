@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 from lib import qa_runners
 from lib.factory_md import QA_RUNNERS, parse_factory_md
+from lib.machines_yml import Device, MachinesConfig
 from lib.qa_runners import (
     AccountPool,
     AccountState,
@@ -22,8 +24,9 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     parse_environment_map,
-    pooled_accounts,
+    pools,
 )
+from lib.qa_runners.claude_cloud import ENVIRONMENTS_ENV, WORK_ROOT_ENV
 from lib.qa_runners.fake import FakeRunner
 
 LANE = Lane("lane-1", "brief", "acme/widgets", "main", "full-stack", None)
@@ -100,8 +103,8 @@ def test_parse_environment_map_reads_account_lists_as_targets() -> None:
         "two": (AccountTarget("acct-a", "t-a"), AccountTarget("acct-b", "t-b")),
         "legacy": "t-c",
     }
-    assert pooled_accounts(parsed) == frozenset({"acct-a", "acct-b"})
-    assert pooled_accounts(parse_environment_map("legacy=t-c")) is None
+    assert pools(parsed) == {"one": frozenset({"acct-a"}), "two": frozenset({"acct-a", "acct-b"})}
+    assert pools(parse_environment_map("legacy=t-c")) == {}
 
 
 @pytest.mark.parametrize(
@@ -323,3 +326,25 @@ def test_pool_consults_a_reader_that_is_false_valued() -> None:
 def test_pool_refuses_no_accounts_or_a_repeated_account(targets: tuple[AccountTarget[str], ...]) -> None:
     with pytest.raises(LaunchFailed):
         AccountPool(targets)
+
+
+def test_create_for_host_hands_the_account_state_reader_to_the_claude_cloud_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def reader(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        seen.append(tuple(accounts))
+        return {account: AccountState(paused=True) for account in accounts}
+
+    monkeypatch.setenv(WORK_ROOT_ENV, str(tmp_path / "work"))
+    monkeypatch.setenv(
+        ENVIRONMENTS_ENV,
+        json.dumps({"qa-pool": [{"account": "acct-a", "target": "/srv/a"}, {"account": "acct-b", "target": "/srv/b"}]}),
+    )
+    here = Device(name="here", slot_max=1, harnesses={"claude": "claude-bot"}, local=True)
+    runner = qa_runners.create_for_host("claude-cloud", MachinesConfig(devices=(here,), orch_host="here"), reader)
+
+    with pytest.raises(LaunchFailed, match="signed in"):
+        runner.launch(Lane("lane-1", "brief", "acme/widgets", "main", "qa-pool", None))
+    assert seen == [("acct-a", "acct-b")]

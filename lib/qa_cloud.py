@@ -21,20 +21,24 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
-from lib import job_detail, lane_limit
+from lib import device_pool, job_detail, lane_limit, live_settings
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import FactoryConfig, QaConfig
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
+from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, collect, lane_dir, record_evidence_dir, recycle, run_dir, stored,
 )
-from lib.qa_runners import Lane, Runner, RunnerOutage, UsageLimit
+from lib.qa_runners import (
+    AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pools,
+)
+from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
 
 SliceKind = Literal["head", "regression", "base-check"]
@@ -419,6 +423,81 @@ def scenario_table(table: Sequence[tuple[str, str, str]]) -> str:
 
 
 Post = Callable[[str, int, str, str], str]
+MachinesSource = Callable[[], MachinesConfig | None]
+
+
+def latest_machines(path: Path, loaded: MachinesConfig | None) -> MachinesSource:
+    key, config = live_settings.file_key(path), loaded
+
+    def machines() -> MachinesConfig | None:
+        nonlocal key, config
+        found = live_settings.file_key(path)
+        if found != key:
+            key = found
+            try:
+                fresh, findings = load_machines_yml(path)
+            except OSError:
+                fresh, findings = None, []
+            if fresh is not None and not any(item.severity == "error" for item in findings):
+                config = fresh
+        return config
+
+    return machines
+
+
+def placement_machines(connection: sqlite3.Connection, machines: MachinesConfig | None) -> MachinesConfig | None:
+    live = live_settings.peek(connection)
+    return live.placement_config(machines) if live is not None and machines is not None else machines
+
+
+def read_account_states(
+    connection: sqlite3.Connection, machines: MachinesConfig | None, accounts: Sequence[str], now: float
+) -> dict[str, AccountState]:
+    config = placement_machines(connection, machines)
+    loads = device_pool.account_loads(connection, config, now)
+    states: dict[str, AccountState] = {}
+    for account in accounts:
+        declared = None if config is None else config.account(account)
+        if declared is None:
+            paused = config is not None
+            signed_in = (account, orch_host(config)) not in loads.signed_out
+        else:
+            paused = declared.paused
+            signed_in = account in loads.signed_in_on(config, config.orch_host, declared.harness)
+        states[account] = AccountState(
+            score=loads.score_of(account),
+            paused=paused,
+            signed_in=signed_in,
+            limited=account in loads.held,
+            running=loads.running.get(account, 0),
+            recent_placements=loads.recent_placements.get(account, 0),
+            last_placed_at=loads.last_placed_at.get(account, (0.0, 0)),
+        )
+    return states
+
+
+def db_account_reader(queue: SQLiteJobQueue, machines: MachinesSource) -> AccountStateReader:
+    def read(accounts: Sequence[str]) -> dict[str, AccountState]:
+        with queue.connect() as connection:
+            return read_account_states(connection, machines(), accounts, queue.now())
+
+    return read
+
+
+def recipient_serving(machines: MachinesSource) -> Callable[[sqlite3.Connection, str], frozenset[str] | None]:
+    def serving(connection: sqlite3.Connection, recipient: str) -> frozenset[str] | None:
+        config = placement_machines(connection, machines())
+        return None if config is None else config.serving(recipient)
+
+    return serving
+
+
+def serving_accounts_for(runners: Mapping[str, Runner]) -> dict[str, dict[str, frozenset[str]]]:
+    return {
+        name: by_environment
+        for name, runner in runners.items()
+        if isinstance(runner, ClaudeCloudRunner) and (by_environment := pools(runner.config.environments))
+    }
 
 
 @dataclass
@@ -432,6 +511,8 @@ class QaWorker:
     head: Callable[[str, int], str] | None = None
     max_cloud_lanes: int = DEFAULT_MAX_CLOUD_LANES
     shares_usage_with: Mapping[str, str] = field(default_factory=dict)
+    serving: Mapping[str, Mapping[str, frozenset[str]]] = field(default_factory=dict)
+    recipient_serving: Callable[[sqlite3.Connection, str], frozenset[str] | None] = lambda connection, recipient: None
     log: Callable[[str], None] = lambda line: None
     evidence: Mapping[str, QaStorage] = field(default_factory=dict)
     free_bytes: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free
@@ -588,7 +669,13 @@ class QaWorker:
                 ).fetchone() is not None:
                     _restart_wait(connection, job.id, now)
                     continue
-                reason = self._yields(connection, job.id, runner, now)
+            try:
+                plan = self._plan(job)
+            except Exception as exc:
+                self.log(f"qa job {job.id}: no plan: {type(exc).__name__}: {exc}")
+                continue
+            with self.queue.connect() as connection:
+                reason = self._yields(connection, job.id, runner, plan.qa, now)
                 if reason is not None:
                     _restart_wait(connection, job.id, now)
                     if _note_yield(connection, job, reason, now):
@@ -597,11 +684,6 @@ class QaWorker:
             if self._open_count(runner) >= self.max_cloud_lanes:
                 waiting[runner] += 1
                 self._restart_wait(job)
-                continue
-            try:
-                plan = self._plan(job)
-            except Exception as exc:
-                self.log(f"qa job {job.id}: no plan: {type(exc).__name__}: {exc}")
                 continue
             with self.queue.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -621,7 +703,7 @@ class QaWorker:
             return
         runner = rows[0].runner
         with self.queue.connect() as connection:
-            if self._paused(connection, runner, self.queue.now()) is not None:
+            if self._paused(connection, runner, plan.qa, self.queue.now()) is not None:
                 return
         taken = {row.slice for row in rows}
         for item in plan.slices:
@@ -671,7 +753,7 @@ class QaWorker:
         )
         runner = row.runner
         with self.queue.connect() as connection:
-            if self._yields(connection, job.id, runner, self.queue.now()) is not None:
+            if self._yields(connection, job.id, runner, plan.qa, self.queue.now()) is not None:
                 return "deferred"
             connection.execute(
                 "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (self.queue.now(), row.lane_id)
@@ -1006,23 +1088,31 @@ class QaWorker:
                     name for name in following
                     if name in self.runners
                     and self.shares_usage_with.get(name) not in spent
-                    and self._yields(connection, job.id, name, now) is None
+                    and self._yields(connection, job.id, name, plan.qa, now) is None
                 ),
                 None,
             )
 
-    def _paused(self, connection: sqlite3.Connection, runner: str, now: float) -> lane_limit.LaneLimit | None:
-        recipient = self.shares_usage_with.get(runner)
-        return None if recipient is None else lane_limit.recipient_paused(connection, recipient, now, None)
-
-    def _yields(self, connection: sqlite3.Connection, job_id: str, runner: str, now: float) -> str | None:
+    def _paused(
+        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float
+    ) -> lane_limit.LaneLimit | None:
         recipient = self.shares_usage_with.get(runner)
         if recipient is None:
             return None
-        limit = self._paused(connection, runner, now)
+        environment = next((item.environment for item in qa.runners if item.name == runner), None)
+        return lane_limit.recipient_paused(connection, recipient, now, self.serving.get(runner, {}).get(environment))
+
+    def _yields(
+        self, connection: sqlite3.Connection, job_id: str, runner: str, qa: QaConfig, now: float
+    ) -> str | None:
+        recipient = self.shares_usage_with.get(runner)
+        if recipient is None:
+            return None
+        limit = self._paused(connection, runner, qa, now)
         if limit is not None:
             return f"{recipient}: {lane_limit.label(limit)}"
-        if recipient in self._owed(connection, job_id) and claim_order(connection, recipient, now=now):
+        serving = self.recipient_serving(connection, recipient)
+        if recipient in self._owed(connection, job_id) and claim_order(connection, recipient, now=now, serving=serving):
             return f"behind queued {recipient} jobs"
         return None
 
