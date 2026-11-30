@@ -365,3 +365,47 @@ def test_a_build_takes_poll_health_from_the_logs_last_cycle_end(tmp_path: Path) 
     poll = json.loads(direct(where).read("status.json"))["poller"]["health"]
     assert poll["last_cycle_age_seconds"] == 12
     assert poll["state"] == "ok"
+
+
+@pytest.mark.parametrize("after", [49, 50, 5000])
+def test_poll_health_survives_a_busy_cycle_past_the_display_tail(tmp_path: Path, after: int) -> None:
+    where = state(tmp_path)
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.write(f"orch poll: cycle end {health.et(NOW - 12)} (1.0s): poll 1.0s\n")
+        handle.writelines(f"orch poll: queued q-{n} {'x' * 80}\n" for n in range(after))
+    poll = json.loads(direct(where).read("status.json"))["poller"]["health"]
+    assert poll["last_cycle_age_seconds"] == 12
+    assert poll["state"] == "ok"
+
+
+def test_poll_health_follows_the_log_across_builds_and_rotation(tmp_path: Path) -> None:
+    where = state(tmp_path)
+    clock = Clock()
+    source = direct(where, clock=clock)
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.write(f"orch poll: cycle end {health.et(NOW - 300)} (1.0s): poll 1.0s\n")
+        handle.writelines(f"orch poll: queued q-{n}\n" for n in range(60))
+    assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] == 300
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.writelines(f"orch poll: queued r-{n}\n" for n in range(60))
+        handle.write(f"orch poll: cycle end {health.et(NOW - 20)} (1.0s): poll 1.0s\n")
+        handle.write("orch poll: queued r-partial")
+    clock.now += TTL_SECONDS
+    assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] == 20
+    where.log.write_text("orch poll: queued after rotation\n", encoding="utf-8")
+    clock.now += TTL_SECONDS
+    assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] is None
+
+
+def test_newest_cycle_end_skips_long_lines_and_partial_tails_across_chunks(tmp_path: Path) -> None:
+    log = tmp_path / "poller.log"
+    real = f"orch poll: cycle end {health.et(NOW - 40)} (1.0s): poll 1.0s"
+    fake = f"orch poll: cycle end {health.et(NOW - 5)} (1.0s): poll 1.0s"
+    log.write_text(
+        real + "\n"
+        + "y" * (3 * dashboard_direct.SCAN_CHUNK) + fake + "\n"
+        + "z" * (dashboard_direct.SCAN_CHUNK + 7) + "\n"
+        + fake,
+        encoding="utf-8",
+    )
+    assert dashboard_direct.NewestCycleEnd(log).find() == real
