@@ -1381,14 +1381,15 @@ import sys, time
 from pathlib import Path
 sys.path.insert(0, {str(ROOT)!r})
 from lib import cli
-checked = cli._retired
+from lib.commands import wait as wait_command
+checked = wait_command._retired
 def paused():
     retired = checked()
     Path({str(ready)!r}).touch()
     while not Path({str(gate)!r}).exists():
         time.sleep(0.01)
     return retired
-cli._retired = paused
+wait_command._retired = paused
 raise SystemExit(cli.main(sys.argv[1:]))
 ''',
     )

@@ -169,7 +169,6 @@ from lib.wait import (
     owned_job,
     recipient_for,
     retry_locked,
-    wait_for_job,
 )
 from lib.commands.common import (
     DB_ENV,
@@ -218,6 +217,7 @@ from lib.commands.poll import (
 from lib.commands.wait import (
     _orchestrator,
     _run_orchestrator,
+    _wait,
     _wait_autostart,
     _wait_orchestrator,
 )
@@ -928,83 +928,6 @@ def _log_message(argv: list[str]) -> int:
     except EvalError as exc:
         print(f"orch log-message: {exc}", file=sys.stderr)
         return 2
-    return 0
-
-
-def _wait(argv: list[str]) -> int:
-    if argv and argv[0] == "orchestrator":
-        return _wait_orchestrator(argv[1:])
-    parser = _Parser(prog="orch wait", add_help=True)
-    parser.add_argument("bot")
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--machines", type=Path)
-    parser.add_argument("--autostart", action="store_true")
-    parser.add_argument("--harness-config", type=Path)
-    parser.add_argument("--orch", type=Path)
-    parser.add_argument("--state-dir", type=Path)
-    args = parser.parse_args(argv)
-    if not args.autostart and (
-        args.harness_config is not None or args.state_dir is not None
-    ):
-        print("orch wait: --harness-config and --state-dir need --autostart", file=sys.stderr)
-        return 2
-    try:
-        recipient = recipient_for(args.bot)
-        harness = (
-            waiter.load_harness_command(
-                args.harness_config or waiter.default_harness_config(args.bot), args.bot
-            )
-            if args.autostart
-            else None
-        )
-        queue = open_queue(_db_path(args.db))
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        pool = _device_pool(queue, machines, args.machines, orch=args.orch)
-    except (WaitError, waiter.WaiterError, ValueError) as exc:
-        print(f"orch wait: {exc}", file=sys.stderr)
-        return 2
-    database = _db_path(args.db)
-    try:
-        # Held for this process's life (the fd is never closed): one
-        # autostart waiter per bot, and no plain claim beside it (#80).
-        _lock = (
-            waiter.hold_waiter_lock(database, args.bot)
-            if harness is not None
-            else waiter.share_waiter_lock(database, args.bot)
-        )
-    except (waiter.WaiterError, OSError) as exc:
-        print(f"orch wait: {exc}", file=sys.stderr)
-        return 2
-    if (retired := _retired()) is not None:
-        print(
-            f"orch wait: this host is retired as the orch host ({retired}); not waiting",
-            file=sys.stderr,
-        )
-        return 79
-    # Heartbeats (#92): one waiter row per device this waiter claims on.
-    # An autostart waiter marks its rows stopped on exit; a plain wait,
-    # which exits by design once it claims, removes them.
-    beats = health.Beater(
-        database,
-        health.WAITER,
-        devices=health.waiter_devices(machines, args.bot),
-        bot=args.bot,
-        on_exit="stop" if harness is not None else "delete",
-    )
-    if harness is not None:
-        with beats:
-            return _wait_autostart(args, queue, pool, harness)
-    signal.signal(signal.SIGTERM, _exit_on_term)
-    try:
-        with beats:
-            wait_for_job(queue, recipient, sys.stdout, pool=pool, keep_ignored=True)
-    except WaitError as exc:
-        _quiet_stdout()
-        print(f"orch wait: {exc}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
     return 0
 
 

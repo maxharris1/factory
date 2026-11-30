@@ -827,7 +827,7 @@ def test_a_signal_just_after_cli_delivery_exits_zero(tmp_path: Path) -> None:
     hook = tmp_path / "hook"
     hook.mkdir()
     (hook / "sitecustomize.py").write_text(
-        "import os, signal, lib.cli as c\n"
+        "import os, signal, lib.commands.wait as c\n"
         "real = c.wait_for_job\n"
         "def wait_for_job(*args, **kwargs):\n"
         "    job = real(*args, **kwargs)\n"
