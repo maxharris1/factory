@@ -135,37 +135,37 @@ should_run() {
 
 run_while_wanted() {
     local pid="$1"
-    while kill -0 "$pid" 2>/dev/null && should_run; do
-        sleep "$POLL_SEC" &
-        pause=$!
-        wait "$pause" || true
-        pause=""
-    done
-    if kill -0 "$pid" 2>/dev/null; then
+    (
+        nap=""
+        trap 'kill -TERM ${nap} 2>/dev/null; exit 0' TERM
+        while kill -0 "$pid" 2>/dev/null && should_run; do
+            sleep "$POLL_SEC" &
+            nap=$!
+            wait "$nap" || true
+        done
         kill -TERM "$pid" 2>/dev/null || true
-    fi
+    ) &
+    pause=$!
     status=0
     wait "$pid" || status=$?
     while kill -0 "$pid" 2>/dev/null; do
+        should_run || kill -TERM "$pid" 2>/dev/null || true
         status=0
         wait "$pid" || status=$?
     done
-}
-
-now() {
-    local t="${EPOCHREALTIME:-}"
-    [[ -n "$t" ]] || t="$(date +%s)"
-    printf '%s\n' "${t/,/.}"
+    kill -TERM "$pause" 2>/dev/null || true
+    wait "$pause" || true
+    pause=""
 }
 
 supervise() {
-    local worker="" pause="" status started delay="$RESTART_SEC"
+    local worker="" pause="" stable="" status delay="$RESTART_SEC"
     stopping=""
     # The launcher's service lock arrives on fd 9; the launcher holds it until
     # this pidfile appears. Closing it with `9>&-` on the launch instead leaks
     # bash 3.2's saved copy of fd 9 here, and every later command then blocks.
     exec 9>&-
-    trap 'stopping=1; kill -TERM ${worker} ${pause} 2>/dev/null || true' TERM INT HUP
+    trap 'stopping=1; kill -TERM ${worker} ${pause} ${stable} 2>/dev/null || true' TERM INT HUP
     mkdir -p "$STATE"
     printf '%s\n' "$$" >"${PIDFILE}.$$"
     mv -f "${PIDFILE}.$$" "$PIDFILE"
@@ -177,20 +177,25 @@ supervise() {
             break
         fi
         say "starting orch qa-worker"
-        started="$(now)"
         "${HOME}/.local/bin/orch" qa-worker &
         worker=$!
+        sleep "$STABLE_SEC" &
+        stable=$!
         printf '%s\n' "$worker" >"${CHILD_PIDFILE}.$$"
         mv -f "${CHILD_PIDFILE}.$$" "$CHILD_PIDFILE"
         run_while_wanted "$worker"
+        if kill -0 "$stable" 2>/dev/null; then
+            kill -TERM "$stable" 2>/dev/null || true
+            wait "$stable" || true
+        else
+            delay="$RESTART_SEC"
+        fi
+        stable=""
         if [[ "$(head -n 1 "$CHILD_PIDFILE" 2>/dev/null || true)" == "$worker" ]]; then
             rm -f "$CHILD_PIDFILE"
         fi
         worker=""
         should_run || break
-        if awk -v started="$started" -v ended="$(now)" -v stable="$STABLE_SEC" 'BEGIN { exit !(ended - started >= stable) }'; then
-            delay="$RESTART_SEC"
-        fi
         say "orch qa-worker exited ${status}; restarting in ${delay}s"
         sleep "$delay" &
         run_while_wanted $!

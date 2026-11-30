@@ -198,6 +198,14 @@ def test_a_worker_that_ran_stably_restarts_after_the_base_pause_again(home: Path
     assert pauses[:3] == ["0.2", "0.4", "0.2"]
 
 
+@pytest.mark.parametrize(("run", "poll"), [("0.7", "0.6"), ("0.9", "0.1")])
+def test_a_worker_that_ran_under_the_stable_time_keeps_backing_off(home: Path, run: str, poll: str) -> None:
+    (home / "plan").write_text(f"0\n{run}\n")
+    assert _service(home, "start", ORCH_QA_WORKER_STABLE_SEC="1", ORCH_QA_WORKER_POLL_SEC=poll).returncode == 0
+    pauses = _wait_for(lambda: len(_restart_pauses(home)) >= 3 and _restart_pauses(home))
+    assert pauses[:3] == ["0.2", "0.4", "0.8"]
+
+
 def test_the_default_restart_pause_is_five_seconds(home: Path) -> None:
     assert _service(home, "start", ORCH_QA_WORKER_RESTART_SEC="<unset>").returncode == 0
     first = _wait_for(lambda: _starts(home))[0]
