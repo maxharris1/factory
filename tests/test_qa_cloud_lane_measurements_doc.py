@@ -110,3 +110,21 @@ def test_the_cursor_section_does_not_present_reconstructed_commands_or_unrecorde
     admissions = re.compile(r"reconstructed|not recorded|not copied", re.I)
     found = [name for name, body in under("Scripted launch: Cursor").items() if admissions.search(body)]
     assert found == []
+
+
+def test_cursor_timing_summary_restricts_0_2_to_0_7_range_to_authenticated_calls() -> None:
+    [summary] = [
+        body for name, body in sections().items() if name.endswith("/ What the calls establish")
+    ]
+    assert "every other authenticated call 0.2s to 0.7s" in summary
+    assert "0.057" in summary
+
+
+def test_781_claude_cloud_allowlist_and_end_to_end_measurements_are_recorded() -> None:
+    [allowlist] = [body for name, body in sections().items() if name.endswith("/ Allowlist")]
+    [e2e] = [body for name, body in sections().items() if name.endswith("/ End to end")]
+    assert "`hosts_needed`: `storage.googleapis.com`" in allowlist
+    assert "`hosts_denied`: none" in allowlist
+    assert "session_01Fy3jwQXZ3WUpiYre2CZZbN" in e2e
+    assert "86.3s" in e2e
+    assert "`PASS`" in e2e
