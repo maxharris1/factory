@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Run `orch qa-worker` under a restart supervisor, on a host without a systemd
 # user session. A small supervisor loop owns the worker and starts it again
-# whenever it exits or is killed. deploy/contain.sh puts the supervisor in a
-# user scope of its own, qa-worker-<epoch>-<pid>.scope, where systemd has one.
+# whenever it exits or is killed.
 #
 #   qa-worker-service.sh start               start unless running; clears a stop
 #   qa-worker-service.sh stop                stop the supervisor and its worker,
@@ -10,9 +9,6 @@
 #   qa-worker-service.sh restart             stop, then start
 #   qa-worker-service.sh ensure              start unless running or held stopped
 #   qa-worker-service.sh status              exit 0 if running, 3 if not
-#
-# start, stop, restart and ensure take qa-worker-service.lock, so a stop
-# cannot interleave with an ensure about to launch.
 set -euo pipefail
 
 usage() {
@@ -198,9 +194,6 @@ stop() {
     return 1
 }
 
-# A restart whose stop times out drops the hold that stop just wrote, so
-# ensure still sees a service to recover; a hold that was already there (an
-# operator's stop) stays.
 restart() {
     local held=""
     [[ -e "$STOPPED" ]] && held=1
@@ -212,8 +205,6 @@ restart() {
 ensure() {
     [[ -e "$STOPPED" ]] && return 0
     running_pid >/dev/null && return 0
-    # Re-check right before launching: a hold written without the lock may
-    # have just landed.
     [[ -e "$STOPPED" ]] && return 0
     launch
 }
