@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import re
 import signal
@@ -363,6 +364,68 @@ def test_start_and_restart_run_the_supervisor_in_a_new_user_scope(home: Path, tm
     assert all(re.fullmatch(r"qa-worker-\d+-\d+\.scope", unit) for unit in units), units
     assert _service(home, "status", PATH=path).returncode == 0
     assert "uncontained" not in (_state(home) / "qa-worker.log").read_text()
+
+
+STALLED_ACTIVATION = """#!/bin/sh
+case " $* " in *" --help "*) echo "  --expand-environment=BOOL"; exit 0 ;; esac
+case " $* " in *" --unit="*) sleep 600 ;; *) exit 0 ;; esac
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"""
+
+
+def _lock_is_free(home: Path) -> bool:
+    with (_state(home) / "qa-worker-service.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return True
+
+
+@linux
+def test_a_start_whose_launch_stalls_releases_the_service_lock(home: Path, tmp_path: Path) -> None:
+    path, _ = fake_systemd(tmp_path, "yes")
+    (tmp_path / "systemd-bin" / "systemd-run").write_text(STALLED_ACTIVATION, encoding="utf-8")
+    waits = {"PATH": path, "ORCH_QA_WORKER_START_WAIT": "1", "ORCH_QA_WORKER_STOP_WAIT": "1"}
+
+    started = _service(home, "start", **waits)
+    assert started.returncode == 1
+    assert "did not write" in started.stderr
+    assert _lock_is_free(home)
+
+    begun = time.monotonic()
+    stopped = _service(home, "stop", **waits)
+    assert stopped.returncode == 0, stopped.stderr
+    assert time.monotonic() - begun < 5
+    assert (_state(home) / "qa-worker.stopped").exists()
+    assert _service(home, "status", **waits).returncode == 3
+    assert not (_state(home) / "qa-worker.pid").exists()
+    assert _starts(home) == []
+
+
+def test_ensure_honours_a_hold_written_after_its_last_pid_lookup(home: Path, tmp_path: Path) -> None:
+    state = _state(home)
+    state.mkdir(parents=True)
+    (state / "qa-worker.pid").write_text("999999999\n")
+    reads = tmp_path / "pidfile-reads"
+    head = home / ".local" / "bin" / "head"
+    head.write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *qa-worker.pid) echo >>"{reads}"\n'
+        f'  [ "$(wc -l <"{reads}")" -eq 2 ] && : >"{state / "qa-worker.stopped"}" ;; esac\n'
+        'exec /usr/bin/head "$@"\n',
+        encoding="utf-8",
+    )
+    head.chmod(0o755)
+
+    ensured = _service(home, "ensure")
+    assert ensured.returncode == 0, ensured.stderr
+    assert reads.read_text().count("\n") >= 2
+    assert not (state / "qa-worker.log").exists()
+    assert _starts(home) == []
 
 
 def test_an_unknown_command_exits_2(home: Path) -> None:

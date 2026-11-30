@@ -152,26 +152,48 @@ start() {
 }
 
 launch() {
-    local pid child i
+    local pid child group i
     if pid="$(running_pid)"; then
         echo "qa worker supervisor already running (pid ${pid})"
         return 0
     fi
+    if [[ -e "$STOPPED" ]]; then
+        echo "qa worker supervisor held stopped by ${STOPPED}"
+        return 0
+    fi
     factory_detach "$CONTAIN" qa-worker bash "$SELF" _supervise "$STATE" >>"$LOG" 2>&1 </dev/null
     child=$!
+    group="$child"
+    [[ "$(ps -o pgid= -p "$child" 2>/dev/null | tr -d ' ')" == "$child" ]] && group="-$child"
+    trap 'stop_launch "$child" "$group"; exit 1' INT TERM HUP
     for ((i = 0; i < START_WAIT * 10; i++)); do
         if pid="$(running_pid)"; then
+            trap - INT TERM HUP
             echo "started qa worker supervisor (pid ${pid})"
             return 0
         fi
         if ! kill -0 "$child" 2>/dev/null; then
+            stop_launch "$child" "$group"
             echo "qa worker supervisor exited at startup; see ${LOG}" >&2
             return 1
         fi
         sleep 0.1
     done
-    echo "qa worker supervisor did not write ${PIDFILE} within ${START_WAIT}s; see ${LOG}" >&2
+    echo "qa worker supervisor did not write ${PIDFILE} within ${START_WAIT}s; stopping it; see ${LOG}" >&2
+    stop_launch "$child" "$group"
     return 1
+}
+
+stop_launch() {
+    local target="$2" i
+    kill -TERM -- "$target" 2>/dev/null || true
+    for ((i = 0; i < STOP_WAIT * 10; i++)); do
+        kill -0 -- "$target" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL -- "$target" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+    trap - INT TERM HUP
 }
 
 stop() {
@@ -205,7 +227,6 @@ restart() {
 ensure() {
     [[ -e "$STOPPED" ]] && return 0
     running_pid >/dev/null && return 0
-    [[ -e "$STOPPED" ]] && return 0
     launch
 }
 
