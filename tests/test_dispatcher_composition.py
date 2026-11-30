@@ -489,10 +489,11 @@ def python_names(paths: Iterable[Path]) -> set[str]:
 
 
 def live_spec_text() -> str:
-    spec, *rest = spec_files()
-    _, marker, live_spec = spec.read_text().partition("\n## 1. Goals\n")
+    index, *rest = spec_files()
+    overview = index.parent / "architecture" / "overview.md"
+    _, marker, live_spec = overview.read_text().partition("\n## 1. Goals\n")
     assert marker
-    return "\n".join([live_spec, *(path.read_text() for path in rest if path.name != DECISION_LOG)])
+    return "\n".join([live_spec, *(path.read_text() for path in rest if path != overview and path.name != DECISION_LOG)])
 
 
 def test_live_spec_scan_covers_the_checklists_archive_but_not_the_decision_log() -> None:

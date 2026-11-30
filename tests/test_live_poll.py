@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from lib import cli, github_app_token
+from lib.commands import poll as poll_command
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatcher import (
     LINEAR_HANDOFF_QUERY,
@@ -2634,7 +2635,7 @@ def test_poll_once_runs_one_cycle(monkeypatch, tmp_path: Path) -> None:
     database = tmp_path / "orch.db"
     database.write_bytes(b"database")
     monkeypatch.setattr(
-        cli,
+        poll_command,
         "_runtime",
         lambda db, orch, create, **_: (dispatcher, fake_source),
     )
@@ -2655,7 +2656,7 @@ def test_poll_line_buffers_stdout_and_stderr(monkeypatch, tmp_path: Path) -> Non
     database = tmp_path / "orch.db"
     database.write_bytes(b"database")
     monkeypatch.setattr(
-        cli,
+        poll_command,
         "_runtime",
         lambda db, orch, create, **_: (Mock(), object()),
     )
@@ -2726,7 +2727,7 @@ def test_real_dispatcher_is_idempotent_across_two_once_runs(
 
     source = Source()
     monkeypatch.setattr(
-        cli,
+        poll_command,
         "_runtime",
         lambda db, orch, create, **_: (dispatcher, source),
     )

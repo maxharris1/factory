@@ -57,11 +57,10 @@ from lib import (
     worktrees,
 )
 from lib.dashboard_cli import main as dashboard_main
-from lib.dashboard_push import LivePusher, push_timer_tick
 from lib.dispatch.constants import HARNESS_WORK
 from lib.dispatch.helpers import _retry_of
 from lib.dispatch.poll import sleep_on_either_clock
-from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
+from lib.dispatcher import Dispatcher, ReviewShipper
 from lib.eval_report import (
     EvalError,
     append_message,
@@ -76,7 +75,7 @@ from lib.eval_report import (
 from lib import qa_runners, qa_smoke
 from lib.factory_md import EXAMPLE_PATHS, QA_RUNNERS, FactoryConfig, load_factory_md
 from lib.github_actions import GitHubAdapterError, _status as gh_status
-from lib.grok_delivery import GrokDeliveryError, wake_delivery
+from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
 from lib.harness_env import CPU_CAP, account_environ, harness_env
 from lib.harnesses import all_drivers
@@ -110,7 +109,6 @@ from lib.poll_source import (
     GhCacheExpiries,
     IntakeRisks,
     LivePollSource,
-    PollSourceError,
     RequiredGlobs,
 )
 from lib.linear_upload import HttpLinear
@@ -153,15 +151,11 @@ from lib.remote import SshTransport
 from lib.role_router import RoutingError, load_routing_yml, routing_argv_for_detail
 from lib.state_backup import (
     BackupError,
-    CycleBackup,
-    backup,
-    backup_every,
     check_manifest,
     db_facts,
     default_backup_path,
     labelled_backup,
     merge_job_detail,
-    restore,
     write_manifest,
 )
 from lib.status import main as status_main
@@ -203,7 +197,6 @@ from lib.commands.common import (
     _lock_path,
     _machines_config,
     _machines_path,
-    _pidfile_path,
     _poll_lock,
     _quiet_stdout,
     _retired,
@@ -220,13 +213,18 @@ from lib.commands.qa import (
     _qa_runtime,
     _qa_worker,
 )
+from lib.commands.db import (
+    _backup_db,
+    _db_backup,
+    _init_db,
+    _restore_db,
+)
 from lib.commands.poll import (
     _AfterPoll,
-    _dashboard_pusher,
     _feeder,
-    _merge_kick,
     _migrate_usage,
     _moved_head_probe,
+    _poll,
     _runtime,
 )
 
@@ -1261,169 +1259,6 @@ def _wait_autostart(
         return 1
 
 
-def _poll(argv: list[str]) -> int:
-    parser = _Parser(prog="orch poll", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--orch", type=Path)
-    parser.add_argument("--machines", type=Path)
-    parser.add_argument("--once", action="store_true")
-    parser.add_argument("--pidfile", type=Path)
-    args = parser.parse_args(argv)
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(line_buffering=True)
-    try:
-        path = _db_path(args.db)
-        signal.signal(signal.SIGTERM, _exit_on_term)
-        with _poll_lock(path, _pidfile_path(args.pidfile, path)):
-            if (retired := _retired()) is not None:
-                print(
-                    f"orch poll: this host is retired as the orch host ({retired}); not polling",
-                    file=sys.stderr,
-                )
-                return 79
-            dispatcher, source = _runtime(
-                path,
-                args.orch,
-                create=False,
-                machines_path=args.machines,
-            )
-            try:
-                try:
-                    if _migrate_usage(path):
-                        print(f"orch poll: migrated usage readings in {path} (#772)", file=sys.stderr)
-                except (BackupError, OSError, sqlite3.Error) as exc:
-                    print(
-                        f"orch poll: usage migration not done ({' '.join(str(exc).split())}); "
-                        "readings keep the harness-wide shape",
-                        file=sys.stderr,
-                    )
-                pusher, push_seconds = _dashboard_pusher(path, args.orch)
-                after_poll = _AfterPoll(
-                    CycleBackup(
-                        path,
-                        default_backup_path(),
-                        lambda *error: dispatcher.record_poll_error(*error),
-                        every=backup_every(),
-                    ),
-                    pusher,
-                    _merge_kick(dispatcher, args.orch),
-                )
-                if args.once:
-                    PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)
-                else:
-                    stopper = StopAtBoundary()
-                    loop = PollLoop(dispatcher, source, sleep=stopper.sleep)
-                    # dashboard.push.live: watch orch.db for changes between and
-                    # during cycles; stopped on the way out, so a stop starts no push.
-                    watcher = pusher if isinstance(pusher, LivePusher) else None
-                    if watcher is not None:
-                        watcher.start()
-                    # Heartbeats (#92): the poller's own row and the per-device
-                    # SSH reachability probe, each in its own daemon thread.
-                    beats = health.poller_beats(path, args.machines, cycle=loop.cycle_state).start()
-                    push_timer = (
-                        health._Loop("dashboard-push-timer", push_timer_tick(push_seconds),
-                                     lambda: pusher.on_timer(push_seconds), block_signals=False)
-                        if pusher is not None else None
-                    )
-                    if push_timer is not None:
-                        push_timer.start()
-                    signal.signal(signal.SIGTERM, stopper.on_term)
-                    try:
-                        loop.run(
-                            on_error=lambda exc: dispatcher.record_poll_exception(
-                                "poll", "-", exc
-                            ),
-                            after_poll=after_poll,
-                        )
-                    finally:
-                        if push_timer is not None:
-                            push_timer.stop()
-                        if watcher is not None:
-                            watcher.stop()
-                        beats.stop()
-            finally:
-                close = getattr(source, "close", None)
-                if callable(close):
-                    close()
-    except (
-        GrokDeliveryError,
-        PollCycleFailed,
-        PollSourceError,
-        QueueError,
-        ShipError,
-        WaitError,
-        OSError,
-        sqlite3.Error,
-        ValueError,
-    ) as exc:
-        print(f"orch poll: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
-    return 0
-
-
-def _init_db(argv: list[str]) -> int:
-    parser = _Parser(prog="orch init-db", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--orch", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        _runtime(args.db, args.orch, create=True)
-    except (
-        GrokDeliveryError,
-        PollSourceError,
-        QueueError,
-        ShipError,
-        WaitError,
-        OSError,
-        sqlite3.Error,
-        ValueError,
-    ) as exc:
-        print(f"orch init-db: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print("ok")
-    return 0
-
-
-def _backup_db(argv: list[str]) -> int:
-    parser = _Parser(prog="orch backup-db", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--backup", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        dest = args.backup or default_backup_path()
-        backup(path, dest)
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch backup-db: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print(f"backed up {path} to {dest}")
-    return 0
-
-
-def _db_backup(argv: list[str]) -> int:
-    parser = _Parser(prog="orch db-backup", add_help=True)
-    parser.add_argument("label")
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--dir", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        directory = args.dir or default_backup_path().parent / "manual"
-        target, pruned = labelled_backup(path, directory, args.label, datetime.now(timezone.utc))
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch db-backup: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print(f"backed up {path} to {target}")
-    for old in pruned:
-        print(f"pruned {old}")
-    return 0
-
-
 def _usage_migrate(args: argparse.Namespace) -> int:
     try:
         path = _db_path(args.db)
@@ -1435,26 +1270,6 @@ def _usage_migrate(args: argparse.Namespace) -> int:
         print(f"migrated {path}")
     else:
         print(f"{path} already migrated")
-    return 0
-
-
-def _restore_db(argv: list[str]) -> int:
-    """Exit 0 restored, 3 no backup, 1 the database exists or the backup is bad."""
-    parser = _Parser(prog="orch restore-db", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--backup", type=Path)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        source = args.backup or default_backup_path()
-        taken = restore(source, path)
-    except FileNotFoundError as exc:
-        print(f"orch restore-db: {exc}", file=sys.stderr)
-        return 3
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch restore-db: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    print(f"restored {path} from {source} (backup taken {taken:%Y-%m-%d %H:%M:%S} UTC)")
     return 0
 
 

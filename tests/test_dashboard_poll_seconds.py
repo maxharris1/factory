@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli, dashboard_cli
+from lib.commands import poll as poll_command
 from lib.dashboard import DashboardError, collect_snapshot, health_thresholds
 from lib.dashboard_config import PushConfig
 from lib.dashboard_push import LivePusher, PollPusher, poll_pusher_for
@@ -180,8 +181,8 @@ def test_orch_poll_hands_its_orch_yml_poll_seconds_to_the_pusher(
 
     monkeypatch.delenv("ORCH_DB", raising=False)
     monkeypatch.setattr(cli.signal, "signal", lambda *_args: None)
-    monkeypatch.setattr(cli, "_runtime", lambda path, orch, create, **_: (object(), object()))
-    monkeypatch.setattr(cli, "PollLoop", Loop)
+    monkeypatch.setattr(poll_command, "_runtime", lambda path, orch, create, **_: (object(), object()))
+    monkeypatch.setattr(poll_command, "PollLoop", Loop)
     code = cli.main(["poll", "--db", str(database), "--orch", str(orch), "--once",
                      "--pidfile", str(tmp_path / "poller.pid")])
     assert code == 0

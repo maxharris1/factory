@@ -237,7 +237,7 @@ def test_shipped_docs_describe_the_login_the_shipped_box_selects() -> None:
 
     readme_shipped = flat("README.md").split("The shipped file sets `orch_host: pc`", 1)[1]
     readme_shipped = readme_shipped.split("To stop new jobs on a device", 1)[0]
-    spec_shipped = flat("docs/SPEC.md").split("The shipped file sets `orch_host: pc`", 1)[1]
+    spec_shipped = flat("docs/architecture/routing.md").split("The shipped file sets `orch_host: pc`", 1)[1]
     spec_shipped = spec_shipped.split("A device schedules only when", 1)[0]
     for shipped in (readme_shipped, spec_shipped):
         assert "ssh_user" not in shipped

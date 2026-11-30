@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import os
+import signal
 import sqlite3
 import sys
 import time
@@ -12,22 +13,29 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 from lib import device_wake, health, linear_webhook, usage_readings, usage_refresh, worktrees
-from lib.dashboard_push import PollPusher, poll_pusher_for
+from lib.dashboard_push import LivePusher, PollPusher, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
-from lib.dispatcher import Dispatcher, ReviewShipper
+from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
 from lib.feeder import Feeder
-from lib.grok_delivery import wake_delivery
+from lib.grok_delivery import GrokDeliveryError, wake_delivery
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.intake_live import GitHubIntakeClient, LinearIntakeClient
 from lib.machines_yml import MachinesConfig
 from lib.orch_yml import OrchConfig, approvals, load_orch_yml
-from lib.poll_source import FedPulls, GhCacheExpiries, IntakeRisks, LivePollSource, RequiredGlobs
-from lib.queue import SQLiteJobQueue
+from lib.poll_source import (
+    FedPulls,
+    GhCacheExpiries,
+    IntakeRisks,
+    LivePollSource,
+    PollSourceError,
+    RequiredGlobs,
+)
+from lib.queue import QueueError, SQLiteJobQueue
 from lib.remote import SshTransport
-from lib.state_backup import BackupError
+from lib.state_backup import BackupError, CycleBackup, backup_every, default_backup_path
 from lib.update_check import (
     HeadDiff,
     MovedHead,
@@ -42,13 +50,19 @@ from lib.update_check import (
     retarget_delta,
     stack_bounds,
 )
-from lib.wait import open_queue
+from lib.wait import WaitError, open_queue
 from lib.commands.common import (
     ROOT,
+    StopAtBoundary,
+    _Parser,
     _db_path,
     _device_pool,
+    _exit_on_term,
     _machines_config,
     _machines_path,
+    _pidfile_path,
+    _poll_lock,
+    _retired,
     _runtime_config,
 )
 
@@ -331,3 +345,108 @@ def _feeder(
         head=lambda: health.checkout_sha(ROOT),
         log=lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True),
     )
+
+
+def _poll(argv: list[str]) -> int:
+    parser = _Parser(prog="orch poll", add_help=True)
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--orch", type=Path)
+    parser.add_argument("--machines", type=Path)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--pidfile", type=Path)
+    args = parser.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(line_buffering=True)
+    try:
+        path = _db_path(args.db)
+        signal.signal(signal.SIGTERM, _exit_on_term)
+        with _poll_lock(path, _pidfile_path(args.pidfile, path)):
+            if (retired := _retired()) is not None:
+                print(
+                    f"orch poll: this host is retired as the orch host ({retired}); not polling",
+                    file=sys.stderr,
+                )
+                return 79
+            dispatcher, source = _runtime(
+                path,
+                args.orch,
+                create=False,
+                machines_path=args.machines,
+            )
+            try:
+                try:
+                    if _migrate_usage(path):
+                        print(f"orch poll: migrated usage readings in {path} (#772)", file=sys.stderr)
+                except (BackupError, OSError, sqlite3.Error) as exc:
+                    print(
+                        f"orch poll: usage migration not done ({' '.join(str(exc).split())}); "
+                        "readings keep the harness-wide shape",
+                        file=sys.stderr,
+                    )
+                pusher, push_seconds = _dashboard_pusher(path, args.orch)
+                after_poll = _AfterPoll(
+                    CycleBackup(
+                        path,
+                        default_backup_path(),
+                        lambda *error: dispatcher.record_poll_error(*error),
+                        every=backup_every(),
+                    ),
+                    pusher,
+                    _merge_kick(dispatcher, args.orch),
+                )
+                if args.once:
+                    PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)
+                else:
+                    stopper = StopAtBoundary()
+                    loop = PollLoop(dispatcher, source, sleep=stopper.sleep)
+                    # dashboard.push.live: watch orch.db for changes between and
+                    # during cycles; stopped on the way out, so a stop starts no push.
+                    watcher = pusher if isinstance(pusher, LivePusher) else None
+                    if watcher is not None:
+                        watcher.start()
+                    # Heartbeats (#92): the poller's own row and the per-device
+                    # SSH reachability probe, each in its own daemon thread.
+                    beats = health.poller_beats(path, args.machines, cycle=loop.cycle_state).start()
+                    push_timer = (
+                        health._Loop("dashboard-push-timer", push_timer_tick(push_seconds),
+                                     lambda: pusher.on_timer(push_seconds), block_signals=False)
+                        if pusher is not None else None
+                    )
+                    if push_timer is not None:
+                        push_timer.start()
+                    signal.signal(signal.SIGTERM, stopper.on_term)
+                    try:
+                        loop.run(
+                            on_error=lambda exc: dispatcher.record_poll_exception(
+                                "poll", "-", exc
+                            ),
+                            after_poll=after_poll,
+                        )
+                    finally:
+                        if push_timer is not None:
+                            push_timer.stop()
+                        if watcher is not None:
+                            watcher.stop()
+                        beats.stop()
+            finally:
+                close = getattr(source, "close", None)
+                if callable(close):
+                    close()
+    except (
+        GrokDeliveryError,
+        PollCycleFailed,
+        PollSourceError,
+        QueueError,
+        ShipError,
+        WaitError,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+    ) as exc:
+        print(f"orch poll: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0

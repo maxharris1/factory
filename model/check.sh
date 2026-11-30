@@ -197,6 +197,9 @@ done
 for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
 done
+for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi; do
+  grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
+done
 if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "phase 1 report contains a broken rule"
 fi
@@ -215,6 +218,9 @@ for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRoun
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done
 for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
+  grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
+done
+for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done
 if grep -q ' breaks$' "$RUN_OUT/report.md"; then

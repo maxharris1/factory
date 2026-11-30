@@ -1833,7 +1833,8 @@ def test_spec_states_the_new_harness_rule_and_keeps_the_poller_rule() -> None:
     assert "running as the owning bot's own user and login, may start that bot's harness" in row
     assert "under `orch job run` from the standard brief plus `factory.md`" in row
     assert "no job, PR or comment text reaches a command line" in row
-    security = spec[spec.index("## 10. Security"):spec.index("## 11.")]
+    security = (ROOT / "docs" / "architecture" / "security.md").read_text(encoding="utf-8")
+    security = security[security.index("## 10. Security"):]
     assert "The dispatcher and `orch poll` never exec `claude`, `codex`, or `cursor-agent`" in security
     assert "`orch wait <bot> --autostart`" in security
     assert "The dispatcher, `orch poll` and `orch wait` never exec" not in spec
