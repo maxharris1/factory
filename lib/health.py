@@ -1796,19 +1796,17 @@ class DiskReading:
 
     @property
     def alert(self) -> str | None:
-        """The lines this reading is past, or None; a missing number crosses none."""
         return ", ".join(text for crossed, text in _DISK_LINES[self.kind] if crossed(self)) or None
 
     @property
     def figure(self) -> str:
-        """Whole GB rounded down, so a figure never reads past a line it has not crossed."""
         parts = []
         if self.size_bytes is not None:
-            parts.append(f"{self.size_bytes // GIB} GB")
+            parts.append(f"{_whole_gb_floor(self.size_bytes)} GB")
         if self.used_percent is not None:
             parts.append(f"{self.used_percent}% used")
         if self.free_bytes is not None:
-            parts.append(f"{self.free_bytes // GIB} GB free")
+            parts.append(f"{_whole_gb_floor(self.free_bytes)} GB free")
         if parts:
             return ", ".join(parts)
         return f"no reading ({self.error})" if self.error else "no reading"
@@ -1820,6 +1818,10 @@ class DiskReading:
     @property
     def anchor(self) -> str:
         return f"disk-{_slug(self.device)}-{self.kind}"
+
+
+def _whole_gb_floor(n: int) -> int:
+    return n // GIB
 
 
 def _at_or_over(field: str, line: int) -> Callable[[DiskReading], bool]:

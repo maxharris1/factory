@@ -1725,7 +1725,7 @@ def _attention(
     will not be retried, a job dedupe dropped: #83, #84), paused tickets
     that are not already listed, then (#92) down components, an unreadable
     orch.health.db, harnesses whose queued jobs have no live waiter and
-    (#2276) disk readings past their line, each linked to the Health tab.
+    disk readings past their line, each linked to the Health tab.
     `count` heads the attention strip on every page."""
     acting = {(row["repo"], row["ticket_id"]): _acting(row) for row in tickets}
 

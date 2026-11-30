@@ -1,5 +1,5 @@
 """health.html (System, #92, #141, #537): Broken now, the components matrix (a device list on a
-phone) and process details, version drift when a component is behind, disk readings (#2276), the
+phone) and process details, version drift when a component is behind, disk readings, the
 poll and Linear budget beside poller.log, rules and limits, and harnesses with no live waiter."""
 
 from __future__ import annotations
