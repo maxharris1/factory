@@ -439,3 +439,15 @@ def test_onboarding_check_config_command_passes_once_qa_is_turned_on(
         status = cli._check_config([*argv, "--orch", str(tmp_path / "orch.yml")])
         output = capsys.readouterr()
         assert status == 0, output.err
+
+
+def test_onboarding_worker_commands_are_ones_the_service_script_accepts() -> None:
+    script = (ROOT / "deploy/qa-worker-service.sh").read_text(encoding="utf-8")
+    usage = re.search(r"usage: qa-worker-service\.sh \{([^}]*)\}", script)
+    assert usage
+    accepted = set(usage.group(1).split("|"))
+    section = ONBOARDING.read_text(encoding="utf-8").split("\n## 5. Run the QA worker\n", 1)[1]
+    commands = set(re.findall(r"deploy/qa-worker-service\.sh ([a-z-]+)", section))
+    assert commands == accepted
+    for phrase in ("ORCH_QA_CLOUD_ENV_FILE", "0600", "`orch qa smoke --repo <owner>/<repo> --runner claude-cloud`"):
+        assert phrase in section, phrase
