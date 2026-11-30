@@ -112,11 +112,11 @@ URL or code outside the harness's pattern is dropped). POST
 /api/accounts/signin/cancel writes `<id>.cancel`. A code the broker has not
 taken is removed after 120 seconds.
 
-GET /api/ask?repo=&id=, with actions on, answers the signed-in approver
-(session and X-Factory-CSRF) with one GitHub comment that a status.json
-ticket row names in wait.comment_id, read with his token: id, author,
-created_at, url and the body cut to 8000 characters. Any other comment id is
-404 before GitHub is called.
+GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
+(session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
+in wait.comment_id, read with his token: id, author, created_at, url, text
+(the body cut to 8000 characters) and truncated. An unnamed id is 404 before
+GitHub is called.
 """
 
 from __future__ import annotations
@@ -999,7 +999,6 @@ class GitHubClient:
                           token=token, payload={"body": body})
 
     def issue_comment(self, token: str, repo: str, comment_id: str) -> dict:
-        """One issue or PR conversation comment, read as the signed-in user."""
         return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/comments/{comment_id}",
                           token=token)
 
@@ -1699,9 +1698,7 @@ class Ask(NamedTuple):
     parsed: dict
 
 
-def names_comment(status: dict, repo: str, comment_id: str) -> bool:
-    """Whether a status.json ticket row waits on `comment_id` in `repo`. The
-    snapshot is the allowlist, so Max's token reads only what the dashboard shows."""
+def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
     tickets = status.get("tickets")
     return any(
         isinstance(row, dict)
@@ -2066,7 +2063,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             session = self._session(actions)
             require_approver(actions, session)
             status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
-            if not names_comment(status, repo, comment_id):
+            if not snapshot_names_comment(status, repo, comment_id):
                 raise ApiError(404, "not-in-snapshot")
             ask = read_ask(comment_id, actions.comment(session, repo, comment_id))
         except ApiError as exc:
