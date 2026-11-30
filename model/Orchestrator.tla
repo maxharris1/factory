@@ -127,10 +127,8 @@ QaReset == [qa EXCEPT !.run = "none", !.envFails = 0]
 
 Conv == flags.stopOn = "convergence"
 
-\* #2150. The first counted REVISE is the baseline, a new low.
 Lows == IF counts.revised = 1 THEN BOOLEAN ELSE {TRUE}
 
-\* flat is a streak of rounds that were not a new low, not a history.
 Counted(c, low) ==
   IF Conv
   THEN [c EXCEPT !.revised = 1, !.flat = IF low THEN 0 ELSE IF @ < 2 THEN @ + 1 ELSE 2]
@@ -430,7 +428,6 @@ T3Revise ==
        /\ \/ /\ ~AtCap
              /\ state' = "fixing"
              /\ counts' = Counted([counts EXCEPT !.round = @ + 1, !.deaths = 0], low)
-          \* #1408. Under convergence only a rebase review caps at the cap.
           \/ /\ AtCap
              /\ ~Conv \/ flags.rebase = "review"
              /\ state' = "capped"
@@ -451,7 +448,6 @@ T3Continue ==
             !.round = IF PastCap THEN @ ELSE @ + 1], low)
   /\ QaFollowsHead
 
-\* #2150. A second flat round in a row stops, at or below the cap.
 T3Stalled ==
   /\ "T3" \notin Omit
   /\ state \in {"review", "awaiting-ok"}
@@ -1205,7 +1201,6 @@ T3Decided ==
   state \in {"review", "awaiting-ok"} =>
     (ENABLED T3Revise \/ ENABLED T3Continue) /\ ENABLED T3Unsat
 
-\* #2125. Under convergence, only after an earlier counted REVISE.
 RepeatDecided ==
   /\ state \in {"review", "awaiting-ok"} /\ (~Conv \/ counts.revised = 1) => ENABLED T3Repeat
   /\ state = "waiting-max" /\ paused = "repeat" =>
@@ -1271,7 +1266,6 @@ RepeatCountsStoppedRound ==
   [][/\ (T3Repeat /\ counts.extra = 0) => counts'.round = counts.round + 1
      /\ (ApproverOverrule /\ paused = "repeat") => counts'.round = counts.round - 1]_vars
 
-\* #2150. How live converge() decides a REVISE.
 ConvergenceDecided ==
   state \in {"review", "awaiting-ok"} =>
     /\ ENABLED (T3Revise /\ state' = "fixing") <=> ~AtCap
@@ -1284,7 +1278,6 @@ ConvergenceDecided ==
 StalledStops ==
   [][Conv /\ (T3Revise \/ T3Continue) => counts'.flat < 2]_vars
 
-\* #1408 caps a rebase review at the cap.
 ContinueNeverCaps ==
   [][(/\ Conv
       /\ state \in {"review", "awaiting-ok"}
