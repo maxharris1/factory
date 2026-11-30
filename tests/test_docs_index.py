@@ -126,6 +126,42 @@ def test_every_guide_section_has_an_index_link(guide):
     assert [name for name in sections if f"architecture/{guide.name}#{name}" not in links] == []
 
 
+THE_GUIDES = ("config", "handoff-format", "overview", "qa", "routing", "security", "statechart")
+ARCHIVES = ("PLAN-2026-11.md", "SPEC-checklists-2026-11.md", "SPEC-decisions-2026-11-10.md")
+README_SECTIONS = {
+    "5": "architecture/handoff-format.md#5-handoff-comment-format",
+    "6": "architecture/config.md#6-factorymd-schema",
+    "7": "architecture/config.md#7-orchyml-schema",
+    "13": "architecture/routing.md#13-phase-2-later-add-ons",
+}
+
+
+def test_the_seven_guides_exist_and_the_index_links_each():
+    assert [g.stem for g in GUIDES] == list(THE_GUIDES)
+    linked = {link.partition("#")[0] for link in spec_links()}
+    assert [g for g in THE_GUIDES if f"architecture/{g}.md" not in linked] == []
+
+
+def test_the_index_links_the_three_archive_files():
+    linked = {link.partition("#")[0] for link in spec_links()}
+    assert [a for a in ARCHIVES if f"archive/{a}" not in linked] == []
+
+
+def test_the_index_is_under_150_lines():
+    assert len(SPEC.read_text(encoding="utf-8").splitlines()) < 150
+
+
+@pytest.mark.parametrize("section", README_SECTIONS)
+def test_readme_links_the_guide_for_each_section_it_cites(section):
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert re.search(rf"\[[^\]]*\]\(docs/{re.escape(README_SECTIONS[section])}\) section {section}\b", text)
+    assert f"docs/SPEC.md section {section}" not in text and f"(docs/SPEC.md) section {section}" not in text
+
+
+def test_readme_still_names_the_index():
+    assert "[docs/SPEC.md](docs/SPEC.md)" in (ROOT / "README.md").read_text(encoding="utf-8")
+
+
 DIRECTION = re.compile(r'"([^"]+)" (below|above)')
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.factory_md import parse_factory_md
+from lib.factory_md import load_factory_md, parse_factory_md
 from lib.feeder_gates import path_matches
 from lib.update_check import classify
 from tests.merge_queue_support import Board, sha
@@ -35,6 +35,12 @@ def test_shared_paths_parse_and_default_to_empty() -> None:
     assert plain is not None and plain.shared_paths == ()
     empty, _ = parse_factory_md(FACTORY_MD.replace("skills: []\n", "skills: []\nshared_paths:\n"))
     assert empty is not None and empty.shared_paths == ()
+
+
+def test_this_repos_factory_md_shares_the_spec_guides_and_archive() -> None:
+    config, findings = load_factory_md(Path(__file__).resolve().parents[1] / "factory.md")
+    assert config is not None, findings
+    assert {"docs/SPEC.md", "docs/architecture/", "docs/archive/"} <= set(config.shared_paths)
 
 
 @pytest.mark.parametrize(

@@ -24,7 +24,7 @@ finish_line: merge
 rule_engine: on
 ci_runner: factory-linux
 skills: []
-shared_paths: [docs/SPEC.md, docs/decisions/, docs/plans/, README.md]
+shared_paths: [docs/SPEC.md, docs/architecture/, docs/archive/, docs/decisions/, docs/plans/, README.md]
 feeder:
   max_holders_per_path: 4
   exclusive_paths: [model/, lib/dispatch/qa.py, lib/brief/review.py]

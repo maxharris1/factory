@@ -12,9 +12,9 @@ Mac ships `enabled: false` until Max turns it on.
 
 ## Contracts
 
-- [`orch.yml`](orch.yml) lists the projects to poll and the dispatcher settings ([docs/SPEC.md](docs/SPEC.md) section 7). [`config/orch.example.yml`](config/orch.example.yml) is the minimal file.
-- `factory.md` is the per-repo policy ([docs/SPEC.md](docs/SPEC.md) section 6). The generic example is [`docs/factory.example.md`](docs/factory.example.md). Aut0, Cleffy and Tracy examples live under [`examples/`](examples/) and are not those repos.
-- `orch:v1` handoff comments ([docs/SPEC.md](docs/SPEC.md) section 5) are parsed and written by [`lib/handoff.py`](lib/handoff.py).
+- [`orch.yml`](orch.yml) lists the projects to poll and the dispatcher settings ([docs/architecture/config.md](docs/architecture/config.md#7-orchyml-schema) section 7). [`config/orch.example.yml`](config/orch.example.yml) is the minimal file.
+- `factory.md` is the per-repo policy ([docs/architecture/config.md](docs/architecture/config.md#6-factorymd-schema) section 6). The generic example is [`docs/factory.example.md`](docs/factory.example.md). Aut0, Cleffy and Tracy examples live under [`examples/`](examples/) and are not those repos.
+- `orch:v1` handoff comments ([docs/architecture/handoff-format.md](docs/architecture/handoff-format.md#5-handoff-comment-format) section 5) are parsed and written by [`lib/handoff.py`](lib/handoff.py).
 - [`lib/dispatcher.py`](lib/dispatcher.py) applies T1, T1P and T2 through T6 (F1-05 is
   the T3 review round, T4 ship and T5 questions loop) to
   PRs discovered through `orch:state/` GitHub labels (or, on a
@@ -165,7 +165,7 @@ binary.
 ## Device pool
 
 [`machines.yml`](machines.yml) is the F2-01 device inventory
-([docs/SPEC.md](docs/SPEC.md) section 13);
+([docs/architecture/routing.md](docs/architecture/routing.md#13-phase-2-later-add-ons) section 13);
 [`config/machines.example.yml`](config/machines.example.yml) is an example
 with orch on the PC and the box as a remote device. Each device has a `name`, a `tailscale_name`, `slot_max`, `harnesses`,
 `workdir_root`, `ssh_alias`, `enabled` (default `true`) and `drain` (default
@@ -624,7 +624,7 @@ the per-window Linear budget (20 requests, 25,000 complexity) still covers 60
 seconds. A direct Linear read between those cycles (the fresh read before a
 ship or write) counts against the same window, so a 30-second poller makes
 no more Linear calls per hour than a 60-second one, and the webhook's
-`reconcile_seconds` fallback is unchanged (docs/SPEC.md section 7).
+`reconcile_seconds` fallback is unchanged ([docs/architecture/config.md](docs/architecture/config.md#7-orchyml-schema) section 7).
 
 Each polling `gh api` read, including PR comments, check runs and commit
 status, has a 20-second timeout and is tried three times with 2- and 4-second
@@ -2358,7 +2358,7 @@ dashboard:
     method: scp                          # or rsync (the default)
     live: true                           # optional: push status.json on every orch.db change
     # every_minutes: 5                   # omitted: push after every poll cycle
-    # qa_budget_gib: 5                   # optional: QA evidence cap on the PC (docs/SPEC.md)
+    # qa_budget_gib: 5                   # optional: QA evidence cap on the PC (docs/architecture/qa.md)
     interval_seconds: 20                 # only for the `orch dashboard push` loop
 ```
 
