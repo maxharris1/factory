@@ -128,9 +128,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -147,6 +147,7 @@ case $cfg in
   omit-stall.cfg) {omit_stall} ;;
   omit-ci-guard.cfg) {omit_ci_guard} ;;
   Convergence.cfg) {convergence} ;;
+  CiResume.cfg) {ci_resume} ;;
 esac
 exit 0
 """
@@ -156,6 +157,8 @@ TRB_BREAKS = "breaks RebaseDecided '1. ready, CI green: review'"
 STACK_RULES = "NoShipIntoParent, StackHeldStartsNoJob, StackDecided, StackSpendsNoRound"
 PROBE_RULES = ("EarlierRevises", "RebaseReviewGetsNoRound")
 PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(PROBE_RULES)}\\n' > \"$out/report.md\""
+CI_PROBE_RULES = ("ShipOnlyOnGreenHead", "GateCountsRedHeads", "ThirdRedStops")
+CI_PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(CI_PROBE_RULES)}\\n' > \"$out/report.md\""
 BREAK_FIXTURES = {
     "omit-stack-guard": ("NoShipIntoParent", "ship = merge, QA covers the head", "merged"),
     "omit-hold-guard": (
@@ -184,6 +187,7 @@ def fixture_breaks(**override: str) -> dict[str, str]:
         for name, (rule, label, end) in BREAK_FIXTURES.items()
     }
     cases["convergence"] = PROBE_HOLDS
+    cases["ci_resume"] = CI_PROBE_HOLDS
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -357,6 +361,9 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
         "ShipNeedsGreenCi",
         "PendingReviewNeedsKey",
         "StartBeforeCiDecided",
+        "ResumeKeepsCi",
+        "GrantKeepsGate",
+        "RedCountedOnce",
     ],
 )
 @pytest.mark.parametrize(
@@ -427,6 +434,49 @@ def test_check_sh_fails_when_the_convergence_probe_does_not_hold(
             qa_guard=QA_GUARD_BREAKS,
             trb=TRB_BREAKS,
             **fixture_breaks(convergence=probe),
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("probe", "message"),
+    [
+        *(
+            (
+                f"printf '## Rules that hold\\n{', '.join(r for r in CI_PROBE_RULES if r != rule)}\\n' > \"$out/report.md\"",
+                f"CI resume probe did not check {rule}",
+            )
+            for rule in CI_PROBE_RULES
+        ),
+        (
+            "breaks ShipOnlyOnGreenHead '1. approver''s go, fresh review at the same round: review\n2. APPROVE on the current head: ship'",
+            "CI resume probe exited 1, expected 0",
+        ),
+    ],
+    ids=[*(f"no-{rule}" for rule in CI_PROBE_RULES), "breaks"],
+)
+def test_check_sh_fails_when_the_ci_resume_probe_does_not_hold(
+    tmp_path: Path,
+    probe: str,
+    message: str,
+) -> None:
+    _bin_dir, env = sandbox(tmp_path)
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        FAKE_STATECHART.format(
+            chart=ROOT / "model" / "chart.mmd",
+            t1_steps="1. brief and acceptance criteria posted: questions",
+            qa_guard=QA_GUARD_BREAKS,
+            trb=TRB_BREAKS,
+            **fixture_breaks(ci_resume=probe),
         ),
     )
     env["STATECHART"] = str(fake)

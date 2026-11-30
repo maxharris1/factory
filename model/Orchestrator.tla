@@ -106,7 +106,7 @@ TypeOK ==
        priorRevised: 0..1
      ]
   /\ qa \in [gate: BOOLEAN, run: QaRuns, envFails: 0..2]
-  /\ ci \in {"none", "pending", "green", "red"}
+  /\ ci \in {"none", "pending", "green", "red", "red-counted"}
 
 Init ==
   /\ state = "intake"
@@ -152,7 +152,13 @@ QaFollowsHead == qa' = IF flags'.covered THEN qa ELSE QaReset
 
 ReviewedHead == {"review", "ship", "awaiting-ok"}
 
-HoldsHead(s, p) == s \in ReviewedHead \/ (s = "waiting-max" /\ p \in {"review", "ship", "repeat"})
+\* With start_before_ci, BLOCKED and capped keep the reviewed head's CI as read,
+\* since a go resumes that head. Without it review starts only on green, which
+\* the resume reads again.
+HoldsHead(s, p) ==
+  \/ s \in ReviewedHead
+  \/ flags.startBeforeCi /\ s \in {"blocked", "capped"}
+  \/ (s = "waiting-max" /\ p \in {"review", "ship", "repeat"})
 
 HeadHeld == HoldsHead(IF state = "handed-off-externally" THEN external ELSE state, paused)
 
@@ -403,7 +409,14 @@ CiSettles ==
 ReviseReadsCi == ci # "pending" /\ (ci = "red" => counts.gate < 2)
 
 ReviseGate(c) ==
-  IF ~flags.startBeforeCi THEN c ELSE [c EXCEPT !.gate = IF ci = "red" THEN @ + 1 ELSE 0]
+  IF ci = "red" THEN [c EXCEPT !.gate = @ + 1]
+  ELSE IF ci = "green" /\ flags.startBeforeCi THEN [c EXCEPT !.gate = 0]
+  ELSE c
+
+\* The gate counts a red head once (ci_events). A REVISE that caps on red keeps
+\* the head, so an overrule's next verdict reads it as already counted.
+ReviseCiFollowsHead ==
+  IF ci = "red" /\ state' = "capped" THEN ci' = "red-counted" ELSE CiFollowsHead
 
 PastCap == counts.round > cap + counts.extra
 
@@ -498,7 +511,7 @@ T3Revise ==
              /\ state' = "capped"
              /\ counts' = ReviseGate(Counted([counts EXCEPT !.round = cap + counts.extra, !.deaths = 0], low))
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ ReviseCiFollowsHead
 
 \* #2150. Past the cap, the round saturates for TLC, as in T3Repeat.
 T3Continue ==
@@ -527,7 +540,7 @@ T3Stalled ==
   /\ counts' = ReviseGate(Counted([counts EXCEPT !.deaths = 0,
        !.round = IF PastCap THEN @ ELSE @ + 1], FALSE))
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ ReviseCiFollowsHead
 
 \* #2125. A REVISE that blocks again on an earlier round's finding. Past the
 \* cap, the round saturates for TLC, as extra does.
@@ -594,12 +607,12 @@ T4Approve ==
 T4ApproveCiRed ==
   /\ "T4" \notin Omit
   /\ state = "review"
-  /\ ~flags.startBeforeCi \/ ci = "red"
-  /\ counts.gate < 2
+  /\ ~flags.startBeforeCi \/ ci \in {"red", "red-counted"}
+  /\ counts.gate < 2 \/ ci = "red-counted"
   /\ state' = "fixing"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = TRUE, !.rebase = "none"]
-  /\ counts' = [counts EXCEPT !.gate = @ + 1, !.deaths = 0]
+  /\ counts' = [counts EXCEPT !.gate = IF ci = "red-counted" THEN @ ELSE @ + 1, !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -846,7 +859,7 @@ MaxOkAnotherRound ==
   /\ state' = "fixing"
   /\ keep
   /\ flags' = flags
-  /\ counts' = [counts EXCEPT !.deaths = 0, !.gate = 0, !.extra = 1]
+  /\ counts' = [counts EXCEPT !.deaths = 0, !.extra = 1]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -901,7 +914,7 @@ RepeatAnotherRound ==
   /\ state' = "fixing"
   /\ keep
   /\ flags' = flags
-  /\ counts' = [counts EXCEPT !.deaths = 0, !.gate = 0,
+  /\ counts' = [counts EXCEPT !.deaths = 0,
        !.extra = IF counts.round >= cap + counts.extra THEN 1 ELSE @]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -960,7 +973,7 @@ RebaseQueued ==
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE,
        !.rebase = IF state = "capped" THEN "capped" ELSE "other"]
-  /\ counts' = [counts EXCEPT !.deaths = 0, !.gate = 0]
+  /\ counts' = [counts EXCEPT !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -1351,6 +1364,7 @@ RepeatDecided ==
 T4Decided ==
   /\ state = "review" /\ ci = "green" => ENABLED T4Approve
   /\ state = "review" /\ counts.gate < 2 /\ (~flags.startBeforeCi \/ ci = "red") => ENABLED T4ApproveCiRed
+  /\ state = "review" /\ ci = "red-counted" => ENABLED T4ApproveCiRed
   /\ state = "ship" /\ flags.stack # "held" => ENABLED T4PatchDiffers
   /\ state = "ship" /\ flags.covered /\ QaCovers /\ flags.stack = "none" =>
        ENABLED T4ShipMerge /\ ENABLED T4ShipHandoff /\ ENABLED T4ShipAfter
@@ -1524,7 +1538,7 @@ ShipNeedsGreenCi ==
 PendingReviewNeedsKey ==
   ci = "pending" =>
     /\ flags.startBeforeCi
-    /\ Prior = "review" \/ (Prior = "waiting-max" /\ paused \in {"review", "repeat"})
+    /\ Prior \in {"review", "blocked"} \/ (Prior = "waiting-max" /\ paused \in {"review", "repeat"})
 
 StartBeforeCiDecided ==
   /\ flags.startBeforeCi /\ state \in {"building", "fixing"} /\ flags.rebase = "none"
@@ -1540,6 +1554,20 @@ StartBeforeCiDecided ==
        /\ ~ENABLED T4Approve
   /\ state = "review" /\ ci = "red" /\ counts.gate = 2 =>
        ENABLED T4ApproveCiRedStuck /\ ENABLED T3ReviseCiRedStuck
+  /\ state = "review" /\ ci = "red-counted" =>
+       /\ ENABLED (T4ApproveCiRed /\ counts'.gate = counts.gate)
+       /\ ~ENABLED T4Approve /\ ~ENABLED T4ApproveCiRedStuck /\ ~ENABLED T3ReviseCiRedStuck
+
+\* Without start_before_ci the held CI is already green (CiAtReviewedHead).
+ResumeKeepsCi ==
+  [][(flags.startBeforeCi /\ state \in {"blocked", "capped"} /\ state' = "review") => ci' = ci]_vars
+
+\* Only a green read resets the consecutive-red gate, not a go that grants a round.
+GrantKeepsGate ==
+  [][(state \in {"capped", "waiting-max"} /\ state' = "fixing") => counts'.gate = counts.gate]_vars
+
+RedCountedOnce ==
+  [][(ci = "red-counted") => counts'.gate <= counts.gate]_vars
 
 ChartEdges ==
   /\ state = "intake" /\ configOk => ENABLED IntakeBrief
@@ -1590,6 +1618,7 @@ RoundsSlice ==
   /\ ~flags.reopenHold \/ (state = "fixing" /\ counts.gate = 0 /\ counts.deaths = 0)
   /\ cap \in {0, 3}
   /\ counts.deaths = 0 \/ counts.gate = 0
+  /\ flags.rebase = "none" \/ counts.gate = 0
   /\ flags.stack = "none" \/ state \in {"intake", "questions", "building", "review", "ship"}
   /\ \/ ~flags.planOk
      \/ /\ counts.round = 0
