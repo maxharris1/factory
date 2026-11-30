@@ -190,17 +190,28 @@ def _prepare_locked(
 def _set_aside_corrupt_locked(
     root: Path, repo: str, clone: Path, error: WorktreeError, log: Log | None
 ) -> bool:
-    if not clone.exists() or _clone_sound(clone):
+    if not clone.exists() or _clone_sound(clone) or _clone_in_use(root, repo, clone):
         return False
-    for record in (root / "jobs").glob("*.json"):
-        data = _read_record(record)
-        if data is not None and data.get("repo") == repo:
-            return False
     broken = clone.with_name(f"{clone.name}.broken-{time.time_ns()}")
     clone.rename(broken)
     if log is not None:
         log(f"set aside corrupt clone {clone} as {broken}: {_one_line(error)}")
     return True
+
+
+def _clone_in_use(root: Path, repo: str, clone: Path) -> bool:
+    for record in (root / "jobs").glob("*.json"):
+        data = _read_record(record)
+        if data is not None and data.get("repo") == repo:
+            return True
+    for gitdir in clone.glob("worktrees/*/gitdir"):
+        try:
+            target = gitdir.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return True
+        if os.path.lexists(gitdir.parent / target):
+            return True
+    return False
 
 
 def _clone_sound(clone: Path) -> bool:
@@ -237,10 +248,14 @@ def detached_checkout(root: Path, repo: str, head: str, template: str) -> Iterat
     """
     if not _SHA.match(head):
         raise WorktreeError(f"head {head!r} is not a commit SHA")
-    clone = fetched_clone(root, repo, (head,), template)
+    clone = _clone_path(root, repo)
+    url = template.format(repo=repo)
+    check_remote_url(url)
     with tempfile.TemporaryDirectory(prefix="orch-checkout-") as scratch:
         path = Path(scratch) / "checkout"
         with _clone_lock(clone):
+            _ensure_clone(clone, url)
+            _target(clone, head)
             _git(clone, "worktree", "add", "--detach", "--quiet", str(path), head)
         try:
             yield path
