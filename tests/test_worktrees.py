@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from lib import worktrees
+from lib import pre_ready, worktrees
+from lib.factory_md import CheckCommand
 from lib.worktrees import WorktreeError
 
 GIT_ENV = {
@@ -536,3 +537,127 @@ def test_an_exited_unreaped_process_is_not_alive() -> None:
         assert worktrees.pid_alive(child.pid, None) is False
     finally:
         child.wait()
+
+
+def _broken(root: Path) -> list[Path]:
+    return sorted((root / "clones" / "acme").glob("widgets.git.broken-*"))
+
+
+def _plant_junk_clone(root: Path) -> Path:
+    clone = root / "clones" / "acme" / "widgets.git"
+    clone.mkdir(parents=True)
+    (clone / "HEAD").write_text("junk\n", encoding="utf-8")
+    return clone
+
+
+def test_corrupt_clone_with_no_records_is_set_aside_and_rebuilt(
+    tmp_path: Path, origin: dict
+) -> None:
+    root = tmp_path / "work"
+    clone = _plant_junk_clone(root)
+    messages: list[str] = []
+
+    checkout = prepare(root, origin, 1, log=messages.append)
+
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == origin["main"]
+    [broken] = _broken(root)
+    assert (broken / "HEAD").read_text(encoding="utf-8") == "junk\n"
+    git("--git-dir", str(clone), "fsck", "--connectivity-only")
+    assert len(messages) == 1
+    assert str(clone) in messages[0] and str(broken) in messages[0], messages
+
+
+def test_a_garbage_remote_tracking_ref_is_set_aside_and_rebuilt(
+    tmp_path: Path, origin: dict
+) -> None:
+    root = tmp_path / "work"
+    first = prepare(root, origin, 1)
+    assert worktrees.finish(first, lambda _m: None) is True
+    (first.clone / "refs" / "remotes" / "origin" / "main").write_text(
+        "garbage\n", encoding="utf-8"
+    )
+    messages: list[str] = []
+
+    checkout = prepare(root, origin, 2, log=messages.append)
+
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == origin["main"]
+    [broken] = _broken(root)
+    assert (broken / "refs" / "remotes" / "origin" / "main").read_text() == "garbage\n"
+    assert len(messages) == 1
+
+
+def test_corrupt_clone_named_by_a_job_record_still_raises(
+    tmp_path: Path, origin: dict
+) -> None:
+    root = tmp_path / "work"
+    clone = _plant_junk_clone(root)
+    (root / "jobs").mkdir()
+    (root / "jobs" / f"{job_id(9)}.json").write_text(
+        json.dumps({"job_id": job_id(9), "repo": "acme/widgets"}), encoding="utf-8"
+    )
+
+    with pytest.raises(WorktreeError):
+        prepare(root, origin, 1)
+
+    assert (clone / "HEAD").read_text(encoding="utf-8") == "junk\n"
+    assert _broken(root) == []
+
+
+def test_network_failure_with_a_sound_clone_still_raises(
+    tmp_path: Path, origin: dict
+) -> None:
+    root = tmp_path / "work"
+    first = prepare(root, origin, 1)
+    assert worktrees.finish(first, lambda _m: None) is True
+    before = git("--git-dir", str(first.clone), "rev-parse", "refs/remotes/origin/main")
+    gone = {**origin, "template": f"file://{tmp_path}/nowhere/{{repo}}.git"}
+
+    with pytest.raises(WorktreeError):
+        prepare(root, gone, 2)
+
+    assert _broken(root) == []
+    after = git("--git-dir", str(first.clone), "rev-parse", "refs/remotes/origin/main")
+    assert after == before == origin["main"]
+
+
+def test_first_fetch_from_an_unreachable_origin_still_raises(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    gone = {"template": f"file://{tmp_path}/nowhere/{{repo}}.git"}
+
+    with pytest.raises(WorktreeError):
+        prepare(root, gone, 1)
+
+    assert _broken(root) == []
+
+
+def test_a_live_detached_checkout_keeps_its_corrupt_clone(tmp_path: Path, origin: dict) -> None:
+    root = tmp_path / "work"
+    head = origin["main"]
+    gate = CheckCommand("true", 5)
+    environ = dict(os.environ)
+    with worktrees.detached_checkout(root, "acme/widgets", head, origin["template"]) as path:
+        clone = root / "clones" / "acme" / "widgets.git"
+        (clone / "refs" / "remotes" / "origin" / "main").write_text("garbage\n", encoding="utf-8")
+        assert pre_ready.run(gate, path, head, environ).outcome == "passed"
+
+        with pytest.raises(WorktreeError):
+            prepare(root, origin, 2, head)
+
+        assert _broken(root) == []
+        assert pre_ready.run(gate, path, head, environ).outcome == "passed"
+
+
+def test_a_stale_worktree_entry_does_not_keep_a_corrupt_clone(
+    tmp_path: Path, origin: dict
+) -> None:
+    root = tmp_path / "work"
+    head = origin["main"]
+    with worktrees.detached_checkout(root, "acme/widgets", head, origin["template"]) as path:
+        clone = root / "clones" / "acme" / "widgets.git"
+        git("--git-dir", str(clone), "worktree", "lock", str(path))
+    (clone / "refs" / "remotes" / "origin" / "main").write_text("garbage\n", encoding="utf-8")
+
+    checkout = prepare(root, origin, 2, head)
+
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == head
+    assert len(_broken(root)) == 1

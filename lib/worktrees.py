@@ -146,27 +146,82 @@ def prepare(
     check_remote_url(url)
     jobs.mkdir(parents=True, exist_ok=True)
     with _clone_lock(clone):
-        _ensure_clone(clone, url)
-        if checkout.path.exists():
-            if not checkout.record.is_file() or not (checkout.path / ".git").is_file():
-                raise WorktreeError(f"{checkout.path} exists and is not this job's worktree")
-            reused = replace(checkout, start=recorded_start(checkout.record))
-            _write_record(reused, pid)
-            return reused
-        if adopt is not None:
-            adopted = _adopt_kept(root, adopt, checkout, pid, log)
-            if adopted is not None:
-                return adopted
-        target = _target(clone, head)
-        start = _git(clone, "rev-parse", "--verify", f"{target}^{{commit}}").strip()
-        checkout = replace(checkout, start=start)
-        _write_record(checkout, pid)
         try:
-            _git(clone, "worktree", "add", "--detach", "--quiet", str(checkout.path), start)
-        except WorktreeError:
-            checkout.record.unlink(missing_ok=True)
-            raise
+            return _prepare_locked(root, checkout, url, head, pid, adopt, log)
+        except WorktreeError as exc:
+            if not _set_aside_corrupt_locked(root, repo, clone, exc, log):
+                raise
+        return _prepare_locked(root, checkout, url, head, pid, adopt, log)
+
+
+def _prepare_locked(
+    root: Path,
+    checkout: JobCheckout,
+    url: str,
+    head: str | None,
+    pid: int | None,
+    adopt: str | None,
+    log: Log | None,
+) -> JobCheckout:
+    clone = checkout.clone
+    _ensure_clone(clone, url)
+    if checkout.path.exists():
+        if not checkout.record.is_file() or not (checkout.path / ".git").is_file():
+            raise WorktreeError(f"{checkout.path} exists and is not this job's worktree")
+        reused = replace(checkout, start=recorded_start(checkout.record))
+        _write_record(reused, pid)
+        return reused
+    if adopt is not None:
+        adopted = _adopt_kept(root, adopt, checkout, pid, log)
+        if adopted is not None:
+            return adopted
+    target = _target(clone, head)
+    start = _git(clone, "rev-parse", "--verify", f"{target}^{{commit}}").strip()
+    checkout = replace(checkout, start=start)
+    _write_record(checkout, pid)
+    try:
+        _git(clone, "worktree", "add", "--detach", "--quiet", str(checkout.path), start)
+    except WorktreeError:
+        checkout.record.unlink(missing_ok=True)
+        raise
     return checkout
+
+
+def _set_aside_corrupt_locked(
+    root: Path, repo: str, clone: Path, error: WorktreeError, log: Log | None
+) -> bool:
+    if not clone.exists() or _clone_sound(clone) or _clone_in_use(root, repo, clone):
+        return False
+    broken = clone.with_name(f"{clone.name}.broken-{time.time_ns()}")
+    clone.rename(broken)
+    if log is not None:
+        log(f"set aside corrupt clone {clone} as {broken}: {_one_line(error)}")
+    return True
+
+
+def _clone_in_use(root: Path, repo: str, clone: Path) -> bool:
+    for record in (root / "jobs").glob("*.json"):
+        data = _read_record(record)
+        if data is not None and data.get("repo") == repo:
+            return True
+    for gitdir in clone.glob("worktrees/*/gitdir"):
+        try:
+            target = gitdir.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return True
+        if os.path.lexists(gitdir.parent / target):
+            return True
+    return False
+
+
+def _clone_sound(clone: Path) -> bool:
+    # An explicit --git-dir keeps git from discovering a repository above a junk directory.
+    try:
+        _git(clone.parent, f"--git-dir={clone}", "rev-parse", "--git-dir")
+        _git(clone.parent, f"--git-dir={clone}", "fsck", "--connectivity-only")
+    except WorktreeError:
+        return False
+    return True
 
 
 def fetched_clone(root: Path, repo: str, heads: tuple[str, ...], template: str) -> Path:
@@ -193,10 +248,14 @@ def detached_checkout(root: Path, repo: str, head: str, template: str) -> Iterat
     """
     if not _SHA.match(head):
         raise WorktreeError(f"head {head!r} is not a commit SHA")
-    clone = fetched_clone(root, repo, (head,), template)
+    clone = _clone_path(root, repo)
+    url = template.format(repo=repo)
+    check_remote_url(url)
     with tempfile.TemporaryDirectory(prefix="orch-checkout-") as scratch:
         path = Path(scratch) / "checkout"
         with _clone_lock(clone):
+            _ensure_clone(clone, url)
+            _target(clone, head)
             _git(clone, "worktree", "add", "--detach", "--quiet", str(path), head)
         try:
             yield path
