@@ -2459,9 +2459,11 @@ the working directory when `--directory` is empty.
 `Conflicts=factory-dashboard.service` keeps the two from running at once.
 The HTTP server answers GET and HEAD (and, with GitHub actions on, POST
 under `/api`, below) only. It answers only for `/`, `/status.json`, the
-eight pages (`/index.html`, `/job.html`, `/activity.html`,
+eight live pages (`/index.html`, `/job.html`, `/activity.html`,
 `/efficiency.html`, `/evals.html`, `/health.html`, `/ticket.html`,
-`/settings.html`),
+`/settings.html`), the new shell's eight (`/floor.html`, `/inbox.html`,
+`/backlog.html`, `/tickets.html`, `/story.html`, `/report.html`,
+`/machine.html`, `/accounts.html`),
 `/tickets.json`, `/evals.json` and a QA run's evidence under
 `/qa/runs/<run_id>`. Every other path (the weekly `weekly-*.json` reports
 included), dot-file, `..` or encoded slash is a 404, and no directory is
