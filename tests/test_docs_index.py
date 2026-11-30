@@ -2,6 +2,7 @@ import re
 import sys
 from dataclasses import dataclass
 from functools import cache
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -26,8 +27,16 @@ CHECKED = sorted({
 })
 
 MARKDOWN = MarkdownIt("commonmark").enable(["table", "strikethrough"])
-HTML_ANCHOR = re.compile(r"<a\s[^>]*\bname=\"([^\"]+)\"|\bid=\"([^\"]+)\"")
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+class HtmlAnchors(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.anchors: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.anchors.update(value for name, value in attrs if value and (name == "id" or (name, tag) == ("name", "a")))
 
 
 @dataclass(frozen=True)
@@ -62,7 +71,7 @@ def parse(path: Path) -> Doc:
     tokens = MARKDOWN.parse(path.read_text(encoding="utf-8"), env)
     levels: list[int] = []
     texts: list[str] = []
-    anchors: set[str] = set()
+    html = HtmlAnchors()
     links = [ref["href"] for ref in env.get("references", {}).values()]
     for i, token in enumerate(tokens):
         if token.type == "heading_open":
@@ -70,13 +79,14 @@ def parse(path: Path) -> Doc:
             texts.append(rendered_text(tokens[i + 1]))
         for t in [token, *(token.children or [])]:
             if t.type in ("html_block", "html_inline"):
-                anchors.update(a or b for a, b in HTML_ANCHOR.findall(t.content))
+                html.feed(t.content)
             elif t.type == "link_open":
                 links.append(t.attrs["href"])
             elif t.type == "image":
                 links.append(t.attrs["src"])
+    html.close()
     slugs = github_slugs(texts)
-    return Doc(path, tuple(zip(levels, slugs)), frozenset(slugs) | anchors, tuple(dict.fromkeys(links)))
+    return Doc(path, tuple(zip(levels, slugs)), frozenset(slugs) | html.anchors, tuple(dict.fromkeys(links)))
 
 
 def broken(doc: Doc) -> list[str]:
@@ -135,6 +145,20 @@ def test_anchor_lookalike_in_a_code_span_is_not_an_anchor(tmp_path, monkeypatch)
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     doc = write_doc(tmp_path / "doc.md", 'Write `id="example"` here and see [Section](#example).\n\n<a id="real"></a>[Real](#real)\n')
     assert broken(parse(doc)) == ["#example: no heading #example in doc.md"]
+
+
+@pytest.mark.parametrize("anchor", ['<!-- id="example" -->', '<span data-id="example">text</span>', '<p>id="example"</p>', '<span name="example">x</span>'])
+def test_text_that_only_looks_like_an_anchor_is_not_an_anchor(tmp_path, monkeypatch, anchor):
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    doc = write_doc(tmp_path / "doc.md", f"{anchor}\n\n[Section](#example)\n")
+    assert broken(parse(doc)) == ["#example: no heading #example in doc.md"]
+
+
+@pytest.mark.parametrize("anchor", ["<a id='real'></a>", '<a id="real"></a>', "<a id=real></a>", '<div ID="real">\n\ntext\n\n</div>', "Inline <span class=x id='real'>here</span>.", "<a name='real'></a>"])
+def test_html_element_id_is_an_anchor(tmp_path, monkeypatch, anchor):
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    doc = write_doc(tmp_path / "doc.md", f"{anchor}\n\n[Section](#real)\n")
+    assert broken(parse(doc)) == []
 
 
 def test_heading_slugs_follow_github(tmp_path):

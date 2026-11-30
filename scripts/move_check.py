@@ -153,8 +153,9 @@ def recording_destinations(rule: RuleFuncInlineType, label_offset: int, disable_
             pos = parseLinkLabel(state, start + label_offset, disable_nested) + 2
             while state.src[pos] in " \t\n":
                 pos += 1
-            end = parseLinkDestination(state.src, pos, state.posMax).pos
-            state.env["destinations"].setdefault(state.src, set()).add((pos, end))
+            destination = parseLinkDestination(state.src, pos, state.posMax)
+            if destination.ok:
+                state.env["destinations"].setdefault(state.src, set()).add((pos, destination.pos))
         return matched
 
     return record

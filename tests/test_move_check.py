@@ -162,6 +162,10 @@ def test_markdown_line_whose_text_changed_beyond_its_links_is_missing(tmp_path):
     ("> - See [one](old.md).", "> - See [one](new.md)."),
     ("## Part [one](old.md) ##", "## Part [one](new.md) ##"),
     ("[![badge](old.svg)](old.md)", "[![badge](new.svg)](new.md)"),
+    ("See [one]().", "See [one](new.md)."),
+    ("See [one](new.md).", "See [one]()."),
+    ("See [one]( ) and ![logo]().", "See [one]( new.md) and ![logo](new.png)."),
+    ("See [one](<>).", "See [one](new.md)."),
 ])
 def test_markdown_line_whose_only_change_is_a_link_destination_is_relinked(tmp_path, base, dest):
     root = repo(tmp_path, {"SPEC.md": f"# Spec\n\n{base}\n"})
