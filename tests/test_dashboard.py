@@ -1029,6 +1029,8 @@ devices:
             "local": True,
             "placeholder": False,
             "harnesses": ["claude", "codex", "cursor"],
+            "probe": None,
+            "local_overrides": [],
         },
         {
             "name": "pc",
@@ -1039,6 +1041,8 @@ devices:
             "local": False,
             "placeholder": True,
             "harnesses": ["claude"],
+            "probe": None,
+            "local_overrides": [],
         },
     ]
     assert "tail68624b" not in json.dumps(slots)

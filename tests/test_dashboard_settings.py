@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from lib import live_settings
+from lib import health, live_settings
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
 from lib.dashboard_page import LIVE_PAGES
-from lib.settings_apply import Applier, SettingsRequest, append_audit, claim_lock
+from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, claim_lock
 from tests import test_dashboard_layout as layout
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
 from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _section, _text, needs_node
@@ -72,6 +72,52 @@ def test_device_rows_carry_local_and_drain(tmp_path: Path) -> None:
     rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
     assert {name: (row["local"], row["drain"], row["held"]) for name, row in rows.items()} == {
         "box": (True, True, 3), "pc": (False, False, 0), "mac": (False, False, 0)}
+
+
+def _probed(tmp_path: Path, *results: tuple[str, float]) -> dict[str, dict]:
+    clock = [NOW]
+    store = health.HealthStore(tmp_path / "orch.db", devices={"box", "pc", "mac"},
+                               clock=lambda: clock[0], uptime=lambda: None)
+    for result, at in results:
+        clock[0] = at
+        record = store.beat if result == "answered" else store.checked
+        record(health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
+    return {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
+
+
+def test_a_device_that_failed_its_last_probe_carries_the_failure_text(tmp_path: Path) -> None:
+    rows = _probed(tmp_path, ("answered", NOW - 240), ("failed", NOW - 60))
+    assert rows["pc"]["probe"] == {"tried_at": NOW - 60, "tried_age_seconds": 60, "answered": False,
+                                   "answered_at": NOW - 240, "error": "unreachable, last reached 4m ago"}
+
+
+def test_a_device_that_answered_carries_the_time_it_answered(tmp_path: Path) -> None:
+    rows = _probed(tmp_path, ("failed", NOW - 90), ("answered", NOW - 30))
+    assert rows["pc"]["probe"] == {"tried_at": NOW - 30, "tried_age_seconds": 30, "answered": True,
+                                   "answered_at": NOW - 30, "error": None}
+
+
+def test_no_probe_is_tried_on_the_local_or_a_disabled_device(tmp_path: Path) -> None:
+    rows = _probed(tmp_path, ("answered", NOW - 30))
+    assert (rows["box"]["probe"], rows["mac"]["probe"]) == (None, None)
+
+
+def test_a_device_with_slot_max_in_machines_local_yml_lists_it(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    (tmp_path / "machines.local.yml").write_text(
+        "devices:\n  - name: pc\n    slot_max: 4\n    ssh_alias: pc-local\n", encoding="utf-8")
+    rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
+    assert {name: row["local_overrides"] for name, row in rows.items()} == {
+        "box": [], "pc": ["slot_max"], "mac": []}
+    assert rows["pc"]["slot_max"] == 4
+
+
+def test_local_overrides_name_every_field_settings_apply_refuses(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    (tmp_path / "machines.local.yml").write_text(
+        "devices:\n  - {name: pc, enabled: true, drain: false, slot_max: 4}\n", encoding="utf-8")
+    rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
+    assert rows["pc"]["local_overrides"] == sorted(FIELDS)
 
 
 def test_settings_results_keep_only_audit_keys_oldest_first(tmp_path: Path) -> None:

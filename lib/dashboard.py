@@ -199,6 +199,7 @@ import sqlite3
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -209,7 +210,7 @@ import yaml
 from lib import account_doctor, attention, disk_wake, epoch, exposure
 from lib import health as component_health
 from lib import live_settings, routing_settings
-from lib.config_overlay import apply_overlay
+from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
@@ -318,6 +319,7 @@ _OUTCOME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 _ROUND = re.compile(r"[0-9]{1,3}/[0-9]{1,3}")
 _DETAIL_ROUND = "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.round') END"
 MACHINES_MAX_BYTES = 256 * 1024
+_LIVE_FIELDS = frozenset(f.name for f in fields(live_settings.Switch))
 WAIT_RECIPIENTS = ("claude", "codex", "cursor", "gemini")
 HARNESSES = ("claude", "codex", "cursor", "gemini")
 TRACKERS = ("github", "linear")
@@ -973,11 +975,6 @@ def collect_snapshot(
         for value in (log_mtime, db["newest_error_at"], db["newest_deferral_at"])
         if value is not None
     ]
-    # One slot count per device (#90): a running harness job with no
-    # placement runs on the orch host, so it counts in that host's held slots,
-    # and slots.box.running is every running job on the host, placed or not.
-    devices, box_max = _machines(machine_items, host, db["held"], unplaced=db["unplaced_running"])
-    box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     attach_telemetry([*db["running"], *db["queued"]], telemetry, now)
     report = component_health.load_report(
         db_path,
@@ -987,6 +984,17 @@ def collect_snapshot(
         orch=orch,
         uptime=uptime,
     )
+    probes = {
+        c.device: c for c in report.components if c.component == component_health.DEVICE_PROBE
+    }
+    overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
+    # One slot count per device (#90): a running harness job with no
+    # placement runs on the orch host, so it counts in that host's held slots,
+    # and slots.box.running is every running job on the host, placed or not.
+    devices, box_max = _machines(
+        machine_items, host, db["held"], probes, overrides, now, unplaced=db["unplaced_running"]
+    )
+    box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     for item in db["queued"]:
         flag = report.no_waiter_for(item["recipient"])
         if flag is not None:
@@ -2900,6 +2908,9 @@ def _machines(
     items: list[dict],
     host: str,
     held: dict[str, int],
+    probes: Mapping[str, component_health.Component],
+    overrides: Mapping[str, frozenset[str]],
+    now: float,
     *,
     unplaced: int = 0,
 ) -> tuple[list[dict], int | None]:
@@ -2919,6 +2930,8 @@ def _machines(
             harnesses if isinstance(harnesses, list) else ()
         )
         enabled = item.get("enabled", True)
+        probe = probes.get(item["name"])
+        placeholder = _has_placeholder(item)
         devices.append(
             {
                 "name": _clean(item["name"], 40),
@@ -2928,15 +2941,30 @@ def _machines(
                 "enabled": enabled is True,
                 "drain": item.get("drain") is True,
                 "local": item["name"] == host,
-                "placeholder": _has_placeholder(item),
+                "placeholder": placeholder,
                 "harnesses": sorted(
                     {str(name) for name in names if str(name) in HARNESSES}
                 ),
+                "probe": None
+                if probe is None or item["name"] == host or enabled is not True or placeholder
+                else _probe(probe, now),
+                "local_overrides": sorted(_LIVE_FIELDS & overrides.get(item["name"], frozenset())),
             }
         )
         if item["name"] == host:
             box_max = slot_max if box_max is None else box_max
     return devices, box_max
+
+
+def _probe(c: component_health.Component, now: float) -> dict:
+    answered = c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0)
+    return {
+        "tried_at": c.checked_at,
+        "tried_age_seconds": _age(now, c.checked_at),
+        "answered": answered,
+        "answered_at": c.last_seen,
+        "error": None if answered else c.reason,
+    }
 
 
 def _audit_value(value: object) -> object:
