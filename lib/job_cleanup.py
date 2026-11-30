@@ -20,7 +20,8 @@ its logs, results and worker records with the `.run/`, `.brief.md` and
 deletes `.claimed`, the `.tmp` temp dir and the folder, and writes
 `kept.json` last. Dependency, build and cache trees git does not track are
 deleted before anything is saved. A HOLD then prunes the bot's
-`jobs-kept/` to its 15 newest archives, none older than a day. A folder
+`jobs-kept/` to its KEPT_KEEP newest archives, none older than
+KEPT_MAX_AGE_SECONDS. A folder
 that is a dead owner's worktree has its uncommitted work saved as
 `jobs-kept/<job-id>/worktree.patch` and its unpushed commits pinned as
 `refs/orch-kept/<job-id>` just before that rename, and its `<job-id>.json`

@@ -9,7 +9,7 @@ same one level down in a subfolder that is a checkout (the local layout's
 when they hold their own `.git`. Other trees, symlinks and the checkout itself
 are not kept. Before a finish saves the folder's work, `strip_artifacts`
 deletes every HEAVY_TREES directory (dependencies, build output, caches) in it
-that holds no file git tracks (#2297). The record goes to `kept.json.tmp`
+that holds no file git tracks. The record goes to `kept.json.tmp`
 before the folder is deleted and is renamed to `kept.json` last, so a
 `kept.json` means the archive is whole. Retiring with the siblings also deletes
 the job's temp dir `jobs/<id>.tmp`. A crash after the `.gone` rename leaves
