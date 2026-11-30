@@ -859,6 +859,5 @@ def _freshness(found: list[tuple[Reading, str | None]], now: float) -> Freshness
             int(max(0.0, now - max(r.observed_at for r in numbers))),
         )
     newest, source = max(found, key=lambda pair: pair[0].observed_at)
-    return Freshness(
-        "no reading", int(max(0.0, now - newest.observed_at)), f"{source or 'its source'} replied without usable rate limits"
-    )
+    reason = f"{source or 'its source'} replied without usable rate limits"
+    return Freshness("no reading", int(max(0.0, now - newest.observed_at)), reason)
