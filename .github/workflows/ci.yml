@@ -75,11 +75,13 @@ jobs:
           changed=$(git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA")
           if grep -qxF \
             -e .github/workflows/ci.yml \
+            -e lib/device_memory.py \
             -e lib/device_monitor.py \
             -e lib/job_run.py \
             -e lib/process_tree.py \
             -e lib/qa_evidence.py \
             -e lib/remote.py \
+            -e tests/test_device_memory.py \
             -e tests/test_job_run.py \
             -e tests/test_process_discovery.py \
             -e tests/test_qa_evidence_recycle.py \
@@ -136,6 +138,7 @@ jobs:
       - run: pytest tests/test_process_discovery.py tests/test_remote_tree.py tests/test_remote_start.py::test_a_lost_box_jobs_untagged_orphan_born_after_the_last_look_is_killed -p no:xdist -s -rs
       - run: pytest tests/test_job_run.py -k macos -p no:xdist -s -rs -v
       - run: pytest tests/test_qa_evidence_recycle.py -p no:xdist -rs
+      - run: pytest tests/test_device_memory.py tests/test_remote_start.py::test_real_mac_memory_reads_on_the_host_and_over_ssh -p no:xdist -s -rs -v
 
   macos-pickup:
     needs: changes
