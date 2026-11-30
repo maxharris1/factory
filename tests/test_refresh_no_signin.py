@@ -149,7 +149,7 @@ def test_the_scheduled_pass_runs_no_login_command_and_moves_no_reply(tmp_path: P
 
 def test_the_pass_and_the_wake_import_no_sign_in_module() -> None:
     imported: set[str] = set()
-    for module in ("usage_refresh", "signin_wake"):
+    for module in ("usage_refresh", "signin_wake", "usage_record"):
         tree = ast.parse((ROOT / "lib" / f"{module}.py").read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -161,9 +161,9 @@ def test_the_pass_and_the_wake_import_no_sign_in_module() -> None:
     assert not parts & SIGN_IN_MODULES, f"imported names: {sorted(imported)}"
 
     loaded = subprocess.run(
-        [sys.executable, "-c", "import sys, lib.usage_refresh, lib.signin_wake; "
+        [sys.executable, "-c", "import sys, lib.usage_refresh, lib.signin_wake, lib.usage_record; "
          "print('\\n'.join(sorted(name for name in sys.modules if name.startswith('lib.'))))"],
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.split()
-    assert {"lib.usage_refresh", "lib.signin_wake"} <= set(loaded)
+    assert {"lib.usage_refresh", "lib.signin_wake", "lib.usage_record"} <= set(loaded)
     assert not {f"lib.{module}" for module in SIGN_IN_MODULES} & set(loaded), loaded

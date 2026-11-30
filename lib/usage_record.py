@@ -11,18 +11,30 @@ id and the reserved device `external`, keyed by the account id, and in
 usage_account_readings once `orch usage migrate` has created it. It never
 replaces a reading with a newer source time.
 Only the account id, the window and numbers are written.
+
+`remind` is the poller's nudge for those records. An account whose harness
+is NOT_TRACKED has its newest record `due` on an America/New_York calendar
+day, weekends included, when it is over STALE_SECONDS old or from an earlier
+day, and no pass stamped that day in `usage_record_reminder`. Each stale
+record queues one Grok wake asking Max to run `orch usage record`; the
+table keeps the announced record's time, so only a newer record rearms it.
+Nothing here reads a credential file.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from lib.machines_yml import EXTERNAL as EXTERNAL_HARNESS
 from lib.machines_yml import MachinesConfig
+from lib.queue import Job, JobRequest, SQLiteJobQueue
 from lib.usage_readings import (
     ACCOUNT_READINGS,
     ACCOUNT_READINGS_UPSERT,
@@ -31,13 +43,19 @@ from lib.usage_readings import (
     EXTERNAL_JOB,
     NOT_TRACKED,
     RESET_HORIZON_SECONDS,
+    STALE_SECONDS,
     TABLE,
     ensure_table,
+    newest_by_account,
     reset_time,
+    stored,
     tables,
     used_fraction,
 )
 
+ZONE = ZoneInfo("America/New_York")
+REMINDER_TABLE = "usage_record_reminder"
+_REMINDER_SCHEMA = f"CREATE TABLE IF NOT EXISTS {REMINDER_TABLE} (account TEXT PRIMARY KEY, record_at REAL, day TEXT)"
 WINDOW_NAMES = {"five_hour": "five_hour", "seven_day": "seven_day", "weekly": "seven_day"}
 
 _UPSERT = f"""
@@ -139,6 +157,98 @@ def store(database: Path, reading: ExternalReading) -> bool:
             raise
         connection.execute("COMMIT")
     return written
+
+
+@dataclass(frozen=True)
+class Record:
+    account: str
+    harness: str
+    observed_at: float
+    used: float | None
+
+
+def due(connection: sqlite3.Connection, config: MachinesConfig, now: float) -> list[Record]:
+    connection.execute(_REMINDER_SCHEMA)
+    today = _day(now)
+    stamped = dict(connection.execute(f"SELECT account, day FROM {REMINDER_TABLE}").fetchall())
+    return [
+        record for record in _newest(connection, config)
+        if stamped.get(record.account) != today
+        and (now - record.observed_at > STALE_SECONDS or _day(record.observed_at) < today)
+    ]
+
+
+def remind(queue: SQLiteJobQueue, config: MachinesConfig, repo: str | None, now: float) -> list[Job]:
+    if repo is None:
+        return []
+    today = _day(now)
+    jobs = []
+    with closing(queue.connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            records = due(connection, config, now)
+            announced = dict(connection.execute(f"SELECT account, record_at FROM {REMINDER_TABLE}").fetchall())
+            for record in records:
+                if now - record.observed_at <= STALE_SECONDS:
+                    continue
+                if announced.get(record.account) != record.observed_at:
+                    key = f"usage-record:{repo.lower()}:{record.account}:{record.observed_at!r}"
+                    request = _request(repo, record, now, key)
+                    jobs.append(queue.enqueue_in_transaction(connection, request, dedupe_key=key))
+                connection.execute(
+                    f"INSERT INTO {REMINDER_TABLE} (account, record_at, day) VALUES (?, ?, ?)"
+                    " ON CONFLICT(account) DO UPDATE SET record_at = excluded.record_at, day = excluded.day",
+                    (record.account, record.observed_at, today),
+                )
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+    return jobs
+
+
+def _newest(connection: sqlite3.Connection, config: MachinesConfig) -> list[Record]:
+    manual = {account.id: account.harness for account in config.accounts if account.harness in NOT_TRACKED}
+    return [
+        Record(
+            account,
+            manual[account],
+            max(reading.observed_at for reading in windows.values()),
+            windows["seven_day"].used if "seven_day" in windows else None,
+        )
+        for account, windows in sorted(newest_by_account(stored(connection) or []).items())
+        if account in manual
+    ]
+
+
+def _day(at: float) -> str:
+    return datetime.fromtimestamp(at, ZONE).date().isoformat()
+
+
+def _request(repo: str, record: Record, now: float, key: str) -> JobRequest:
+    hours = int((now - record.observed_at) // 3600)
+    when = datetime.fromtimestamp(record.observed_at, ZONE).strftime("%a %Y-%m-%d %H:%M %Z")
+    text = (
+        f"Cursor usage for account {record.account} was last recorded {hours} hours ago ({when}). "
+        "Ask Max once to record its weekly usage with "
+        f"`orch usage record --account {record.account} --window weekly --used <fraction> --resets-at <epoch>`. "
+        "Do not read Cursor login, token or config files."
+    )
+    return JobRequest(
+        repo=repo,
+        ticket_id=f"usage-record:{record.account}",
+        action="usage-record",
+        recipient="grok",
+        source_comment_id=key,
+        timeout_seconds=24 * 60 * 60,
+        detail=json.dumps({
+            "account": record.account,
+            "harness": record.harness,
+            "observed_at": record.observed_at,
+            "used": record.used,
+            "detail": text,
+        }, sort_keys=True),
+    )
 
 
 def _float(text: str) -> float | None:
