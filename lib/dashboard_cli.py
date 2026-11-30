@@ -274,7 +274,7 @@ def collect(
     """A None path takes the default the module docstring names."""
     snapshot = collect_snapshot(
         db,
-        log or _env_path("ORCH_POLL_LOG") or db.parent / "poller.log",
+        poll_log(db, log),
         now=now,
         uptime=health.read_uptime(),
         machines_path=machines if machines is not None else ROOT / "machines.yml",
@@ -289,6 +289,10 @@ def collect(
     state = _env_path("ORCH_STATE_DIR") or Path.home() / ".local/state/factory"
     snapshot[EVALS] = collect_weekly(evals_dir if evals_dir is not None else state / "evals")
     return snapshot
+
+
+def poll_log(db: Path, log: Path | None) -> Path:
+    return log or _env_path("ORCH_POLL_LOG") or db.parent / "poller.log"
 
 
 def _db(args: argparse.Namespace) -> Path:

@@ -14,18 +14,51 @@ attempt, one TTL later; with no good build yet, `read` raises
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.dashboard import SNAPSHOT_FILES, DashboardError, snapshot_text
-from lib.dashboard_cli import collect, load_config
+from lib.dashboard import SNAPSHOT_FILES, DashboardError, read_log_tail, snapshot_text
+from lib.dashboard_cli import collect, load_config, poll_log
+from lib.health import et
 
 TTL_SECONDS = 3.0
 PROG = "dashboard direct"
+CYCLE_END = re.compile(
+    r"orch poll: cycle end ((\w{3}) (\d{1,2}) (\d{1,2}):(\d\d):(\d\d) ([AP]M) ET)"
+)
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def last_cycle_end(lines: Sequence[str], now: float) -> float | None:
+    for line in reversed(lines):
+        match = CYCLE_END.search(line)
+        if match is not None:
+            return _eastern(match, now)
+    return None
+
+
+def _eastern(match: re.Match[str], now: float) -> float | None:
+    text, month, day, hour, minute, second, half = match.groups()
+    if month not in MONTHS:
+        return None
+    hour24 = int(hour) % 12 + (12 if half == "PM" else 0)
+    year = datetime.fromtimestamp(now, tz=timezone.utc).year
+    readings = []
+    for candidate_year in (year, year - 1):
+        try:
+            wall = datetime(candidate_year, MONTHS.index(month) + 1, int(day), hour24,
+                            int(minute), int(second), tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        readings += [wall + hours * 3600 for hours in (4, 5)]
+    fits = [when for when in readings if when <= now and et(when) == text]
+    return max(fits, default=None)
 
 
 class SnapshotUnavailable(DashboardError):
@@ -98,10 +131,13 @@ class DirectSnapshot:
         if loaded is None:
             raise DashboardError("orch.yml did not load")
         config, job_states, poll_seconds, orch = loaded
+        now = self._wall()
+        log = poll_log(self._db, self._log)
         return collect(
             self._db,
-            now=self._wall(),
-            log=self._log,
+            now=now,
+            log=log,
+            last_cycle_at=last_cycle_end(read_log_tail(log), now),
             machines=self._machines,
             evals_dir=self._evals_dir,
             refresh_seconds=config.refresh_seconds,

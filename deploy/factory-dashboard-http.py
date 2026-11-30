@@ -45,6 +45,20 @@ Settings come from the environment (the unit's EnvironmentFile):
 TAILNET_IP, DASHBOARD_DIR, and DASHBOARD_PORT (default 8787, 1024-65535).
 `--check` validates them, prints one line and exits.
 
+Direct mode is on only when DASHBOARD_DB_PATH is set: the absolute path of
+orch.db, a regular file. DASHBOARD_FACTORY_DIR, the absolute factory checkout
+holding lib/dashboard_direct.py, is then required, and DASHBOARD_DB_TTL_SECONDS
+(an integer from 1 to 60, default 3) is how long a build is served. Only then
+is that checkout put on sys.path and its lib imported (it needs PyYAML), and
+status.json, tickets.json, evals.json, the pages and the static assets are all
+built in process from the database opened read-only instead of read from
+DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
+dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
+line. The actions below check against that same build. With no good build yet
+those routes answer 503 {"error": "snapshot-unavailable"}. `--check` also does
+one build. Without DASHBOARD_DB_PATH the other two are ignored and nothing
+outside the standard library is imported.
+
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
 and DASHBOARD_ACTION_CLIENTS (a comma list of tailnet IPv4 addresses, never
@@ -152,6 +166,7 @@ from zoneinfo import ZoneInfo
 
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 DEFAULT_PORT = 8787
+DEFAULT_DB_TTL = 3
 MAX_BYTES = 8 * 1024 * 1024
 PAGES = (
     "index.html", "activity.html", "efficiency.html", "evals.html", "job.html", "health.html", "ticket.html",
@@ -196,6 +211,7 @@ SECURITY_HEADERS = {
         "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     ),
 }
+UNAVAILABLE = b'{"error": "snapshot-unavailable"}'
 QA_RUNS = "/qa/runs/"
 RUN_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 LANE = re.compile(r"lane-[1-9][0-9]*")
@@ -325,6 +341,33 @@ BOT_USER = re.compile(r".*-bot|grok|box")
 
 
 OAUTH_SCOPE = re.compile(r"[A-Za-z0-9:_-]+(?: [A-Za-z0-9:_-]+)*")
+
+
+class DirectConfig(NamedTuple):
+    db: Path
+    factory: Path
+    ttl: int
+
+
+def check_direct(environ: dict[str, str]) -> DirectConfig | None:
+    db = environ.get("DASHBOARD_DB_PATH", "")
+    if not db:
+        return None
+    if not os.path.isabs(db):
+        raise ConfigError("DASHBOARD_DB_PATH must be an absolute path")
+    if not os.path.isfile(db):
+        raise ConfigError(f"DASHBOARD_DB_PATH is not a file: {db}")
+    factory = environ.get("DASHBOARD_FACTORY_DIR", "")
+    if not factory:
+        raise ConfigError("DASHBOARD_DB_PATH needs DASHBOARD_FACTORY_DIR, the factory checkout")
+    if not os.path.isabs(factory):
+        raise ConfigError("DASHBOARD_FACTORY_DIR must be an absolute path")
+    if not os.path.isfile(os.path.join(factory, "lib", "dashboard_direct.py")):
+        raise ConfigError(f"DASHBOARD_FACTORY_DIR has no lib/dashboard_direct.py: {factory}")
+    ttl = environ.get("DASHBOARD_DB_TTL_SECONDS", "").strip() or str(DEFAULT_DB_TTL)
+    if re.fullmatch(r"[0-9]{1,2}", ttl) is None or not 1 <= int(ttl) <= 60:
+        raise ConfigError("DASHBOARD_DB_TTL_SECONDS must be an integer from 1 to 60")
+    return DirectConfig(Path(db), Path(factory), int(ttl))
 
 
 class ActionsConfig(NamedTuple):
@@ -508,12 +551,13 @@ def current_user() -> str:
 
 def load_config(
     environ: dict[str, str], process_user: str | None = None
-) -> tuple[str, int, Path, ActionsConfig | None]:
+) -> tuple[str, int, Path, DirectConfig | None, ActionsConfig | None]:
     host = check_address(environ.get("TAILNET_IP"))
     return (
         host,
         check_port(environ.get("DASHBOARD_PORT")),
         check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME")),
+        check_direct(environ),
         check_actions(environ, host, current_user() if process_user is None else process_user),
     )
 
@@ -588,6 +632,46 @@ def read_snapshot_file(root_fd: int, name: str) -> bytes | None:
         if os.fstat(handle.fileno()).st_size > MAX_BYTES:
             return None
         return handle.read(MAX_BYTES + 1)[:MAX_BYTES]
+
+
+class SnapshotUnavailable(Exception):
+    pass
+
+
+class DirSource:
+    def __init__(self, root_fd: int):
+        self.root_fd = root_fd
+
+    def read(self, name: str) -> bytes | None:
+        data = read_snapshot_file(self.root_fd, name)
+        if data is None and name == "auth.js":
+            try:
+                os.stat(name, dir_fd=self.root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return _AUTH_JS
+        return data
+
+
+class DirectSource:
+    def __init__(self, config: DirectConfig, report: Callable[[str], None] | None = None):
+        if str(config.factory) not in sys.path:
+            sys.path.insert(0, str(config.factory))
+        try:
+            from lib import dashboard_direct
+        except Exception as exc:
+            raise ConfigError(
+                f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
+            ) from None
+        self._unavailable = dashboard_direct.SnapshotUnavailable
+        self._snapshot = dashboard_direct.DirectSnapshot(
+            config.db, ttl=config.ttl, **({} if report is None else {"report": report})
+        )
+
+    def read(self, name: str) -> bytes | None:
+        try:
+            return self._snapshot.read(name)
+        except self._unavailable as exc:
+            raise SnapshotUnavailable(str(exc)) from None
 
 
 SESSION_SECONDS = 12 * 3600
@@ -1398,18 +1482,20 @@ def parse_target(payload: dict, kind: str, key: str) -> Target:
     return Target(repo, _number(payload.get(key)), kind)
 
 
-def read_status(root_fd: int) -> dict:
+def read_status(source: DirSource | DirectSource) -> dict:
     try:
-        status = json.loads(read_snapshot_file(root_fd, "status.json") or b"null")
+        status = json.loads(source.read("status.json") or b"null")
+    except SnapshotUnavailable:
+        raise ApiError(503, "snapshot-unavailable") from None
     except ValueError:
         return {}
     return status if isinstance(status, dict) else {}
 
 
-def snapshot_row(root_fd: int, target: Target) -> dict:
+def snapshot_row(source: DirSource | DirectSource, target: Target) -> dict:
     """The status.json ticket row that names `target`. The snapshot is the
     allowlist, so the server never acts on a ticket the dashboard does not show."""
-    tickets = read_status(root_fd).get("tickets")
+    tickets = read_status(source).get("tickets")
     for row in tickets if isinstance(tickets, list) else []:
         if not isinstance(row, dict) or not isinstance(row.get("repo"), str):
             continue
@@ -2115,7 +2201,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             repo, comment_id = repos[0], ids[0]
             session = self._session(actions)
             require_approver(actions, session)
-            status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
+            status = read_status(self.server.source)  # type: ignore[attr-defined]
             if not snapshot_names_comment(status, repo, comment_id):
                 raise ApiError(404, "not-in-snapshot")
             ask = actions.asks.read(
@@ -2223,13 +2309,13 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad-body")
         if REFUSED_FIRST_LINE.match(body.lstrip().splitlines()[0]):
             raise ApiError(400, "reserved-body")
-        snapshot_row(self.server.root_fd, target)  # type: ignore[attr-defined]
+        snapshot_row(self.server.source, target)  # type: ignore[attr-defined]
         return 201, {"url": actions.post_as_approver(session, target, body)}, []
 
     def _head(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
         target = parse_target(payload, "pull", "pr")
-        snapshot_row(self.server.root_fd, target)  # type: ignore[attr-defined]
+        snapshot_row(self.server.source, target)  # type: ignore[attr-defined]
         return 200, {"head": actions.head(session, target)}, []
 
     def _ok(self, actions: Actions, session: Session | None, payload: dict):
@@ -2238,7 +2324,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         seen = payload.get("head")
         if not isinstance(seen, str) or SHA.fullmatch(seen) is None:
             raise ApiError(400, "bad-head")
-        row = snapshot_row(self.server.root_fd, target)  # type: ignore[attr-defined]
+        row = snapshot_row(self.server.source, target)  # type: ignore[attr-defined]
         wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
         if row.get("state") != "awaiting-ok" and wait.get("why") not in (
             "awaiting-ok",
@@ -2277,7 +2363,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         head = payload.get("head") if spec.head_bound else None
         if spec.head_bound and (not isinstance(head, str) or SHA.fullmatch(head) is None):
             raise ApiError(400, "bad-head")
-        status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
         row = ticket_row(status, payload.get("repo"), payload.get("ticket_id"))
         wait = row.get("wait") if isinstance(row.get("wait"), dict) else {}
         if row.get("state") != payload.get("expect_state") or wait.get("why") != payload.get(
@@ -2322,7 +2408,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         expect, value = payload.get("expect"), payload.get("value")
         if not (valid(expect) and valid(value)):
             raise ApiError(400, "bad-value")
-        status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
         row = device_row(status, payload.get("device"))
         if row.get(field) != expect:
             raise ApiError(409, "changed")
@@ -2351,7 +2437,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad-field")
         if not ACCOUNT_SHAPES[op](payload):
             raise ApiError(400, "bad-value")
-        status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
         row = account_row(status, name)
         if row is None and op != "add":
             raise ApiError(404, "not-in-snapshot")
@@ -2390,7 +2476,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             op == "save" and not _is_routing_shape(payload["value"])
         ):
             raise ApiError(400, "bad-value")
-        status = read_status(self.server.root_fd)
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
         editor = status.get("routing_editor")
         if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
             editor["version"]
@@ -2417,7 +2503,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             device, str
         ):
             raise ApiError(400, "bad-value")
-        status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
         row = account_row(status, name)
         if row is None or device not in account_view(row)["signed_in_on"]:
             raise ApiError(404, "not-in-snapshot")
@@ -2483,6 +2569,12 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _serve(self, *, body: bool) -> None:
+        try:
+            self._serve_path(body=body)
+        except SnapshotUnavailable:
+            self._send(503, UNAVAILABLE, "application/json", body=body)
+
+    def _serve_path(self, *, body: bool) -> None:
         path = urlsplit(self.path).path
         # The 401 sign-in screen loads /auth.js under script-src 'self',
         # so auth.js is served even before a session exists (both /auth.js and /static/auth.js).
@@ -2509,19 +2601,14 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._serve_static(static_name, body=body)
             return
         name = ROUTES.get(path)
-        data = read_snapshot_file(self.server.root_fd, name) if name else None  # type: ignore[attr-defined]
+        data = self.server.source.read(name) if name else None  # type: ignore[attr-defined]
         if name is None or data is None:
             self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
             return
         self._send(200, data, CONTENT_TYPES[name], body=body)
 
     def _serve_static(self, name: str, *, body: bool) -> None:
-        data = read_snapshot_file(self.server.root_fd, name)  # type: ignore[attr-defined]
-        if data is None and name == "auth.js":
-            try:
-                os.stat(name, dir_fd=self.server.root_fd, follow_symlinks=False)  # type: ignore[attr-defined]
-            except FileNotFoundError:
-                data = _AUTH_JS
+        data = self.server.source.read(name)  # type: ignore[attr-defined]
         if data is None:
             self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
             return
@@ -2576,7 +2663,13 @@ SIGNIN_ROUTES = {
 class SnapshotServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], root: Path, actions: ActionsConfig | None = None):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        root: Path,
+        actions: ActionsConfig | None = None,
+        direct: DirectConfig | None = None,
+    ):
         self.root = root
         self.session_store: SessionStore | None = None
         self.actions: Actions | None = None
@@ -2588,6 +2681,7 @@ class SnapshotServer(ThreadingHTTPServer):
         self.sweeper: threading.Thread | None = None
         self.root_fd = open_root(root)
         try:
+            self.source = DirectSource(direct) if direct else DirSource(self.root_fd)
             if actions is not None and actions.session_store is not None:
                 self.session_store = SessionStore(actions.session_store)
             if actions is not None:
@@ -2634,9 +2728,13 @@ class SnapshotServer(ThreadingHTTPServer):
 
 
 def make_server(
-    host: str, port: int, root: Path, actions: ActionsConfig | None = None
+    host: str,
+    port: int,
+    root: Path,
+    actions: ActionsConfig | None = None,
+    direct: DirectConfig | None = None,
 ) -> SnapshotServer:
-    return SnapshotServer((host, port), root, actions)
+    return SnapshotServer((host, port), root, actions, direct)
 
 
 def main(argv: list[str]) -> int:
@@ -2644,12 +2742,16 @@ def main(argv: list[str]) -> int:
         print("usage: factory-dashboard-http.py [--check]", file=sys.stderr)
         return 2
     try:
-        host, port, root, actions = load_config(dict(os.environ))
-    except ConfigError as exc:
+        host, port, root, direct, actions = load_config(dict(os.environ))
+        if argv == ["--check"] and direct:
+            DirectSource(direct, report=lambda line: None).read("status.json")
+    except (ConfigError, SnapshotUnavailable) as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
     if argv == ["--check"]:
         suffix = f" with GitHub actions for {actions.approver}" if actions else ""
+        if direct:
+            suffix += f" and the snapshot built from {direct.db} (TTL {direct.ttl}s)"
         if actions and actions.settings_spool:
             suffix += f" and settings requests to {actions.settings_spool}"
         if actions and actions.audit:
@@ -2663,8 +2765,13 @@ def main(argv: list[str]) -> int:
             )
         print(f"ok: would serve {root} on {host}:{port}{suffix}")
         return 0
-    server = make_server(host, port, root, actions)
-    print(f"factory-dashboard-http: serving {root} on {host}:{port}", file=sys.stderr)
+    try:
+        server = make_server(host, port, root, actions, direct)
+    except ConfigError as exc:
+        print(f"factory-dashboard-http: {exc}", file=sys.stderr)
+        return 1
+    source = f" and the snapshot from {direct.db}" if direct else ""
+    print(f"factory-dashboard-http: serving {root}{source} on {host}:{port}", file=sys.stderr)
     try:
         server.serve_forever()
     finally:
