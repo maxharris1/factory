@@ -76,6 +76,8 @@ def test_a_questions_comment_with_none_asked_parses_to_no_questions() -> None:
     "<!-- orch:v1 kind=verdict from=reviewer -->\n- [product] Which colour?\n",
     "Before the header.\n<!-- orch:v1 kind=questions from=claude-bot -->\n- Which colour?\n",
     "<!-- not orch kind=questions -->\n- Which colour?\n",
+    "<!-- orch:v1 -->\n- Which colour?\n",
+    "`orch:v1`\n- Which colour?\n",
 ])
 def test_parse_questions_refuses_a_comment_that_is_not_a_question_handoff(body: str) -> None:
     assert server.parse_questions(body) is None
@@ -89,4 +91,3 @@ def test_question_parse_agrees_with_the_dispatcher(body: str) -> None:
         assert offer.tag == question.tag
         assert tuple(o for o in offer.options if o != question.default) == question.options
         assert question.default is None or question.default in offer.options
-

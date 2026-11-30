@@ -1724,7 +1724,7 @@ DEFAULT_LINE = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 
 def is_question_handoff(first_line: str) -> bool:
     header = ORCH_HEADER.fullmatch(first_line.strip())
-    return header is not None and "kind=questions" in (header.group(1) or header.group(2)).split()
+    return header is not None and "kind=questions" in (header.group(1) or header.group(2) or "").split()
 
 
 def asked_question(item: str, indent: int, following: list[str]) -> AskedQuestion:
