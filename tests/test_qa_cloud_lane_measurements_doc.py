@@ -131,6 +131,17 @@ def test_781_claude_cloud_allowlist_and_end_to_end_measurements_are_recorded() -
     assert "`PASS`" in e2e
 
 
+def test_781_cursor_cloud_allowlist_and_end_to_end_measurements_are_recorded() -> None:
+    cursor = under("Cursor cloud (2026-11-30)")
+    [allowlist] = [body for name, body in cursor.items() if name.endswith("/ Allowlist")]
+    [e2e] = [body for name, body in cursor.items() if name.endswith("/ End to end")]
+    assert "`hosts_needed`: `registry.npmjs.org`, `storage.googleapis.com`" in allowlist
+    assert "`hosts_denied`: `clients2.google.com`, `www.google.com`, `www.gstatic.com`" in allowlist
+    assert "bc-d3c96e9b-b3c9-456e-9694-000c158b0184" in e2e
+    assert "336.2s" in e2e
+    assert "`PASS`" in e2e
+
+
 def test_781_claude_cloud_lookup_survives_second_runner_subsection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
