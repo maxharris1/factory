@@ -257,6 +257,30 @@ def test_ci_strings_are_redacted(tmp_path: Path) -> None:
     assert HEAD_A not in text and HEAD_A[:7] in text
 
 
+def test_a_runner_pool_read_error_is_redacted_in_the_snapshot(tmp_path: Path) -> None:
+    token = "ghp_" + "Q7x" * 8
+
+    def seed(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "INSERT INTO ci_pool_reads VALUES (?, ?, ?, ?)",
+            (REPO, NOW - 90, 0, f"RuntimeError: https://api.github.com/x {token}"),
+        )
+
+    snapshot = snapshot_with(tmp_path, seed)
+    assert snapshot["ci_pool"]["reads"] == [{"repo": REPO, "read_at": NOW - 90, "age_seconds": 90, "ok": False,
+                                             "error": "RuntimeError: [redacted-url] [redacted-token]"}]
+    out = tmp_path / "out"
+    write_snapshot(out, snapshot)
+    assert token not in (out / "status.json").read_text(encoding="utf-8")
+
+
+def test_a_database_without_ci_pool_reads_shows_no_reads(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        connection.execute("DROP TABLE ci_pool_reads")
+
+    assert snapshot_with(tmp_path, seed)["ci_pool"]["reads"] == []
+
+
 def test_a_database_without_ci_jobs_shows_an_empty_lane_and_popup(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
