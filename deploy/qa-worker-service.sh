@@ -13,6 +13,8 @@
 # On a host retired as the orch host (~/.config/factory/orch-retired),
 # start, restart and ensure do nothing and exit 79; stop and status still
 # work, and a running supervisor exits once its worker exits.
+#
+# start, restart and ensure exit 78 on a bad QA cloud env file.
 set -euo pipefail
 
 usage() {
@@ -35,6 +37,8 @@ if [[ "$COMMAND" == _supervise ]]; then
 fi
 PROC="${ORCH_PROC_DIR:-/proc}"
 CONFIG="${HOME}/.config/factory"
+QA_ENV="${HERE%/*}/lib/qa_env.py"
+POLL_ENV="${CONFIG}/orch-poll.env"
 RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
 RESTART_MAX="${ORCH_QA_WORKER_RESTART_MAX:-60}"
 STABLE_SEC="${ORCH_QA_WORKER_STABLE_SEC:-30}"
@@ -93,6 +97,10 @@ orch_qa_worker_on_log() {
 
 owns_pidfile() {
     [[ "$(head -n 1 "$PIDFILE" 2>/dev/null || true)" == "$$" ]]
+}
+
+check_env() {
+    python3 -I "$QA_ENV" --optional-env "$POLL_ENV" check
 }
 
 retired() {
@@ -178,7 +186,7 @@ supervise() {
             break
         fi
         say "starting orch qa-worker"
-        "${HOME}/.local/bin/orch" qa-worker &
+        python3 -I "$QA_ENV" --optional-env "$POLL_ENV" exec -- "${HOME}/.local/bin/orch" qa-worker &
         worker=$!
         sleep "$STABLE_SEC" &
         stable=$!
@@ -212,6 +220,7 @@ supervise() {
 }
 
 start() {
+    check_env || return
     rm -f "$STOPPED"
     launch
 }
@@ -322,6 +331,7 @@ stop_orphans() {
 
 restart() {
     local held=""
+    check_env || return
     [[ -e "$STOPPED" ]] && held=1
     stop && start && return 0
     [[ -n "$held" ]] || rm -f "$STOPPED"
@@ -331,6 +341,7 @@ restart() {
 ensure() {
     [[ -e "$STOPPED" ]] && return 0
     running_pid >/dev/null && return 0
+    check_env || return
     launch
 }
 
