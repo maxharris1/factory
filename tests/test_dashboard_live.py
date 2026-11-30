@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands import poll as poll_command
 from lib.dashboard import collect_snapshot
 from lib.dashboard_config import PushConfig, parse_dashboard
 from lib.dashboard_push import (
@@ -580,8 +581,8 @@ def _run_poll(tmp_path: Path, monkeypatch, *flags: str) -> tuple[dict, list[str]
 
     monkeypatch.delenv("ORCH_DB", raising=False)
     monkeypatch.setattr(cli.signal, "signal", lambda *_args: None)
-    monkeypatch.setattr(cli, "_runtime", lambda path, orch, create, **_: (object(), object()))
-    monkeypatch.setattr(cli, "PollLoop", Loop)
+    monkeypatch.setattr(poll_command, "_runtime", lambda path, orch, create, **_: (object(), object()))
+    monkeypatch.setattr(poll_command, "PollLoop", Loop)
     monkeypatch.setattr(LivePusher, "start", lambda self, **_: events.append("start"))
     monkeypatch.setattr(LivePusher, "stop", lambda self: events.append("stop"))
     monkeypatch.setattr(LivePusher, "on_timer", lambda self, every: None)

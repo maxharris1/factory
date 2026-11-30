@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands import poll as poll_command
 from lib.dashboard_config import PushConfig
 from lib.dashboard_push import PollPusher, poll_pusher_for
 from lib.dispatcher import PollLoop
@@ -275,8 +276,8 @@ def _run_poll(tmp_path: Path, monkeypatch, orch_text: str) -> dict:
     monkeypatch.delenv("ORCH_DB", raising=False)
     # `orch poll` installs a SIGTERM handler; keep pytest's own.
     monkeypatch.setattr(cli.signal, "signal", lambda *_args: None)
-    monkeypatch.setattr(cli, "_runtime", lambda path, orch, create, **_: (object(), object()))
-    monkeypatch.setattr(cli, "PollLoop", Loop)
+    monkeypatch.setattr(poll_command, "_runtime", lambda path, orch, create, **_: (object(), object()))
+    monkeypatch.setattr(poll_command, "PollLoop", Loop)
     code = cli.main(["poll", "--db", str(database), "--orch", str(orch), "--once",
                      "--pidfile", str(tmp_path / "poller.pid")])
     assert code == 0

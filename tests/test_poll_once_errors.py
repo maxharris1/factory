@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands import poll as poll_command
 from lib.dispatcher import PollCycleFailed, PollLoop
 from lib.poll_source import PollCycleError
 from tests.test_dispatcher import (
@@ -49,7 +50,7 @@ def poll_error_rows(queue) -> list[tuple[str, str, str]]:
 
 def run_once(monkeypatch, dispatcher, source, database: Path) -> int:
     monkeypatch.setattr(
-        cli,
+        poll_command,
         "_runtime",
         lambda db, orch, create, **_: (dispatcher, source),
     )
