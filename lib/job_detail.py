@@ -167,6 +167,38 @@ def spill_cold(connection: sqlite3.Connection) -> int:
             return moved
 
 
+def strip_preflight_files(connection: sqlite3.Connection) -> int:
+    stripped = 0
+    last = 0
+    while True:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            rows = connection.execute(
+                "SELECT rowid, detail FROM jobs WHERE rowid > ? AND state NOT IN ('queued', 'running') "
+                "AND instr(detail, '\"skill_preflight\"') > 0 ORDER BY rowid LIMIT ?",
+                (last, BATCH),
+            ).fetchall()
+            for rowid, detail in rows:
+                last = rowid
+                data = as_object(detail)
+                entry = data.get("skill_preflight") if data is not None else None
+                if not isinstance(entry, dict) or "files" not in entry:
+                    continue
+                files = entry.pop("files")
+                if isinstance(files, dict):
+                    entry.setdefault("checked_count", len(files))
+                entry.setdefault("ok", "error" not in entry)
+                connection.execute("UPDATE jobs SET detail = ? WHERE rowid = ?", (_dump(data), rowid))
+                stripped += 1
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        if len(rows) < BATCH:
+            return stripped
+
+
 def survey(connection: sqlite3.Connection) -> Survey:
     classify, params = _classification(connection)
     shares = {name: [0, 0] for name in CLASSES}

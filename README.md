@@ -600,11 +600,12 @@ order:
    while any `waiter-<bot>.lock` beside the database is held. It writes
    `manual/orch-<UTC stamp>-pre-spill.db` with the `db-backup` labelled backup
    (`--dir` moves it) and exits 1, changing no row, unless that copy passes
-   `PRAGMA integrity_check`. It then moves the fixed keys of every job and
-   each key over 1 KB of every cold job (finished, with its ticket merged,
-   done or abandoned), runs `VACUUM` and `wal_checkpoint(TRUNCATE)`, and
-   prints the rows and bytes moved, the backup path and the database size
-   before and after. Without `--vacuum` it spills and leaves the file size
+   `PRAGMA integrity_check`. It then drops the per-path `files` map from the
+   `skill_preflight` entry of every finished job (#2290), moves the fixed
+   keys of every job and each key over 1 KB of every cold job (finished, with
+   its ticket merged, done or abandoned), runs `VACUUM` and
+   `wal_checkpoint(TRUNCATE)`, and prints the rows and bytes moved, the backup
+   path and the database size before and after. Without `--vacuum` it spills and leaves the file size
    alone. `orch poll` and `orch wait` never vacuum.
 4. Start the poller and the waiters again.
 

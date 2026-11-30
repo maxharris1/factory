@@ -143,6 +143,7 @@ def _db_spill_detail(argv: list[str]) -> int:
             _check_integrity(backup)
             connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
             try:
+                print(f"stripped {job_detail.strip_preflight_files(connection)} skill_preflight file maps")
                 inline = _inline_bytes(connection)
                 by_key = job_detail.spill_existing(connection)
                 cold = job_detail.spill_cold(connection)
