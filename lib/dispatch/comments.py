@@ -106,7 +106,7 @@ class CommentsMixin:
         self.ship.settle_external_ships(ticket)
         self.followups.park(ticket)
         try:
-            self._finish_auto_split(ticket)
+            self.plan.finish_auto_split(ticket)
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         try:
@@ -246,13 +246,13 @@ class CommentsMixin:
                 continue
             try:
                 if kind == "retry":
-                    handled, outcome = self._t_retry(ticket, comment, fields)
+                    handled, outcome = self.retry.record(ticket, comment, fields)
                 elif kind == "rebase":
                     handled, outcome = self._t_rebase(ticket, comment, fields)
                 elif kind == "go":
                     handled, outcome = self._t1(ticket, comment, fields)
                 elif kind == "plan":
-                    handled, outcome = self._t_plan(ticket, comment, fields)
+                    handled, outcome = self.plan.record(ticket, comment, fields)
                 elif kind == "ready":
                     handled, outcome = self._t2(ticket, comment, fields)
                 elif kind == "verdict":

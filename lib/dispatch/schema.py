@@ -1,19 +1,26 @@
-"""Dispatcher state DB schema: connect, initialize and migrations."""
+"""Dispatcher state DB schema: initialize and migrations."""
 
 from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from pathlib import Path
 
 from lib import attention, project_rules
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
 
 
-class SchemaMixin:
-    def _connect(self) -> sqlite3.Connection:
-        return self.queue.connect()
+class StateSchema:
+    def __init__(
+        self,
+        *,
+        state_path: Path,
+        connect: Callable[[], sqlite3.Connection],
+    ) -> None:
+        self.state_path = state_path
+        self.connect = connect
 
     def _migrate_ship_intent_redrive(self) -> None:
         """Add ship_intents.redrive. Once, mark legacy handoff failures eligible.
@@ -24,7 +31,7 @@ class SchemaMixin:
         unconfirmed Linear move confirmed nothing. Those rows get the one
         re-drive. The column add and the backfill share one transaction.
         """
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             columns = {
                 str(row["name"])
@@ -44,7 +51,7 @@ class SchemaMixin:
             connection.commit()
 
     def _migrate_review_qa_failed(self) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             exists = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_events'"
@@ -63,9 +70,9 @@ class SchemaMixin:
                 )
             connection.commit()
 
-    def _initialize(self) -> None:
+    def initialize(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute(
                 """
@@ -375,7 +382,7 @@ class SchemaMixin:
             )
         self._migrate_ship_intent_redrive()
         self._migrate_review_qa_failed()
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS plan_events (

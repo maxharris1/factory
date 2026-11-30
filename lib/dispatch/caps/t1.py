@@ -57,9 +57,9 @@ class T1Mixin:
         if action == "plan":
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                replanned = self._unlanded_plan(connection, ticket) is not None
+                replanned = self.retry.unlanded_plan(connection, ticket) is not None
                 if replanned:
-                    self._replan_in_transaction(connection, ticket, comment)
+                    self.retry.replan_in_transaction(connection, ticket, comment)
                 connection.commit()
             if replanned:
                 self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket

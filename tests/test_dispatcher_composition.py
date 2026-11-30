@@ -13,14 +13,17 @@ from pathlib import Path
 import pytest
 
 from lib import job_detail
-from lib.dispatch import eval_log, followups, holds, inbox, linear_states, qa, review, ship
+from lib.dispatch import eval_log, followups, holds, inbox, linear_states, plan, qa, retry, review, schema, ship
 from lib.dispatch.eval_log import EvalLog, EvalLogPort
 from lib.dispatch.followups import Followups, FollowupsPort
 from lib.dispatch.holds import HoldCoordinator, HoldPort
 from lib.dispatch.inbox import InboxCoordinator, InboxPort
 from lib.dispatch.linear_states import LinearStates, LinearStatesPort
+from lib.dispatch.plan import PlanCoordinator, PlanPort
 from lib.dispatch.qa import QaCoordinator, QaPort
+from lib.dispatch.retry import RetryCoordinator, RetryPort
 from lib.dispatch.review import ReviewCoordinator, ReviewPort
+from lib.dispatch.schema import StateSchema
 from lib.dispatch.ship import ShipCoordinator, ShipPort
 from lib.dispatcher import Dispatcher
 from lib.update_check import HeadDiff
@@ -255,6 +258,8 @@ COLLABORATORS = [
         ("queue", "connect", "port"),
         extra_classes=frozenset({"ReviewShipper"}),
     ),
+    CollaboratorCase("plan", plan, PlanCoordinator, PlanPort, ("queue", "connect", "log", "port")),
+    CollaboratorCase("retry", retry, RetryCoordinator, RetryPort, ("queue", "connect", "devices", "port")),
 ]
 
 
@@ -375,6 +380,43 @@ def test_the_ship_port_hands_the_coordinator_the_dispatchers_holds_and_qa(tmp_pa
     assert dispatcher.ship.port.qa is dispatcher.qa
 
 
+def test_the_retry_port_hands_the_coordinator_the_dispatchers_holds_and_qa(tmp_path: Path) -> None:
+    dispatcher, _, _ = hold_setup(tmp_path)
+    hints = typing.get_type_hints(RetryPort, localns=vars(holds))
+    assert hints["holds"] is HoldCoordinator
+    assert hints["qa"] is QaCoordinator
+    assert dispatcher.retry.port.holds is dispatcher.holds
+    assert dispatcher.retry.port.qa is dispatcher.qa
+
+
+def test_the_state_schema_is_a_collaborator_that_calls_nothing_on_the_dispatcher(tmp_path: Path) -> None:
+    dispatcher = EngineFlow(tmp_path, 0).dispatcher
+    assert type(dispatcher.schema) is StateSchema
+    assert StateSchema not in Dispatcher.__mro__
+    assert [base for base in Dispatcher.__mro__ if base.__module__ == schema.__name__] == []
+    assert dispatcher.schema.connect == dispatcher._connect
+    assert dispatcher.schema.state_path == dispatcher.state_path
+
+    signature = inspect.signature(StateSchema.__init__, eval_str=True)
+    fields = list(signature.parameters.values())[1:]
+    assert [field.name for field in fields] == ["state_path", "connect"]
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 2
+    assert all(field.annotation is not inspect.Parameter.empty for field in fields)
+
+    tree = ast.parse(Path(schema.__file__).read_text())
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert set(classes) == {"StateSchema"}
+    methods = {node.name for node in classes["StateSchema"].body if isinstance(node, ast.FunctionDef)}
+    assert self_attributes(classes["StateSchema"]) - {field.name for field in fields} - methods == set()
+
+    dispatcher.schema.initialize()
+    dispatcher.schema.initialize()
+    with dispatcher.queue.connect() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_state'"
+        ).fetchone() is not None
+
+
 def test_an_approve_ships_once_through_its_ship_intent(tmp_path: Path) -> None:
     dispatcher, queue, actions = hold_setup(tmp_path)
     hold_ready(dispatcher, queue, HOLD_HEAD)
@@ -392,7 +434,29 @@ def test_an_approve_ships_once_through_its_ship_intent(tmp_path: Path) -> None:
 
 
 def test_dispatcher_base_count() -> None:
-    assert len(Dispatcher.__bases__) == 15
+    assert len(Dispatcher.__bases__) <= 12
+
+
+def test_dispatcher_public_names_match_the_snapshot() -> None:
+    assert {name for name in dir(Dispatcher) if not name.startswith("_")} == {
+        "active_job_tickets",
+        "clear_attention",
+        "cycle_clock",
+        "flag_attention",
+        "gate_count",
+        "grok_wake_skip",
+        "is_stuck",
+        "poll_once",
+        "process",
+        "reconcile_jobs",
+        "record_poll_deferral",
+        "record_poll_error",
+        "record_poll_exception",
+        "record_terminal",
+        "unpolled_linear_tickets",
+        "wake_grok_once",
+        "watch_cycle",
+    }
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -441,12 +505,13 @@ def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
         "Dispatcher": Dispatcher,
         "HoldCoordinator": HoldCoordinator,
         "QaCoordinator": QaCoordinator,
+        "StateSchema": StateSchema,
         **{case.cls.__name__: case.cls for case in COLLABORATORS},
     }
-    collaborator_attrs = {"holds", "qa", *(case.attr for case in COLLABORATORS)}
+    collaborator_attrs = {"holds", "qa", "schema", *(case.attr for case in COLLABORATORS)}
     attr_classes = {
         "holds": HoldCoordinator,
-        **{case.attr: case.cls for case in COLLABORATORS if case.attr != "review"},
+        **{case.attr: case.cls for case in COLLABORATORS if case.attr not in ("review", "plan")},
     }
     class_attr_ref = re.compile(rf"`({'|'.join(owner_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
     attr_method_ref = re.compile(rf"`({'|'.join(attr_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")

@@ -250,16 +250,6 @@ class QaPort(Protocol):
 
     def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
 
-    def _record_retry(
-        self,
-        connection: sqlite3.Connection,
-        ticket: TrackedTicket,
-        comment: Comment,
-        stuck_reason: str | None,
-        job: Job | None,
-        outcome: str,
-    ) -> str: ...
-
     def _trusted(
         self,
         ticket: TrackedTicket,
@@ -831,7 +821,7 @@ class QaCoordinator:
         ticket: TrackedTicket,
         comment: Comment,
         row: sqlite3.Row,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, Job | None, str | None]:
         """Re-run primary live QA at the held PR's current head (E4-1 Re-run QA)."""
         from lib.evidence.scenarios import LiveScenarios, Scenario
 
@@ -849,9 +839,7 @@ class QaCoordinator:
             (*key, head),
         ).fetchone()
         if active is not None:
-            return self.port._record_retry(
-                connection, ticket, comment, None, None, "rejected-retry-job-active"
-            ), None
+            return "rejected-retry-job-active", None, None
         last = connection.execute(
             """
             SELECT qa_runs.run_id, qa_runs.head, qa_runs.patch_id, qa_runs.round,
@@ -919,9 +907,7 @@ class QaCoordinator:
             attempt=attempt,
             dedupe_key=f"qa-rerun:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
         )
-        return self.port._record_retry(
-            connection, ticket, comment, None, job, "queued-rerun-qa"
-        ), "awaiting-ok"
+        return "queued-rerun-qa", job, "awaiting-ok"
 
     def park(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
         self.pause(ticket, comment, head)

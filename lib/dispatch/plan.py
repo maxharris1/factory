@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link, _round_number, _scope
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, RetryableStateError, TrackedTicket
+from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
 from lib.factory_md import padded_estimate
 from lib.followups import (
     SplitPart,
@@ -21,7 +23,7 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_estimate
-from lib.queue import JobRequest
+from lib.queue import Job, JobRequest, SQLiteJobQueue
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
@@ -47,18 +49,118 @@ class _PendingSplit:
     since: float
 
 
-class PlanMixin:
-    def _t_plan(
+@runtime_checkable
+class PlanPort(Protocol):
+    def _effective_cap(
+        self,
+        ticket: TrackedTicket,
+        connection: sqlite3.Connection | None = None,
+    ) -> int: ...
+
+    def _enqueue_step(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        request: JobRequest,
+        *,
+        dedupe_key: str,
+    ) -> tuple[Job, Comment | None]: ...
+
+    def _ensure_stuck_wake_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        repo: str,
+        ticket_id: str,
+        detail: str | None,
+    ) -> None: ...
+
+    def _fail_abandoned_queued(self, connection: sqlite3.Connection) -> list[Job]: ...
+
+    def _grok_request(self, request: JobRequest) -> JobRequest: ...
+
+    def _handled_outcome(self, ticket: TrackedTicket, comment_id: str) -> str | None: ...
+
+    def _job_detail(
+        self,
+        ticket: TrackedTicket,
+        *,
+        action: str,
+        round_number: int | None = None,
+        instruction: str | None = None,
+        plan_text: str | None = None,
+        cap: int | None = None,
+        plan_round: int | None = None,
+        unmapped: str | None = None,
+    ) -> str: ...
+
+    def _log_abandoned_jobs(self, closed: list[Job]) -> None: ...
+
+    def _project_wake_detail(
+        self,
+        ticket: TrackedTicket,
+        detail: str,
+        *,
+        question: str | None = None,
+    ) -> str: ...
+
+    def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
+
+    def _set_workflow_state(
+        self,
+        ticket: TrackedTicket,
+        state: str,
+    ) -> None: ...
+
+    def _trusted(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+        expected_bot: str,
+        *,
+        role: str,
+    ) -> bool: ...
+
+    def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
+
+    def record_poll_error(
+        self,
+        repo: str,
+        ticket_id: str,
+        error: str | BaseException,
+        detail: str | None = None,
+        *,
+        prefix: str = "",
+    ) -> None: ...
+
+
+class PlanCoordinator:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        log: Callable[[str], None] | None,
+        port: PlanPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.log = log
+        self.port = port
+
+    def record(
         self,
         ticket: TrackedTicket,
         comment: Comment,
         fields: Mapping[str, str],
     ) -> tuple[bool, str]:
-        plan_step = self._latest_plan_step(ticket)
+        plan_step = self.latest_step(ticket)
         if plan_step is None:
             return True, "rejected-plan-without-plan-job"
         builder_harness, generation = plan_step
-        if not self._trusted(
+        if not self.port._trusted(
             ticket,
             comment,
             fields,
@@ -74,11 +176,11 @@ class PlanMixin:
         if settled in ("stale-plan", "auto-split"):
             return True, settled
         if settled == "waiting-max-size":
-            self._write_state_label(ticket, "waiting-max")
+            self.port._write_state_label(ticket, "waiting-max")
             return True, settled
         if settled is not None:
-            self._set_workflow_state(ticket, "plan-check")
-            self._set_workflow_state(
+            self.port._set_workflow_state(ticket, "plan-check")
+            self.port._set_workflow_state(
                 ticket,
                 "stuck" if settled == "stuck-plan-gaps" else (
                     "planning" if settled == "queued-plan-gap" else "building"
@@ -94,8 +196,8 @@ class PlanMixin:
             if mapped and over_size is not None
             else ()
         )
-        self._write_state_label(ticket, "plan-check")
-        with self._connect() as connection:
+        self.port._write_state_label(ticket, "plan-check")
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             state = connection.execute(
                 """
@@ -147,7 +249,7 @@ class PlanMixin:
                 }
                 self.queue.enqueue_in_transaction(
                     connection,
-                    self._grok_request(
+                    self.port._grok_request(
                         JobRequest(
                             repo=ticket.repo,
                             ticket_id=ticket.ticket_id,
@@ -156,7 +258,7 @@ class PlanMixin:
                             source_comment_id=comment.id,
                             timeout_seconds=ticket.job_timeout_minutes * 60,
                             generation=generation,
-                            detail=self._project_wake_detail(
+                            detail=self.port._project_wake_detail(
                                 ticket,
                                 f"plan-over-size: {over_size}, {_comment_link(comment)}\n"
                                 f"{proposed_split(plan_text)}",
@@ -179,16 +281,16 @@ class PlanMixin:
                     source_comment_id=comment.id,
                     timeout_seconds=ticket.job_timeout_minutes * 60,
                     generation=generation,
-                    detail=self._job_detail(
+                    detail=self.port._job_detail(
                         ticket,
                         action="build",
                         round_number=int(state["review_round"]) + 1,
-                        cap=self._effective_cap(ticket, connection),
+                        cap=self.port._effective_cap(ticket, connection),
                         instruction=_comment_link(comment),
                         plan_text=plan_text,
                     ),
                 )
-                self._enqueue_step(
+                self.port._enqueue_step(
                     connection,
                     ticket,
                     comment,
@@ -202,7 +304,7 @@ class PlanMixin:
                 next_state = "planning"
                 outcome = "queued-plan-gap"
                 gap_count = 1
-                self._enqueue_step(
+                self.port._enqueue_step(
                     connection,
                     ticket,
                     comment,
@@ -214,7 +316,7 @@ class PlanMixin:
                         source_comment_id=comment.id,
                         timeout_seconds=ticket.job_timeout_minutes * 60,
                         generation=generation,
-                        detail=self._job_detail(
+                        detail=self.port._job_detail(
                             ticket,
                             action="plan",
                             instruction=(
@@ -249,11 +351,11 @@ class PlanMixin:
                         ticket.ticket_id,
                     ),
                 )
-                self._ensure_stuck_wake_in_transaction(
+                self.port._ensure_stuck_wake_in_transaction(
                     connection,
                     repo=ticket.repo,
                     ticket_id=ticket.ticket_id,
-                    detail=self._project_wake_detail(
+                    detail=self.port._project_wake_detail(
                         ticket,
                         (
                             "plan has gaps a second time, "
@@ -289,7 +391,7 @@ class PlanMixin:
                 ),
             )
             connection.commit()
-        self._write_state_label(ticket, next_state)
+        self.port._write_state_label(ticket, next_state)
         return True, outcome
 
     def _auto_split_parts(
@@ -301,7 +403,7 @@ class PlanMixin:
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        with self._connect() as connection:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT state.plan_check_comment_id, state.paused_plan_text
@@ -331,7 +433,7 @@ class PlanMixin:
             float(since or 0.0),
         )
 
-    def _finish_auto_split(self, ticket: TrackedTicket) -> None:
+    def finish_auto_split(self, ticket: TrackedTicket) -> None:
         pending = self._pending_split(ticket)
         if pending is None:
             return
@@ -346,7 +448,7 @@ class PlanMixin:
             ),
             f"comment:{comment_id}",
         )
-        actions = self._review_actions(ticket)
+        actions = self.port._review_actions(ticket)
         numbers: list[int] = []
         for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
             title, body = split_issue(
@@ -376,7 +478,7 @@ class PlanMixin:
         self._abandon_split(ticket, comment_id)
 
     def _abandon_split(self, ticket: TrackedTicket, comment_id: str) -> None:
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             written = write_workflow_state(
                 connection,
@@ -392,15 +494,15 @@ class PlanMixin:
             if not written:
                 connection.rollback()
                 return
-            closed = self._fail_abandoned_queued(connection)
+            closed = self.port._fail_abandoned_queued(connection)
             connection.commit()
-        self._log_abandoned_jobs(closed)
+        self.port._log_abandoned_jobs(closed)
         if self.log is not None:
             self.log(f"abandoned: {ticket.repo}#{ticket.ticket_id} split into intake issues")
         try:
-            self._write_state_label(ticket, "abandoned")
+            self.port._write_state_label(ticket, "abandoned")
         except RetryableStateError:
-            self.record_poll_error(ticket.repo, ticket.ticket_id, "abandoned-label")
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, "abandoned-label")
 
     def _plan_over_size(self, ticket: TrackedTicket, estimate: int) -> str | None:
         """Why the plan is over the line, or None when it is not."""
@@ -437,7 +539,7 @@ class PlanMixin:
         """Move the ticket to plan-check for this plan comment, in one
         transaction. Returns the outcome when the comment is already settled
         (a replay, or stale-plan), None when the plan check is open."""
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute(
                 """
@@ -482,10 +584,10 @@ class PlanMixin:
             connection.commit()
         return None
 
-    def _t1p_accepted_or_accepts_plan(
+    def accepted_or_accepts(
         self, ticket: TrackedTicket, comment: Comment, reported_round: int | None
     ) -> bool:
-        with self._connect() as connection:
+        with self.connect() as connection:
             if connection.execute(
                 """
                 SELECT 1 FROM plan_events
@@ -503,7 +605,7 @@ class PlanMixin:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
         return (
-            self._handled_outcome(ticket, comment.id) is None
+            self.port._handled_outcome(ticket, comment.id) is None
             and state is not None
             and (
                 state["workflow_state"] == "planning"
@@ -515,8 +617,8 @@ class PlanMixin:
             and reported_round == int(state["plan_gap_count"]) + 1
         )
 
-    def _latest_plan_step(self, ticket: TrackedTicket) -> tuple[str, int] | None:
-        with self._connect() as connection:
+    def latest_step(self, ticket: TrackedTicket) -> tuple[str, int] | None:
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT recipient, generation FROM jobs

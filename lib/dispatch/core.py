@@ -37,8 +37,11 @@ from lib.dispatch.followups import Followups
 from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
+from lib.dispatch.plan import PlanCoordinator
 from lib.dispatch.qa import QaCoordinator
+from lib.dispatch.retry import RetryCoordinator
 from lib.dispatch.review import ReviewCoordinator
+from lib.dispatch.schema import StateSchema
 from lib.dispatch.ship import ShipCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib import routing_settings
@@ -192,9 +195,17 @@ class DispatcherBase:
         self.followups = Followups(queue=queue, connect=self._connect, port=self)
         self.linear_states = LinearStates(queue=queue, connect=self._connect, log=log, port=self)
         self.ship = ShipCoordinator(queue=queue, connect=self._connect, port=self)
-        self._initialize()
+        self.plan = PlanCoordinator(queue=queue, connect=self._connect, log=log, port=self)
+        self.retry = RetryCoordinator(
+            queue=queue, connect=self._connect, devices=devices, port=self
+        )
+        self.schema = StateSchema(state_path=state_path, connect=self._connect)
+        self.schema.initialize()
         for hook in self.hooks:
             hook.initialize(self)
+
+    def _connect(self) -> sqlite3.Connection:
+        return self.queue.connect()
 
     def gate_count(self, ticket: TrackedTicket) -> int:
         with self._connect() as connection:

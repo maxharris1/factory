@@ -790,7 +790,7 @@ def test_a_no_questions_comment_edited_into_a_stale_plan_does_not_settle_a_resum
             board.comments[-1], body=PLAN.format(round=1, ac="met"), edited_at=board.now[0]
         )
         edited = board.comments[-1]
-        assert board.dispatcher._t_plan(
+        assert board.dispatcher.plan.record(
             board.snapshot(), edited, parse_comment(edited.body).as_dict()
         ) == (True, "stale-plan")
         board.fail(resumed)
