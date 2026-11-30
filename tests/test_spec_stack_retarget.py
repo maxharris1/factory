@@ -5,14 +5,15 @@ from pathlib import Path
 
 import pytest
 
+from tests.spec_docs import spec_text
+
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = ROOT / "docs/SPEC.md"
 DECISIONS = ROOT / "docs/decisions/1447-stacked-tickets.md"
 LINES = [f"line {n}" for n in range(1, 61)]
 
 
 def _paragraph(lead: str) -> str:
-    spec = SPEC.read_text(encoding="utf-8")
+    spec = spec_text()
     match = re.search(rf"^\*\*{re.escape(lead)}\*\*.*?(?=^\*\*|^#|\Z)", spec, re.MULTILINE | re.DOTALL)
     assert match is not None, lead
     return match.group(0)

@@ -57,6 +57,7 @@ from tests.fake_docker import CREATED, Docker
 from tests.child_reaper import descendants
 from tests.pool_helpers import LOCAL_BOX_MACHINES, poller_adopts
 from tests.procs import alive
+from tests.spec_docs import spec_text
 from tests.test_brief import FACTORY_MD, detail
 from tests.test_wait import GO, dispatcher_for, hold_write_lock, tracked
 
@@ -1821,7 +1822,7 @@ def test_waiter_module_spawns_only_orch_job_run(tmp_path: Path) -> None:
 
 
 def test_spec_states_the_new_harness_rule_and_keeps_the_poller_rule() -> None:
-    spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     row = next(line for line in spec.splitlines()
                if line.startswith("| Only the owning harness bot starts that harness |"))
     assert "The dispatcher and `orch poll` exec no harness" in row

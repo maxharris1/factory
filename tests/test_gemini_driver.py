@@ -37,6 +37,7 @@ from lib.brief import render_brief
 from lib.harnesses import HarnessDriver, StreamFlags
 from lib.harnesses.gemini import AUTH_OVERRIDES, GeminiDriver
 from lib.machines_yml import DEVICE_LOGIN_ONLY, load_machines_yml
+from tests.spec_docs import doc_text
 from tests.test_brief import job
 from tests.test_remote_start import Ssh
 
@@ -76,13 +77,13 @@ def test_a_gemini_account_cannot_run_from_a_folder_of_its_own() -> None:
 
 @pytest.mark.parametrize("path", ["README.md", "docs/SPEC.md", "bots/gemini-bot/SKILL.md"])
 def test_the_docs_name_every_gemini_auth_override_the_job_drops(path: str) -> None:
-    text = (pstack_pin.ROOT / path).read_text(encoding="utf-8")
+    text = doc_text(path)
     assert [name for name in AUTH_OVERRIDES if f"`{name}`" not in text] == []
 
 
 @pytest.mark.parametrize("path", ["README.md", "docs/SPEC.md", "bots/gemini-bot/SKILL.md"])
 def test_the_docs_name_a_gemini_account_as_the_devices_gemini_bot_login(path: str) -> None:
-    text = " ".join((pstack_pin.ROOT / path).read_text(encoding="utf-8").split())
+    text = " ".join(doc_text(path).split())
     assert "each device's `gemini-bot` login" in text
     assert "`agy models`" in text
     assert not re.search(r"`GEMINI_CLI_HOME` \(Gemini\) set to `<home>/\.factory-accounts", text)

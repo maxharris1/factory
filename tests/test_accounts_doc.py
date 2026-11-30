@@ -29,6 +29,7 @@ from lib.dashboard_pages.settings import ADD_HARNESSES
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
 from lib.signin_wake import announce
+from tests.spec_docs import doc_text
 from tests.test_account_doctor import NOW, DoctorTransport, poller_config, sign_out_claude_b
 from tests.test_usage_refresh import NOW as REFRESH_NOW
 from tests.test_usage_refresh import live, rollout
@@ -98,7 +99,7 @@ def test_every_detail_the_doctor_writes_is_in_the_status_table() -> None:
     ("docs/SPEC.md", "ACCOUNTS.md#sign-in-from-settings"),
 ])
 def test_readme_and_spec_link_the_procedure(path: str, link: str) -> None:
-    assert link in (ROOT / path).read_text(encoding="utf-8")
+    assert link in doc_text(path)
 
 
 def mac_token_steps() -> str:
@@ -238,7 +239,7 @@ def test_run_doctor_is_documented_as_preparing_the_pair_first() -> None:
 
     row = next(line for line in settings_section().splitlines() if line.startswith("| `doctor` |"))
     assert "as Prepare does" in row
-    prose = {path: " ".join((ROOT / path).read_text(encoding="utf-8").split())
+    prose = {path: " ".join(doc_text(path).split())
              for path in ("docs/ACCOUNTS.md", "README.md", "docs/SPEC.md")}
     assert "Run doctor does the same: it prepares the pair first" in prose["docs/ACCOUNTS.md"]
     assert "Doctor does the same: it prepares the pair before the pass" in prose["README.md"]
@@ -292,7 +293,7 @@ SIGNIN_LIMITS = {
     ("cancel seconds", "docs/ACCOUNTS.md", r"a `<id>\.cancel` after (\d+) seconds"),
 ])
 def test_each_documented_signin_limit_is_the_codes_whole_number(limit: str, path: str, pattern: str) -> None:
-    text = " ".join((ROOT / path).read_text(encoding="utf-8").split())
+    text = " ".join(doc_text(path).split())
     found = [int(number) for number in re.findall(rf"(?<![\d.]){pattern}", text)]
 
     assert len(found) == 1, (path, pattern, found)

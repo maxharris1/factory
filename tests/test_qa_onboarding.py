@@ -22,6 +22,7 @@ from lib.factory_md import EXAMPLE_PATHS, QaRunner, parse_factory_md
 from lib.journeys import map_ids
 from lib.load import split_front_matter
 from tests.qa_support import FakeStorage, bundle
+from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_FACTORY_MDS = [path for path in EXAMPLE_PATHS if path.startswith("examples/")]
@@ -81,7 +82,7 @@ def test_qa_section_says_the_profile_provisions_nothing(relative: str) -> None:
 
 
 def test_spec_profile_row_claims_no_provisioning() -> None:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     row = next(line for line in spec.splitlines() if line.startswith("  | `qa.profile` |"))
     assert "loads" not in row
     assert "starts no service" in row

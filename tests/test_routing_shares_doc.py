@@ -4,11 +4,12 @@ import pytest
 
 from lib import routing_settings
 from lib.dashboard_pages.routing_editor import DIFFICULTY, FLAGS
+from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 DECISION = (ROOT / "docs/decisions/1833-routing-shares-editor.md").read_text()
 GEMINI = (ROOT / "docs/decisions/1830-gemini-shares.md").read_text()
-SPEC = (ROOT / "docs/SPEC.md").read_text()
+SPEC = spec_text()
 SPEC_LINES = SPEC.splitlines()
 ROUTING_BULLET = next(line for line in SPEC_LINES if line.startswith("- `routing` is optional"))
 SETTINGS_PARAGRAPH = next(line for line in SPEC_LINES if line.startswith("- **Settings apply path"))

@@ -10,6 +10,7 @@ from lib.orch_yml import (
     load_orch_yml,
     resolve_job_timeout,
 )
+from tests.spec_docs import doc_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -234,7 +235,7 @@ def test_default_job_timeout_is_60_minutes_everywhere_it_is_stated() -> None:
         "lib/dispatcher.py",
     ]
     for name in stated:
-        text = (ROOT / name).read_text(encoding="utf-8")
+        text = doc_text(name)
         assert "90 minutes" not in text, name
         assert "job_timeout: 90" not in text, name
     assert "60 minutes" in (ROOT / "orch.yml").read_text(encoding="utf-8")

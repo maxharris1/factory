@@ -70,6 +70,7 @@ from lib.qa_runners.claude_cloud import (
 from lib.remote import ByteTransport, Exchanged, RemoteTarget, ssh_argv
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.qa_support import REPO
+from tests.spec_docs import spec_text
 from tests.test_qa_cloud import SHARED, Lab
 
 HEAD_SHA = "a" * 40
@@ -1041,7 +1042,7 @@ def test_config_from_env_reads_documented_host_settings(tmp_path: Path) -> None:
     kv_cfg = ClaudeCloudConfig.from_env({ENVIRONMENTS_ENV: "qa-a=ccpool_a,qa-b=/srv/b"})
     assert dict(kv_cfg.environments) == {"qa-a": "ccpool_a", "qa-b": "/srv/b"}
 
-    spec = (Path(__file__).resolve().parents[1] / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     for env_name in (
         CONFIG_DIR_ENV,
         ENVIRONMENTS_ENV,

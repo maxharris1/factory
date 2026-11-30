@@ -23,6 +23,7 @@ from lib.handoff import (
     plan_estimate,
 )
 from lib.schema import AUT0_REPO
+from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "comments"
@@ -40,7 +41,7 @@ def test_round_trip_every_kind() -> None:
 
 
 def test_kinds_and_example_keys_match_spec_section_5() -> None:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     kind_line = next(line for line in spec.splitlines() if line.startswith("Comment kinds:"))
     assert tuple(re.findall(r"`([a-z]+)`", kind_line)) == KINDS
     key_line = next(line for line in spec.splitlines() if "header keys in the example" in line)
@@ -65,7 +66,7 @@ def test_kinds_and_example_keys_match_spec_section_5() -> None:
 
 
 def test_spec_verdict_header_round_trips() -> None:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     match = re.search(r"<!-- orch:v1 kind=verdict.*?-->", spec)
     assert match is not None
     header = match.group(0)
@@ -73,7 +74,7 @@ def test_spec_verdict_header_round_trips() -> None:
 
 
 def _spec_handoff_examples() -> list[str]:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     fences = [token.content for token in MarkdownIt("commonmark").parse(spec) if token.type == "fence"]
     return [text for text in fences if "orch:v1" in text.lstrip().partition("\n")[0]]
 
@@ -160,7 +161,7 @@ def test_github_issue_repo_gets_the_section_5_labels() -> None:
         "orch:risk/high",
         "orch:builder/codex",
     )
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     for label in (
         "orch:state/<name>",
         "orch:round/<n>",
@@ -329,7 +330,7 @@ def test_kind_go_round_trips() -> None:
 
 
 def test_waiting_max_is_the_state_name() -> None:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     assert "orch:state/waiting-max" in spec
     handoff = parse_comment("<!-- orch:v1 kind=questions state=waiting-max -->\n")
     assert handoff.as_dict()["state"] == "waiting-max"

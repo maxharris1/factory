@@ -33,6 +33,7 @@ from lib.orchestrate import (
     stuck_comment,
 )
 from lib.schema import AUT0_REPO
+from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
@@ -469,7 +470,7 @@ def test_each_stop_is_one_report_with_evidence_and_a_next_step() -> None:
 
 
 def test_skill_matches_the_spec_path_and_the_interface() -> None:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     assert "grok/orchestrate-project/SKILL.md" in spec
     text = SKILL.read_text(encoding="utf-8")
     for phrase in (

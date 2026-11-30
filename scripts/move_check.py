@@ -3,7 +3,8 @@
 Run from anywhere in the repo:
 `python3 scripts/move_check.py --base <rev> --from lib/feeder.py --to lib/feeder [--allow KEY ...]` compares each
 top-level def, class, method and assignment of the base file against the working-tree destinations.
-`python3 scripts/move_check.py --base <rev> --from docs/SPEC.md --to docs/guides` checks every non-blank line survives.
+`python3 scripts/move_check.py --base <rev> --from docs/SPEC.md --to docs/guides` checks every non-blank line survives,
+counting a line that differs only in its link targets `](...)` as relinked.
 `python3 scripts/move_check.py --exports lib.feeder` checks every name the repo imports from the module still resolves.
 Exit 0 only if every requested check passes.
 """
@@ -24,6 +25,11 @@ import tokenize
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from markdown_it import MarkdownIt
+from markdown_it.helpers import parseLinkDestination, parseLinkLabel
+from markdown_it.parser_inline import RuleFuncInlineType
+from markdown_it.rules_inline import StateInline, image, link
 
 TYPE_ALIAS = getattr(ast, "TypeAlias", ())
 
@@ -139,13 +145,80 @@ def markdown_lines(data: bytes) -> list[str]:
     return re.split(r"\r\n|\r|\n", data.decode("utf-8"))
 
 
+def recording_destinations(rule: RuleFuncInlineType, label_offset: int, disable_nested: bool) -> RuleFuncInlineType:
+    def record(state: StateInline, silent: bool) -> bool:
+        start = state.pos
+        matched = rule(state, silent)
+        if matched and not silent and state.src[state.pos - 1] == ")":
+            pos = parseLinkLabel(state, start + label_offset, disable_nested) + 2
+            while state.src[pos] in " \t\n":
+                pos += 1
+            destination = parseLinkDestination(state.src, pos, state.posMax)
+            if destination.ok:
+                state.env["destinations"].setdefault(state.src, set()).add((pos, destination.pos))
+        return matched
+
+    return record
+
+
+DESTINATIONS = MarkdownIt("commonmark")
+DESTINATIONS.inline.ruler.at("link", recording_destinations(link, 0, True))
+DESTINATIONS.inline.ruler.at("image", recording_destinations(image, 1, False))
+HEADING_CLOSE = re.compile(r"(?:[ \t]+#+)?[ \t]*")
+
+
+def content_column(source: str, content: str) -> int | None:
+    stripped = content.lstrip()
+    shift = len(content) - len(stripped)
+    for column in range(len(source) - len(stripped), -1, -1):
+        if source.startswith(stripped, column) and HEADING_CLOSE.fullmatch(source, column + len(stripped)):
+            return column - shift
+    return None
+
+
+def unlinked(lines: list[str]) -> list[str]:
+    env: dict = {"destinations": {}}
+    spans: dict[int, list[tuple[int, int]]] = {}
+    for token in DESTINATIONS.parse("\n".join(lines), env):
+        found = env["destinations"].get(token.content, ())
+        if not found or token.map is None:
+            continue
+        content_lines = token.content.split("\n")
+        starts = [0]
+        for content_line in content_lines:
+            starts.append(starts[-1] + len(content_line) + 1)
+        for begin, end in found:
+            k = bisect.bisect_right(starts, begin) - 1
+            row = token.map[0] + k
+            column = content_column(lines[row], content_lines[k])
+            if column is not None:
+                spans.setdefault(row, []).append((column + begin - starts[k], column + end - starts[k]))
+    blanked = list(lines)
+    for row, cuts in spans.items():
+        for begin, end in sorted(cuts, reverse=True):
+            blanked[row] = blanked[row][:begin] + blanked[row][end:]
+    return blanked
+
+
 def check_markdown(base_data: bytes, root: Path, dests: list[Path]) -> bool:
-    present = {line for dest in dests for line in markdown_lines((root / dest).read_bytes())}
-    missing = 0
-    for n, line in enumerate(markdown_lines(base_data), 1):
-        if line.strip() and line not in present:
+    present: set[str] = set()
+    relinkable: set[str] = set()
+    for dest in dests:
+        lines = markdown_lines((root / dest).read_bytes())
+        present.update(lines)
+        relinkable.update(unlinked(lines))
+    base = markdown_lines(base_data)
+    relinked = missing = 0
+    for n, (line, key) in enumerate(zip(base, unlinked(base)), 1):
+        if not line.strip() or line in present:
+            continue
+        if key in relinkable:
+            relinked += 1
+            print(f"relinked line {n}: {line}")
+        else:
             missing += 1
             print(f"missing line {n}: {line}")
+    print(f"relinked lines: {relinked}")
     print(f"missing lines: {missing}")
     return missing == 0
 

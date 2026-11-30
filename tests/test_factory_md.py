@@ -21,6 +21,7 @@ from lib.factory_md import (
     trust_front_matter_changed,
 )
 from lib.schema import AUT0_REPO, HARNESSES
+from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -134,7 +135,7 @@ def test_aut0_example_matches_cleanup_draft() -> None:
 
 
 def test_generic_example_matches_spec() -> None:
-    spec = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     match = re.search(
         r"Generic example \(GitHub-issue repo, merge on approval\):\n\n```markdown\n(.*?)```",
         spec,

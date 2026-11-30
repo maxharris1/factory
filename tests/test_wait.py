@@ -33,6 +33,7 @@ from lib.wait import (
 )
 from tests.handoff_store import env_store, serve_handoff
 from tests.pool_helpers import CLAIM_HASH, CLAIM_PROOF, LOCAL_BOX_MACHINES, poller_adopts, pool_claim
+from tests.spec_docs import doc_text
 
 
 class QueuePool:
@@ -666,7 +667,7 @@ def test_no_doc_still_says_orch_refuses_every_harness_exec() -> None:
     # #52 F1.10: `orch job run` runs the command its owning bot passes, so
     # the old blanket rule is no longer true anywhere it is restated.
     for name in ("docs/SPEC.md", "docs/PLAN.md", "README.md"):
-        text = (ROOT / name).read_text(encoding="utf-8")
+        text = doc_text(name)
         assert "refuses to exec" not in text, name
 
 

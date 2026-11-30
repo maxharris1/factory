@@ -6,6 +6,7 @@ import pytest
 from lib.harness_env import ACCOUNT_ISOLATION
 from lib.machines_yml import DEFAULT_ORCH_HOST, load_machines_yml, orch_host
 from tests.pool_helpers import write_target_machines
+from tests.spec_docs import doc_text, spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -202,7 +203,7 @@ def test_workdir_root_bot_token_rules(tmp_path: Path, value: str, message: str) 
 
 def test_shipped_slots_are_never_described_as_one_per_bot() -> None:
     machines = (ROOT / "machines.yml").read_text(encoding="utf-8")
-    spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for text in (machines, spec, readme):
         assert "one per harness bot" not in text
@@ -212,7 +213,7 @@ def test_shipped_slots_are_never_described_as_one_per_bot() -> None:
 
 
 def test_docs_place_an_unplaced_job_on_the_orch_host_not_the_box() -> None:
-    spec = " ".join((ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8").split())
+    spec = " ".join(spec_text().split())
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
     for text in (spec, readme):
         assert "listed under the box" not in text
@@ -1079,7 +1080,7 @@ def test_an_account_is_unpaused_unless_its_entry_says_paused(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("doc", ["README.md", "docs/SPEC.md"])
 def test_docs_describe_usage_accounts_and_the_grok_routine_approval(doc: str) -> None:
-    text = (ROOT / doc).read_text(encoding="utf-8")
+    text = doc_text(doc)
 
     for phrase in (
         "accounts:" if doc == "README.md" else "`accounts`",
@@ -1097,7 +1098,7 @@ def test_docs_describe_usage_accounts_and_the_grok_routine_approval(doc: str) ->
 
 @pytest.mark.parametrize("doc", ["README.md", "docs/SPEC.md"])
 def test_docs_describe_account_homes_and_the_token_variable_rule(doc: str) -> None:
-    text = " ".join((ROOT / doc).read_text(encoding="utf-8").split())
+    text = " ".join(doc_text(doc).split())
     names = [name for isolation in ACCOUNT_ISOLATION.values() for name in (isolation.home, *isolation.tokens)]
 
     assert ".factory-accounts" in text
@@ -1131,7 +1132,7 @@ def test_legacy_mapping_guidance_keeps_the_mapping_until_account_placement(
         )
     )
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    spec = " ".join((ROOT / "docs/SPEC.md").read_text(encoding="utf-8").split())
+    spec = " ".join(spec_text().split())
 
     assert any(LEGACY_PREREQUISITE in item for item in warnings(findings)), findings
     assert LEGACY_PREREQUISITE in readme
