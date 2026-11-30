@@ -121,7 +121,7 @@ def test_start_status_and_stop_drive_one_supervised_worker(home: Path) -> None:
     worker = _wait_for(lambda: _starts(home))[0]
     supervisor = _supervisor(home)
     assert alive(worker) and alive(supervisor)
-    assert _start_lines(home)[0][1] == str(_state(home) / "orch.db")
+    assert _start_lines(home)[0][1] == str(_state(home).resolve() / "orch.db")
 
     again = _service(home, "start")
     assert again.returncode == 0, again.stderr
@@ -180,14 +180,50 @@ def test_orch_db_from_the_environment_reaches_the_worker(home: Path, tmp_path: P
     assert _start_lines(home)[0][1] == str(db)
 
 
-def test_a_supervisor_the_pidfile_no_longer_names_exits(home: Path) -> None:
+@pytest.mark.parametrize("pidfile", ["1\n", "0\n"])
+def test_a_supervisor_the_pidfile_no_longer_names_stops_its_running_worker(home: Path, pidfile: str) -> None:
     assert _service(home, "start").returncode == 0
     worker = _wait_for(lambda: _starts(home))[0]
     supervisor = _supervisor(home)
-    (_state(home) / "qa-worker.pid").write_text("1\n")
-    os.kill(worker, signal.SIGKILL)
-    _wait_for(lambda: not alive(supervisor))
+    (_state(home) / "qa-worker.pid").write_text(pidfile)
+    _wait_for(lambda: not alive(supervisor) and not alive(worker))
     assert len(_starts(home)) == 1
+    assert "no longer names this supervisor" in (_state(home) / "qa-worker.log").read_text()
+
+
+def test_the_hold_stops_a_running_supervisor_and_worker(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    (_state(home) / "qa-worker.stopped").touch()
+    _wait_for(lambda: not alive(supervisor) and not alive(worker))
+    assert _service(home, "status").returncode == 3
+    assert len(_starts(home)) == 1
+
+
+@pytest.mark.parametrize("spelling", ["slash", "dot", "symlink"])
+def test_equivalent_state_paths_name_one_service(home: Path, tmp_path: Path, spelling: str) -> None:
+    state = _state(home)
+    state.mkdir(parents=True)
+    link = tmp_path / "state-link"
+    link.symlink_to(state)
+    other = {"slash": f"{state}/", "dot": f"{state}/.", "symlink": str(link)}[spelling]
+
+    assert _service(home, "start", ORCH_STATE_DIR=str(state)).returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+
+    again = _service(home, "start", ORCH_STATE_DIR=other)
+    assert again.returncode == 0, again.stderr
+    assert "already running" in again.stdout
+    assert _service(home, "status", ORCH_STATE_DIR=other).returncode == 0
+    time.sleep(0.3)
+    assert _starts(home) == [worker]
+
+    stopped = _service(home, "stop", ORCH_STATE_DIR=other)
+    assert stopped.returncode == 0, stopped.stderr
+    _wait_for(lambda: not alive(supervisor) and not alive(worker))
+    assert _starts(home) == [worker]
 
 
 def _assert_spared(home: Path, pid: int) -> None:

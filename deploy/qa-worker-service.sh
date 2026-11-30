@@ -26,6 +26,12 @@ if [[ "$COMMAND" == _supervise ]]; then
     (($# >= 2)) || usage
     STATE="$2"
 fi
+case "$COMMAND" in
+    start | stop) mkdir -p "$STATE" ;;
+esac
+if [[ -d "$STATE" ]]; then
+    STATE="$(cd "$STATE" && pwd -P)"
+fi
 PIDFILE="${STATE}/qa-worker.pid"
 LOG="${STATE}/qa-worker.log"
 STOPPED="${STATE}/qa-worker.stopped"
@@ -34,6 +40,7 @@ PROC="${ORCH_PROC_DIR:-/proc}"
 RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
 START_WAIT="${ORCH_QA_WORKER_START_WAIT:-15}"
 STOP_WAIT="${ORCH_QA_WORKER_STOP_WAIT:-60}"
+POLL_SEC="${ORCH_QA_WORKER_POLL_SEC:-0.5}"
 
 export PATH="${HOME}/.local/bin${PATH:+:${PATH}}:/usr/local/bin:/usr/bin:/bin:/usr/sbin"
 
@@ -79,36 +86,52 @@ service_lock() {
     fi
 }
 
+should_run() {
+    [[ -z "$stopping" && ! -e "$STOPPED" ]] && owns_pidfile
+}
+
+run_while_wanted() {
+    local pid="$1"
+    while kill -0 "$pid" 2>/dev/null && should_run; do
+        sleep "$POLL_SEC" &
+        pause=$!
+        wait "$pause" || true
+        pause=""
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    status=0
+    wait "$pid" || status=$?
+    while kill -0 "$pid" 2>/dev/null; do
+        status=0
+        wait "$pid" || status=$?
+    done
+}
+
 supervise() {
-    local child="" status stopping=""
-    trap 'stopping=1; [[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null || true' TERM INT HUP
+    local worker="" pause="" status
+    stopping=""
+    trap 'stopping=1; kill -TERM ${worker} ${pause} 2>/dev/null || true' TERM INT HUP
     mkdir -p "$STATE"
     printf '%s\n' "$$" >"${PIDFILE}.$$"
     mv -f "${PIDFILE}.$$" "$PIDFILE"
     export ORCH_DB="${ORCH_DB:-${STATE}/orch.db}"
     export PYTHONUNBUFFERED=1
-    while [[ -z "$stopping" && ! -e "$STOPPED" ]]; do
-        if ! owns_pidfile; then
-            say "${PIDFILE} no longer names this supervisor (pid $$); exiting"
-            break
-        fi
+    while should_run; do
         say "starting orch qa-worker"
         "${HOME}/.local/bin/orch" qa-worker 9>&- &
-        child=$!
-        [[ -z "$stopping" ]] || kill -TERM "$child" 2>/dev/null || true
-        status=0
-        wait "$child" || status=$?
-        while kill -0 "$child" 2>/dev/null; do
-            status=0
-            wait "$child" || status=$?
-        done
-        [[ -z "$stopping" && ! -e "$STOPPED" ]] || break
+        worker=$!
+        run_while_wanted "$worker"
+        worker=""
+        should_run || break
         say "orch qa-worker exited ${status}; restarting in ${RESTART_SEC}s"
         sleep "$RESTART_SEC" &
-        child=$!
-        [[ -z "$stopping" ]] || kill -TERM "$child" 2>/dev/null || true
-        wait "$child" || true
+        run_while_wanted $!
     done
+    if [[ -z "$stopping" && ! -e "$STOPPED" ]] && ! owns_pidfile; then
+        say "${PIDFILE} no longer names this supervisor (pid $$); exiting"
+    fi
     say "supervisor stopped"
     if owns_pidfile; then
         rm -f "$PIDFILE"
