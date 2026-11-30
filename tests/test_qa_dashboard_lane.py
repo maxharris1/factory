@@ -1,0 +1,63 @@
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def ready_url(process: subprocess.Popen[str], timeout: float = 30) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        line = process.stdout.readline()
+        if line.startswith("ready: "):
+            return line.removeprefix("ready: ").strip()
+        if not line and process.poll() is not None:
+            raise AssertionError(f"lane exited {process.returncode}: {process.stderr.read()}")
+    raise AssertionError("lane never printed ready:")
+
+
+def boot(tmp_path: Path, port: int) -> subprocess.Popen[str]:
+    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port)}
+    env.pop("ORCH_DB", None)
+    return subprocess.Popen(
+        [sys.executable, str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
+    port = free_port()
+    for _boot in range(2):
+        process = boot(tmp_path, port)
+        try:
+            url = ready_url(process)
+            assert url == f"http://127.0.0.1:{port}/"
+            with urllib.request.urlopen(url, timeout=5) as response:
+                assert response.status == 200
+            with urllib.request.urlopen(url + "status.json", timeout=5) as response:
+                assert response.status == 200
+                status = json.load(response)
+            groups = status["queue"]["by_recipient_action"]
+            assert {group["action"] for group in groups} >= {"build", "review", "plan"}
+            assert sum(group["queued"] for group in groups) == 3
+            with socket.socket() as probe:
+                assert probe.connect_ex(("127.0.0.2", port)) != 0
+        finally:
+            process.kill()
+            process.wait(timeout=10)
