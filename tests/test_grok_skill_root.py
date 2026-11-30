@@ -12,8 +12,8 @@ from lib.pstack_pin import load_pin
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
 PLAYBOOK = "skills/poteto-mode/playbooks/orchestrate.md"
-MAX_LINES = 182
-MAX_BYTES = 19593
+MAX_LINES = 183
+MAX_BYTES = 19871
 
 STALE = (
     r"second[^.|]*(unmet|acceptance-criterion)",

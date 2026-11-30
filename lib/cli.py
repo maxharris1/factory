@@ -33,6 +33,7 @@ from lib import (
     codex_rollout,
     codex_sandbox,
     containers,
+    device_wake,
     doctor_live,
     exposure,
     harness_report,
@@ -1853,15 +1854,15 @@ def _runtime(
             from lib import self_deploy
 
             transport = SshTransport()
+            repo = self_deploy.own_repo(ROOT)
             devices = DeviceMonitor(
                 _device_pool(queue, machines, machines_path, orch=orch_path),
                 machines,
                 transport,
                 machines_path=_machines_path(machines_path),
                 memory=functools.partial(read_memory, transport),
-                sign_ins=functools.partial(
-                    usage_refresh.poll_pass, queue, SshTransport(), self_deploy.own_repo(ROOT)
-                ),
+                sign_ins=functools.partial(usage_refresh.poll_pass, queue, SshTransport(), repo),
+                device_wake=functools.partial(device_wake.announce, queue, repo),
             )
     feeder = None
     if not create and any(project.intake is not None for project in config.projects):

@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import inspect
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, cli, queue, self_deploy
+from lib import account_doctor, cli, health, queue, self_deploy
+from lib.device_monitor import DeviceMonitor
 from lib.grok_delivery import PullDriverDelivery
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
+from lib.device_wake import announce as announce_unreachable
 from lib.signin_wake import announce
 from tests.test_account_doctor import (
     CLAUDE_B_HOME,
@@ -23,6 +27,7 @@ from tests.test_account_doctor import (
     claude_reply,
     drops,
     framed,
+    poll_errors,
     poller,
     poller_config,
     sign_out_claude_b,
@@ -305,3 +310,154 @@ def test_an_undelivered_wake_that_times_out_leaves_no_stuck_ticket(tmp_path: Pat
         with contextlib.closing(world.queue.connect()) as connection:
             assert connection.execute("SELECT * FROM ticket_state").fetchall() == []
         assert [flag[:3] for flag in world.flags()] == [KEY]
+
+
+MINUTE = 60.0
+
+
+class Probe:
+    def __init__(self, db: Path, start: float = NOW):
+        self.at = [start]
+        self.store = health.HealthStore(db, devices={"box", "pc"}, clock=lambda: self.at[0])
+
+    def up(self, at: float) -> None:
+        self.at[0] = at
+        self.store.beat("device-probe", "pc", pid=101, interval=MINUTE)
+
+    def down(self, start: float, end: float) -> None:
+        at = start
+        while at <= end:
+            self.at[0] = at
+            self.store.checked("device-probe", "pc", pid=101, interval=MINUTE)
+            at += MINUTE
+
+
+def ssh_key(since: float) -> str:
+    return f"device-unreachable:owner/factory:pc:{int(since)}"
+
+
+def ssh_wakes(job_queue: SQLiteJobQueue) -> list[tuple[object, ...]]:
+    with contextlib.closing(job_queue.connect()) as connection:
+        return [tuple(row) for row in connection.execute(
+            "SELECT action, recipient, ticket_id, dedupe_key FROM jobs "
+            "WHERE action = 'device-unreachable' ORDER BY created_at, dedupe_key")]
+
+
+def ssh_wake(since: float) -> tuple[object, ...]:
+    return ("device-unreachable", "grok", "ssh@pc", ssh_key(since))
+
+
+def test_an_unreachable_device_queues_one_device_unreachable_wake(world: World) -> None:
+    probe = Probe(world.queue.path)
+    probe.up(NOW)
+    probe.down(NOW + MINUTE, NOW + 14 * MINUTE)
+    assert announce_unreachable(world.queue, REPO, world.config, NOW + 14 * MINUTE) == []
+    probe.down(NOW + 15 * MINUTE, NOW + 16 * MINUTE)
+    announce_unreachable(world.queue, REPO, world.config, NOW + 16 * MINUTE)
+    with contextlib.closing(world.queue.connect()) as connection:
+        [(action, recipient, ticket, timeout, detail)] = connection.execute(
+            "SELECT action, recipient, ticket_id, timeout_seconds, detail FROM jobs").fetchall()
+    assert (action, recipient, ticket, timeout) == ("device-unreachable", "grok", "ssh@pc", DAY)
+    body = json.loads(detail)
+    assert (body["device"], body["since"]) == ("pc", NOW)
+    assert "pc" in body["detail"] and "fix SSH to pc" in body["detail"]
+    assert "device-unreachable" in queue.ACTIONS
+
+
+def test_an_unreachable_device_is_not_woken_twice_while_it_stays_down(world: World) -> None:
+    probe = Probe(world.queue.path)
+    probe.up(NOW)
+    for minutes in (16, 20, 40):
+        probe.down(probe.at[0] + MINUTE, NOW + minutes * MINUTE)
+        announce_unreachable(world.queue, REPO, world.config, NOW + minutes * MINUTE)
+    assert ssh_wakes(world.queue) == [ssh_wake(NOW)]
+
+
+def test_a_device_that_recovers_and_drops_again_is_woken_once_more(world: World) -> None:
+    probe = Probe(world.queue.path)
+    probe.up(NOW)
+    probe.down(NOW + MINUTE, NOW + 16 * MINUTE)
+    announce_unreachable(world.queue, REPO, world.config, NOW + 16 * MINUTE)
+    back = NOW + 17 * MINUTE
+    probe.up(back)
+    assert announce_unreachable(world.queue, REPO, world.config, back) == []
+    probe.down(back + MINUTE, back + 17 * MINUTE)
+    announce_unreachable(world.queue, REPO, world.config, back + 17 * MINUTE)
+    assert ssh_wakes(world.queue) == [ssh_wake(NOW), ssh_wake(back)]
+
+
+def test_a_device_never_reached_is_woken_once_after_the_threshold(world: World) -> None:
+    probe = Probe(world.queue.path)
+    probe.down(NOW, NOW + 15 * MINUTE)
+    assert announce_unreachable(world.queue, REPO, world.config, NOW + 15 * MINUTE) == []
+    probe.down(NOW + 16 * MINUTE, NOW + 30 * MINUTE)
+    for minutes in (16, 30):
+        announce_unreachable(world.queue, REPO, world.config, NOW + minutes * MINUTE)
+    assert ssh_wakes(world.queue) == [ssh_wake(NOW)]
+
+
+def test_no_repo_queues_no_device_wake(world: World) -> None:
+    probe = Probe(world.queue.path)
+    probe.up(NOW)
+    probe.down(NOW + MINUTE, NOW + 16 * MINUTE)
+    assert announce_unreachable(world.queue, None, world.config, NOW + 16 * MINUTE) == []
+    assert ssh_wakes(world.queue) == []
+
+
+def device_wake_poller(tmp_path: Path, wake: object = None):
+    world = poller(tmp_path, sign_ins=False)
+    world.dispatcher.devices = DeviceMonitor(
+        world.pool, world.dispatcher.devices.config, world.transport, alive=lambda *_: False,
+        machines_path=world.machines,
+        device_wake=wake or functools.partial(announce_unreachable, world.queue, REPO))
+    return world
+
+
+def test_the_poll_queues_one_device_wake_per_outage(tmp_path: Path) -> None:
+    world = device_wake_poller(tmp_path)
+    probe = Probe(world.queue.path, 0.0)
+    probe.up(0.0)
+    probe.down(MINUTE, 16 * MINUTE)
+    world.poll(16 * MINUTE)
+    world.poll(17 * MINUTE)
+    assert [row[:3] for row in ssh_wakes(world.queue)] == [("device-unreachable", "grok", "ssh@pc")]
+    assert poll_errors(world.queue) == []
+
+
+def test_a_device_wake_error_is_recorded_and_the_poll_goes_on(tmp_path: Path) -> None:
+    def broken(config: MachinesConfig, now: float) -> None:
+        raise RuntimeError("health file unreadable")
+
+    world = device_wake_poller(tmp_path, broken)
+    world.poll(400.0)
+    errors = poll_errors(world.queue)
+    assert [repo for repo, _ in errors] == ["devices"]
+    assert errors[0][1].startswith("device wake:")
+    world.poll(500.0)
+
+
+def test_an_undelivered_device_wake_that_times_out_is_not_retried(tmp_path: Path) -> None:
+    world = device_wake_poller(tmp_path)
+    world.dispatcher.grok_delivery = RaisingGrokDelivery(OSError("webhook down"))
+    probe = Probe(world.queue.path, 0.0)
+    probe.up(0.0)
+    probe.down(MINUTE, 16 * MINUTE)
+    world.poll(16 * MINUTE)
+    for at in (DAY + 16 * MINUTE, 2 * DAY):
+        world.poll(at)
+        with contextlib.closing(world.queue.connect()) as connection:
+            assert [tuple(row) for row in connection.execute(
+                "SELECT action, state, failure_handled FROM jobs")] == [("device-unreachable", "failed", 1)]
+            assert connection.execute("SELECT * FROM ticket_state").fetchall() == []
+
+
+def test_orch_poll_queues_a_device_wake_for_an_unreachable_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ssh = SshWorld(tmp_path, monkeypatch)
+    orch = orch_db(ssh, monkeypatch)
+    start = time.time() - 20 * MINUTE
+    probe = Probe(ssh.db, start)
+    probe.up(start)
+    probe.down(start + MINUTE, start + 19 * MINUTE)
+    assert ("device-unreachable", "ssh@pc") in [row[:2] for row in orch_poll(ssh, orch)]
