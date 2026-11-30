@@ -128,9 +128,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -145,6 +145,7 @@ case $cfg in
   omit-tst.cfg) {omit_tst} ;;
   omit-stack-round.cfg) {omit_stack_round} ;;
   omit-stall.cfg) {omit_stall} ;;
+  omit-ci-guard.cfg) {omit_ci_guard} ;;
   Convergence.cfg) {convergence} ;;
 esac
 exit 0
@@ -173,6 +174,7 @@ BREAK_FIXTURES = {
         "REVISE at the cap, still converging, one more round",
         "fixing",
     ),
+    "omit-ci-guard": ("ShipNeedsGreenCi", "APPROVE on the current head", "ship"),
 }
 
 
@@ -345,7 +347,17 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
 
 @pytest.mark.parametrize(
     "rule",
-    ["ConvergenceDecided", "StalledStops", "ContinueNeverCaps", "CiAtReviewedHead", "ReadyRecordsGreen", "ParkKeepsCi"],
+    [
+        "ConvergenceDecided",
+        "StalledStops",
+        "ContinueNeverCaps",
+        "CiAtReviewedHead",
+        "ReadyRecordsGreen",
+        "ParkKeepsCi",
+        "ShipNeedsGreenCi",
+        "PendingReviewNeedsKey",
+        "StartBeforeCiDecided",
+    ],
 )
 @pytest.mark.parametrize(
     ("report", "marker"),
