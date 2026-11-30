@@ -255,7 +255,7 @@ def mmd_edges(text: str) -> set[tuple[str, str]]:
 
 
 def test_chart_edges_match_section_4_1() -> None:
-    spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
     assert spec_edges(spec) == CHART_TRANSITIONS
     assert set(SPEC_STATE.values()) == set(STATES)
     for src, dst in CHART_TRANSITIONS:
@@ -277,7 +277,7 @@ def test_t2_self_loops_are_charted() -> None:
     assert looped is not None
     states = re.findall(r'"([a-z-]+)"', looped.group(1))
     assert states == ["building", "fixing"]
-    spec = spec_edges((ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8"))
+    spec = spec_edges((ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8"))
     chart = mmd_edges((ROOT / "model" / "chart.mmd").read_text(encoding="utf-8"))
     for state in states:
         assert (state, state) in CHART_TRANSITIONS
@@ -289,7 +289,7 @@ REBASE_FROM = ("review", "awaiting-ok", "capped", "handed-off", "merge-queue", "
 
 
 def test_rebase_edges_are_charted() -> None:
-    spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
     text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
     chart = mmd_edges(text)
     for state in REBASE_FROM:
@@ -302,7 +302,7 @@ def test_rebase_edges_are_charted() -> None:
 
 
 def test_convergence_labels_are_charted() -> None:
-    spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
     text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
     names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
     for label, dst, spec_dst in (
@@ -332,7 +332,7 @@ def test_chart_edges_fail_on_an_unparsed_line(
     source: str, bad: str, message: str
 ) -> None:
     if source == "spec":
-        spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+        spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
         spec = spec.replace("  Done --> [*]", f"{bad}\n  Done --> [*]", 1)
         with pytest.raises(AssertionError, match=message):
             spec_edges(spec)
