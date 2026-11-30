@@ -980,6 +980,7 @@ def test_slots_without_machines_yml(tmp_path: Path) -> None:
         "machines_yml": "absent",
         "box": {"name": "box", "running": 2, "slot_max": None},
         "devices": [],
+        "held": {"box": 2},
     }
 
 

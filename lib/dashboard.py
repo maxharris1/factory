@@ -976,7 +976,8 @@ def collect_snapshot(
     # One slot count per device (#90): a running harness job with no
     # placement runs on the orch host, so it counts in that host's held slots,
     # and slots.box.running is every running job on the host, placed or not.
-    devices, box_max = _machines(machine_items, host, db["held"], unplaced=db["unplaced_running"])
+    held = {**db["held"], host: db["held"].get(host, 0) + db["unplaced_running"]}
+    devices, box_max = _machines(machine_items, host, held)
     box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     attach_telemetry([*db["running"], *db["queued"]], telemetry, now)
     report = component_health.load_report(
@@ -1017,6 +1018,7 @@ def collect_snapshot(
             "machines_yml": machines_state,
             "box": {"name": _clean(host, 40), "running": box_running, "slot_max": box_max},
             "devices": devices,
+            "held": {_clean(name, 40): count for name, count in held.items() if count},
         },
         "settings": {"results": _settings_results(db_path.parent / SETTINGS_AUDIT, live)},
         "stuck": {
@@ -2904,11 +2906,8 @@ def _machines(
     items: list[dict],
     host: str,
     held: dict[str, int],
-    *,
-    unplaced: int = 0,
 ) -> tuple[list[dict], int | None]:
-    """Device rows and the orch host's slot_max; the `unplaced` running jobs
-    are counted in the host's held slots (#90)."""
+    """Device rows and the orch host's slot_max."""
     devices: list[dict] = []
     box_max = None
     for item in items:
@@ -2927,8 +2926,7 @@ def _machines(
             {
                 "name": _clean(item["name"], 40),
                 "slot_max": slot_max,
-                "held": held.get(item["name"], 0)
-                + (unplaced if item["name"] == host else 0),
+                "held": held.get(item["name"], 0),
                 "enabled": enabled is True,
                 "drain": item.get("drain") is True,
                 "local": item["name"] == host,
