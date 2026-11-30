@@ -15,9 +15,6 @@ import pytest
 from lib import cli, usage_readings, usage_record, usage_refresh
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
-from lib.usage_record import ExternalReading
-from tests import test_refresh_no_signin as no_signin
-from tests.test_remote_start import config_of
 from lib.usage_readings import (
     ACCOUNT_READINGS,
     ACCOUNT_READINGS_DDL,
@@ -25,6 +22,9 @@ from lib.usage_readings import (
     RESET_HORIZON_SECONDS,
     ensure_table,
 )
+from lib.usage_record import ExternalReading
+from tests import test_refresh_no_signin as no_signin
+from tests.test_remote_start import config_of
 
 MACHINES = """
 orch_host: box
