@@ -10,6 +10,7 @@ repo hands off (no merge) and wakes the project bot for the merge.
 """
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -259,7 +260,8 @@ class FactoryPrWorld:
         enabled: bool = True,
         labels: tuple[str, ...] = ("orch:state/intake",),
     ) -> None:
-        self.gh = FakeGh((ROOT / "factory.md").read_text(encoding="utf-8"))
+        text = (ROOT / "factory.md").read_text(encoding="utf-8")
+        self.gh = FakeGh(re.sub(r"^qa:\n(?:  .*\n)*", "", text, count=1, flags=re.M))
         self.gh.head = PR_HEAD
         self.gh.issues = [
             {
