@@ -1405,6 +1405,28 @@ def test_the_page_ages_component_states_with_an_unchanged_snapshot(tmp_path: Pat
         assert attention_count(later_out) == "1"
 
 
+def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path) -> None:
+    """#2313: with push off, the leftover dashboard and dashboard-push rows are
+    retired, so an old snapshot of them asks for no attention on the page."""
+    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    db, _ = make_db(tmp_path, PAGE_NOW)
+    store(db, PAGE_NOW).beat("poller", "box", pid=101, version="unknown")
+    store(db, PAGE_NOW).beat("waiter", "box", bot="codex-bot", pid=102, version="unknown")
+    store(db, PAGE_NOW - 100).beat("dashboard", "box", pid=103, version="unknown", interval=30)
+    store(db, PAGE_NOW - 100).beat("dashboard-push", "box", pid=103, version="unknown", interval=30)
+    data = snapshot(tmp_path, db, PAGE_NOW, machines=ONLY_CODEX, config=orch(push=False))
+    retired = {c["component"]: (c["state"], c["configured"]) for c in data["health"]["components"]
+               if c["component"].startswith("dashboard")}
+    assert retired == {"dashboard": ("stale", False), "dashboard-push": ("stale", False)}
+    assert data["attention"]["items"] == []
+    page = _run_page(tmp_path, data, "health", BAR + ["hud", "broken", "components"])
+    assert "2 configured · 2 up · " in page["text"]["components"]
+    assert attention_count(page) == "0"
+
+
 def test_the_activity_page_lists_an_old_snapshot_once(tmp_path: Path) -> None:
     from tests.test_dashboard_layout import BAR, NODE, _run_page
 
