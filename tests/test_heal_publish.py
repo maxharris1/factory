@@ -179,3 +179,10 @@ def test_recording_leaves_the_saved_state_unchanged(tmp_path: Path) -> None:
 
     assert state_after(tmp_path / "with", True) == state_after(tmp_path / "without", False)
     assert len(rows(tmp_path / "with")) == 4
+
+
+def test_an_unknown_report_keeps_the_last_recorded_rows(tmp_path: Path) -> None:
+    publish_pass(tmp_path, report(DOWN))
+    publish_pass(tmp_path, {**report(DOWN), "known": False}, now=NOW + 120)
+    assert rows(tmp_path) == {
+        ("waiter", "box", "codex-bot"): ("restart", "restarted", None, None, 0)}

@@ -404,8 +404,6 @@ def decisions(report: Mapping, actions: Sequence[Action], states: Mapping[str, K
               facts: Facts, exits: Mapping[str, int], now: float) -> list[Decision]:
     """One row per component `decide` considers: what this pass did with it
     and why. `exits` holds each restarted service's exit code."""
-    if not report.get("known"):
-        return []
     chosen = {a.label: a for a in actions if a.kind != ESCALATE}
     rows: list[Decision] = []
     for item in report.get("components") or ():
@@ -711,7 +709,7 @@ def heal(
         key.attempts = _recent(key.attempts, now)
         key.failures = _recent(key.failures, now)
     save_state(state_dir / STATE_NAME, states)
-    if not dry_run:
+    if report.get("known") and not dry_run:
         publish(decisions(report, actions, states, facts, done, now), facts, now, log)
     return actions
 
