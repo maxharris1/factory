@@ -1,10 +1,13 @@
 import re
+import sys
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from tests.spec_docs import DOCS, ROOT
 
@@ -22,11 +25,7 @@ CHECKED = sorted({
     DOCS / "F2-03-RUNNER-CHECKLIST.md",
 })
 
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-CODE_SPAN = re.compile(r"(`+)(.+?)\1")
-INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]*)>?(?:\s+\"[^\"]*\")?\s*\)")
-REFERENCE = re.compile(r"^ {0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)")
+MARKDOWN = MarkdownIt("commonmark").enable(["table", "strikethrough"])
 HTML_ANCHOR = re.compile(r"<a\s[^>]*\bname=\"([^\"]+)\"|\bid=\"([^\"]+)\"")
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -39,52 +38,45 @@ class Doc:
     links: tuple[str, ...]
 
 
-def heading_text(raw: str) -> str:
-    text = CODE_SPAN.sub(lambda m: m.group(2), raw)
-    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    return re.sub(r"(\*+|_+)(\S(?:.*?\S)?)\1", r"\2", text)
+def rendered_text(inline: Token) -> str:
+    kept = [t for t in inline.children if t.type in ("text", "code_inline", "softbreak")]
+    return "".join(" " if t.type == "softbreak" else t.content for t in kept)
 
 
-def slug(text: str) -> str:
-    return re.sub(r"[^\w\- ]", "", heading_text(text).strip().lower()).replace(" ", "-")
-
-
-def prose_lines(text: str) -> list[str]:
-    lines: list[str] = []
-    fence = ""
-    for line in text.splitlines():
-        match = FENCE.match(line)
-        if fence:
-            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence) and not line.strip(" `~"):
-                fence = ""
-        elif match and not (match.group(1)[0] == "`" and "`" in line[match.end():]):
-            fence = match.group(1)
-        else:
-            lines.append(line)
-    return lines
+def github_slugs(texts: list[str]) -> list[str]:
+    taken: dict[str, int] = {}
+    slugs = []
+    for text in texts:
+        base = name = re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", "-")
+        while name in taken:
+            taken[base] += 1
+            name = f"{base}-{taken[base]}"
+        taken[name] = 0
+        slugs.append(name)
+    return slugs
 
 
 @cache
 def parse(path: Path) -> Doc:
-    headings: list[tuple[int, str]] = []
-    slugs: set[str] = set()
-    seen: dict[str, int] = {}
-    links: list[str] = []
-    for line in prose_lines(path.read_text(encoding="utf-8")):
-        if match := HEADING.match(line):
-            base = slug(match.group(2))
-            count = seen.get(base, 0)
-            seen[base] = count + 1
-            name = f"{base}-{count}" if count else base
-            headings.append((len(match.group(1)), name))
-            slugs.add(name)
-        slugs.update(a or b for a, b in HTML_ANCHOR.findall(line))
-        bare = CODE_SPAN.sub("", line)
-        if match := REFERENCE.match(bare):
-            links.append(match.group(1))
-        links.extend(INLINE_LINK.findall(bare))
-    return Doc(path, tuple(headings), frozenset(slugs), tuple(links))
+    env: dict = {}
+    tokens = MARKDOWN.parse(path.read_text(encoding="utf-8"), env)
+    levels: list[int] = []
+    texts: list[str] = []
+    anchors: set[str] = set()
+    links = [ref["href"] for ref in env.get("references", {}).values()]
+    for i, token in enumerate(tokens):
+        if token.type == "heading_open":
+            levels.append(int(token.tag[1]))
+            texts.append(rendered_text(tokens[i + 1]))
+        for t in [token, *(token.children or [])]:
+            if t.type in ("html_block", "html_inline"):
+                anchors.update(a or b for a, b in HTML_ANCHOR.findall(t.content))
+            elif t.type == "link_open":
+                links.append(t.attrs["href"])
+            elif t.type == "image":
+                links.append(t.attrs["src"])
+    slugs = github_slugs(texts)
+    return Doc(path, tuple(zip(levels, slugs)), frozenset(slugs) | anchors, tuple(dict.fromkeys(links)))
 
 
 def broken(doc: Doc) -> list[str]:
@@ -121,3 +113,39 @@ def test_every_guide_section_has_an_index_link(guide):
     links = spec_links()
     sections = [name for level, name in parse(guide).headings if level in (2, 3)]
     assert [name for name in sections if f"architecture/{guide.name}#{name}" not in links] == []
+
+
+def write_doc(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_link_after_a_code_span_that_crosses_a_line_is_checked(tmp_path):
+    doc = write_doc(tmp_path / "doc.md", "and every job ended (`job-failed-2`). On the box, `orch job\nrun` ([`lib/codex_sandbox.py`](missing.py)) now adds\n")
+    assert broken(parse(doc)) == ["missing.py: no such file"]
+
+
+def test_link_lookalike_in_a_fence_inside_a_blockquote_is_not_a_link(tmp_path):
+    doc = write_doc(tmp_path / "doc.md", "> Example:\n>\n> ```\n> [example](no-such-file.md)\n> ```\n")
+    assert parse(doc).links == ()
+
+
+def test_anchor_lookalike_in_a_code_span_is_not_an_anchor(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    doc = write_doc(tmp_path / "doc.md", 'Write `id="example"` here and see [Section](#example).\n\n<a id="real"></a>[Real](#real)\n')
+    assert broken(parse(doc)) == ["#example: no heading #example in doc.md"]
+
+
+def test_heading_slugs_follow_github(tmp_path):
+    doc = write_doc(tmp_path / "doc.md", "## Foo\n## Foo-1\n## Foo\n## `job_run_state`\n## Ship *it*, [now](x.md)!\n")
+    assert parse(doc).headings == ((2, "foo"), (2, "foo-1"), (2, "foo-2"), (2, "job_run_state"), (2, "ship-it-now"))
+
+
+def test_each_repeated_guide_section_needs_its_own_index_link(tmp_path, monkeypatch):
+    guide = write_doc(tmp_path / "architecture" / "guide.md", "## Foo\n## Foo-1\n## Foo\n")
+    spec = write_doc(tmp_path / "SPEC.md", "[a](architecture/guide.md#foo) [b](architecture/guide.md#foo-1)\n")
+    monkeypatch.setattr(sys.modules[__name__], "SPEC", spec)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    with pytest.raises(AssertionError, match="foo-2"):
+        test_every_guide_section_has_an_index_link(guide)

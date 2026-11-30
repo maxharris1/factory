@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPT = str(Path(__file__).resolve().parent.parent / "scripts" / "move_check.py")
 ENV = {key: value for key, value in os.environ.items() if not key.startswith("ORCH_")}
 
@@ -151,6 +153,44 @@ def test_markdown_line_whose_text_changed_beyond_its_links_is_missing(tmp_path):
     assert "missing line 3: See [routing](#routing)." in result.stdout
     assert "relinked line 3" not in result.stdout
     assert result.stdout.splitlines()[-2:] == ["relinked lines: 0", "missing lines: 1"]
+
+
+@pytest.mark.parametrize(("base", "dest"), [
+    ("See [one](old(a).md).", "See [one](new.md)."),
+    ('See [one](old.md "Same title").', 'See [one](new.md "Same title").'),
+    ("See [one](<old name.md>) and ![logo](old.png).", "See [one](new.md) and ![logo](img/new.png)."),
+    ("> - See [one](old.md).", "> - See [one](new.md)."),
+    ("## Part [one](old.md) ##", "## Part [one](new.md) ##"),
+    ("[![badge](old.svg)](old.md)", "[![badge](new.svg)](new.md)"),
+])
+def test_markdown_line_whose_only_change_is_a_link_destination_is_relinked(tmp_path, base, dest):
+    root = repo(tmp_path, {"SPEC.md": f"# Spec\n\n{base}\n"})
+    write(root, {"guides/one.md": f"# Spec\n\n{dest}\n"})
+    result = run(root, "--base", "HEAD", "--from", "SPEC.md", "--to", "guides")
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.splitlines()[-2:] == ["relinked lines: 1", "missing lines: 0"]
+
+
+@pytest.mark.parametrize(("base", "dest"), [
+    ('See [one](old.md "Old title").', 'See [one](old.md "New title").'),
+    ("A ticket may carry a `[KEY-n](https://linear.app/<workspace>/issue/KEY-n)` link.",
+     "A ticket may carry a `[KEY-n](https://example.org/wrong)` link."),
+    ("See [one] (old.md).", "See [one] (new.md)."),
+])
+def test_markdown_line_with_literal_text_changed_is_missing(tmp_path, base, dest):
+    root = repo(tmp_path, {"SPEC.md": f"# Spec\n\n{base}\n"})
+    write(root, {"guides/one.md": f"# Spec\n\n{dest}\n"})
+    result = run(root, "--base", "HEAD", "--from", "SPEC.md", "--to", "guides")
+    assert result.returncode == 1, result.stdout
+    assert result.stdout.splitlines()[-2:] == ["relinked lines: 0", "missing lines: 1"]
+
+
+def test_markdown_link_lookalike_in_a_code_block_is_missing_when_changed(tmp_path):
+    root = repo(tmp_path, {"SPEC.md": "# Spec\n\n```\n[one](old.md)\n```\n\n    [two](old.md)\n"})
+    write(root, {"guides/one.md": "# Spec\n\n```\n[one](new.md)\n```\n\n    [two](new.md)\n"})
+    result = run(root, "--base", "HEAD", "--from", "SPEC.md", "--to", "guides")
+    assert result.returncode == 1, result.stdout
+    assert result.stdout.splitlines()[-2:] == ["relinked lines: 0", "missing lines: 2"]
 
 
 def test_unresolved_export_fails(tmp_path):
