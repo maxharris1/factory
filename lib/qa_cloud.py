@@ -453,15 +453,13 @@ def placement_machines(connection: sqlite3.Connection, machines: MachinesConfig 
 def read_account_states(
     connection: sqlite3.Connection, machines: MachinesConfig | None, accounts: Sequence[str], now: float
 ) -> dict[str, AccountState]:
-    live = live_settings.peek(connection)
-    config = live.placement_config(machines) if live is not None and machines is not None else machines
-    known = {} if live is None else live.accounts
+    config = placement_machines(connection, machines)
     loads = device_pool.account_loads(connection, config, now)
     states: dict[str, AccountState] = {}
     for account in accounts:
         declared = None if config is None else config.account(account)
         if declared is None:
-            paused = account in known and known[account].paused
+            paused = config is not None
             signed_in = (account, orch_host(config)) not in loads.signed_out
         else:
             paused = declared.paused

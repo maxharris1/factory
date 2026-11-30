@@ -3272,6 +3272,17 @@ def test_db_reader_keeps_an_adopted_pause_after_the_account_leaves_machines_yml(
 
     assert _plan_order(reader, "onboarded") == []
 
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live, _ = live_settings.adopted(connection, path)
+        connection.commit()
+    assert "onboarded" not in live.accounts
+
+    assert _plan_order(reader, "onboarded", "claude-default") == ["claude-default"]
+    restarted, findings = load_machines_yml(path)
+    assert restarted is not None, findings
+    assert _plan_order(db_account_reader(queue, lambda: restarted), "onboarded") == []
+
 
 OTHER_REPO = "acme/other"
 
