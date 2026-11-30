@@ -190,15 +190,42 @@ from lib.wait import (
     retry_locked,
     wait_for_job,
 )
+from lib.commands.common import (
+    DB_ENV,
+    PIDFILE_ENV,
+    ROOT,
+    StopAtBoundary,
+    _Parser,
+    _db_path,
+    _device_pool,
+    _exit_on_term,
+    _held_locks,
+    _held_waiter_locks,
+    _lock_path,
+    _machines_config,
+    _machines_path,
+    _pidfile_path,
+    _poll_lock,
+    _quiet_stdout,
+    _retired,
+    _runtime_config,
+)
+from lib.commands.config import (
+    _check_config,
+    _doctor,
+    _doctor_runtime,
+    _install_skills,
+)
+from lib.commands.qa import (
+    _qa,
+    _qa_runtime,
+    _qa_worker,
+)
 
-DB_ENV = "ORCH_DB"
-PIDFILE_ENV = "ORCH_POLL_PIDFILE"
 # `orch job run` could not start a remote job (preflight or checkout failed,
 # #94) and requeued it: EX_TEMPFAIL, nothing ran, try again.
 REQUEUED_EXIT = 75
 MAX_BRIEF_BYTES = 1024 * 1024
-
-ROOT = Path(__file__).resolve().parent.parent
 
 USAGE = """\
 usage: orch <command> [options]
@@ -827,87 +854,6 @@ def _exit_code(exc: SystemExit) -> int:
     return 2
 
 
-def _check_config(argv: list[str]) -> int:
-    parser = _parser()
-    args = parser.parse_args(argv)
-    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
-    if args.factory:
-        factory_paths = args.factory
-    else:
-        factory_paths = [(None, ROOT / relative) for relative in EXAMPLE_PATHS]
-
-    orch_config, orch_findings = load_orch_yml(
-        orch_path,
-        allow_placeholders=args.allow_placeholders,
-    )
-    if orch_config is not None:
-        orch_findings = (
-            orch_findings
-            + linear_approver_findings(orch_config)
-            + bot_approver_findings(orch_config)
-        )
-    failed = _report(orch_path, orch_findings)
-    machines_path = args.machines
-    if machines_path is None and args.orch is None:
-        machines_path = ROOT / "machines.yml"
-    machines_config = None
-    if machines_path is not None:
-        machines_config, machines_findings = load_machines_yml(machines_path)
-        failed = _report(machines_path, machines_findings) or failed
-    if orch_config is not None and machines_config is not None:
-        failed = _report(orch_path, project_device_findings(orch_config, machines_config)) or failed
-    routing_path = args.routing
-    if routing_path is None and (ROOT / "config" / "routing.yml").is_file():
-        routing_path = ROOT / "config" / "routing.yml"
-    if routing_path is not None:
-        _routing_cfg, routing_findings = load_routing_yml(routing_path)
-        failed = _report(routing_path, routing_findings) or failed
-    for repo, path in factory_paths:
-        factory, findings = load_factory_md(path)
-        if orch_config is not None and factory is not None:
-            findings = (
-                findings
-                + hold_approver_findings(orch_config, factory.hold)
-                + qa_storage_findings(orch_config, repo, factory.qa)
-                + refused_harness_findings(orch_config, factory)
-            )
-        failed = _report(path, findings) or failed
-    from lib.config_overlay import describe, digest, uncommitted_edits
-
-    for path in (orch_path, machines_path):
-        if path is None:
-            continue
-        warning = uncommitted_edits(path)
-        if warning is not None:
-            _report(path, [warning])
-        line = describe(path)
-        if line is not None:
-            print(line)
-        effective = digest(path) if args.digest else None
-        if effective is not None:
-            print(f"effective {path.name} sha256={effective}")
-    if failed:
-        return 1
-    print("ok")
-    return 0
-
-
-def _report(path: Path, findings: list[Finding]) -> bool:
-    failed = False
-    for finding in findings:
-        print(finding.format(str(path)), file=sys.stderr)
-        if finding.severity == "error":
-            failed = True
-    return failed
-
-
-class _Parser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
-        self.print_usage(sys.stderr)
-        print(f"{self.prog}: {message}", file=sys.stderr)
-        raise ValueError(message)
-
-
 def _eval_report(argv: list[str]) -> int:
     parser = _Parser(prog="orch eval-report", add_help=True)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -1305,140 +1251,6 @@ def _wait_autostart(
     except WaitError as exc:
         log(str(exc))
         return 1
-
-
-def _qa_worker(argv: list[str]) -> int:
-    parser = _Parser(prog="orch qa-worker", add_help=True)
-    parser.add_argument("--db", type=Path)
-    parser.add_argument("--orch", type=Path)
-    parser.add_argument("--once", action="store_true")
-    parser.add_argument("--tick-seconds", type=int, default=15)
-    args = parser.parse_args(argv)
-    try:
-        path = _db_path(args.db)
-        config = _runtime_config(args.orch)
-        with open(path.with_name(f"{path.name}.qa-worker.lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print("orch qa-worker: another qa worker holds this database", file=sys.stderr)
-                return 1
-            worker = _qa_runtime(path, config, args.orch)
-            if args.once:
-                worker.tick()
-                worker.sweep_bucket()
-                return 0
-            threading.Thread(target=_sweep_bucket_forever, args=(worker, args.tick_seconds), daemon=True).start()
-            while True:
-                worker.tick()
-                time.sleep(args.tick_seconds)
-    except (QueueError, WaitError, OSError, sqlite3.Error, ValueError) as exc:
-        print(f"orch qa-worker: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
-
-
-def _sweep_bucket_forever(worker: QaWorker, seconds: int) -> None:
-    while True:
-        worker.sweep_bucket()
-        time.sleep(seconds)
-
-
-def _qa(argv: list[str]) -> int:
-    parser = _Parser(prog="orch qa", add_help=True, allow_abbrev=False)
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    smoke = commands.add_parser("smoke", allow_abbrev=False)
-    smoke.add_argument("--repo", required=True)
-    smoke.add_argument("--runner", required=True)
-    smoke.add_argument("--orch", type=Path)
-    sweeper = commands.add_parser("sweep", allow_abbrev=False)
-    sweeper.add_argument("--repo", required=True)
-    sweeper.add_argument("--orch", type=Path)
-    sweeper.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
-    if args.command == "sweep":
-        return _qa_sweep(args)
-    try:
-        config = _runtime_config(args.orch)
-        machines = _machines_config(None, required=False)
-    except ValueError as exc:
-        print(f"orch qa smoke: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    checks = qa_smoke.run(config, args.repo, args.runner, machines)
-    for check in checks:
-        print(check.line())
-    return 0 if all(check.ok for check in checks) else 1
-
-
-def _qa_sweep(args: argparse.Namespace) -> int:
-    try:
-        config = _runtime_config(args.orch)
-        projects = {project.repo.lower(): project for project in config.projects}
-        project = projects.get(args.repo.lower())
-        if project is None:
-            raise ValueError(f"{args.repo} is not a project in orch.yml")
-        entry = project.qa_storage
-        if entry is None:
-            raise ValueError(f"{args.repo} has no projects[].qa_storage in orch.yml")
-        cutoff = datetime.now(timezone.utc) - timedelta(days=entry.lifecycle_days)
-        old = sweep(S3Storage.from_entry(entry), project.repo, cutoff, dry_run=args.dry_run)
-    except (ValueError, StorageError) as exc:
-        print(f"orch qa sweep: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    verb = "would delete" if args.dry_run else "deleted"
-    for key in old:
-        print(f"{verb} {key}")
-    name = project.repo.split("/")[-1]
-    outcome = "would be deleted" if args.dry_run else "deleted"
-    print(f"{len(old)} objects under qa/{name}/ older than {entry.lifecycle_days} days {outcome}")
-    return 0
-
-
-def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -> QaWorker:
-    source = LivePollSource(config)
-    queue = open_queue(path)
-    machines = _machines_config(None, required=False)
-    pool = None if machines is None else _device_pool(queue, machines, None, orch=orch_path)
-    projects = {project.repo.lower(): project for project in config.projects}
-    actions = source.review_actions_by_repo()
-
-    def factory(repo: str) -> FactoryConfig:
-        project = projects[repo.lower()]
-        if project.factory_ref is None:
-            raise ValueError(f"{repo} has no projects[].factory_ref in orch.yml")
-        return source._factory_at(project.repo, project.factory_ref)
-
-    def post(repo: str, pr: int, body: str, marker: str) -> str:
-        return actions[repo.lower()].post_issue_comment_once(repo, pr, body, marker)
-
-    def storage(repo: str) -> S3Storage:
-        entry = projects[repo.lower()].qa_storage
-        if entry is None:
-            raise ValueError(f"{repo} has no projects[].qa_storage in orch.yml")
-        return S3Storage.from_entry(entry)
-
-    linear_key = os.environ.get(config.linear.api_key_env) if config.linear else None
-    return QaWorker(
-        queue,
-        runners={name: qa_runners.create_for_host(name, machines) for name in QA_RUNNERS if name in qa_runners.registered()},
-        factory=factory,
-        base_commit=_qa_base_commit,
-        post=post,
-        storage=storage,
-        head=lambda repo, pr: actions[repo.lower()].pull_head(repo, str(pr)),
-        max_cloud_lanes=config.qa.max_cloud_lanes,
-        shares_usage_with=config.qa.shares_usage_with,
-        log=lambda line: print(f"orch qa-worker: {line}", file=sys.stderr, flush=True),
-        evidence={p.repo.lower(): p.qa_storage for p in config.projects if p.qa_storage},
-        linear=HttpLinear(linear_key) if linear_key else None,
-        place=(lambda connection, job_id, repo: True) if pool is None else pool.place_qa,
-    )
-
-
-def _qa_base_commit(repo: str, base: str, head: str) -> str:
-    clone = worktrees.fetched_clone(worktrees.work_root(None), repo, (head,), worktrees.url_template(None))
-    return merge_base(clone, head, f"refs/remotes/origin/{base}")
 
 
 def _poll(argv: list[str]) -> int:
@@ -2002,188 +1814,6 @@ def _feeder(
         head=lambda: health.checkout_sha(ROOT),
         log=lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True),
     )
-
-
-def _machines_config(path: Path | None, *, required: bool) -> MachinesConfig | None:
-    """machines.yml for scheduling: placeholders allowed (never scheduled).
-
-    With no --machines the checkout's machines.yml is used. A missing file
-    is an error only when required; an invalid one always is.
-    """
-    machines_path = _machines_path(path)
-    if not machines_path.is_file() and not required and path is None:
-        return None
-    config, findings = load_machines_yml(machines_path)
-    errors = [item for item in findings if item.severity == "error"]
-    if config is None or errors:
-        detail = errors[0].message if errors else "invalid machines.yml"
-        raise ValueError(f"{machines_path}: {detail}")
-    return config
-
-
-def _machines_path(path: Path | None) -> Path:
-    return path if path is not None else ROOT / "machines.yml"
-
-
-def _device_pool(
-    queue: SQLiteJobQueue,
-    machines: MachinesConfig,
-    path: Path | None,
-    *,
-    orch: Path | None = None,
-) -> DevicePool:
-    pins = ProjectPins(orch if orch is not None else ROOT / "orch.yml")
-    try:
-        return retry_locked(
-            lambda: DevicePool(
-                queue, machines, machines_path=_machines_path(path),
-                head=lambda: health.checkout_sha(ROOT),
-                pins=pins,
-            )
-        )
-    except (QueueError, sqlite3.Error, OSError) as exc:
-        raise WaitError(f"cannot open the device pool: {' '.join(str(exc).split())}") from exc
-
-
-def _pidfile_path(explicit: Path | None, database: Path) -> Path:
-    if explicit is not None:
-        return explicit
-    configured = os.environ.get(PIDFILE_ENV)
-    if configured:
-        return Path(configured)
-    return database.with_name("poller.pid")
-
-
-def _retired() -> str | None:
-    path = Path.home() / ".config/factory/orch-retired"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return None
-    return f"{path}: {lines[0] if lines else ''}"
-
-
-def _lock_path(database: Path) -> Path:
-    return Path(f"{database.resolve()}.lock")
-
-
-def _held_locks(database: Path) -> list[Path]:
-    poller = [] if _lock_free(_lock_path(database)) else [_lock_path(database)]
-    return [*poller, *_held_waiter_locks(database)]
-
-
-def _held_waiter_locks(database: Path) -> list[Path]:
-    waiters = [waiter.lock_path(database, bot) for bot in OWNING_BOTS]
-    return [path for path in waiters if not _lock_free(path)]
-
-
-def _lock_free(path: Path) -> bool:
-    try:
-        handle = path.open("rb")
-    except FileNotFoundError:
-        return True
-    with handle:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return True
-
-
-@contextmanager
-def _poll_lock(path: Path, pidfile: Path | None = None):
-    """Hold the single-poller lock; while held, own the pidfile.
-
-    The pidfile is written only after the lock is taken, so a refused second
-    poller never touches it, and a stale one left by a killed poller is
-    replaced. On exit it is removed only if it still names this process.
-    """
-    if not path.is_file():
-        raise ValueError(
-            f"dispatcher database {path} does not exist; run orch init-db first"
-        )
-    lock_path = _lock_path(path)
-    handle = lock_path.open("a+", encoding="utf-8")
-    written = False
-    try:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(
-                f"another orch poll owns {lock_path}"
-            ) from None
-        if pidfile is not None:
-            _write_pidfile(pidfile)
-            written = True
-        yield
-    finally:
-        if written and pidfile is not None:
-            _remove_own_pidfile(pidfile)
-        handle.close()
-
-
-def _write_pidfile(pidfile: Path) -> None:
-    pidfile.parent.mkdir(parents=True, exist_ok=True)
-    temporary = pidfile.with_name(f".{pidfile.name}.{os.getpid()}.tmp")
-    temporary.write_text(f"{os.getpid()}\n", encoding="utf-8")
-    os.replace(temporary, pidfile)
-
-
-def _remove_own_pidfile(pidfile: Path) -> None:
-    try:
-        if pidfile.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            pidfile.unlink()
-    except OSError:
-        pass
-
-
-def _runtime_config(path: Path | None) -> OrchConfig:
-    config_path = path if path is not None else ROOT / "orch.yml"
-    config, findings = load_orch_yml(config_path)
-    errors = [item for item in findings if item.severity == "error"]
-    if config is None or errors:
-        detail = errors[0].message if errors else "invalid configuration"
-        raise ValueError(f"{config_path}: {detail}")
-    return config
-
-
-def _exit_on_term(_signum: int, _frame: FrameType | None) -> None:
-    raise SystemExit(143)
-
-
-class StopAtBoundary:
-    """`orch poll`'s SIGTERM (#107): during a cycle it waits for the cycle to
-    end, so no handoff or ship is cut in half; during the sleep between
-    cycles, or a second SIGTERM, exits at once. Either way the exit is 143."""
-
-    def __init__(self, sleep: Callable[[float], None] = sleep_on_either_clock):
-        self._sleep = sleep
-        self.cycling = True
-        self.requested = False
-
-    def on_term(self, _signum: int, _frame: FrameType | None) -> None:
-        if self.cycling and not self.requested:
-            self.requested = True
-            return
-        raise SystemExit(143)
-
-    def sleep(self, seconds: float) -> None:
-        self.cycling = False
-        if self.requested:
-            raise SystemExit(143)
-        self._sleep(seconds)
-        self.cycling = True
-
-
-def _quiet_stdout() -> None:
-    """Point a broken stdout at /dev/null so exit does not print a traceback."""
-    try:
-        sys.stdout.flush()
-    except OSError:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
-        os.close(devnull)
 
 
 def _job(argv: list[str]) -> int:
@@ -3633,192 +3263,3 @@ def _accounts_doctor(args: argparse.Namespace, prog: str) -> int:
     return 0
 
 
-def _db_path(path: Path | None) -> Path:
-    if path is not None:
-        return path
-    env = os.environ.get(DB_ENV)
-    if not env:
-        raise WaitError(f"pass --db or set {DB_ENV} to the dispatcher database")
-    return Path(env)
-
-
-def _parser() -> _Parser:
-    parser = _Parser(prog="orch check-config", add_help=True)
-    parser.add_argument("--orch", type=Path)
-    parser.add_argument("--machines", type=Path)
-    parser.add_argument("--factory", type=_factory_arg, action="append")
-    parser.add_argument("--routing", type=Path)
-    parser.add_argument("--allow-placeholders", action="store_true")
-    parser.add_argument("--digest", action="store_true")
-    return parser
-
-
-_FACTORY_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-
-
-def _factory_arg(value: str) -> tuple[str | None, Path]:
-    repo, sep, rest = value.partition("=")
-    if sep and _FACTORY_REPO.fullmatch(repo):
-        return repo, Path(rest)
-    return None, Path(value)
-
-
-def _install_skills(argv: list[str]) -> int:
-    parser = _Parser(prog="orch install-skills", add_help=True)
-    parser.add_argument("--home", type=Path)
-    parser.add_argument("--project", type=Path)
-    parser.add_argument("--cloud", action="store_true")
-    parser.add_argument("--allow-unstable-checkout", action="store_true")
-    parser.add_argument("--remove-claude-extras", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        anchor, mode = _anchor("install-skills", args.home, args.project, args.cloud)
-    except ValueError as exc:
-        print(exc, file=sys.stderr)
-        return 2
-    if args.remove_claude_extras:
-        if mode != "local":
-            print("orch install-skills: --remove-claude-extras is for a local install", file=sys.stderr)
-            return 2
-        errors = remove_claude_extras(anchor, rules_text(ROOT))
-    else:
-        unstable = unstable_checkout(ROOT) if mode == "local" and not args.allow_unstable_checkout else None
-        if unstable:
-            print(f"orch install-skills: {unstable}", file=sys.stderr)
-            return 1
-        errors = install_skills(ROOT, anchor, mode, rules=rules_text(ROOT) if mode == "local" else None)
-    if errors:
-        for message in errors:
-            print(message, file=sys.stderr)
-        return 1
-    print("ok")
-    return 0
-
-
-def _doctor(argv: list[str]) -> int:
-    parser = _Parser(prog="orch doctor", add_help=True)
-    parser.add_argument("--home", type=Path)
-    parser.add_argument("--project", type=Path)
-    parser.add_argument("--cloud", action="store_true")
-    parser.add_argument("--responses", type=Path)
-    parser.add_argument("--print-canary", action="store_true")
-    parser.add_argument("--live", action="store_true")
-    parser.add_argument("--machines", type=Path)
-    parser.add_argument("--orch", type=Path)
-    parser.add_argument("--harness", action="append", choices=[d.name for d in all_drivers()])
-    parser.add_argument("--timeout", type=float)
-    parser.add_argument("--work", type=Path)
-    args = parser.parse_args(argv)
-    if args.print_canary and args.responses is not None:
-        print("orch doctor: --print-canary does not take --responses", file=sys.stderr)
-        return 2
-    live_only = [flag for flag in ("machines", "orch", "harness", "timeout", "work")
-                 if getattr(args, flag) is not None]
-    if args.live and (args.print_canary or args.responses is not None or args.cloud):
-        print("orch doctor: --live does not take --responses, --print-canary or --cloud",
-              file=sys.stderr)
-        return 2
-    if live_only and not args.live:
-        print(f"orch doctor: --{live_only[0]} needs --live", file=sys.stderr)
-        return 2
-    try:
-        anchor, mode = _anchor("doctor", args.home, args.project, args.cloud)
-        live = _live_canary(args) if args.live else None
-    except ValueError as exc:
-        print(exc, file=sys.stderr)
-        return 2
-    code, prompt, errors = doctor(
-        ROOT,
-        anchor,
-        mode,
-        args.responses,
-        print_canary=args.print_canary,
-        live=live,
-    )
-    if prompt and not args.live:
-        print(prompt, end="")
-    for message in errors:
-        print(message, file=sys.stderr)
-    if code == 0 and not args.print_canary:
-        print("ok")
-    return code
-
-
-def _live_canary(args: argparse.Namespace) -> Callable[[str], list[str]]:
-    machines = _machines_config(args.machines, required=True)
-    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
-    config, findings = load_orch_yml(orch_path, allow_placeholders=True)
-    errors = [item.message for item in findings if item.severity == "error"]
-    if config is None or errors:
-        raise ValueError(f"{orch_path}: {errors[0] if errors else 'not loaded'}")
-    run_id = f"doctor-{secrets.token_hex(4)}"
-    work = args.work if args.work is not None else Path(tempfile.gettempdir()) / "orch-doctor"
-    return lambda token: doctor_live.live_canary(
-        machines, config.refused_harnesses, token, harnesses=args.harness,
-        timeout=args.timeout if args.timeout is not None else skill_probe.DEFAULT_TIMEOUT,
-        work=work, run_id=run_id,
-    )
-
-
-def _doctor_runtime(argv: list[str]) -> int:
-    parser = _Parser(prog="orch doctor-runtime", add_help=True)
-    parser.parse_args(argv)
-    errors: list[str] = []
-    try:
-        __import__("yaml")
-    except ImportError:
-        errors.append("PyYAML is not importable")
-    expected_orch = Path.home() / ".local/bin/orch"
-    orch = shutil.which("orch")
-    if orch is None:
-        errors.append("orch is not on PATH")
-    elif Path(orch).resolve() != expected_orch.resolve():
-        errors.append(f"orch on PATH is not {expected_orch}")
-    configured = os.environ.get(DB_ENV)
-    if not configured:
-        errors.append(f"{DB_ENV} is not set")
-    else:
-        database = Path(configured)
-        if not database.is_file():
-            errors.append(f"{DB_ENV} database does not exist")
-        else:
-            try:
-                with sqlite3.connect(database) as connection:
-                    connection.execute("SELECT 1").fetchone()
-                    tables = {
-                        str(row[0])
-                        for row in connection.execute(
-                            "SELECT name FROM sqlite_master WHERE type = 'table'"
-                        )
-                    }
-                    if not {"jobs", "handled_comments"} <= tables:
-                        errors.append(
-                            f"{DB_ENV} database is missing runtime tables"
-                        )
-            except sqlite3.Error:
-                errors.append(f"{DB_ENV} database is not valid SQLite")
-    for error in errors:
-        print(f"orch doctor-runtime: {error}", file=sys.stderr)
-    if errors:
-        return 1
-    print("ok")
-    return 0
-
-
-def _anchor(
-    command: str,
-    home: Path | None,
-    project: Path | None,
-    cloud: bool,
-) -> tuple[Path, Mode]:
-    if cloud and home is not None:
-        raise ValueError(f"orch {command}: --home is the local install; use --project with --cloud")
-    if not cloud and project is not None:
-        raise ValueError(f"orch {command}: --project is the cloud install; pass --cloud")
-    if cloud:
-        anchor = project if project is not None else Path.cwd()
-        mode: Mode = "cloud"
-        return anchor, mode
-    anchor = home if home is not None else Path.home()
-    mode = "local"
-    return anchor, mode

@@ -3,6 +3,8 @@ from pathlib import Path
 import pytest
 
 from lib import cli, lane_limit
+from lib.commands import common as common_command
+from lib.commands import qa as qa_command
 from lib.device_pool import DevicePool
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.orch_yml import OrchConfig, ProjectPins
@@ -123,8 +125,8 @@ def test_the_qa_worker_runtime_reads_its_pins_from_orch_yml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ORCH_NO_LOCAL_OVERLAY", "1")
-    monkeypatch.setattr(cli, "_machines_config", lambda path, *, required: CONFIG)
-    monkeypatch.setattr(cli, "_machines_path", lambda path: None)
+    monkeypatch.setattr(qa_command, "_machines_config", lambda path, *, required: CONFIG)
+    monkeypatch.setattr(common_command, "_machines_path", lambda path: None)
     orch = tmp_path / "orch.yml"
     write_orch(orch, "[pc]")
     database = tmp_path / "orch.db"
