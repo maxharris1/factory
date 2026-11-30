@@ -12,16 +12,22 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import importlib
+import importlib.util
+import io
+import os
 import subprocess
 import sys
-import textwrap
-from collections.abc import Sequence
+import tokenize
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
+TYPE_ALIAS = getattr(ast, "TypeAlias", ())
 
-def git(root: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout
+
+def git(root: Path, *args: str) -> bytes:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, check=True).stdout
 
 
 def target_key(targets: Sequence[ast.expr]) -> str:
@@ -32,36 +38,62 @@ def target_key(targets: Sequence[ast.expr]) -> str:
     return ",".join(names)
 
 
-def node_start(node: ast.stmt) -> int:
-    decorators = getattr(node, "decorator_list", [])
-    return min([node.lineno, *(d.lineno for d in decorators)])
+SKIPPED_TOKENS = {tokenize.ENCODING, tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER}
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+Fingerprint = list[tuple[int, str, int, int]]
 
 
-def span_text(lines: list[str], start: int, end: int, holes: Sequence[tuple[int, int]] = ()) -> str:
-    kept = [line for n, line in enumerate(lines[start - 1:end], start) if not any(a <= n <= b for a, b in holes)]
-    return textwrap.dedent("".join(kept))
+def definitions(data: bytes) -> dict[str, list[Fingerprint]]:
+    tree = ast.parse(data)
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    # bytes.splitlines matches the parser's line breaks; str.splitlines also splits on \f and friends.
+    lines = [line.decode(encoding) for line in data.splitlines(keepends=True)]
+    tokens = [t for t in tokenize.tokenize(io.BytesIO(data).readline) if t.type not in SKIPPED_TOKENS]
+    starts = [t.start for t in tokens]
 
+    def char_col(row: int, byte_col: int) -> int:
+        return len(lines[row - 1].encode()[:byte_col].decode())
 
-def definitions(source: str) -> dict[str, list[str]]:
-    lines = source.splitlines(keepends=True)
-    found: dict[str, list[str]] = {}
-    for node in ast.parse(source).body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            found.setdefault(node.name, []).append(span_text(lines, node_start(node), node.end_lineno))
-        elif isinstance(node, ast.ClassDef):
-            methods = [m for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
-            holes = [(node_start(m), m.end_lineno) for m in methods]
-            found.setdefault(node.name, []).append(span_text(lines, node_start(node), node.end_lineno, holes))
-            for method in methods:
-                text = span_text(lines, node_start(method), method.end_lineno)
-                found.setdefault(f"{node.name}.{method.name}", []).append(text)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            found.setdefault(target_key(targets), []).append(span_text(lines, node.lineno, node.end_lineno))
+    def span(node: ast.stmt) -> tuple[tuple[int, int], tuple[int, int]]:
+        decorators = getattr(node, "decorator_list", [])
+        begin = (decorators[0].lineno, 0) if decorators else (node.lineno, char_col(node.lineno, node.col_offset))
+        return begin, (node.end_lineno, char_col(node.end_lineno, node.end_col_offset))
+
+    def fingerprint(node: ast.stmt, holes: Sequence[tuple[tuple[int, int], tuple[int, int]]] = ()) -> Fingerprint:
+        begin, end = span(node)
+        col0 = char_col(node.lineno, node.col_offset)
+        kept: Fingerprint = []
+        for t in tokens[bisect.bisect_left(starts, begin):bisect.bisect_left(starts, end)]:
+            if any(a <= t.start < b for a, b in holes):
+                continue
+            row = t.start[0] - sum(max(0, min(b[0], t.start[0] - 1) - a[0] + 1) for a, b in holes)
+            kept.append((t.type, t.string, row - begin[0], t.start[1] - col0))
+        return kept
+
+    found: dict[str, list[Fingerprint]] = {}
+
+    def collect(nodes: Iterable[ast.AST]) -> None:
+        for node in nodes:
+            if isinstance(node, FUNCTIONS):
+                found.setdefault(node.name, []).append(fingerprint(node))
+            elif isinstance(node, ast.ClassDef):
+                methods = [m for m in node.body if isinstance(m, FUNCTIONS)]
+                found.setdefault(node.name, []).append(fingerprint(node, [span(m) for m in methods]))
+                for method in methods:
+                    found.setdefault(f"{node.name}.{method.name}", []).append(fingerprint(method))
+            else:
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    found.setdefault(target_key(targets), []).append(fingerprint(node))
+                elif isinstance(node, TYPE_ALIAS):
+                    found.setdefault(node.name.id, []).append(fingerprint(node))
+                collect(c for c in ast.iter_child_nodes(node) if isinstance(c, (ast.stmt, ast.excepthandler, ast.match_case)))
+
+    collect(tree.body)
     return found
 
 
-def classify(base: list[str], found: list[tuple[str, str]]) -> str:
+def classify(base: list[Fingerprint], found: list[tuple[str, Fingerprint]]) -> str:
     if not found:
         return "missing"
     if len(found) > len(base):
@@ -77,11 +109,11 @@ def destination_files(root: Path, cwd: Path, paths: Sequence[str], suffix: str) 
     return [file.relative_to(root) for file in files]
 
 
-def check_python(base_text: str, root: Path, dests: list[Path], allow: set[str]) -> bool:
-    base = definitions(base_text)
-    found: dict[str, list[tuple[str, str]]] = {}
+def check_python(base_data: bytes, root: Path, dests: list[Path], allow: set[str]) -> bool:
+    base = definitions(base_data)
+    found: dict[str, list[tuple[str, Fingerprint]]] = {}
     for dest in dests:
-        for key, texts in definitions((root / dest).read_text()).items():
+        for key, texts in definitions((root / dest).read_bytes()).items():
             found.setdefault(key, []).extend((str(dest), text) for text in texts)
     counts = dict.fromkeys(["moved-unchanged", "changed", "missing", "duplicated", "allowed"], 0)
     for key, texts in base.items():
@@ -96,7 +128,7 @@ def check_python(base_text: str, root: Path, dests: list[Path], allow: set[str])
 
 
 def check_markdown(base_text: str, root: Path, dests: list[Path]) -> bool:
-    present = {line for dest in dests for line in (root / dest).read_text().split("\n")}
+    present = {line for dest in dests for line in (root / dest).read_text(encoding="utf-8").split("\n")}
     missing = 0
     for n, line in enumerate(base_text.split("\n"), 1):
         if line.strip() and line not in present:
@@ -117,52 +149,147 @@ def is_python(root: Path, path: str) -> bool:
     return first.startswith(b"#!") and b"python" in first
 
 
-def dotted(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute) and (prefix := dotted(node.value)):
-        return f"{prefix}.{node.attr}"
-    return None
+SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+Scope = tuple[dict[str, str | None], bool]
 
 
-def imported_names(tree: ast.Module, path: str, module: str) -> list[tuple[int, str]]:
-    package = Path(path).parent.parts
-    parent, _, last = module.rpartition(".")
-    refs: set[str] = set()
-    names: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            refs.update(alias.asname or alias.name for alias in node.names if alias.name == module)
-        elif isinstance(node, ast.ImportFrom):
-            base = package[:len(package) - node.level + 1] if node.level else ()
-            source = ".".join([*base, *([node.module] if node.module else [])])
-            if source == module:
-                names.extend((node.lineno, alias.name) for alias in node.names if alias.name != "*")
-            elif source == parent:
-                refs.update(alias.asname or alias.name for alias in node.names if alias.name == last)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and dotted(node.value) in refs:
-            names.append((node.lineno, node.attr))
-    return names
+class ModuleUses(ast.NodeVisitor):
+    def __init__(self, path: str, module: str) -> None:
+        self.package = Path(path).parent.parts
+        self.module = module
+        self.scopes: list[Scope] = []
+        self.uses: list[tuple[int, str]] = []
+
+    def source(self, node: ast.ImportFrom) -> str:
+        base = self.package[:max(0, len(self.package) - node.level + 1)] if node.level else ()
+        return ".".join([*base, *([node.module] if node.module else [])])
+
+    def bindings(self, nodes: Iterable[ast.AST], seed: Iterable[str] = ()) -> dict[str, str | None]:
+        plain: dict[str, str | None] = dict.fromkeys(seed)
+        imports: dict[str, str | None] = {}
+        declared: set[str] = set()
+        stack = list(nodes)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Import):
+                imports.update((a.asname, a.name) if a.asname else (a.name.split(".")[0],) * 2 for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                source = self.source(node)
+                imports.update((a.asname or a.name, f"{source}.{a.name}") for a in node.names if a.name != "*")
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                declared.update(node.names)
+            elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                plain[node.id] = None
+            elif isinstance(node, (*FUNCTIONS, ast.ClassDef)):
+                plain[node.name] = None
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                plain[node.name] = None
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                plain[node.rest] = None
+            if not isinstance(node, SCOPES):
+                stack.extend(ast.iter_child_nodes(node))
+        return {name: path for name, path in {**plain, **imports}.items() if name not in declared}
+
+    def scoped(self, nodes: Sequence[ast.AST], seed: Iterable[str] = (), is_class: bool = False) -> None:
+        self.scopes.append((self.bindings(nodes, seed), is_class))
+        for node in nodes:
+            self.visit(node)
+        self.scopes.pop()
+
+    def lookup(self, name: str) -> str | None:
+        for depth, (names, is_class) in enumerate(reversed(self.scopes)):
+            if name in names and not (is_class and depth):
+                return names[name]
+        return None
+
+    def resolve(self, node: ast.expr) -> str | None:
+        if isinstance(node, ast.Name):
+            return self.lookup(node.id)
+        if isinstance(node, ast.Attribute) and (prefix := self.resolve(node.value)):
+            return f"{prefix}.{node.attr}"
+        return None
+
+    def submodule(self, lineno: int, name: str) -> None:
+        if name.startswith(f"{self.module}."):
+            self.uses.append((lineno, name[len(self.module) + 1:].split(".")[0]))
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.scoped(node.body)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            self.submodule(node.lineno, alias.name)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        source = self.source(node)
+        if source == self.module:
+            self.uses.extend((node.lineno, a.name) for a in node.names if a.name != "*")
+        self.submodule(node.lineno, source)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if self.resolve(node.value) == self.module:
+            self.uses.append((node.lineno, node.attr))
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        for expr in [*getattr(node, "decorator_list", []), node.args, *filter(None, [getattr(node, "returns", None)])]:
+            self.visit(expr)
+        args = node.args
+        params = [a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg] if a]
+        self.scoped(node.body if isinstance(node.body, list) else [node.body], params)
+
+    visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for expr in [*node.decorator_list, *node.bases, *node.keywords]:
+            self.visit(expr)
+        self.scoped(node.body, is_class=True)
+
+    def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        first, *rest = node.generators
+        self.visit(first.iter)
+        targets = [n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)]
+        self.scopes.append((dict.fromkeys(targets), False))
+        parts = [first.target, *first.ifs, *rest, *(getattr(node, f) for f in ("elt", "key", "value") if hasattr(node, f))]
+        for part in parts:
+            self.visit(part)
+        self.scopes.pop()
+
+    visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
+
+
+def resolves(loaded: object, module: str, name: str) -> bool:
+    if hasattr(loaded, name):
+        return True
+    if not hasattr(loaded, "__path__"):
+        return False
+    try:
+        return importlib.util.find_spec(f"{module}.{name}") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def check_exports(root: Path, module: str) -> bool:
     uses: list[tuple[str, int, str]] = []
-    for path in git(root, "ls-files", "--cached", "--others", "--exclude-standard").splitlines():
+    listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")
+    for path in map(os.fsdecode, filter(None, listed)):
         if not (root / path).is_file() or not is_python(root, path):
             continue
         try:
             tree = ast.parse((root / path).read_bytes())
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError) as error:
+            print(f"skipped {path}: {error}")
             continue
-        uses.extend((path, line, name) for line, name in imported_names(tree, path, module))
+        visitor = ModuleUses(path, module)
+        visitor.visit(tree)
+        uses.extend((path, line, name) for line, name in visitor.uses)
     sys.path.insert(0, str(root))
     try:
         loaded = importlib.import_module(module)
     except Exception as error:
         print(f"import {module} failed: {error!r}")
         return False
-    misses = [(path, line, name) for path, line, name in uses if not hasattr(loaded, name)]
+    misses = [(path, line, name) for path, line, name in uses if not resolves(loaded, module, name)]
     for path, line, name in misses:
         print(f"unresolved {path}:{line} {module}.{name}")
     print(f"exports: {len({name for _, _, name in uses})} names, {len(misses)} unresolved")
@@ -183,16 +310,16 @@ def main(argv: Sequence[str]) -> int:
     if not any(move_args) and not args.exports:
         parser.error("give --base/--from/--to, --exports, or both")
     cwd = Path.cwd().resolve()
-    root = Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
+    root = Path(os.fsdecode(git(cwd, "rev-parse", "--show-toplevel").strip())).resolve()
     ok = True
     if args.source:
         source = (cwd / args.source).resolve().relative_to(root)
-        base_text = git(root, "show", f"{args.base}:{source.as_posix()}")
+        base_data = git(root, "show", f"{args.base}:{source.as_posix()}")
         if source.suffix == ".md":
-            ok &= check_markdown(base_text, root, destination_files(root, cwd, args.to, ".md"))
+            ok &= check_markdown(base_data.decode("utf-8"), root, destination_files(root, cwd, args.to, ".md"))
         else:
             dests = destination_files(root, cwd, args.to, ".py")
-            ok &= check_python(base_text, root, dests, set(args.allow))
+            ok &= check_python(base_data, root, dests, set(args.allow))
     if args.exports:
         ok &= check_exports(root, args.exports)
     return 0 if ok else 1

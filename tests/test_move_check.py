@@ -150,3 +150,139 @@ def test_unresolved_export_fails(tmp_path):
     fixed = run(root, "--exports", "lib.mod")
     assert fixed.returncode == 0, fixed.stdout
     assert fixed.stdout.splitlines()[-1] == "exports: 3 names, 0 unresolved"
+
+
+def move_one(tmp_path: Path, base: str, dest: str) -> subprocess.CompletedProcess[str]:
+    root = repo(tmp_path, {"base.py": base})
+    write(root, {"pkg/part.py": dest})
+    return run(root, "--base", "HEAD", "--from", "base.py", "--to", "pkg")
+
+
+LITERAL_FUNCTION = 'def payload():\n    return """hello\n    \nworld"""\n'
+LITERAL_METHOD = 'class Box:\n    def text(self):\n        return """a\n        b"""\n'
+
+
+def test_edits_that_dedent_or_line_splitting_would_hide_are_changed(tmp_path):
+    cases = [
+        ("payload", LITERAL_FUNCTION, LITERAL_FUNCTION.replace("\n    \n", "\n\n")),
+        ("Box.text", LITERAL_METHOD, LITERAL_METHOD.replace("        b", "    b")),
+        ("LIMIT", "# first page\n\f\nLIMIT = 1\n", "# first page\n\f\nLIMIT = 2\n"),
+    ]
+    for n, (key, base, dest) in enumerate(cases):
+        result = move_one(tmp_path / str(n), base, dest)
+        assert result.returncode == 1, result.stdout
+        assert f"changed  {key}  pkg/part.py" in result.stdout
+
+
+def test_same_line_import_is_not_part_of_an_assignment(tmp_path):
+    result = move_one(tmp_path, "import os; COUNT = 1\n", "COUNT = 1\n")
+    assert result.returncode == 0, result.stdout
+    assert "moved-unchanged  COUNT  pkg/part.py" in result.stdout
+
+
+GUARDED = '''import sys
+if sys.platform == "win32":
+    TIMEOUT = 15
+else:
+    TIMEOUT = 30
+try:
+    import json
+except ImportError:
+    def loads(text):
+        return text
+'''
+
+
+def test_assignments_under_module_level_blocks_are_keys(tmp_path):
+    dropped = move_one(tmp_path / "dropped", GUARDED, "")
+    assert dropped.returncode == 1, dropped.stdout
+    assert "missing  TIMEOUT  -" in dropped.stdout
+    assert "missing  loads  -" in dropped.stdout
+    moved = move_one(tmp_path / "moved", GUARDED, "TIMEOUT = 15\nTIMEOUT = 30\n\n\ndef loads(text):\n    return text\n")
+    assert moved.returncode == 0, moved.stdout
+    assert "moved-unchanged  TIMEOUT  pkg/part.py" in moved.stdout
+
+
+def exports(tmp_path: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    base = {"lib/__init__.py": "from . import feeder\n", "lib/feeder.py": "existing = 1\n"}
+    return run(repo(tmp_path, {**base, **files}), "--exports", "lib.feeder")
+
+
+def test_fully_qualified_attribute_uses_are_scanned(tmp_path):
+    result = exports(tmp_path, {
+        "consumer.py": "import lib\nprint(lib.feeder.removed)\n",
+        "aliased.py": "import lib.feeder as fd\n\nfd.gone\n",
+        "nested.py": "def f():\n    import lib.feeder\n    return lib.feeder.absent\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert "unresolved consumer.py:2 lib.feeder.removed" in result.stdout
+    assert "unresolved aliased.py:3 lib.feeder.gone" in result.stdout
+    assert "unresolved nested.py:3 lib.feeder.absent" in result.stdout
+
+
+SHADOWED = '''from lib import feeder
+print(feeder.existing)
+
+
+def text_length(feeder):
+    return feeder.upper()
+
+
+class Holder:
+    feeder = "text"
+    shout = feeder.upper()
+
+    def method(self):
+        return feeder.existing
+
+
+lengths = [feeder.upper() for feeder in ["a"]]
+call = (lambda feeder: feeder.upper())("ok")
+
+
+def rebinds():
+    feeder = "text"
+    return feeder.upper()
+
+
+def closure():
+    def inner():
+        return feeder.existing
+    return inner
+'''
+
+
+def test_names_that_shadow_the_module_are_not_its_exports(tmp_path):
+    result = exports(tmp_path, {"consumer.py": SHADOWED})
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.splitlines()[-1] == "exports: 1 names, 0 unresolved"
+    leaked = exports(tmp_path / "leak", {"consumer.py": SHADOWED.replace("feeder.existing\n\n\nlengths", "feeder.lost\n\n\nlengths")})
+    assert leaked.returncode == 1, leaked.stdout
+    assert "unresolved consumer.py:14 lib.feeder.lost" in leaked.stdout
+
+
+def test_package_submodules_resolve_through_from_import(tmp_path):
+    root = repo(tmp_path, {
+        "lib/__init__.py": "",
+        "lib/feeder/__init__.py": "",
+        "lib/feeder/core.py": "existing = 1\n",
+        "consumer.py": "from lib.feeder import core\nprint(core.existing)\n",
+    })
+    result = run(root, "--exports", "lib.feeder")
+    assert result.returncode == 0, result.stdout
+    write(root, {"other.py": "from lib.feeder import nothing\nimport lib.feeder.absent\n"})
+    missing = run(root, "--exports", "lib.feeder")
+    assert missing.returncode == 1, missing.stdout
+    assert "unresolved other.py:1 lib.feeder.nothing" in missing.stdout
+    assert "unresolved other.py:2 lib.feeder.absent" in missing.stdout
+
+
+def test_non_ascii_filenames_are_scanned(tmp_path):
+    root = repo(tmp_path, {
+        "lib/__init__.py": "",
+        "lib/feeder.py": "",
+        "café.py": "from lib.feeder import removed\n",
+    })
+    result = run(root, "--exports", "lib.feeder")
+    assert result.returncode == 1, result.stdout
+    assert "unresolved café.py:1 lib.feeder.removed" in result.stdout
