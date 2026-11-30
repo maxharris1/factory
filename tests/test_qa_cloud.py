@@ -1,4 +1,4 @@
-"""#784/#785: the QA worker and lane coordinator, driven tick by tick with fake and claude-cloud runners."""
+"""#784/#785: the QA worker and lane coordinator, driven tick by tick with fake, claude-cloud and cursor-cloud runners."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 import sqlite3
 import subprocess
 import tarfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import get_args
@@ -35,7 +35,7 @@ from lib.poll_source import HTTPResult
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError
 from lib.queue import JobRequest, job_from_row
 from lib.dispatcher import Comment
-from tests.cursor_api_fake import CursorApiFake
+from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -71,6 +71,7 @@ _GIT_ENV = {
     "GIT_COMMITTER_EMAIL": "qa@example.invalid",
 }
 _ACTIVE_CLAUDE_BACKEND: Path | None = None
+_CURSOR_APIS: list[CursorApiFake] | None = None
 
 _FAKE_CLAUDE_SH_TEMPLATE = """#!/bin/sh
 set -eu
@@ -151,25 +152,25 @@ def _claude_cli_assets(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return source
 
 
-@pytest.fixture(params=["fake", "claude-cloud"], autouse=True)
+@pytest.fixture(params=["fake", "claude-cloud", "cursor-cloud"], autouse=True)
 def _qa_runner_backend(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     _claude_cli_assets: Path,
-) -> str:
-    if request.param == "claude-cloud":
-        monkeypatch.setattr(
-            __import__(__name__, fromlist=["_ACTIVE_CLAUDE_BACKEND"]),
-            "_ACTIVE_CLAUDE_BACKEND",
-            _claude_cli_assets,
-        )
-    else:
-        monkeypatch.setattr(
-            __import__(__name__, fromlist=["_ACTIVE_CLAUDE_BACKEND"]),
-            "_ACTIVE_CLAUDE_BACKEND",
-            None,
-        )
-    return str(request.param)
+) -> Iterator[str]:
+    module = __import__(__name__, fromlist=["_ACTIVE_CLAUDE_BACKEND"])
+    monkeypatch.setattr(module, "_ACTIVE_CLAUDE_BACKEND", _claude_cli_assets if request.param == "claude-cloud" else None)
+    apis: list[CursorApiFake] | None = [] if request.param == "cursor-cloud" else None
+    monkeypatch.setattr(module, "_CURSOR_APIS", apis)
+    yield str(request.param)
+    for api in apis or ():
+        api.close()
+
+
+def _backend() -> str:
+    if _CURSOR_APIS is not None:
+        return "cursor-cloud"
+    return "claude-cloud" if _ACTIVE_CLAUDE_BACKEND is not None else "fake"
 
 
 class ClaudeCloudCliAdapter:
@@ -277,6 +278,77 @@ class ClaudeCloudCliAdapter:
         return self._runner.ping()
 
 
+class CursorCloudApiAdapter:
+    def __init__(self, name: str, work_root: Path, api: CursorApiFake) -> None:
+        self.name = name
+        self.launched: list[Lane] = []
+        self.launch_errors: list[BaseException] = []
+        self.stop_errors: list[Exception] = []
+        self.stopped: list[str] = []
+        self._api = api
+        self._by_lane: dict[str, Launched] = {}
+        self._runner = CursorCloudRunner(
+            CursorCloudConfig(api_base=api.base_url, work_root=work_root),
+            environ={DEFAULT_KEY_ENV: "test-cursor-key"},
+        )
+
+    @property
+    def agents(self) -> dict[str, AgentStatus]:
+        return {launched.agent_id: self._runner.status(launched.agent_id) for launched in self._by_lane.values()}
+
+    def launch(self, lane: Lane) -> Launched:
+        already_launched = lane.lane_id in self._by_lane
+        if not already_launched and self.launch_errors:
+            err = self.launch_errors.pop(0)
+            if isinstance(err, UsageLimit):
+                self._api.queue_response(429, {"error": {"code": "rate_limited", "message": str(err)}})
+            elif isinstance(err, RunnerOutage):
+                self._api.queue_response(503, {"error": {"code": "unavailable", "message": str(err)}})
+            elif isinstance(err, LaunchFailed):
+                self._api.queue_response(400, {"error": {"code": "validation_error", "message": str(err)}})
+            else:
+                raise err
+        launched = self._runner.launch(lane)
+        if not already_launched:
+            self._by_lane[lane.lane_id] = launched
+            self.launched.append(lane)
+        return launched
+
+    def status(self, agent_id: str) -> AgentStatus:
+        return self._runner.status(agent_id)
+
+    def stop(self, agent_id: str) -> None:
+        if self.stop_errors:
+            self.stop_errors.pop(0)
+            self._api.queue_response(503, {"error": {"code": "unavailable", "message": "connection reset"}})
+        cancelled = self._api.cancel_statuses.count(200)
+        self._runner.stop(agent_id)
+        if self._api.cancel_statuses.count(200) > cancelled:
+            self.stopped.append(agent_id)
+
+    def end(self, agent_id: str) -> None:
+        self._api.set_run_status(agent_id, "FINISHED")
+
+    def describe(self, agent_id: str) -> AgentInfo:
+        return self._runner.describe(agent_id)
+
+    def ping(self) -> str:
+        return self._runner.ping()
+
+
+RunnerDouble = FakeRunner | ClaudeCloudCliAdapter | CursorCloudApiAdapter
+
+
+def _runner_double(name: str, tmp_path: Path) -> RunnerDouble:
+    if _CURSOR_APIS is not None:
+        api = CursorApiFake()
+        _CURSOR_APIS.append(api)
+        return CursorCloudApiAdapter(name, tmp_path / f"{name}-work", api)
+    if name == "claude-cloud" and _ACTIVE_CLAUDE_BACKEND is not None:
+        return ClaudeCloudCliAdapter(tmp_path, _ACTIVE_CLAUDE_BACKEND)
+    return FakeRunner(name)
+
+
 def live(count: int, packs: dict[str, str | None] | None = None) -> list[dict]:
     packs = packs or {}
     return [
@@ -345,14 +417,9 @@ class Lab:
         qa = replace(qa_config(shootout=shootout), lanes=lanes, timeout_minutes=5, gate=gate)
         qa = replace(qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name))
         self.run = Harness(tmp_path, qa)
-        self._claude_is_cli = _ACTIVE_CLAUDE_BACKEND is not None
-        self.fakes: dict[str, FakeRunner | ClaudeCloudCliAdapter] = {
-            "claude-cloud": (
-                ClaudeCloudCliAdapter(tmp_path, _ACTIVE_CLAUDE_BACKEND)
-                if _ACTIVE_CLAUDE_BACKEND is not None
-                else FakeRunner("claude-cloud")
-            ),
-            "cursor-cloud": FakeRunner("cursor-cloud"),
+        self.backend = _backend()
+        self.fakes: dict[str, RunnerDouble] = {
+            name: _runner_double(name, tmp_path) for name in ("claude-cloud", "cursor-cloud")
         }
         self.head_outcome: dict[str, str] = {}
         self.base_outcome: dict[str, str] = {}
@@ -443,10 +510,18 @@ class Lab:
         return [lane for fake in self.fakes.values() for lane in fake.launched]
 
     def agent_id(self, n: int) -> str:
-        return f"session_qa_{n}" if self._claude_is_cli else f"claude-cloud-{n}"
+        return {
+            "fake": f"claude-cloud-{n}",
+            "claude-cloud": f"session_qa_{n}",
+            "cursor-cloud": f"bc-00000000-0000-4000-8000-{n:012d}",
+        }[self.backend]
 
     def expected_describe(self) -> str:
-        return "(machine unknown, agent claude-2.1.323)" if self._claude_is_cli else "(machine fake-4cpu-16gb, agent fake-1.0)"
+        return {
+            "fake": "(machine fake-4cpu-16gb, agent fake-1.0)",
+            "claude-cloud": "(machine unknown, agent claude-2.1.323)",
+            "cursor-cloud": f"(machine {RECORDED_ENV_ID}, agent cursor-api-v1)",
+        }[self.backend]
 
     def only_comment(self) -> str:
         assert len(self.posted) == 1, self.posted
