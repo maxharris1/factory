@@ -34,18 +34,27 @@ def test_unit_restarts_the_qa_worker_and_reads_the_poller_environment() -> None:
     assert "RestartSec=5" in unit
     assert "RestartPreventExitStatus=79" in unit
     assert "Environment=PYTHONUNBUFFERED=1" in unit
-    assert "EnvironmentFile=-%h/.config/factory/orch-poll.env" in unit
+    assert "EnvironmentFile=-%h/.config/factory/orch-poll.env\nEnvironmentFile=-%h/.config/factory/qa-cloud.env\n" in unit
     assert "webhook.env" not in unit
 
 
 def test_unit_holds_no_credentials_and_nothing_installs_it() -> None:
-    text = UNIT.read_text(encoding="utf-8").lower()
-    for word in ("token=", "password", "secret", "api_key", "auth.json"):
+    unit = UNIT.read_text(encoding="utf-8")
+    text = unit.lower()
+    for word in ("token=", "password", "auth.json"):
         assert word not in text, word
+    settings = re.sub(r"^[A-Za-z]+=", "", unit, flags=re.MULTILINE)
+    assert re.findall(r"\b[A-Z][A-Z0-9_]*=\S+", settings) == ["PYTHONUNBUFFERED=1"]
     assert "nothing in this repository installs, enables or starts this unit" in text
     for path in (ROOT / "deploy").iterdir():
         if path.is_file() and path != UNIT:
             assert "orch-qa-worker" not in path.read_text(encoding="utf-8", errors="replace"), path
+
+
+def test_unit_comment_documents_the_factory_user_wiring() -> None:
+    comment = "".join(line for line in UNIT.read_text(encoding="utf-8").splitlines(True) if line.startswith("#"))
+    for word in ("factory", "claude-bot", "0600", "ORCH_QA_CLAUDE_CONFIG_DIR", "qa-worker-service.sh"):
+        assert word in comment, word
 
 
 SERVICE = ROOT / "deploy" / "qa-worker-service.sh"
