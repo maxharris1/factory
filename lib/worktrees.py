@@ -331,11 +331,11 @@ def detached_checkout(root: Path, repo: str, head: str, template: str) -> Iterat
             yield path
         finally:
             shutil.rmtree(path, ignore_errors=True)
-            with _clone_lock(clone):
-                try:
+            try:
+                with _clone_lock(clone):
                     _pin_then_prune_locked(clone)
-                except WorktreeError:
-                    pass  # the next prepare or finish prunes it
+            except WorktreeError:
+                pass  # the next prepare or finish prunes it
 
 
 def _adopt_kept(

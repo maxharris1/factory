@@ -700,9 +700,6 @@ def test_a_stale_worktree_entry_does_not_keep_a_corrupt_clone(
     assert len(_broken(root)) == 1
 
 
-# --- #2326: a bounded clone lock and the standalone checkout fallback ----------------
-
-
 def _assert_standalone(checkout, head: str) -> None:
     assert checkout.standalone
     assert (checkout.path / ".git").is_dir()
