@@ -1,4 +1,5 @@
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from functools import cache
@@ -173,3 +174,10 @@ def test_each_repeated_guide_section_needs_its_own_index_link(tmp_path, monkeypa
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     with pytest.raises(AssertionError, match="foo-2"):
         test_every_guide_section_has_an_index_link(guide)
+
+
+def test_move_check_runs_against_every_spec_destination():
+    command = "scripts/move_check.py --base HEAD --from docs/SPEC.md --to docs/SPEC.md docs/architecture docs/archive"
+    result = subprocess.run([sys.executable, *command.split()], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "missing lines: 0" in result.stdout
