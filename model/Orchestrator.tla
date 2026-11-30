@@ -73,7 +73,7 @@ LinearFrom == HandoffFrom \cup {
   "handed-off-externally"
 }
 
-Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound"}
+Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound", "Stall"}
 
 QaRuns == {"none", "running", "pass", "fail", "env-failed", "not-required"}
 
@@ -126,6 +126,22 @@ Init ==
 QaReset == [qa EXCEPT !.run = "none", !.envFails = 0]
 
 Conv == flags.stopOn = "convergence"
+
+\* #2150. The first counted REVISE is the baseline, a new low.
+Lows == IF counts.revised = 1 THEN BOOLEAN ELSE {TRUE}
+
+\* flat is a streak of rounds that were not a new low, not a history.
+Counted(c, low) ==
+  IF Conv
+  THEN [c EXCEPT !.revised = 1, !.flat = IF low THEN 0 ELSE IF @ < 2 THEN @ + 1 ELSE 2]
+  ELSE c
+
+Uncounted(c) ==
+  IF ~Conv THEN c
+  ELSE IF c.round = 0 THEN [c EXCEPT !.flat = 0, !.revised = 0]
+  ELSE [c EXCEPT !.flat = IF @ > 0 THEN @ - 1 ELSE 0]
+
+Stalls(low) == "Stall" \notin Omit /\ Conv /\ ~low /\ counts.flat >= 1
 
 QaFollowsHead == qa' = IF flags'.covered THEN qa ELSE QaReset
 
@@ -334,10 +350,14 @@ T2ReadyGreen ==
 
 PastCap == counts.round > cap + counts.extra
 
+AtCap == counts.round + 1 >= cap + counts.extra
+
 \* #2125. A TLC bound: past the cap, a rebase re-reviews the stopped round.
 RebaseRound ==
   IF (flags.rebase = "capped" \/ PastCap) /\ counts.round > 0
   THEN counts.round - 1 ELSE counts.round
+
+RebaseCounts(c) == IF RebaseRound < counts.round THEN Uncounted(c) ELSE c
 
 T2CiRed ==
   /\ "T2" \notin Omit
@@ -346,7 +366,7 @@ T2CiRed ==
   /\ state' = state
   /\ keep
   /\ flags' = [flags EXCEPT !.rebase = "none"]
-  /\ counts' = [counts EXCEPT !.gate = @ + 1, !.deaths = 0, !.round = RebaseRound]
+  /\ counts' = RebaseCounts([counts EXCEPT !.gate = @ + 1, !.deaths = 0, !.round = RebaseRound])
   /\ QaFollowsHead
 
 T2CiRedStuck ==
@@ -405,12 +425,42 @@ T3Revise ==
   /\ state \in {"review", "awaiting-ok"}
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
-  /\ \/ /\ counts.round + 1 < cap + counts.extra
-        /\ state' = "fixing"
-        /\ counts' = [counts EXCEPT !.round = @ + 1, !.deaths = 0]
-     \/ /\ counts.round + 1 >= cap + counts.extra
-        /\ state' = "capped"
-        /\ counts' = [counts EXCEPT !.round = cap + counts.extra, !.deaths = 0]
+  /\ \E low \in Lows :
+       /\ ~Stalls(low)
+       /\ \/ /\ ~AtCap
+             /\ state' = "fixing"
+             /\ counts' = Counted([counts EXCEPT !.round = @ + 1, !.deaths = 0], low)
+          \* #1408. Under convergence only a rebase review caps at the cap.
+          \/ /\ AtCap
+             /\ ~Conv \/ flags.rebase = "review"
+             /\ state' = "capped"
+             /\ counts' = Counted([counts EXCEPT !.round = cap + counts.extra, !.deaths = 0], low)
+  /\ QaFollowsHead
+
+\* #2150. Past the cap, the round saturates for TLC, as in T3Repeat.
+T3Continue ==
+  /\ "T3" \notin Omit
+  /\ state \in {"review", "awaiting-ok"}
+  /\ Conv /\ AtCap /\ flags.rebase # "review"
+  /\ state' = "fixing"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
+  /\ \E low \in Lows :
+       /\ ~Stalls(low)
+       /\ counts' = Counted([counts EXCEPT !.deaths = 0, !.extra = 1,
+            !.round = IF PastCap THEN @ ELSE @ + 1], low)
+  /\ QaFollowsHead
+
+\* #2150. A second flat round in a row stops, at or below the cap.
+T3Stalled ==
+  /\ "T3" \notin Omit
+  /\ state \in {"review", "awaiting-ok"}
+  /\ Conv /\ counts.flat >= 1
+  /\ state' = "capped"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
+  /\ counts' = Counted([counts EXCEPT !.deaths = 0,
+       !.round = IF PastCap THEN @ ELSE @ + 1], FALSE)
   /\ QaFollowsHead
 
 \* #2125. A REVISE that blocks again on an earlier round's finding. Past the
@@ -418,12 +468,13 @@ T3Revise ==
 T3Repeat ==
   /\ "T3" \notin Omit
   /\ state \in {"review", "awaiting-ok"}
+  /\ ~Conv \/ counts.revised = 1
   /\ state' = "waiting-max"
   /\ paused' = "repeat"
   /\ external' = external /\ cap' = cap /\ configOk' = configOk
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
-  /\ counts' = [counts EXCEPT !.deaths = 0,
-       !.round = IF PastCap THEN @ ELSE @ + 1]
+  /\ counts' = Counted([counts EXCEPT !.deaths = 0,
+       !.round = IF PastCap THEN @ ELSE @ + 1], FALSE)
   /\ QaFollowsHead
 
 T3Unsat ==
@@ -721,7 +772,7 @@ ApproverOverrule ==
   /\ state' = "review"
   /\ keep
   /\ flags' = flags
-  /\ counts' = [counts EXCEPT !.round = @ - 1, !.deaths = 0]
+  /\ counts' = Uncounted([counts EXCEPT !.round = @ - 1, !.deaths = 0])
   /\ QaFollowsHead
 
 \* #2125. Only an approver's go releases a repeat stop. Bounded at 1 for TLC,
@@ -744,8 +795,9 @@ T1UnsatFix ==
   /\ state' = "fixing"
   /\ keep
   /\ flags' = flags
-  /\ counts' = [counts EXCEPT !.round = @ + 1, !.deaths = 0,
-       !.extra = IF counts.round + 1 >= cap + counts.extra THEN 1 ELSE @]
+  /\ \E low \in Lows :
+       counts' = Counted([counts EXCEPT !.round = @ + 1, !.deaths = 0,
+         !.extra = IF counts.round + 1 >= cap + counts.extra THEN 1 ELSE @], low)
   /\ QaFollowsHead
 
 \* #108. A trusted ready at a new head after handoff re-enters review. The
@@ -796,7 +848,7 @@ RebaseReady ==
   /\ state' = "review"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "review"]
-  /\ counts' = [counts EXCEPT !.gate = 0, !.deaths = 0, !.round = RebaseRound]
+  /\ counts' = RebaseCounts([counts EXCEPT !.gate = 0, !.deaths = 0, !.round = RebaseRound])
   /\ QaFollowsHead
 
 StackWaits == state = "ship" /\ flags.covered /\ flags.stack = "parent"
@@ -1045,7 +1097,7 @@ Factory ==
   \/ T1PPlanOverSize \/ T1PPlanAutoSplit
   \/ T2ReadyGreen \/ T2CiRed \/ T2CiRedStuck \/ T2ReadyCovered
   \/ T6JobRetry \/ T6JobStuck
-  \/ T3Revise \/ T3Repeat \/ T3Unsat \/ T7Blocked
+  \/ T3Revise \/ T3Continue \/ T3Stalled \/ T3Repeat \/ T3Unsat \/ T7Blocked
   \/ T4Approve \/ T4ApproveCiRed \/ T4HeadMoves \/ T4PatchDiffers
   \/ T4ShipMerge \/ T4ShipHandoff \/ T4ShipAfter
   \/ T4Hold \/ T4HoldOk \/ T4HoldOkQueue \/ T4HoldOkHandoff
@@ -1150,11 +1202,12 @@ T2Decided ==
   /\ state = "fixing" /\ flags.covered => ENABLED T2ReadyCovered
 
 T3Decided ==
-  state \in {"review", "awaiting-ok"} => ENABLED T3Revise /\ ENABLED T3Unsat
+  state \in {"review", "awaiting-ok"} =>
+    (ENABLED T3Revise \/ ENABLED T3Continue) /\ ENABLED T3Unsat
 
-\* #2125. Under stop_on: rounds.
+\* #2125. Under convergence, only after an earlier counted REVISE.
 RepeatDecided ==
-  /\ state \in {"review", "awaiting-ok"} => ENABLED T3Repeat
+  /\ state \in {"review", "awaiting-ok"} /\ (~Conv \/ counts.revised = 1) => ENABLED T3Repeat
   /\ state = "waiting-max" /\ paused = "repeat" =>
        /\ ENABLED RepeatAnotherRound /\ ENABLED ApproverOverrule
        /\ ~ENABLED T5Answer /\ ~ENABLED QaParkAnswered /\ ~ENABLED T1UnsatFix
@@ -1217,6 +1270,27 @@ HandoffCountsApprovedRound ==
 RepeatCountsStoppedRound ==
   [][/\ (T3Repeat /\ counts.extra = 0) => counts'.round = counts.round + 1
      /\ (ApproverOverrule /\ paused = "repeat") => counts'.round = counts.round - 1]_vars
+
+\* #2150. How live converge() decides a REVISE.
+ConvergenceDecided ==
+  state \in {"review", "awaiting-ok"} =>
+    /\ ENABLED (T3Revise /\ state' = "fixing") <=> ~AtCap
+    /\ ENABLED (T3Revise /\ state' = "capped") <=> AtCap /\ (~Conv \/ flags.rebase = "review")
+    /\ ENABLED T3Continue <=> AtCap /\ Conv /\ flags.rebase # "review"
+    /\ ENABLED T3Stalled <=> Conv /\ counts.flat >= 1
+    /\ ENABLED T3Repeat <=> ~Conv \/ counts.revised = 1
+
+\* A step rule: fixing with flat = 2 is legal after a repeat release or an unsat fix.
+StalledStops ==
+  [][Conv /\ (T3Revise \/ T3Continue) => counts'.flat < 2]_vars
+
+\* #1408 caps a rebase review at the cap.
+ContinueNeverCaps ==
+  [][(/\ Conv
+      /\ state \in {"review", "awaiting-ok"}
+      /\ state' = "capped"
+      /\ flags.rebase # "review")
+     => counts.flat >= 1 /\ counts'.flat = 2]_vars
 
 RebaseDecided ==
   /\ state \in RebaseFrom => ENABLED RebaseQueued
