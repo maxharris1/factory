@@ -30,8 +30,8 @@ stateDiagram-v2
   s11: handed-off
   s12: post-merge
   s13: stuck
-  s14: blocked
-  s15: ship
+  s14: ship
+  s15: blocked
   s16: fixing
   s17: handed-off-externally
   s18: awaiting-ok
@@ -60,8 +60,8 @@ stateDiagram-v2
   s9 --> s12: project has a post-merge check
   s3 --> s13: job dies twice (T6) or CI red three times
   s4 --> s13: job dies twice (T6)
-  s10 --> s14: BLOCKED
-  s10 --> s15: APPROVE on the current head
+  s10 --> s14: APPROVE on the current head
+  s10 --> s15: BLOCKED
   s10 --> s16: APPROVE on red CI, CI fix or REVISE, under the round cap or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
   s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
   s11 --> s9: PR merged
@@ -70,17 +70,17 @@ stateDiagram-v2
   s12 --> s8: post-merge fails, follow-up filed or post-merge passes
   s13 --> s11: Max hands it off (answers state=handed-off)
   s13 --> s17: Max moves the Linear issue to a handoff state
-  s14 --> s10: approver's go, fresh review at the same round
-  s14 --> s11: Max hands it off (answers state=handed-off)
-  s15 --> s10: head changed and the patch differs or parent merged, retarget rebase, one scoped review
-  s15 --> s18: ship = merge or handoff and the PR is held, QA covers the head
-  s15 --> s11: ship = handoff, QA covers the head
-  s15 --> s19: APPROVE, finish_line merge, QA covers the head
-  s15 --> s9: ship = merge, QA covers the head
-  s15 --> s20: ship = after an approver, QA covers the head
+  s14 --> s10: head changed and the patch differs or parent merged, retarget rebase, one scoped review
+  s14 --> s18: ship = merge or handoff and the PR is held, QA covers the head
+  s14 --> s11: ship = handoff, QA covers the head
+  s14 --> s19: APPROVE, finish_line merge, QA covers the head
+  s14 --> s9: ship = merge, QA covers the head
+  s14 --> s20: ship = after an approver, QA covers the head
   s10 --> s13: job dies twice (T6)
+  s15 --> s10: approver's go, fresh review at the same round
+  s15 --> s11: Max hands it off (answers state=handed-off)
   s16 --> s10: ready, CI green
-  s16 --> s15: ready at the approved patch, CI green
+  s16 --> s14: ready at the approved patch, CI green
   s16 --> s5: a product question
   s5 --> s10: approver's go names Overrule the finding at a repeat stop, review at the same round or answer, same step resumes
   s5 --> s16: approver's go at a repeat stop, the paused fix resumes or approver's building go on an unsat= REVISE, fix round or answer, same step resumes
@@ -97,17 +97,17 @@ stateDiagram-v2
   s18 --> s9: approver's OK at the head, or approver removes a label-only hold
   s19 --> s3: trusted kind=go, queue build
   s19 --> s4: trusted kind=go, queue plan
+  s19 --> s10: trusted ready at a new head, within the effective cap
   s19 --> s6: PR closed unmerged
   s19 --> s9: poller squash-merges the queue head (clean, CI green, approval covers the head), or the merge is observed
-  s19 --> s10: trusted ready at a new head, within the effective cap
   s19 --> s21: PR conflicts with base, update-from-main queued
   s20 --> s9: OK names the previewed SHA
   s20 --> s11: Max hands it off (answers state=handed-off)
   s16 --> s13: CI red three times or job dies twice (T6)
+  s10 --> s22: REVISE at the cap or REVISE with a second flat round, stalled
   s21 --> s10: non-trivial update, cross-family re-review
   s21 --> s19: trivial update, approval carried
-  s10 --> s22: REVISE at the cap or REVISE with a second flat round, stalled
-  s15 --> s5: QA environment fails twice at one head
+  s14 --> s5: QA environment fails twice at one head
   s21 --> s13: two failed updates (update-failed-2)
   s19 --> s16: trusted kind=rebase, rebase-only fix
   s20 --> s16: trusted kind=rebase, rebase-only fix or declined
@@ -117,7 +117,7 @@ stateDiagram-v2
   s22 --> s11: Max hands it off (answers state=handed-off)
   s18 --> s22: REVISE at the cap
   s17 --> s22: Linear back to a started state, the prior state resumes
-  s5 --> s15: answer, QA runs again at the same head
+  s5 --> s14: answer, QA runs again at the same head
   s20 --> s13: 3rd decline
   s3 --> s3: CI red, fix
   s16 --> s16: CI red, fix
@@ -135,8 +135,8 @@ stateDiagram-v2
   class s11 teal
   class s12 teal
   class s13 tan
-  class s14 tan
-  class s15 teal
+  class s14 teal
+  class s15 tan
   class s16 orange
   class s17 tan
   class s18 teal
