@@ -188,6 +188,10 @@ PROBE_TIMEOUT_SECONDS = 60.0
 CHECKOUT_TIMEOUT_SECONDS = 900.0
 MIRROR_LOCK_SECONDS = 300
 PID_FILE = ".orch-worker.pid"
+# #2297: a job's TMPDIR sits beside its folder, not in it, because with
+# --worktree the folder is the checkout and `git add -A` would take it in.
+JOB_TMP = ".tmp"
+TEMP_VARIABLES = ("TMPDIR", "TMP", "TEMP")
 # #94: every command orch runs for a job on a device (the preflight, the
 # checkout and the harness) runs under the bot's login shell.
 LOGIN_SHELL = "bash"
@@ -690,9 +694,11 @@ def start_script(
     With report_env, the start first prints the WORKER_ENV_MARK line, or
     writes it to env_file (mode 600) when one is given. Each name in unset
     is dropped after the profile, as TOKEN_VARIABLES are; one the profile
-    cannot drop refuses the start. On Linux (#1222) the start pins itself to
-    cpu_cap CPUs before it execs, so the harness and its descendants inherit
-    the pin; where it cannot, one line on stderr says so.
+    cannot drop refuses the start. TMPDIR, TMP and TEMP name the job's own
+    mode 700 `<job_dir>.tmp`, made before the harness runs, whatever env
+    says. On Linux (#1222) the start pins itself to cpu_cap CPUs before it
+    execs, so the harness and its descendants inherit the pin; where it
+    cannot, one line on stderr says so.
     """
     tag = target.require_tag()
     if not command:
@@ -703,11 +709,13 @@ def start_script(
         if not _ENV_NAME.fullmatch(name) or name == TAG_ENV:
             raise RemoteError(f"environment name {name!r} is not plain")
     for name in unset:
-        if not _ENV_NAME.fullmatch(name) or name in {*env, "ORCH_JOB_WORKDIR", TAG_ENV}:
+        if not _ENV_NAME.fullmatch(name) or name in {
+                *env, "ORCH_JOB_WORKDIR", TAG_ENV, *TEMP_VARIABLES}:
             raise RemoteError(f"cannot drop environment name {name!r}")
     dropped = (*TOKEN_VARIABLES, *unset)
     assignments = [f"{name}={shlex.quote(value)}" for name, value in sorted(env.items())]
     assignments += ['ORCH_JOB_WORKDIR="$d"', f"{TAG_ENV}={tag}"]
+    assignments += [f'{name}="$d{JOB_TMP}"' for name in TEMP_VARIABLES]
     count = len(assignments)
     argv = " ".join(shlex.quote(part) for part in command)
     # #94: the harness runs under the bot's login shell, so its own PATH (gh,
@@ -730,6 +738,7 @@ def start_script(
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
         + shared_cache_sh()
+        + f'mkdir -m 700 -p -- "$TMPDIR" || exit {START_REFUSED}; '
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")
         + 'command -v "$1" >/dev/null 2>&1 '
