@@ -123,11 +123,11 @@ def test_another_process_beat_still_clears_a_hung_probe(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     store = health.HealthStore(db, devices={"box", "pc", "mac"}, clock=lambda: clocks.wall,
                                uptime=clocks.uptime)
-    store.beat("device-probe", "mac", pid=101, interval=health.PROBE_SECONDS)
+    store.beat("device-probe", "pc", pid=101, interval=health.PROBE_SECONDS)
     hang = health.DOWN_BEATS * health.PROBE_SECONDS + 1
     clocks.advance(wall=hang, monotonic=hang)
     store.beat("device-probe", "pc", pid=202, interval=health.PROBE_SECONDS)
-    assert [r.device for r in health.read_heartbeats(db)] == ["pc"]
+    assert [(r.device, r.pid) for r in health.read_heartbeats(db)] == [("pc", 202)]
 
 
 def test_a_monotonic_stamp_ahead_of_the_clock_ages_by_the_wall_clock() -> None:

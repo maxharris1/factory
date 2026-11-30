@@ -88,8 +88,9 @@ the tunnel loop holds, since the held record was written if that is
 earlier. A tunnel with none of these raises no item.
 A configured device probe down longer than DEVICE_UNREACHABLE_SECONDS is a
 "device-unreachable" item, timed the same way. While a configured device
-probe that has checked is down, that device's waiters are down too, so they
-do not count as live.
+probe is down or has never checked, that device's waiters are down too, so they
+do not count as live. A check row outlives its process: only a newer success
+for the same target removes it, so a poller restart keeps the outage clock.
 The item makes `orch health` exit 3 and is `needs_attention` in its JSON,
 which the hourly momentum check reads.
 
@@ -484,12 +485,13 @@ class HealthStore:
                 )
                 connection.execute(
                     f"DELETE FROM {TABLE} WHERE component = ? AND bot = ? AND pid IS NOT ? "
+                    "AND (? OR device = ?) "
                     "AND (stopped_at IS NOT NULL "
                     "OR (COALESCE(last_seen, checked_at, 0) < ? - ? * interval_seconds "
                     "AND NOT COALESCE(seen_boot = ? AND seen_monotonic BETWEEN "
                     "? - ? * interval_seconds AND ?, 0)))",
-                    (component, bot, pid, now, DOWN_BEATS, boot, monotonic, DOWN_BEATS,
-                     monotonic),
+                    (component, bot, pid, component not in CHECKS, device, now, DOWN_BEATS,
+                     boot, monotonic, DOWN_BEATS, monotonic),
                 )
                 _forget_previous_release_checks(connection, component, device, bot, boot,
                                                 succeeded=True)
@@ -1403,7 +1405,7 @@ def build_report(
     `tunnel_held_since` when it wrote that record; a tunnel down longer than
     `tunnel_alert_seconds` needs attention (None: never), as does a device
     probe down longer than DEVICE_UNREACHABLE_SECONDS; while a configured
-    probe that has checked is down, its device's waiters are down; `uptime`
+    probe is down, its device's waiters are down; `uptime`
     is the reader's boot and monotonic clock at `now` (`_age`)."""
     checkout = checkout_version
     checkouts = tuple(devices)
@@ -1444,8 +1446,7 @@ def build_report(
         components = [replace(c, state=DOWN, reason=f"{PORT_HELD}: {tunnel_held}")
                       if c.component == TUNNEL else c for c in components]
     unreachable = {c.device: c for c in components
-                   if c.component == DEVICE_PROBE and c.state == DOWN and c.configured
-                   and _down_since(c, None) is not None}
+                   if c.component == DEVICE_PROBE and c.state == DOWN and c.configured}
     components = [replace(c, state=DOWN, reason=f"device {unreachable[c.device].reason}")
                   if c.component == WAITER and c.state != DOWN and c.device in unreachable else c
                   for c in components]
@@ -1469,7 +1470,7 @@ def build_report(
     for c in components:
         if c.component == DEVICE_PROBE and c.device in unreachable:
             since = _down_since(c, None)
-            if now - since > DEVICE_UNREACHABLE_SECONDS:
+            if since is not None and now - since > DEVICE_UNREACHABLE_SECONDS:
                 attention.append(Attention(DEVICE_UNREACHABLE, c.label, c.reason, since, c.anchor))
             continue
         if (tunnel_alert_seconds is None or c.component != TUNNEL or c.state != DOWN

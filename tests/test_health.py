@@ -1067,7 +1067,7 @@ def test_expected_components_that_never_beat_are_down(tmp_path: Path) -> None:
 
 
 def test_a_waiter_on_any_eligible_device_meets_its_bots_slot(tmp_path: Path) -> None:
-    rows = (row(component="poller", bot="", pid=1), row(device="pc", pid=2))
+    rows = (row(component="poller", bot="", pid=1), row(device="pc", pid=2), probe())
     report = health.build_report(
         rows, NOW, expected=health.expected_components(machines_config(tmp_path), orch()))
     codex = [c for c in report.components if c.bot == "codex-bot"]
@@ -2471,3 +2471,47 @@ def test_a_reachable_device_keeps_its_waiters_up() -> None:
     report = health.build_report(rows, NOW, expected=PC_PROBE)
     assert [(c.component, c.device, c.state) for c in report.components if c.device == "pc"] == [
         ("waiter", "pc", "up"), ("device-probe", "pc", "up")]
+
+
+def test_waiters_on_a_device_whose_probe_never_checked_are_not_up(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    writer = store(db)
+    writer.beat("waiter", "pc", bot="codex-bot", pid=11)
+    writer.beat("waiter", "mac", bot="claude-bot", pid=12)
+    writer.beat("device-probe", "mac", pid=13, interval=60.0)
+    report = health.build_report(health.read_heartbeats(db), NOW, expected=PC_PROBE,
+                                 queued=[("j1", "codex")], eligible={"codex": frozenset({"pc"})})
+    states = {(c.component, c.device): (c.state, c.reason) for c in report.components}
+    assert states[("device-probe", "pc")] == ("down", "never reached")
+    assert states[("waiter", "pc")] == ("down", "device never reached")
+    assert states[("waiter", "mac")] == ("up", "")
+    assert [n.harness for n in report.no_waiter] == ["codex"]
+    assert report.attention == ()
+
+
+def test_a_poller_restart_keeps_a_device_outage_clock(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    clock = [NOW]
+    writer = health.HealthStore(db, devices=DEVICES, clock=lambda: clock[0])
+    writer.beat("device-probe", "pc", pid=101, interval=60.0)
+    for t in range(60, 961, 60):
+        clock[0] = NOW + t
+        writer.checked("device-probe", "pc", pid=101, interval=60.0)
+
+    def attention_at(t: float) -> list[tuple[str, str, float]]:
+        report = health.build_report(health.read_heartbeats(db), NOW + t, expected=PC_PROBE)
+        return [(a.kind, a.label, a.since) for a in report.attention]
+
+    assert attention_at(960) == [("device-unreachable", "device-probe @ pc", NOW)]
+    clock[0] = NOW + 961
+    writer.beat("device-probe", "mac", pid=102, interval=60.0, started_at=NOW + 961)
+    writer.checked("device-probe", "pc", pid=102, interval=60.0, started_at=NOW + 961)
+    assert attention_at(961) == [("device-unreachable", "device-probe @ pc", NOW)]
+    for t in range(1021, 1500, 60):
+        clock[0] = NOW + t
+        writer.beat("device-probe", "mac", pid=102, interval=60.0, started_at=NOW + 961)
+        writer.checked("device-probe", "pc", pid=102, interval=60.0, started_at=NOW + 961)
+    assert attention_at(1441) == [("device-unreachable", "device-probe @ pc", NOW)]
+    clock[0] = NOW + 1500
+    writer.beat("device-probe", "pc", pid=102, interval=60.0, started_at=NOW + 961)
+    assert attention_at(1500) == []
