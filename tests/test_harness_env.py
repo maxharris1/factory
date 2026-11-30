@@ -202,6 +202,23 @@ def _link_then_parent(tmp_path: Path, decoy: bool = True) -> dict[str, str]:
     return {SHARED_CACHE_ENV: str(tmp_path / "link" / ".." / "cache")}
 
 
+def _missing_then_parent(tmp_path: Path) -> dict[str, str]:
+    (tmp_path / "cache").mkdir()
+    return {SHARED_CACHE_ENV: str(tmp_path / "absent-volume" / ".." / "cache")}
+
+
+def _file_then_parent(tmp_path: Path) -> dict[str, str]:
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "volume").write_text("", encoding="utf-8")
+    return {SHARED_CACHE_ENV: str(tmp_path / "volume" / ".." / "cache")}
+
+
+def _loop_then_parent(tmp_path: Path) -> dict[str, str]:
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    return {SHARED_CACHE_ENV: str(tmp_path / "loop" / ".." / "cache")}
+
+
 def _under(environ: dict[str, str], skip: tuple[str, ...] = ()) -> dict[str, str]:
     root = os.path.realpath(environ[SHARED_CACHE_ENV])
     return {name: os.path.join(root, sub) for name, sub in SHARED_CACHES.items() if name not in skip}
@@ -216,6 +233,9 @@ CACHE_CASES = [
         id="preset-wins",
     ),
     pytest.param(_missing, lambda e: {}, id="missing-root"),
+    pytest.param(_missing_then_parent, lambda e: {}, id="missing-then-parent-root"),
+    pytest.param(_file_then_parent, lambda e: {}, id="file-then-parent-root"),
+    pytest.param(_loop_then_parent, lambda e: {}, id="loop-then-parent-root"),
     pytest.param(_read_only_root, lambda e: {}, id="read-only-root", marks=ROOTLESS),
     pytest.param(_read_only_npm, lambda e: _under(e, ("npm_config_cache",)), id="read-only-subdir", marks=ROOTLESS),
     pytest.param(_npm_is_a_file, lambda e: _under(e, ("npm_config_cache",)), id="subdir-is-a-file"),

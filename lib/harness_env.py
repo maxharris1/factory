@@ -115,7 +115,10 @@ def _unset_sh(name: str) -> str:
 
 
 def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
-    root = os.path.realpath(shared_cache_root(environ, platform))
+    configured = shared_cache_root(environ, platform)
+    if not os.path.isdir(configured):
+        return {}
+    root = os.path.realpath(configured)
     if not _usable_dir(root):
         return {}
     env = {}
