@@ -1,0 +1,160 @@
+"""orch qa handlers."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import sqlite3
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from lib import worktrees
+from lib import qa_runners, qa_smoke
+from lib.factory_md import QA_RUNNERS, FactoryConfig
+from lib.orch_yml import OrchConfig
+from lib.poll_source import LivePollSource
+from lib.linear_upload import HttpLinear
+from lib.qa_cloud import QaWorker
+from lib.qa_storage import S3Storage, StorageError, sweep
+from lib.queue import QueueError
+from lib.update_check import merge_base
+from lib.wait import WaitError, open_queue
+from lib.commands.common import _Parser, _db_path, _device_pool, _machines_config, _runtime_config
+
+
+def _qa_worker(argv: list[str]) -> int:
+    parser = _Parser(prog="orch qa-worker", add_help=True)
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--orch", type=Path)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--tick-seconds", type=int, default=15)
+    args = parser.parse_args(argv)
+    try:
+        path = _db_path(args.db)
+        config = _runtime_config(args.orch)
+        with open(path.with_name(f"{path.name}.qa-worker.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("orch qa-worker: another qa worker holds this database", file=sys.stderr)
+                return 1
+            worker = _qa_runtime(path, config, args.orch)
+            if args.once:
+                worker.tick()
+                worker.sweep_bucket()
+                return 0
+            threading.Thread(target=_sweep_bucket_forever, args=(worker, args.tick_seconds), daemon=True).start()
+            while True:
+                worker.tick()
+                time.sleep(args.tick_seconds)
+    except (QueueError, WaitError, OSError, sqlite3.Error, ValueError) as exc:
+        print(f"orch qa-worker: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def _sweep_bucket_forever(worker: QaWorker, seconds: int) -> None:
+    while True:
+        worker.sweep_bucket()
+        time.sleep(seconds)
+
+
+def _qa(argv: list[str]) -> int:
+    parser = _Parser(prog="orch qa", add_help=True, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    smoke = commands.add_parser("smoke", allow_abbrev=False)
+    smoke.add_argument("--repo", required=True)
+    smoke.add_argument("--runner", required=True)
+    smoke.add_argument("--orch", type=Path)
+    sweeper = commands.add_parser("sweep", allow_abbrev=False)
+    sweeper.add_argument("--repo", required=True)
+    sweeper.add_argument("--orch", type=Path)
+    sweeper.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if args.command == "sweep":
+        return _qa_sweep(args)
+    try:
+        config = _runtime_config(args.orch)
+        machines = _machines_config(None, required=False)
+    except ValueError as exc:
+        print(f"orch qa smoke: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    checks = qa_smoke.run(config, args.repo, args.runner, machines)
+    for check in checks:
+        print(check.line())
+    return 0 if all(check.ok for check in checks) else 1
+
+
+def _qa_sweep(args: argparse.Namespace) -> int:
+    try:
+        config = _runtime_config(args.orch)
+        projects = {project.repo.lower(): project for project in config.projects}
+        project = projects.get(args.repo.lower())
+        if project is None:
+            raise ValueError(f"{args.repo} is not a project in orch.yml")
+        entry = project.qa_storage
+        if entry is None:
+            raise ValueError(f"{args.repo} has no projects[].qa_storage in orch.yml")
+        cutoff = datetime.now(timezone.utc) - timedelta(days=entry.lifecycle_days)
+        old = sweep(S3Storage.from_entry(entry), project.repo, cutoff, dry_run=args.dry_run)
+    except (ValueError, StorageError) as exc:
+        print(f"orch qa sweep: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    verb = "would delete" if args.dry_run else "deleted"
+    for key in old:
+        print(f"{verb} {key}")
+    name = project.repo.split("/")[-1]
+    outcome = "would be deleted" if args.dry_run else "deleted"
+    print(f"{len(old)} objects under qa/{name}/ older than {entry.lifecycle_days} days {outcome}")
+    return 0
+
+
+def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -> QaWorker:
+    source = LivePollSource(config)
+    queue = open_queue(path)
+    machines = _machines_config(None, required=False)
+    pool = None if machines is None else _device_pool(queue, machines, None, orch=orch_path)
+    projects = {project.repo.lower(): project for project in config.projects}
+    actions = source.review_actions_by_repo()
+
+    def factory(repo: str) -> FactoryConfig:
+        project = projects[repo.lower()]
+        if project.factory_ref is None:
+            raise ValueError(f"{repo} has no projects[].factory_ref in orch.yml")
+        return source._factory_at(project.repo, project.factory_ref)
+
+    def post(repo: str, pr: int, body: str, marker: str) -> str:
+        return actions[repo.lower()].post_issue_comment_once(repo, pr, body, marker)
+
+    def storage(repo: str) -> S3Storage:
+        entry = projects[repo.lower()].qa_storage
+        if entry is None:
+            raise ValueError(f"{repo} has no projects[].qa_storage in orch.yml")
+        return S3Storage.from_entry(entry)
+
+    linear_key = os.environ.get(config.linear.api_key_env) if config.linear else None
+    return QaWorker(
+        queue,
+        runners={name: qa_runners.create_for_host(name, machines) for name in QA_RUNNERS if name in qa_runners.registered()},
+        factory=factory,
+        base_commit=_qa_base_commit,
+        post=post,
+        storage=storage,
+        head=lambda repo, pr: actions[repo.lower()].pull_head(repo, str(pr)),
+        max_cloud_lanes=config.qa.max_cloud_lanes,
+        shares_usage_with=config.qa.shares_usage_with,
+        log=lambda line: print(f"orch qa-worker: {line}", file=sys.stderr, flush=True),
+        evidence={p.repo.lower(): p.qa_storage for p in config.projects if p.qa_storage},
+        linear=HttpLinear(linear_key) if linear_key else None,
+        place=(lambda connection, job_id, repo: True) if pool is None else pool.place_qa,
+    )
+
+
+def _qa_base_commit(repo: str, base: str, head: str) -> str:
+    clone = worktrees.fetched_clone(worktrees.work_root(None), repo, (head,), worktrees.url_template(None))
+    return merge_base(clone, head, f"refs/remotes/origin/{base}")

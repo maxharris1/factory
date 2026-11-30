@@ -18,6 +18,7 @@ import pytest
 
 from lib import cli
 from lib import lane_limit
+from lib.commands import qa as qa_command
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
@@ -2010,7 +2011,7 @@ def test_qa_worker_gets_each_project_storage(tmp_path: Path, monkeypatch: pytest
     config, findings = load_orch_yml(orch)
     assert findings == []
 
-    monkeypatch.setattr(cli, "LivePollSource", _NoPollSource)
+    monkeypatch.setattr(qa_command, "LivePollSource", _NoPollSource)
     worker = cli._qa_runtime(Lab(tmp_path).run.queue.path, config)
 
     assert worker.evidence == {"owner/repo": config.projects[0].qa_storage}
@@ -2033,8 +2034,8 @@ def test_qa_worker_builds_claude_cloud_from_machines_yml(
 
     transport = _host_env(tmp_path, monkeypatch)
     machines = _bot_machines() if over_ssh else None
-    monkeypatch.setattr(cli, "_machines_config", lambda path, *, required: machines)
-    monkeypatch.setattr(cli, "LivePollSource", _NoPollSource)
+    monkeypatch.setattr(qa_command, "_machines_config", lambda path, *, required: machines)
+    monkeypatch.setattr(qa_command, "LivePollSource", _NoPollSource)
     orch = tmp_path / "orch.yml"
     orch.write_text("poll_seconds: 30\ntrusted_logins:\n  maxharris1: [grok-bot]\nprojects:\n  - repo: owner/repo\n")
     config, findings = load_orch_yml(orch)

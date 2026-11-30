@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands import config as config_command
 from lib.pstack_models import rules_text
 from lib.pstack_pin import (
     ROOT,
@@ -738,8 +739,8 @@ def test_cli_local_install_refuses_a_worktree_checkout(
         (root / ".git").write_text("gitdir: /elsewhere/.git/worktrees/x\n", encoding="utf-8")
         temp = tmp_path / "not-temp"
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp))
-    monkeypatch.setattr(cli, "ROOT", root)
-    monkeypatch.setattr(cli, "rules_text", lambda _root: "# pstack model configuration.\n")
+    monkeypatch.setattr(config_command, "ROOT", root)
+    monkeypatch.setattr(config_command, "rules_text", lambda _root: "# pstack model configuration.\n")
     home = tmp_path / "home"
     assert cli.main(["install-skills", "--home", str(home)]) == 1
     assert "install from a stable checkout" in capsys.readouterr().err

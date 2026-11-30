@@ -21,6 +21,7 @@ from unittest import mock
 import pytest
 
 from lib import cli, qa_runners, qa_smoke
+from lib.commands import qa as qa_command
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
@@ -2631,7 +2632,7 @@ def test_cli_qa_smoke_builds_the_runner_from_machines_yml(
 ) -> None:
     transport = _host_env(tmp_path, monkeypatch)
     machines = _bot_machines()
-    monkeypatch.setattr(cli, "_machines_config", lambda path, *, required: machines)
+    monkeypatch.setattr(qa_command, "_machines_config", lambda path, *, required: machines)
     argv = ["qa", "smoke", "--repo", "acme/widgets", "--runner", RUNNER_NAME, "--orch", str(_smoke_orch(tmp_path))]
 
     assert cli.main(argv) == 0, capsys.readouterr()
@@ -2647,7 +2648,7 @@ def test_cli_qa_smoke_reports_an_invalid_machines_yml(
     def _invalid(path: object, *, required: bool) -> MachinesConfig:
         raise ValueError("machines.yml: bad\n  device")
 
-    monkeypatch.setattr(cli, "_machines_config", _invalid)
+    monkeypatch.setattr(qa_command, "_machines_config", _invalid)
     argv = ["qa", "smoke", "--repo", "acme/widgets", "--runner", RUNNER_NAME, "--orch", str(_smoke_orch(tmp_path))]
 
     assert cli.main(argv) == 1
