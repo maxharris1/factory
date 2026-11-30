@@ -448,7 +448,6 @@ def decisions(report: Mapping, actions: Sequence[Action], states: Mapping[str, K
 
 _COLUMNS = (*Decision._fields, "pass_at")
 PASS_SECONDS = 120
-# Long enough that a pass blocked on a 900 s restart never reads as unknown.
 PUBLISHED_STALE_SECONDS = COMMAND_TIMEOUT + 3 * PASS_SECONDS
 
 

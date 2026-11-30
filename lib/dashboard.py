@@ -249,7 +249,6 @@ from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
 from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib import heal
-from lib.heal import POLLER_SERVICE
 from lib.job_state import (
     DEAD,
     JOB_STATES,
@@ -2968,7 +2967,7 @@ def _every_service_uses(pending: object, version: int, live: live_settings.Live 
     if live is None or not live.is_applied(version) or not isinstance(pending, list):
         return False
     return all(
-        name == POLLER_SERVICE
+        name == heal.POLLER_SERVICE
         or (name in _WAITER_HARNESS and live.seen.get(_WAITER_HARNESS[name], 0) >= version)
         for name in pending
     )
