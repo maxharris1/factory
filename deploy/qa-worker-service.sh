@@ -9,16 +9,26 @@
 #   qa-worker-service.sh restart             stop, then start
 #   qa-worker-service.sh ensure              start unless running or held stopped
 #   qa-worker-service.sh status              exit 0 if running, 3 if not
+#   qa-worker-service.sh install-autostart   enable autostart (see below)
+#   qa-worker-service.sh remove-autostart    disable it
 #
 # On a host retired as the orch host (~/.config/factory/orch-retired),
 # start, restart and ensure do nothing and exit 79; stop and status still
 # work, and a running supervisor exits once its worker exits.
 #
 # start, restart and ensure exit 78 on a bad QA cloud env file.
+#
+# Autostart: install-autostart writes ~/.config/factory/qa-worker-autostart,
+# which records the choice. When `crontab` exists it also installs an
+# @reboot line and a 5-minute `ensure` watchdog, tagged "# factory-qa-worker"
+# and replaced, never duplicated, on every run. Cron is what starts the
+# worker. ORCH_CRONTAB names the crontab command (default: crontab on PATH).
+# If the current crontab cannot be read (anything but "no crontab for
+# <user>"), install-autostart and remove-autostart change nothing and exit 1.
 set -euo pipefail
 
 usage() {
-    echo "usage: qa-worker-service.sh {start|stop|restart|ensure|status}" >&2
+    echo "usage: qa-worker-service.sh {start|stop|restart|ensure|status|install-autostart|remove-autostart}" >&2
     exit 2
 }
 
@@ -39,6 +49,9 @@ PROC="${ORCH_PROC_DIR:-/proc}"
 CONFIG="${HOME}/.config/factory"
 QA_ENV="${HERE%/*}/lib/qa_env.py"
 POLL_ENV="${CONFIG}/orch-poll.env"
+AUTOSTART="${CONFIG}/qa-worker-autostart"
+MARKER="# factory-qa-worker"
+CRONTAB="${ORCH_CRONTAB:-crontab}"
 RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
 RESTART_MAX="${ORCH_QA_WORKER_RESTART_MAX:-60}"
 STABLE_SEC="${ORCH_QA_WORKER_STABLE_SEC:-30}"
@@ -125,6 +138,7 @@ use_state() {
     LOG="${STATE}/qa-worker.log"
     STOPPED="${STATE}/qa-worker.stopped"
     SERVICE_LOCK="${STATE}/qa-worker-service.lock"
+    SERVICE_LOG="${STATE}/qa-worker-service.log"
     CHILD_PIDFILE="${STATE}/qa-worker-child.pid"
 }
 
@@ -359,6 +373,75 @@ status() {
     return 3
 }
 
+plain_path() {
+    [[ "$1" =~ ^/[A-Za-z0-9/._-]+$ ]] || {
+        echo "qa-worker-service: refusing to write ${1} into a crontab" >&2
+        return 1
+    }
+}
+
+crontab_without_marker() {
+    local current errors status=0
+    errors="$(mktemp "${TMPDIR:-/tmp}/qa-worker-service.XXXXXX")" || return 1
+    current="$("$CRONTAB" -l 2>"$errors")" || status=$?
+    if ((status != 0)); then
+        if grep -q "no crontab for" "$errors"; then
+            current=""
+        else
+            echo "qa-worker-service: cannot read the crontab (${CRONTAB} -l exited ${status}); changed nothing:" >&2
+            cat "$errors" >&2
+            rm -f "$errors"
+            return 1
+        fi
+    fi
+    rm -f "$errors"
+    [[ -n "$current" ]] || return 0
+    grep -vF -- "$MARKER" <<<"$current" || true
+}
+
+have_crontab() {
+    command -v "$CRONTAB" >/dev/null 2>&1
+}
+
+install_autostart() {
+    local kept="" job="${SELF} ensure >>${SERVICE_LOG} 2>&1 ${MARKER}"
+    if have_crontab; then
+        plain_path "$SELF"
+        plain_path "$SERVICE_LOG"
+        kept="$(crontab_without_marker)" || exit 1
+    fi
+    mkdir -p "$CONFIG"
+    : >"$AUTOSTART"
+    echo "qa worker autostart on (${AUTOSTART})"
+    if ! have_crontab; then
+        echo "crontab not found; nothing starts the qa worker until you run '${SELF} start'"
+        return 0
+    fi
+    {
+        [[ -z "$kept" ]] || printf '%s\n' "$kept"
+        printf '@reboot %s\n' "$job"
+        printf '*/5 * * * * %s\n' "$job"
+    } | "$CRONTAB" -
+    echo "installed crontab @reboot and 5-minute lines that run '${SELF} ensure'"
+}
+
+remove_autostart() {
+    local kept=""
+    if have_crontab; then
+        kept="$(crontab_without_marker)" || exit 1
+    fi
+    rm -f "$AUTOSTART"
+    echo "qa worker autostart off"
+    if have_crontab; then
+        if [[ -n "$kept" ]]; then
+            printf '%s\n' "$kept" | "$CRONTAB" -
+        else
+            "$CRONTAB" - </dev/null
+        fi
+        echo "removed crontab lines tagged ${MARKER}"
+    fi
+}
+
 case "$COMMAND" in
     _supervise) factory_host_pidns_or_refuse _supervise && refuse_if_retired _supervise && use_state && supervise ;;
     start) factory_host_pidns_or_refuse start && refuse_if_retired start && use_state create && service_lock && refuse_if_retired start && start ;;
@@ -366,5 +449,7 @@ case "$COMMAND" in
     restart) factory_host_pidns_or_refuse restart && refuse_if_retired restart && use_state create && service_lock && refuse_if_retired restart && restart ;;
     ensure) factory_host_pidns_or_refuse ensure && refuse_if_retired ensure && use_state create && service_lock && refuse_if_retired ensure && ensure ;;
     status) use_state && status ;;
+    install-autostart) use_state create && install_autostart ;;
+    remove-autostart) use_state && remove_autostart ;;
     *) usage ;;
 esac

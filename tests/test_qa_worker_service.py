@@ -693,6 +693,76 @@ def test_an_unknown_command_exits_2(home: Path) -> None:
         result = _service(home, *args)
         assert result.returncode == 2, args
         assert "usage" in result.stderr
+        assert "install-autostart|remove-autostart" in result.stderr
+
+
+def _fake_crontab(tmp_path: Path, table: Path, list_status: int = 0) -> Path:
+    crontab = tmp_path / "crontab"
+    crontab.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\nfrom pathlib import Path\n"
+        f"table = Path({str(table)!r})\n"
+        "if sys.argv[1:] == ['-l']:\n"
+        f"    if {list_status}:\n"
+        "        sys.stderr.write('crontab: cannot open spool\\n')\n"
+        f"        sys.exit({list_status})\n"
+        "    sys.stdout.write(table.read_text()) if table.exists() else sys.exit(1)\n"
+        "elif sys.argv[1:] == ['-']:\n"
+        "    table.write_text(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    crontab.chmod(0o755)
+    return crontab
+
+
+def test_install_autostart_adds_tagged_cron_lines_and_remove_drops_them(home: Path, tmp_path: Path) -> None:
+    table = tmp_path / "crontab.txt"
+    waiter = "@reboot /x/waiter-service.sh claude-bot ensure # factory-orch-waiter-claude-bot"
+    table.write_text(f"0 1 * * * keep-me\n{waiter}\n", encoding="utf-8")
+    crontab = _fake_crontab(tmp_path, table)
+    marker = home / ".config/factory/qa-worker-autostart"
+    for _ in range(2):
+        result = _service(home, "install-autostart", ORCH_CRONTAB=str(crontab))
+        assert result.returncode == 0, result.stderr
+    lines = table.read_text().splitlines()
+    tagged = [line for line in lines if line.endswith("# factory-qa-worker")]
+    assert [line.split(" ", 1)[0] for line in tagged] == ["@reboot", "*/5"]
+    assert tagged[1].startswith("*/5 * * * * ")
+    assert all(f"{SERVICE} ensure >>{_state(home)}/qa-worker-service.log 2>&1" in line for line in tagged)
+    assert lines[:2] == ["0 1 * * * keep-me", waiter]
+    assert marker.exists()
+
+    result = _service(home, "remove-autostart", ORCH_CRONTAB=str(crontab))
+    assert result.returncode == 0, result.stderr
+    assert table.read_text().splitlines() == ["0 1 * * * keep-me", waiter]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("command", ["install-autostart", "remove-autostart"])
+def test_autostart_changes_nothing_when_the_crontab_cannot_be_read(
+    home: Path, tmp_path: Path, command: str
+) -> None:
+    table = tmp_path / "crontab.txt"
+    table.write_text("0 1 * * * keep-me\n", encoding="utf-8")
+    marker = home / ".config/factory/qa-worker-autostart"
+    if command == "remove-autostart":
+        marker.touch()
+    result = _service(home, command, ORCH_CRONTAB=str(_fake_crontab(tmp_path, table, list_status=1)))
+    assert result.returncode == 1
+    assert "cannot read the crontab" in result.stderr
+    assert table.read_text() == "0 1 * * * keep-me\n"
+    assert marker.exists() == (command == "remove-autostart")
+
+
+def test_autostart_without_crontab_writes_only_the_marker(home: Path, tmp_path: Path) -> None:
+    marker = home / ".config/factory/qa-worker-autostart"
+    missing = str(tmp_path / "no-crontab")
+    result = _service(home, "install-autostart", ORCH_CRONTAB=missing)
+    assert result.returncode == 0, result.stderr
+    assert marker.exists()
+    result = _service(home, "remove-autostart", ORCH_CRONTAB=missing)
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
 
 
 def test_the_service_script_is_strict_bash() -> None:
