@@ -437,11 +437,11 @@ def test_script_only_first_row_leaves_the_old_visit_its_retried_review(
     retry = board.finish("codex")
     assert failed.request.action == retry.request.action == "review"
     ticket = board.snapshot(pr)
-    board.dispatcher._prepare_ship_intent(ticket, "approval", pr.head, "handoff")
+    board.dispatcher.ship.prepare_intent(ticket, "approval", pr.head, "handoff")
     with board.queue.connect() as connection:
         connection.execute("DELETE FROM ticket_transitions")
     board.now[0] += delay
-    board.dispatcher._discard_pending_ship_intent(ticket, "approval")
+    board.dispatcher.ship.discard_pending_intent(ticket, "approval")
     jobs, rows = _recorded(board)
     assert [(job.action, job.created_at) for job in jobs][-2:] == [
         ("review", failed.created_at),
@@ -468,11 +468,11 @@ def test_script_only_first_row_leaves_an_older_completed_review_to_its_visit(
     assert board.outcome("second-ready") == "queued-review"
     board.finish("codex")
     ticket = board.snapshot(pr)
-    board.dispatcher._prepare_ship_intent(ticket, "second-approval", pr.head, "handoff")
+    board.dispatcher.ship.prepare_intent(ticket, "second-approval", pr.head, "handoff")
     with board.queue.connect() as connection:
         connection.execute("DELETE FROM ticket_transitions")
     board.now[0] += 100
-    board.dispatcher._discard_pending_ship_intent(ticket, "second-approval")
+    board.dispatcher.ship.discard_pending_intent(ticket, "second-approval")
     jobs, rows = _recorded(board)
     first, second = [job.created_at for job in jobs if job.action == "review"]
     assert [job.attempt for job in jobs if job.action == "review"] == [1, 1]

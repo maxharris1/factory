@@ -153,7 +153,6 @@ from lib.dispatch.schema import (
 )
 from lib.dispatch.ship import (
     ReviewShipper,
-    ShipMixin,
 )
 from lib.dispatch.tracking import (
     TrackingMixin,
@@ -226,7 +225,6 @@ class Dispatcher(
     VerdictMixin,
     CapsMixin,
     MergeQueueMixin,
-    ShipMixin,
     QuestionsMixin,
     PlanMixin,
     RetryMixin,

@@ -6,13 +6,14 @@ import inspect
 import json
 import re
 import types
+import typing
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 import pytest
 
 from lib import job_detail
-from lib.dispatch import eval_log, followups, holds, inbox, linear_states, qa, review
+from lib.dispatch import eval_log, followups, holds, inbox, linear_states, qa, review, ship
 from lib.dispatch.eval_log import EvalLog, EvalLogPort
 from lib.dispatch.followups import Followups, FollowupsPort
 from lib.dispatch.holds import HoldCoordinator, HoldPort
@@ -20,6 +21,7 @@ from lib.dispatch.inbox import InboxCoordinator, InboxPort
 from lib.dispatch.linear_states import LinearStates, LinearStatesPort
 from lib.dispatch.qa import QaCoordinator, QaPort
 from lib.dispatch.review import ReviewCoordinator, ReviewPort
+from lib.dispatch.ship import ShipCoordinator, ShipPort
 from lib.dispatcher import Dispatcher
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scenarios, verdict
@@ -229,6 +231,7 @@ class CollaboratorCase:
     port_cls: type
     params: tuple[str, ...]
     own_state: frozenset[str] = frozenset()
+    extra_classes: frozenset[str] = frozenset()
 
 
 COLLABORATORS = [
@@ -243,6 +246,14 @@ COLLABORATORS = [
         LinearStatesPort,
         ("queue", "connect", "log", "port"),
         frozenset({"fresh"}),
+    ),
+    CollaboratorCase(
+        "ship",
+        ship,
+        ShipCoordinator,
+        ShipPort,
+        ("queue", "connect", "port"),
+        extra_classes=frozenset({"ReviewShipper"}),
     ),
 ]
 
@@ -277,7 +288,8 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
     assert case.own_state <= init_assigned_attributes(coordinator)
     assert self_attributes(coordinator) - {field.name for field in fields} - methods - case.own_state == set()
     assert self_attributes(coordinator, "self.port") == declared
-    outside = [node for node in tree.body if node not in (classes[case.port_cls.__name__], coordinator)]
+    allowed = {classes[case.port_cls.__name__], coordinator, *(classes[name] for name in case.extra_classes)}
+    outside = [node for node in tree.body if node not in allowed]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
 
 
@@ -355,8 +367,32 @@ def test_the_hold_gate_blocks_a_held_path_until_approver_ok_clears_it(tmp_path: 
     assert actions.merges == [(True, HOLD_HEAD)]
 
 
+def test_the_ship_port_hands_the_coordinator_the_dispatchers_holds_and_qa(tmp_path: Path) -> None:
+    dispatcher, _, _ = hold_setup(tmp_path)
+    assert typing.get_type_hints(ShipPort)["holds"] is HoldCoordinator
+    assert typing.get_type_hints(ShipPort)["qa"] is QaCoordinator
+    assert dispatcher.ship.port.holds is dispatcher.holds
+    assert dispatcher.ship.port.qa is dispatcher.qa
+
+
+def test_an_approve_ships_once_through_its_ship_intent(tmp_path: Path) -> None:
+    dispatcher, queue, actions = hold_setup(tmp_path)
+    hold_ready(dispatcher, queue, HOLD_HEAD)
+    approved = hold_snapshot(hold_approve())
+
+    dispatcher.process(approved)
+
+    assert actions.merges == [(True, HOLD_HEAD)]
+    assert dispatcher.ship.intent(approved, "approve-1") == (HOLD_HEAD, "merge", "completed")
+    assert dispatcher.ship.replay_intent(
+        approved, hold_approve(), HOLD_HEAD, "merge", (HOLD_HEAD, "merge", "completed")
+    ) == (True, "ship-already-completed-merge")
+    dispatcher.process(approved)
+    assert actions.merges == [(True, HOLD_HEAD)]
+
+
 def test_dispatcher_base_count() -> None:
-    assert len(Dispatcher.__bases__) == 16
+    assert len(Dispatcher.__bases__) == 15
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

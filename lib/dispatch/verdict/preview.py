@@ -11,7 +11,7 @@ class PreviewedHeadMixin:
         approval the merge queue holds for that APPROVE now (#130): moved to
         the new head by a carried update, cleared by a go or a re-review.
         """
-        intent = self._ship_intent(ticket, approve_id)
+        intent = self.ship.intent(ticket, approve_id)
         if intent is None:
             return None
         head, policy, status = intent
