@@ -225,3 +225,34 @@ def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name
         moved = chrome.run(FRAMES)
     assert after == before
     assert moved["band"]["frame"] != before["band"]["frame"]
+
+
+PAINT = r"""
+(() => {
+  const paint = sel => {
+    for (let n = document.querySelector(sel); n; n = n.parentElement) {
+      const bg = getComputedStyle(n).backgroundColor;
+      if (bg !== 'rgba(0, 0, 0, 0)') return bg;
+    }
+    return null;
+  };
+  return {row: paint('.top-row'), pulse: paint('#mc-pulse')};
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_the_top_row_paints_the_artboard_dim_over_the_pulse_bg(tmp_path: Path, width: int) -> None:
+    with _chrome(tmp_path, width=width) as (chrome, site):
+        seen = {}
+        for name in PAGES:
+            _open(chrome, site, name)
+            seen[name] = chrome.run(PAINT)
+    pulse = {page.name: "rgb(26, 27, 38)" if page.pulse else None for page in mc_shell.MC_PAGES}
+    assert seen == {name: {"row": "rgb(19, 20, 28)", "pulse": pulse[name]} for name in PAGES}
+
+
+def test_the_old_shell_top_row_keeps_the_page_bg(tmp_path: Path) -> None:
+    with _chrome(tmp_path) as (chrome, site):
+        _open(chrome, site, "activity.html")
+        assert chrome.run(PAINT) == {"row": "rgb(26, 27, 38)", "pulse": None}
