@@ -17,7 +17,10 @@ since the first read is moved back. For each confirmed folder the device
 renames `<job-id>.cleanup` to `<job-id>.gone`, the commit point, then moves
 its logs, results and worker records with the `.run/`, `.brief.md` and
 `.launched` beside it to `jobs-kept/<job-id>/` (lib/job_leftovers.py),
-deletes `.claimed` and the folder, and writes `kept.json` last. A folder
+deletes `.claimed`, the `.tmp` temp dir and the folder, and writes
+`kept.json` last. Dependency, build and cache trees git does not track are
+deleted before anything is saved. A HOLD then prunes the bot's
+`jobs-kept/` to its 15 newest archives, none older than a day. A folder
 that is a dead owner's worktree has its uncommitted work saved as
 `jobs-kept/<job-id>/worktree.patch` and its unpushed commits pinned as
 `refs/orch-kept/<job-id>` just before that rename, and its `<job-id>.json`
@@ -627,8 +630,7 @@ def _unlink_stranded_locks(jobs: Path, plan: Plan) -> dict[str, str]:
     return kept
 
 
-def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None],
-          prune: bool) -> Report:
+def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> Report:
     jobs = root / "jobs"
     locks = runner_locks()
     removed, kept = _finish_crashed(root, plan, locks)
@@ -664,8 +666,6 @@ def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None],
                     held.append(job_id)
         except OSError as exc:
             kept[job_id] = f"error: could not set aside {folder}: {exc}".splitlines()[0]
-    if prune and not plan.dry_run:
-        job_leftovers.prune_kept(root, now=time.time())
     return Report(removed, kept, plan.dry_run, tuple(sorted(held)))
 
 
@@ -700,13 +700,14 @@ def _finish(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> 
                 if reason is not None or os.path.lexists(jobs / job_id):
                     kept[job_id] = _put_back(aside, job_id) or reason
                     continue
+                size = _deleted_bytes(aside)
+                job_leftovers.strip_artifacts(aside)
                 try:
                     job_leftovers.save_work(root, job_id, aside)
                 except (OSError, worktrees.WorktreeError) as exc:
                     kept[job_id] = (_put_back(aside, job_id)
                                     or f"error: {exc}".splitlines()[0])
                     continue
-                size = _deleted_bytes(aside)
                 aside.rename(gone)
                 job_leftovers.retire(root, job_id, gone, siblings=True,
                                      finished_at=plan.own_finish(job_id), removed_bytes=size)
@@ -750,11 +751,15 @@ def _may_prune(root: Path) -> bool:
 def device_step(root: Path, plan: Plan, *, scan: Callable[[Path], set[str] | None] = jobs_held_open,
                 owner_guard: bool = False) -> Report:
     foreign: dict[str, str] = {}
-    prune = True
+    owned = plan.owned
     if owner_guard:
         plan, foreign = _guarded(root, plan)
-        prune = _may_prune(root)
-    report = _finish(root, plan, scan) if plan.step == FINISH else _hold(root, plan, scan, prune)
+    if plan.step == FINISH:
+        report = _finish(root, plan, scan)
+    else:
+        report = _hold(root, plan, scan)
+        if not plan.dry_run and (not owner_guard or _may_prune(root)):
+            job_leftovers.prune_kept(root, now=time.time(), owned=owned)
     return replace(report, kept={**report.kept, **foreign})
 
 
