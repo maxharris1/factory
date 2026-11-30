@@ -5,7 +5,21 @@ from pathlib import Path
 
 import pytest
 
-from lib.harness_env import CPU_CAP, TEST_WORKERS, account_environ, cpu_cap_env, cpu_window, harness_env
+from lib.harness_env import (
+    CPU_CAP,
+    NEVER_INDEX,
+    SHARED_CACHE_ENV,
+    SHARED_CACHES,
+    TEST_WORKERS,
+    account_environ,
+    cpu_cap_env,
+    cpu_window,
+    harness_env,
+    never_index,
+    shared_cache_env,
+    shared_cache_root,
+    shared_cache_sh,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPPED = {
@@ -124,3 +138,113 @@ def test_vitest_runs_under_the_env_cap_without_affinity(tmp_path: Path, pool: st
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "1 passed" in proc.stdout
+
+
+def _usable(tmp_path: Path) -> dict[str, str]:
+    root = tmp_path / "cache"
+    root.mkdir()
+    return {SHARED_CACHE_ENV: str(root)}
+
+
+def _preset(tmp_path: Path) -> dict[str, str]:
+    return {**_usable(tmp_path), "DENO_DIR": "/mine", "UV_CACHE_DIR": ""}
+
+
+def _missing(tmp_path: Path) -> dict[str, str]:
+    return {SHARED_CACHE_ENV: str(tmp_path / "absent")}
+
+
+def _read_only_root(tmp_path: Path) -> dict[str, str]:
+    environ = _usable(tmp_path)
+    Path(environ[SHARED_CACHE_ENV]).chmod(0o500)
+    return environ
+
+
+def _read_only_npm(tmp_path: Path) -> dict[str, str]:
+    environ = _usable(tmp_path)
+    npm = Path(environ[SHARED_CACHE_ENV]) / "npm"
+    npm.mkdir()
+    npm.chmod(0o500)
+    return environ
+
+
+def _npm_is_a_file(tmp_path: Path) -> dict[str, str]:
+    environ = _usable(tmp_path)
+    (Path(environ[SHARED_CACHE_ENV]) / "npm").write_text("", encoding="utf-8")
+    return environ
+
+
+def _under(environ: dict[str, str], skip: tuple[str, ...] = ()) -> dict[str, str]:
+    root = environ[SHARED_CACHE_ENV]
+    return {name: os.path.join(root, sub) for name, sub in SHARED_CACHES.items() if name not in skip}
+
+
+ROOTLESS = pytest.mark.skipif(os.geteuid() == 0, reason="root writes through any mode")
+CACHE_CASES = [
+    pytest.param(_usable, lambda e: _under(e), id="usable-root"),
+    pytest.param(
+        _preset,
+        lambda e: {**_under(e, ("DENO_DIR", "UV_CACHE_DIR")), "DENO_DIR": "/mine", "UV_CACHE_DIR": ""},
+        id="preset-wins",
+    ),
+    pytest.param(_missing, lambda e: {}, id="missing-root"),
+    pytest.param(_read_only_root, lambda e: {}, id="read-only-root", marks=ROOTLESS),
+    pytest.param(_read_only_npm, lambda e: _under(e, ("npm_config_cache",)), id="read-only-subdir", marks=ROOTLESS),
+    pytest.param(_npm_is_a_file, lambda e: _under(e, ("npm_config_cache",)), id="subdir-is-a-file"),
+]
+
+
+def _python_caches(environ: dict[str, str]) -> dict[str, str]:
+    merged = {**environ, **shared_cache_env(environ)}
+    return {name: merged[name] for name in SHARED_CACHES if name in merged}
+
+
+def _shell_caches(environ: dict[str, str]) -> dict[str, str]:
+    script = 'set -- kept; ' + shared_cache_sh() + '[ "$1" = kept ] || exit 9; env -0'
+    out = subprocess.run(
+        ["bash", "-c", script], env={"PATH": os.environ["PATH"], **environ},
+        capture_output=True, check=True,
+    ).stdout.decode()
+    seen = dict(line.split("=", 1) for line in out.split("\0") if "=" in line)
+    return {name: seen[name] for name in SHARED_CACHES if name in seen}
+
+
+@pytest.mark.parametrize("caches", [_python_caches, _shell_caches], ids=["python", "shell"])
+@pytest.mark.parametrize(("arrange", "expected"), CACHE_CASES)
+def test_shared_caches_follow_one_rule_in_python_and_shell(
+    tmp_path: Path, caches, arrange, expected
+) -> None:
+    environ = arrange(tmp_path)
+    assert caches(environ) == expected(environ)
+
+
+def test_the_shared_cache_root_is_the_override_then_the_platform_default() -> None:
+    assert shared_cache_root({SHARED_CACHE_ENV: "/x/cache"}, "darwin") == "/x/cache"
+    assert shared_cache_root({SHARED_CACHE_ENV: ""}, "darwin") == "/Users/Shared/factory-cache"
+    assert shared_cache_root({}, "linux") == "/srv/factory-cache"
+
+
+def test_never_index_marks_a_mac_work_root(tmp_path: Path) -> None:
+    never_index(tmp_path, "darwin")
+    assert (tmp_path / NEVER_INDEX).is_file()
+
+
+def test_never_index_leaves_other_platforms_alone(tmp_path: Path) -> None:
+    never_index(tmp_path, "linux")
+    assert not (tmp_path / NEVER_INDEX).exists()
+
+
+def test_never_index_keeps_an_existing_marker(tmp_path: Path) -> None:
+    (tmp_path / NEVER_INDEX).write_text("kept", encoding="utf-8")
+    never_index(tmp_path, "darwin")
+    assert (tmp_path / NEVER_INDEX).read_text(encoding="utf-8") == "kept"
+
+
+@ROOTLESS
+def test_never_index_on_an_unwritable_root_does_not_raise(tmp_path: Path) -> None:
+    tmp_path.chmod(0o500)
+    try:
+        never_index(tmp_path, "darwin")
+    finally:
+        tmp_path.chmod(0o700)
+    assert not (tmp_path / NEVER_INDEX).exists()

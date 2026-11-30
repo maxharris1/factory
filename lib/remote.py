@@ -166,7 +166,7 @@ from typing import NamedTuple, Protocol, runtime_checkable
 
 from lib.github_app_token import TOKEN_VARIABLES
 from lib.handoff_marker import MARKER_LINE_LIMIT, MARKER_PREFIX, MARKER_SEARCH_LINES, RUNNER_LOG_PREFIX
-from lib.harness_env import CPU_CAP
+from lib.harness_env import CPU_CAP, NEVER_INDEX, shared_cache_sh
 from lib.oom import raise_sh
 from lib.ssh_mux import Multiplexer
 
@@ -724,6 +724,7 @@ def start_script(
         + f'{_UNTRACE}cd -- "$1" || exit {START_REFUSED}; shift; '
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
+        + shared_cache_sh()
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")
         + 'command -v "$1" >/dev/null 2>&1 '
@@ -742,12 +743,14 @@ def start_script(
     directory = shlex.quote(target.job_dir)
     pid_file = shlex.quote(PID_FILE)
     record_file = shlex.quote(start_record(tag))
+    never_index = shlex.quote(posixpath.join(target.workdir_root, NEVER_INDEX))
     darwin = (
         f"{_DARWIN_BOOT} || exit {START_REFUSED}; "
         "set -- $(ps -o pgid= -p $$ 2>/dev/null); "
         f'[ "$1" = "$$" ] || exit {START_REFUSED}; '
         f'p=$$; {_LSTART}; s="$*"; [ -n "$s" ] || exit {START_REFUSED}; '
         f'mkdir -p -- "$d" && cd -- "$d" || exit {START_REFUSED}; '
+        f"[ -e {never_index} ] || (: > {never_index}) 2>/dev/null; "
         f"k=$(sh -c {shlex.quote(_DARWIN_KEEPER)} orch-keeper $$ "
         f"{shlex.quote(f'.orch-worker-{tag}.keeper.pid')} "
         "< /dev/null 2> /dev/null &); "

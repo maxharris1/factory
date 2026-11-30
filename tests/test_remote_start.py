@@ -27,7 +27,14 @@ from lib import device_monitor, device_pool, exposure, job_run, live_settings, p
 from lib.device_monitor import DeviceMonitor, remote_target, stranded
 from lib.device_pool import DevicePool, hold_memory
 from lib.dispatcher import Dispatcher
-from lib.harness_env import CPU_CAP, account_tokens, cpu_cap_env, cpu_window, harness_env
+from lib.harness_env import (
+    CPU_CAP,
+    SHARED_CACHES,
+    account_tokens,
+    cpu_cap_env,
+    cpu_window,
+    harness_env,
+)
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.suite_slot import LIMIT_ENV
@@ -3260,6 +3267,40 @@ def test_remote_harness_never_sees_a_profile_token_however_declared(
     seen = json.loads(report.read_text(encoding="utf-8"))
     assert {name: seen.get(name) for name in SCRUBBED} == {**dict.fromkeys(SCRUBBED), **job_env}
     assert PROFILE_SENTINEL not in seen.values()
+
+
+@pytest.mark.parametrize("profile", [{}, {"DENO_DIR": "/mine"}], ids=["shared", "profile-deno-dir"])
+def test_remote_harness_finds_the_shared_caches_its_profile_leaves_unset(
+    tmp_path: Path, profile: dict[str, str]
+) -> None:
+    ssh = Ssh(tmp_path)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    home = tmp_path / "bot-home"
+    home.mkdir()
+    exports = {"FACTORY_SHARED_CACHE": str(cache), **profile}
+    (home / ".bash_profile").write_text(
+        "".join(f"export {name}={value}\n" for name, value in exports.items()), encoding="utf-8"
+    )
+    target = remote.RemoteTarget(
+        device="pc",
+        alias="fakepc-codex-bot",
+        user="codex-bot",
+        workdir_root=str(tmp_path / "work"),
+        job_id="abc123",
+        tag=uuid.uuid4().hex,
+    )
+    report = tmp_path / "report.json"
+    dump = f"import json, os\njson.dump(dict(os.environ), open({str(report)!r}, 'w'))\n"
+    script = remote.start_script(target, [sys.executable, "-c", dump], {})
+    result = subprocess.run(
+        remote.ssh_argv(target, script), capture_output=True, text=True, timeout=30,
+        env={**ssh.env(), "FAKE_SSH_HOME": str(home)},
+    )
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(report.read_text(encoding="utf-8"))
+    shared = {name: str(cache / sub) for name, sub in SHARED_CACHES.items()}
+    assert {name: seen.get(name) for name in SHARED_CACHES} == {**shared, **profile}
 
 
 @pytest.mark.parametrize("name", SCRUBBED)

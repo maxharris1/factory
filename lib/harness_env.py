@@ -12,12 +12,20 @@ not a machines.yml knob.
 
 harness_environ keeps Max's approver gh profile out of every run once the
 GitHub App switch is on (#122).
+
+Jobs share one machine-wide cache root (#2295) for browsers, npm, Deno, uv
+and node compile caches, so each bot user and job stops keeping its own
+gigabytes. shared_cache_env decides it for a local run and shared_cache_sh,
+the same rule in shell, on a remote device. A variable the job already has
+wins, and an unusable root or subdirectory is simply not used.
 """
 
 from __future__ import annotations
 
 import os
+import shlex
 import stat
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -33,6 +41,20 @@ if TYPE_CHECKING:
 
 CPU_CAP = 4
 TEST_WORKERS = 2
+
+SHARED_CACHE_ENV = "FACTORY_SHARED_CACHE"
+SHARED_CACHE_DEFAULT = "/srv/factory-cache"
+SHARED_CACHE_DARWIN = "/Users/Shared/factory-cache"
+SHARED_CACHES = MappingProxyType(
+    {
+        "PLAYWRIGHT_BROWSERS_PATH": "ms-playwright",
+        "npm_config_cache": "npm",
+        "DENO_DIR": "deno",
+        "UV_CACHE_DIR": "uv",
+        "NODE_COMPILE_CACHE": "node-compile",
+    }
+)
+NEVER_INDEX = ".metadata_never_index"
 
 _BY_HARNESS = {
     driver.name: dict(driver.extra_env())
@@ -71,6 +93,58 @@ def cpu_window(allowed: Iterable[int], cap: int, tag: str) -> frozenset[int] | N
         return None
     start = int(tag[:8], 16) % len(cpus)
     return frozenset(cpus[(start + i) % len(cpus)] for i in range(cap))
+
+
+def shared_cache_root(environ: Mapping[str, str], platform: str = sys.platform) -> str:
+    if environ.get(SHARED_CACHE_ENV):
+        return environ[SHARED_CACHE_ENV]
+    return SHARED_CACHE_DARWIN if platform == "darwin" else SHARED_CACHE_DEFAULT
+
+
+def _usable_dir(path: str) -> bool:
+    return os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
+
+
+def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
+    root = shared_cache_root(environ, platform)
+    if not _usable_dir(root):
+        return {}
+    env = {}
+    for name, sub in SHARED_CACHES.items():
+        path = os.path.join(root, sub)
+        if name not in environ and (not os.path.exists(path) or _usable_dir(path)):
+            env[name] = path
+    return env
+
+
+def shared_cache_sh() -> str:
+    """shared_cache_env's rule as a bash fragment for a remote login shell."""
+    usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
+    exports = "".join(
+        f'p="$r"/{shlex.quote(sub)}; [ -z "${{{name}+x}}" ] '
+        f'&& {{ [ ! -e "$p" ] || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
+        for name, sub in SHARED_CACHES.items()
+    )
+    return (
+        "_orch_shared_cache() { "
+        f'local p r="${{{SHARED_CACHE_ENV}:-}}"; '
+        f'[ -n "$r" ] || {{ [ "$(uname -s 2>/dev/null)" = Darwin ] '
+        f"&& r={shlex.quote(SHARED_CACHE_DARWIN)} || r={shlex.quote(SHARED_CACHE_DEFAULT)}; }}; "
+        f"{usable.format('$r')} || return 0; "
+        f"{exports}return 0; }}; "
+        "_orch_shared_cache; unset -f _orch_shared_cache; "
+    )
+
+
+def never_index(root: str | os.PathLike[str], platform: str = sys.platform) -> None:
+    """Keep Spotlight from indexing a Mac's churning work root."""
+    if platform != "darwin":
+        return
+    try:
+        os.makedirs(root, exist_ok=True)
+        Path(root, NEVER_INDEX).touch()
+    except OSError:
+        pass
 
 
 def harness_env(harness: str, home: str | None = None) -> dict[str, str]:

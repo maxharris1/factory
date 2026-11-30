@@ -61,7 +61,7 @@ from lib.factory_md import EXAMPLE_PATHS, QA_RUNNERS, FactoryConfig, load_factor
 from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
-from lib.harness_env import CPU_CAP, account_environ, harness_env
+from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
 from lib.harnesses import all_drivers
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
@@ -1587,6 +1587,8 @@ def _job_run_command(argv: list[str]) -> int:
     inherited = {name: value for name, value in os.environ.items() if name != job_token.PROOF_ENV}
     inherited.update({**job_env, DB_ENV: str(database), **harness_env(owner)})
     environment = account_environ(inherited, owner, placed.account_home)
+    if not placed.remote:
+        environment.update(shared_cache_env(environment))
     if proof is not None and not placed.remote:
         # Not sent to a remote device: it would be on the ssh command line.
         environment[job_token.PROOF_ENV] = proof
@@ -1689,6 +1691,7 @@ def _job_run_command(argv: list[str]) -> int:
             )
         made = None
         if args.worktree and not placed.remote:
+            never_index(worktrees.work_root(args.work_root))
             made = worktrees.prepare(
                 worktrees.work_root(args.work_root),
                 args.job_id,
