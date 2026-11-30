@@ -192,7 +192,7 @@ def remind(queue: SQLiteJobQueue, config: MachinesConfig, repo: str | None, now:
                 if now - record.observed_at <= STALE_SECONDS:
                     continue
                 if announced.get(record.account) != record.observed_at:
-                    key = f"usage-record:{repo.lower()}:{record.account}:{int(record.observed_at)}"
+                    key = f"usage-record:{repo.lower()}:{record.account}:{record.observed_at!r}"
                     request = _request(repo, record, now, key)
                     jobs.append(queue.enqueue_in_transaction(connection, request, dedupe_key=key))
                 connection.execute(

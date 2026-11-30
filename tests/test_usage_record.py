@@ -464,6 +464,22 @@ def test_a_newer_record_rearms_one_wake(reminders: Reminders) -> None:
     assert len(reminders.jobs()) == 2
 
 
+def test_a_newer_record_within_the_same_second_rearms_its_own_wake(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD + 0.25)
+    reminders.remind(et(28, 18))
+    first = reminders.queue.claim("grok")
+    assert first is not None
+    reminders.queue.finish(first.id, owner="grok", handoff_comment_id="handoff-1")
+    reminders.store(FRI_RECORD + 0.75)
+
+    rearmed = reminders.remind(et(29, 18))
+    claimed = reminders.queue.claim("grok")
+
+    assert [(job.state, json.loads(job.request.detail)["observed_at"]) for job in rearmed] == [
+        ("queued", FRI_RECORD + 0.75)]
+    assert claimed is not None and claimed.id == rearmed[0].id
+
+
 def test_the_hook_is_due_on_saturday_for_a_stale_friday_record(reminders: Reminders) -> None:
     reminders.store(FRI_RECORD)
 
