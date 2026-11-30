@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli, codex_app_server, dashboard_usage, lane_limit, schema, self_deploy, usage_readings, usage_refresh
+from lib.commands import ops as ops_command
 from lib.device_pool import DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -462,7 +463,7 @@ def test_orch_usage_refresh_prints_the_pairs_and_creates_no_job_row(world, monke
         readings=usage_readings.parse_get_usage(get_usage(40), NOW - 7200), account="claude-b",
     )
     connection.commit()
-    monkeypatch.setattr(cli, "SshTransport", lambda: transport)
+    monkeypatch.setattr(ops_command, "SshTransport", lambda: transport)
     monkeypatch.setattr(time, "time", lambda: NOW)
     monkeypatch.setattr(self_deploy, "own_repo", lambda _root: "owner/factory")
     argv = ["usage", "refresh", "--db", str(queue.path), "--machines", str(path)]
@@ -484,7 +485,7 @@ def test_orch_usage_refresh_prints_the_pairs_and_creates_no_job_row(world, monke
 
 def test_orch_usage_refresh_exit_codes(world, tmp_path: Path, monkeypatch) -> None:
     queue, _, path = world
-    monkeypatch.setattr(cli, "SshTransport", Transport)
+    monkeypatch.setattr(ops_command, "SshTransport", Transport)
     db, machines = ["--db", str(queue.path)], ["--machines", str(path)]
 
     assert cli.main(["usage", "refresh", *db, *machines, "--bogus"]) == 2
@@ -545,7 +546,7 @@ def test_a_restart_does_not_rerun_the_pass(tmp_path: Path) -> None:
 def test_an_on_demand_run_keeps_the_next_slot(world, monkeypatch) -> None:
     queue, connection, path = world
     refresh(world, Transport(), NOW + 10)
-    monkeypatch.setattr(cli, "SshTransport", Transport)
+    monkeypatch.setattr(ops_command, "SshTransport", Transport)
     monkeypatch.setattr(time, "time", lambda: NOW + 1500)
     monkeypatch.setattr(self_deploy, "own_repo", lambda _root: "owner/factory")
 
