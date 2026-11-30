@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shlex
@@ -11,7 +12,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "wsl-weekly" / "wsl-st
 DISPATCHER_DB = "/home/factory/.local/state/factory/orch.db"
 
 
-def run_step(step, record):
+def run_step(step, record, stdin_file=None):
     prelude = f"""
 id() {{ echo factory; }}
 cd() {{ :; }}
@@ -19,6 +20,7 @@ orch() {{
   local db=${{ORCH_DB:-}} a=("$@") i
   for ((i = 0; i < ${{#a[@]}}; i++)); do [ "${{a[i]}}" = --db ] && db=${{a[i+1]:-}}; done
   {{ printf '%s\\n' "$@"; printf 'resolved=%s\\n' "$db"; }} > {shlex.quote(str(record))}
+  {f"cat > {shlex.quote(str(stdin_file))}" if stdin_file else ":"}
   [ -n "$db" ] || {{ echo "pass --db or set ORCH_DB to the dispatcher database" >&2; return 1; }}
 }}
 """
@@ -33,6 +35,16 @@ def test_dbbackup_backs_up_dispatcher_db_with_empty_env(tmp_path):
     lines = record.read_text().splitlines()
     assert lines[:2] == ["db-backup", "weekly-compact"]
     assert lines[-1] == f"resolved={DISPATCHER_DB}"
+
+
+def test_record_pipes_the_decoded_run_to_orch_maint_weekly_record(tmp_path):
+    record, stdin = tmp_path / "orch-call", tmp_path / "stdin"
+    payload = json.dumps({"run_id": "20261129T0400", "outcome": "skipped", "reason": "dry run"})
+    result = run_step(f"record {base64.b64encode(payload.encode()).decode()}", record, stdin)
+    assert result.returncode == 0, result.stderr
+    assert record.read_text().splitlines() == [
+        "maint-weekly", "record", "--db", DISPATCHER_DB, f"resolved={DISPATCHER_DB}"]
+    assert stdin.read_text() == payload
 
 
 WEEKLY = SCRIPT.with_name("weekly.ps1")
@@ -55,7 +67,7 @@ function Disable-ScheduledTask {
 function Enable-ScheduledTask { [CmdletBinding()] param([string]$TaskName) Ev "enable $TaskName"; $global:TaskState = 'Ready' }
 function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) [pscustomobject]@{ State = $global:TaskState } }
 function diskpart {
-  if ([IO.File]::ReadAllText($args[1]) -notmatch 'compact vdisk') { return }
+  if ((Get-Content -Raw $args[1]) -notmatch 'compact vdisk') { return }
   Ev 'compact'
   $global:LASTEXITCODE = $cfg.diskpart
   if ($cfg.diskpart -eq 0) { 'DiskPart successfully compacted the virtual disk file.' } else { 'DiskPart has encountered an error.' }
@@ -71,34 +83,42 @@ function wsl.exe {
     'drain' { if ($global:Drains.Count) { $global:Drains.Dequeue() } else { $cfg.drain_rest } }
     'dbbackup' { $cfg.dbbackup }
     'start-services' { $cfg.start_services }
+    'record' { $cfg.record }
     default { 0 }
   }
   if ($step -eq 'usage') { '1073741824' }
+  if ($step -eq 'dbbackup' -and $cfg.dbbackup) { 'backing up', 'orch db-backup: database disk image is malformed', '' }
+  if ($step -eq 'record' -and [string]$args[-1] -match ' -- record (\S+)') {
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) | Add-Content -Path $env:WEEKLY_RECORD
+  }
 }
 & $env:WEEKLY_SCRIPT -Base $env:WEEKLY_BASE -Vhdx $env:WEEKLY_VHDX
+exit $LASTEXITCODE
 """
 
 WINDOW_SCENARIOS = {
-    "compacted": {},
-    "backup-failed": {"dbbackup": 1},
-    "busy-at-cutoff": {"drain": [], "drain_rest": 10},
-    "busy-while-stopping": {"drain": [0, 10], "drain_rest": 10},
-    "compact-failed": {"diskpart": 1},
-    "services-restart-failed": {"start_services": 1},
-    "shutdown-threw": {"throw_on": "shutdown"},
-    "services-restart-threw": {"throw_on": "start-services"},
-    "pidns-threw": {"throw_on": "pidns"},
+    "compacted": ({}, "shrunk"),
+    "backup-failed": ({"dbbackup": 1}, "failed"),
+    "busy-at-cutoff": ({"drain": [], "drain_rest": 10}, "skipped"),
+    "busy-while-stopping": ({"drain": [0, 10], "drain_rest": 10}, "skipped"),
+    "compact-failed": ({"diskpart": 1}, "failed"),
+    "services-restart-failed": ({"start_services": 1}, "failed"),
+    "shutdown-threw": ({"throw_on": "shutdown"}, "failed"),
+    "services-restart-threw": ({"throw_on": "start-services"}, "failed"),
+    "pidns-threw": ({"throw_on": "pidns"}, "failed"),
 }
 WINDOW_STEPS = ("drain", "dbbackup", "stop-services", "shutdown", "compact",
                 "wsl-start", "pidns", "start-services")
+SHRINK_STEPS = ("stop-services", "shutdown", "compact")
+SIZES = {"vhdx_before": 4096, "vhdx_after": 4096, "used_before": 2**30, "used_after": 2**30}
 
 
-def run_weekly(tmp_path, **scenario):
+def run_weekly(tmp_path, code, **scenario):
     pwsh = shutil.which("pwsh")
     if pwsh is None:
         pytest.skip("pwsh is not installed")
     cfg = {"drain": [0, 0], "drain_rest": 0, "dbbackup": 0, "diskpart": 0,
-           "start_services": 0, "throw_on": None, "disable": "ok", **scenario}
+           "start_services": 0, "throw_on": None, "disable": "ok", "record": 0, **scenario}
     base = tmp_path / "maint-weekly"
     base.mkdir()
     Path(f"{base}\\wsl-steps.sh").write_text("")
@@ -108,18 +128,23 @@ def run_weekly(tmp_path, **scenario):
     harness.write_text(HARNESS)
     events = tmp_path / "events"
     events.touch()
-    env = {**os.environ, "WEEKLY_CFG": json.dumps(cfg), "WEEKLY_EVENTS": str(events),
+    record = tmp_path / "record.json"
+    env = {**os.environ, "WEEKLY_CFG": json.dumps(cfg), "WEEKLY_EVENTS": str(events), "WEEKLY_RECORD": str(record),
            "WEEKLY_SCRIPT": str(WEEKLY), "WEEKLY_BASE": str(base), "WEEKLY_VHDX": str(vhdx)}
     result = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-File", str(harness)],
                             env=env, capture_output=True, text=True, timeout=60)
     log = "".join(f.read_text() for f in (base / "logs").glob("*.log"))
-    assert result.returncode == 0 and "=== done" in log, result.stdout + result.stderr + log
-    return events.read_text().splitlines(), log
+    assert result.returncode == code and "=== done" in log, result.stdout + result.stderr + log
+    [run] = [json.loads(line) for line in record.read_text().splitlines()]
+    assert {k: run[k] for k in SIZES} == SIZES, run
+    assert run["run_id"] == "20261129T0400", run
+    return events.read_text().splitlines(), log, run
 
 
-@pytest.mark.parametrize("scenario", WINDOW_SCENARIOS.values(), ids=WINDOW_SCENARIOS.keys())
-def test_keepalive_is_off_for_the_whole_window_and_always_comes_back(tmp_path, scenario):
-    events, _ = run_weekly(tmp_path, **scenario)
+@pytest.mark.parametrize("scenario,outcome", WINDOW_SCENARIOS.values(), ids=WINDOW_SCENARIOS.keys())
+def test_keepalive_is_off_for_the_whole_window_and_always_comes_back(tmp_path, scenario, outcome):
+    events, _, run = run_weekly(tmp_path, 1 if outcome == "failed" else 0, **scenario)
+    assert run["outcome"] == outcome, run
     toggles = [e for e in events if e.endswith(KEEPALIVE)]
     assert toggles == [f"disable {KEEPALIVE}", f"enable {KEEPALIVE}"], events
     window = [i for i, e in enumerate(events) if e in WINDOW_STEPS]
@@ -129,7 +154,33 @@ def test_keepalive_is_off_for_the_whole_window_and_always_comes_back(tmp_path, s
 
 @pytest.mark.parametrize("disable", ["throw", "noop"])
 def test_maintenance_is_skipped_when_the_keepalive_stays_enabled(tmp_path, disable):
-    events, log = run_weekly(tmp_path, disable=disable)
+    events, log, run = run_weekly(tmp_path, 1, disable=disable)
     assert not [e for e in events if e in WINDOW_STEPS], events
     assert [e for e in events if e.endswith(KEEPALIVE)] == [f"disable {KEEPALIVE}", f"enable {KEEPALIVE}"], events
-    assert "keepalive disable failed" in log and "shrink skipped" in log, log
+    assert run["outcome"] == "failed" and "keepalive disable failed" in run["reason"], run
+
+
+def test_a_failed_backup_fails_the_job_and_names_the_error(tmp_path):
+    events, log, run = run_weekly(tmp_path, 1, dbbackup=1)
+    assert run["outcome"] == "failed", run
+    assert run["reason"] == "db-backup failed (exit 1): orch db-backup: database disk image is malformed", run
+    assert run["reason"] in log
+    assert not [e for e in events if e in SHRINK_STEPS], events
+
+
+def test_busy_at_the_cutoff_is_a_skip_that_names_it(tmp_path):
+    events, _, run = run_weekly(tmp_path, 0, drain=[], drain_rest=10)
+    assert run["outcome"] == "skipped" and "busy" in run["reason"], run
+    assert not [e for e in events if e in SHRINK_STEPS], events
+
+
+def test_a_compacted_run_is_shrunk(tmp_path):
+    events, _, run = run_weekly(tmp_path, 0)
+    assert run["outcome"] == "shrunk", run
+    assert [e for e in events if e in SHRINK_STEPS] == list(SHRINK_STEPS), events
+
+
+def test_a_failed_record_step_fails_the_job(tmp_path):
+    _, log, run = run_weekly(tmp_path, 1, record=1)
+    assert run["outcome"] == "shrunk", run
+    assert "record failed (exit 1)" in log, log

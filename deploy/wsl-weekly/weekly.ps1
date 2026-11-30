@@ -20,15 +20,24 @@ function W($user, $step) {
   L "[$step as $user] exit $($script:wrc)`n$($o.TrimEnd())"
   return $o
 }
-function Summary($text) {
-  $t = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text))
-  W 'factory' "summary $t" | Out-Null
-}
 function GB($b) { if ($b) { '{0:N1} GB' -f ([double]$b / 1GB) } else { '?' } }
 function VhdxFree { try { $h = [IO.File]::Open($vhdx, 'Open', 'Read', 'None'); $h.Close(); $true } catch { $false } }
 function Running { Plain (& wsl.exe -l --running 2>&1) }
 function UsedBytes { $u = (W 'root' 'usage').Trim(); if ($u -match '^\d+$') { [int64]$u } else { $null } }
+function Finish($outcome, $reason) {
+  $vAfter = (Get-Item $vhdx).Length
+  $uAfter = UsedBytes
+  L "vhdx after: $(GB $vAfter); WSL used after: $(GB $uAfter)"
+  $run = [ordered]@{ run_id = $runId; outcome = $outcome; reason = $reason; vhdx_before = $vBefore
+                     vhdx_after = $vAfter; used_before = $uBefore; used_after = $uAfter }
+  W 'factory' "record $([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($run | ConvertTo-Json -Compress))))" | Out-Null
+  $recorded = $wrc -eq 0
+  if (-not $recorded) { L "record failed (exit $wrc): maint-weekly-last.txt and the needs-attention flag may be stale" }
+  L "=== done: ${outcome}: $reason; vhdx $(GB $vBefore) -> $(GB $vAfter); WSL used $(GB $uBefore) -> $(GB $uAfter)"
+  exit $(if ($outcome -eq 'failed' -or -not $recorded) { 1 } else { 0 })
+}
 
+$runId = Get-Date -Format 'yyyyMMddTHHmm'
 L "=== start $(if ($DryRun) {'(DRY RUN)'}) user=$env:USERNAME tz=$((Get-TimeZone).Id)"
 $vBefore = (Get-Item $vhdx).Length
 $uBefore = UsedBytes
@@ -40,16 +49,13 @@ $uClean = UsedBytes
 L "WSL used after cleanup: $(GB $uClean)"
 
 # (b) drain check
-$result = ''
 if ($DryRun) {
   W 'factory' 'drain' | Out-Null
   $result = "drain=$(if ($wrc -eq 0) {'IDLE'} else {'BUSY'})"
   L "DRY RUN: no shutdown/compact. $result"
-  Summary "$(Get-Date -Format 'yyyy-MM-dd HH:mm') DRY-RUN cleanup report only; $result; vhdx $(GB $vBefore)"
-  L '=== done (dry run)'
-  exit 0
+  Finish 'skipped' "dry run: cleanup report only; $result"
 }
-$idle = $false; $compacted = $false; $err = ''; $svc = ''
+$idle = $false; $compacted = $false; $err = ''; $svc = ''; $skip = ''
 # (c) wait for idle, shutdown + compact; always bring things back up
 try {
   try {
@@ -59,19 +65,22 @@ try {
     if ("$state" -ne 'Disabled') { throw "task state is $state" }
   } catch { throw "keepalive disable failed: $_" }
   $deadline = (Get-Date).Date.AddHours(7)
-  if ((Get-Date) -ge $deadline) { L 'started after 7:00 AM (late run); cleanup only' }
+  if ((Get-Date) -ge $deadline) { $skip = 'started after 7:00 AM'; L "$skip (late run); cleanup only" }
   while ((Get-Date) -lt $deadline) {
     W 'factory' 'drain' | Out-Null
     if ($wrc -eq 0) {
-      W 'factory' 'dbbackup' | Out-Null
-      if ($wrc -ne 0) { L 'orch db-backup failed; skipping shrink'; break }
+      $o = W 'factory' 'dbbackup'
+      if ($wrc -ne 0) {
+        $err = "db-backup failed (exit $wrc): $("$(("$o" -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 1)".Trim())"
+        L "$err; skipping shrink"; break
+      }
       W 'factory' 'stop-services' | Out-Null
       W 'factory' 'drain' | Out-Null
       if ($wrc -eq 0) { $idle = $true; break }
       L 'work appeared while stopping services; restarting them and waiting'
       W 'factory' 'start-services' | Out-Null
     }
-    if ((Get-Date).AddMinutes(15) -gt $deadline) { L 'still busy at the 7:00 AM cutoff; skipping shrink'; break }
+    if ((Get-Date).AddMinutes(15) -ge $deadline) { $skip = 'busy at the 7:00 AM cutoff'; L "still $skip; skipping shrink"; break }
     Start-Sleep -Seconds 900
   }
   if ($idle) {
@@ -115,14 +124,6 @@ finally {
     try { Enable-ScheduledTask -TaskName $task -EA Stop | Out-Null; L "keepalive task: $((Get-ScheduledTask -TaskName $task).State)" } catch { L "keepalive enable failed: $_" }
   }
 }
-if (-not $idle) {
-  $result = "cleanup only (shrink skipped: busy or backup failed); WSL used $(GB $uBefore) -> $(GB $uClean); vhdx $(GB $vBefore)$(if ($err) {"; $err"})"
-  Summary "$(Get-Date -Format 'yyyy-MM-dd HH:mm') $result"
-  L "=== done: $result"; exit 0
-}
-$vAfter = (Get-Item $vhdx).Length
-$uAfter = UsedBytes
-L "vhdx after: $(GB $vAfter); WSL used after: $(GB $uAfter)"
-$result = "$(if ($compacted) {'compacted'} else {'NOT compacted'}) vhdx $(GB $vBefore) -> $(GB $vAfter); WSL used $(GB $uBefore) -> $(GB $uAfter); $svc$(if ($err) {"; $err"})"
-Summary "$(Get-Date -Format 'yyyy-MM-dd HH:mm') $result"
-L "=== done: $result"
+$shrunk = $idle -and $compacted -and $svc -eq 'services up' -and -not $err
+$reason = (@($(if ($idle) { if ($compacted) {'compacted'} else {'NOT compacted'} }), $svc, $err, $skip) | Where-Object { $_ }) -join '; '
+Finish $(if ($shrunk) {'shrunk'} elseif ($idle -or $err) {'failed'} else {'skipped'}) $reason

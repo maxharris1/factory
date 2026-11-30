@@ -10,7 +10,7 @@
 #   stop-services    (factory) self-heal, poller, waiters, webhook stop (deploy scripts)
 #   start-services   (factory) same, start
 #   pidns            (factory) update ~/.config/factory/host-pidns if the namespace changed
-#   summary <b64>    (factory) write (base64 text) maint-weekly-last.txt
+#   record <b64>     (factory) orch maint-weekly record --db <dispatcher db> < (base64 run JSON)
 set -u
 unset COLUMNS LINES
 export PATH=/home/factory/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -147,9 +147,9 @@ pidns)
   if [ "$cur" = "$rec" ]; then echo "host-pidns unchanged ($cur)"
   else cp -p "$f" "$f.stale-$(date +%Y%m%d-%H%M)" 2>/dev/null; printf '%s\n' "$cur" > "$f"; echo "host-pidns updated: $rec -> $cur (old kept as .stale copy)"; fi ;;
 
-summary)
+record)
   need_user factory
-  printf '%s\n' "$(printf '%s' "${1:-}" | base64 -d)" > "$STATE/maint-weekly-last.txt" && echo "wrote $STATE/maint-weekly-last.txt" ;;
+  cd $FH/factory && printf '%s' "${1:-}" | base64 -d | orch maint-weekly record --db "$DB" ;;
 
 *) echo "unknown step: $step"; exit 2 ;;
 esac
