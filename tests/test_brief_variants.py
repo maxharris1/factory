@@ -472,12 +472,14 @@ def test_a_revise_fix_with_a_qa_fail_quotes_the_findings_and_names_the_failed_sc
     ) in task
 
 
-def test_the_remote_checkout_clones_into_a_subfolder_of_the_run_folder():
+def test_the_remote_brief_works_in_the_orch_made_checkout():
     brief = _render(*BUILD, remote=True)
-    assert "empty at the start" not in brief
+    assert "`$ORCH_JOB_WORKTREE`" in brief
+    assert "`$ORCH_JOB_BRIEF`" in brief
     assert ".orch-worker" in brief
-    assert "repo clone owner/repo repo" in brief
-    assert "`cd repo`" in brief
+    assert "never clone" in brief
+    assert "repo clone" not in brief
+    assert "cd repo" not in brief
 
 
 def test_only_a_box_brief_sends_scratch_to_the_job_tmpdir():

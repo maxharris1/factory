@@ -426,11 +426,11 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         )
     else:
         lines.append(
-            f"- working directory: this job's own directory on device {remote_device} "
-            "(`$ORCH_JOB_WORKDIR`). It is not empty: the run's `.orch-worker*.pid` record is "
-            f"there, so clone into a subfolder with `{GH} repo clone {request.repo} repo`, "
-            "then `cd repo` and check out the branch the task names. "
-            "This brief is on your stdin only."
+            f"- working directory: this job's checkout on device {remote_device} "
+            "(`$ORCH_JOB_WORKTREE`), made by `orch job run` at the job's head: on the job's "
+            "branch when that branch's tip is the head, else detached. Its `.orch-worker*` "
+            "records are git-excluded. Check out the branch the task names there; never clone. "
+            "This brief is also at `$ORCH_JOB_BRIEF`."
         )
     return "\n".join(lines)
 

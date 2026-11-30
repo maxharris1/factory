@@ -42,6 +42,7 @@ from tests.test_remote_start import (
     wait_file,
     wait_gone,
 )
+from tests.test_remote_checkout import Device
 from tests.test_waiter import FakeContext, enqueue, slots
 from tests.test_waiter_remote import ORCH, remote_machines
 
@@ -113,7 +114,8 @@ def heartbeat(db: Path, job_id: str) -> float:
 def test_a_remote_job_survives_a_forced_ssh_kill_and_completes(tmp_path: Path) -> None:
     """Done-when: SSH clients killed and the device offline mid-run; one harness, done."""
     machines = remote_machines(tmp_path, box_enabled=False)
-    ssh = Ssh(tmp_path)
+    device = Device(tmp_path)
+    ssh = device.ssh
     alias = "fakepc-claude-bot"
     count = tmp_path / "count"
     db = Poller(tmp_path / "schema").path  # the dispatcher's tables, for job_events
@@ -132,9 +134,9 @@ def test_a_remote_job_survives_a_forced_ssh_kill_and_completes(tmp_path: Path) -
         orch=(sys.executable, str(ORCH)),
         spawn=subprocess.Popen,
         log=log.append,
-        environ={"HOME": str(tmp_path), **ssh.env()},
+        environ={"HOME": str(tmp_path), **device.env(), "ORCH_GIT_URL_TEMPLATE": device.template},
     )
-    job_id = enqueue(queue, "a")
+    job_id = enqueue(queue, "a", head=device.main)
     serve_job(db, job_id, "123456")
     assert waiter.step() == job_id
     first = started_harness(count)
