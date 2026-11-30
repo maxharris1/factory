@@ -1736,6 +1736,8 @@ class AskReads:
         self.lock = threading.Lock()
         self.cache: dict[tuple[str, str], tuple[float, Ask]] = {}
         self.reads: dict[str, list[float]] = {}
+        self.fills: dict[tuple[str, str], tuple[int, int]] = {}
+        self.started = 0
 
     def read(self, session_id: str, repo: str, comment_id: str,
              fetch: Callable[[], Ask]) -> Ask:
@@ -1752,13 +1754,23 @@ class AskReads:
                 raise ApiError(429, "rate-limited",
                                retry_after=math.ceil(times[0] + ASK_READ_WINDOW - now))
             times.append(now)
-        ask = fetch()
-        with self.lock:
-            self.cache = {k: entry for k, entry in self.cache.items()
-                          if now - entry[0] < ASK_CACHE_SECONDS}
-            while len(self.cache) >= MAX_ASK_CACHE:
-                self.cache.pop(next(iter(self.cache)))
-            self.cache[key] = (now, ask)
+            self.started += 1
+            fill = self.started
+            self.fills[key] = (self.fills.get(key, (0, 0))[0] + 1, fill)
+        ask = None
+        try:
+            ask = fetch()
+        finally:
+            with self.lock:
+                running, newest = self.fills.pop(key)
+                if running > 1:
+                    self.fills[key] = (running - 1, newest)
+                if ask is not None and fill == newest:
+                    self.cache = {k: entry for k, entry in self.cache.items()
+                                  if now - entry[0] < ASK_CACHE_SECONDS}
+                    while len(self.cache) >= MAX_ASK_CACHE:
+                        self.cache.pop(next(iter(self.cache)))
+                    self.cache[key] = (now, ask)
         return ask
 
 

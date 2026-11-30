@@ -324,6 +324,8 @@ class FakeGitHub(ThreadingHTTPServer):
         self.calls: list[str] = []
         self.fail: int | None = None
         self.lock = threading.Lock()
+        self.comment_hold: threading.Event | None = None
+        self.comment_held = threading.Event()
 
     @property
     def base(self) -> str:
@@ -376,7 +378,13 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             return
         found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/comments/(\d+)", self.path)
         if found and self._token() in IDENTITIES and (found[1], found[2]) in fake.comments:
-            self._reply(200, fake.comments[(found[1], found[2])])
+            with fake.lock:
+                payload = fake.comments[(found[1], found[2])]
+                hold, fake.comment_hold = fake.comment_hold, None
+            if hold is not None:
+                fake.comment_held.set()
+                assert hold.wait(5)
+            self._reply(200, payload)
             return
         self._reply(404, {"message": "Not Found"})
 
@@ -1627,6 +1635,27 @@ def test_a_failed_read_is_not_cached(
     assert ask(ask_client)[0] == 502
     fake_github.fail = None
     assert ask(ask_client)[1]["text"] == "Which colour?"
+    assert len(comment_reads(fake_github)) == 2
+
+
+def test_an_older_overlapping_read_does_not_replace_a_newer_cached_comment(
+    ask_client: Client, fake_github, ask_clock: list[float]
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("old")
+    release = threading.Event()
+    fake_github.comment_hold = release
+    first: list[tuple[int, dict]] = []
+    slow = threading.Thread(target=lambda: first.append(ask(ask_client)))
+    slow.start()
+    try:
+        assert fake_github.comment_held.wait(5)
+        fake_github.comments[(REPO, ASK_ID)] = github_comment("edited")
+        assert ask(ask_client)[1]["text"] == "edited"
+    finally:
+        release.set()
+        slow.join(5)
+    assert first[0][1]["text"] == "old"
+    assert ask(ask_client)[1]["text"] == "edited"
     assert len(comment_reads(fake_github)) == 2
 
 
