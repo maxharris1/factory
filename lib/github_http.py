@@ -13,6 +13,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,26 +121,67 @@ def _error_message(response: Response) -> str | None:
     return message
 
 
+class _Unrenderable(Exception):
+    pass
+
+
+class _Object(tuple):
+    pass
+
+
+def _reject(constant: str) -> object:
+    raise _Unrenderable
+
+
+def _named(key: str, name: str) -> bool:
+    if key.isascii():
+        return key.lower() == name
+    if key.casefold() == name:
+        raise _Unrenderable
+    return False
+
+
+def _text(value: object, current: str) -> str:
+    if value is None:
+        return current
+    if not isinstance(value, str):
+        raise _Unrenderable
+    return value
+
+
 def _json_message(body: str, status: int) -> str | None:
+    """Port of gh's parseErrorResponse. _Unrenderable marks where Go's json.Unmarshal fails."""
     try:
-        data = json.loads(body)
-    except ValueError:
+        data = json.loads(body, object_pairs_hook=_Object, parse_constant=_reject)
+    except (ValueError, RecursionError):
+        raise _Unrenderable from None
+    if data is None:
         return None
-    if not isinstance(data, dict):
-        return None
-    fields = {key.lower(): value for key, value in data.items()}
-    message = fields.get("message") or ""
-    errors = fields.get("errors")
-    if not isinstance(message, str):
-        return None
+    if not isinstance(data, _Object):
+        raise _Unrenderable
+    message, errors = "", None
+    for key, value in data:
+        if _named(key, "message"):
+            message = _text(value, message)
+        elif _named(key, "errors"):
+            errors = value
     if isinstance(errors, str) and errors:
         return f"{errors} ({message})" if message else errors
     if message:
         return f"{message} (HTTP {status})"
     if not isinstance(errors, list):
         return None
-    parts = [e if isinstance(e, str) else str(e.get("message") or "") for e in errors if isinstance(e, str | dict)]
-    return "\n".join(parts) or None
+    parts: list[str] = []
+    last = ""
+    for item in errors:
+        if isinstance(item, _Object):
+            for key, value in item:
+                if _named(key, "message"):
+                    last = _text(value, last)
+            parts.append(last)
+        elif isinstance(item, str):
+            parts.append(item)
+    return "\n".join(parts)
 
 
 def _canonical(name: str) -> str:
@@ -147,8 +189,9 @@ def _canonical(name: str) -> str:
 
 
 def _read(raw: http.client.HTTPResponse) -> Response:
+    has_body = raw.length != 0
     data = raw.read()
-    gzipped = (raw.getheader("Content-Encoding") or "").strip().lower() == "gzip"
+    gzipped = has_body and (raw.getheader("Content-Encoding") or "").strip().lower() == "gzip"
     if gzipped:
         data = gzip.decompress(data)
     dropped = _DECODED if gzipped else _HOP_BY_HOP
@@ -160,20 +203,39 @@ def _read(raw: http.client.HTTPResponse) -> Response:
     return Response(raw.status, raw.reason, headers, data.decode("utf-8", errors="replace"))
 
 
-def _unreachable(path: str, error: BaseException) -> GhResult:
-    if isinstance(error, socket.gaierror):
-        return GhResult(1, "", _UNRESOLVED, replayed=False)
-    reason = error.strerror.lower() if isinstance(error, OSError) and error.strerror else str(error)
-    return GhResult(1, "", f'Get "https://{HOST}/{path}": {reason or type(error).__name__}\n', replayed=False)
+def _shutdown(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
-def _expire(connection: http.client.HTTPConnection, fired: threading.Event) -> None:
-    fired.set()
-    if connection.sock is not None:
-        try:
-            connection.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+class _Deadline:
+    def __init__(self, seconds: float) -> None:
+        self._at = time.monotonic() + seconds
+        self._lock = threading.Lock()
+        self._expired = False
+        self._sock: socket.socket | None = None
+
+    def remaining(self) -> float:
+        left = self._at - time.monotonic()
+        if self._expired or left <= 0:
+            raise TimeoutError
+        return left
+
+    def watch(self, sock: socket.socket | None) -> None:
+        with self._lock:
+            if self._expired:
+                if sock is not None:
+                    _shutdown(sock)
+                raise TimeoutError
+            self._sock = sock
+
+    def expire(self) -> None:
+        with self._lock:
+            self._expired = True
+            if self._sock is not None:
+                _shutdown(self._sock)
 
 
 def _request_headers(read: ApiRead, token: str) -> list[tuple[str, str]]:
@@ -205,16 +267,20 @@ class Tokens:
         self._now = now
         self._login: str | None = None
 
-    def token(self, account: str | None) -> str | None:
+    def token(self, account: str | None, deadline: _Deadline) -> str | None:
         if account is not None and self._app_dir is not None:
             app = select_token(self._app_dir, account, self._now())
             if app is not None:
                 return app
         if self._login is None:
             argv = [*self._gh, "auth", "token", "--hostname", "github.com"]
+            timeout = min(LOGIN_SECONDS, deadline.remaining())
             try:
-                done = self._run(argv, capture_output=True, text=True, timeout=LOGIN_SECONDS, check=False)
-            except (OSError, subprocess.TimeoutExpired):
+                done = self._run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            except subprocess.TimeoutExpired:
+                deadline.remaining()
+                return None
+            except OSError:
                 return None
             if done.returncode == 0 and done.stdout.strip():
                 self._login = done.stdout.strip()
@@ -246,37 +312,53 @@ class GitHubHttp:
         self._pool_size = pool_size
         self._idle: list[http.client.HTTPConnection] = []
         self._cache: dict[tuple[object, ...], tuple[float, Response]] = {}
+        self._horizon = 0.0
         self._lock = threading.Lock()
 
     def run(self, args: Sequence[str], account: str | None, timeout: float) -> GhResult | None:
         read = parse_api_read(args)
         if read is None or not self._enabled:
             return None
-        token = self._tokens.token(account)
-        if token is None:
-            return None
-        key = (account, read.path, read.headers)
-        if read.cache_ttl is not None and (hit := self._cached(key)) is not None:
-            return replace(render(hit, read.include), replayed=True)
-        deadline = time.monotonic() + timeout
+        deadline = _Deadline(timeout)
+        done: Future[GhResult | None] = Future()
+        threading.Thread(target=self._settle, args=(done, read, account, deadline), daemon=True).start()
         try:
+            return done.result(timeout)
+        except TimeoutError:
+            deadline.expire()
+            raise subprocess.TimeoutExpired(cmd=["gh", "api", read.path], timeout=timeout) from None
+
+    def _settle(self, done: Future[GhResult | None], read: ApiRead, account: str | None, deadline: _Deadline) -> None:
+        try:
+            done.set_result(self._serve(read, account, deadline))
+        except Exception as error:
+            done.set_exception(error)
+
+    def _serve(self, read: ApiRead, account: str | None, deadline: _Deadline) -> GhResult | None:
+        try:
+            token = self._tokens.token(account, deadline)
+            if token is None:
+                return None
+            key = (account, read.path, read.headers)
+            if read.cache_ttl is not None and (hit := self._cached(key, read.cache_ttl)) is not None:
+                return replace(render(hit, read.include), replayed=True)
             response = self._exchange(read, token, deadline)
             if response.status == 401:
                 self._tokens.forget_login()
-                fresh = self._tokens.token(account)
+                fresh = self._tokens.token(account, deadline)
                 if fresh is not None and fresh != token:
                     response = self._exchange(read, fresh, deadline)
+            if 300 <= response.status < 400 and response.status != 304:
+                return None
+            if read.cache_ttl is not None and response.status < 500 and response.status != 403:
+                self._store(key, response)
+            return render(response, read.include)
         except TimeoutError:
-            raise subprocess.TimeoutExpired(cmd=["gh", "api", read.path], timeout=timeout) from None
-        except ssl.SSLCertVerificationError:
+            raise
+        except socket.gaierror:
+            return GhResult(1, "", _UNRESOLVED, replayed=False)
+        except (_Unrenderable, *_FAILURES):
             return None
-        except _FAILURES as error:
-            return _unreachable(read.path, error)
-        if 300 <= response.status < 400 and response.status != 304:
-            return None
-        if read.cache_ttl is not None and response.status < 500 and response.status != 403:
-            self._store(key, response, read.cache_ttl)
-        return render(response, read.include)
 
     def close(self) -> None:
         with self._lock:
@@ -284,18 +366,19 @@ class GitHubHttp:
         for connection in idle:
             connection.close()
 
-    def _cached(self, key: tuple[object, ...]) -> Response | None:
+    def _cached(self, key: tuple[object, ...], ttl: float) -> Response | None:
         with self._lock:
+            self._horizon = max(self._horizon, ttl)
             entry = self._cache.get(key)
-        return entry[1] if entry is not None and entry[0] > self._clock() else None
+        return entry[1] if entry is not None and self._clock() - entry[0] < ttl else None
 
-    def _store(self, key: tuple[object, ...], response: Response, ttl: float) -> None:
+    def _store(self, key: tuple[object, ...], response: Response) -> None:
         now = self._clock()
         with self._lock:
-            self._cache = {k: entry for k, entry in self._cache.items() if entry[0] > now}
-            self._cache[key] = (now + ttl, response)
+            self._cache = {k: entry for k, entry in self._cache.items() if now - entry[0] < self._horizon}
+            self._cache[key] = (now, response)
 
-    def _exchange(self, read: ApiRead, token: str, deadline: float) -> Response:
+    def _exchange(self, read: ApiRead, token: str, deadline: _Deadline) -> Response:
         with self._lock:
             reused = self._idle.pop() if self._idle else None
         if reused is not None:
@@ -303,40 +386,36 @@ class GitHubHttp:
                 return self._attempt(reused, read, token, deadline, retryable=True)
             except _Stale:
                 pass
-        connection = self._connect(max(deadline - time.monotonic(), 0.001))
+        connection = self._connect(deadline.remaining())
         return self._attempt(connection, read, token, deadline, retryable=False)
 
     def _attempt(
-        self, connection: http.client.HTTPConnection, read: ApiRead, token: str, deadline: float, retryable: bool
+        self, connection: http.client.HTTPConnection, read: ApiRead, token: str, deadline: _Deadline, retryable: bool
     ) -> Response:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            connection.close()
-            raise TimeoutError
-        connection.timeout = remaining
-        if connection.sock is not None:
-            connection.sock.settimeout(remaining)
-        fired = threading.Event()
-        timer = threading.Timer(remaining, _expire, (connection, fired))
-        timer.start()
         raw = None
         try:
+            if connection.sock is None:
+                connection.timeout = deadline.remaining()
+                connection.connect()
+            sock = connection.sock
+            deadline.watch(sock)
+            sock.settimeout(deadline.remaining())
             connection.putrequest("GET", f"/{read.path}", skip_accept_encoding=True)
             for name, value in _request_headers(read, token):
                 connection.putheader(name, value)
             connection.endheaders()
             raw = connection.getresponse()
             response = _read(raw)
+            deadline.remaining()
+            deadline.watch(None)
         except BaseException as error:
             connection.close()
-            if fired.is_set():
-                raise TimeoutError from None
+            if raw is not None:
+                raw.close()
             if retryable and raw is None and isinstance(error, _STALE):
                 raise _Stale from None
             raise
-        finally:
-            timer.cancel()
-        if raw.will_close or fired.is_set():
+        if raw.will_close:
             connection.close()
         else:
             self._checkin(connection)

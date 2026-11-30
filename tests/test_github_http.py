@@ -34,6 +34,7 @@ class Reply:
     headers: tuple[tuple[str, str], ...] = (("Content-Type", JSON),)
     close: bool = False
     trickle: bool = False
+    drip: bool = False
 
 
 @dataclass
@@ -73,15 +74,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response_only(reply.status)
         for name, value in reply.headers:
             self.send_header(name, value)
-        if reply.status != 304:
+        if reply.drip:
+            self.send_header("Connection", "close")
+        elif reply.status != 304:
             self.send_header("Content-Length", str(len(body) * (50 if reply.trickle else 1)))
         self.end_headers()
+        pieces = [body[i : i + 1] for i in range(len(body))] if reply.drip else [body] * (50 if reply.trickle else 1)
+        pause = 0.05 if reply.trickle else 0.02 if reply.drip else 0
         try:
-            for _ in range(50 if reply.trickle else 1):
-                self.wfile.write(body)
+            for piece in pieces:
+                self.wfile.write(piece)
                 self.wfile.flush()
-                if reply.trickle:
-                    time.sleep(0.05)
+                time.sleep(pause)
         except OSError:
             self.close_connection = True
         if reply.close:
@@ -101,9 +105,13 @@ class FakeGh:
     tokens: list[str] = field(default_factory=lambda: ["login-1"])
     returncode: int = 0
     calls: int = 0
+    delay: float = 0.0
+    timeouts: list[float] = field(default_factory=list)
 
-    def __call__(self, argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+    def __call__(self, argv: list[str], *, timeout: float, **_: object) -> subprocess.CompletedProcess[str]:
         assert argv[-4:] == ["auth", "token", "--hostname", "github.com"]
+        self.timeouts.append(timeout)
+        time.sleep(self.delay)
         token = self.tokens[min(self.calls, len(self.tokens) - 1)]
         self.calls += 1
         return subprocess.CompletedProcess(argv, self.returncode, f"{token}\n", "")
@@ -140,6 +148,10 @@ def client(
 ) -> GitHubHttp:
     tokens = Tokens(("gh",), directory, run=gh or FakeGh(), now=lambda: NOW)
     return GitHubHttp(tokens, environ or {}, connect=connect or local(port), clock=clock)
+
+
+def unresolvable(timeout: float) -> http.client.HTTPConnection:
+    raise socket.gaierror(8, "nodename nor servname provided, or not known")
 
 
 def closed_port() -> int:
@@ -187,6 +199,48 @@ def test_a_server_that_trickles_past_the_deadline_raises_timeout_expired(server:
     assert raised.value.timeout == 0.3
 
 
+def test_a_close_delimited_body_dripping_past_the_deadline_raises_timeout_expired(server: Server) -> None:
+    server.script("/repos/o/r", Reply(body="x" * 12, drip=True))
+    http_client = client(server.port)
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        http_client.run(["api", "repos/o/r"], None, 0.08)
+
+    assert time.monotonic() - started < 0.2
+    assert (raised.value.cmd, raised.value.timeout) == (["gh", "api", "repos/o/r"], 0.08)
+
+
+def test_a_slow_login_lookup_spends_the_callers_deadline(server: Server) -> None:
+    gh = FakeGh(delay=0.2)
+    http_client = client(server.port, gh)
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        http_client.run(["api", "repos/o/r"], None, 0.05)
+
+    assert time.monotonic() - started < 0.15
+    assert gh.timeouts and gh.timeouts[0] <= 0.05
+    time.sleep(0.3)
+    assert server.requests == []
+
+
+def test_a_slow_name_lookup_spends_the_callers_deadline(server: Server) -> None:
+    def slow(timeout: float) -> http.client.HTTPConnection:
+        time.sleep(0.2)
+        return local(server.port)(timeout)
+
+    http_client = client(server.port, connect=slow)
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        http_client.run(["api", "repos/o/r"], None, 0.05)
+
+    assert time.monotonic() - started < 0.15
+    time.sleep(0.3)
+    assert server.requests == []
+
+
 def test_if_none_match_goes_out_verbatim_and_a_304_prints_like_gh_include(server: Server) -> None:
     server.script(
         "/repos/o/r",
@@ -204,6 +258,26 @@ def test_if_none_match_goes_out_verbatim_and_a_304_prints_like_gh_include(server
     )
     status, headers, body = _included_response(result.stdout)
     assert (status, headers["etag"], body) == (304, 'W/"abc"', "")
+
+
+def test_a_304_keeps_its_content_encoding_because_it_has_no_body(server: Server) -> None:
+    server.script("/repos/o/r", Reply(304, "", (("ETag", 'W/"abc"'), ("Content-Encoding", "gzip"))))
+
+    result = client(server.port).run(["api", "--include", "-H", 'If-None-Match: W/"abc"', "repos/o/r"], None, 5)
+
+    assert result.stdout == 'HTTP/1.1 304 Not Modified\nContent-Encoding: gzip\r\nEtag: W/"abc"\r\n\r\n'
+    assert (result.returncode, result.stderr) == (1, "gh: HTTP 304\n")
+
+
+def test_an_empty_gzip_body_keeps_its_encoding_headers(server: Server) -> None:
+    server.script("/repos/o/r", Reply(body=b"", headers=(("Content-Type", JSON), ("Content-Encoding", "gzip"))))
+
+    result = client(server.port).run(["api", "-i", "repos/o/r"], None, 5)
+
+    assert result.returncode == 0
+    assert result.stdout == (
+        f"HTTP/1.1 200 OK\nContent-Encoding: gzip\r\nContent-Length: 0\r\nContent-Type: {JSON}\r\n\r\n"
+    )
 
 
 def test_gzip_body_is_decoded_and_its_encoding_headers_dropped(server: Server) -> None:
@@ -241,6 +315,32 @@ def test_cache_replays_until_expiry_and_keys_on_if_none_match(server: Server) ->
     assert other_etag.replayed is False
     assert expired.replayed is False and expired.stdout == first.stdout
     assert server.paths() == ["/repos/o/r"] * 3 + ["/forbidden"] * 2 + ["/broken"] * 2
+
+
+def test_a_shorter_cache_ttl_refetches_an_entry_stored_under_a_longer_one(server: Server) -> None:
+    now = [100.0]
+    server.script("/repos/o/r", Reply(body='{"v":1}'), Reply(body='{"v":2}'))
+    http_client = client(server.port, clock=lambda: now[0])
+
+    http_client.run(["api", "--cache", "1h", "repos/o/r"], None, 5)
+    now[0] += 2
+    shorter = http_client.run(["api", "--cache", "1s", "repos/o/r"], None, 5)
+
+    assert (shorter.replayed, shorter.stdout) == (False, '{"v":2}')
+    assert server.paths() == ["/repos/o/r"] * 2
+
+
+def test_a_longer_cache_ttl_replays_an_entry_stored_under_a_shorter_one(server: Server) -> None:
+    now = [100.0]
+    server.script("/repos/o/r", Reply(body='{"v":1}'), Reply(body='{"v":2}'))
+    http_client = client(server.port, clock=lambda: now[0])
+
+    http_client.run(["api", "--cache", "1s", "repos/o/r"], None, 5)
+    now[0] += 2
+    longer = http_client.run(["api", "--cache", "1h", "repos/o/r"], None, 5)
+
+    assert (longer.replayed, longer.stdout) == (True, '{"v":1}')
+    assert server.paths() == ["/repos/o/r"]
 
 
 def test_app_account_uses_its_app_token_and_others_use_the_login(server: Server, tmp_path: Path) -> None:
@@ -284,12 +384,13 @@ def test_the_token_never_reaches_output(server: Server, status: int) -> None:
 
 
 def test_the_token_never_reaches_failure_output(server: Server) -> None:
-    refused = client(0, FakeGh([SENTINEL]), connect=local(closed_port())).run(["api", "repos/o/r"], None, 5)
+    unresolved = client(0, FakeGh([SENTINEL]), connect=unresolvable).run(["api", "repos/o/r"], None, 5)
     server.script("/slow", Reply(body="x", trickle=True))
     with pytest.raises(subprocess.TimeoutExpired) as raised:
         client(server.port, FakeGh([SENTINEL])).run(["api", "slow"], None, 0.2)
 
-    assert SENTINEL not in refused.stdout + refused.stderr + repr(refused)
+    assert unresolved.stderr.startswith("error connecting")
+    assert SENTINEL not in unresolved.stdout + unresolved.stderr + repr(unresolved)
     assert SENTINEL not in str(raised.value) + repr(raised.value)
 
 
@@ -306,6 +407,9 @@ ERRORS = [
     (422, (), '{"message":"Validation Failed","errors":[{"resource":"Issue","message":"bad label"}]}',
      "gh: Validation Failed (HTTP 422)\n", False),
     (422, (), '{"errors":[{"message":"first"},"second"]}', "gh: first\nsecond\n", False),
+    (422, (), '{"errors":[{"message":"first"},{}]}', "gh: first\nfirst\n", False),
+    (422, (), '{"message":"m","errors":[{"message":2}]}', "gh: m (HTTP 422)\n", False),
+    (422, (), "null", "gh: HTTP 422\n", False),
     (422, (), '{"message":"Validation Failed","errors":"Head sha can\'t be blank"}',
      "gh: Head sha can't be blank (Validation Failed)\n", False),
     (429, (("Retry-After", "30"),), '{"message":"Too many requests"}',
@@ -313,7 +417,6 @@ ERRORS = [
     (500, (), '{"message":"Server Error"}', "gh: Server Error (HTTP 500)\n", False),
     (502, (("Content-Type", "text/html"),), "<html>Bad Gateway</html>", "gh: HTTP 502\n", False),
     (404, (("Content-Type", "text/plain"),), '{"message":"Not Found"}', "gh: HTTP 404\n", False),
-    (400, (), "not json", "gh: HTTP 400\n", False),
 ]
 
 
@@ -338,6 +441,16 @@ def test_http_errors_print_like_gh(
     assert http_client.run(["api", "repos/o/r"], None, 5).stdout == body
 
 
+@pytest.mark.parametrize(
+    "body", ["not json", "[1]", '"s"', '{"message":1}', '{"errors":[{"message":2}]}', "NaN", '{"message":NaN}']
+)
+def test_json_errors_gh_cannot_parse_are_left_to_gh(server: Server, body: str) -> None:
+    server.script("/repos/o/r", Reply(422, body))
+
+    assert client(server.port).run(["api", "--include", "repos/o/r"], None, 5) is None
+    assert server.paths() == ["/repos/o/r"]
+
+
 def test_success_exits_zero_with_the_body_only(server: Server) -> None:
     server.script("/repos/o/r", Reply(body='{"id":1}'))
 
@@ -346,17 +459,11 @@ def test_success_exits_zero_with_the_body_only(server: Server) -> None:
     assert (result.returncode, result.stdout, result.stderr, result.replayed) == (0, '{"id":1}', "", False)
 
 
-def test_connection_refused_prints_like_gh() -> None:
-    result = client(0, connect=local(closed_port())).run(["api", "repos/o/r"], None, 5)
-
-    assert (result.returncode, result.stdout) == (1, "")
-    assert result.stderr == 'Get "https://api.github.com/repos/o/r": connection refused\n'
+def test_connection_refused_is_left_to_gh() -> None:
+    assert client(0, connect=local(closed_port())).run(["api", "repos/o/r"], None, 5) is None
 
 
 def test_dns_failure_prints_like_gh() -> None:
-    def unresolvable(timeout: float) -> http.client.HTTPConnection:
-        raise socket.gaierror(8, "nodename nor servname provided, or not known")
-
     result = client(0, connect=unresolvable).run(["api", "repos/o/r"], None, 5)
 
     assert (result.returncode, result.stdout) == (1, "")
