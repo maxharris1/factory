@@ -3191,7 +3191,7 @@ def test_spec_mapping_rule_for_undeclared_accounts_matches_the_reader(tmp_path: 
     ]
     assert _plan_order(db_account_reader(queue, lambda: None), "unknown-a", "unknown-b") == ["unknown-a", "unknown-b"]
 
-    spec = (Path(__file__).resolve().parents[1] / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = (Path(__file__).resolve().parents[1] / "docs" / "architecture" / "qa.md").read_text(encoding="utf-8")
     mapping = next(line for line in spec.splitlines() if line.startswith(f"- `{ENVIRONMENTS_ENV}`"))
     assert "unread headroom" not in mapping
     assert "The worker skips an id `machines.yml` does not declare, other than `claude-default`." in mapping
