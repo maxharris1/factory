@@ -78,7 +78,6 @@ def read_overlay(path: Path) -> tuple[dict | None, list[Finding]]:
 
 
 def entry_keys(path: Path, section: str) -> dict[str, frozenset[str]]:
-    """The keys the overlay of `path` sets on each `section` entry, by the entry's id."""
     data, _ = read_overlay(path)
     keys: dict[str, frozenset[str]] = {}
     for entry in (data or {}).get(section) or ():

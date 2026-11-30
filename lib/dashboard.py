@@ -988,9 +988,6 @@ def collect_snapshot(
         c.device: c for c in report.components if c.component == component_health.DEVICE_PROBE
     }
     overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
-    # One slot count per device (#90): a running harness job with no
-    # placement runs on the orch host, so it counts in that host's held slots,
-    # and slots.box.running is every running job on the host, placed or not.
     devices, box_max = _machines(
         machine_items, host, db["held"], probes, overrides, now, unplaced=db["unplaced_running"]
     )
