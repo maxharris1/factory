@@ -87,8 +87,9 @@ listener restart (same or new PID) and no reboot resets the clock; while
 the tunnel loop holds, since the held record was written if that is
 earlier. A tunnel with none of these raises no item.
 A configured device probe down longer than DEVICE_UNREACHABLE_SECONDS is a
-"device-unreachable" item, timed the same way. While a device's probe is
-down, its waiters are down too, so they do not count as live.
+"device-unreachable" item, timed the same way. While a configured device
+probe that has checked is down, that device's waiters are down too, so they
+do not count as live.
 The item makes `orch health` exit 3 and is `needs_attention` in its JSON,
 which the hourly momentum check reads.
 
@@ -1401,9 +1402,9 @@ def build_report(
     is the `PORT on HOST` the tunnel loop gave up on, if any, and
     `tunnel_held_since` when it wrote that record; a tunnel down longer than
     `tunnel_alert_seconds` needs attention (None: never), as does a device
-    probe down longer than DEVICE_UNREACHABLE_SECONDS, and that device's
-    waiters are down; `uptime` is the reader's boot and monotonic clock at
-    `now` (`_age`)."""
+    probe down longer than DEVICE_UNREACHABLE_SECONDS; while a configured
+    probe that has checked is down, its device's waiters are down; `uptime`
+    is the reader's boot and monotonic clock at `now` (`_age`)."""
     checkout = checkout_version
     checkouts = tuple(devices)
     if rows is None and not tunnel_held:
@@ -1446,7 +1447,7 @@ def build_report(
                    if c.component == DEVICE_PROBE and c.state == DOWN and c.configured
                    and _down_since(c, None) is not None}
     components = [replace(c, state=DOWN, reason=f"device {unreachable[c.device].reason}")
-                  if c.component == WAITER and c.device in unreachable else c
+                  if c.component == WAITER and c.state != DOWN and c.device in unreachable else c
                   for c in components]
     components.sort(key=lambda c: (COMPONENTS.index(c.component), c.bot, c.device))
     jobs: dict[str, list[str]] = {}
