@@ -147,13 +147,7 @@ from lib.queue import (
 )
 from lib.remote import SshTransport
 from lib.role_router import RoutingError, load_routing_yml, routing_argv_for_detail
-from lib.state_backup import (
-    BackupError,
-    check_manifest,
-    db_facts,
-    merge_job_detail,
-    write_manifest,
-)
+from lib.state_backup import BackupError
 from lib.status import main as status_main
 from lib.update_check import (
     HeadDiff,
@@ -188,8 +182,6 @@ from lib.commands.common import (
     _db_path,
     _device_pool,
     _exit_on_term,
-    _held_locks,
-    _lock_path,
     _machines_config,
     _machines_path,
     _poll_lock,
@@ -212,7 +204,9 @@ from lib.commands.db import (
     _backup_db,
     _db_backup,
     _db_spill_detail,
+    _gc,
     _init_db,
+    _move_db,
     _restore_db,
 )
 from lib.commands.poll import (
@@ -2484,75 +2478,6 @@ def _linear_webhook(argv: list[str]) -> int:
         return 130
     finally:
         server.server_close()
-    return 0
-
-
-def _gc(argv: list[str]) -> int:
-    parser = _Parser(prog="orch gc", add_help=True)
-    parser.add_argument("--work-root", type=Path)
-    parser.add_argument("--older-than", type=float, default=worktrees.DEFAULT_GC_HOURS)
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
-    if not args.older_than >= 0:
-        print("orch gc: --older-than must be 0 or more hours", file=sys.stderr)
-        return 2
-    root = worktrees.work_root(args.work_root)
-    problems = worktrees.gc(
-        root,
-        older_than_hours=args.older_than,
-        log=lambda message: print(message, flush=True),
-        dry_run=args.dry_run,
-    )
-    return 1 if problems else 0
-
-
-def _move_db(argv: list[str]) -> int:
-    parser = _Parser(prog="orch move-db", add_help=True)
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    drained = commands.add_parser("drained")
-    drained.add_argument("--db", type=Path, required=True)
-    manifest = commands.add_parser("manifest")
-    manifest.add_argument("--db", type=Path, required=True)
-    manifest.add_argument("--out", type=Path, required=True)
-    manifest.add_argument("--source-host", required=True)
-    manifest.add_argument("--to", required=True)
-    manifest.add_argument("--retired", required=True)
-    check = commands.add_parser("check")
-    check.add_argument("--db", type=Path, required=True)
-    check.add_argument("--manifest", type=Path, required=True)
-    unlocked = commands.add_parser("unlocked")
-    unlocked.add_argument("--db", type=Path, required=True)
-    merge = commands.add_parser("merge-detail")
-    merge.add_argument("--from", dest="source", type=Path, required=True)
-    merge.add_argument("--to", dest="target", type=Path, required=True)
-    args = parser.parse_args(argv)
-    if args.command == "unlocked":
-        held = _held_locks(args.db)
-        for path in held:
-            role = "poller" if path == _lock_path(args.db) else "waiter"
-            print(f"orch move-db unlocked: a {role} still holds {path}", file=sys.stderr)
-        return 1 if held else 0
-    try:
-        if args.command == "drained":
-            facts = db_facts(args.db)
-            print(f"running jobs {facts.running_jobs}, held device slots {facts.held_slots}")
-            return 0 if facts.running_jobs == 0 and facts.held_slots == 0 else 1
-        if args.command == "merge-detail":
-            merge_job_detail(args.source, args.target)
-            return 0
-        if args.command == "check":
-            facts = check_manifest(args.db, args.manifest)
-            print(f"{args.db} matches {args.manifest}; integrity ok; row counts:")
-            for name, count in facts.tables.items():
-                print(f"  {name} {count}")
-            return 0
-        write_manifest(
-            args.db, args.out, source_host=args.source_host, to=args.to, retired=args.retired
-        )
-    except (BackupError, OSError) as exc:
-        print(f"orch move-db {args.command}: {exc}", file=sys.stderr)
-        return 2 if args.command == "drained" else 1
-    print(f"wrote {args.out}")
     return 0
 
 
