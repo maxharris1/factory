@@ -34,6 +34,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.eval_log import EvalLog
 from lib.dispatch.followups import Followups
+from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
 from lib.dispatch.qa import QaCoordinator
@@ -73,7 +74,6 @@ from lib.handoff import HandoffError, parse_comment
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
 from lib.queue import QueueError, SQLiteJobQueue
-from lib.update_check import MovedHead
 
 
 class DispatcherBase:
@@ -138,11 +138,9 @@ class DispatcherBase:
         self.update_classifier = update_classifier
         self.rebase_classifier = rebase_classifier
         self.hold_carry = hold_carry
-        self._hold_carries: dict[tuple[str, str, str, str, tuple[str, ...]], bool] = {}
         self.moved_head = moved_head
         self.stack_bounds = stack_bounds
         self.retarget_delta = retarget_delta
-        self._moved_heads: dict[tuple[str, str, str, str], MovedHead | None] = {}
         self.approvals = approvals if approvals is not None else Approvals()
         self.refused_harnesses = frozenset(refused_harnesses)
         self.ci_logs = ci_logs
@@ -178,6 +176,16 @@ class DispatcherBase:
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
         self.qa = QaCoordinator(queue=queue, connect=self._connect, qa_diff=qa_diff, port=self)
+        self.holds = HoldCoordinator(
+            queue=queue,
+            connect=self._connect,
+            approvals=self.approvals,
+            trusted_logins=self.trusted_logins,
+            hold_carry=hold_carry,
+            moved_head=moved_head,
+            log=log,
+            port=self,
+        )
         self.inbox = InboxCoordinator(queue=queue, connect=self._connect, port=self)
         self.eval_log = EvalLog(state_path=state_path, connect=self._connect, port=self)
         self.followups = Followups(queue=queue, connect=self._connect, port=self)
@@ -419,22 +427,6 @@ class DispatcherBase:
             self.clear_attention(ticket.repo, ticket.ticket_id, "base-mismatch")
         return mismatch
 
-    def _moved_head(self, ticket: TrackedTicket, ok: str, head: str) -> MovedHead | None:
-        base = ticket.factory.base_branch
-        key = (ticket.repo.lower(), base, ok, head)
-        if key not in self._moved_heads:
-            self._moved_heads[key] = None
-            if self.moved_head is not None:
-                try:
-                    self._moved_heads[key] = self.moved_head(ticket.repo, base, ok, head)
-                except Exception as exc:
-                    if self.log is not None:
-                        self.log(
-                            f"moved head unread: {ticket.repo}#{ticket.ticket_id}: "
-                            f"{type(exc).__name__}"
-                        )
-        return self._moved_heads[key]
-
     def _tracker(self, repo: str, ticket_id: str) -> str | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -662,7 +654,7 @@ class DispatcherBase:
             and role == "orchestrator"
             and fields.get("from") == "approver"
             and fields.get("role") == "approver"
-            and self._may_approve(comment.author)
+            and self.holds.may_approve(comment.author)
             and self.approvals.app_bot(comment.author) is None
         ):
             return True

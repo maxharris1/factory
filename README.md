@@ -72,7 +72,7 @@ Mac ships `enabled: false` until Max turns it on.
     (`maxharris1` here) counts, and only while that login may approve. That
     is a `trusted_logins` key while `github_app.enabled` is false, and a
     login in `approver_logins` once it is true
-    ([`lib/dispatch/holds.py`](lib/dispatch/holds.py) `_may_approve`). It
+    ([`lib/dispatch/holds.py`](lib/dispatch/holds.py) `HoldCoordinator.may_approve`). It
     clears the hold for that head, or for a moved head with an equal
     `git patch-id --stable`, so the poller can ship once the rest of the
     ship rule holds. An edited `/ok` does not count.

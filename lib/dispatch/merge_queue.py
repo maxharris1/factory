@@ -725,7 +725,7 @@ class MergeQueueMixin:
         if ship.startswith("after:"):
             # The approver's ok still ships it (ReviewShipper).
             return f"ship {ship} waits for the approver's ok", None
-        held = self._held(ticket, head)
+        held = self.holds.held(ticket, head)
         if held is not None:
             parts = [",".join(held.reasons)] if held.reasons else []
             if held.paths:
@@ -762,7 +762,7 @@ class MergeQueueMixin:
         if held is None:
             if row["queue_hold_head"] is None or head is None:
                 return
-            held = self._held(ticket, head)
+            held = self.holds.held(ticket, head)
             if held is None:
                 self._clear_queue_hold(ticket)
                 return
@@ -989,7 +989,7 @@ class MergeQueueMixin:
     ) -> None:
         approve = self._queue_comment(ticket, row)
         try:
-            self._ship_head(ticket, head)
+            self.holds.ship_head(ticket, head)
         except ShipError as exc:
             if exc.retryable or type(exc).__name__ == "HeadMismatchError":
                 # The head moved under the merge, or GitHub is not ready: the

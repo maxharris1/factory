@@ -11,10 +11,11 @@ No module here imports `lib.dispatcher` at run time, and no mixin imports
 another mixin: shared code lives in `core.py`, `helpers.py`, `constants.py`, `decisions.py`,
 `types.py` and `errors_text.py`.
 
-`review.py`, `qa.py`, `inbox.py`, `eval_log.py`, `followups.py` and `linear_states.py`
-are not mixins. `DispatcherBase.__init__` builds each as a composed collaborator
-held on `Dispatcher` (`review`, `qa`, `inbox`, `eval_log`, `followups` and
-`linear_states`), reaching the dispatcher only through its typed `Protocol` port.
+`review.py`, `holds.py`, `qa.py`, `inbox.py`, `eval_log.py`, `followups.py` and
+`linear_states.py` are not mixins. `DispatcherBase.__init__` builds each as a composed
+collaborator held on `Dispatcher` (`review`, `holds`, `qa`, `inbox`, `eval_log`,
+`followups` and `linear_states`), reaching the dispatcher only through its typed
+`Protocol` port.
 
 The caps rules live in the `caps/` package, one module per rule. For a change
 to one rule, name its module in `Touches:`, for example
@@ -68,7 +69,7 @@ under it, whether review rounds continue or stop.
 | Caps: resume after a cap or BLOCKED | `caps/resume.py` (`ResumeMixin`) | `_overrule_stop`: an approver's go that names `Overrule the finding` at a repeat, capped or stalled stop records the decision and `overruled-finding`, and queues one review of the current head at the stopped round, with no fix and no round spent (issues #1328, #1420). `_resume_after_cap`: raise `cap_extra` and queue the fix, on a `capped` ticket or a `handed-off` one at the cap (issue #118); inside the cap a building go on a `ship: handoff` ticket reopens it with a `kind=reopen` fix and `reopen_hold`, without `cap_extra` (issue #1197). `_apply_round_grant` runs that transaction for a `RoundGrant` (an approver's go or, later, the rule engine), keyed on `grant.key` (issue #1307). `_reopen_on_reviews`: a trusted CHANGES_REQUESTED PR review after the approval reopens the same way through `_apply_round_grant`, or at the cap flags `changes-requested-after-cap` once (issue #1198). `_resume_after_blocked`: queue a fresh review at the same round |
 | Caps: effective cap | `caps/effective.py` (`EffectiveCapMixin`) | `_over_cap` (a verdict that `answers_rebase_review` is never over the cap, #1408), `_config_cap`, `_effective_cap` |
 | Merge queue | `merge_queue.py` (`MergeQueueMixin`) | `_enter_merge_queue`, `_advance_merge_queue(s)`, base updates, `_settle_update`, `_classify_update`, `_update_failed` |
-| Holds | `holds.py` (`HoldsMixin`) | `_hold_gate`, `_hold_decision` (with factory.md `rule_engine: on`, its coverage check asks `_rule_on_moved_head`, the moved-head site that rules whether an ok given at one head lands at the PR head, with the hold's paths and `ALWAYS_HELD` as the held paths), `_held`, `_hold_in_play`, `_read_ok` (an approver's `kind=ok`: `hold-ok`, `hold-ok-other-head`, `ok-no-hold`), `_note_ok` (the note and `ok-without-approve` flag on an ok that moves nothing, #1419), `_may_approve*`, `_approver_go`, `_ship_head` |
+| Holds | `holds.py` (`HoldCoordinator`, `HoldPort`) | Held as `Dispatcher.holds`, not a base; it reaches the dispatcher only through `HoldPort`. `gate`, `base_update`, `replay_base_update`, `resume_after_hold`, `decision` (with factory.md `rule_engine: on`, its coverage check asks `_rule_on_moved_head`, the moved-head site that rules whether an ok given at one head lands at the PR head, with the hold's paths and `ALWAYS_HELD` as the held paths), `read_moved_head`, `clear_moved_heads`, `held`, `in_play`, `read_ok` (an approver's `kind=ok`: `hold-ok`, `hold-ok-other-head`, `ok-no-hold`), `note_ok` (the note and `ok-without-approve` flag on an ok that moves nothing, #1419), `may_approve`, `approver_go`, `may_approve_go`, `may_lift_cap`, `ship_head` |
 | Ok note | `ok_note.py` (pure, no mixin) | `no_hold_body`, `other_head_body`, `ok_marker`: the text of the note on an ok that cannot move the ticket, from a table of stop labels and a table of what moves each state forward (#1419) |
 | Ship | `ship.py` (`ShipMixin`, `ReviewShipper`) | ship intents, handoff redrive, external ships |
 | Questions (T5) | `questions.py` (`QuestionsMixin`) | `_t5_questions`, `_t5_answers`, `_resume_paused` (records `decisions_of` the answer; `_resume_step` writes the resume in the caller's transaction), `_decisions`, `_answered_by`, cancel and requeue of answered jobs |

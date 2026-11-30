@@ -56,7 +56,7 @@ class T4Mixin:
                 ship,
                 intent,
             )
-        replayed = self._replay_held_base_update(ticket, comment)
+        replayed = self.holds.replay_base_update(ticket, comment)
         if replayed is not None:
             return replayed
         refusal = self._approve_refusal(comment, fields)
@@ -108,7 +108,7 @@ class T4Mixin:
         if result is None or result.status == "pending":
             return False, "approve-ci-not-green"
         if result.status == "failure":
-            if state in ("awaiting-ok", "fixing") or self._hold_in_play(
+            if state in ("awaiting-ok", "fixing") or self.holds.in_play(
                 ticket, current_head
             ):
                 return self._held_ci_red(
@@ -146,7 +146,7 @@ class T4Mixin:
         self, ticket: TrackedTicket, comment: Comment, head: str
     ) -> tuple[bool, str] | None:
         if ticket.mergeable_state in ("dirty", "behind"):
-            return self._hold_base_update(ticket, comment, head)
+            return self.holds.base_update(ticket, comment, head)
         result = ticket.ci.get(head)
         if result is None or result.status == "pending":
             return False, "approve-ci-not-green"
@@ -209,7 +209,7 @@ class T4Mixin:
         if gated is not None:
             return gated
         if _holds(ticket):
-            held = self._hold_gate(ticket, comment, current_head)
+            held = self.holds.gate(ticket, comment, current_head)
             if held is not None:
                 return held
         with self._connect() as connection:
@@ -242,7 +242,7 @@ class T4Mixin:
                 return True, "merge-confirmed"
             if watch:
                 return self._enter_merge_queue(ticket, comment, current_head)
-            self._ship_head(ticket, current_head)
+            self.holds.ship_head(ticket, current_head)
             self._complete_ship_intent(ticket, comment.id, "merged")
             self._write_state_label(ticket, "merged")
             self._wake_done(ticket, comment, "merged")

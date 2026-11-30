@@ -29,7 +29,7 @@ class ResumeMixin:
             stopped = int(state["review_round"]) + 1
         else:
             held = self._held_stop(ticket)
-            if held is None or held[0] == "unsat" or not self._may_lift_cap(comment.author):
+            if held is None or held[0] == "unsat" or not self.holds.may_lift_cap(comment.author):
                 return None
             stop, verdict = held
             decision = self._stop_decision(ticket, verdict, stop, comment, "Another round")
@@ -117,7 +117,7 @@ class ResumeMixin:
         round counts as completed and the approval is cleared, as a T2
         re-entry does. Inside the cap a building go on a ship: handoff
         ticket reopens it the same way, without cap_extra (#1197). None
-        when none of these holds. A go _may_lift_cap refuses wakes Grok
+        when none of these holds. A go holds.may_lift_cap refuses wakes Grok
         once with go-not-from-approver and changes nothing (#122, #174).
         """
         lifted = self._apply_round_grant(ticket, RoundGrant.approver(comment, building=building))
@@ -268,7 +268,7 @@ class ResumeMixin:
             if (
                 grant.released_by == "approver"
                 and not trusted_review
-                and not self._may_lift_cap(grant.trigger.author)
+                and not self.holds.may_lift_cap(grant.trigger.author)
             ):
                 connection.commit()
                 return "go-not-from-approver", False, False
@@ -380,7 +380,7 @@ class ResumeMixin:
         """An approver's go on a blocked ticket queues a fresh review (#188).
 
         The review runs at the same head and round the BLOCKED named, keyed
-        on the go. None when the ticket is not blocked. A go _may_lift_cap
+        on the go. None when the ticket is not blocked. A go holds.may_lift_cap
         refuses wakes Grok once with go-not-from-approver and changes nothing.
         """
         outcome = self._queue_blocked_review(ticket, comment)
@@ -429,7 +429,7 @@ class ResumeMixin:
             if row is None or row["workflow_state"] != "blocked":
                 connection.commit()
                 return None
-            if not self._may_lift_cap(comment.author):
+            if not self.holds.may_lift_cap(comment.author):
                 connection.commit()
                 return "go-not-from-approver"
             blocking = connection.execute(
@@ -519,7 +519,7 @@ class ResumeMixin:
                     """,
                     key,
                 ).fetchone()
-                if row is None or not self._may_lift_cap(comment.author):
+                if row is None or not self.holds.may_lift_cap(comment.author):
                     connection.commit()
                     return None
                 counted_round = int(row["review_round"]) + 1
@@ -596,7 +596,7 @@ class ResumeMixin:
     ) -> tuple[bool, str] | None:
         parked = self._parked_for_max(ticket)
         if parked is not None:
-            if not self._may_lift_cap(comment.author):
+            if not self.holds.may_lift_cap(comment.author):
                 self._wake_comment_problem(
                     ticket, comment, "go-not-from-approver", "go-not-from-approver"
                 )

@@ -336,7 +336,7 @@ class ShipMixin:
             if not ci.clears:
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
-            if self._held(ticket, head):
+            if self.holds.held(ticket, head):
                 # Issue #86 on the #83 re-drive: a hold that applies at this
                 # head (a label put back after the OK, or an unread hold
                 # input) keeps the ship waiting; the re-drive is kept.
@@ -374,7 +374,7 @@ class ShipMixin:
                 else:
                     note = None
                     if not self._review_actions(ticket).is_merged(ticket, head):
-                        self._ship_head(ticket, head)
+                        self.holds.ship_head(ticket, head)
             except RetryableStateError:
                 self._set_redrive(ticket, comment_id, "eligible", "spent")
                 raise
@@ -882,7 +882,7 @@ class ReviewShipper:
                 raise ShipError(f"ship of {head} has no recorded result")
             else:
                 try:
-                    dispatcher._ship_head(ticket, head)
+                    dispatcher.holds.ship_head(ticket, head)
                 except Exception as exc:
                     dispatcher._finish_external_ship(
                         request,
@@ -924,7 +924,7 @@ class ReviewShipper:
                 raise ShipError(
                     f"{branch} is {tip}, not {head}; the PR was merged another way"
                 )
-            self.dispatcher._ship_head(ticket, head)
+            self.dispatcher.holds.ship_head(ticket, head)
             try:
                 tip = actions.branch_tip(ticket, branch)
             except Exception as exc:
