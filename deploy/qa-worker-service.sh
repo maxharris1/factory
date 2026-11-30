@@ -330,12 +330,12 @@ stop_orphans() {
 }
 
 restart() {
-    local held=""
+    local held="" status=0
     check_env || return
     [[ -e "$STOPPED" ]] && held=1
-    stop && start && return 0
+    stop && start && return 0 || status=$?
     [[ -n "$held" ]] || rm -f "$STOPPED"
-    return 1
+    return "$status"
 }
 
 ensure() {

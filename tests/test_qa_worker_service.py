@@ -12,6 +12,7 @@ import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -66,7 +67,18 @@ try:
 except BlockingIOError:
     print("another qa worker holds this database", file=sys.stderr)
     sys.exit(1)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+drain = Path(os.environ["HOME"]) / "drain"
+
+
+def on_term(*_):
+    if drain.exists():
+        (drain.parent / "draining").touch()
+        while drain.exists():
+            time.sleep(0.05)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, on_term)
 plan = Path(os.environ["HOME"]) / "plan"
 if plan.exists():
     runs = plan.read_text().split()
@@ -774,3 +786,31 @@ def test_the_script_never_sources_or_evals_an_env_file() -> None:
     lines = SERVICE.read_text(encoding="utf-8").splitlines()
     assert not [line for line in lines if re.search(r"\beval\b", line)]
     assert [line.strip() for line in lines if re.match(r"^\s*(source|\.)\s", line)] == ['. "${HERE}/host-pidns.sh"']
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_restart_whose_env_file_goes_bad_during_the_drain_exits_78_and_starts_nothing(
+    home: Path, held: bool,
+) -> None:
+    (home / "drain").touch()
+    assert _service(home, "start").returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    hold = _state(home) / "qa-worker.stopped"
+    if held:
+        hold.touch()
+    cloud = home / ".config/factory/qa-cloud.env"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        restarting = pool.submit(_service, home, "restart")
+        _wait_for(lambda: (home / "draining").exists())
+        cloud.chmod(0o644)
+        (home / "drain").unlink()
+        restarted = restarting.result()
+
+    assert restarted.returncode == 78, restarted.stderr
+    assert str(cloud) in restarted.stderr
+    assert not alive(supervisor) and not alive(worker)
+    assert _starts(home) == [worker]
+    assert _service(home, "status").returncode == 3
+    assert hold.exists() == held
