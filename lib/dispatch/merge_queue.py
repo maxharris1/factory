@@ -402,24 +402,27 @@ class MergeQueueMixin:
             if str(row["repo"]) not in self._merged_repos:
                 queues.setdefault(str(row["repo"]), []).append(row)
         for head, *behind in queues.values():
+            self._settle_behind_updates(behind)
+            update_out = any(row["workflow_state"] == "updating" for row in behind)
             try:
-                head_wait = self._advance_merge_queue(head)
+                head_wait = self._advance_merge_queue(head, update_out=update_out)
             except Exception as exc:
                 self._record_queue_error(head, exc)
                 continue
             if head_wait:
+                reads: dict[tuple[str, str], TrackedTicket | None] = {}
                 merged_or_stopped = self._merge_first_ready(
-                    head, behind, head_held=head_wait == "held"
+                    head, behind, reads, head_held=head_wait == "held"
                 )
-                if head_wait == "held":
-                    self._advance_behind_held(behind, may_queue_update=not merged_or_stopped)
+                if head_wait == "held" and not merged_or_stopped and not update_out:
+                    self._update_oldest_behind(behind, reads)
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self.record_poll_error(
             str(row["repo"]), str(row["ticket_id"]), f"merge-queue:{type(exc).__name__}"
         )
 
-    def _advance_merge_queue(self, row: sqlite3.Row) -> str | None:
+    def _advance_merge_queue(self, row: sqlite3.Row, *, update_out: bool) -> str | None:
         polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
         if polled is None:
             return None
@@ -442,7 +445,7 @@ class MergeQueueMixin:
             if row["queue_hold_head"] is not None:
                 self._clear_queue_hold(ticket)
             return None
-        if self._maybe_queue_base_update(ticket, row):
+        if not update_out and self._maybe_queue_base_update(ticket, row):
             return "update-or-ci"
         head = ticket.current_head
         wait, held = self._queue_head_wait(ticket, row, head)
@@ -609,7 +612,12 @@ class MergeQueueMixin:
         return True
 
     def _merge_first_ready(
-        self, head: sqlite3.Row, rows: list[sqlite3.Row], *, head_held: bool = False
+        self,
+        head: sqlite3.Row,
+        rows: list[sqlite3.Row],
+        reads: dict[tuple[str, str], TrackedTicket | None],
+        *,
+        head_held: bool = False,
     ) -> bool:
         waiting = self._polled.get((str(head["repo"]), str(head["ticket_id"])))
         merged_since_approval = self._other_merges_since(
@@ -618,7 +626,8 @@ class MergeQueueMixin:
         for row in rows:
             if row["workflow_state"] != "merge-queue":
                 continue
-            polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
+            key = (str(row["repo"]), str(row["ticket_id"]))
+            polled = self._polled.get(key)
             if polled is None or polled.current_head is None:
                 continue
             ci = polled.ci.get(polled.current_head)
@@ -632,7 +641,7 @@ class MergeQueueMixin:
             if overlap_waits and self._waits_behind(head, waiting, polled):
                 continue
             try:
-                ticket = self._fresh_ticket(polled)
+                ticket = reads[key] = self._fresh_ticket(polled)
                 if ticket is None or ticket.merged or ticket.closed:
                     continue
                 if overlap_waits and self._waits_behind(head, waiting, ticket):
@@ -656,6 +665,7 @@ class MergeQueueMixin:
                     )
                 self._merge_queue_head(ticket, row, current)
             except BaseMismatch:
+                reads[key] = None
                 continue
             except Exception as exc:
                 self._record_queue_error(row, exc)
@@ -696,59 +706,49 @@ class MergeQueueMixin:
             return True
         return False
 
-    def _advance_behind_held(
-        self, rows: list[sqlite3.Row], *, may_queue_update: bool
-    ) -> None:
-        """Keep at most one base update moving behind a human-held queue head.
-
-        Settles any unanswered update-from-main already in flight behind the
-        held head; when none is updating and nothing merged this cycle, queues
-        update-from-main for the oldest behind entry that conflicts, is behind,
-        or sits behind a base CI workflow change.
-        """
-        updating_active = False
+    def _settle_behind_updates(self, rows: list[sqlite3.Row]) -> None:
         for row in rows:
             if row["workflow_state"] != "updating":
                 continue
-            updating_active = True
-            key = (str(row["repo"]).lower(), str(row["ticket_id"]))
+            key = (str(row["repo"]), str(row["ticket_id"]))
             polled = self._polled.get(key)
             if polled is None:
                 continue
             try:
-                ticket = self._fresh_reads.get(key) or self._fresh_ticket(polled)
+                ticket = self._fresh_ticket(polled)
+                if ticket is None or ticket.closed:
+                    continue
+                self._polled[key] = ticket
+                if ticket.merged:
+                    self.record_terminal(ticket.repo, ticket.ticket_id, "merged", ticket)
+                    continue
+                self._check_updating_member(ticket, row)
             except BaseMismatch:
                 continue
             except Exception as exc:
                 self._record_queue_error(row, exc)
-                continue
-            if ticket is None or ticket.closed:
-                continue
-            self._polled[key] = ticket
-            if ticket.merged:
-                self.record_terminal(ticket.repo, ticket.ticket_id, "merged", ticket)
-                continue
-            try:
-                self._check_updating_member(ticket, row)
-            except Exception as exc:
-                self._record_queue_error(row, exc)
-        if updating_active or not may_queue_update:
-            return
+
+    def _update_oldest_behind(
+        self,
+        rows: list[sqlite3.Row],
+        reads: dict[tuple[str, str], TrackedTicket | None],
+    ) -> None:
         for row in rows:
             if row["workflow_state"] not in ("merge-queue", "waiting-external"):
                 continue
-            key = (str(row["repo"]).lower(), str(row["ticket_id"]))
-            polled = self._polled.get(key)
-            if polled is None or polled.current_head is None:
-                continue
-            if (
-                polled.mergeable_state not in ("dirty", "behind", None, "unknown")
-                and not _behind_base_workflow(polled)
-            ):
-                continue
+            key = (str(row["repo"]), str(row["ticket_id"]))
             try:
-                ticket = self._fresh_reads.get(key) or self._fresh_ticket(polled)
-                if ticket is None or ticket.closed:
+                if key in reads:
+                    ticket = reads[key]
+                else:
+                    polled = self._polled.get(key)
+                    if polled is None or (
+                        polled.mergeable_state not in ("dirty", "behind", None, "unknown")
+                        and not _behind_base_workflow(polled)
+                    ):
+                        continue
+                    ticket = self._fresh_ticket(polled)
+                if ticket is None or ticket.closed or ticket.current_head is None:
                     continue
                 self._polled[key] = ticket
                 if ticket.merged:

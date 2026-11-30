@@ -435,6 +435,140 @@ def test_unanswered_update_behind_a_held_head_still_settles_and_retries(
     assert len(board.jobs("update-from-main")) == 2
 
 
+def _active_updates(board: Board) -> list[tuple[str, str]]:
+    return [
+        (job["ticket_id"], job["state"])
+        for job in board.jobs("update-from-main")
+        if job["state"] in ("queued", "running")
+    ]
+
+
+def test_head_update_waits_while_an_update_behind_its_hold_is_out(tmp_path: Path) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, dirty = _queue_of(board, "1", "2")
+    head.labels = ("factory:hold",)
+    dirty.conflict()
+    board.poll()
+    board.claim("claude")
+
+    head.conflict()
+    board.poll()
+
+    assert _active_updates(board) == [("2", "running")]
+    assert board.queue.claim("claude") is None
+    assert board.state("1")["workflow_state"] == "merge-queue"
+
+
+def _fresh_override(board: Board, number: str, **changes) -> None:
+    snapshot = board.snapshot
+
+    def patched(pr, *, fresh: bool = False):
+        ticket = snapshot(pr, fresh=fresh)
+        return replace(ticket, **changes) if fresh and pr.number == number else ticket
+
+    board.snapshot = patched
+
+
+@pytest.mark.parametrize("change", ["dirty", "base-workflow"])
+def test_update_behind_a_held_head_uses_the_fresh_read_of_the_oldest_entry(
+    tmp_path: Path, change: str
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, older, younger = _queue_of(board, "1", "2", "3")
+    head.labels = ("factory:hold",)
+    younger.conflict()
+    if change == "dirty":
+        _fresh_override(board, "2", mergeable=False, mergeable_state="dirty")
+    else:
+        stale = CIResult("pending", stale=(CIChange("base-workflow", board.now[0]),))
+        _fresh_override(board, "2", ci={older.head: stale})
+
+    board.poll()
+
+    assert [(job["ticket_id"], job["state"]) for job in board.jobs("update-from-main")] == [
+        ("2", "queued")
+    ]
+    assert board.state("3")["workflow_state"] == "merge-queue"
+
+
+def test_no_update_behind_a_held_head_from_a_fresh_read_on_the_wrong_base(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, dirty = _queue_of(board, "1", "2")
+    head.labels = ("factory:hold",)
+    dirty.conflict()
+    _fresh_override(board, "2", pr_base="release")
+
+    board.poll()
+
+    assert board.jobs("update-from-main") == []
+    assert board.state("2")["workflow_state"] == "merge-queue"
+
+
+def test_update_behind_a_held_head_goes_to_the_entrys_routed_builder(tmp_path: Path) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head = board.open("1", sha(1))
+    board.build_and_approve(head, mergeable=None)
+    routed = board.open("2", sha(2))
+    routed.mergeable, routed.mergeable_state = None, None
+    board.post(
+        routed,
+        "go-2",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator "
+        "state=building builder=codex reviewer=claude -->\nGo.\n",
+        "grok-login",
+    )
+    board.poll()
+    board.finish("codex")
+    board.post(
+        routed,
+        "ready-2",
+        f"<!-- orch:v1 kind=ready from=codex-bot role=builder head={routed.head} -->\nReady.\n",
+        "codex-login",
+    )
+    board.poll()
+    board.finish("claude")
+    board.post(
+        routed,
+        "approve-2",
+        "<!-- orch:v1 kind=verdict from=claude-bot role=reviewer round=1/3 "
+        f"head={routed.head} ac=met verdict=APPROVE risk=high -->\nApproved.",
+        "claude-login",
+    )
+    board.poll()
+    assert board.state("2")["workflow_state"] == "merge-queue"
+
+    head.mergeable, head.mergeable_state = True, "clean"
+    head.labels = ("factory:hold",)
+    routed.conflict()
+    board.poll()
+
+    assert [(job["ticket_id"], job["recipient"]) for job in board.jobs("update-from-main")] == [
+        ("2", "codex")
+    ]
+
+
+def test_update_behind_a_hold_settles_after_the_head_stops_being_held(tmp_path: Path) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, dirty = _queue_of(board, "1", "2")
+    head.labels = ("factory:hold",)
+    dirty.conflict()
+    board.poll()
+    job = board.claim("claude")
+    dirty.push(sha(22))
+    board.queue.finish(job.id, owner="claude", handoff_comment_id="missing-ready")
+    head.labels = ()
+    head.ci[head.head] = "pending"
+
+    board.now[0] += UPDATE_READY_GRACE_SECONDS + 1
+    for _ in range(3):
+        board.poll()
+
+    assert board.actions.merges == [(True, sha(22))]
+    assert board.state("2")["workflow_state"] == "merged"
+
+
 def test_hold_still_blocks_a_queued_ship_merge(tmp_path: Path) -> None:
     board = Board(tmp_path, ship="merge", hold=HoldConfig())
     pr = board.open("42", sha(1))
