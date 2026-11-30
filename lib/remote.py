@@ -1057,7 +1057,6 @@ _DROP_TEMP = (
 # status, $3 and $4 the kill and check scripts, $5 the launch call's pid.
 # The launch call carries the tag, so the kill would end it: it waits for
 # that call first. TERM and INT stay ignored across the wrapper's exec.
-# Once nothing of the run is left it deletes the start's temp_dir.
 _FINISH = (
     'T=$1; r=$2; K=$3; C=$4; L=$5; k=0; '
     'while [ -n "$L" ] && kill -0 "$L" 2>/dev/null && [ "$k" -lt 100 ]; do '

@@ -13,8 +13,8 @@ The record goes to `kept.json.tmp` before the folder is deleted and is renamed
 to `kept.json` last, so a `kept.json` means the archive is whole. Retiring with
 the siblings also deletes the job's temp dir `jobs/<id>.tmp`. A crash after the
 `.gone` rename leaves `jobs/<id>.gone` or a `kept.json.tmp` behind for the next
-pass to finish. `prune_kept` deletes every whole archive older than
-KEPT_MAX_AGE_SECONDS and all but the KEPT_KEEP newest of each bot's.
+pass to finish. `prune_kept` deletes every whole archive it owns that is older
+than KEPT_MAX_AGE_SECONDS, and all but the KEPT_KEEP newest of each bot's.
 """
 
 from __future__ import annotations
