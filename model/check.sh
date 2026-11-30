@@ -186,9 +186,11 @@ grep -q 'ReopenHoldOnlyAtWork' "$RUN_OUT/report.md" || fail "phase 1 report did 
 grep -q 'ShipNeedsCoveredQa' "$RUN_OUT/report.md" || fail "phase 1 report did not check ShipNeedsCoveredQa"
 grep -q 'QaResultFromRun' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaResultFromRun"
 grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseDecided"
+grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatDecided"
 grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
 grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseKeepsExtra"
 grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReviewsAtR"
+grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatCountsStoppedRound"
 for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
 done
@@ -201,9 +203,11 @@ run_statechart "$root/model/OrchestratorAll.cfg"
 expect_clean "T9-enabled" 0
 grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
 grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseDecided"
+grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatDecided"
 grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseSpendsNoRound"
 grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseKeepsExtra"
 grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReviewsAtR"
+grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatCountsStoppedRound"
 for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done
@@ -236,6 +240,9 @@ grep -q 'Max hands it off' "$RUN_OUT/chart.mmd" || fail "chart is missing Max's 
 grep -q 'plan over the size line with a split, file the parts' "$RUN_OUT/chart.mmd" || fail "chart is missing the plan auto-split"
 grep -q 'trusted kind=rebase, rebase-only fix' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=rebase"
 grep -q 'parent merged, retarget rebase, one scoped review' "$RUN_OUT/chart.mmd" || fail "chart is missing the stacked retarget review"
+grep -q 'REVISE repeats a blocking finding, the fix waits for Max' "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop"
+grep -q "approver's go at a repeat stop, the paused fix resumes" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's release"
+grep -q "approver's go names Overrule the finding at a repeat stop" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's Overrule"
 drawn=$(mktemp)
 add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
 diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"

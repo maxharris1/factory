@@ -227,7 +227,7 @@ stateDiagram-v2
   AwaitingOk --> Review: head changed and the patch differs
   AwaitingOk --> Fixing: REVISE, under the round cap
   AwaitingOk --> Capped: REVISE at the cap
-  AwaitingOk --> WaitingOnMax: REVISE with unsat=, the criterion goes to Max
+  AwaitingOk --> WaitingOnMax: REVISE with unsat=, the criterion goes to Max, or a repeat stop (T3)
   AwaitingOk --> Fixing: PR dirty or behind, base update (issue #300)
   WaitingExternal --> Merged: OK names the previewed SHA
   WaitingExternal --> Fixing: declined (one fix pass, 3rd decline = Stuck)
@@ -243,6 +243,7 @@ stateDiagram-v2
   WaitingOnMax --> Ship: answer, QA runs again at the same head
   WaitingOnMax --> Review: Max's /go, a planning go or Grok's answers, the paused review resumes
   WaitingOnMax --> Fixing: approver's building go on an unsat= REVISE, fix round (issue #611)
+  WaitingOnMax --> Fixing: approver's go at a repeat stop, the paused fix resumes, one more round at the cap (issue #2125)
   WaitingOnMax --> Review: approver's go names Overrule the finding at a repeat stop, review at the same round (issue #1420)
   WaitingOnMax --> Abandoned: Max drops it
   WaitingOnMax --> HandedOff: Max hands it off (answers state=handed-off, issue #891)

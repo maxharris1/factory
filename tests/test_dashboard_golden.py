@@ -122,7 +122,7 @@ NET_NEW = (
     "lib/dashboard_static/js/routing_editor.js",
 )
 COPIED = (*NET_NEW, "config/routing.yml", "lib/role_router.py", "lib/dashboard_pages/routing.py", "lib/exposure.py",
-          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py")
+          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py", "model/chart.mmd")
 
 REPRODUCE = f"""\
     git worktree add --detach /tmp/golden-$sha $sha
@@ -156,6 +156,7 @@ Neither commit has the panels added since, so copy their files too: {", ".join(f
 `_routing.html` renders the checked-in `config/routing.yml`, so copy it too, with `lib/role_router.py` to read its `shares` block,
 and `lib/dashboard_pages/routing.py`, `lib/exposure.py` and `lib/harnesses/__init__.py` to draw each role's runs line.
 `_needs_max.html` draws the inbox cards added since, so copy `lib/dashboard_pages/cockpit.py` too.
+`_next.html` and `_next.idle.html` draw the arrow labels of the checked-in `model/chart.mmd`, so copy it too.
 From the repo root, with `sha` set to one of them:
 
 {REPRODUCE}

@@ -42,7 +42,7 @@ stateDiagram-v2
   Building --> Stuck: CI red 3 times in a row, or the job dies twice
   Review --> Fixing: REVISE, under the round cap
   Fixing --> Review: fixed head ready, CI green
-  Review --> Capped: REVISE at the cap, or a 2nd AC-unmet verdict
+  Review --> Capped: REVISE at the cap
   Review --> Blocked: BLOCKED
   Review --> Ship: APPROVE on the current head
   Ship --> Review: head changed and the patch differs (D33-D)
@@ -72,7 +72,7 @@ Note: Refused, Stuck, Blocked, Capped and Abandoned are terminal unless Max acts
 |---|---|
 | QuestionsBeforeBuilding, QuestionResumesWhereItPaused | Grok Bot skill (questions step) + dispatcher T5 (resume the same step) |
 | MappedBeforeBuilding, MappingApprovedForCurrentArtifact | PlanCheck is a review of `plan.md` at a SHA. A scope-changing answer sends the ticket back to Planning (skill judgment) |
-| GateLoopsBounded, DeclinesBounded, StopsAfterTwoACUnmet, round cap | Counters on the ticket (labels on GitHub-issue repos; Linear fields or PR header comments on Aut0), enforced mechanically by the dispatcher |
+| GateLoopsBounded, DeclinesBounded, RepeatDecided (a REVISE that repeats a blocking finding stops for Max), round cap | Counters on the ticket (labels on GitHub-issue repos; Linear fields or PR header comments on Aut0), enforced mechanically by the dispatcher |
 | ShipPinnedToCoveredHead, InheritedVerdictOnlyOnExactRebase | T4: merge only with `--match-head-commit` on the approved SHA. A moved head carries the approval only if `git patch-id --stable` is equal. Otherwise it gets a re-review |
 | OnlyTheHarnessBotStarts | Only owning bots run harnesses. The dispatcher and `orch poll` exec no harness. A bot's waiter (`orch wait <bot> --autostart`, running as that bot's own user and login) may start that bot's harness under `orch job run` from the standard brief plus `factory.md`; `orch job run` runs only the command it is passed, for a running job that bot owns, and never names a harness itself (SPEC 4.3) |
 | RerouteKeepsCrossFamily, OnlyUrgentUsesReserve, 20% reserve | Routing table in `factory.md` plus the owning bot's usage check (section 6) |
