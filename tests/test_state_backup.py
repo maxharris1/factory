@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands import poll as poll_command
 from lib.queue import JobRequest
 from lib.state_backup import (
     BackupError,
@@ -67,9 +68,9 @@ class OneCycle:
 
 def _poll_once(monkeypatch, dispatcher, db: Path, backup_path: Path) -> int:
     monkeypatch.setenv("ORCH_DB_BACKUP", str(backup_path))
-    monkeypatch.setattr(cli, "_runtime", lambda path, orch, create, **_: (dispatcher, object()))
-    monkeypatch.setattr(cli, "PollLoop", OneCycle)
-    monkeypatch.setattr(cli, "_dashboard_pusher", lambda *_args: (None, 0.0))
+    monkeypatch.setattr(poll_command, "_runtime", lambda path, orch, create, **_: (dispatcher, object()))
+    monkeypatch.setattr(poll_command, "PollLoop", OneCycle)
+    monkeypatch.setattr(poll_command, "_dashboard_pusher", lambda *_args: (None, 0.0))
     return cli.main(["poll", "--db", str(db), "--once"])
 
 
@@ -328,13 +329,13 @@ def test_backup_every_zero_backs_up_every_cycle(tmp_path: Path) -> None:
 def test_poll_reads_orch_db_backup_every(tmp_path: Path, monkeypatch) -> None:
     dispatcher, queue = _seeded(tmp_path)
     built: list[float] = []
-    real = cli.CycleBackup
+    real = poll_command.CycleBackup
 
     def spy(*args, **kwargs):
         built.append(kwargs["every"])
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "CycleBackup", spy)
+    monkeypatch.setattr(poll_command, "CycleBackup", spy)
     monkeypatch.setenv("ORCH_DB_BACKUP_EVERY", "900")
 
     assert _poll_once(monkeypatch, dispatcher, queue.path, tmp_path / "share" / "orch.db") == 0

@@ -25,6 +25,7 @@ DRIVER = """
 import sys, time
 sys.path.insert(0, {root!r})
 from lib import cli
+from lib.commands import poll as poll_command
 
 class Loop:
     def __init__(self, dispatcher, source, sleep=time.sleep):
@@ -35,8 +36,8 @@ class Loop:
         print("polling", flush=True)
         self.sleep(60)
 
-cli._runtime = lambda path, orch, create, **_: (object(), object())
-cli.PollLoop = Loop
+poll_command._runtime = lambda path, orch, create, **_: (object(), object())
+poll_command.PollLoop = Loop
 raise SystemExit(cli.main(sys.argv[1:]))
 """
 
