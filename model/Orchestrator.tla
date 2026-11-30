@@ -100,7 +100,9 @@ TypeOK ==
        extra: 0..1,
        updates: 0..2,
        flat: 0..2,
-       revised: 0..1
+       revised: 0..1,
+       priorFlat: 0..2,
+       priorRevised: 0..1
      ]
   /\ qa \in [gate: BOOLEAN, run: QaRuns, envFails: 0..2]
 
@@ -118,7 +120,7 @@ Init ==
        round |-> 0, gate |-> 0,
        planGaps |-> 0, deaths |-> 0, declines |-> 0,
        extra |-> 0, updates |-> 0,
-       flat |-> 0, revised |-> 0
+       flat |-> 0, revised |-> 0, priorFlat |-> 0, priorRevised |-> 0
      ]
   /\ external = "none"
   /\ qa \in [gate: BOOLEAN, run: {"none"}, envFails: {0}]
@@ -129,15 +131,16 @@ Conv == flags.stopOn = "convergence"
 
 Lows == IF counts.revised = 1 THEN BOOLEAN ELSE {TRUE}
 
+Advanced(c) == [c EXCEPT !.priorFlat = counts.flat, !.priorRevised = counts.revised]
+
 Counted(c, low) ==
   IF Conv
-  THEN [c EXCEPT !.revised = 1, !.flat = IF low THEN 0 ELSE IF @ < 2 THEN @ + 1 ELSE 2]
+  THEN [Advanced(c) EXCEPT !.revised = 1, !.flat = IF low THEN 0 ELSE IF @ < 2 THEN @ + 1 ELSE 2]
   ELSE c
 
 Uncounted(c) ==
-  IF ~Conv THEN c
-  ELSE IF c.round = 0 THEN [c EXCEPT !.flat = 0, !.revised = 0]
-  ELSE [c EXCEPT !.flat = IF @ > 0 THEN @ - 1 ELSE 0]
+  IF c.round = 0 THEN [c EXCEPT !.flat = 0, !.revised = 0]
+  ELSE [c EXCEPT !.flat = c.priorFlat, !.revised = c.priorRevised]
 
 Stalls(low) == "Stall" \notin Omit /\ Conv /\ ~low /\ counts.flat >= 1
 
@@ -748,7 +751,7 @@ MaxOkAfterHandoff ==
   /\ state' = "fixing"
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE]
-  /\ counts' = [counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0, !.extra = 1]
+  /\ counts' = Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0, !.extra = 1])
   /\ QaFollowsHead
 
 \* #188. Only an approver's go leaves blocked. It queues a fresh review at the
@@ -807,7 +810,7 @@ ReenterAfterHandoff ==
   /\ state' = "review"
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE]
-  /\ counts' = [counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0]
+  /\ counts' = Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0])
   /\ QaFollowsHead
 
 \* #1197. Max's go under the effective cap reopens a handed-off ticket.
@@ -818,7 +821,7 @@ ReopenAfterHandoff ==
   /\ state' = "fixing"
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE, !.reopenHold = TRUE]
-  /\ counts' = [counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0]
+  /\ counts' = Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0])
   /\ QaFollowsHead
 
 RebaseFrom == {
@@ -863,7 +866,7 @@ StackRetarget ==
         /\ counts' = counts
         /\ qa' = qa
      \/ /\ state' = "review"
-        /\ flags' = [flags EXCEPT !.stack = "none", !.covered = FALSE]
+        /\ flags' = [flags EXCEPT !.stack = "none", !.covered = FALSE, !.rebase = "review"]
         /\ counts' = IF "StackRound" \in Omit THEN [counts EXCEPT !.round = @ + 1] ELSE counts
         /\ QaFollowsHead
 
