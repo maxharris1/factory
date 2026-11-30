@@ -21,20 +21,24 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
-from lib import job_detail, lane_limit
+from lib import device_pool, job_detail, lane_limit, live_settings
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import FactoryConfig, QaConfig
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
+from lib.machines_yml import MachinesConfig
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, collect, lane_dir, record_evidence_dir, recycle, run_dir, stored,
 )
-from lib.qa_runners import Lane, Runner, RunnerOutage, UsageLimit
+from lib.qa_runners import (
+    AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pooled_accounts,
+)
+from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
 
 SliceKind = Literal["head", "regression", "base-check"]
@@ -421,6 +425,52 @@ def scenario_table(table: Sequence[tuple[str, str, str]]) -> str:
 Post = Callable[[str, int, str, str], str]
 
 
+def read_account_states(
+    connection: sqlite3.Connection, machines: MachinesConfig | None, accounts: Sequence[str], now: float
+) -> dict[str, AccountState]:
+    live = live_settings.peek(connection)
+    config = live.placement_config(machines) if live is not None and machines is not None else machines
+    loads = device_pool.account_loads(connection, config, now)
+    states: dict[str, AccountState] = {}
+    for account in accounts:
+        declared = None if config is None else config.account(account)
+        if config is None:
+            paused, signed_in = False, True
+        elif declared is None:
+            paused, signed_in = False, (account, config.orch_host) not in loads.signed_out
+        else:
+            paused = declared.paused
+            signed_in = account in loads.signed_in_on(config, config.orch_host, declared.harness)
+        states[account] = AccountState(
+            score=loads.score_of(account),
+            paused=paused,
+            signed_in=signed_in,
+            limited=account in loads.held,
+            running=loads.running.get(account, 0),
+            recent_placements=loads.recent_placements.get(account, 0),
+            last_placed_at=loads.last_placed_at.get(account, (0.0, 0)),
+        )
+    return states
+
+
+def db_account_reader(queue: SQLiteJobQueue, machines: MachinesConfig | None) -> AccountStateReader:
+    def read(accounts: Sequence[str]) -> dict[str, AccountState]:
+        with queue.connect() as connection:
+            return read_account_states(connection, machines, accounts, queue.now())
+
+    return read
+
+
+def serving_accounts_for(runners: Mapping[str, Runner]) -> dict[str, frozenset[str]]:
+    serving: dict[str, frozenset[str]] = {}
+    for name, runner in runners.items():
+        if isinstance(runner, ClaudeCloudRunner):
+            accounts = pooled_accounts(runner.config.environments)
+            if accounts is not None:
+                serving[name] = accounts
+    return serving
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -432,6 +482,7 @@ class QaWorker:
     head: Callable[[str, int], str] | None = None
     max_cloud_lanes: int = DEFAULT_MAX_CLOUD_LANES
     shares_usage_with: Mapping[str, str] = field(default_factory=dict)
+    serving: Mapping[str, frozenset[str]] = field(default_factory=dict)
     log: Callable[[str], None] = lambda line: None
     evidence: Mapping[str, QaStorage] = field(default_factory=dict)
     free_bytes: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free
@@ -1013,7 +1064,7 @@ class QaWorker:
 
     def _paused(self, connection: sqlite3.Connection, runner: str, now: float) -> lane_limit.LaneLimit | None:
         recipient = self.shares_usage_with.get(runner)
-        return None if recipient is None else lane_limit.recipient_paused(connection, recipient, now, None)
+        return None if recipient is None else lane_limit.recipient_paused(connection, recipient, now, self.serving.get(runner))
 
     def _yields(self, connection: sqlite3.Connection, job_id: str, runner: str, now: float) -> str | None:
         recipient = self.shares_usage_with.get(runner)

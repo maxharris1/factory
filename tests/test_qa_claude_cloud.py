@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -20,12 +21,14 @@ from unittest import mock
 
 import pytest
 
-from lib import cli, qa_runners, qa_smoke
+from lib import account_doctor, cli, lane_limit, qa_runners, qa_smoke, usage_readings
 from lib.commands import qa as qa_command
+from lib.device_pool import UNREAD_HEADROOM
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
-from lib.machines_yml import Device, MachinesConfig, load_machines_yml
+from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import OrchConfig, load_orch_yml
+from lib.qa_cloud import db_account_reader, read_account_states, serving_accounts_for
 from lib.qa_runners import (
     AccountState,
     AccountStateReader,
@@ -62,7 +65,8 @@ from lib.qa_runners.claude_cloud import (
     remote_target_from_machines,
 )
 from lib.remote import ByteTransport, Exchanged, RemoteTarget, ssh_argv
-from tests.test_qa_cloud import Lab
+from lib.queue import JobRequest, SQLiteJobQueue
+from tests.test_qa_cloud import SHARED, Lab
 
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -3031,3 +3035,136 @@ def test_create_hands_the_account_state_reader_to_the_claude_cloud_runner(
     with pytest.raises(LaunchFailed, match="signed in"):
         runner.launch(_lane(environment="qa-pool"))
     assert seen == [("acct-a", "acct-b")]
+
+
+def _db_world(tmp_path: Path, *, paused: frozenset[str] = frozenset()) -> tuple[SQLiteJobQueue, MachinesConfig]:
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "orch.db", clock=lambda: 1_800_000_000.0)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+    accounts = tuple(
+        Account(name, "claude", signed_in_on=frozenset({"here"}), paused=name in paused) for name in ("acct-a", "acct-b")
+    )
+    return queue, replace(_local_machines(tmp_path), accounts=accounts)
+
+
+def _headroom(queue: SQLiteJobQueue, **left: float) -> None:
+    now = queue.now()
+    with queue.connect() as connection:
+        for name, headroom in left.items():
+            reading = usage_readings.Reading("five_hour", round(1 - headroom, 6), int(now) + 3600, now)
+            usage_readings.store(
+                connection, harness="claude", bot="claude-bot", device="here", job_id="seed",
+                readings=[reading], account=name.replace("_", "-"), own_login=False,
+            )
+
+
+def _limit(queue: SQLiteJobQueue, account: str) -> None:
+    job = queue.enqueue(
+        JobRequest(repo="acme/widgets", ticket_id="9", action="build", recipient="claude",
+                   source_comment_id=f"go-{account}", timeout_seconds=3600),
+        dedupe_key=f"build:9:{account}",
+    ).id
+    now = queue.now()
+    with queue.connect() as connection:
+        assert lane_limit.record(connection, job_id=job, harness="claude", bot="claude-bot", account=account,
+                                 limit=lane_limit.UsageLimit(int(now) + 3600), now=now) is not None
+
+
+def _db_launch(tmp_path: Path, queue: SQLiteJobQueue, machines: MachinesConfig) -> str:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(
+            tmp_path,
+            environments=_pool(acct_a=account_a, acct_b=account_b),
+            account_states=db_account_reader(queue, machines),
+        )
+        runner.launch(_lane(environment="qa-pool"))
+        (config_dir,) = _launch_accounts(state_dir)
+    return {str(account_a): "acct-a", str(account_b): "acct-b"}[config_dir]
+
+
+@pytest.mark.parametrize(("left", "picked"), [((0.2, 0.9), "acct-b"), ((0.9, 0.2), "acct-a")])
+def test_db_reader_launches_under_the_account_with_the_most_headroom(
+    tmp_path: Path, left: tuple[float, float], picked: str
+) -> None:
+    queue, machines = _db_world(tmp_path)
+    _headroom(queue, acct_a=left[0], acct_b=left[1])
+
+    assert _db_launch(tmp_path, queue, machines) == picked
+
+
+def test_db_reader_skips_an_account_paused_in_machines_config(tmp_path: Path) -> None:
+    queue, machines = _db_world(tmp_path, paused=frozenset({"acct-a"}))
+    _headroom(queue, acct_a=0.9, acct_b=0.2)
+
+    assert _db_launch(tmp_path, queue, machines) == "acct-b"
+
+
+def _hold(connection: sqlite3.Connection, machines: MachinesConfig, now: float) -> None:
+    account_doctor.hold(connection, "acct-a", "here", "runtime", "signed out", now)
+
+
+def _not_ok(connection: sqlite3.Connection, machines: MachinesConfig, now: float) -> None:
+    rows = [
+        account_doctor.SignIn(account, "here", status, None, None, None, now, "")
+        for account, status in (("acct-a", "mismatch"), ("acct-b", "ok"))
+    ]
+    account_doctor.write(connection, rows, machines, None, now)
+
+
+@pytest.mark.parametrize("sign_out", [_hold, _not_ok], ids=["signin-hold", "signin-not-ok"])
+def test_db_reader_skips_an_account_not_signed_in_on_the_orch_host(
+    tmp_path: Path, sign_out: Callable[[sqlite3.Connection, MachinesConfig, float], None]
+) -> None:
+    queue, machines = _db_world(tmp_path)
+    _headroom(queue, acct_a=0.9, acct_b=0.2)
+    with queue.connect() as connection:
+        sign_out(connection, machines, queue.now())
+
+    assert _db_launch(tmp_path, queue, machines) == "acct-b"
+
+
+def test_db_reader_skips_an_account_with_an_active_lane_limit(tmp_path: Path) -> None:
+    queue, machines = _db_world(tmp_path)
+    _headroom(queue, acct_a=0.9, acct_b=0.2)
+    _limit(queue, "acct-a")
+
+    assert _db_launch(tmp_path, queue, machines) == "acct-b"
+
+
+@pytest.mark.parametrize(
+    ("pooled", "limited", "yields"),
+    [(True, ("acct-a",), False), (True, ("acct-a", "acct-b"), True), (False, ("acct-a",), True)],
+    ids=["one-pooled-limited", "every-pooled-limited", "unpooled"],
+)
+def test_a_limit_on_one_pooled_account_leaves_qa_claiming(
+    tmp_path: Path, pooled: bool, limited: tuple[str, ...], yields: bool
+) -> None:
+    environments = _pool(acct_a="/srv/a", acct_b="/srv/b") if pooled else {"qa-pool": "/srv/a"}
+    runners = {RUNNER_NAME: ClaudeCloudRunner(ClaudeCloudConfig(None, environments=environments))}
+    lab = Lab(tmp_path, lanes=1, shares_usage_with=SHARED)
+    lab.worker.serving = serving_accounts_for(runners)
+    job = lab.enqueue(ids=2)
+    for account in limited:
+        _limit(lab.run.queue, account)
+
+    lab.tick()
+
+    assert len(lab.fakes[RUNNER_NAME].launched) == (0 if yields else 1)
+    yielded = lab.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-yielded'", job)
+    assert yielded == ([("qa-yielded",)] if yields else [])
+
+
+def test_read_account_states_without_machines_reads_only_the_database(tmp_path: Path) -> None:
+    queue, _ = _db_world(tmp_path)
+    _headroom(queue, acct_a=0.3)
+    _limit(queue, "acct-b")
+    with _sealed_accounts(tmp_path, "a", "b") as sealed, queue.connect() as connection:
+        states = read_account_states(connection, None, ["acct-a", "acct-b"], queue.now())
+        for config_dir in sealed:
+            with pytest.raises(PermissionError):
+                (config_dir / ".credentials.json").read_text()
+
+    assert states == {
+        "acct-a": AccountState(score=0.3),
+        "acct-b": AccountState(score=UNREAD_HEADROOM, limited=True),
+    }

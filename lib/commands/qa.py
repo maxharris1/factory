@@ -18,7 +18,7 @@ from lib.factory_md import QA_RUNNERS, FactoryConfig
 from lib.orch_yml import OrchConfig
 from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
-from lib.qa_cloud import QaWorker
+from lib.qa_cloud import QaWorker, db_account_reader, serving_accounts_for
 from lib.qa_storage import S3Storage, StorageError, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
@@ -138,9 +138,14 @@ def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -
         return S3Storage.from_entry(entry)
 
     linear_key = os.environ.get(config.linear.api_key_env) if config.linear else None
+    runners = {
+        name: qa_runners.create_for_host(name, machines, db_account_reader(queue, machines))
+        for name in QA_RUNNERS
+        if name in qa_runners.registered()
+    }
     return QaWorker(
         queue,
-        runners={name: qa_runners.create_for_host(name, machines) for name in QA_RUNNERS if name in qa_runners.registered()},
+        runners=runners,
         factory=factory,
         base_commit=_qa_base_commit,
         post=post,
@@ -148,6 +153,7 @@ def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -
         head=lambda repo, pr: actions[repo.lower()].pull_head(repo, str(pr)),
         max_cloud_lanes=config.qa.max_cloud_lanes,
         shares_usage_with=config.qa.shares_usage_with,
+        serving=serving_accounts_for(runners),
         log=lambda line: print(f"orch qa-worker: {line}", file=sys.stderr, flush=True),
         evidence={p.repo.lower(): p.qa_storage for p in config.projects if p.qa_storage},
         linear=HttpLinear(linear_key) if linear_key else None,

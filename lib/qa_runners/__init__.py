@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from lib.machines_yml import MachinesConfig
+    from lib.qa_runners.pool import AccountStateReader
 
 AgentStatus = Literal["running", "ended"]
 
@@ -73,7 +74,7 @@ class Runner(Protocol):
 
 _REGISTRY: dict[str, Callable[..., Runner]] = {}
 _ACCEPTS_ACCOUNT_STATES: set[str] = set()
-_FOR_HOST: dict[str, Callable[[MachinesConfig], Runner]] = {}
+_FOR_HOST: dict[str, Callable[[MachinesConfig, AccountStateReader | None], Runner]] = {}
 
 
 def register(
@@ -81,7 +82,7 @@ def register(
     factory: Callable[..., Runner],
     *,
     accepts_account_states: bool = False,
-    for_host: Callable[[MachinesConfig], Runner] | None = None,
+    for_host: Callable[[MachinesConfig, AccountStateReader | None], Runner] | None = None,
 ) -> None:
     _REGISTRY[name] = factory
     if accepts_account_states:
@@ -106,10 +107,12 @@ def create(name: str, account_states: AccountStateReader | None = None) -> Runne
     return factory()
 
 
-def create_for_host(name: str, machines: MachinesConfig | None) -> Runner:
+def create_for_host(
+    name: str, machines: MachinesConfig | None, account_states: AccountStateReader | None = None
+) -> Runner:
     if machines is None or name not in _FOR_HOST:
-        return create(name)
-    return _FOR_HOST[name](machines)
+        return create(name, account_states)
+    return _FOR_HOST[name](machines, account_states)
 
 
 from lib.qa_runners.pool import (  # noqa: E402, F401

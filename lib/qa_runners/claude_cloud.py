@@ -1455,8 +1455,8 @@ class ClaudeCloudRunner:
         return self._cli_version()
 
 
-def _for_host(machines: MachinesConfig) -> ClaudeCloudRunner:
-    return ClaudeCloudRunner(remote=lambda: remote_target_from_machines(machines))
+def _for_host(machines: MachinesConfig, account_states: AccountStateReader | None = None) -> ClaudeCloudRunner:
+    return ClaudeCloudRunner(remote=lambda: remote_target_from_machines(machines), account_states=account_states)
 
 
 register(RUNNER_NAME, ClaudeCloudRunner, accepts_account_states=True, for_host=_for_host)
