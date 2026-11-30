@@ -1,6 +1,6 @@
 # Aut0 cleanup scope (read-only draft, 2026-11-10)
 
-Status: **draft only.** Do not file the Linear ticket, open a PR, or push to `aut0-code/aut0` until Max says go. This is the detail file for plan items 11–12 in [docs/PLAN.md](PLAN.md).
+Status: **draft only.** Do not file the Linear ticket, open a PR, or push to `aut0-code/aut0` until Max says go. This is the detail file for plan items 11–12 in [docs/archive/PLAN-2026-11.md](archive/PLAN-2026-11.md).
 
 Sourced from `dev` of `aut0-code/aut0` on 2026-11-10, plus merged PRs [#1303](https://github.com/aut0-code/aut0/pull/1303), [#1304](https://github.com/aut0-code/aut0/pull/1304) and [#1314](https://github.com/aut0-code/aut0/pull/1314), closed PRs [#1306](https://github.com/aut0-code/aut0/pull/1306), [#1317](https://github.com/aut0-code/aut0/pull/1317) and [#1321](https://github.com/aut0-code/aut0/pull/1321), and open PRs [#1305](https://github.com/aut0-code/aut0/pull/1305) and [#1318](https://github.com/aut0-code/aut0/pull/1318).
 
@@ -153,7 +153,7 @@ File-level keep/remove lists and the drafted `factory.md` are in maxharris1/fact
 
 **Acceptance Criteria:**
 
-1. Root `factory.md` matches the slim format in maxharris1/factory `docs/PLAN.md` section 7 and the Aut0 draft in `docs/AUT0-CLEANUP.md` (Linear tickets, `ship: handoff` to Ready for Review, Max merges, one cross-family reviewer, `verify: verify-aut0`, skills `nsa-process` / `aut0-review` / `verify-aut0`).
+1. Root `factory.md` matches the slim format in maxharris1/factory `docs/archive/PLAN-2026-11.md` section 7 and the Aut0 draft in `docs/AUT0-CLEANUP.md` (Linear tickets, `ship: handoff` to Ready for Review, Max merges, one cross-family reviewer, `verify: verify-aut0`, skills `nsa-process` / `aut0-review` / `verify-aut0`).
 2. `AGENTS.md` has no `## Factory` section and no old-plan host-routing table. It has one pointer to `factory.md`. The pstack skill router remains, including the `statechart` / `create-formal-verification-skill` row, which points at `scripts/statechart-preflight.sh` and `docs/factory/statechart-hosts.md` rather than Factory notes. `.claude/CLAUDE.md` (and any harness adapter that pointed at the Factory section) points at `factory.md`. Statechart preflight instructions in the Codex adapter stay.
 3. `docs/aut-2166-factory-follow-up.md` is gone. These paths remain: `.claude/skills/statechart/`, `.agents/skills/statechart`, `.claude/skills/create-formal-verification-skill/`, `.agents/skills/create-formal-verification-skill`, `scripts/factory/install-statechart-tools.sh`, `scripts/statechart-mise.sh`, `scripts/statechart-preflight.sh`, `scripts/statechart-preflight.test.ts`, `scripts/test-statechart-preflight.sh`, and `docs/factory/statechart-hosts.md` (edited only to drop old-plan host-routing references). `package.json` still has `test:statechart-preflight`.
 4. `scripts/vendor-pstack.sh` does **not** list `statechart` or `create-formal-verification-skill` in `EXCLUDE`. All 53 vendored pstack skills stay. `npm run test:vendor-pstack` and `npm run test:statechart-preflight` still pass. Aut0-owned skills and the open verify-aut0 PRs (#1305, #1318) are untouched.

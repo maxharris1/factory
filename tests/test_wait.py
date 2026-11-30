@@ -666,7 +666,7 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
 def test_no_doc_still_says_orch_refuses_every_harness_exec() -> None:
     # #52 F1.10: `orch job run` runs the command its owning bot passes, so
     # the old blanket rule is no longer true anywhere it is restated.
-    for name in ("docs/SPEC.md", "docs/PLAN.md", "README.md"):
+    for name in ("docs/SPEC.md", "docs/archive/PLAN-2026-11.md", "README.md"):
         text = doc_text(name)
         assert "refuses to exec" not in text, name
 
