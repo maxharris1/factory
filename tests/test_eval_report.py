@@ -301,6 +301,24 @@ def test_rebase_edges_are_charted() -> None:
     assert re.search(r"^\| TRB \|", spec, re.MULTILINE)
 
 
+def test_convergence_labels_are_charted() -> None:
+    spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, dst, spec_dst in (
+        ("REVISE at the cap, still converging, one more round", "fixing", "Fixing"),
+        ("REVISE with a second flat round, stalled", "capped", "Capped"),
+    ):
+        for src in ("Review", "AwaitingOk"):
+            assert spec.count(f"  {src} --> {spec_dst}: {label} (") == 1
+        drawn = [
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        ]
+        assert drawn == [("review", dst)]
+
+
 @pytest.mark.parametrize(
     ("source", "bad", "message"),
     [

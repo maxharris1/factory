@@ -249,6 +249,8 @@ grep -q 'parent merged, retarget rebase, one scoped review' "$RUN_OUT/chart.mmd"
 grep -q 'REVISE repeats a blocking finding, the fix waits for Max' "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop"
 grep -q "approver's go at a repeat stop, the paused fix resumes" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's release"
 grep -q "approver's go names Overrule the finding at a repeat stop" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's Overrule"
+grep -q 'REVISE at the cap, still converging, one more round' "$RUN_OUT/chart.mmd" || fail "chart is missing Continue"
+grep -q 'REVISE with a second flat round, stalled' "$RUN_OUT/chart.mmd" || fail "chart is missing Stalled"
 drawn=$(mktemp)
 add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
 diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"

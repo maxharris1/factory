@@ -1395,8 +1395,23 @@ GatedFirstRoundToQaPark ==
   /\ state = "waiting-max" => paused = "ship"
   /\ state = "ship" => flags.covered /\ qa.run \in {"none", "running", "env-failed"}
 
-ChartSlice ==
-  /\ ~Conv
+\* statechart orders the states of one depth by their TLC text, so this ticket
+\* is high risk and QA-gated: its states sort after every rounds state, and
+\* every rounds id and arrow order keeps its place.
+ConvergenceToStall ==
+  /\ configOk
+  /\ qa.gate
+  /\ ~flags.planOk
+  /\ ~flags.reopenHold
+  /\ ~flags.covered
+  /\ flags.rebase = "none"
+  /\ flags.stack = "none"
+  /\ cap \in {0, 3}
+  /\ counts.gate = 0
+  /\ counts.deaths = 0
+  /\ state \in {"intake", "questions", "building", "review", "fixing", "capped"}
+
+RoundsSlice ==
   /\ ~qa.gate \/ GatedFirstRoundToQaPark
   /\ counts.extra = 0 \/ state = "fixing"
   /\ ~flags.reopenHold \/ (state = "fixing" /\ counts.gate = 0 /\ counts.deaths = 0)
@@ -1408,6 +1423,8 @@ ChartSlice ==
         /\ counts.declines = 0
         /\ counts.gate = 0
         /\ counts.deaths = 0
+
+ChartSlice == IF Conv THEN ConvergenceToStall ELSE RoundsSlice
 
 \* Drawing bound for Linear's hand-off (TL). The chart draws the incident
 \* shapes: a capped or stuck ticket parked and resumed. Section 4.1 states the

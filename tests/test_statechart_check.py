@@ -421,3 +421,40 @@ def test_check_sh_fails_when_the_convergence_probe_does_not_hold(
 
     assert result.returncode != 0
     assert message in result.stderr
+
+
+CONTINUE = "REVISE at the cap, still converging, one more round"
+STALLED = "REVISE with a second flat round, stalled"
+
+
+@pytest.mark.parametrize(
+    ("label", "name"), [(CONTINUE, "Continue"), (STALLED, "Stalled")], ids=["continue", "stalled"]
+)
+def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(
+    tmp_path: Path,
+    label: str,
+    name: str,
+) -> None:
+    _bin_dir, env = sandbox(tmp_path)
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    assert label in text
+    chart = tmp_path / "chart.mmd"
+    chart.write_text(text.replace(label, "REVISE"), encoding="utf-8")
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        FAKE_STATECHART.format(
+            chart=chart,
+            t1_steps="1. brief and acceptance criteria posted: questions",
+            qa_guard=QA_GUARD_BREAKS,
+            trb=TRB_BREAKS,
+            **fixture_breaks(),
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert f"chart is missing {name}" in result.stderr
