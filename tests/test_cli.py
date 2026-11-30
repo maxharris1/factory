@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from lib import cli, waiter
+from lib.commands import db as db_command
 from lib.commands import poll as poll_command
 from lib.commands import qa as qa_command
 from lib.github_actions import GitHubReviewActions
@@ -366,7 +367,7 @@ def test_db_spill_detail_writes_nothing_when_the_backup_fails(
 ) -> None:
     db = _spill_db(tmp_path)
     details = _details(db)
-    real = cli.labelled_backup
+    real = db_command.labelled_backup
 
     def failing(*args):
         if failure == "backup":
@@ -375,7 +376,7 @@ def test_db_spill_detail_writes_nothing_when_the_backup_fails(
         _corrupt(target)
         return target, pruned
 
-    monkeypatch.setattr(cli, "labelled_backup", failing)
+    monkeypatch.setattr(db_command, "labelled_backup", failing)
 
     rc = cli.main(["db-spill-detail", "--db", str(db), "--dir", str(tmp_path / "backups")])
 
@@ -424,7 +425,7 @@ def test_vacuum_runs_only_inside_db_spill_detail() -> None:
         spill = [
             node
             for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "_db_spill_detail" and path.name == "cli.py"
+            if isinstance(node, ast.FunctionDef) and node.name == "_db_spill_detail" and (path.name == "cli.py" or path.parent.name == "commands")
         ]
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
