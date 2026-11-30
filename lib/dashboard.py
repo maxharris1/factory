@@ -320,7 +320,11 @@ ATTENTION_REASONS = (
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
+    attention.DRIVER_WAKE_UNANSWERED,
 )
+DRIVER_INBOX_LIMIT = 200
+PULL_STATES = ("queued", "claimed", "acked", "done")
+_WAKE_COLUMNS = {"pull_state", "payload", "claimed_by", "claimed_at", "finished_at", "result", "created_at"}
 
 HANDOFF_SAVINGS_DEFINITION = (
     "scripted = jobs for claude, codex or cursor that `orch wait` claimed and "
@@ -1045,10 +1049,17 @@ def collect_snapshot(
         "ci_pool": db["ci_pool"],
         "ci_attention": db["ci_attention"],
         "qa": {**db["qa"], "cap": orch.qa.max_cloud_lanes if orch is not None else None},
-        "attention": _attention(
-            db["stuck_tickets"], db["overdue_jobs"], db["paused"], db["attention_flags"],
-            report, db["tickets"],
-        ),
+        "attention": {
+            **_attention(
+                db["stuck_tickets"], db["overdue_jobs"], db["paused"], db["attention_flags"],
+                report, db["tickets"],
+            ),
+            "driver": {
+                "count": len(db["attention_flags"]),
+                "more": max(0, len(db["attention_flags"]) - DRIVER_INBOX_LIMIT),
+            },
+        },
+        "driver_inbox": db["driver_inbox"],
         "health": {**_without_checkout_paths(component_health.report_json(report, now)),
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
@@ -2004,6 +2015,42 @@ def _round(value: object) -> str | None:
     return value if isinstance(value, str) and _ROUND.fullmatch(value) else None
 
 
+def _driver_wakes(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], dict]:
+    if "driver_inbox" not in tables:
+        return {}
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(driver_inbox)")}
+    if not _WAKE_COLUMNS <= columns:
+        return {}
+    rows = connection.execute(
+        """
+        SELECT repo, ticket_id, pull_state, claimed_by, claimed_at, finished_at, result
+        FROM (
+            SELECT lower(json_extract(payload, '$.repo')) AS repo,
+                   CAST(json_extract(payload, '$.ticket_id') AS TEXT) AS ticket_id,
+                   pull_state, claimed_by, claimed_at, finished_at, result,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY lower(json_extract(payload, '$.repo')),
+                                    CAST(json_extract(payload, '$.ticket_id') AS TEXT)
+                       ORDER BY created_at DESC, job_id DESC
+                   ) AS rn
+            FROM driver_inbox
+            WHERE pull_state IS NOT NULL AND json_valid(payload)
+        )
+        WHERE rn = 1
+        """
+    )
+    return {
+        (str(row["repo"]), str(row["ticket_id"])): {
+            "pull_state": _enum(row["pull_state"], PULL_STATES),
+            "claimed_by": _clean(row["claimed_by"], 120) if row["claimed_by"] else None,
+            "claimed_at": epoch.cell(row["claimed_at"]),
+            "finished_at": epoch.cell(row["finished_at"]),
+            "result": _clean(row["result"], 200) if row["result"] else None,
+        }
+        for row in rows
+    }
+
+
 def _read_db(
     connection: sqlite3.Connection,
     now: float,
@@ -2425,7 +2472,9 @@ def _read_db(
             ],
         }
     attention_flags: list[dict] = []
+    driver_inbox: list[dict] = []
     if "needs_attention" in tables:
+        wakes = _driver_wakes(connection, tables)
         finished = (
             """
             LEFT JOIN ticket_state AS state
@@ -2437,19 +2486,25 @@ def _read_db(
         )
         for row in connection.execute(
             f"""
-            SELECT flag.repo, flag.ticket_id, flag.reason, flag.detail
+            SELECT flag.repo, flag.ticket_id, flag.reason, flag.detail, flag.raised_at
             FROM needs_attention AS flag
             {finished}
             ORDER BY {epoch.sql('flag.raised_at')}, flag.repo, flag.ticket_id, flag.reason
             """
         ):
-            attention_flags.append(
-                {
-                    **_ticket_ref(sources, row["repo"], row["ticket_id"], 120),
-                    "reason": _enum(row["reason"], ATTENTION_REASONS),
-                    "detail": _clean(row["detail"]) if row["detail"] is not None else "",
-                }
-            )
+            flag = {
+                **_ticket_ref(sources, row["repo"], row["ticket_id"], 120),
+                "reason": _enum(row["reason"], ATTENTION_REASONS),
+                "detail": _clean(row["detail"]) if row["detail"] is not None else "",
+            }
+            attention_flags.append(flag)
+            if len(driver_inbox) < DRIVER_INBOX_LIMIT:
+                driver_inbox.append({
+                    **flag,
+                    "reason": _clean(row["reason"], 64),
+                    "raised_at": epoch.cell(row["raised_at"]),
+                    "wake": wakes.get((str(row["repo"]).lower(), str(row["ticket_id"]))),
+                })
 
     linear_webhook = None
     health = read_health(connection)
@@ -2577,6 +2632,7 @@ def _read_db(
         "linear_webhook": linear_webhook,
         "feeder": feeder,
         "attention_flags": attention_flags,
+        "driver_inbox": driver_inbox,
         "ci_attention": _ci_attention(connection, tables),
         "held": held,
         "verdicts": verdicts,

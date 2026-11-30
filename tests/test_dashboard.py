@@ -638,6 +638,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "qa",  # QA runs, lanes and queued qa jobs (#790)
         "ci_lane",
         "attention",
+        "driver_inbox",
         "health",  # component heartbeats (#92)
         "feeder",
         "statechart",
