@@ -1,6 +1,6 @@
 # Decisions
 
-New decisions go here, one file per decision. The decision log in [docs/SPEC.md](../SPEC.md#decisions-on-2026-11-10-et) is frozen: its entries stay where they are, and nothing new is added to it. One file per decision means two PRs never edit the same lines.
+New decisions go here, one file per decision. The decision log in [docs/archive/SPEC-decisions-2026-11-10.md](../archive/SPEC-decisions-2026-11-10.md#decisions-on-2026-11-10-et) is frozen: its entries stay where they are, and nothing new is added to it. One file per decision means two PRs never edit the same lines.
 
 ## File name
 
