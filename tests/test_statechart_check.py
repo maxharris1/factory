@@ -128,9 +128,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -144,6 +144,7 @@ case $cfg in
   omit-hold-guard.cfg) {omit_hold_guard} ;;
   omit-tst.cfg) {omit_tst} ;;
   omit-stack-round.cfg) {omit_stack_round} ;;
+  omit-stall.cfg) {omit_stall} ;;
 esac
 exit 0
 """
@@ -151,7 +152,7 @@ exit 0
 QA_GUARD_BREAKS = "breaks ShipNeedsCoveredQa '1. ship = merge, QA covers the head: merged'"
 TRB_BREAKS = "breaks RebaseDecided '1. ready, CI green: review'"
 STACK_RULES = "NoShipIntoParent, StackHeldStartsNoJob, StackDecided, StackSpendsNoRound"
-STACK_FIXTURES = {
+BREAK_FIXTURES = {
     "omit-stack-guard": ("NoShipIntoParent", "ship = merge, QA covers the head", "merged"),
     "omit-hold-guard": (
         "StackHeldStartsNoJob",
@@ -164,13 +165,18 @@ STACK_FIXTURES = {
         "parent merged, retarget rebase, one scoped review",
         "review",
     ),
+    "omit-stall": (
+        "StalledStops",
+        "REVISE at the cap, still converging, one more round",
+        "fixing",
+    ),
 }
 
 
-def stack_breaks(**override: str) -> dict[str, str]:
+def fixture_breaks(**override: str) -> dict[str, str]:
     cases = {
         name.replace("-", "_"): f"breaks {rule} '1. {label}: {end}'"
-        for name, (rule, label, end) in STACK_FIXTURES.items()
+        for name, (rule, label, end) in BREAK_FIXTURES.items()
     }
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
@@ -202,7 +208,7 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
             t1_steps=t1_steps,
             qa_guard=QA_GUARD_BREAKS,
             trb=TRB_BREAKS,
-            **stack_breaks(),
+            **fixture_breaks(),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -246,7 +252,7 @@ def test_check_sh_fails_when_the_qa_guard_fixture_does_not_break(
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=qa_guard,
             trb=TRB_BREAKS,
-            **stack_breaks(),
+            **fixture_breaks(),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -286,7 +292,7 @@ def test_check_sh_fails_when_the_trb_fixture_does_not_break(
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=QA_GUARD_BREAKS,
             trb=trb,
-            **stack_breaks(),
+            **fixture_breaks(),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -298,14 +304,14 @@ def test_check_sh_fails_when_the_trb_fixture_does_not_break(
     assert message in result.stderr
 
 
-@pytest.mark.parametrize("fixture", sorted(STACK_FIXTURES))
+@pytest.mark.parametrize("fixture", sorted(BREAK_FIXTURES))
 @pytest.mark.parametrize("how", ["holds", "ends-elsewhere"])
-def test_check_sh_fails_when_a_stack_fixture_does_not_break(
+def test_check_sh_fails_when_a_break_fixture_does_not_break(
     tmp_path: Path,
     fixture: str,
     how: str,
 ) -> None:
-    rule, label, end = STACK_FIXTURES[fixture]
+    rule, label, end = BREAK_FIXTURES[fixture]
     if how == "holds":
         case = f"printf '## Rules that hold\\n{rule}\\n' > \"$out/report.md\""
         message = f"{fixture} exited 0, expected 1"
@@ -321,7 +327,7 @@ def test_check_sh_fails_when_a_stack_fixture_does_not_break(
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=QA_GUARD_BREAKS,
             trb=TRB_BREAKS,
-            **stack_breaks(**{fixture.replace("-", "_"): case}),
+            **fixture_breaks(**{fixture.replace("-", "_"): case}),
         ),
     )
     env["STATECHART"] = str(fake)
