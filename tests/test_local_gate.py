@@ -42,6 +42,7 @@ from lib.queue import (
 from lib.job_token import PROOF_ENV
 from tests.handoff_store import env_store, serve, serve_handoff
 from tests.pool_helpers import CLAIM_HASH, CLAIM_PROOF
+from tests.spec_docs import spec_text
 from tests.test_factory_md import VALID
 
 REPO = "owner/repo"
@@ -237,7 +238,7 @@ def test_the_gate_runs_in_a_checkout_it_leaves_no_trace_of(box: Box) -> None:
 
 
 def test_the_spec_says_box_checks_run_in_a_throwaway_checkout_of_the_head() -> None:
-    spec = (Path(__file__).resolve().parents[1] / "docs/SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     (bullet,) = [line for line in spec.splitlines() if line.startswith("- `review.pre_ready` is")]
     assert "runs in the job's worktree" not in bullet
     assert "throwaway detached worktree of the ready's head, added from the job's worktree" in bullet

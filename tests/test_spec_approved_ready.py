@@ -1,15 +1,13 @@
 import re
-from pathlib import Path
 
 import pytest
 
 from tests.merge_queue_support import Board, sha
-
-SPEC = Path(__file__).resolve().parents[1] / "docs/SPEC.md"
+from tests.spec_docs import spec_text
 
 
 def _approved_head_rule() -> str:
-    spec = SPEC.read_text(encoding="utf-8")
+    spec = spec_text()
     match = re.search(r"^- \*\*A `ready` at an approved head .*$", spec, re.MULTILINE)
     assert match is not None
     return match.group(0)

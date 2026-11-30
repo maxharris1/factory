@@ -6,11 +6,12 @@ import pytest
 from lib.dispatch.helpers import _route_go
 from lib.factory_md import FactoryRouting
 from lib.role_router import Draw, HarnessShares, central_routing, resolve_slot
+from tests.spec_docs import spec_text
 from tests.test_dispatcher import factory, ticket
 
 ROOT = Path(__file__).resolve().parents[1]
 DECISION = (ROOT / "docs/decisions/1830-gemini-shares.md").read_text()
-SPEC = (ROOT / "docs/SPEC.md").read_text()
+SPEC = spec_text()
 ROUTED = replace(factory(), routing=FactoryRouting(budget="medium"))
 
 

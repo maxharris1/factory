@@ -13,6 +13,7 @@ from lib.evidence.ci import (
     classify_logged,
     failing_tests,
 )
+from tests.spec_docs import spec_text
 
 RUN_URL = "https://github.com/o/r/actions/runs/42"
 PYTEST = FailedCheck("pytest", run_id="42", job_id="7", run_url=RUN_URL, cause="code")
@@ -350,9 +351,7 @@ def test_classify_logged_leaves_a_green_result_alone():
 
 
 def test_the_spec_t2_row_states_the_rerun_and_classification_protocol():
-    from pathlib import Path
-
-    spec = (Path(__file__).parent.parent / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = spec_text()
     row = next(line for line in spec.splitlines() if line.startswith("| T2 |"))
 
     assert "reruns the failed jobs once per head before the gate count moves or a fix is queued" in row
