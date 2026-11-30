@@ -33,16 +33,6 @@ if [[ "$COMMAND" == _supervise ]]; then
     (($# >= 2)) || usage
     STATE="$2"
 fi
-case "$COMMAND" in
-    start | stop | restart | ensure) mkdir -p "$STATE" ;;
-esac
-if [[ -d "$STATE" ]]; then
-    STATE="$(cd "$STATE" && pwd -P)"
-fi
-PIDFILE="${STATE}/qa-worker.pid"
-LOG="${STATE}/qa-worker.log"
-STOPPED="${STATE}/qa-worker.stopped"
-SERVICE_LOCK="${STATE}/qa-worker-service.lock"
 PROC="${ORCH_PROC_DIR:-/proc}"
 CONFIG="${HOME}/.config/factory"
 RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
@@ -95,8 +85,20 @@ refuse_if_retired() {
     exit 79
 }
 
+use_state() {
+    if [[ "${1:-}" == create ]]; then
+        mkdir -p "$STATE" || return
+    fi
+    if [[ -d "$STATE" ]]; then
+        STATE="$(cd "$STATE" && pwd -P)" || return
+    fi
+    PIDFILE="${STATE}/qa-worker.pid"
+    LOG="${STATE}/qa-worker.log"
+    STOPPED="${STATE}/qa-worker.stopped"
+    SERVICE_LOCK="${STATE}/qa-worker-service.lock"
+}
+
 service_lock() {
-    mkdir -p "$STATE"
     exec 9>>"$SERVICE_LOCK"
     if command -v flock >/dev/null 2>&1; then
         flock 9
@@ -166,7 +168,6 @@ supervise() {
 }
 
 start() {
-    mkdir -p "$STATE"
     rm -f "$STOPPED"
     launch
 }
@@ -218,7 +219,6 @@ stop_launch() {
 
 stop() {
     local pid i
-    mkdir -p "$STATE"
     : >"$STOPPED"
     if ! pid="$(running_pid)"; then
         echo "qa worker supervisor is not running"
@@ -265,11 +265,11 @@ status() {
 }
 
 case "$COMMAND" in
-    _supervise) factory_host_pidns_or_refuse _supervise && refuse_if_retired _supervise && supervise ;;
-    start) factory_host_pidns_or_refuse start && refuse_if_retired start && service_lock && refuse_if_retired start && start ;;
-    stop) factory_host_pidns_or_refuse stop && service_lock && stop ;;
-    restart) factory_host_pidns_or_refuse restart && refuse_if_retired restart && service_lock && refuse_if_retired restart && restart ;;
-    ensure) factory_host_pidns_or_refuse ensure && refuse_if_retired ensure && service_lock && refuse_if_retired ensure && ensure ;;
-    status) status ;;
+    _supervise) factory_host_pidns_or_refuse _supervise && refuse_if_retired _supervise && use_state && supervise ;;
+    start) factory_host_pidns_or_refuse start && refuse_if_retired start && use_state create && service_lock && refuse_if_retired start && start ;;
+    stop) factory_host_pidns_or_refuse stop && use_state create && service_lock && stop ;;
+    restart) factory_host_pidns_or_refuse restart && refuse_if_retired restart && use_state create && service_lock && refuse_if_retired restart && restart ;;
+    ensure) factory_host_pidns_or_refuse ensure && refuse_if_retired ensure && use_state create && service_lock && refuse_if_retired ensure && ensure ;;
+    status) use_state && status ;;
     *) usage ;;
 esac

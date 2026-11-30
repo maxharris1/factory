@@ -455,6 +455,24 @@ def test_a_retired_host_starts_no_qa_worker(home: Path, command: str) -> None:
     assert not (_state(home) / "qa-worker.log").exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root creates directories under a read-only parent")
+@pytest.mark.parametrize("command", ["start", "restart", "ensure"])
+def test_a_retired_host_refuses_before_creating_state(home: Path, command: str) -> None:
+    retired = _retire(home)
+    archived = home / "archived"
+    archived.mkdir()
+    archived.chmod(0o555)
+    try:
+        result = _service(home, command, ORCH_STATE_DIR=str(archived / "state"))
+    finally:
+        archived.chmod(0o755)
+
+    assert result.returncode == 79, result.stderr
+    assert str(retired) in result.stderr
+    assert not (archived / "state").exists()
+    assert _starts(home) == []
+
+
 @pytest.mark.parametrize("command", ["start", "restart", "ensure"])
 def test_a_host_retired_while_queued_on_the_service_lock_starts_no_qa_worker(
     home: Path, command: str
@@ -527,6 +545,18 @@ def test_the_service_refuses_outside_the_host_pid_namespace(
     assert (state / "qa-worker.pid").read_text(encoding="utf-8") == "1667506\n"
     assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
     assert _starts(home) == []
+
+
+@pytest.mark.parametrize("command", ["start", "stop", "restart", "ensure"])
+def test_the_pid_namespace_refusal_creates_no_state(home: Path, tmp_path: Path, command: str) -> None:
+    before = sorted(p.relative_to(home) for p in home.rglob("*"))
+    proc = fake_proc(tmp_path, "1728748\t61")
+
+    result = _service(home, command, ORCH_PROC_DIR=str(proc))
+
+    assert result.returncode == 4, result.stderr
+    assert not _state(home).exists()
+    assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
 
 
 def test_status_still_answers_outside_the_host_pid_namespace(home: Path, tmp_path: Path) -> None:
