@@ -85,6 +85,10 @@ one Grok wake for each drop not yet announced, even when the pass raised,
 and the usage-record reminder (lib/usage_record.py `remind`) queues one for
 each manually recorded Cursor reading that went stale.
 
+Reachability. After the sign-in check, `check_reachability` queues one
+`device-unreachable` Grok wake per down stretch for each device probe
+down past the health threshold (lib/signin_wake.py).
+
 Memory. After reconcile and before `check_sign_ins`, `check_memory` reads
 /proc/meminfo and /proc/pressure/memory on each enabled device not
 draining (#1226): on the orch host directly, on any other device in one SSH
@@ -259,6 +263,7 @@ class DeviceMonitor:
         machines_path: Path | None = None,
         sign_ins: SignIns | None = None,
         memory: MemoryRead | None = None,
+        device_wake: Callable[[MachinesConfig, float], object] | None = None,
         cgroup_root: Path = CGROUP_ROOT,
     ):
         self.pool = pool
@@ -270,6 +275,7 @@ class DeviceMonitor:
         self.machines_path = machines_path
         self.sign_ins = sign_ins
         self.memory = memory
+        self.device_wake = device_wake
         self.cgroup_root = cgroup_root
         self._memory_held: set[str] = set()
         self._memory_notes: dict[str, str] = {}
@@ -306,6 +312,10 @@ class DeviceMonitor:
         self._signed = (now, self._stamp)
         self.sign_ins(self.config, now, usage)
         return True
+
+    def check_reachability(self, now: float) -> None:
+        if self.device_wake is not None:
+            self.device_wake(self.config, now)
 
     def check_memory(self, log: Log) -> tuple[tuple[str, str], ...]:
         """Hold each over-limit device `memory-wait`, clear the rest; the held, in order."""

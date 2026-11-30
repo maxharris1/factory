@@ -76,6 +76,7 @@ ACTIONS = (
     "stack-parent-closed",
     "account-signin",
     "usage-record",
+    "device-unreachable",
 )
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
 QA_RECIPIENT = "qa"

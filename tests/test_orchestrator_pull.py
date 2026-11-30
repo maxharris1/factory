@@ -448,6 +448,9 @@ def test_orchestrator_skill_pinned_and_matches_full_wake_table() -> None:
     for phrase in ("`<account>@<device>`", "Tell Max once", "arrive together", "Settings",
                    "Never run a login or copy one from another device"):
         assert phrase in signin
+    unreachable = next(line for line in text.splitlines() if line.startswith("| `device-unreachable` |"))
+    for phrase in ("`ssh@<device>`", "Tell Max once", "fix SSH", "Never run ssh"):
+        assert phrase in unreachable
 
     unit = ROOT / "deploy" / "orch-orchestrator.service"
     assert unit.is_file()

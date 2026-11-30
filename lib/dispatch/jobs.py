@@ -611,8 +611,9 @@ class JobsMixin:
         Runs before T6 looks at timeouts, so T6 sees a lost job as a link
         drop in the same poll. #679: machines.yml is reloaded first. #1226:
         each device's memory is read and an over-limit device held. #1101:
-        the account doctor runs last when due. A failure of any step is
-        recorded and never stops the poll.
+        the account doctor runs when due. #2092: then each device probe down
+        past the health threshold queues one Grok wake. A failure of any step
+        is recorded and never stops the poll.
         """
         if self.devices is None:
             return
@@ -640,6 +641,12 @@ class JobsMixin:
                 check(self.queue.now())
             except Exception as exc:
                 self.record_poll_error("devices", "-", exc, prefix="account doctor:")
+        check_reachability = getattr(self.devices, "check_reachability", None)
+        if check_reachability is not None:
+            try:
+                check_reachability(self.queue.now())
+            except Exception as exc:
+                self.record_poll_error("devices", "-", exc, prefix="device wake:")
 
     def _check_job_states(self) -> None:
         """#75: requeue jobs claimed but never started; fail dead jobs.
@@ -1012,7 +1019,7 @@ class JobsMixin:
         if job.request.recipient == QA_RECIPIENT:
             self.qa.job_failed(job)
             return
-        if job.request.action in ("stuck", "account-signin", "usage-record"):
+        if job.request.action in ("stuck", "account-signin", "usage-record", "device-unreachable"):
             self.queue.mark_failure_handled(job.id)
             return
         if job.request.recipient != "grok" and self._finished_identity(
