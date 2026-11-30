@@ -208,6 +208,7 @@ class GhResult:
     returncode: int
     stdout: str
     stderr: str
+    replayed: bool | None = None
 
 
 Runner = Callable[[Sequence[str], float], GhResult]
