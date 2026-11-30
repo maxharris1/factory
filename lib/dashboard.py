@@ -206,7 +206,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from lib import account_doctor, attention, epoch, exposure
+from lib import account_doctor, attention, disk_wake, epoch, exposure
 from lib import health as component_health
 from lib import live_settings, routing_settings
 from lib.config_overlay import apply_overlay
@@ -326,7 +326,7 @@ ATTENTION_REASONS = (
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
-    attention.DRIVER_WAKE_UNANSWERED,
+    attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH,
 )
 DRIVER_INBOX_LIMIT = 200
 PULL_STATES = ("queued", "claimed", "acked", "done")
