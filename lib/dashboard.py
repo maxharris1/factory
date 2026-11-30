@@ -44,7 +44,8 @@ Health tab, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; they flag nothing.
+with null numbers; each reading past its line is a needs-attention item
+linked to its row on the Health tab.
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
@@ -1723,8 +1724,9 @@ def _attention(
     overdue jobs, tickets flagged needs-attention (a ship that failed and
     will not be retried, a job dedupe dropped: #83, #84), paused tickets
     that are not already listed, then (#92) down components, an unreadable
-    orch.health.db and harnesses whose queued jobs have no live waiter, each
-    linked to the Health tab. `count` heads the attention strip on every page."""
+    orch.health.db, harnesses whose queued jobs have no live waiter and
+    (#2276) disk readings past their line, each linked to the Health tab.
+    `count` heads the attention strip on every page."""
     acting = {(row["repo"], row["ticket_id"]): _acting(row) for row in tickets}
 
     items: list[dict] = []
@@ -1776,6 +1778,11 @@ def _attention(
                       "link": f"health.html#{flag.anchor}",
                       "detail": f"no waiter for {flag.harness} "
                                 f"({count} queued job{'' if count == 1 else 's'})"})
+    for disk in health.disk_alerts if health is not None else ():
+        items.append({"kind": "disk", "repo": "", "ticket_id": "",
+                      "component": f"disk {disk.device} {disk.label}",
+                      "link": f"health.html#{disk.anchor}",
+                      "detail": f"{disk.figure} ({disk.alert})"})
     return {"count": len(items), "items": items}
 
 

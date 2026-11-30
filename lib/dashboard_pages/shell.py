@@ -25,7 +25,7 @@ from lib.dashboard_pages.routing import _routing
 from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_pages.settings import _accounts, _settings
 from lib.dashboard_pages.system import (
-    _BUDGET_STATE, _broken, _components, _log_row, _no_waiter, _POLL_STATE, _rules, _versions,
+    _BUDGET_STATE, _broken, _components, _disk, _log_row, _no_waiter, _POLL_STATE, _rules, _versions,
     version_drift,
 )
 from lib.dashboard_pages.ticket_detail import _ticketview
@@ -561,7 +561,7 @@ _PANELS = {
     "activity.html": (_attention, _relay),
     "efficiency.html": (headroom_row, balance_row, top_row, middle_row, _jobs_lifetime),
     "evals.html": (_evals,),
-    "health.html": (_broken, _components, _versions, _log_row, _settings, _accounts, _routing, _routing_editor, _rules, _no_waiter),
+    "health.html": (_broken, _components, _versions, _disk, _log_row, _settings, _accounts, _routing, _routing_editor, _rules, _no_waiter),
     "job.html": (_board, _tickets),
     "settings.html": (_settings, _accounts),
     "ticket.html": (_ticketview,),
