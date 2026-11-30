@@ -13,7 +13,8 @@ from lib.dashboard_pages import efficiency, shell, usage_chip
 from lib.dashboard_static import read_asset
 from tests import test_dashboard_layout as layout
 from tests.test_dashboard_activity import HARNESS
-from tests.test_dashboard_efficiency import CLAUDE_ONLY, _accounts_snapshot, _usage_snapshot
+from tests.test_dashboard_accounts import recorded_cursor_snapshot
+from tests.test_dashboard_efficiency import CLAUDE_ONLY, NOW, STALE_AT, _accounts_snapshot, _usage_snapshot
 
 OPEN = '<a class="uchip" id="usage-chip" href="efficiency.html#headroom"'
 HIDDEN = f"{OPEN} hidden></a>"
@@ -59,7 +60,7 @@ def _panel_tone(snapshot: dict) -> str:
 
 def _go_stale(entry: dict) -> None:
     for window in efficiency.WINDOWS:
-        entry[window]["state"] = "stale"
+        entry[window] = {**entry[window], "used": None, "state": "stale"}
     entry["headroom"] = None
 
 
@@ -226,6 +227,38 @@ def test_a_harness_with_no_fresh_reading_reads_stale(tmp_path: Path) -> None:
     assert "uc-bar" not in body and "%" not in body and "uc-reset" not in body
     assert re.search(r"\.uc-seg\.stale \.uc-name[^{]*\{color:var\(--muted\)\}", usage_chip.CSS)
     assert re.search(r"\.uc-stale\{[^}]*color:var\(--muted\)", usage_chip.CSS)
+
+
+def _stale_cursor(tmp_path: Path) -> dict:
+    return recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT)
+
+
+def _fresh_cursor(tmp_path: Path) -> dict:
+    return recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=NOW - 3600)
+
+
+def _cursor(snapshot: dict) -> dict:
+    [cursor] = [s for s in _segments(snapshot) if s["harness"] == "cursor"]
+    return cursor
+
+
+def test_a_stale_cursor_segment_keeps_its_last_used_percent_and_age(tmp_path: Path) -> None:
+    snapshot = _stale_cursor(tmp_path)
+    assert _cursor(snapshot) == {"harness": "cursor", "pct": None, "stale_used": 31, "age": "1d 1h"}
+    chip = usage_chip._usage_chip(snapshot)
+    assert (
+        '<span class="uc-seg stale"><span class="uc-name cursor">cursor</span>'
+        '<span class="uc-stale">31% used · stale 1d 1h</span></span>'
+    ) in chip
+    assert "7-day 31% used · stale, read 1d 1h ago" in usage_chip.chip_model(snapshot)["title"]
+
+
+def test_a_fresh_cursor_segment_shows_its_headroom(tmp_path: Path) -> None:
+    snapshot = _fresh_cursor(tmp_path)
+    cursor = _cursor(snapshot)
+    assert (cursor["pct"], "stale_used" in cursor) == (69, False)
+    [line] = [line for line in usage_chip.chip_model(snapshot)["title"].splitlines() if line.startswith("cursor ")]
+    assert line.endswith("69% headroom, 5-hour no reading, 7-day 31% used")
 
 
 @pytest.mark.parametrize(("five_hour", "tone"), [(0.5, "ok"), (0.51, "warn"), (0.8, "warn"), (0.81, "bad")])
@@ -441,6 +474,7 @@ def _hostile(tmp_path: Path) -> dict:
     (_accounts_snapshot, "main"), (_accounts_snapshot, "settings"), (_limited, "main"), (_codex_stale, "main"),
     (_untracked, "main"), (_one_window, "main"), (_hostile, "main"), (_blended, "main"), (_two_providers, "main"),
     (_twenty_percent_trio, "main"), (_three_and_a_half_against_claude_at_four, "main"),
+    (_stale_cursor, "main"), (_fresh_cursor, "main"),
 ])
 def test_the_script_draws_the_chip_the_server_draws(tmp_path: Path, make, page_key: str) -> None:
     snapshot = make(tmp_path / "snap")

@@ -1934,9 +1934,14 @@ with a Codex plan that reports only its 7-day window. Its `used` stays null,
 and the other window alone is then the account's headroom.
 
 A newer `no reading` replaces older numbers. A window that has reset, or a
-reading older than 24 hours, is `stale` and its `used` is null. A Cursor
-account shows the reading `orch usage record` stored on it (source `usage
-record`); with none it shows `not tracked: <reason>` on its own muted row
+reading older than 24 hours, is `stale` and its `used` is null, except that
+a Cursor window whose recorded reading is older than 24 hours but has not
+reset keeps its recorded `used`, shown muted as "31% used · stale, read 1d
+1h ago" on its row and the usage chip. That stale value never counts as
+headroom: when no window is fresh, the account's `headroom` stays null and
+its balance cell shows `stale`. A fresh window beside a stale one is the
+account's headroom on its own. A Cursor account shows the reading `orch usage record` stored on
+it (source `usage record`); with none it shows `not tracked: <reason>` on its own muted row
 with its plan, jobs and devices: the Cursor CLI reports no usage without
 reading its login token. A database without the table shows `no telemetry`.
 

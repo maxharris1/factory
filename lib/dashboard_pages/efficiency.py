@@ -127,6 +127,14 @@ def _tone(room: float) -> str:
     return "ok" if room >= 0.5 else "warn" if room >= 0.2 else "bad"
 
 
+def _window_cell(window: dict, fresh: bool, now: float) -> tuple[str, str | None]:
+    if fresh:
+        return f"{_half_up(window['used'] * 100)}% used", None
+    if window["state"] == "stale" and window["used"] is not None:
+        return f"{_half_up(window['used'] * 100)}% used · stale, read {duration(now - window['observed_at'])} ago", "muted"
+    return "not on this plan" if window["state"] == "not on plan" else window["state"], "muted"
+
+
 def _view(entry: dict, now: float) -> dict:
     state = entry["state"]
     fresh = [w for w in WINDOWS if entry[w]["state"] == "ok"]
@@ -135,9 +143,7 @@ def _view(entry: dict, now: float) -> dict:
         windows = [(state, "muted")] * len(WINDOWS)
         resets = (state, "muted")
     else:
-        windows = [(f"{_half_up(entry[w]['used'] * 100)}% used", None) if w in fresh
-                   else ("not on this plan" if entry[w]["state"] == "not on plan" else entry[w]["state"], "muted")
-                   for w in WINDOWS]
+        windows = [_window_cell(entry[w], w in fresh, now) for w in WINDOWS]
         ends = [entry[w]["resets_at"] for w in fresh if entry[w]["resets_at"] is not None]
         resets = (f"in {duration(min(ends) - now)}", None) if ends else ("no reading", "muted")
     view = {"entry": entry, "windows": windows, "resets": resets, "limit": entry["limit_label"],
@@ -289,7 +295,7 @@ def middle_row(snapshot: dict) -> str:
 
 
 def _room(window: dict) -> str:
-    if window["used"] is None:
+    if window["state"] != "ok":
         return f'<td class="bl-v muted">{_e(window["state"])}</td>'
     return f'<td class="bl-v">{100 - _half_up(window["used"] * 100)}%</td>'
 

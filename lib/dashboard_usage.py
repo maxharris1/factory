@@ -16,7 +16,8 @@ readings name, with the devices its rows name. A row on the reserved device
 external account has none and a cursor account keeps its logins'. Each
 window holds the newest reading across the account's rows and is `ok`,
 `stale` (the window has reset or the reading is older than STALE_SECONDS,
-and `used` is then null), `not on plan` (Codex only: left out of
+and `used` is then null, except that a NOT_TRACKED harness's window that has
+not reset keeps its recorded `used`), `not on plan` (Codex only: left out of
 NOT_ON_PLAN_READINGS fresh readings in a row that report other limits) or
 `no reading`. An account is `not tracked` (its harness is in NOT_TRACKED
 and it has no stored reading; `not_tracked` says why), `no reading` (no row
@@ -122,8 +123,10 @@ def _window(reading: Reading | None, now: float, harness: str) -> dict:
     if reading is None:
         return {"used": None, "resets_at": None, "observed_at": None, "state": "no reading"}
     state = window_state(reading, now, harness)
+    kept = (state == "stale" and harness in NOT_TRACKED
+            and reading.resets_at is not None and reading.resets_at > now)
     return {
-        "used": reading.used if state == "ok" else None,
+        "used": reading.used if state == "ok" or kept else None,
         "resets_at": reading.resets_at,
         "observed_at": reading.observed_at,
         "state": state,
