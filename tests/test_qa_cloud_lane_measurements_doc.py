@@ -121,10 +121,24 @@ def test_cursor_timing_summary_restricts_0_2_to_0_7_range_to_authenticated_calls
 
 
 def test_781_claude_cloud_allowlist_and_end_to_end_measurements_are_recorded() -> None:
-    [allowlist] = [body for name, body in sections().items() if name.endswith("/ Allowlist")]
-    [e2e] = [body for name, body in sections().items() if name.endswith("/ End to end")]
+    claude = under("Claude cloud (2026-11-28)")
+    [allowlist] = [body for name, body in claude.items() if name.endswith("/ Allowlist")]
+    [e2e] = [body for name, body in claude.items() if name.endswith("/ End to end")]
     assert "`hosts_needed`: `storage.googleapis.com`" in allowlist
     assert "`hosts_denied`: none" in allowlist
     assert "session_01Fy3jwQXZ3WUpiYre2CZZbN" in e2e
     assert "86.3s" in e2e
     assert "`PASS`" in e2e
+
+
+def test_781_claude_cloud_lookup_survives_second_runner_subsection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = DOC.read_text(encoding="utf-8")
+    extra = (
+        "\n\n### Cursor cloud (future)\n\n"
+        "#### Allowlist\n\n- `hosts_needed`: `storage.googleapis.com`\n\n"
+        "#### End to end\n\n- **Lane result:** `PASS`\n"
+    )
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: original + extra if self == DOC else Path.read_bytes(self).decode("utf-8"))
+    test_781_claude_cloud_allowlist_and_end_to_end_measurements_are_recorded()
