@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
+import yaml
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
@@ -245,3 +246,40 @@ def test_move_check_runs_against_every_spec_destination():
     result = subprocess.run([sys.executable, *command.split()], cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "missing lines: 0" in result.stdout
+
+
+def front_matter_values(node, key: str) -> list:
+    if isinstance(node, dict):
+        return [v for k, v in node.items() if k == key] + [found for v in node.values() for found in front_matter_values(v, key)]
+    if isinstance(node, list):
+        return [found for v in node for found in front_matter_values(v, key)]
+    return []
+
+
+def repo_policy_claims(text: str) -> list[str]:
+    return [claim for sentence in re.findall(r"This repo sets ([^.]*(?:\.[^\s.][^.]*)*)\.", text) for claim in re.findall(r"`([^`]+)`", sentence)]
+
+
+def test_config_guide_states_this_repos_actual_settings():
+    front = yaml.safe_load((ROOT / "factory.md").read_text(encoding="utf-8").split("---\n")[1])
+    claims = repo_policy_claims((DOCS / "architecture" / "config.md").read_text(encoding="utf-8"))
+    assert len(claims) >= 10
+    wrong = []
+    for claim in claims:
+        (key, value), = yaml.safe_load(claim).items()
+        if front_matter_values(front, key) != [value]:
+            wrong.append(f"{claim} but factory.md has {front_matter_values(front, key)}")
+    assert wrong == []
+
+
+def archive_descriptions() -> dict[str, str]:
+    text = SPEC.read_text(encoding="utf-8")
+    return dict(re.findall(r"^- \[archive/([^\]]+)\]\([^)]+\): (.+)$", text, re.M))
+
+
+def test_the_archive_index_describes_the_whole_decision_log():
+    days = {int(d) for d in re.findall(r"^\| Nov (\d+) ", (DOCS / "archive" / "SPEC-decisions-2026-11-10.md").read_text(encoding="utf-8"), re.M)}
+    description = archive_descriptions()["SPEC-decisions-2026-11-10.md"]
+    claimed = {int(d) for d in re.findall(r"2026-11-(\d\d)", description)}
+    assert days and (not claimed or claimed == days), f"{description!r} names {sorted(claimed)}; the log has rows from Nov {min(days)} to Nov {max(days)}"
+    assert "November" in description or "2026-11" in description

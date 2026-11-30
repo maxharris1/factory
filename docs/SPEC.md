@@ -42,5 +42,5 @@ Frozen history, such as the first plan and the decision log, is in the archive.
 ## Archive
 
 - [archive/PLAN-2026-11.md](archive/PLAN-2026-11.md): the draft plan of 2026-11-10.
-- [archive/SPEC-decisions-2026-11-10.md](archive/SPEC-decisions-2026-11-10.md): the decisions taken on 2026-11-10.
+- [archive/SPEC-decisions-2026-11-10.md](archive/SPEC-decisions-2026-11-10.md): the November 2026 decision log, frozen since `docs/decisions/` took over.
 - [archive/SPEC-checklists-2026-11.md](archive/SPEC-checklists-2026-11.md): the Phase 1, Aut0 cleanup and to-do checklists.
