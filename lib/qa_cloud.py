@@ -670,9 +670,8 @@ class QaWorker:
                 ).fetchone() is not None
             if backed_off:
                 try:
-                    if Detail.of(raw).run_id not in self._plans:
-                        self._settings(job)
-                except Exception as exc:
+                    self._storage(job)
+                except ValueError as exc:
                     self._unplanned(job, exc, now)
                     continue
                 with self.queue.connect() as connection:
@@ -1141,7 +1140,10 @@ class QaWorker:
         plan = self._plans.get(detail.run_id)
         if plan is not None:
             return plan
-        factory, qa, entry = self._settings(job)
+        factory = self.factory(job.request.repo)
+        if factory.qa is None:
+            raise ValueError("factory.md has no qa block")
+        entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = rows[0].base_commit if rows else self.base_commit(job.request.repo, factory.base_branch, detail.head)
         plan = RunPlan(
@@ -1149,22 +1151,19 @@ class QaWorker:
             ticket=job.request.ticket_id,
             detail=detail,
             factory=factory,
-            qa=qa,
+            qa=factory.qa,
             evidence_root=entry.evidence_root.resolve(),
             base_commit=base,
-            slices=plan_slices(detail.ids, detail.regression, qa.lanes),
+            slices=plan_slices(detail.ids, detail.regression, factory.qa.lanes),
         )
         self._plans[detail.run_id] = plan
         return plan
 
-    def _settings(self, job: Job) -> tuple[FactoryConfig, QaConfig, QaStorage]:
-        factory = self.factory(job.request.repo)
-        if factory.qa is None:
-            raise ValueError("factory.md has no qa block")
+    def _storage(self, job: Job) -> QaStorage:
         entry = self.evidence.get(job.request.repo.lower())
         if entry is None:
             raise ValueError("orch.yml has no projects[].qa_storage for this repo")
-        return factory, factory.qa, entry
+        return entry
 
     def _unplanned(self, job: Job, exc: Exception, now: float) -> None:
         reason = f"no plan for {job.request.repo}: {type(exc).__name__}: {exc}"

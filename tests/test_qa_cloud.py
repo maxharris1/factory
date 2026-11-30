@@ -1243,6 +1243,32 @@ def test_a_runner_backoff_restarts_the_wait_while_the_base_fetch_fails(tmp_path:
     assert fetches == []
 
 
+def test_a_runner_backoff_never_reads_factory_md(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    job = lab.enqueue(ids=2)
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    known = lab.worker.factory
+    fetches: list[float] = []
+
+    def outage(repo: str):
+        if lab.run.now[0] < 1300:
+            fetches.append(lab.run.now[0])
+            raise OSError("factory.md returned HTTP 503")
+        return known(repo)
+
+    lab.worker.factory = outage
+    while lab.run.now[0] < 1300:
+        lab.tick()
+    assert fetches == []
+    lab.run.dispatcher.reconcile_jobs()
+    lab.tick()
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert lab.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job) == []
+
+
 def _cancel_by_new_head(lab: Lab) -> None:
     lab.run.finish("codex", "v1")
     lab.run.post("v1", verdict(HEAD_A, "REVISE"))
