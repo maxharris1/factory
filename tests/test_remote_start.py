@@ -44,6 +44,8 @@ from tests.test_dispatcher import (
 )
 from tests.user_manager import scope_refusal
 
+pytestmark = pytest.mark.spawns_group
+
 ROOT = Path(__file__).resolve().parents[1]
 ORCH = ROOT / "bin" / "orch"
 FAKE_SSH = ROOT / "tests" / "fake_ssh.py"

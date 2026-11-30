@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import procs
+
 LIVE_STATE_ENV_PREFIXES = ("ORCH_", "FACTORY_", "LINEAR_WEBHOOK_", "XDG_")
 _live_state_env: dict[str, str] = {}
 _unguarded_env: dict[str, str] = {}
@@ -50,6 +52,11 @@ def pytest_configure(config: pytest.Config) -> None:
     _live_state_env.update({name: os.environ.pop(name) for name in list(os.environ)
                             if name.startswith(LIVE_STATE_ENV_PREFIXES)})
     config.addinivalue_line("markers", "fast: a cross-cutting test review.pre_ready runs before a ready counts (#1026)")
+    config.addinivalue_line(
+        "markers",
+        "spawns_group: the test may spawn an orch-keeper or qa-worker `_supervise` loop; "
+        "teardown kills their process groups",
+    )
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -101,6 +108,9 @@ def reap_home(home: Path) -> None:
 
 
 def _homed(home: Path) -> list[int]:
+    if not Path("/proc/self").exists():
+        paths = (str(home), os.path.realpath(home))
+        return [proc.pid for proc in procs.processes() if any(path in proc.command for path in paths)]
     needle = f"HOME={home}".encode()
     found = []
     for entry in Path("/proc").iterdir():
@@ -285,6 +295,30 @@ def _no_real_db_backup(tmp_path_factory: pytest.TempPathFactory):
         os.environ.pop("ORCH_DB_BACKUP", None)
     else:
         os.environ["ORCH_DB_BACKUP"] = previous
+
+
+@pytest.fixture(autouse=True)
+def _0_reap_spawned_groups(request: pytest.FixtureRequest):
+    if request.node.get_closest_marker("spawns_group") is None:
+        yield
+        return
+    tmp = request.getfixturevalue("tmp_path")
+    try:
+        yield
+    finally:
+        procs.reap([tmp])
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _sweep_spawned_groups(tmp_path_factory: pytest.TempPathFactory):
+    yield
+    if leaked := procs.sweep(tmp_path_factory.getbasetemp(), grace=5):
+        pytest.fail(
+            "orch-keeper or qa-worker `_supervise` loops outlived their tests; the spawning module "
+            "needs `pytestmark = pytest.mark.spawns_group` or its own teardown:\n"
+            + "\n".join(f"pid {proc.pid} cwd {proc.cwd or '?'}: {proc.command[:160]}" for proc in leaked),
+            pytrace=False,
+        )
 
 
 @pytest.fixture(autouse=True)

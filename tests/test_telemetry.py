@@ -42,6 +42,8 @@ from lib.telemetry import (
 from tests.pool_helpers import LOCAL_BOX_MACHINES, pool_claim
 from tests.test_remote_start import past_uncontained
 
+pytestmark = pytest.mark.spawns_group
+
 ROOT = Path(__file__).resolve().parents[1]
 ORCH = ROOT / "bin" / "orch"
 FIXTURES = ROOT / "tests" / "fixtures" / "telemetry"

@@ -46,6 +46,8 @@ from tests.test_remote_start import (
     wait_gone,
 )
 
+pytestmark = pytest.mark.spawns_group
+
 BOOT = "174C3433-704E-4945-8B27-75E60FAA3D00"
 TAG = "0123456789abcdef0123456789abcdef"
 

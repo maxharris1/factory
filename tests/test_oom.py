@@ -14,6 +14,8 @@ from lib.process_tree import RUN_TAG_ENV
 from tests.test_job_run import LOCAL_BOX_MACHINES, _orch, _queue, _running_job
 from tests.test_remote_start import LocalShell, config_of, machines_file
 
+pytestmark = pytest.mark.spawns_group
+
 ROOT = Path(__file__).resolve().parents[1]
 
 linux = pytest.mark.skipif(

@@ -33,6 +33,8 @@ from tests.fake_path import link_path_without
 from tests.test_remote_darwin import Mac
 from tests.test_remote_start import Ssh, gone, kill_quietly, past_uncontained, use_fake_ssh, wait_file, wait_gone
 
+pytestmark = pytest.mark.spawns_group
+
 ALIAS = "fakepc-codex-bot"
 
 # A harness: counts its start, saves its pid and its stdin, prints `lines`

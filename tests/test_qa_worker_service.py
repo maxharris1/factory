@@ -18,11 +18,14 @@ from pathlib import Path
 
 import pytest
 
+from tests import procs
 from tests.conftest import reap_home, sandbox_env
 from tests.procs import alive, open_files
 from tests.test_host_pidns import fake_proc
 from tests.test_oom import linux
 from tests.test_poller_service import fake_systemd, scope_units
+
+pytestmark = pytest.mark.spawns_group
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "orch-qa-worker.service"
@@ -173,6 +176,16 @@ def _wait_for(predicate, seconds: float = 15.0):
 
 def _supervisor(home: Path) -> int:
     return int((_state(home) / "qa-worker.pid").read_text().strip())
+
+
+def test_reap_ends_a_supervisor_and_its_worker_without_stop(home: Path, tmp_path: Path) -> None:
+    started = _service(home, "start")
+    assert started.returncode == 0, started.stderr
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    assert supervisor in [proc.pid for proc in procs.reap([tmp_path])]
+    assert procs.spawned([tmp_path]) == []
+    assert not alive(supervisor) and not alive(worker)
 
 
 def test_start_status_and_stop_drive_one_supervised_worker(home: Path) -> None:
@@ -825,6 +838,7 @@ def _env_seen(home: Path) -> list[dict[str, str]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="reads the worker's /proc/<pid>/cmdline")
 def test_the_worker_gets_env_file_values_only_through_its_environment(home: Path, tmp_path: Path) -> None:
     token, poll_only, shared = (secrets.token_hex(16) for _ in range(3))
     shell = "$(touch $HOME/pwned)"
