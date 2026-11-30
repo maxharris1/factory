@@ -178,14 +178,6 @@ def test_question_parse_agrees_with_the_dispatcher(body: str) -> None:
      [asked("Which cache size?")]),
     ("Questions about the rollout?\n\n## Questions\n- Which cache size?\n",
      [asked("Questions about the rollout?"), asked("Which cache size?")]),
-    ("Which export format?\n- CSV\n- JSON\n\n"
-     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
-     [asked("Which export format?", ["CSV", "JSON"]),
-      asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
-    ("- [product] Which tier ships first?\n\n**Questions:** [default-able] Which cache size?\nDefault: Small",
-     [asked("Which tier ships first?", tag="product"), asked("Which cache size?", default="Small", tag="default-able")]),
-    ("Some context before the questions.\n\n## Questions\n- Which cache size?\n",
-     [asked("Which cache size?")]),
 ])
 def test_parse_questions_reads_a_question_inline_on_its_questions_heading(body: str, expected: list) -> None:
     assert server.parse_questions(HEADER + body) == expected

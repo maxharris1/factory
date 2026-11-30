@@ -1788,10 +1788,9 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
                 if line is not None and (heading := QUESTIONS_HEADING.fullmatch(line.strip()))]
     if not headings:
         return section_questions(lines)
-    preamble = [q for q in section_questions(lines[:headings[0][0]]) if q.tag or "?" in q.text]
     ends = [i for i, _ in headings[1:]] + [len(lines)]
-    return preamble + [question for (start, heading), end in zip(headings, ends)
-                       for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
+    return [question for (start, heading), end in zip(headings, ends)
+            for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
 
 
 def inline_question(heading: re.Match) -> list[str]:
