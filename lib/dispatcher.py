@@ -129,9 +129,6 @@ from lib.dispatch.jobs import (
 from lib.dispatch.merge_queue import (
     MergeQueueMixin,
 )
-from lib.dispatch.plan import (
-    PlanMixin,
-)
 from lib.dispatch.poll import (
     PollLoop,
     PollMixin,
@@ -144,11 +141,7 @@ from lib.dispatch.ready import (
     ReadyMixin,
 )
 from lib.dispatch.rebase import RebaseMixin
-from lib.dispatch.retry import (
-    RetryMixin,
-)
 from lib.dispatch.schema import (
-    SchemaMixin,
     _add_missing_columns,
 )
 from lib.dispatch.ship import (
@@ -226,14 +219,11 @@ class Dispatcher(
     CapsMixin,
     MergeQueueMixin,
     QuestionsMixin,
-    PlanMixin,
-    RetryMixin,
     RebaseMixin,
     JobsMixin,
     DetailMixin,
     TrackingMixin,
     PollMixin,
-    SchemaMixin,
     DispatcherBase,
 ):
     """Composed from the lib/dispatch mixins; it defines no methods of its own."""

@@ -1526,7 +1526,7 @@ class JobsMixin:
                     continue
             elif kind == "plan":
                 reported = _round_number(fields.get("round"))
-                if reported != plan_round(job.request.detail) or not self._t1p_accepted_or_accepts_plan(
+                if reported != plan_round(job.request.detail) or not self.plan.accepted_or_accepts(
                     ticket, item, reported
                 ):
                     continue

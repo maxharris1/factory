@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
 from lib.dispatch.constants import HARNESS_WORK, UPDATE_FAILURES_TO_STOP
 from lib.dispatch.helpers import _comment_link, _queue_state, _scope
 from lib.dispatch.plan import gap_of
+from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, TrackedTicket
+from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
 from lib.handoff import parse_comment
 from lib.job_state import requeue_link_drop
-from lib.queue import SLOTS_TABLE, Job, JobRequest, _job
+from lib.queue import SLOTS_TABLE, Job, JobRequest, SQLiteJobQueue, _job
+
+if TYPE_CHECKING:
+    from lib.dispatch.holds import HoldCoordinator
 
 RetryStep = Literal["replay", "ci-fix", "plan", "build", "update"]
 
@@ -124,27 +128,120 @@ def _clear_stuck(
     )
 
 
-class RetryMixin:
-    def _t_retry(
+@runtime_checkable
+class RetryPort(Protocol):
+    holds: HoldCoordinator
+    qa: QaCoordinator
+
+    def _effective_cap(
+        self,
+        ticket: TrackedTicket,
+        connection: sqlite3.Connection | None = None,
+    ) -> int: ...
+
+    def _enqueue_step(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        request: JobRequest,
+        *,
+        dedupe_key: str,
+    ) -> tuple[Job, Comment | None]: ...
+
+    def _fresh_issue(self, ticket: TrackedTicket) -> TrackedTicket: ...
+
+    def _job_detail(
+        self,
+        ticket: TrackedTicket,
+        *,
+        action: str,
+        head: str | None = None,
+        round_number: int | None = None,
+        instruction: str | None = None,
+        plan_text: str | None = None,
+        resume: bool = False,
+        cap: int | None = None,
+        plan_round: int | None = None,
+        unmapped: str | None = None,
+    ) -> str: ...
+
+    def _lose_running_job(
+        self,
+        connection: sqlite3.Connection,
+        job_id: str,
+        device: str,
+        reason: str,
+        now: float,
+    ) -> tuple[Job, str] | None: ...
+
+    def _posted_handoff(self, job: Job, ticket: TrackedTicket | None) -> Comment | object | None: ...
+
+    def _record_job_event(
+        self,
+        connection: sqlite3.Connection,
+        job: Job,
+        event: str,
+        detail: str,
+        now: float,
+    ) -> None: ...
+
+    def _resumed_step_detail(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        action: str,
+        question_id: str | None,
+    ) -> dict[str, object] | None: ...
+
+    def _trusted(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+        expected_bot: str,
+        *,
+        role: str,
+    ) -> bool: ...
+
+    def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
+
+
+class RetryCoordinator:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        devices: DeviceChecks | None,
+        port: RetryPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.devices = devices
+        self.port = port
+
+    def record(
         self,
         ticket: TrackedTicket,
         comment: Comment,
         fields: Mapping[str, str],
     ) -> tuple[bool, str]:
         if not (
-            self._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
-            and self.holds.may_approve_go(comment.author)
+            self.port._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
+            and self.port.holds.may_approve_go(comment.author)
         ):
             return True, "rejected-retry-author"
         if not parse_comment(comment.body).body.strip():
             return True, "rejected-retry-no-reason"
-        ticket = self._fresh_issue(ticket)
-        with self._connect() as connection:
+        ticket = self.port._fresh_issue(ticket)
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             outcome, state = self._retry_in_transaction(connection, ticket, comment)
             connection.commit()
         if state is not None:
-            self._write_state_label(ticket, state)
+            self.port._write_state_label(ticket, state)
         return True, outcome
 
     def _retry_in_transaction(
@@ -186,21 +283,24 @@ class RetryMixin:
                 state = row["workflow_state"]
                 _clear_stuck(connection, ticket, state, now)
                 self._supersede_stuck(connection, key, keep=job.id)
-            if self._posted_handoff(job, ticket) is not None:
-                return self._record_retry(
-                    connection, ticket, comment, reason, job, "retried-stranded-posted"
+            if self.port._posted_handoff(job, ticket) is not None:
+                return record_retry(
+                    connection, ticket, comment, reason, job, "retried-stranded-posted",
+                    at=self.queue.now(),
                 ), state
             requeue_link_drop(
                 connection, job.id, now=now, reason=f"retry {comment.id}: {detail}"
             )
-            return self._record_retry(
-                connection, ticket, comment, reason, job, "queued-retry-stranded"
+            return record_retry(
+                connection, ticket, comment, reason, job, "queued-retry-stranded",
+                at=self.queue.now(),
             ), state
         if row is None or not row["stuck"]:
-            if self._unlanded_plan(connection, ticket) is not None:
-                job = self._replan_in_transaction(connection, ticket, comment)
-                return self._record_retry(
-                    connection, ticket, comment, None, job, "queued-retry-plan"
+            if self.unlanded_plan(connection, ticket) is not None:
+                job = self.replan_in_transaction(connection, ticket, comment)
+                return record_retry(
+                    connection, ticket, comment, None, job, "queued-retry-plan",
+                    at=self.queue.now(),
                 ), "planning"
             if (
                 row is not None
@@ -209,13 +309,20 @@ class RetryMixin:
                 and ticket.factory.qa is not None
                 and ticket.current_head is not None
             ):
-                return self.qa.rerun_hold_in_transaction(connection, ticket, comment, row)
-            return self._record_retry(
-                connection, ticket, comment, reason, None, "rejected-retry-not-stuck"
+                outcome, job, state = self.port.qa.rerun_hold_in_transaction(
+                    connection, ticket, comment, row
+                )
+                return record_retry(
+                    connection, ticket, comment, None, job, outcome, at=self.queue.now()
+                ), state
+            return record_retry(
+                connection, ticket, comment, reason, None, "rejected-retry-not-stuck",
+                at=self.queue.now(),
             ), None
         if _harness_job_active(connection, key):
-            return self._record_retry(
-                connection, ticket, comment, reason, None, "rejected-retry-job-active"
+            return record_retry(
+                connection, ticket, comment, reason, None, "rejected-retry-job-active",
+                at=self.queue.now(),
             ), None
         newest = _newest_harness_job(connection, key)
         step = _retry_step(
@@ -250,8 +357,8 @@ class RetryMixin:
         )
         self._supersede_stuck(connection, key)
         if step == "update" and state != "updating":
-            return self._record_retry(
-                connection, ticket, comment, reason, None, f"retried-{state}"
+            return record_retry(
+                connection, ticket, comment, reason, None, f"retried-{state}", at=self.queue.now()
             ), state
         request = (
             None
@@ -261,23 +368,24 @@ class RetryMixin:
             )
         )
         if request is None:
-            return self._record_retry(
-                connection, ticket, comment, reason, None, "retried-no-job"
+            return record_retry(
+                connection, ticket, comment, reason, None, "retried-no-job", at=self.queue.now()
             ), state
-        job, _ = self._enqueue_step(
+        job, _ = self.port._enqueue_step(
             connection,
             ticket,
             comment,
             request,
             dedupe_key=f"retry:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
         )
-        return self._record_retry(
+        return record_retry(
             connection,
             ticket,
             comment,
             reason,
             job,
             f"queued-retry-{request.action}",
+            at=self.queue.now(),
         ), state
 
     def _supersede_stuck(
@@ -327,9 +435,9 @@ class RetryMixin:
         reason = retry_stranded(device, row["failing_since"], now)
         if reason is None:
             return None
-        return self._lose_running_job(connection, str(row["id"]), device.name, reason, now)
+        return self.port._lose_running_job(connection, str(row["id"]), device.name, reason, now)
 
-    def _unlanded_plan(
+    def unlanded_plan(
         self, connection: sqlite3.Connection, ticket: TrackedTicket
     ) -> Job | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -365,7 +473,7 @@ class RetryMixin:
             """,
             (superseded.id,),
         ).fetchone() is None:
-            self._record_job_event(
+            self.port._record_job_event(
                 connection,
                 superseded,
                 "handoff-unverified",
@@ -373,7 +481,7 @@ class RetryMixin:
                 self.queue.now(),
             )
 
-    def _replan_in_transaction(
+    def replan_in_transaction(
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
@@ -395,7 +503,7 @@ class RetryMixin:
             (generation, *key),
         )
         superseded = _newest_harness_job(connection, key)
-        job, _ = self._enqueue_step(
+        job, _ = self.port._enqueue_step(
             connection,
             ticket,
             comment,
@@ -407,7 +515,7 @@ class RetryMixin:
                 source_comment_id=comment.id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
                 generation=generation,
-                detail=self._job_detail(ticket, action="plan"),
+                detail=self.port._job_detail(ticket, action="plan"),
             ),
             dedupe_key=f"t1:{_scope(ticket.repo, ticket.ticket_id)}:plan:g{generation}",
         )
@@ -454,19 +562,19 @@ class RetryMixin:
                 return None
             result = ticket.ci.get(head)
             action = "fix"
-            detail = self._job_detail(
+            detail = self.port._job_detail(
                 ticket,
                 action=action,
                 head=head,
                 round_number=round_number,
-                cap=self._effective_cap(ticket, connection),
+                cap=self.port._effective_cap(ticket, connection),
                 instruction=(result.log if result else None) or f"CI failed on {head}",
                 resume=True,
             )
         elif step == "update":
             head = ticket.current_head
             action = "update-from-main"
-            detail = self._job_detail(
+            detail = self.port._job_detail(
                 ticket,
                 action=action,
                 head=head,
@@ -480,7 +588,7 @@ class RetryMixin:
         elif step == "plan":
             action = "plan"
             gap = self._previous_plan_gap(ticket, row) if gaps else None
-            detail = self._job_detail(
+            detail = self.port._job_detail(
                 ticket,
                 action=action,
                 instruction=(
@@ -495,13 +603,13 @@ class RetryMixin:
             )
         else:
             action = "build"
-            prior = self._resumed_step_detail(connection, ticket, comment, action, None)
+            prior = self.port._resumed_step_detail(connection, ticket, comment, action, None)
             plan_text = (prior or {}).get("plan_text")
-            detail = self._job_detail(
+            detail = self.port._job_detail(
                 ticket,
                 action=action,
                 round_number=round_number,
-                cap=self._effective_cap(ticket, connection),
+                cap=self.port._effective_cap(ticket, connection),
                 plan_text=plan_text if isinstance(plan_text, str) and plan_text else None,
                 resume=True,
             )
@@ -532,31 +640,33 @@ class RetryMixin:
             return _comment_link(found)
         return ticket.ticket_url or f"comment:{source}"
 
-    def _record_retry(
-        self,
-        connection: sqlite3.Connection,
-        ticket: TrackedTicket,
-        comment: Comment,
-        stuck_reason: str | None,
-        job: Job | None,
-        outcome: str,
-    ) -> str:
-        connection.execute(
-            """
-            INSERT INTO ticket_retries (
-                repo, ticket_id, comment_id, stuck_reason, resumed_action,
-                job_id, outcome, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ticket.repo.lower(),
-                ticket.ticket_id,
-                comment.id,
-                stuck_reason,
-                None if job is None else job.request.action,
-                None if job is None else job.id,
-                outcome,
-                self.queue.now(),
-            ),
-        )
-        return outcome
+
+def record_retry(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    comment: Comment,
+    stuck_reason: str | None,
+    job: Job | None,
+    outcome: str,
+    *,
+    at: float,
+) -> str:
+    connection.execute(
+        """
+        INSERT INTO ticket_retries (
+            repo, ticket_id, comment_id, stuck_reason, resumed_action,
+            job_id, outcome, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            ticket.repo.lower(),
+            ticket.ticket_id,
+            comment.id,
+            stuck_reason,
+            None if job is None else job.request.action,
+            None if job is None else job.id,
+            outcome,
+            at,
+        ),
+    )
+    return outcome
