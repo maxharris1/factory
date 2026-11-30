@@ -510,7 +510,11 @@ def test_wait_and_job_never_exec_a_harness(tmp_path: Path) -> None:
     serve_handoff(env_store(), job, "1001")
     assert run(["job", "done", "cursor-bot", job.id, "--handoff", "1001"], db, PATH=path, ORCH_JOB_PROOF=line["proof"]).returncode == 0
     assert not marker.exists()
-    for name in ("wait.py", "cli.py"):
+    for name in (
+        "wait.py",
+        "cli.py",
+        *(f"commands/{source.name}" for source in (ROOT / "lib" / "commands").glob("*.py")),
+    ):
         assert _exec_calls(ROOT / "lib" / name) == []
     wait_imports = _imports(ROOT / "lib" / "wait.py")
     assert "subprocess" not in wait_imports
@@ -540,6 +544,7 @@ def test_job_run_only_runs_the_command_its_owning_bot_passes(tmp_path: Path) -> 
     assert not marker.exists()
     for name in (
         "job_run.py", "worktrees.py", "cli.py", "placed_run.py", "remote.py", "device_monitor.py",
+        *(f"commands/{source.name}" for source in (ROOT / "lib" / "commands").glob("*.py")),
     ):
         tree = ast.parse((ROOT / "lib" / name).read_text(encoding="utf-8"))
         literals = {
