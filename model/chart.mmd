@@ -17,130 +17,130 @@ stateDiagram-v2
   class lg4 teal
   class lg5 tan
   s0: intake
-  s1: questions
-  s2: refused
+  s1: refused
+  s2: questions
   s3: building
   s4: planning
   s5: waiting-max
   s6: abandoned
-  s7: done
-  s8: merged
-  s9: plan-check
+  s7: plan-check
+  s8: done
+  s9: merged
   s10: review
-  s11: blocked
-  s12: handed-off
-  s13: post-merge
-  s14: ship
-  s15: stuck
+  s11: handed-off
+  s12: post-merge
+  s13: stuck
+  s14: blocked
+  s15: ship
   s16: fixing
-  s17: awaiting-ok
-  s18: merge-queue
-  s19: waiting-external
-  s20: handed-off-externally
+  s17: handed-off-externally
+  s18: awaiting-ok
+  s19: merge-queue
+  s20: waiting-external
   s21: updating
   s22: capped
   [*] --> s0
-  s0 --> s2: project config invalid
-  s0 --> s1: brief and acceptance criteria posted
-  s1 --> s3: kind=go, queue build
-  s1 --> s4: kind=go, queue plan
-  s1 --> s5: a product question
+  s0 --> s1: project config invalid
+  s0 --> s2: brief and acceptance criteria posted
+  s2 --> s3: kind=go, queue build
+  s2 --> s4: kind=go, queue plan
+  s2 --> s5: a product question
   s3 --> s5: a product question
   s3 --> s10: ready, CI green
-  s4 --> s9: trusted builder posts kind=plan
-  s5 --> s1: Max answers
+  s4 --> s7: trusted builder posts kind=plan
+  s5 --> s2: Max answers
   s5 --> s6: Max drops it
   s5 --> s3: answer, same step resumes
-  s5 --> s12: Max hands it off (answers state=handed-off)
-  s8 --> s7: merged
-  s8 --> s13: project has a post-merge check
-  s9 --> s5: plan over the size line, the split goes to Max
-  s9 --> s6: plan over the size line with a split, file the parts
-  s9 --> s3: every acceptance criterion mapped
-  s9 --> s4: an acceptance criterion is unmapped
-  s10 --> s11: BLOCKED
-  s10 --> s14: APPROVE on the current head
+  s5 --> s11: Max hands it off (answers state=handed-off)
+  s7 --> s5: plan over the size line, the split goes to Max
+  s7 --> s6: plan over the size line with a split, file the parts
+  s7 --> s3: every acceptance criterion mapped
+  s7 --> s4: an acceptance criterion is unmapped
+  s9 --> s8: merged
+  s9 --> s12: project has a post-merge check
+  s3 --> s13: job dies twice (T6) or CI red three times
+  s4 --> s13: job dies twice (T6)
+  s10 --> s14: BLOCKED
+  s10 --> s15: APPROVE on the current head
   s10 --> s16: APPROVE on red CI, CI fix or REVISE, under the round cap or trusted kind=rebase, rebase-only fix
   s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
-  s3 --> s15: job dies twice (T6) or CI red three times
-  s4 --> s15: job dies twice (T6)
-  s11 --> s10: approver's go, fresh review at the same round
-  s11 --> s12: Max hands it off (answers state=handed-off)
-  s12 --> s8: PR merged
-  s12 --> s16: approver's building go within the cap, reopen or trusted kind=rebase, rebase-only fix or approver's go at the cap, one more round
-  s12 --> s10: trusted ready at a new head, within the effective cap
-  s13 --> s7: post-merge fails, follow-up filed or post-merge passes
-  s14 --> s10: head changed and the patch differs or parent merged, retarget rebase, one scoped review
-  s14 --> s17: ship = merge or handoff and the PR is held, QA covers the head
-  s14 --> s12: ship = handoff, QA covers the head
-  s14 --> s18: APPROVE, finish_line merge, QA covers the head
-  s14 --> s8: ship = merge, QA covers the head
-  s14 --> s19: ship = after an approver, QA covers the head
-  s10 --> s15: job dies twice (T6)
-  s15 --> s12: Max hands it off (answers state=handed-off)
-  s15 --> s20: Max moves the Linear issue to a handoff state
+  s11 --> s9: PR merged
+  s11 --> s10: trusted ready at a new head, within the effective cap
+  s11 --> s16: approver's building go within the cap, reopen or trusted kind=rebase, rebase-only fix or approver's go at the cap, one more round
+  s12 --> s8: post-merge fails, follow-up filed or post-merge passes
+  s13 --> s11: Max hands it off (answers state=handed-off)
+  s13 --> s17: Max moves the Linear issue to a handoff state
+  s14 --> s10: approver's go, fresh review at the same round
+  s14 --> s11: Max hands it off (answers state=handed-off)
+  s15 --> s10: head changed and the patch differs or parent merged, retarget rebase, one scoped review
+  s15 --> s18: ship = merge or handoff and the PR is held, QA covers the head
+  s15 --> s11: ship = handoff, QA covers the head
+  s15 --> s19: APPROVE, finish_line merge, QA covers the head
+  s15 --> s9: ship = merge, QA covers the head
+  s15 --> s20: ship = after an approver, QA covers the head
+  s10 --> s13: job dies twice (T6)
   s16 --> s10: ready, CI green
-  s16 --> s14: ready at the approved patch, CI green
+  s16 --> s15: ready at the approved patch, CI green
   s16 --> s5: a product question
   s5 --> s10: approver's go names Overrule the finding at a repeat stop, review at the same round or answer, same step resumes
   s5 --> s16: approver's go at a repeat stop, the paused fix resumes or approver's building go on an unsat= REVISE, fix round or answer, same step resumes
-  s17 --> s10: head changed and the patch differs
-  s17 --> s16: REVISE, under the round cap or PR dirty or behind, base update or trusted kind=rebase, rebase-only fix
-  s17 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
-  s17 --> s12: approver's OK at the head, ship = handoff, finish_line ready-for-review or Max hands it off (answers state=handed-off)
-  s17 --> s18: approver's OK at the head, finish_line merge
-  s17 --> s8: approver's OK at the head, or approver removes a label-only hold
-  s18 --> s3: trusted kind=go, queue build
-  s18 --> s4: trusted kind=go, queue plan
-  s18 --> s6: PR closed unmerged
-  s18 --> s8: poller squash-merges the queue head (clean, CI green, approval covers the head), or the merge is observed
-  s18 --> s10: trusted ready at a new head, within the effective cap
-  s18 --> s21: PR conflicts with base, update-from-main queued
-  s19 --> s8: OK names the previewed SHA
-  s19 --> s12: Max hands it off (answers state=handed-off)
-  s20 --> s6: Linear Canceled
-  s20 --> s7: Linear Done, PR not merged
-  s20 --> s8: Linear Done, PR merged
-  s20 --> s15: Linear back to a started state, the prior state resumes
-  s9 --> s15: gaps a second time
-  s16 --> s15: CI red three times or job dies twice (T6)
+  s17 --> s6: Linear Canceled
+  s17 --> s8: Linear Done, PR not merged
+  s17 --> s9: Linear Done, PR merged
+  s17 --> s13: Linear back to a started state, the prior state resumes
+  s7 --> s13: gaps a second time
+  s18 --> s10: head changed and the patch differs
+  s18 --> s16: REVISE, under the round cap or PR dirty or behind, base update or trusted kind=rebase, rebase-only fix
+  s18 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
+  s18 --> s11: approver's OK at the head, ship = handoff, finish_line ready-for-review or Max hands it off (answers state=handed-off)
+  s18 --> s19: approver's OK at the head, finish_line merge
+  s18 --> s9: approver's OK at the head, or approver removes a label-only hold
+  s19 --> s3: trusted kind=go, queue build
+  s19 --> s4: trusted kind=go, queue plan
+  s19 --> s6: PR closed unmerged
+  s19 --> s9: poller squash-merges the queue head (clean, CI green, approval covers the head), or the merge is observed
+  s19 --> s10: trusted ready at a new head, within the effective cap
+  s19 --> s21: PR conflicts with base, update-from-main queued
+  s20 --> s9: OK names the previewed SHA
+  s20 --> s11: Max hands it off (answers state=handed-off)
+  s16 --> s13: CI red three times or job dies twice (T6)
   s21 --> s10: non-trivial update, cross-family re-review
-  s21 --> s18: trivial update, approval carried
+  s21 --> s19: trivial update, approval carried
   s10 --> s22: REVISE at the cap
-  s14 --> s5: QA environment fails twice at one head
-  s21 --> s15: two failed updates (update-failed-2)
-  s18 --> s16: trusted kind=rebase, rebase-only fix
-  s19 --> s16: trusted kind=rebase, rebase-only fix or declined
+  s15 --> s5: QA environment fails twice at one head
+  s21 --> s13: two failed updates (update-failed-2)
+  s19 --> s16: trusted kind=rebase, rebase-only fix
+  s20 --> s16: trusted kind=rebase, rebase-only fix or declined
   s22 --> s10: approver's go names Overrule the finding, review at the same round
+  s22 --> s17: Max moves the Linear issue to a handoff state
   s22 --> s16: trusted kind=rebase, rebase-only fix or Max okays one more round
-  s22 --> s12: Max hands it off (answers state=handed-off)
-  s22 --> s20: Max moves the Linear issue to a handoff state
-  s17 --> s22: REVISE at the cap
-  s20 --> s22: Linear back to a started state, the prior state resumes
-  s5 --> s14: answer, QA runs again at the same head
-  s19 --> s15: 3rd decline
+  s22 --> s11: Max hands it off (answers state=handed-off)
+  s18 --> s22: REVISE at the cap
+  s17 --> s22: Linear back to a started state, the prior state resumes
+  s5 --> s15: answer, QA runs again at the same head
+  s20 --> s13: 3rd decline
   s3 --> s3: CI red, fix
   s16 --> s16: CI red, fix
   class s0 blue
-  class s1 blue
-  class s2 tan
+  class s1 tan
+  class s2 blue
   class s3 orange
   class s4 purple
   class s5 blue
   class s6 tan
-  class s7 teal
+  class s7 purple
   class s8 teal
-  class s9 purple
+  class s9 teal
   class s10 yellow
-  class s11 tan
+  class s11 teal
   class s12 teal
-  class s13 teal
-  class s14 teal
-  class s15 tan
+  class s13 tan
+  class s14 tan
+  class s15 teal
   class s16 orange
-  class s17 teal
+  class s17 tan
   class s18 teal
   class s19 teal
-  class s20 tan
+  class s20 teal
   class s21 teal
   class s22 yellow
