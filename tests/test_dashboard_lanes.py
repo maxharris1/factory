@@ -1387,18 +1387,18 @@ def _place(connection: sqlite3.Connection, job: str, device: str, harness: str =
     )
 
 
-def _cloud_qa(tmp_path: Path) -> tuple[dict, Path, Path, MachinesConfig]:
-    db, machines, config = _pool_db(tmp_path)
+def _cloud_qa(tmp_path: Path) -> dict:
+    db, machines, _ = _pool_db(tmp_path)
     with sqlite3.connect(db) as connection:
         for n in range(3):
             _place(connection, f"pc-{n}", "pc")
         for n in range(11):
             add_job(connection, f"qa-{n:02}", action="qa", recipient="qa", state="running", ticket_id=str(100 + n))
-    return collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=machines), db, machines, config
+    return collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=machines)
 
 
 def test_cloud_qa_jobs_stay_off_the_orch_host_row(tmp_path: Path) -> None:
-    snapshot, *_ = _cloud_qa(tmp_path)
+    snapshot = _cloud_qa(tmp_path)
     qa = [row for row in snapshot["running"] if row["recipient"] == "qa"]
     assert len(qa) == 11 and all(row["device"] is None for row in qa), qa
     held = {row["name"]: row["held"] for row in snapshot["slots"]["devices"]}
@@ -1413,7 +1413,7 @@ def test_cloud_qa_jobs_stay_off_the_orch_host_row(tmp_path: Path) -> None:
 
 @needs_node
 def test_the_page_script_keeps_cloud_qa_jobs_off_the_orch_host_row(tmp_path: Path) -> None:
-    snapshot, *_ = _cloud_qa(tmp_path)
+    snapshot = _cloud_qa(tmp_path)
     lanes = _run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
     pc = lanes.split('data-device="pc"')[1].split('data-device="')[0]
     assert '<span class="sub">3 / 6 slots</span>' in pc, pc
