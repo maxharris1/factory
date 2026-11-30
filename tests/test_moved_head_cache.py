@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands import poll
 from lib.dispatcher import Dispatcher
 from lib.queue import SQLiteJobQueue
 from lib.secret_scan import ScanResult
@@ -97,7 +98,7 @@ def test_the_live_probe_reads_the_fetched_clone_against_origin_base(
         return READ
 
     monkeypatch.setattr(cli.worktrees, "fetched_clone", fetched_clone)
-    monkeypatch.setattr(cli, "moved_head_probe", probe)
+    monkeypatch.setattr(poll, "moved_head_probe", probe)
 
     assert cli._moved_head_probe("acme/widgets", "main", OK, HEAD) == READ
     assert fetched == [("acme/widgets", (OK, HEAD))]
