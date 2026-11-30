@@ -50,8 +50,7 @@ DEFAULT_URL_TEMPLATE = "https://github.com/{repo}.git"
 DEFAULT_GC_HOURS = 24.0
 NETWORK_TIMEOUT_SECONDS = 900.0
 LOCAL_TIMEOUT_SECONDS = 120.0
-# Above NETWORK_TIMEOUT_SECONDS, which one git call may hold the lock for.
-CLONE_LOCK_WAIT_SECONDS = 1200.0
+CLONE_LOCK_WAIT_SECONDS = NETWORK_TIMEOUT_SECONDS + 300.0
 KEPT_REF = "refs/orch-kept/{job_id}"
 PATCH = "worktree.patch"
 INDEX_PATCH = "index.patch"
@@ -220,10 +219,6 @@ def _prepare_locked(
 def _corrupt_clone_locked(
     root: Path, checkout: JobCheckout, error: WorktreeError, log: Log | None
 ) -> str | None:
-    """Set a corrupt clone aside and return None, or say why the job needs a
-    standalone checkout. Re-raises error when the clone is not the problem
-    or a rerun's worktree depends on it.
-    """
     clone = checkout.clone
     if not clone.exists() or _clone_sound(clone):
         raise error
@@ -253,7 +248,6 @@ def _prepare_standalone(
             raise WorktreeError(f"{path} exists and is not this job's checkout")
         if log is not None:
             log(f"standalone checkout {path}: {reason}")
-        # The record's live owner is what keeps job cleanup off a folder in use.
         _write_record(standalone, pid)
         try:
             _git(path.parent, "clone", "--no-checkout", "--quiet", url, str(path), network=True)
@@ -335,7 +329,7 @@ def detached_checkout(root: Path, repo: str, head: str, template: str) -> Iterat
                 with _clone_lock(clone):
                     _pin_then_prune_locked(clone)
             except WorktreeError:
-                pass  # the next prepare or finish prunes it
+                pass
 
 
 def _adopt_kept(
@@ -383,7 +377,7 @@ def _adopt_kept(
 def finish(checkout: JobCheckout, log: Log) -> bool:
     """Remove a finished job's worktree unless it holds work. True if removed.
 
-    Decided under the clone lock: if another live `orch job run` has taken
+    Decided under its lock: if another live `orch job run` has taken
     the worktree over (its record names another live owner), it is kept.
     """
     with _checkout_lock(checkout):
@@ -713,7 +707,6 @@ def _read_record(record: Path) -> dict | None:
 
 
 def _remove_locked(checkout: JobCheckout) -> None:
-    """Remove the checkout; the caller holds its lock."""
     if checkout.path.is_symlink():
         raise WorktreeError(f"{checkout.path} is a symlink, not a job worktree")
     if checkout.standalone:
@@ -734,7 +727,6 @@ def _remove_locked(checkout: JobCheckout) -> None:
 
 
 def _require_checkout_of(folder: Path, checkout: JobCheckout) -> None:
-    # folder may be the checkout renamed aside, so a standalone's git dir comes from folder.
     _require_worktree_of(folder, folder / ".git" if checkout.standalone else checkout.clone)
 
 
@@ -971,7 +963,6 @@ def _clone_lock(clone: Path) -> AbstractContextManager[None]:
 
 
 def _standalone_lock(checkout: JobCheckout) -> Path:
-    # Not <job-id>.lock: job cleanup holds that one while it calls keep_work.
     return checkout.path.with_name(f"{checkout.job_id}.git.lock")
 
 
