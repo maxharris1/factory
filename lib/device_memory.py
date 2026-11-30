@@ -34,7 +34,6 @@ def linux_reading(meminfo: str | None, pressure: str | None) -> MemoryReading:
 
 
 def darwin_reading(memsize: str | None, vm_stat: str | None) -> MemoryReading:
-    """`sysctl -n hw.memsize` and `vm_stat` output; available is free + inactive + speculative pages."""
     return MemoryReading(
         available=_vm_stat_available(vm_stat),
         total=_count((memsize or "").strip()),

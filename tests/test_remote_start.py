@@ -3643,7 +3643,6 @@ def test_a_disabled_or_draining_device_is_never_read(tmp_path: Path) -> None:
 
 
 def fake_tools(root: Path, **outputs: str | None) -> Path:
-    """An executable per keyword that prints its text, or exits 1 when the text is None."""
     root.mkdir(parents=True, exist_ok=True)
     for name, text in outputs.items():
         path = root / name
