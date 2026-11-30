@@ -1380,6 +1380,26 @@ def test_a_github_failure_reading_the_head_shows_its_status(
     assert_no_canary(act_client, audit)
 
 
+@pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])
+def test_github_401_on_head_clears_session_cookie_and_signs_out(
+    serve_actions, fake_github, require_auth_reads: bool, expected_path: str
+) -> None:
+    client = serve_actions(require_auth_reads=require_auth_reads)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert "factory_session" in client.cookies
+
+    fake_github.fail = 401
+    status, data = client.post("/api/head", {"repo": REPO, "pr": 34})
+    assert (status, data) == (502, {"error": "github", "github_status": 401})
+    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert any(
+        c.startswith("factory_session=;") and "Max-Age=0" in c and expected_path in c
+        for c in set_cookies
+    ), set_cookies
+    assert "factory_session" not in client.cookies
+    assert client.session() == {"signed_in": False, "account_signin": False}
+
+
 def test_gh_result_renders_the_github_status_and_hint(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
