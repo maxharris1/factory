@@ -15,7 +15,8 @@ takes a dated snapshot, weekly/orch-<Monday>.db, the baseline that
 over Monday takes it on its first later cycle that week. Snapshots dated
 more than KEEP_WEEKS weeks before the current Monday are deleted; the
 newest is always kept. An operator-compressed orch-<Monday>.db.gz counts as
-that week's snapshot; nothing here compresses one.
+that week's snapshot; nothing here compresses one. eval-report reads only a
+plain SQLite file, so gunzip a .db.gz before passing it as --baseline.
 
 `orch db-backup <label>` takes a labelled copy before a manual write to the
 database, manual/orch-<UTC stamp>-<label>.db beside the rolling copy (#654). A
@@ -23,7 +24,9 @@ stamp already taken moves to the next free second, so no copy replaces another.
 Each one, and the poller once a day, keeps the newest KEEP_LABELLED and any
 younger than LABELLED_MIN_AGE and deletes the rest with their -wal and -shm
 files. The stamp in the name, not the mtime, is a copy's age. A .db.gz
-copy counts the same.
+copy counts the same, and the -wal and -shm of its uncompressed original go
+with it. A -wal or -shm with no copy beside it holds no keep slot; it is
+deleted once LABELLED_MIN_AGE old.
 
 Once a day the poller prunes the dated orch*.db* copies taken by hand in the
 backup root, beside the rolling copy, by the same rule, reading each one's
@@ -65,9 +68,8 @@ LABELLED_MIN_AGE = timedelta(hours=48)
 LABELLED_PRUNE_EVERY = timedelta(days=1)
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _STAMP = "%Y%m%dT%H%M%SZ"
-_LABELLED_NAME = re.compile(rf"orch-(\d{{8}}T\d{{6}}Z)-({_LABEL.pattern})\.db(?:\.gz)?")
-_SIBLINGS_THEN_BACKUP = ("-wal", "-shm", "")
-_SNAPSHOT_SIBLINGS = ("-wal", "-shm", "-journal")
+_LABELLED_NAME = re.compile(rf"orch-(\d{{8}}T\d{{6}}Z)-({_LABEL.pattern})\.db")
+_SIDECARS = ("-wal", "-shm", "-journal")
 _SNAPSHOT_DATE = re.compile(
     r"(\d{4})-?(\d{2})-?(\d{2})(?:[T_-]?(\d{2})[-:]?(\d{2})[-:]?(\d{2})Z?)?"
 )
@@ -150,12 +152,12 @@ def backup(db: Path, dest: Path) -> None:
     _check_apart(db, dest)
     if not db.exists():
         raise BackupError(f"database {db} does not exist")
-    _sync_job_detail(db, dest)
+    _sync_job_detail(db, dest, incremental=True)
     _copy(db, dest)
-    _sync_job_detail(db, dest)
+    _sync_job_detail(db, dest, incremental=True)
 
 
-def _sync_job_detail(source_db: Path, target_db: Path) -> None:
+def _sync_job_detail(source_db: Path, target_db: Path, *, incremental: bool) -> None:
     src_dir = source_db.parent / job_detail.DIRECTORY
     if not src_dir.is_dir():
         return
@@ -170,7 +172,7 @@ def _sync_job_detail(source_db: Path, target_db: Path) -> None:
         dst = dst_dir / src.name
         try:
             source = src.stat()
-            data = None if _same_file_facts(source, dst) else src.read_bytes()
+            data = None if incremental and _same_file_facts(source, dst) else src.read_bytes()
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -384,7 +386,9 @@ def week_monday(now: datetime) -> date:
 
 def weekly_snapshot(db: Path, directory: Path, now: datetime) -> Path:
     """Take this week's dated snapshot of db into directory unless it, or its
-    .gz, exists, then prune snapshots past KEEP_WEEKS; return the snapshot."""
+    .gz, exists, then prune snapshots past KEEP_WEEKS; return the snapshot.
+    The path returned is the .gz when only that exists; gunzip it before
+    eval-report reads it."""
     _check_apart(db, directory / "orch.db")
     monday = week_monday(now)
     target = directory / f"orch-{monday.isoformat()}.db"
@@ -455,61 +459,71 @@ def _link_to_first_free_stamp(
 
 
 def prune_labelled(directory: Path, now: datetime) -> list[Path]:
-    """Delete the labelled backups past the newest KEEP_LABELLED that are at
-    least LABELLED_MIN_AGE old, with their -wal and -shm files; return them."""
+    """Prune the labelled backups in directory by _prune_backups; return the
+    files deleted."""
     if not directory.exists():
         return []
-    stale = _past_retention(
-        [
-            (stamp, path)
-            for path in directory.iterdir()
-            if (stamp := _labelled_stamp(path.name)) is not None
-        ],
-        now,
-    )
-    for path in stale:
-        for suffix in _SIBLINGS_THEN_BACKUP:
-            path.with_name(path.name + suffix).unlink(missing_ok=True)
-    return stale
+    files = [path for path in directory.iterdir() if path.is_file()]
+    return _prune_backups(files, _labelled_stamp, now)
 
 
-def prune_snapshots(backup: Path, now: datetime) -> list[Path]:
-    """Delete the dated orch*.db* copies in backup's directory past the newest
-    KEEP_LABELLED that are at least LABELLED_MIN_AGE old, with their -wal,
-    -shm and -journal files; return them. backup itself is never one."""
+def prune_snapshots(db: Path, backup: Path, now: datetime) -> list[Path]:
+    """Prune the dated orch*.db* copies in backup's directory by
+    _prune_backups; return the files deleted. backup itself is never one,
+    and a backup directory inside db's own is refused before anything is read."""
+    _check_apart(db, backup)
     root = backup.parent
     if not root.exists():
         return []
-    keys: dict[str, datetime] = {}
-    for path in root.iterdir():
-        name = path.name
-        if not name.startswith("orch") or ".db" not in name or name.endswith(".tmp"):
-            continue
-        key = _snapshot_key(name)
-        if key == backup.name or not path.is_file():
-            continue
-        if (stamp := _snapshot_stamp(key)) is not None:
-            keys[key] = stamp
-    stale = _past_retention([(stamp, root / key) for key, stamp in keys.items()], now)
-    for path in stale:
-        for suffix in (*_SNAPSHOT_SIBLINGS, ""):
-            path.with_name(path.name + suffix).unlink(missing_ok=True)
-    return stale
-
-
-def _past_retention(stamped: list[tuple[datetime, Path]], now: datetime) -> list[Path]:
-    return [
+    files = [
         path
-        for stamp, path in sorted(stamped)[:-KEEP_LABELLED]
-        if now - stamp >= LABELLED_MIN_AGE
+        for path in root.iterdir()
+        if path.name.startswith("orch")
+        and ".db" in path.name
+        and not path.name.endswith(".tmp")
+        and path.is_file()
     ]
+    return _prune_backups(
+        files, lambda base: None if base == backup.name else _snapshot_stamp(base), now
+    )
 
 
-def _snapshot_key(name: str) -> str:
-    for suffix in _SNAPSHOT_SIBLINGS:
+def _prune_backups(
+    files: list[Path], stamp_of: Callable[[str], datetime | None], now: datetime
+) -> list[Path]:
+    """Group files by backup base name. A group holding base or base.gz is a
+    backup; the newest KEEP_LABELLED backups are kept and older ones at least
+    LABELLED_MIN_AGE old are deleted whole, sidecars first. A group with only
+    sidecars holds no slot and is deleted once LABELLED_MIN_AGE old. Return
+    each deleted backup's primaries and each deleted orphan's files."""
+    groups: dict[str, list[Path]] = {}
+    for path in files:
+        groups.setdefault(_backup_base(path.name), []).append(path)
+    backups: list[tuple[datetime, str]] = []
+    orphans: list[tuple[datetime, str]] = []
+    for base, members in groups.items():
+        if (stamp := stamp_of(base)) is None:
+            continue
+        primary = any(path.name in (base, base + ".gz") for path in members)
+        (backups if primary else orphans).append((stamp, base))
+    deleted: list[Path] = []
+    for stamp, base in [*sorted(backups)[:-KEEP_LABELLED], *orphans]:
+        if now - stamp < LABELLED_MIN_AGE:
+            continue
+        primaries = (base, base + ".gz")
+        members = sorted(groups[base], key=lambda path: path.name in primaries)
+        for path in members:
+            path.unlink(missing_ok=True)
+        deleted.extend([path for path in members if path.name in primaries] or members)
+    return deleted
+
+
+def _backup_base(name: str) -> str:
+    for suffix in _SIDECARS:
         if name.endswith(suffix):
-            return name.removesuffix(suffix)
-    return name
+            name = name.removesuffix(suffix)
+            break
+    return name.removesuffix(".gz")
 
 
 def _snapshot_stamp(name: str) -> datetime | None:
@@ -555,7 +569,7 @@ def restore(backup_path: Path, db: Path) -> datetime:
         raise BackupError(f"backup {backup_path} failed integrity_check")
     _copy(backup_path, db, _hold_steps)
     try:
-        _sync_job_detail(backup_path, db)
+        _sync_job_detail(backup_path, db, incremental=False)
     except BackupError:
         db.unlink(missing_ok=True)
         raise
@@ -667,11 +681,12 @@ class CycleBackup:
         if self.pruned_at is None or now - self.pruned_at >= LABELLED_PRUNE_EVERY:
             self.pruned_at = now
             try:
+                _check_apart(self.db, self.labelled / "orch.db")
                 prune_labelled(self.labelled, now)
             except Exception as exc:
                 self.record_error("backup", "-", f"labelled-prune:{type(exc).__name__}")
             try:
-                prune_snapshots(self.dest, now)
+                prune_snapshots(self.db, self.dest, now)
             except Exception as exc:
                 self.record_error("backup", "-", f"snapshot-prune:{type(exc).__name__}")
 

@@ -2903,7 +2903,7 @@ That appends `TIMESTAMP repo=<owner/name> pr=<n> message from=<bot> to=<bot> kin
 bin/orch eval-report --db ~/.local/share/factory/backup/orch.db --baseline o4-orch.db
 ```
 
-`--db` prints the SF-10 metrics (#209) of an `orch.db` backup beside the `--baseline` snapshot (O4's). Both are opened read-only. A metric whose source a snapshot does not record prints `unrecorded`; [`lib/eval_report.py`](lib/eval_report.py) lists where each metric comes from.
+`--db` prints the SF-10 metrics (#209) of an `orch.db` backup beside the `--baseline` snapshot (O4's). Both are opened read-only. Both must be plain SQLite files, so decompress a `.db.gz` snapshot with `gunzip -k` first. A metric whose source a snapshot does not record prints `unrecorded`; [`lib/eval_report.py`](lib/eval_report.py) lists where each metric comes from.
 
 ## Model family
 

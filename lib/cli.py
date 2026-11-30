@@ -298,7 +298,8 @@ eval-report --db PATH --baseline PATH
   the --input report as JSON.
   --db prints the #209 metrics of a backed-up orch.db, opened read-only,
   beside those of the --baseline snapshot (O4's), then the --db
-  snapshot's QA section, split by runner.
+  snapshot's QA section, split by runner. Both must be plain SQLite
+  files; gunzip -k a .db.gz snapshot first.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]

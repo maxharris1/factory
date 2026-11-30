@@ -4,6 +4,7 @@ and restored when it is missing."""
 from __future__ import annotations
 
 import gc
+import gzip
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -96,7 +97,12 @@ def test_backup_failure_is_a_poll_error_not_a_crash(tmp_path: Path, monkeypatch)
     assert not inside.exists()
     with queue.connect() as connection:
         errors = [row[0] for row in connection.execute("SELECT error FROM poll_errors")]
-    assert errors == ["backup:BackupError", "weekly-snapshot:BackupError"]
+    assert errors == [
+        "backup:BackupError",
+        "weekly-snapshot:BackupError",
+        "labelled-prune:BackupError",
+        "snapshot-prune:BackupError",
+    ]
 
 
 def test_restore_db_restores_a_missing_db(tmp_path: Path, capsys) -> None:
@@ -768,7 +774,7 @@ def test_prune_snapshots_keeps_the_newest_five_and_recent_ones(tmp_path: Path) -
     for name in old[:2]:
         (root / f"{name}-wal").write_bytes(b"")
 
-    deleted = prune_snapshots(root / "orch.db", NOW)
+    deleted = prune_snapshots(tmp_path / "state" / "orch.db", root / "orch.db", NOW)
 
     assert sorted(path.name for path in deleted) == sorted(old[:4])
     assert _names(root) == sorted([*old[4:], *kept_fixed, "job-detail", "manual", "weekly"])
@@ -792,7 +798,7 @@ def test_prune_snapshots_reads_dated_names_in_several_shapes(tmp_path: Path) -> 
     for name in shapes[:2]:
         (root / f"{name}-shm").write_bytes(b"")
 
-    prune_snapshots(root / "orch.db", NOW)
+    prune_snapshots(tmp_path / "state" / "orch.db", root / "orch.db", NOW)
 
     assert _names(root) == sorted(shapes[2:])
 
@@ -805,7 +811,7 @@ def test_prune_snapshots_never_deletes_the_rolling_backup(tmp_path: Path) -> Non
     for day in range(1, 8):
         (root / f"orch-2026-10-{day:02d}.db").write_bytes(b"")
 
-    prune_snapshots(rolling, NOW)
+    prune_snapshots(tmp_path / "state" / "orch.db", rolling, NOW)
 
     assert rolling.exists()
 
@@ -822,3 +828,120 @@ def test_cycle_prunes_stale_root_snapshots_once_a_day(tmp_path: Path) -> None:
 
     assert sorted(path.name for path in dest.parent.glob("orch-*.db")) == stale[2:]
     assert dest.exists()
+
+
+def _sqlite(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE t (x)")
+        connection.commit()
+    return path
+
+
+def test_cycle_never_prunes_the_databases_own_directory(tmp_path: Path) -> None:
+    db = _sqlite(tmp_path / "orch-2026-10-01.db")
+    for day in range(2, 7):
+        _sqlite(tmp_path / f"orch-2026-10-{day:02d}.db")
+    (tmp_path / "manual").mkdir()
+    for day in range(1, 8):
+        (tmp_path / "manual" / f"orch-202610{day:02d}T000000Z-fix.db").write_bytes(b"")
+    errors: list[str] = []
+    at = datetime(2026, 11, 30, tzinfo=UTC)
+
+    CycleBackup(db, tmp_path / "orch.db", lambda *error: errors.append(error[2]), clock=lambda: at)()
+
+    assert db.exists()
+    assert len(list(tmp_path.glob("orch-2026-10-*.db"))) == 6
+    assert len(list((tmp_path / "manual").iterdir())) == 7
+    assert "snapshot-prune:BackupError" in errors
+    assert "labelled-prune:BackupError" in errors
+
+
+def test_prune_snapshots_keeps_five_real_backups_past_an_orphan_sidecar(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    backups = [f"orch-2026-10-{day:02d}.db" for day in range(1, 6)]
+    for name in backups:
+        _sqlite(root / name)
+    orphan = root / "orch-2026-10-06.db-wal"
+    orphan.write_bytes(b"")
+
+    deleted = prune_snapshots(tmp_path / "state" / "orch.db", root / "orch.db", NOW)
+
+    assert deleted == [orphan]
+    assert _names(root) == backups
+
+
+def test_prune_deletes_a_compressed_backups_original_sidecars(tmp_path: Path) -> None:
+    manual = tmp_path / "manual"
+    manual.mkdir()
+    names = [f"orch-202610{day:02d}T000000Z-before-update.db" for day in range(1, 7)]
+    for name in names:
+        (manual / name).write_bytes(b"")
+    oldest = manual / names[0]
+    oldest.rename(manual / f"{names[0]}.gz")
+    for suffix in ("-wal", "-shm"):
+        (manual / f"{names[0]}{suffix}").write_bytes(b"")
+
+    prune_labelled(manual, datetime(2026, 11, 30, tzinfo=UTC))
+
+    assert _names(manual) == names[1:]
+
+
+def test_prune_deletes_old_orphan_labelled_sidecars(tmp_path: Path) -> None:
+    manual = tmp_path / "manual"
+    names = _make(manual, *(timedelta(days=days) for days in range(3, 8)))
+    orphan = manual / f"{_labelled_name(NOW - timedelta(days=9))}-wal"
+    orphan.write_bytes(b"")
+    young = manual / f"{_labelled_name(NOW - timedelta(hours=1))}-shm"
+    young.write_bytes(b"")
+
+    prune_labelled(manual, NOW)
+
+    assert _names(manual) == sorted([*names, young.name])
+
+
+def test_prune_snapshots_deletes_a_compressed_copys_original_sidecars(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    root.mkdir()
+    names = [f"orch-2026-10-{day:02d}.db" for day in range(1, 7)]
+    for name in names:
+        (root / name).write_bytes(b"")
+    (root / names[0]).rename(root / f"{names[0]}.gz")
+    (root / f"{names[0]}-wal").write_bytes(b"")
+
+    prune_snapshots(tmp_path / "state" / "orch.db", root / "orch.db", NOW)
+
+    assert _names(root) == names[1:]
+
+
+def test_restore_writes_saved_job_detail_over_a_same_size_same_mtime_file(
+    tmp_path: Path,
+) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    saved = tmp_path / "share" / "backup" / "orch.db"
+    local = _detail(queue.path, "a.json", b'{"instruction": "right"}', 1_700_000_000)
+    backup(queue.path, saved)
+    queue.path.unlink()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{queue.path}{suffix}").unlink(missing_ok=True)
+    _detail(queue.path, "a.json", b'{"instruction": "wrong"}', 1_700_000_000)
+
+    restore(saved, queue.path)
+
+    assert local.read_bytes() == b'{"instruction": "right"}'
+
+
+def test_eval_report_names_gunzip_for_a_compressed_baseline(tmp_path: Path, capsys) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    weekly = tmp_path / "share" / "backup" / "weekly"
+    snapshot = weekly_snapshot(queue.path, weekly, datetime(2026, 11, 16, 0, 5, tzinfo=ET))
+    compressed = snapshot.with_name(snapshot.name + ".gz")
+    compressed.write_bytes(gzip.compress(snapshot.read_bytes()))
+    snapshot.unlink()
+    assert weekly_snapshot(queue.path, weekly, datetime(2026, 11, 17, tzinfo=ET)) == compressed
+    capsys.readouterr()
+
+    code = cli.main(["eval-report", "--db", str(queue.path), "--baseline", str(compressed)])
+
+    assert code == 1
+    assert f"gunzip -k {compressed}" in capsys.readouterr().err

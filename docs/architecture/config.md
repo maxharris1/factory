@@ -431,9 +431,11 @@ has it soon after midnight Monday, and a poller down over Monday takes it
 on its first later cycle that week. Snapshots dated more than four weeks
 before the current Monday are deleted, and the newest is always kept. An
 operator-compressed `.db.gz` copy counts as a snapshot (weekly or labelled)
-and is pruned the same way. A failed snapshot is one `poll_errors` row
-(`weekly-snapshot:<ErrorClass>`).
-These are the `--baseline` inputs for `orch eval-report --db`.
+and is pruned the same way, with the `-wal` and `-shm` of its uncompressed
+original. A `-wal` or `-shm` with no copy beside it holds no keep slot. A
+failed snapshot is one `poll_errors` row (`weekly-snapshot:<ErrorClass>`).
+These are the `--baseline` inputs for `orch eval-report --db`. A `.db.gz`
+snapshot must be decompressed with `gunzip -k` before it is one.
 
 **Linear webhook (optional, issue #55).** `linear_webhook` turns on
 `orch linear-webhook serve`, a small stdlib HTTP server on `bind` (an IP
