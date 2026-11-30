@@ -10,6 +10,8 @@ from lib.device_memory import (
     over_limit,
 )
 
+pytestmark = pytest.mark.device_memory
+
 GIB_KB = 1024 * 1024
 
 

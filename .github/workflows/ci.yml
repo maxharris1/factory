@@ -138,7 +138,7 @@ jobs:
       - run: pytest tests/test_process_discovery.py tests/test_remote_tree.py tests/test_remote_start.py::test_a_lost_box_jobs_untagged_orphan_born_after_the_last_look_is_killed -p no:xdist -s -rs
       - run: pytest tests/test_job_run.py -k macos -p no:xdist -s -rs -v
       - run: pytest tests/test_qa_evidence_recycle.py -p no:xdist -rs
-      - run: pytest tests/test_device_memory.py tests/test_remote_start.py -k "memory or orch_host" -p no:xdist -s -rs -v
+      - run: pytest tests/test_device_memory.py tests/test_remote_start.py -m device_memory -p no:xdist -s -rs -v
 
   macos-pickup:
     needs: changes

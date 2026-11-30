@@ -3702,6 +3702,7 @@ def real_reader_setup(tmp_path: Path):
     return queue, monitor, transport, box, pc, now
 
 
+@pytest.mark.device_memory
 def test_a_remote_device_is_read_in_one_ssh_call_with_a_10_second_timeout(tmp_path: Path) -> None:
     queue, monitor, transport, box, pc, now = real_reader_setup(tmp_path)
     fake_proc(pc, LOW, CALM)
@@ -3727,6 +3728,7 @@ def test_a_remote_device_is_read_in_one_ssh_call_with_a_10_second_timeout(tmp_pa
     assert len(transport.captured) == 2
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize("code", [255, 124])
 def test_a_failed_or_timed_out_ssh_read_is_logged_and_clears_the_hold(
     tmp_path: Path, code: int
@@ -3763,6 +3765,7 @@ def test_a_reader_that_raises_fails_open_for_that_device_alone(tmp_path: Path) -
     assert "memory-wait off box" in [line.split(" (")[0] for line in lines]
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize(
     ("meminfo", "pressure", "reason"),
     [
@@ -3789,6 +3792,7 @@ def test_a_missing_file_is_logged_and_a_good_reading_of_the_other_still_judges(
         assert any(line.startswith("memory read box") and missing in line for line in lines)
 
 
+@pytest.mark.device_memory
 def test_a_device_with_no_proc_is_never_held(tmp_path: Path) -> None:
     queue, monitor, transport, box, pc, now = real_reader_setup(tmp_path)
     fake_proc(pc, LOW, PRESSED)
@@ -3853,6 +3857,7 @@ def test_a_mac_whose_vm_stat_fails_is_logged_by_name_and_never_held(tmp_path: Pa
     assert lines == ["memory read pc: vm_stat missing"]
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize(
     ("memsize", "vm_stat", "reading"),
     [
@@ -3872,6 +3877,7 @@ def test_a_mac_orch_host_runs_sysctl_and_vm_stat_itself(
     assert [argv for argv, _ in transport.captured] == [["sysctl", "-n", "hw.memsize"], ["vm_stat"]]
 
 
+@pytest.mark.device_memory
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads the real Mac's sysctl and vm_stat")
 def test_real_mac_memory_reads_on_the_host_and_over_ssh(tmp_path: Path) -> None:
     memsize = int(
@@ -3967,6 +3973,7 @@ def blocked_devices(dispatcher: Dispatcher) -> set[str]:
     return set(device_pool.placement_blocks(dispatcher.queue, dispatcher.devices.config, None).devices)
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize(
     "recovered", [(AMPLE, CALM), (None, None), TimeoutError("ssh timed out")]
 )
@@ -3996,6 +4003,7 @@ def test_clearing_a_memory_hold_neither_prolongs_nor_erases_an_unreachable_backo
     assert "box" not in blocked_devices(dispatcher), "the memory renewals never extended it"
 
 
+@pytest.mark.device_memory
 def test_the_orch_host_is_read_directly_even_when_it_is_not_the_local_device(
     tmp_path: Path,
 ) -> None:
@@ -4029,6 +4037,7 @@ devices:
     assert blocked_devices(dispatcher) == {"pc"}
 
 
+@pytest.mark.device_memory
 def test_a_hold_runs_180s_from_when_the_slow_reads_finish(tmp_path: Path) -> None:
     now = [1000.0]
 
