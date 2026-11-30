@@ -118,7 +118,8 @@ GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 (session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
 in wait.comment_id, read with his token: id, author, created_at, url, text
 (the body cut to 8000 characters) and truncated. An unnamed id is 404 before
-GitHub is called.
+GitHub is called. A comment is cached 60 seconds, and a session past 30
+GitHub reads in a minute gets 429 rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -1061,6 +1062,7 @@ class Actions:
         self.lock = threading.Lock()
         self.flows: dict[str, Flow] = {}
         self.sessions: dict[str, Session] = {}
+        self.asks = AskReads()
 
     @property
     def session(self) -> Session | None:
@@ -1689,6 +1691,10 @@ def comment_target(row: dict) -> Target | None:
 
 
 MAX_ASK_TEXT = 8000
+ASK_CACHE_SECONDS = 60
+ASK_READS_PER_MINUTE = 30
+ASK_READ_WINDOW = 60
+MAX_ASK_CACHE = 256
 
 
 class Ask(NamedTuple):
@@ -1722,6 +1728,38 @@ def read_ask(comment_id: str, comment: dict) -> Ask:
         raise ApiError(502, "github")
     return Ask(comment_id, author, created_at, url, body[:MAX_ASK_TEXT],
                len(body) > MAX_ASK_TEXT, {})
+
+
+class AskReads:
+    def __init__(self) -> None:
+        self.clock: Callable[[], float] = time.monotonic
+        self.lock = threading.Lock()
+        self.cache: dict[tuple[str, str], tuple[float, Ask]] = {}
+        self.reads: dict[str, list[float]] = {}
+
+    def read(self, session_id: str, repo: str, comment_id: str,
+             fetch: Callable[[], Ask]) -> Ask:
+        key = (repo.casefold(), comment_id)
+        now = self.clock()
+        with self.lock:
+            cached = self.cache.get(key)
+            if cached is not None and now - cached[0] < ASK_CACHE_SECONDS:
+                return cached[1]
+            self.reads = {sid: kept for sid, times in self.reads.items()
+                          if (kept := [t for t in times if now - t < ASK_READ_WINDOW])}
+            times = self.reads.setdefault(session_id, [])
+            if len(times) >= ASK_READS_PER_MINUTE:
+                raise ApiError(429, "rate-limited",
+                               retry_after=math.ceil(times[0] + ASK_READ_WINDOW - now))
+            times.append(now)
+        ask = fetch()
+        with self.lock:
+            self.cache = {k: entry for k, entry in self.cache.items()
+                          if now - entry[0] < ASK_CACHE_SECONDS}
+            while len(self.cache) >= MAX_ASK_CACHE:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[key] = (now, ask)
+        return ask
 
 
 def _audit_value(value: object) -> str | None:
@@ -2068,7 +2106,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             status = read_status(self.server.root_fd)  # type: ignore[attr-defined]
             if not snapshot_names_comment(status, repo, comment_id):
                 raise ApiError(404, "not-in-snapshot")
-            ask = read_ask(comment_id, actions.comment(session, repo, comment_id))
+            ask = actions.asks.read(
+                session.session_id, repo, comment_id,
+                lambda: read_ask(comment_id, actions.comment(session, repo, comment_id)))
         except ApiError as exc:
             self._json(exc.status, exc.body, self._ended_session_cookies(actions, exc))
             return
