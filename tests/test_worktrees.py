@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -378,30 +379,30 @@ def test_gc_refuses_a_symlinked_jobs_directory(tmp_path: Path, origin: dict) -> 
     assert any("symlink" in line for line in messages), messages
 
 
-def test_gc_rechecks_owner_and_work_under_the_clone_lock(
+def test_gc_rechecks_owner_and_work_under_the_job_lock(
     tmp_path: Path, origin: dict, monkeypatch
 ) -> None:
     # Regression (#52 F1.3): gc checked the owner and keep_reason, then took
-    # the clone lock and force-removed. A job re-run that reused and dirtied
+    # the lock and force-removed. A job re-run that reused and dirtied
     # the worktree in between lost its checkout.
     root = tmp_path / "work"
     checkout = prepare(root, origin, 1, origin["main"])
     _age(root, 1, 30)
     _orphan_pid(root, 1)
-    real_lock = worktrees._clone_lock
+    real_lock = worktrees._job_locked
     fired: list[bool] = []
 
     @contextmanager
-    def reuse_first(clone: Path):
+    def reuse_first(job):
         if not fired:
             fired.append(True)
             # A new `orch job run` (this live process) takes the job over.
             prepare(root, origin, 1, origin["main"], pid=os.getpid())
             (checkout.path / "wip.txt").write_text("new work\n", encoding="utf-8")
-        with real_lock(clone):
-            yield
+        with real_lock(job) as loaded:
+            yield loaded
 
-    monkeypatch.setattr(worktrees, "_clone_lock", reuse_first)
+    monkeypatch.setattr(worktrees, "_job_locked", reuse_first)
     messages: list[str] = []
     assert worktrees.gc(root, older_than_hours=24, log=messages.append) == 0
 
@@ -922,3 +923,261 @@ def test_keep_work_bundles_a_standalone_checkouts_unpushed_commits(
     git("fetch", "-q", str(dest / worktrees.BUNDLE), "HEAD", cwd=fresh)
     assert git("rev-parse", "FETCH_HEAD", cwd=fresh) == commit
     assert git("show", f"{commit}:README", cwd=fresh) == "local"
+
+
+def _start(fn) -> tuple[threading.Thread, dict]:
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def _result(started: tuple[threading.Thread, dict], timeout: float = 60):
+    thread, outcome = started
+    thread.join(timeout)
+    assert not thread.is_alive(), "the thread did not finish"
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def _assert_checked_out(checkout, head: str) -> None:
+    assert (checkout.path / ".git").exists(), f"{checkout.path} was deleted under its job"
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == head
+    assert checkout.record.is_file(), "the job's record was deleted"
+
+
+def test_a_same_id_prepare_during_a_standalone_fallback_leaves_a_usable_checkout(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.3)
+    lock = _clone_lock_file(root)
+    lock.parent.mkdir(parents=True)
+    holder = lock.open("a+")
+    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+    second: list = []
+
+    def log(message: str) -> None:
+        if "standalone checkout" not in message or second:
+            return
+        monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 30.0)
+        holder.close()
+        second.append(_start(lambda: prepare(root, origin, 1, origin["main"])))
+        second[0][0].join(3)
+
+    first = _start(lambda: prepare(root, origin, 1, origin["main"], log=log))
+    first[0].join(60)
+    assert second, "the first prepare never fell back to a standalone checkout"
+    _assert_checked_out(_result(second[0]), origin["main"])
+    _assert_checked_out(_result(first), origin["main"])
+
+
+def test_a_prepare_racing_finish_on_a_standalone_gets_a_usable_checkout(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    checkout = _standalone(root, origin, 1, monkeypatch)
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 30.0)
+    deciding, resume = threading.Event(), threading.Event()
+    real_keep_reason = worktrees.keep_reason
+
+    def held_keep_reason(*args, **kwargs):
+        if not deciding.is_set():
+            deciding.set()
+            assert resume.wait(30), "finish was never released"
+        return real_keep_reason(*args, **kwargs)
+
+    monkeypatch.setattr(worktrees, "keep_reason", held_keep_reason)
+    finishing = _start(lambda: worktrees.finish(checkout, lambda _m: None))
+    assert deciding.wait(30), "finish never reached its keep decision"
+    preparing = _start(lambda: prepare(root, origin, 1, origin["main"]))
+    time.sleep(0.5)
+    resume.set()
+
+    _result(finishing)
+    _assert_checked_out(_result(preparing), origin["main"])
+
+
+def test_a_lock_waiter_holds_the_lock_file_new_lockers_open_after_removal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 30.0)
+    path = tmp_path / "locks" / "job.git.lock"
+    first_holds, first_release = threading.Event(), threading.Event()
+    second_holds, second_release = threading.Event(), threading.Event()
+
+    def hold(holds: threading.Event, release: threading.Event, unlink: bool) -> None:
+        with worktrees._flock(path):
+            holds.set()
+            assert release.wait(30)
+            if unlink:
+                path.unlink()
+
+    first = _start(lambda: hold(first_holds, first_release, True))
+    assert first_holds.wait(30)
+    second = _start(lambda: hold(second_holds, second_release, False))
+    time.sleep(0.3)
+    assert not second_holds.is_set(), "the second locker entered while the first held the lock"
+    first_release.set()
+    _result(first)
+    assert second_holds.wait(30), "the second locker never got the lock"
+    try:
+        with path.open("a+") as handle:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        second_release.set()
+        _result(second)
+
+
+def test_a_standalone_prepare_killed_after_cloning_is_finished_by_the_rerun(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.3)
+    real_target = worktrees._target
+
+    def killed(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    with _held(_clone_lock_file(root)):
+        monkeypatch.setattr(worktrees, "_target", killed)
+        with pytest.raises(KeyboardInterrupt):
+            prepare(root, origin, 1, origin["pr"])
+        monkeypatch.setattr(worktrees, "_target", real_target)
+        checkout = prepare(root, origin, 1, origin["pr"])
+
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == origin["pr"]
+    assert (checkout.path / "README").is_file(), "the rerun left an empty working tree"
+    assert (checkout.path / "README").read_text() == "pr\n"
+    assert json.loads(checkout.record.read_text()).get("start") == origin["pr"]
+
+
+def test_a_worktree_prepare_killed_after_worktree_add_is_finished_by_the_rerun(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    real_git = worktrees._git
+
+    def killed_after_add(cwd, *args, **kwargs):
+        if args[:2] == ("worktree", "add"):
+            real_git(cwd, "worktree", "add", "--no-checkout", *args[2:], **kwargs)
+            raise KeyboardInterrupt
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(worktrees, "_git", killed_after_add)
+    with pytest.raises(KeyboardInterrupt):
+        prepare(root, origin, 1, origin["main"])
+    monkeypatch.setattr(worktrees, "_git", real_git)
+
+    checkout = prepare(root, origin, 1, origin["main"])
+
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == origin["main"]
+    assert (checkout.path / "README").is_file(), "the rerun left an empty working tree"
+    assert (checkout.path / "README").read_text() == "one\n"
+
+
+def test_finish_keeps_a_standalone_whose_commits_are_only_on_a_local_branch(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    checkout = _standalone(root, origin, 1, monkeypatch)
+    git("switch", "-q", "-c", "wip", cwd=checkout.path)
+    (checkout.path / "README").write_text("on a branch\n", encoding="utf-8")
+    git("commit", "-q", "-am", "wip", cwd=checkout.path)
+    git("checkout", "-q", "--detach", origin["main"], cwd=checkout.path)
+    messages: list[str] = []
+
+    assert worktrees.finish(checkout, messages.append) is False, messages
+    assert any("unpushed commits" in message for message in messages), messages
+    assert (checkout.path / ".git").is_dir()
+
+
+def test_a_bundle_of_a_standalone_does_not_need_a_pr_head_the_origin_dropped(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    dest = tmp_path / "kept"
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.2)
+    with _held(_clone_lock_file(root)):
+        checkout = prepare(root, origin, 1, origin["pr"])
+    _assert_standalone(checkout, origin["pr"])
+    (checkout.path / "README").write_text("child\n", encoding="utf-8")
+    git("commit", "-q", "-am", "child", cwd=checkout.path)
+    child = git("rev-parse", "HEAD", cwd=checkout.path)
+    bare = str(origin["bare"])
+    git("-C", bare, "update-ref", "-d", "refs/pull/7/head")
+    git("-C", bare, "reflog", "expire", "--expire=now", "--all")
+    git("-C", bare, "gc", "-q", "--prune=now")
+    dropped = subprocess.run(["git", "-C", bare, "cat-file", "-e", origin["pr"]],
+                             capture_output=True, check=False)
+    assert dropped.returncode != 0, "the origin still has the PR head"
+
+    worktrees.keep_work(root, checkout.record, checkout.path, dest)
+
+    bundle = dest / worktrees.BUNDLE
+    fresh = tmp_path / "fresh"
+    git("clone", "-q", bare, str(fresh))
+    verified = subprocess.run(["git", "bundle", "verify", str(bundle)], cwd=fresh,
+                              capture_output=True, text=True, check=False)
+    assert verified.returncode == 0, verified.stderr
+    git("fetch", "-q", str(bundle), "HEAD", cwd=fresh)
+    assert git("rev-parse", "FETCH_HEAD", cwd=fresh) == child
+
+
+def test_retry_adopts_a_kept_standalone_checkout(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    first = _standalone(root, origin, 1, monkeypatch)
+    (first.path / "README").write_text("half done\n", encoding="utf-8")
+    git("commit", "-q", "-am", "attempt 1", cwd=first.path)
+    commit = git("rev-parse", "HEAD", cwd=first.path)
+    assert worktrees.finish(first, lambda _m: None) is False
+    _orphan_pid(root, 1)
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 30.0)
+
+    retry = prepare(root, origin, 2, origin["main"], adopt=job_id(1))
+
+    assert git("rev-parse", "HEAD", cwd=retry.path) == commit, "the retry did not adopt job 1's work"
+    assert (retry.path / "README").read_text() == "half done\n"
+    assert not first.path.exists()
+    assert not first.record.exists()
+    record = json.loads(retry.record.read_text())
+    assert record["standalone"] is True
+    assert record["start"] == origin["main"]
+
+
+def test_gc_removes_a_standalone_whose_prepare_was_killed_after_cloning(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.3)
+
+    def killed(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worktrees, "_target", killed)
+    with _held(_clone_lock_file(root)), pytest.raises(KeyboardInterrupt):
+        prepare(root, origin, 1, origin["pr"])
+    path = root / "jobs" / job_id(1)
+    assert (path / ".git").is_dir()
+    dest = tmp_path / "kept"
+    worktrees.keep_work(root, path.with_suffix(".json"), path, dest)
+    assert not dest.exists(), "keep_work saved a half-made checkout as work"
+    _age(root, 1, 30)
+    _orphan_pid(root, 1)
+    messages: list[str] = []
+
+    assert worktrees.gc(root, older_than_hours=24, log=messages.append) == 0
+
+    assert not path.exists(), messages
+    assert not path.with_suffix(".json").exists()

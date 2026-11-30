@@ -1504,6 +1504,27 @@ def test_a_dead_owners_standalone_checkout_with_an_unpushed_commit_is_retired_an
     assert git_out(fresh, "show", f"{commit}:tracked.txt") == "committed, never pushed"
 
 
+def test_a_dead_owners_standalone_with_commits_only_on_a_local_branch_is_bundled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_standalone(tmp_path, root, monkeypatch)
+    start = git_out(folder, "rev-parse", "HEAD")
+    git_out(folder, "switch", "-q", "-c", "wip")
+    make_work(folder, "unpushed-commit")
+    commit = git_out(folder, "rev-parse", "HEAD")
+    git_out(folder, "checkout", "-q", "--detach", start)
+
+    assert_standalone_retired(root, collect_stale(tmp_path, root))
+
+    bundle = root / "jobs-kept" / "j" / worktrees.BUNDLE
+    assert bundle.is_file(), "the commit on branch wip was deleted unsaved"
+    fresh = tmp_path / "fresh"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin"), str(fresh)], check=True)
+    git_out(fresh, "fetch", "-q", str(bundle), "refs/heads/wip")
+    assert git_out(fresh, "rev-parse", "FETCH_HEAD") == commit
+
+
 def test_a_dead_owners_clean_standalone_checkout_is_retired_with_its_record(
     tmp_path: Path, monkeypatch
 ) -> None:
