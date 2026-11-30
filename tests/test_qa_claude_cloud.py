@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -2219,7 +2220,7 @@ def test_remote_launch_and_stop_round_trip_through_the_exec_helper(tmp_path: Pat
     assert fresh.status(launched.agent_id) == "ended"
     [stop_request] = _requests(transport, "stop")
     assert stop_request["checkout"] == str(bot_checkout)
-    assert stop_request["config_dir"] == _requests(transport, "launch")[0]["config_dir"]
+    assert stop_request["config_dir"] == _requests(transport, "launch")[0]["accounts"][0]["config_dir"]
 
     fresh.stop(launched.agent_id)
     assert len(_requests(transport, "stop")) == 1
@@ -2326,7 +2327,7 @@ def test_remote_launch_and_stop_never_touch_the_config_dir_or_build_a_local_env(
     assert touched == []
     assert launched.agent_id == "session_01Fy3jwSBohiKjUVSCVbDbid"
     assert runner.status(launched.agent_id) == "ended"
-    assert _requests(transport, "launch")[0]["config_dir"] == expected
+    assert _requests(transport, "launch")[0]["accounts"][0]["config_dir"] == expected
     assert _requests(transport, "stop")[0]["config_dir"] == expected
     assert not (tmp_path / "repos").exists()
 
@@ -2932,12 +2933,82 @@ def test_remote_pooled_launch_retries_the_next_account_on_usage_limit(tmp_path: 
     (bot_state / "mode.json").write_text(json.dumps({"limited_config_dirs": [str(account_a)]}), encoding="utf-8")
     lane = _lane(environment="qa-pool")
 
-    launched = runner.launch(lane)
+    with mock.patch.object(_claude_cloud_exec, "_prepare_checkout", wraps=_claude_cloud_exec._prepare_checkout) as prep:
+        launched = runner.launch(lane)
 
-    assert [request["config_dir"] for request in _requests(transport, "launch")] == [str(account_a), str(account_b)]
+    assert prep.call_count == 1
+    assert len(_requests(transport, "launch")) == 1
+    assert _launch_accounts(bot_state) == [str(account_a), str(account_b)]
     assert _marker_config_dir(runner, lane, launched) == (str(account_b), str(account_b))
     session = json.loads(runner._session_marker(launched.agent_id).read_text(encoding="utf-8"))
     assert session["host"] == target.label
+
+
+def test_remote_pooled_launch_fails_with_usage_limit_once_every_account_is_limited(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    runner = _ssh_runner(tmp_path, transport, environments=_pool(acct_a=account_a, acct_b=account_b))
+    (bot_state / "mode.json").write_text(
+        json.dumps({"limited_config_dirs": [str(account_a), str(account_b)]}), encoding="utf-8"
+    )
+    lane = _lane(environment="qa-pool")
+
+    with pytest.raises(UsageLimit):
+        runner.launch(lane)
+
+    assert len(_requests(transport, "launch")) == 1
+    assert _launch_accounts(bot_state) == [str(account_a), str(account_b)]
+    assert not runner._lane_marker(lane.lane_id).exists()
+
+
+def test_remote_pooled_launch_with_no_eligible_account_and_no_receipt_fails_without_launching(
+    tmp_path: Path,
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    runner = _ssh_runner(
+        tmp_path, transport, environments=_pool(acct_a=tmp_path / "bot-claude-a", acct_b=tmp_path / "bot-claude-b")
+    )
+    runner._account_states = _states(acct_a=AccountState(paused=True), acct_b=AccountState(limited=True))
+
+    with pytest.raises(UsageLimit):
+        runner.launch(_lane(environment="qa-pool"))
+
+    assert [request["accounts"] for request in _requests(transport, "launch")] == [[]]
+    assert _launch_accounts(bot_state) == []
+    assert not (tmp_path / "bot-work" / "checkouts").exists()
+
+
+def test_remote_pooled_launch_replayed_while_every_account_is_paused_adopts_the_original_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    dispatch_reply = transport.exchange
+    lost: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch_reply(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not lost:
+            lost.append(reply)
+            return Exchanged(255, b"", "Connection closed")
+        return reply
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    lane = _lane(environment="qa-pool")
+    pool = _pool(a=account_a, b=account_b)
+
+    with pytest.raises(RunnerOutage):
+        _ssh_runner(tmp_path, transport, target=target, environments=pool).launch(lane)
+    assert b"session_01TestClaude0001" in lost[0].stdout
+
+    replay = _ssh_runner(tmp_path, transport, target=target, environments=pool)
+    replay._account_states = lambda ids: {i: AccountState(paused=True) for i in ids}
+    replayed = replay.launch(lane)
+
+    assert replayed.agent_id == "session_01TestClaude0001"
+    assert _launch_accounts(bot_state) == [str(account_a)]
+    assert _marker_config_dir(replay, lane, replayed) == (str(account_a), str(account_a))
 
 
 def test_create_hands_the_account_state_reader_to_the_claude_cloud_runner(

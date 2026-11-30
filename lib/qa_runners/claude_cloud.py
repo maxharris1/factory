@@ -67,8 +67,21 @@ from lib.qa_runners import (
     register,
 )
 from lib.qa_runners import _claude_cloud_exec
-from lib.qa_runners._claude_cloud_exec import LaunchRequest, StopRequest, VersionRequest
-from lib.qa_runners.pool import AccountPool, AccountStateReader, AccountTarget, EnvironmentMap, parse_environment_map
+from lib.qa_runners._claude_cloud_exec import (
+    LaunchAccount,
+    LaunchRequest,
+    StopRequest,
+    VersionRequest,
+    is_usage_limit,
+)
+from lib.qa_runners.pool import (
+    AccountPlan,
+    AccountPool,
+    AccountStateReader,
+    AccountTarget,
+    EnvironmentMap,
+    parse_environment_map,
+)
 from lib.remote import (
     LOGIN_NAME,
     LOGIN_SHELL,
@@ -174,12 +187,6 @@ _CLI_ENV_ALLOWLIST = frozenset(
     }
 )
 
-_USAGE_LIMIT_PATTERNS = (
-    re.compile(r"\b(?:usage limit|limit reached|hit your limit|rate limit|rate_limit_error)\b", re.IGNORECASE),
-    re.compile(r"\b(?:too many requests|quota exceeded|spending limit|out of extra usage)\b", re.IGNORECASE),
-    re.compile(r"\b(?:credit balance is too low|exceeded (?:your |the )?(?:usage|rate|monthly|weekly|daily) limit)\b", re.IGNORECASE),
-    re.compile(r"(?:^|\b)(?:http|status|error:?)\s*429\b|\b429\s+too many requests\b", re.IGNORECASE),
-)
 _OUTAGE_PATTERNS = (
     re.compile(r"\b(?:overloaded_error|api_error|service unavailable|bad gateway|gateway timeout)\b", re.IGNORECASE),
     re.compile(r"\b(?:internal server error|temporarily unavailable|server error|upstream connect error)\b", re.IGNORECASE),
@@ -287,11 +294,6 @@ def _message_text(text: str) -> str:
     return _LOCATION_IN_TEXT.sub("<location>", _strip_ansi(text))
 
 
-def _is_usage_limit(text: str) -> bool:
-    plain = _message_text(text)
-    return any(pattern.search(plain) for pattern in _USAGE_LIMIT_PATTERNS)
-
-
 def _is_outage(text: str) -> bool:
     plain = _message_text(text)
     return any(pattern.search(plain) for pattern in _OUTAGE_PATTERNS)
@@ -330,7 +332,7 @@ def _is_missing_remote_ref(text: str, ref: str) -> bool:
 
 def _is_already_ended(text: str, *, under_launch_account: bool) -> bool:
     plain = _message_text(text)
-    if _is_usage_limit(plain) or _is_outage(plain):
+    if is_usage_limit(plain) or _is_outage(plain):
         return False
     if any(pattern.search(plain) for pattern in _ALREADY_ENDED_PATTERNS):
         return True
@@ -340,7 +342,7 @@ def _is_already_ended(text: str, *, under_launch_account: bool) -> bool:
 def _classify_cli_failure(prefix: str, text: str, returncode: int) -> LaunchFailed | RunnerOutage | UsageLimit:
     plain = _message_text(text)
     detail = _sanitize_error_text(text) or f"exit {returncode}"
-    if _is_usage_limit(plain):
+    if is_usage_limit(plain):
         return UsageLimit(f"{prefix}: {detail}")
     if _is_access_denied(plain):
         return LaunchFailed(f"{prefix}: {detail}")
@@ -732,7 +734,16 @@ def _helper_git_error(label: str, reply: Mapping[str, object]) -> Exception:
     )
 
 
+class _NoEligibleAccount(Exception):
+    pass
+
+
+def _helper_no_account(_label: str, _reply: Mapping[str, object]) -> Exception:
+    return _NoEligibleAccount()
+
+
 _HELPER_FAILURES: dict[str, Callable[[str, Mapping[str, object]], Exception]] = {
+    "no_account": _helper_no_account,
     "trust_prompt": _helper_trust_prompt,
     "timeout": _helper_outage,
     "not_found": _helper_outage,
@@ -1189,7 +1200,7 @@ class ClaudeCloudRunner:
             if helper is None:
                 started = self._local_launch(lane, remote_url, accounts)
             else:
-                started = self._pick(accounts, lambda account: self._remote_launch(helper, lane, remote_url, account))
+                started = self._remote_launch(helper, lane, remote_url, accounts)
             self._persist_markers(
                 lane,
                 started.launched,
@@ -1200,13 +1211,6 @@ class ClaudeCloudRunner:
             )
             self._by_lane[lane.lane_id] = started.launched
             return started.launched
-
-    def _pick(
-        self, accounts: _Account | tuple[AccountTarget[_Account], ...], attempt: Callable[[_Account], _Started]
-    ) -> _Started:
-        if isinstance(accounts, _Account):
-            return attempt(accounts)
-        return AccountPool(accounts, self._account_states).launch(lambda target: attempt(target.target))
 
     def _local_launch(
         self, lane: Lane, remote_url: str, accounts: _Account | tuple[AccountTarget[_Account], ...]
@@ -1243,30 +1247,48 @@ class ClaudeCloudRunner:
             return _started(proc, str(checkout), account.config_dir)
 
         with self._lock(checkout_lock):
-            return self._pick(accounts, attempt)
+            if isinstance(accounts, _Account):
+                return attempt(accounts)
+            return AccountPool(accounts, self._account_states).launch(lambda target: attempt(target.target))
 
-    def _remote_launch(self, helper: _RemoteHelper, lane: Lane, remote_url: str, account: _Account) -> _Started:
+    def _remote_launch(
+        self,
+        helper: _RemoteHelper,
+        lane: Lane,
+        remote_url: str,
+        accounts: _Account | tuple[AccountTarget[_Account], ...],
+    ) -> _Started:
+        if isinstance(accounts, _Account):
+            plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
+        else:
+            plan = AccountPool(accounts, self._account_states).plan()
         launch_timeout = self.config.launch_timeout_seconds
-        proc, reply = helper.run(
-            LaunchRequest(
-                repo=lane.repo,
-                base_ref=lane.base_ref,
-                remote_url=remote_url,
-                brief=lane.brief,
-                work_root=helper.target.work_root,
-                repo_cache=helper.target.repo_cache,
-                lane_id=lane.lane_id,
-                config_dir=account.config_dir,
-                cli_environment=account.cli_environment,
-                model=lane.model,
-                claude_binary=self.config.claude_binary,
-                git_binary=self.config.git_binary,
-                timeout=float(launch_timeout),
-                git_timeout=float(DEFAULT_GIT_TIMEOUT_SECONDS),
-            ),
-            timeout=launch_timeout + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS + _SSH_SLACK_SECONDS,
-        )
-        launch_config_dir = reply.get("config_dir", account.config_dir)
+        try:
+            proc, reply = helper.run(
+                LaunchRequest(
+                    repo=lane.repo,
+                    base_ref=lane.base_ref,
+                    remote_url=remote_url,
+                    brief=lane.brief,
+                    work_root=helper.target.work_root,
+                    repo_cache=helper.target.repo_cache,
+                    lane_id=lane.lane_id,
+                    accounts=tuple(
+                        LaunchAccount(target.target.config_dir, target.target.cli_environment) for target in plan.order
+                    ),
+                    model=lane.model,
+                    claude_binary=self.config.claude_binary,
+                    git_binary=self.config.git_binary,
+                    timeout=float(launch_timeout),
+                    git_timeout=float(DEFAULT_GIT_TIMEOUT_SECONDS),
+                ),
+                timeout=max(len(plan.order), 1) * launch_timeout
+                + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS
+                + _SSH_SLACK_SECONDS,
+            )
+        except _NoEligibleAccount:
+            raise plan.exhausted(None) from None
+        launch_config_dir = reply.get("config_dir", plan.order[0].target.config_dir if plan.order else None)
         return _started(
             proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
         )

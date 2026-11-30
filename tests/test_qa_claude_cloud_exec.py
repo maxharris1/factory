@@ -425,8 +425,7 @@ def test_launch_with_fake_git_and_fake_claude_via_isolated_python(tmp_path: Path
             "work_root": str(work_root),
             "repo_cache": str(repo_cache),
             "lane_id": "lane-42",
-            "config_dir": cfg,
-            "cli_environment": "ccpool_prod",
+            "accounts": [{"config_dir": cfg, "cli_environment": "ccpool_prod"}],
             "model": "claude-opus-4-6",
             "claude_binary": str(fake_claude),
             "git_binary": str(fake_git),
@@ -489,7 +488,7 @@ def test_launch_real_git_clean_checkout_recovery_and_advancing_tip(tmp_path: Pat
         "work_root": str(work_root),
         "repo_cache": str(repo_cache),
         "lane_id": "lane-real-1",
-        "config_dir": cfg,
+        "accounts": [{"config_dir": cfg}],
         "claude_binary": str(fake_claude),
     }
 
@@ -555,7 +554,7 @@ def test_launch_real_git_sha_detached_fallback_and_symlink_healing(tmp_path: Pat
             "work_root": str(work_root),
             "repo_cache": str(repo_cache),
             "lane_id": "lane-sha",
-            "config_dir": str(tmp_path / "cfg"),
+            "accounts": [{"config_dir": str(tmp_path / "cfg")}],
             "claude_binary": str(fake_claude),
         },
         environ=_poisoned_env(home),
@@ -597,7 +596,7 @@ def test_launch_trust_prompt_aborts_and_kills_process_group(tmp_path: Path, igno
             "work_root": str(tmp_path / "work"),
             "repo_cache": str(tmp_path / "cache"),
             "lane_id": "lane-trust",
-            "config_dir": str(tmp_path / "cfg"),
+            "accounts": [{"config_dir": str(tmp_path / "cfg")}],
             "claude_binary": str(fake_claude),
             "git_binary": str(fake_git),
             "timeout": 20,
@@ -641,7 +640,7 @@ def test_launch_timeout_kills_process_group(tmp_path: Path) -> None:
             "work_root": str(tmp_path / "work"),
             "repo_cache": str(tmp_path / "cache"),
             "lane_id": "lane-timeout",
-            "config_dir": str(tmp_path / "cfg"),
+            "accounts": [{"config_dir": str(tmp_path / "cfg")}],
             "claude_binary": str(fake_claude),
             "git_binary": str(fake_git),
             "timeout": 0.4,
@@ -712,7 +711,7 @@ def test_protected_host_paths_rejected(tmp_path: Path, field_name: str, case: st
         "work_root": str(tmp_path / "safe-work"),
         "repo_cache": str(tmp_path / "safe-cache"),
         "lane_id": "lane-protect",
-        "config_dir": str(tmp_path / "cfg"),
+        "accounts": [{"config_dir": str(tmp_path / "cfg")}],
     }
     req[field_name] = cases[case]
 
@@ -732,7 +731,7 @@ def test_remote_url_rejects_protected_local_and_credentials(tmp_path: Path) -> N
         "work_root": str(tmp_path / "work"),
         "repo_cache": str(tmp_path / "cache"),
         "lane_id": "lane-url",
-        "config_dir": str(tmp_path / "cfg"),
+        "accounts": [{"config_dir": str(tmp_path / "cfg")}],
     }
 
     for protected_url in (
@@ -861,7 +860,7 @@ def test_config_dir_unreadable_and_nonexistent_succeeds(tmp_path: Path) -> None:
                     "work_root": str(tmp_path / "work"),
                     "repo_cache": str(tmp_path / "cache"),
                     "lane_id": f"lane-{os.path.basename(cfg_path)}",
-                    "config_dir": cfg_path,
+                    "accounts": [{"config_dir": cfg_path}],
                     "claude_binary": str(fake_claude),
                     "git_binary": str(fake_git),
                 },
@@ -953,7 +952,7 @@ def test_config_dir_never_statted_opened_or_listed(tmp_path: Path, monkeypatch: 
             "work_root": str(tmp_path / "work"),
             "repo_cache": str(tmp_path / "cache"),
             "lane_id": "lane-spy",
-            "config_dir": sentinel_dir,
+            "accounts": [{"config_dir": sentinel_dir}],
             "claude_binary": str(fake_claude),
             "git_binary": str(fake_git),
         },
@@ -1320,7 +1319,7 @@ def test_launch_real_git_cleans_dirty_submodules_and_in_progress_git_state(tmp_p
         "work_root": str(work_root),
         "repo_cache": str(repo_cache),
         "lane_id": "lane-sub-1",
-        "config_dir": str(tmp_path / "cfg"),
+        "accounts": [{"config_dir": str(tmp_path / "cfg")}],
         "claude_binary": str(fake_claude),
     }
 
@@ -1428,7 +1427,7 @@ def test_launch_real_git_cleans_non_utf8_submodule_and_index_flags(tmp_path: Pat
         "work_root": str(tmp_path / "work"),
         "repo_cache": str(tmp_path / "cache"),
         "lane_id": "lane-latin1-1",
-        "config_dir": str(tmp_path / "cfg"),
+        "accounts": [{"config_dir": str(tmp_path / "cfg")}],
         "claude_binary": str(fake_claude),
     }
 
