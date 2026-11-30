@@ -5,3 +5,8 @@
 .mc-nav a[aria-current=page]{background:#24283b;box-shadow:inset 0 -2px 0 #9ece6a}
 .mc-n{margin-left:4px;padding:0 5px;border:1px solid #ff9e6466;background:#ff9e6417;color:#ff9e64;font:500 11px/1.6 var(--mono)}
 .mc-n[hidden]{display:none}
+.mc-pulse{display:flex;flex-wrap:wrap;align-items:center;min-height:36px;padding:0 24px;color:var(--muted);font:13px/1.4 var(--sans)}
+.mc-pulse a{color:inherit;text-decoration:none}
+.mc-pulse a:hover{color:var(--text)}
+.mc-pulse b{color:var(--text);font:500 12px/1 var(--mono)}
+.mc-sep{white-space:pre}
