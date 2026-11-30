@@ -646,7 +646,8 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
              ran("h-review", "review", "codex", "1")),
             ("fixing", "claude", NOW - 3000, 1000, True, False,
              "APPROVE on red CI, CI fix or REVISE, under the round cap"
-             " or trusted kind=rebase, rebase-only fix", False,
+             " or trusted kind=rebase, rebase-only fix"
+             " or REVISE at the cap, still converging, one more round", False,
              ran("h-fix", "fix", "claude")),
             ("review", "codex", NOW - 2000, 2000, True, False, "ready, CI green", True,
              ran("h-review", "review", "codex", "2")),

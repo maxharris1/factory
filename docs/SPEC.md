@@ -210,6 +210,8 @@ stateDiagram-v2
   Fixing --> Fixing: CI red, fix (gate retries don't count as rounds)
   Fixing --> Stuck: job dies twice (T6)
   Review --> Capped: REVISE at the cap
+  Review --> Fixing: REVISE at the cap, still converging, one more round (stop_on convergence, Continue, issue #2142)
+  Review --> Capped: REVISE with a second flat round, stalled (stop_on convergence, Stalled, at or below the cap)
   Review --> Blocked: BLOCKED
   Blocked --> Review: approver's go, fresh review at the same round
   Review --> Ship: APPROVE on the current head
@@ -227,6 +229,8 @@ stateDiagram-v2
   AwaitingOk --> Review: head changed and the patch differs
   AwaitingOk --> Fixing: REVISE, under the round cap
   AwaitingOk --> Capped: REVISE at the cap
+  AwaitingOk --> Fixing: REVISE at the cap, still converging, one more round (stop_on convergence, Continue, issue #2142)
+  AwaitingOk --> Capped: REVISE with a second flat round, stalled (stop_on convergence, Stalled, at or below the cap)
   AwaitingOk --> WaitingOnMax: REVISE with unsat=, the criterion goes to Max, or a repeat stop (T3)
   AwaitingOk --> Fixing: PR dirty or behind, base update (issue #300)
   WaitingExternal --> Merged: OK names the previewed SHA
@@ -284,6 +288,8 @@ stateDiagram-v2
 ```
 
 A T6 retry (a job that dies once is retried in the same state), and a link-drop requeue of the same job row (issue #218), are self-loops the chart does not draw. Building and Fixing draw their CI-red self-loops.
+
+The model chart draws one high-risk, QA-gated `stop_on: convergence` ticket's Review arrows for Continue and Stalled. The AwaitingOk arrows follow the same T3 rule and are stated, not drawn.
 
 A trusted `kind=rebase` (TRB, issue #1404) queues a rebase-only fix from Review, Fixing, AwaitingOk, Capped, HandedOff, MergeQueue or WaitingExternal. In Fixing it is a self-loop the chart does not draw. It spends no review round. Its ready at a new head is the Fixing --> Review arrow, at round R with no cap check (issue #1408). A ready at the unchanged head puts the ticket back in the state the rebase left, an arrow the chart does not draw.
 
