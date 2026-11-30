@@ -41,7 +41,10 @@ down component (including one machines.yml or orch.yml expects that has
 never beaten), each harness with queued jobs but no live waiter, and an
 orch.health.db that cannot be read is a needs-attention item linked to the
 Health tab, and such a queued job carries `no_waiter`. With no
-orch.health.db nothing is flagged.
+orch.health.db nothing is flagged. `health.disk` is the poller's last disk
+readings from the same file (#2275): the WSL image, the Windows volume
+holding it and each device's own disk, a missing one `reading: false`
+with null numbers; they flag nothing.
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).

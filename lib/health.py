@@ -111,12 +111,21 @@ HEAD is not origin/main, since it has no `since` to wait on. Devices out of
 sync never change `orch health`'s exit status.
 
 Storage (#395): `orch health` alone (not `orch status` or the dashboard)
-measures disk and inode use where it runs: on the box with statvfs, for
-each filesystem holding the checkout, the database or /tmp; on each probed
-remote device with one `df` over SSH of its workdir_root. Inode use at
-INODE_ALERT_PERCENT (85) or more needs attention and makes `orch health`
-exit 3; a device that cannot be measured says so and leaves the exit status
-to its device probe.
+measures disk use, free bytes and inode use where it runs: on the box with
+statvfs, for each filesystem holding the checkout, the database or /tmp; on
+each probed remote device with one `df` over SSH of its workdir_root. Inode
+use at INODE_ALERT_PERCENT (85) or more needs attention and makes `orch
+health` exit 3; a device that cannot be measured says so and leaves the exit
+status to its device probe.
+
+Disk (#2275): the poller measures disk every DISK_SECONDS into the `disk`
+table of orch.health.db, and `orch health`, `orch status` and the dashboard
+read it from there: the size of the WSL disk image at VHDX_PATH and the free
+space on the Windows volume holding it (both only while that volume is
+mounted), and free space and use of the orch host's checkout filesystem and
+each probed device's workdir_root. A failed, stale (3 * DISK_SECONDS),
+never-made or unprobed measurement is `no reading` with its reason, never a
+number. Disk rows change no exit status and raise no attention item.
 """
 
 from __future__ import annotations
@@ -139,7 +148,8 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from enum import StrEnum
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, NamedTuple, TextIO
 
 from lib import device_sync, job_times
@@ -431,6 +441,7 @@ class HealthStore:
         _share_sidecars(self.path)
         with connection:
             connection.execute(_SCHEMA)
+            connection.execute(_DISK_SCHEMA)
             have = {row[1] for row in connection.execute(f"PRAGMA table_info({TABLE})")}
             for column, kind in _ADDED.items():
                 if column not in have:
@@ -532,6 +543,22 @@ class HealthStore:
                 )
                 _forget_previous_release_checks(connection, component, device, bot, boot,
                                                 succeeded=False)
+        finally:
+            connection.close()
+
+    def record_disk(self, readings: Iterable[DiskReading], *, busy: float = BUSY_SECONDS) -> None:
+        """Replace each reading's (device, kind) row; a failed one stores NULL numbers."""
+        readings = tuple(readings)
+        for reading in readings:
+            _check_disk(reading, self.devices)
+        connection = self._connect(busy)
+        try:
+            with connection:
+                connection.executemany(
+                    f"INSERT OR REPLACE INTO {DISK_TABLE} ({_DISK_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [(r.device, str(r.kind), r.size_bytes, r.free_bytes, r.used_percent,
+                      float(r.measured_at), r.error) for r in readings],
+                )
         finally:
             connection.close()
 
@@ -973,18 +1000,22 @@ def waiter_devices(machines: MachinesConfig | None, bot: str) -> list[str]:
 
 
 class PollerBeats:
-    """`orch poll`'s heartbeat plus the per-device SSH probe: start(), stop()."""
+    """`orch poll`'s heartbeat, the per-device SSH probe and the disk
+    readings: start(), stop()."""
 
-    def __init__(self, beater: Beater, prober: DeviceProber):
+    def __init__(self, beater: Beater, prober: DeviceProber, disk: DiskProber):
         self.beater = beater
         self.prober = prober
+        self.disk = disk
 
     def start(self) -> PollerBeats:
         self.beater.start()
         self.prober.__enter__()
+        self.disk.__enter__()
         return self
 
     def stop(self) -> None:
+        self.disk.__exit__(None, None, None)
         self.prober.__exit__(None, None, None)
         self.beater.close()
 
@@ -999,7 +1030,7 @@ def poller_beats(
     db: Path,
     machines_path: Path | None,
     *,
-    transport: Transport | None = None,
+    transport: ByteTransport | None = None,
     interval: float = BEAT_SECONDS,
     log: Log = _stderr,
     cycle: Cycle | None = None,
@@ -1012,9 +1043,12 @@ def poller_beats(
         from lib.remote import SshTransport
 
         transport = SshTransport()
-    beater = Beater(db, POLLER, devices=[orch_host(machines)], store=store,
+    host = orch_host(machines)
+    targets = probe_targets(machines)
+    beater = Beater(db, POLLER, devices=[host], store=store,
                     interval=interval, log=log, cycle=cycle)
-    return PollerBeats(beater, DeviceProber(store, probe_targets(machines), transport, log=log))
+    return PollerBeats(beater, DeviceProber(store, targets, transport, log=log),
+                       DiskProber(store, host, targets, transport, log=log))
 
 
 class ListenerBeats:
@@ -1247,6 +1281,7 @@ class HealthReport:
     devices: tuple[DeviceSync, ...] = ()
     storage: tuple[Storage, ...] = ()
     attention: tuple[Attention, ...] = ()
+    disk: tuple[DiskReading, ...] = ()
 
     @property
     def down(self) -> tuple[Component, ...]:
@@ -1509,19 +1544,21 @@ def load_report(
     box = box_sync(orch_host(machines), ROOT if root is None else root)
     devices = ((box,) if box is not None else ()) + tuple(
         DeviceSync.of(row, now) for row in read_device_sync(db))
+    disk = expected_disk(read_disk(db), machines, now)
     try:
         rows = read_heartbeats(db)
     except (sqlite3.Error, OSError) as exc:
         return HealthReport(known=False, error=f"cannot read {health_path(db).name}: {type(exc).__name__}",
-                            code_version=factory_version(), devices=devices)
+                            code_version=factory_version(), devices=devices, disk=disk)
     held, held_since = _read_held(db) or (None, None)
     webhook = orch.linear_webhook if orch is not None else None
-    return build_report(rows, now, queued=queued, eligible=eligible_devices(machines),
-                        expected=expected_components(machines, orch),
-                        checkout_version=factory_version(), devices=devices,
-                        tunnel_held=held, tunnel_held_since=held_since,
-                        tunnel_alert_seconds=None if webhook is None else webhook.tunnel_alert_minutes * 60,
-                        uptime=uptime)
+    report = build_report(rows, now, queued=queued, eligible=eligible_devices(machines),
+                          expected=expected_components(machines, orch),
+                          checkout_version=factory_version(), devices=devices,
+                          tunnel_held=held, tunnel_held_since=held_since,
+                          tunnel_alert_seconds=None if webhook is None else webhook.tunnel_alert_minutes * 60,
+                          uptime=uptime)
+    return replace(report, disk=disk)
 
 
 def read_tunnel_held(db: Path) -> str | None:
@@ -1572,6 +1609,7 @@ class Storage:
     path: str
     disk: int | None
     inodes: int | None
+    free: int | None = None
     error: str | None = None
 
     @property
@@ -1602,11 +1640,12 @@ def box_storage(device: str, paths: Iterable[Path],
             seen.add(mount)
             st = statvfs(mount)
         except OSError as exc:
-            found.append(Storage(device, str(path), None, None, type(exc).__name__))
+            found.append(Storage(device, str(path), None, None, error=type(exc).__name__))
             continue
         found.append(Storage(device, str(mount),
                              _df_percent(st.f_blocks - st.f_bfree, st.f_bavail),
-                             _df_percent(st.f_files - st.f_ffree, st.f_ffree)))
+                             _df_percent(st.f_files - st.f_ffree, st.f_ffree),
+                             st.f_bavail * st.f_frsize))
     return found
 
 
@@ -1615,9 +1654,16 @@ def df_script(directory: str) -> str:
     return f"exec env -u DF_BLOCK_SIZE -u BLOCK_SIZE -u BLOCKSIZE LC_ALL=C sh -c {shlex.quote(f'df -Pk {path} && df -i {path}')}"
 
 
-def parse_df(text: str) -> tuple[int | None, int | None]:
+class DfReading(NamedTuple):
+    disk: int | None
+    inodes: int | None
+    free: int | None
+
+
+def parse_df(text: str) -> DfReading:
     """The filesystem and mount names may both hold spaces."""
     columns: dict[str, str] = {}
+    free_bytes = None
     for table in re.split(r"^(?=Filesystem)", text, flags=re.MULTILINE):
         lines = table.split("\n", 1)
         if len(lines) < 2:
@@ -1630,8 +1676,15 @@ def parse_df(text: str) -> tuple[int | None, int | None]:
                        " ".join(lines[1].split()))
         if row is None:
             continue
-        for name, found in zip(names, row.group(1).split()):
+        table_columns = dict(zip(names, row.group(1).split()))
+        for name, found in table_columns.items():
             columns.setdefault(name, found)
+        # BSD's `df -i` table reports `available` in 512-byte blocks; only `df -Pk`'s counts are KiB.
+        if "1024-blocks" in table_columns and free_bytes is None:
+            try:
+                free_bytes = max(0, int(table_columns.get("available", table_columns.get("avail", "")))) * 1024
+            except ValueError:
+                pass
 
     def pair(used: str, free: tuple[str, ...]) -> int | None:
         spare = next((columns[f] for f in free if f in columns), None)
@@ -1642,17 +1695,17 @@ def parse_df(text: str) -> tuple[int | None, int | None]:
         except ValueError:
             return None
 
-    return pair("used", ("available", "avail")), pair("iused", ("ifree",))
+    return DfReading(pair("used", ("available", "avail")), pair("iused", ("ifree",)), free_bytes)
 
 
 def remote_storage(transport: ByteTransport, item: ProbeTarget,
                    timeout: float = STORAGE_TIMEOUT) -> Storage:
     path = item.target.workdir_root
     result = transport.exchange(ssh_argv(item.target, df_script(path)), timeout=timeout)
-    disk, inodes = parse_df(result.stdout.decode("utf-8", "replace"))
+    disk, inodes, free = parse_df(result.stdout.decode("utf-8", "replace"))
     if result.code != 0 or (disk is None and inodes is None):
-        return Storage(item.device, path, disk, inodes, f"df exited {result.code}")
-    return Storage(item.device, path, disk, inodes)
+        return Storage(item.device, path, disk, inodes, free, f"df exited {result.code}")
+    return Storage(item.device, path, disk, inodes, free)
 
 
 def measure_storage(machines: MachinesConfig | None, db: Path,
@@ -1663,6 +1716,215 @@ def measure_storage(machines: MachinesConfig | None, db: Path,
         return tuple(box)
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         return (*box, *pool.map(lambda item: remote_storage(transport, item), targets))
+
+
+VHDX_PATH = r"B:\WSL\Ubuntu-24.04\ext4.vhdx"
+DISK_SECONDS = 300.0
+DISK_STALE_SECONDS = 3 * DISK_SECONDS
+DISK_TABLE = "disk"
+_DISK_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {DISK_TABLE} (
+    device TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size_bytes INTEGER,
+    free_bytes INTEGER,
+    used_percent INTEGER,
+    measured_at REAL NOT NULL,
+    error TEXT,
+    PRIMARY KEY (device, kind)
+)
+"""
+_DISK_COLUMNS = "device, kind, size_bytes, free_bytes, used_percent, measured_at, error"
+_DISK_ERROR = re.compile(r"[A-Za-z0-9 ._-]{1,40}")
+
+
+class DiskKind(StrEnum):
+    VHDX = "vhdx"
+    WINDOWS = "windows"
+    DEVICE = "device"
+
+
+@dataclass(frozen=True)
+class DiskReading:
+    device: str
+    kind: DiskKind
+    size_bytes: int | None
+    free_bytes: int | None
+    used_percent: int | None
+    measured_at: float | None
+    error: str | None = None
+
+    @property
+    def reading(self) -> bool:
+        return any(value is not None for value in (self.size_bytes, self.free_bytes, self.used_percent))
+
+
+def _no_reading(device: str, kind: DiskKind, measured_at: float | None, error: str) -> DiskReading:
+    return DiskReading(device, kind, None, None, None, measured_at, error)
+
+
+def _check_disk(r: DiskReading, devices: Collection[str]) -> None:
+    if r.device not in devices:
+        raise HealthError("device must be a device machines.yml lists")
+    if r.kind not in set(DiskKind):
+        raise HealthError(f"unknown disk kind {r.kind!r}")
+    for value in (r.size_bytes, r.free_bytes, r.used_percent):
+        if value is not None and (type(value) is not int or value < 0):
+            raise HealthError("disk numbers must be non-negative integers")
+    if type(r.measured_at) not in (int, float) or not math.isfinite(r.measured_at):
+        raise HealthError("measured_at must be a number")
+    if r.error is not None and not (isinstance(r.error, str) and _DISK_ERROR.fullmatch(r.error)):
+        raise HealthError("a disk error must be 1 to 40 letters, digits, spaces, dots, dashes or underscores")
+
+
+def read_vhdx(device: str, now: float, path: str = VHDX_PATH, mounts: Path = Path("/mnt"),
+              stat: Callable[[Path], os.stat_result] = os.stat,
+              statvfs: Callable[[Path], os.statvfs_result] = os.statvfs,
+              ismount: Callable[[str], bool] = os.path.ismount) -> tuple[DiskReading, DiskReading]:
+    """The image's size and its volume's free space, each read on its own.
+    An unmounted volume's directory is the Linux root filesystem, so neither
+    is read then."""
+    windows = PureWindowsPath(path)
+    volume = mounts / windows.drive[0].lower()
+    if not ismount(os.path.realpath(volume)):
+        return (_no_reading(device, DiskKind.VHDX, now, "not mounted"),
+                _no_reading(device, DiskKind.WINDOWS, now, "not mounted"))
+    try:
+        image = DiskReading(device, DiskKind.VHDX, stat(volume.joinpath(*windows.parts[1:])).st_size,
+                            None, None, now)
+    except OSError as exc:
+        image = _no_reading(device, DiskKind.VHDX, now, type(exc).__name__)
+    try:
+        st = statvfs(volume)
+        free = DiskReading(device, DiskKind.WINDOWS, None, st.f_bavail * st.f_frsize,
+                           _df_percent(st.f_blocks - st.f_bfree, st.f_bavail), now)
+    except OSError as exc:
+        free = _no_reading(device, DiskKind.WINDOWS, now, type(exc).__name__)
+    return image, free
+
+
+def _device_reading(s: Storage, now: float) -> DiskReading:
+    if s.error is not None:
+        return _no_reading(s.device, DiskKind.DEVICE, now, s.error)
+    return DiskReading(s.device, DiskKind.DEVICE, None, s.free, s.disk, now)
+
+
+class DiskProber:
+    """The poller's disk readings, every DISK_SECONDS: the orch host's image,
+    Windows volume and checkout filesystem, and each probed device's
+    workdir_root over SSH. One failed probe is its own row's error."""
+
+    def __init__(
+        self,
+        store: HealthStore,
+        host: str,
+        targets: Sequence[ProbeTarget],
+        transport: ByteTransport,
+        *,
+        interval: float = DISK_SECONDS,
+        log: Log = _stderr,
+    ):
+        self.store = store
+        self.host = host
+        self.targets = tuple(t for t in targets if t.device != host)
+        self.transport = transport
+        self.log = log
+        self.read_vhdx: Callable[[str, float], tuple[DiskReading, ...]] = read_vhdx
+        self.statvfs: Callable[[Path], os.statvfs_result] = os.statvfs
+        self._failing: set[tuple[str, str]] = set()
+        self._write_failing = False
+        # Not blocked, as DeviceProber's: its ssh children would inherit the mask.
+        self._loop = _Loop("health-disk", interval, self.measure_once, block_signals=False)
+
+    def _measured(self, device: str, kinds: tuple[DiskKind, ...], now: float,
+                  measure: Callable[[], tuple[DiskReading, ...]]) -> tuple[DiskReading, ...]:
+        key = (device, str(kinds[0]))
+        try:
+            readings = measure()
+        except Exception as exc:
+            if key not in self._failing:
+                self.log(f"health: disk {kinds[0]} on {device} failed: {type(exc).__name__}")
+            self._failing.add(key)
+            return tuple(_no_reading(device, kind, now, type(exc).__name__) for kind in kinds)
+        self._failing.discard(key)
+        return readings
+
+    def measure_once(self) -> None:
+        now = float(self.store.clock())
+        readings = [
+            *self._measured(self.host, (DiskKind.VHDX, DiskKind.WINDOWS), now,
+                            lambda: self.read_vhdx(self.host, now)),
+            *self._measured(self.host, (DiskKind.DEVICE,), now, lambda: (
+                _device_reading(box_storage(self.host, [ROOT], self.statvfs)[0], now),)),
+        ]
+        with ThreadPoolExecutor(max_workers=max(1, len(self.targets))) as pool:
+            for rows in pool.map(lambda item: self._remote(item, now), self.targets):
+                readings.extend(rows)
+        try:
+            self.store.record_disk(readings, busy=DB_BUSY_SECONDS)
+            self._write_failing = False
+        except Exception as exc:
+            if not self._write_failing:
+                self.log(f"health: disk write failed: {type(exc).__name__}")
+            self._write_failing = True
+
+    def _remote(self, item: ProbeTarget, now: float) -> tuple[DiskReading, ...]:
+        return self._measured(item.device, (DiskKind.DEVICE,), now, lambda: (
+            _device_reading(remote_storage(self.transport, item), now),))
+
+    def __enter__(self) -> DiskProber:
+        self._loop.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._loop.stop()
+
+
+def read_disk(db: Path) -> tuple[DiskReading, ...]:
+    """Every stored disk row, read-only; none when the file or table is unreadable."""
+    path = health_path(db)
+    if not path.is_file():
+        return ()
+    try:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=BUSY_SECONDS)
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            rows = connection.execute(f"SELECT {_DISK_COLUMNS} FROM {DISK_TABLE}").fetchall()
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError):
+        return ()
+    kinds = {str(kind): kind for kind in DiskKind}
+    return tuple(
+        DiskReading(device, kinds[kind], size, free, used, float(at), error)
+        for device, kind, size, free, used, at, error in rows
+        if kind in kinds and type(at) in (int, float)
+    )
+
+
+def expected_disk(rows: Iterable[DiskReading], machines: MachinesConfig | None,
+                  now: float) -> tuple[DiskReading, ...]:
+    """The host's three rows, then each other machines.yml device's own disk,
+    in machines.yml order; what was not measured, or not lately, has no numbers."""
+    host = orch_host(machines)
+    probed = {t.device for t in probe_targets(machines)} | {host}
+    wanted = [(host, kind) for kind in DiskKind] + [
+        (d.name, DiskKind.DEVICE) for d in (machines.devices if machines is not None else ())
+        if TOKEN.fullmatch(d.name) and d.name != host]
+    stored = {(r.device, r.kind): r for r in rows}
+    found = []
+    for device, kind in wanted:
+        r = stored.get((device, kind))
+        if device not in probed:
+            found.append(_no_reading(device, kind, None, "not probed"))
+        elif r is None:
+            found.append(_no_reading(device, kind, None, "never measured"))
+        elif now - r.measured_at > DISK_STALE_SECONDS:
+            found.append(_no_reading(device, kind, r.measured_at, "stale"))
+        else:
+            found.append(r)
+    return tuple(found)
 
 
 # --- text ------------------------------------------------------------------------------------
@@ -1703,7 +1965,7 @@ def age_text(seconds: float) -> str:
 def render_lines(report: HealthReport, now: float) -> list[str]:
     """The Health section of `orch status` and `orch health`."""
     devices = [_device_line(d) for d in report.devices if d.state != device_sync.SYNCED]
-    storage = [_storage_line(s) for s in report.storage]
+    storage = [_storage_line(s) for s in report.storage] + [_disk_line(d) for d in report.disk]
     if report.error is not None:
         return ["Health", f"  unknown: {report.error}", *storage, *devices]
     if not report.known:
@@ -1743,10 +2005,41 @@ def _storage_line(s: Storage) -> str:
     def shown(value: int | None) -> str:
         return "unknown" if value is None else f"{value}%"
 
-    line = f"  storage {s.device} {s.path}: disk {shown(s.disk)}, inodes {shown(s.inodes)}"
+    free = f" ({_bytes(s.free)} free)" if s.free is not None else ""
+    line = f"  storage {s.device} {s.path}: disk {shown(s.disk)}{free}, inodes {shown(s.inodes)}"
     if s.alert:
         line += f" (inode alert: at or over {INODE_ALERT_PERCENT}%)"
     return line + (f" ({s.error})" if s.error else "")
+
+
+_DISK_LABEL = {
+    DiskKind.VHDX: f"vhdx {VHDX_PATH}",
+    DiskKind.WINDOWS: f"windows {PureWindowsPath(VHDX_PATH).drive}",
+    DiskKind.DEVICE: "device",
+}
+
+
+def _disk_line(d: DiskReading) -> str:
+    shown = []
+    if d.size_bytes is not None:
+        shown.append(_bytes(d.size_bytes))
+    if d.free_bytes is not None:
+        shown.append(f"{_bytes(d.free_bytes)} free")
+    if d.used_percent is not None:
+        shown.append(f"{d.used_percent}% used")
+    line = f"  disk {d.device} {_DISK_LABEL[d.kind]}: {', '.join(shown) or 'no reading'}"
+    return line + (f" ({d.error})" if d.error else "")
+
+
+def _bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    value = float(n)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024
+        if value < 1024:
+            break
+    return f"{value:.1f} {unit}"
 
 
 def _device_line(d: DeviceSync) -> str:
@@ -1807,8 +2100,15 @@ def report_json(report: HealthReport, now: float) -> dict:
         "attention": len(report.attention),
         "storage": [
             {"device": s.device, "path": s.path, "disk_percent": s.disk,
-             "inode_percent": s.inodes, "alert": s.alert, "error": s.error}
+             "inode_percent": s.inodes, "free_bytes": s.free, "alert": s.alert, "error": s.error}
             for s in report.storage
+        ],
+        "disk": [
+            {"device": d.device, "kind": str(d.kind), "size_bytes": d.size_bytes,
+             "free_bytes": d.free_bytes, "used_percent": d.used_percent, "measured_at": d.measured_at,
+             "measured_age_seconds": None if d.measured_at is None else int(max(0.0, now - d.measured_at)),
+             "reading": d.reading, "error": d.error}
+            for d in report.disk
         ],
         "storage_alerts": len(report.storage_alerts),
         "down": len(report.down),
@@ -1820,6 +2120,7 @@ def report_json(report: HealthReport, now: float) -> dict:
             "stale_beats": STALE_BEATS,
             "down_beats": DOWN_BEATS,
             "inode_alert_percent": INODE_ALERT_PERCENT,
+            "disk_seconds": DISK_SECONDS,
         },
     }
 
