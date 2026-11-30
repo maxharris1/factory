@@ -134,6 +134,25 @@ def test_markdown_move(tmp_path):
     assert result.stdout.splitlines()[-1] == "missing lines: 1"
 
 
+def test_markdown_line_whose_link_target_changed_is_relinked(tmp_path):
+    root = repo(tmp_path, {"SPEC.md": "# Spec\n\nSee [routing](#routing) and [plan](PLAN.md#a).\n\nPlain line.\n"})
+    write(root, {"guides/one.md": "# Spec\n\nSee [routing](two.md#routing) and [plan](../PLAN.md#a).\n\nPlain line.\n"})
+    result = run(root, "--base", "HEAD", "--from", "SPEC.md", "--to", "guides")
+    assert result.returncode == 0, result.stdout
+    assert "relinked line 3: See [routing](#routing) and [plan](PLAN.md#a)." in result.stdout
+    assert result.stdout.splitlines()[-2:] == ["relinked lines: 1", "missing lines: 0"]
+
+
+def test_markdown_line_whose_text_changed_beyond_its_links_is_missing(tmp_path):
+    root = repo(tmp_path, {"SPEC.md": "# Spec\n\nSee [routing](#routing).\n"})
+    write(root, {"guides/one.md": "# Spec\n\nSee [the routing guide](two.md#routing).\n"})
+    result = run(root, "--base", "HEAD", "--from", "SPEC.md", "--to", "guides")
+    assert result.returncode == 1
+    assert "missing line 3: See [routing](#routing)." in result.stdout
+    assert "relinked line 3" not in result.stdout
+    assert result.stdout.splitlines()[-2:] == ["relinked lines: 0", "missing lines: 1"]
+
+
 def test_unresolved_export_fails(tmp_path):
     root = repo(tmp_path, {
         "lib/__init__.py": "",

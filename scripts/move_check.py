@@ -3,7 +3,8 @@
 Run from anywhere in the repo:
 `python3 scripts/move_check.py --base <rev> --from lib/feeder.py --to lib/feeder [--allow KEY ...]` compares each
 top-level def, class, method and assignment of the base file against the working-tree destinations.
-`python3 scripts/move_check.py --base <rev> --from docs/SPEC.md --to docs/guides` checks every non-blank line survives.
+`python3 scripts/move_check.py --base <rev> --from docs/SPEC.md --to docs/guides` checks every non-blank line survives,
+counting a line that differs only in its link targets `](...)` as relinked.
 `python3 scripts/move_check.py --exports lib.feeder` checks every name the repo imports from the module still resolves.
 Exit 0 only if every requested check passes.
 """
@@ -139,13 +140,24 @@ def markdown_lines(data: bytes) -> list[str]:
     return re.split(r"\r\n|\r|\n", data.decode("utf-8"))
 
 
+def unlinked(line: str) -> str:
+    return re.sub(r"\]\([^)]*\)", "]()", line)
+
+
 def check_markdown(base_data: bytes, root: Path, dests: list[Path]) -> bool:
     present = {line for dest in dests for line in markdown_lines((root / dest).read_bytes())}
-    missing = 0
+    relinkable = {unlinked(line) for line in present}
+    relinked = missing = 0
     for n, line in enumerate(markdown_lines(base_data), 1):
-        if line.strip() and line not in present:
+        if not line.strip() or line in present:
+            continue
+        if unlinked(line) in relinkable:
+            relinked += 1
+            print(f"relinked line {n}: {line}")
+        else:
             missing += 1
             print(f"missing line {n}: {line}")
+    print(f"relinked lines: {relinked}")
     print(f"missing lines: {missing}")
     return missing == 0
 
