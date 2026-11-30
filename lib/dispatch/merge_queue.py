@@ -401,11 +401,14 @@ class MergeQueueMixin:
         for row in self._merge_queue_members():
             if str(row["repo"]) not in self._merged_repos:
                 queues.setdefault(str(row["repo"]), []).append(row)
-        for head, *behind in queues.values():
+        for repo, (head, *behind) in queues.items():
             self._settle_behind_updates(behind)
-            update_out = any(row["workflow_state"] == "updating" for row in behind)
+            updating = any(row["workflow_state"] == "updating" for row in behind)
+            running = self._update_job_tickets(repo)
             try:
-                head_wait = self._advance_merge_queue(head, update_out=update_out)
+                head_wait = self._advance_merge_queue(
+                    head, update_out=updating or bool(running - {str(head["ticket_id"])})
+                )
             except Exception as exc:
                 self._record_queue_error(head, exc)
                 continue
@@ -414,8 +417,8 @@ class MergeQueueMixin:
                 merged_or_stopped = self._merge_first_ready(
                     head, behind, reads, head_held=head_wait == "held"
                 )
-                if head_wait == "held" and not merged_or_stopped and not update_out:
-                    self._update_oldest_behind(behind, reads)
+                if head_wait == "held" and not merged_or_stopped and not updating:
+                    self._update_oldest_behind(behind, reads, running)
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self.record_poll_error(
@@ -732,9 +735,12 @@ class MergeQueueMixin:
         self,
         rows: list[sqlite3.Row],
         reads: dict[tuple[str, str], TrackedTicket | None],
+        running: frozenset[str],
     ) -> None:
         for row in rows:
             if row["workflow_state"] not in ("merge-queue", "waiting-external"):
+                continue
+            if running - {str(row["ticket_id"])}:
                 continue
             key = (str(row["repo"]), str(row["ticket_id"]))
             try:
@@ -1163,6 +1169,18 @@ class MergeQueueMixin:
                 (ticket.repo.lower(), ticket.ticket_id, ticket.current_head),
             ).fetchall()
         return any(_merge_only(row["detail"]) for row in rows)
+
+    def _update_job_tickets(self, repo: str) -> frozenset[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT ticket_id FROM jobs
+                WHERE lower(repo) = ? AND action = 'update-from-main'
+                  AND state IN ('queued', 'running')
+                """,
+                (repo.lower(),),
+            ).fetchall()
+        return frozenset(str(row["ticket_id"]) for row in rows)
 
     def _queue_update(
         self, ticket: TrackedTicket, row: sqlite3.Row, why: str | None = None

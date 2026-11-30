@@ -15,6 +15,7 @@ from lib.dispatch.types import CIChange, CIResult
 from lib.dispatcher import ShipError
 from lib.factory_md import HoldConfig
 from lib.queue import retire_requeued
+from lib.update_check import UpdateClass
 from tests.merge_queue_support import Board, sha
 from tests.test_ready_ci_gate import NO_CI_BASE, on_base
 from tests.test_remote_start import config_of, machines_file
@@ -457,6 +458,40 @@ def test_head_update_waits_while_an_update_behind_its_hold_is_out(tmp_path: Path
     assert _active_updates(board) == [("2", "running")]
     assert board.queue.claim("claude") is None
     assert board.state("1")["workflow_state"] == "merge-queue"
+
+
+@pytest.mark.parametrize("leaves", ["closed", "review"])
+def test_update_job_still_running_after_its_entry_leaves_the_queue_blocks_the_next(
+    tmp_path: Path, leaves: str
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, first, second = _queue_of(board, "1", "2", "3")
+    head.labels = ("factory:hold",)
+    first.conflict()
+    second.conflict()
+    board.poll()
+    job = board.claim("claude")
+
+    if leaves == "closed":
+        first.closed = True
+    else:
+        first.push(sha(23))
+        board.verdict = UpdateClass(False, "not trivial")
+        board.ready(first, sha(23))
+    board.poll()
+
+    assert board.state("2")["workflow_state"] != "updating"
+    assert _active_updates(board) == [("2", "running")]
+    assert board.queue.claim("claude") is None
+
+    head.labels = ()
+    head.conflict()
+    board.poll()
+    assert _active_updates(board) == [("2", "running")]
+
+    board.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    board.poll()
+    assert _active_updates(board) == [("1", "queued")]
 
 
 def _fresh_override(board: Board, number: str, **changes) -> None:
