@@ -88,7 +88,7 @@ TypeOK ==
   /\ flags \in [
        covered: BOOLEAN, planOk: BOOLEAN, questionsDone: BOOLEAN, byHand: BOOLEAN,
        reopenHold: BOOLEAN, rebase: {"none", "capped", "other", "review"},
-       stack: {"none", "parent", "held"}
+       stack: {"none", "parent", "held"}, stopOn: {"rounds", "convergence"}
      ]
   /\ external \in {"none"} \cup HandoffFrom
   /\ counts \in [
@@ -98,7 +98,9 @@ TypeOK ==
        deaths: 0..2,
        declines: 0..3,
        extra: 0..1,
-       updates: 0..2
+       updates: 0..2,
+       flat: 0..2,
+       revised: 0..1
      ]
   /\ qa \in [gate: BOOLEAN, run: QaRuns, envFails: 0..2]
 
@@ -110,17 +112,20 @@ Init ==
   /\ flags \in [
        covered: {FALSE}, planOk: {FALSE}, questionsDone: {FALSE},
        byHand: {FALSE}, reopenHold: {FALSE}, rebase: {"none"},
-       stack: {"none", "parent"}
+       stack: {"none", "parent"}, stopOn: {"rounds", "convergence"}
      ]
   /\ counts = [
        round |-> 0, gate |-> 0,
        planGaps |-> 0, deaths |-> 0, declines |-> 0,
-       extra |-> 0, updates |-> 0
+       extra |-> 0, updates |-> 0,
+       flat |-> 0, revised |-> 0
      ]
   /\ external = "none"
   /\ qa \in [gate: BOOLEAN, run: {"none"}, envFails: {0}]
 
 QaReset == [qa EXCEPT !.run = "none", !.envFails = 0]
+
+Conv == flags.stopOn = "convergence"
 
 QaFollowsHead == qa' = IF flags'.covered THEN qa ELSE QaReset
 
@@ -1094,6 +1099,9 @@ CountersBounded ==
   /\ counts.deaths = 2 => Prior = "stuck"
   /\ counts.updates = 2 => Prior = "stuck"
   /\ counts.updates = 1 => Prior = "updating"
+  /\ ~Conv => counts.flat = 0 /\ counts.revised = 0
+  /\ counts.revised = 0 => counts.flat = 0
+  /\ counts.round = 0 => counts.revised = 0
   /\ paused = "ship" => qa.envFails = 2
   /\ qa.envFails = 2 => Prior \in {"waiting-max", "merged", "post-merge", "done", "abandoned"}
   /\ ~qa.gate \/ ~flags.covered => qa.run = "none" /\ qa.envFails = 0
@@ -1318,6 +1326,7 @@ GatedFirstRoundToQaPark ==
   /\ state = "ship" => flags.covered /\ qa.run \in {"none", "running", "env-failed"}
 
 ChartSlice ==
+  /\ ~Conv
   /\ ~qa.gate \/ GatedFirstRoundToQaPark
   /\ counts.extra = 0 \/ state = "fixing"
   /\ ~flags.reopenHold \/ (state = "fixing" /\ counts.gate = 0 /\ counts.deaths = 0)
