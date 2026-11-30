@@ -2169,10 +2169,6 @@ def _read_db(
             cause: str | None = None
             if row["state"] == "running":
                 age = _age(now, row["last_activity_at"]) or 0
-                # The lane: a device-pool placement, else a harness job's
-                # orch-host slot; grok wakes and QA jobs hold none. jobs has
-                # no claim time, so an unplaced job's elapsed time counts from
-                # when it was queued.
                 placement = placements.get(str(row["id"]))
                 if placement is not None:
                     device: str | None = _clean(placement[0], 40)
