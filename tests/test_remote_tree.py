@@ -10,6 +10,7 @@ after the worker that started it is gone. The scripts run locally through
 from __future__ import annotations
 
 import os
+import resource
 import shlex
 import shutil
 import signal
@@ -1065,12 +1066,68 @@ def test_the_keeper_stays_through_stop_signals_until_it_is_alone_in_its_session(
         wait_until(
             lambda: not pid_alive(keeper, None),
             "the keeper exits once no live process shares its session",
-            2.0,
+            6.0,
         )
     finally:
         kill_all(keeper, companion)
         holder.kill()
         holder.wait()
+
+
+TICK = 2.0
+MEMBERS = {
+    "one member": ("sleep 6", 6.0),
+    "member hands off to a child": (
+        "sh -c 'sleep 3; (sleep 5 </dev/null >/dev/null 2>&1 &)'",
+        8.0,
+    ),
+}
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="the keepers are Linux and macOS only")
+@pytest.mark.parametrize(
+    "members, delete_dir",
+    [("one member", False), ("one member", True), ("member hands off to a child", False)],
+)
+def test_the_keeper_stays_while_a_member_lives_and_leaves_within_two_ticks(
+    tmp_path: Path, members: str, delete_dir: bool
+) -> None:
+    """#2311: the keeper checks one witness every 2 s, so it costs under 1% of
+    a CPU, and leaves within two ticks once its session (Linux) or group
+    (macOS) holds nothing else, even with its job directory deleted."""
+    member, last_member_ends = MEMBERS[members]
+    keeper_script = remote.KEEPER if sys.platform == "linux" else remote._DARWIN_KEEPER
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.monotonic()
+    keeper = subprocess.Popen(
+        ["sh", "-c", f'({member} </dev/null >/dev/null 2>&1 &); exec sh -c "$K" orch-keeper $$'],
+        cwd=job_dir,
+        env={**os.environ, "K": keeper_script},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert keeper.stdout is not None
+        assert keeper.stdout.readline().strip() == str(keeper.pid), "the keeper ignores the stop signals"
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            os.kill(keeper.pid, signum)
+        if delete_dir:
+            shutil.rmtree(job_dir)
+        keeper.wait(timeout=last_member_ends + 3 * TICK)
+        elapsed = time.monotonic() - started
+    finally:
+        if keeper.poll() is None:
+            os.killpg(keeper.pid, signal.SIGKILL)
+            keeper.wait()
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+    print(f"keeper held {elapsed:.2f}s and used {cpu:.3f}s of CPU ({100 * cpu / elapsed:.2f}%)")
+    assert elapsed >= last_member_ends, "the keeper stays while a member lives"
+    assert elapsed <= last_member_ends + 2 * TICK + 1, "the keeper leaves within two ticks"
+    assert cpu < 0.01 * elapsed, "the keeper costs under 1% of a CPU"
 
 
 def command_substitutions(script: str) -> list[str]:

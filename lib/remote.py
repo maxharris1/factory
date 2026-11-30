@@ -412,45 +412,57 @@ _DARWIN_MEMBER = (
 # so that the group is never empty while any process of the start lives: its
 # number cannot be reused, and the keeper (a member of the snapshot) proves it
 # to a check after the leader has exited. It ignores SIGTERM, SIGINT and
-# SIGHUP (SIGKILL ends it with the group) and exits once a listing it is on
-# shows no other member of the group but its own children. The listing goes
-# to the file $2, so ps is the keeper's own child, never a grandchild. The
-# start forks it from a subshell that exits at once, so it is not the
-# harness's child: a harness that waits for all its children never waits
-# on it. It prints its pid once it ignores those signals, then closes its
-# output, so the start reads the pid only from a keeper a TERM can no longer
-# end (#827 f-6).
+# SIGHUP (SIGKILL ends it with the group) and leaves as KEEPER does, polling
+# its group instead of a session (#2311). It writes no file, so it outlives
+# its job directory. The listing is `pgrep -a -g`, several times cheaper than
+# `ps -A`; -a keeps the keeper, pgrep's ancestor, on it, and a listing
+# without the keeper is unusable. Each pid listed is checked again after the
+# listing, so the command substitution's subshell, gone by then, never
+# counts as a member. The start forks it from a subshell that exits at once,
+# so it is not the harness's child: a harness that waits for all its
+# children never waits on it. It prints its pid once it ignores those
+# signals, then closes its output, so the start reads the pid only from a
+# keeper a TERM can no longer end (#827 f-6).
 _DARWIN_KEEPER = (
-    'trap "" TERM INT HUP; echo "$$"; exec > /dev/null 2>&1; '
-    "while sleep 1; do "
-    'ps -A -o pgid= -o pid= -o ppid= > "$2" 2>/dev/null || continue; '
-    '[ "$(awk -v p="$1" -v k="$$" '
-    "'$2 == k { s = 1 } $1 == p && $2 != k && $3 != k { n = 1 } END { print s + 0, n + 0 }' "
-    '"$2")" = "1 0" ] && break; '
-    'done; rm -f -- "$2"'
+    'trap "" TERM INT HUP; echo "$$"; exec > /dev/null 2>&1; p=$1; w=; z=; '
+    "while :; do sleep 2; "
+    'set -- $(ps -o pgid= -p "$w" 2>/dev/null); [ "$1" = "$p" ] && continue; '
+    'l=$(pgrep -a -g "$p" 2>/dev/null); k=; n=; '
+    'for i in $l; do if [ "$i" = "$$" ]; then k=1; elif [ -z "$n" ]; then '
+    'set -- $(ps -o pgid= -p "$i" 2>/dev/null); [ "$1" = "$p" ] && n=$i; fi; done; '
+    'if [ -z "$k" ]; then :; elif [ -n "$n" ]; then w=$n; z=; '
+    'elif [ -n "$z" ]; then exit 0; else z=1; fi; '
+    "done"
 )
 # #827: the Linux counterpart of _DARWIN_KEEPER, for the start's session. Run
 # it as `sh -c "$KEEPER" orch-keeper` with the run's tag. It ignores TERM,
-# HUP and INT and exits once two scans in a row, 0.2 s apart, find no other
-# live process in its session, so the session holds a tagged process for as
-# long as anything else is in it: a session number proves the run only while
-# a proven member is in it. One scan is not enough: a process listed in it
-# can fork and exit before the scan reads it, and its child, born after the
-# listing, is missed. Only builtins run during a scan, so no child of its own
-# is listed. It prints its pid once it ignores those signals, then closes its
-# output: whoever starts it reads that line before the worker runs, so a TERM
-# sent once the worker runs never finds the keeper unprotected (#827 f-6).
+# HUP and INT and stays while any other live process is in its session, so
+# the session holds a tagged process for as long as anything else is in it:
+# a session number proves the run only while a proven member is in it. Every
+# 2 s it checks one witness, the last other member it saw, and scans /proc
+# only once the witness is gone or left the session (#2311). It exits after
+# two scans in a row, a tick apart, find no other member. One scan is not
+# enough: a process listed in it can fork and exit before the scan reads it,
+# and its child, born after the listing, is missed. Only builtins run during
+# a scan, so no child of its own is listed. It prints its pid once it
+# ignores those signals, then closes its output: whoever starts it reads
+# that line before the worker runs, so a TERM sent once the worker runs
+# never finds the keeper unprotected (#827 f-6).
 KEEPER = (
     'trap "" TERM HUP INT; echo "$$"; exec > /dev/null 2>&1; '
-    'read -r s < /proc/self/stat || exit 0; set -- ${s##*) }; q=$4; z=; '
-    "while :; do n=; for e in /proc/[0-9]*; do "
+    'read -r s < /proc/self/stat || exit 0; set -- ${s##*) }; q=$4; w=; z=; '
+    "while :; do sleep 2; "
+    'if [ -n "$w" ] && { read -r s < "/proc/$w/stat"; } 2>/dev/null; then '
+    "set -- ${s##*) }; "
+    'case "$1" in Z|X) ;; *) [ "$4" = "$q" ] && continue;; esac; fi; '
+    "w=; for e in /proc/[0-9]*; do "
     '[ "${e#/proc/}" = "$$" ] && continue; '
     '{ read -r s < "$e/stat"; } 2>/dev/null || continue; '
     "set -- ${s##*) }; "
     'case "$1" in Z|X) continue;; esac; '
-    '[ "$4" = "$q" ] && { n=1; break; }; '
-    'done; if [ -n "$n" ]; then z=; elif [ -n "$z" ]; then exit 0; else z=1; fi; '
-    "sleep 0.2 || sleep 1; done"
+    '[ "$4" = "$q" ] && { w=${e#/proc/}; break; }; '
+    'done; if [ -n "$w" ]; then z=; elif [ -n "$z" ]; then exit 0; else z=1; fi; '
+    "done"
 )
 # What a check or stop writes as the record of a start that has written none:
 # the start's own record write (noclobber, so O_EXCL) then fails, and it
@@ -768,7 +780,6 @@ def start_script(
         f'mkdir -p -- "$d" && cd -- "$d" || exit {START_REFUSED}; '
         f"[ -e {never_index} ] || (: > {never_index}) 2>/dev/null; "
         f"k=$(sh -c {shlex.quote(_DARWIN_KEEPER)} orch-keeper $$ "
-        f"{shlex.quote(f'.orch-worker-{tag}.keeper.pid')} "
         "< /dev/null 2> /dev/null &); "
         f'p=$k; {_LSTART}; [ -n "$k" ] && [ -n "$*" ] '
         f"&& echo \"$k $*\" > {shlex.quote(f'.orch-worker-{tag}.members.pid')} "
