@@ -436,7 +436,7 @@ def latest_machines(path: Path, loaded: MachinesConfig | None) -> MachinesSource
             key = found
             try:
                 fresh, findings = load_machines_yml(path)
-            except (OSError, ValueError):
+            except OSError:
                 fresh, findings = None, []
             if fresh is not None and not any(item.severity == "error" for item in findings):
                 config = fresh

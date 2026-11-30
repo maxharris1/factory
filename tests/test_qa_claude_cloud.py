@@ -3335,3 +3335,25 @@ def test_qa_requeued_for_usage_yields_to_a_queued_build_while_one_serving_accoun
     assert _job_state(lab, job) == "queued"
     assert _yields(lab, job) == ["behind queued claude jobs"]
     assert len(_launch_accounts(state_dir)) == 2
+
+
+def test_only_config_dir_targets_switch_the_login_between_pooled_accounts(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        (tmp_path / "shared").mkdir()
+        (tmp_path / "distinct").mkdir()
+        shared, shared_state = _runner(
+            tmp_path / "shared", environments=_pool(first="ccpool_first", second="ccpool_second")
+        )
+        (shared_state / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(shared.config.config_dir)]}), encoding="utf-8"
+        )
+        with pytest.raises(UsageLimit):
+            shared.launch(_lane("lane-shared", environment="qa-pool"))
+        assert _launch_accounts(shared_state) == [str(shared.config.config_dir)] * 2
+
+        distinct, distinct_state = _runner(tmp_path / "distinct", environments=_pool(first=account_a, second=account_b))
+        (distinct_state / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(account_a)]}), encoding="utf-8"
+        )
+        distinct.launch(_lane("lane-distinct", environment="qa-pool"))
+        assert _launch_accounts(distinct_state) == [str(account_a), str(account_b)]
