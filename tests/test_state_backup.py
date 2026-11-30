@@ -738,6 +738,33 @@ def test_retention_counts_gzipped_weekly_snapshots(tmp_path: Path) -> None:
     ]
 
 
+def test_weekly_prune_deletes_a_compressed_snapshots_original_sidecars(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    weekly = tmp_path / "share" / "backup" / "weekly"
+    first = weekly_snapshot(queue.path, weekly, datetime(2026, 10, 5, 15, tzinfo=UTC))
+    with gzip.open(first.with_name(first.name + ".gz"), "wb") as handle:
+        handle.write(first.read_bytes())
+    first.unlink()
+    for suffix in ("-wal", "-shm"):
+        (weekly / f"{first.name}{suffix}").write_bytes(b"")
+
+    weekly_snapshot(queue.path, weekly, datetime(2026, 11, 30, 15, tzinfo=UTC))
+
+    assert _names(weekly) == ["orch-2026-11-30.db"]
+
+
+def test_weekly_prune_deletes_old_orphan_sidecars(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    weekly = tmp_path / "weekly"
+    weekly.mkdir()
+    for name in ("orch-2026-09-28.db-wal", "orch-2026-11-23.db-shm", "orch-2026-11-23.db"):
+        (weekly / name).write_bytes(b"")
+
+    weekly_snapshot(queue.path, weekly, datetime(2026, 11, 30, 15, tzinfo=UTC))
+
+    assert _names(weekly) == ["orch-2026-11-23.db", "orch-2026-11-23.db-shm", "orch-2026-11-30.db"]
+
+
 def test_prune_counts_gzipped_labelled_backups(tmp_path: Path) -> None:
     manual = tmp_path / "manual"
     names = _make(manual, *(timedelta(days=days) for days in range(3, 10)))

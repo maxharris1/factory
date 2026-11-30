@@ -14,8 +14,9 @@ takes a dated snapshot, weekly/orch-<Monday>.db, the baseline that
 `orch eval-report --db --baseline` compares against (#545). A poller down
 over Monday takes it on its first later cycle that week. Snapshots dated
 more than KEEP_WEEKS weeks before the current Monday are deleted; the
-newest is always kept. An operator-compressed orch-<Monday>.db.gz counts as
-that week's snapshot; nothing here compresses one. eval-report reads only a
+newest is always kept, and each goes with its -wal and -shm. An
+operator-compressed orch-<Monday>.db.gz counts as that week's snapshot;
+nothing here compresses one. eval-report reads only a
 plain SQLite file, so gunzip a .db.gz before passing it as --baseline.
 
 `orch db-backup <label>` takes a labelled copy before a manual write to the
@@ -62,7 +63,7 @@ RESTORED_CLAIM = "restored-claim"
 STEPS = ("plan", "build", "fix", "review")
 KEEP_WEEKS = 4
 WEEK_ZONE = ZoneInfo("America/New_York")
-_WEEKLY_NAME = re.compile(r"orch-(\d{4}-\d{2}-\d{2})\.db(?:\.gz)?")
+_WEEKLY_NAME = re.compile(r"orch-(\d{4}-\d{2}-\d{2})\.db")
 KEEP_LABELLED = 5
 LABELLED_MIN_AGE = timedelta(hours=48)
 LABELLED_PRUNE_EVERY = timedelta(days=1)
@@ -405,17 +406,26 @@ def weekly_snapshot(db: Path, directory: Path, now: datetime) -> Path:
 
 
 def _prune(directory: Path, oldest: date) -> None:
+    groups: dict[str, list[Path]] = {}
+    for path in directory.iterdir():
+        groups.setdefault(_backup_base(path.name), []).append(path)
     dated = [
-        (date.fromisoformat(match.group(1)), path)
-        for path in directory.iterdir()
-        if (match := _WEEKLY_NAME.fullmatch(path.name)) is not None
+        (date.fromisoformat(match.group(1)), base)
+        for base in groups
+        if (match := _WEEKLY_NAME.fullmatch(base)) is not None
     ]
-    if not dated:
-        return
-    newest = max(day for day, _path in dated)
-    for day, path in dated:
+    newest = max(
+        (
+            day
+            for day, base in dated
+            if any(path.name in (base, base + ".gz") for path in groups[base])
+        ),
+        default=None,
+    )
+    for day, base in dated:
         if day < oldest and day != newest:
-            path.unlink()
+            for path in sorted(groups[base], key=lambda path: path.name in (base, base + ".gz")):
+                path.unlink()
 
 
 def labelled_backup(
