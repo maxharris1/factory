@@ -566,11 +566,11 @@ project or ticket and the long-running loop continues after the
 `poll_seconds` interval; `--once` reports a cycle-level failure with a
 nonzero exit.
 
-*State loss (#66).* After every cycle `orch poll` backs the database up to
+*State loss (#66).* After its cycles `orch poll` backs the database up to
 `$ORCH_DB_BACKUP`, else `~/.local/share/factory/backup/orch.db` (outside the
 state directory a reboot can lose; a path inside the database's own directory
-is refused). `ORCH_DB_BACKUP_EVERY` (seconds, default 0) spaces those
-backups out: with 900, a cycle backs up only when 900 seconds have passed since
+is refused). `ORCH_DB_BACKUP_EVERY` (seconds, default 21600, six hours; 0
+backs up every cycle) spaces those backups out: with 900, a cycle backs up only when 900 seconds have passed since
 the last good one, and a failed one is tried again the next cycle; a value that
 is not a whole number makes `orch poll` exit 1. The weekly snapshot still
 checks every cycle. A failed backup is one `poll_errors` row. `deploy/poller-service.sh`
@@ -2903,7 +2903,7 @@ That appends `TIMESTAMP repo=<owner/name> pr=<n> message from=<bot> to=<bot> kin
 bin/orch eval-report --db ~/.local/share/factory/backup/orch.db --baseline o4-orch.db
 ```
 
-`--db` prints the SF-10 metrics (#209) of an `orch.db` backup beside the `--baseline` snapshot (O4's). Both are opened read-only. A metric whose source a snapshot does not record prints `unrecorded`; [`lib/eval_report.py`](lib/eval_report.py) lists where each metric comes from.
+`--db` prints the SF-10 metrics (#209) of an `orch.db` backup beside the `--baseline` snapshot (O4's). Both are opened read-only. Both must be plain SQLite files, so decompress a `.db.gz` snapshot with `gunzip -k` first. A metric whose source a snapshot does not record prints `unrecorded`; [`lib/eval_report.py`](lib/eval_report.py) lists where each metric comes from.
 
 ## Model family
 
