@@ -350,12 +350,12 @@ init-db [--db PATH] [--orch PATH]
 
 backup-db [--db PATH] [--backup PATH]
 restore-db [--db PATH] [--backup PATH]
-  `orch poll` backs the database up after every cycle (#66) with SQLite's
+  `orch poll` backs the database up after its cycles (#66) with SQLite's
   online backup API, swapped into place atomically. --backup defaults to
   $ORCH_DB_BACKUP, else ~/.local/share/factory/backup/orch.db; a path in the
   database's own directory is refused. A failed cycle backup is one
   poll_errors row and polling goes on. $ORCH_DB_BACKUP_EVERY (seconds,
-  default 0: every cycle) spaces the rolling backups out; a failed one is
+  default 21600; 0: every cycle) spaces the rolling backups out; a failed one is
   retried the next cycle, and orch poll exits 1 on a value that is not a
   whole number. backup-db takes one by hand.
   restore-db restores a missing database from the backup after an

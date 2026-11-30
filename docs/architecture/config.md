@@ -404,8 +404,9 @@ The board is written after `merge-queue`, `verify-handoffs` and
 `reconcile-jobs`, from each ticket's last read that cycle, so a head, merge
 or close those phases read clears the old head's failures in the same cycle.
 
-**State backup (issue #108, #66).** After every cycle `orch poll` backs
-`orch.db` up with SQLite's online backup API to `$ORCH_DB_BACKUP`, default
+**State backup (issue #108, #66).** At most every
+`$ORCH_DB_BACKUP_EVERY` seconds (default 21600; 0 means every cycle) `orch
+poll` backs `orch.db` up with SQLite's online backup API to `$ORCH_DB_BACKUP`, default
 `~/.local/share/factory/backup/orch.db` (beside the venv, outside the state
 directory a reboot lost), written to a temp file, fsynced and renamed into
 place. A backup path in the database's own directory is refused. A failed
@@ -419,14 +420,18 @@ one by hand. Before any manual write to `orch.db`, run `orch db-backup
 the newest 5 labelled backups plus any under 48 hours old and deletes the
 rest with their `-wal` and `-shm` files. The poller prunes them the same way
 once a day; a failed prune is one `poll_errors` row
-(`labelled-prune:<ErrorClass>`).
+(`labelled-prune:<ErrorClass>`). The same daily pass prunes dated
+`orch*.db*` copies taken by hand in the backup directory itself, by the
+same rule with the date in the name as the age, and never the rolling
+backup (issue #2291); a failure is `snapshot-prune:<ErrorClass>`.
 The same hook keeps a weekly snapshot beside the backup, in
 `weekly/orch-<Monday>.db` (issue #545): the first cycle of each week in
 America/New_York takes it with the same online backup, so a running poller
 has it soon after midnight Monday, and a poller down over Monday takes it
 on its first later cycle that week. Snapshots dated more than four weeks
-before the current Monday are deleted, and the newest is always kept. A
-failed snapshot is one `poll_errors` row (`weekly-snapshot:<ErrorClass>`).
+before the current Monday are deleted, and the newest is always kept. An
+operator-compressed `.db.gz` copy counts as a snapshot (weekly or labelled)
+and is pruned the same way. A failed snapshot is one `poll_errors` row (`weekly-snapshot:<ErrorClass>`).
 These are the `--baseline` inputs for `orch eval-report --db`.
 
 **Linear webhook (optional, issue #55).** `linear_webhook` turns on

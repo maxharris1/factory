@@ -1,25 +1,33 @@
-"""Back up the dispatcher database every poll cycle, and restore it (#66).
+"""Back up the dispatcher database from the poll loop, and restore it (#66).
 
 The #66 reboot lost ~/.local/state/factory, and the fresh database rebuilt
 finished tickets. The backup lives outside that directory (default
 ~/.local/share/factory/backup/orch.db, beside the venv, which survived), is
 taken with SQLite's online backup API (consistent under WAL, and it never
 holds the poller's database for long), and is swapped into place with an
-atomic rename, so a reader never sees half a backup.
+atomic rename, so a reader never sees half a backup. The rolling copy is
+taken at most once per backup_every() seconds, six hours by default (#2291).
+A job-detail file whose size and mtime match its copy is not read again.
 
 Beside that rolling copy, the first cycle of each week in America/New_York
 takes a dated snapshot, weekly/orch-<Monday>.db, the baseline that
 `orch eval-report --db --baseline` compares against (#545). A poller down
 over Monday takes it on its first later cycle that week. Snapshots dated
 more than KEEP_WEEKS weeks before the current Monday are deleted; the
-newest is always kept.
+newest is always kept. An operator-compressed orch-<Monday>.db.gz counts as
+that week's snapshot; nothing here compresses one.
 
 `orch db-backup <label>` takes a labelled copy before a manual write to the
 database, manual/orch-<UTC stamp>-<label>.db beside the rolling copy (#654). A
 stamp already taken moves to the next free second, so no copy replaces another.
 Each one, and the poller once a day, keeps the newest KEEP_LABELLED and any
 younger than LABELLED_MIN_AGE and deletes the rest with their -wal and -shm
-files. The stamp in the name, not the mtime, is a copy's age.
+files. The stamp in the name, not the mtime, is a copy's age. A .db.gz
+copy counts the same.
+
+Once a day the poller prunes the dated orch*.db* copies taken by hand in the
+backup root, beside the rolling copy, by the same rule, reading each one's
+age from the date in its name (#2291). The rolling copy is never one of them.
 """
 
 from __future__ import annotations
@@ -41,6 +49,7 @@ from lib import job_detail
 
 BACKUP_ENV = "ORCH_DB_BACKUP"
 BACKUP_EVERY_ENV = "ORCH_DB_BACKUP_EVERY"
+DEFAULT_BACKUP_EVERY = 6 * 60 * 60
 # The job_events detail of a step restore() holds; the dispatcher's first
 # pass over the ticket queues it again unless the thread answered it (#108).
 RESTORED = "restored"
@@ -50,14 +59,18 @@ RESTORED_CLAIM = "restored-claim"
 STEPS = ("plan", "build", "fix", "review")
 KEEP_WEEKS = 4
 WEEK_ZONE = ZoneInfo("America/New_York")
-_WEEKLY_NAME = re.compile(r"orch-(\d{4}-\d{2}-\d{2})\.db")
+_WEEKLY_NAME = re.compile(r"orch-(\d{4}-\d{2}-\d{2})\.db(?:\.gz)?")
 KEEP_LABELLED = 5
 LABELLED_MIN_AGE = timedelta(hours=48)
 LABELLED_PRUNE_EVERY = timedelta(days=1)
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _STAMP = "%Y%m%dT%H%M%SZ"
-_LABELLED_NAME = re.compile(rf"orch-(\d{{8}}T\d{{6}}Z)-({_LABEL.pattern})\.db")
+_LABELLED_NAME = re.compile(rf"orch-(\d{{8}}T\d{{6}}Z)-({_LABEL.pattern})\.db(?:\.gz)?")
 _SIBLINGS_THEN_BACKUP = ("-wal", "-shm", "")
+_SNAPSHOT_SIBLINGS = ("-wal", "-shm", "-journal")
+_SNAPSHOT_DATE = re.compile(
+    r"(\d{4})-?(\d{2})-?(\d{2})(?:[T_-]?(\d{2})[-:]?(\d{2})[-:]?(\d{2})Z?)?"
+)
 
 
 class BackupError(RuntimeError):
@@ -73,10 +86,10 @@ def default_backup_path(environ: dict[str, str] | None = None) -> Path:
 
 
 def backup_every(environ: dict[str, str] | None = None) -> int:
-    """Seconds between rolling backups from ORCH_DB_BACKUP_EVERY; 0, the
-    default, backs up every cycle."""
+    """Seconds between rolling backups from ORCH_DB_BACKUP_EVERY, default
+    DEFAULT_BACKUP_EVERY; 0 backs up every cycle."""
     env = os.environ if environ is None else environ
-    text = env.get(BACKUP_EVERY_ENV, "").strip() or "0"
+    text = env.get(BACKUP_EVERY_ENV, "").strip() or str(DEFAULT_BACKUP_EVERY)
     if not text.isdigit():
         raise ValueError(f"{BACKUP_EVERY_ENV} must be a whole number of seconds, not {text!r}")
     return int(text)
@@ -154,25 +167,35 @@ def _sync_job_detail(source_db: Path, target_db: Path) -> None:
     for src in sorted(src_dir.glob("*.json")):
         if src.is_symlink() or not src.is_file():
             continue
+        dst = dst_dir / src.name
         try:
-            data = src.read_bytes()
+            source = src.stat()
+            data = None if _same_file_facts(source, dst) else src.read_bytes()
         except FileNotFoundError:
             continue
         except OSError as exc:
             raise BackupError(f"cannot read job-detail {src}: {exc}") from exc
-        dst = dst_dir / src.name
+        if data is None:
+            continue
         try:
-            if dst.is_file() and dst.read_bytes() == data:
-                continue
             tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
             try:
                 tmp.write_bytes(data)
+                os.utime(tmp, ns=(source.st_atime_ns, source.st_mtime_ns))
                 os.replace(tmp, dst)
             except OSError:
                 tmp.unlink(missing_ok=True)
                 raise
         except OSError as exc:
             raise BackupError(f"cannot write job-detail {dst}: {exc}") from exc
+
+
+def _same_file_facts(source: os.stat_result, dst: Path) -> bool:
+    try:
+        copy = dst.stat()
+    except FileNotFoundError:
+        return False
+    return (copy.st_size, int(copy.st_mtime)) == (source.st_size, int(source.st_mtime))
 
 
 @dataclass(frozen=True)
@@ -360,27 +383,34 @@ def week_monday(now: datetime) -> date:
 
 
 def weekly_snapshot(db: Path, directory: Path, now: datetime) -> Path:
-    """Take this week's dated snapshot of db into directory unless it exists,
-    then prune snapshots past KEEP_WEEKS."""
+    """Take this week's dated snapshot of db into directory unless it, or its
+    .gz, exists, then prune snapshots past KEEP_WEEKS; return the snapshot."""
     _check_apart(db, directory / "orch.db")
     monday = week_monday(now)
     target = directory / f"orch-{monday.isoformat()}.db"
+    compressed = target.with_name(target.name + ".gz")
     if not target.exists():
-        if not db.exists():
+        if compressed.exists():
+            target = compressed
+        elif not db.exists():
             raise BackupError(f"database {db} does not exist")
-        _copy(db, target)
+        else:
+            _copy(db, target)
     _prune(directory, monday - timedelta(weeks=KEEP_WEEKS))
     return target
 
 
 def _prune(directory: Path, oldest: date) -> None:
-    dated = sorted(
+    dated = [
         (date.fromisoformat(match.group(1)), path)
         for path in directory.iterdir()
         if (match := _WEEKLY_NAME.fullmatch(path.name)) is not None
-    )
-    for day, path in dated[:-1]:
-        if day < oldest:
+    ]
+    if not dated:
+        return
+    newest = max(day for day, _path in dated)
+    for day, path in dated:
+        if day < oldest and day != newest:
             path.unlink()
 
 
@@ -429,18 +459,67 @@ def prune_labelled(directory: Path, now: datetime) -> list[Path]:
     least LABELLED_MIN_AGE old, with their -wal and -shm files; return them."""
     if not directory.exists():
         return []
-    labelled = sorted(
-        (stamp, path)
-        for path in directory.iterdir()
-        if (stamp := _labelled_stamp(path.name)) is not None
+    stale = _past_retention(
+        [
+            (stamp, path)
+            for path in directory.iterdir()
+            if (stamp := _labelled_stamp(path.name)) is not None
+        ],
+        now,
     )
-    deleted = []
-    for stamp, path in labelled[:-KEEP_LABELLED]:
-        if now - stamp >= LABELLED_MIN_AGE:
-            for suffix in _SIBLINGS_THEN_BACKUP:
-                path.with_name(path.name + suffix).unlink(missing_ok=True)
-            deleted.append(path)
-    return deleted
+    for path in stale:
+        for suffix in _SIBLINGS_THEN_BACKUP:
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+    return stale
+
+
+def prune_snapshots(backup: Path, now: datetime) -> list[Path]:
+    """Delete the dated orch*.db* copies in backup's directory past the newest
+    KEEP_LABELLED that are at least LABELLED_MIN_AGE old, with their -wal,
+    -shm and -journal files; return them. backup itself is never one."""
+    root = backup.parent
+    if not root.exists():
+        return []
+    keys: dict[str, datetime] = {}
+    for path in root.iterdir():
+        name = path.name
+        if not name.startswith("orch") or ".db" not in name or name.endswith(".tmp"):
+            continue
+        key = _snapshot_key(name)
+        if key == backup.name or not path.is_file():
+            continue
+        if (stamp := _snapshot_stamp(key)) is not None:
+            keys[key] = stamp
+    stale = _past_retention([(stamp, root / key) for key, stamp in keys.items()], now)
+    for path in stale:
+        for suffix in (*_SNAPSHOT_SIBLINGS, ""):
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+    return stale
+
+
+def _past_retention(stamped: list[tuple[datetime, Path]], now: datetime) -> list[Path]:
+    return [
+        path
+        for stamp, path in sorted(stamped)[:-KEEP_LABELLED]
+        if now - stamp >= LABELLED_MIN_AGE
+    ]
+
+
+def _snapshot_key(name: str) -> str:
+    for suffix in _SNAPSHOT_SIBLINGS:
+        if name.endswith(suffix):
+            return name.removesuffix(suffix)
+    return name
+
+
+def _snapshot_stamp(name: str) -> datetime | None:
+    match = _SNAPSHOT_DATE.search(name)
+    if match is None:
+        return None
+    try:
+        return datetime(*(int(part or 0) for part in match.groups()), tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def _labelled_stamp(name: str) -> datetime | None:
@@ -546,7 +625,8 @@ def _hold_steps(connection: sqlite3.Connection) -> None:
 class CycleBackup:
     """The poll loop's after-cycle hook: back up (at most once per `every`
     seconds once one has succeeded), take the weekly snapshot, prune the
-    labelled backups once a day, record a failure, go on."""
+    labelled backups and the dated snapshots in the backup root once a day,
+    record a failure, go on."""
 
     def __init__(
         self,
@@ -590,6 +670,10 @@ class CycleBackup:
                 prune_labelled(self.labelled, now)
             except Exception as exc:
                 self.record_error("backup", "-", f"labelled-prune:{type(exc).__name__}")
+            try:
+                prune_snapshots(self.dest, now)
+            except Exception as exc:
+                self.record_error("backup", "-", f"snapshot-prune:{type(exc).__name__}")
 
 
 def db_mtime_ns(path: Path) -> int | None:
