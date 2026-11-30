@@ -1079,6 +1079,16 @@ def test_a_recorded_cursor_window_that_has_reset_still_blanks(tmp_path: Path) ->
     assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"]) == ("stale", None)
 
 
+def test_the_readme_states_the_stale_cursor_exception_the_snapshot_follows(tmp_path: Path) -> None:
+    readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
+    cursor = _cursor_entry(recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT))
+    assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"], cursor["headroom"]) == ("stale", 0.31, None)
+    for phrase in ("is `stale` and its `used` is null, except that a Cursor window whose recorded reading is older "
+                   "than 24 hours but has not reset keeps its recorded `used`",
+                   "That stale value never counts as headroom"):
+        assert phrase in readme, phrase
+
+
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_a_stale_recorded_cursor_row_shows_its_percent_muted_with_its_age(tmp_path: Path, render: str) -> None:
     snapshot = recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT)
