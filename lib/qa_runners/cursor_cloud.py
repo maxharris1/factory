@@ -1,18 +1,33 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
+import hashlib
 import http.client
 import json
 import math
 import os
 from pathlib import Path
 import re
+import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from lib.qa_runners import LaunchError, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import (
+    AgentInfo,
+    AgentStatus,
+    Lane,
+    LaunchError,
+    LaunchFailed,
+    Launched,
+    RunnerOutage,
+    UsageLimit,
+    register,
+)
 
 RUNNER_NAME = "cursor-cloud"
 DEFAULT_API_BASE = "https://api.cursor.com"
@@ -34,6 +49,19 @@ _USAGE_PATTERN = re.compile(
 )
 _AUTH_TOKEN_PATTERN = re.compile(r"\b(?:Bearer|Basic)\s+\S+", re.IGNORECASE)
 _AUTH_WORD_PATTERN = re.compile(r"authorization", re.IGNORECASE)
+_REPO_PATTERN = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+_BASE_REF_PATTERN = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
+_AGENT_ID_PATTERN = re.compile(r"\Abc-[A-Za-z0-9-]+\Z")
+_RUN_ID_PATTERN = re.compile(r"\Arun-[A-Za-z0-9-]+\Z")
+_ALIVE_RUN_STATUSES = frozenset({"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"})
+_ENDED_RUN_STATUSES = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED"})
+_RUN_NOT_CANCELLABLE = frozenset({(409, "run_not_cancellable")})
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+class _NotFound(LaunchFailed):
+    pass
 
 
 class _RedirectRefusedError(Exception):
@@ -71,6 +99,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise _RedirectRefusedError(code)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _tolerated_body(
+    status: int,
+    body: bytes,
+    tolerated: frozenset[tuple[int, str]],
+) -> dict[str, object] | None:
+    text = body.decode("utf-8", errors="replace")
+    if (status, _parse_error_body(text).code) not in tolerated:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -175,6 +218,8 @@ def _classify(
         exc_type: type[LaunchError] = UsageLimit
     elif status is None or 500 <= status < 600:
         exc_type = RunnerOutage
+    elif status == 404:
+        exc_type = _NotFound
     elif any(_USAGE_PATTERN.search(part) for part in (parsed.code, parsed.message, raw_text) if part):
         exc_type = UsageLimit
     else:
@@ -192,6 +237,84 @@ def _classify(
     suffix = f": {detail}" if detail else ""
     summary = _redact(f"{RUNNER_NAME} {method} {path_template} failed{context}{suffix}", secret)
     return exc_type(summary)
+
+
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    key = lock_path.resolve()
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _thread_lock_for(lock_path), lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _read_json(path: Path) -> dict[str, object]:
+    try:
+        if path.is_symlink():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise LaunchFailed(f"refusing to write symlink marker: {path.name}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(dict(payload), sort_keys=True) + "\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_lane(lane: Lane) -> None:
+    if not isinstance(lane.repo, str) or not _REPO_PATTERN.fullmatch(lane.repo) or ".." in lane.repo:
+        raise LaunchFailed("lane repo must be <owner>/<name>")
+    ref = lane.base_ref
+    if not isinstance(ref, str) or not _BASE_REF_PATTERN.fullmatch(ref) or ".." in ref or ref.startswith("-"):
+        raise LaunchFailed("lane base_ref is not a safe branch name")
+
+
+def _checked_id(value: object, pattern: re.Pattern[str], label: str) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise LaunchFailed(f"{RUNNER_NAME} {label} is malformed")
+    return value
+
+
+def _launched(agent_id: object, url: object) -> Launched | None:
+    if not isinstance(agent_id, str) or not _AGENT_ID_PATTERN.fullmatch(agent_id):
+        return None
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return None
+    return Launched(agent_id, url)
+
+
+def _launched_from_reply(reply: dict[str, object]) -> Launched:
+    agent = reply.get("agent")
+    fields = agent if isinstance(agent, dict) else {}
+    agent_id = fields.get("id")
+    if not isinstance(agent_id, str) or not _AGENT_ID_PATTERN.fullmatch(agent_id):
+        raise LaunchFailed(f"{RUNNER_NAME} launch reply has no valid agent.id")
+    launched = _launched(agent_id, fields.get("url"))
+    if launched is None:
+        raise LaunchFailed(f"{RUNNER_NAME} launch reply has no valid agent.url")
+    return launched
 
 
 @dataclass(frozen=True)
@@ -273,6 +396,7 @@ class CursorCloudRunner:
         path_template: str | None = None,
         payload: Mapping[str, object] | None = None,
         timeout: float | None = None,
+        tolerated: frozenset[tuple[int, str]] = frozenset(),
     ) -> dict[str, object]:
         if not path.startswith("/") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in path):
             raise LaunchFailed("request path must start with '/' and contain no control characters")
@@ -310,6 +434,10 @@ class CursorCloudRunner:
                     exc.close()
                 except (OSError, http.client.HTTPException):
                     pass
+            if tolerated:
+                tolerated_body = _tolerated_body(exc.code, err_body[:_MAX_RESPONSE_BYTES], tolerated)
+                if tolerated_body is not None:
+                    return tolerated_body
             raise _classify(
                 exc.code,
                 err_body[:_MAX_RESPONSE_BYTES],
@@ -342,3 +470,83 @@ class CursorCloudRunner:
     def ping(self) -> str:
         self._request("GET", "/v1/environments", path_template="/v1/environments")
         return API_VERSION
+
+    def launch(self, lane: Lane) -> Launched:
+        _validate_lane(lane)
+        stem = hashlib.sha256(lane.lane_id.encode("utf-8")).hexdigest()[:24]
+        lanes = self.config.work_root / "lanes"
+        marker = lanes / f"{stem}.json"
+        with _lock(lanes / f"{stem}.lock"):
+            recorded = _read_json(marker)
+            replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
+            if replayed is not None:
+                return replayed
+            payload: dict[str, object] = {
+                "prompt": {"text": lane.brief},
+                "repos": [{"url": f"https://github.com/{lane.repo}", "startingRef": lane.base_ref}],
+                "autoCreatePR": False,
+            }
+            if lane.model:
+                payload["model"] = {"id": lane.model}
+            reply = self._request(
+                "POST",
+                "/v1/agents",
+                payload=payload,
+                timeout=self.config.launch_timeout_seconds,
+            )
+            launched = _launched_from_reply(reply)
+            _write_json_atomic(
+                marker,
+                {"lane_id": lane.lane_id, "agent_id": launched.agent_id, "url": launched.url},
+            )
+            return launched
+
+    def _agent(self, agent_id: str) -> dict[str, object]:
+        checked = _checked_id(agent_id, _AGENT_ID_PATTERN, "agent id")
+        return self._request("GET", f"/v1/agents/{checked}", path_template="/v1/agents/{id}")
+
+    def _latest_run_id(self, agent: dict[str, object]) -> str | None:
+        run_id = agent.get("latestRunId")
+        if run_id is None:
+            return None
+        return _checked_id(run_id, _RUN_ID_PATTERN, "run id")
+
+    def status(self, agent_id: str) -> AgentStatus:
+        try:
+            run_id = self._latest_run_id(self._agent(agent_id))
+            if run_id is None:
+                return "running"
+            run = self._request(
+                "GET",
+                f"/v1/agents/{agent_id}/runs/{run_id}",
+                path_template="/v1/agents/{id}/runs/{runId}",
+            )
+        except _NotFound:
+            return "ended"
+        return "ended" if run.get("status") in _ENDED_RUN_STATUSES else "running"
+
+    def stop(self, agent_id: str) -> None:
+        try:
+            run_id = self._latest_run_id(self._agent(agent_id))
+            if run_id is None:
+                return
+            self._request(
+                "POST",
+                f"/v1/agents/{agent_id}/runs/{run_id}/cancel",
+                path_template="/v1/agents/{id}/runs/{runId}/cancel",
+                tolerated=_RUN_NOT_CANCELLABLE,
+            )
+        except _NotFound:
+            return
+
+    def describe(self, agent_id: str) -> AgentInfo:
+        try:
+            agent = self._agent(agent_id)
+        except LaunchError:
+            return AgentInfo("unknown", API_VERSION)
+        env = agent.get("env")
+        machine = env.get("id") if isinstance(env, dict) else None
+        return AgentInfo(machine if isinstance(machine, str) and machine else "unknown", API_VERSION)
+
+
+register(RUNNER_NAME, CursorCloudRunner)

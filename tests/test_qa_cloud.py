@@ -29,11 +29,13 @@ from lib.qa_cloud import (
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
+from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_runners.fake import FakeRunner
 from lib.poll_source import HTTPResult
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError
 from lib.queue import JobRequest, job_from_row
 from lib.dispatcher import Comment
+from tests.cursor_api_fake import CursorApiFake
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -1169,6 +1171,48 @@ def test_cancel_keeps_a_lane_open_until_its_stop_succeeds(tmp_path: Path) -> Non
     assert [row[3] for row in lab.lanes()] == ["cancelled"]
     assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
     assert lab.fakes["claude-cloud"].agents == {lab.agent_id(1): "ended"}
+
+
+def _cursor_lab(tmp_path: Path, api: CursorApiFake) -> Lab:
+    lab = Lab(tmp_path, lanes=2, runners=("cursor-cloud",))
+    lab.fakes["cursor-cloud"] = CursorCloudRunner(
+        CursorCloudConfig(api_base=api.base_url, work_root=tmp_path / "cursor-work"),
+        environ={DEFAULT_KEY_ENV: "test-cursor-key"},
+    )
+    lab.worker = lab.new_worker()
+    return lab
+
+
+def _lane_agent(lab: Lab, slice_: int) -> str:
+    return lab.run.rows("SELECT agent_id FROM qa_lanes WHERE slice = ?", slice_)[0][0]
+
+
+def test_a_deleted_cursor_agent_closes_its_lane_and_the_sibling_reports(tmp_path: Path) -> None:
+    with CursorApiFake() as api:
+        lab = _cursor_lab(tmp_path, api)
+        _ready_thread(lab)
+        lab.silent.update({(0, 1), (1, 1)})
+        lab.tick(2)
+        assert [row[3] for row in lab.lanes()] == ["running", "running"]
+        api.delete_agent(_lane_agent(lab, 0))
+        lab.silent.discard((1, 1))
+        lab.tick()
+
+        assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result"), ("reported", None)]
+
+
+def test_cancel_closes_a_lane_whose_cursor_agent_is_gone(tmp_path: Path) -> None:
+    with CursorApiFake() as api:
+        lab = _cursor_lab(tmp_path, api)
+        _ready_thread(lab)
+        lab.silent.update({(0, 1), (1, 1)})
+        lab.tick(2)
+        api.delete_agent(_lane_agent(lab, 0))
+        _cancel_by_new_head(lab)
+        lab.tick()
+
+        assert [row[3] for row in lab.lanes()] == ["cancelled", "cancelled"]
+        assert api.cancel_statuses == [200]
 
 
 def test_cancel_stops_an_agent_launched_before_a_crash_saved_its_id(tmp_path: Path) -> None:

@@ -101,4 +101,5 @@ def create_for_host(name: str, machines: MachinesConfig | None) -> Runner:
 
 
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: E402, F401
+from lib.qa_runners import cursor_cloud as _cursor_cloud  # noqa: E402, F401
 from lib.qa_runners import local_docker as _local_docker  # noqa: E402, F401
