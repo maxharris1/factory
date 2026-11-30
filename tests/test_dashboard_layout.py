@@ -36,6 +36,7 @@ from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.test_dashboard import (
     FREE_TEXT_SECRETS,
     GH_CLASSIC,
+    MC_PAGES,
     NOW,
     WEBHOOK_URL,
     add_job,
@@ -50,6 +51,7 @@ NAV = (  # nav order (#78, #92, #777)
     "index.html", "job.html", "activity.html", "efficiency.html", "health.html",
 )
 PAGES = (*NAV, "evals.html", "settings.html", "ticket.html")
+SITE = (*PAGES, *MC_PAGES)
 
 
 def _slots_table(connection: sqlite3.Connection) -> None:
@@ -159,23 +161,23 @@ def _chart_source(path: Path) -> tuple[set[str], set[tuple[str, str]]]:
 def test_snapshot_writes_status_json_and_every_page(tmp_path: Path) -> None:
     out = tmp_path / "out"
     paths = write_snapshot_pages(out, _snapshot(tmp_path))
-    assert dashboard.PAGES == PAGES
+    assert dashboard.PAGES == SITE
     assert paths == (
         out / "status.json",
         *(out / name for name in dashboard.STATIC_ASSETS),
-        *(out / name for name in PAGES),
+        *(out / name for name in SITE),
         out / "tickets.json",
         out / "evals.json",
     )
     assert sorted(path.name for path in out.iterdir()) == sorted(
-        ("status.json", *dashboard.STATIC_ASSETS, *PAGES, "tickets.json", "evals.json")
+        ("status.json", *dashboard.STATIC_ASSETS, *SITE, "tickets.json", "evals.json")
     )
 
 
 def test_every_page_links_every_other_page(tmp_path: Path) -> None:
     pages = _pages(tmp_path)
-    for name, html in pages.items():
-        nav = _section(html, "nav")
+    for name in PAGES:
+        nav = _section(pages[name], "nav")
         for target in NAV:
             assert f'href="{target}"' in nav, (name, target)
 
@@ -188,7 +190,7 @@ def test_static_server_serves_every_page() -> None:
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    for name in PAGES:
+    for name in SITE:
         assert module.ROUTES[f"/{name}"] == name
         assert module.CONTENT_TYPES[name] == "text/html; charset=utf-8"
     assert module.ROUTES["/"] == "index.html"
@@ -293,7 +295,8 @@ def test_attention_items_are_listed_once_each(tmp_path: Path) -> None:
 def test_attention_strip_counts_and_links_to_activity(tmp_path: Path) -> None:
     """#139: the strip under the band replaces the badge."""
     pages = _pages(tmp_path)
-    for name, html in pages.items():
+    for name in PAGES:
+        html = pages[name]
         strip = _section(_no_script(html), "attention-strip")
         href = "#attention" if name == "activity.html" else "activity.html#attention"
         assert f'<a class="attn-count" href="{href}">' in strip, name
@@ -309,7 +312,9 @@ def test_attention_strip_is_absent_when_all_clear(tmp_path: Path) -> None:
         connection.execute("UPDATE jobs SET last_activity_at = ?", (NOW - 5,))
     snapshot = collect_snapshot(db, log, now=NOW)
     assert snapshot["attention"] == {"count": 0, "items": [], "driver": {"count": 0, "more": 0}}
-    for name, html in render_pages(snapshot).items():
+    pages = render_pages(snapshot)
+    for name in PAGES:
+        html = pages[name]
         assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention" hidden></div>' in html, name
         assert "attention-count" not in _no_script(html), name
 
@@ -584,7 +589,7 @@ def test_the_flowmap_places_every_state_of_a_chart_that_overflows_its_rail(
     names = {state["name"] for state in snapshot["statechart"]["states"]}
     assert len(names) == working + stops
     pages = render_pages(snapshot)
-    assert sorted(pages) == sorted(PAGES)
+    assert sorted(pages) == sorted(SITE)
     script = dashboard.render_static_assets(snapshot)["app.js"]
     layout = json.loads(re.search(r"var FLOWMAP = (.*);", script).group(1))
     _assert_drawable(layout, names)
@@ -1098,13 +1103,13 @@ def test_cli_full_push_publishes_every_page_in_one_rename(tmp_path: Path) -> Non
     )
     assert result.returncode == 0, result.stderr
     calls = [eval(line) for line in remote_log.read_text().splitlines()]  # noqa: S307
-    names = ("status.json", *dashboard.STATIC_ASSETS, *PAGES, "tickets.json", "evals.json")
+    names = ("status.json", *dashboard.STATIC_ASSETS, *SITE, "tickets.json", "evals.json")
     assert [call[0] for call in calls] == ["scp"] * len(names) + ["ssh"]
     assert calls[-1][-1] == "cd -- factory-dashboard && " + " && ".join(
         f"mv -f -- .{name}.push-tmp {name}" for name in names
     )
     assert sorted(path.name for path in site.iterdir()) == sorted(names)
-    for name in PAGES:
+    for name in SITE:
         assert (site / name).read_text(encoding="utf-8") == (out / name).read_text(encoding="utf-8")
 
 

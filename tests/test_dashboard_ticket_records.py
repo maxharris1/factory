@@ -22,12 +22,12 @@ from lib.dashboard import collect_snapshot, redact, write_snapshot_pages
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages.ticket_detail import _detail_model
 from lib.dashboard_push import SshTransport
-from tests.test_dashboard import NOW, TRACKED_AT, _fail_replacing, add_job, add_ticket, make_db, seeded
+from tests.test_dashboard import MC_PAGES, NOW, TRACKED_AT, _fail_replacing, add_job, add_ticket, make_db, seeded
 from tests.test_dashboard_telemetry import add_telemetry
 from tests.test_dispatcher import setup
 
 PAGES = ("index.html", "job.html", "activity.html", "efficiency.html", "health.html", "evals.html", "settings.html",
-         "ticket.html")
+         "ticket.html", *MC_PAGES)
 CLEFFY = "maxharris1/cleffy"
 
 RECORD_KEYS = {

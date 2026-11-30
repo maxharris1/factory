@@ -9,8 +9,8 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, lanes, routing, routing_editor, settings, shell, system,
-    ticket_detail, tickets, usage_chip,
+    activity, ci, cockpit, common, counts, efficiency, evals, lanes, mc_shell, routing, routing_editor, settings, shell,
+    system, ticket_detail, tickets, usage_chip,
 )
 from tests.golden.pages import (
     PAGE_FILES, record, render, sha, snapshots, split, substitutions,
@@ -24,7 +24,7 @@ CSS_ORDER = (
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
-    (shell, "CSS_PX"),
+    (shell, "CSS_PX"), (mc_shell, "CSS"),
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
@@ -32,7 +32,8 @@ SCRIPT_ORDER = (
     (tickets, "SCRIPT_TICKETS"), (counts, "SCRIPT"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (common, "SCRIPT_GITHUB"), (cockpit, "SCRIPT"), (ticket_detail, "SCRIPT"),
-    (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (common, "SCRIPT_TAIL"),
+    (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (mc_shell, "SCRIPT"),
+    (common, "SCRIPT_TAIL"),
 )
 SHELL_SUBSTITUTIONS = ("__PIXELSTRIP__", "__SHELL__", "__POLL_MS__", "__FONTS__")
 
@@ -46,12 +47,14 @@ GOLDEN = {
     "shell.CSS_PX": "66e50adc3d7ac0f6d3d17fe47305b9b533ebb810d1b8e535fd8c89ff9cd095e0",
     "common.CSS_TAIL": "2294685d9fc46b3e2f656db366bfe1d3e26684e291ceb97d6d04e31a58c42609",
     "usage_chip.CSS": "a2f6910d7943d3e793ed472eb224b59e51237e9a5dc5eb0370fe04557cabf7c9",
+    "mc_shell.CSS": "eeca9fa165778bc9f9cc56e87fd63ba37e12910ee8108927f2990bbb491b20c9",
     "common.SCRIPT_HEAD": "c04cf950b671b57d6e6af76acd291acd0252cc60c99869eec8ccfec692e90a87",
     "shell.SCRIPT": "efb4170fdde2f3d4fe762ed57ea6465c6539ceee9beefba62aff48d455943407",
     "usage_chip.SCRIPT": "df931713c1df576a4f065e65488c25bfb98fa2b3e7a43b7ef5030f6cbc1d9aa6",
+    "mc_shell.SCRIPT": "577f29eef860e374a9d145b71c645197c2d396d21be401b52598182a4ffad55a",
     "common.SCRIPT_GITHUB": "0eb01bf0faff4f8dbcd44a4ff9dcb1d1b89284e89d16edf3a3ae85603b1726ae",
     "common.SCRIPT_TELEMETRY": "7d2a9166e208474d94a535dbbd9fbe8f2d78ad33591f287685a38bb0814bd34f",
-    "common.SCRIPT_TAIL": "d9534fa0ddfb8d88a0d26cf7edae2b3df685daecffb341d63b4ee8f59512af4f",
+    "common.SCRIPT_TAIL": "72ea3a8cac38bfe496a01a29435a9eff862109bdc2a3f476ee4cfdb6771560e6",
     "PX_SCRIPT": "777ae1a8b65aa0d735a696c3e6ba885f3e5e086f61c26784d9e5efcb5bc5bef5",
     "__PIXELSTRIP__": "5eec0f40428daccb97fb1763e5316bd900c435f1f6535d3f7cf0b814847cd065",
     "__SHELL__": "c7afcd2bb9b13281221e4788582e90bc3447a057669a44fc7ae27b64d1289e84",
@@ -61,7 +64,7 @@ GOLDEN = {
 
 NAMES = (
     "POLL_MS", "FONT_DIR", "FONTS", "CSS", "SCRIPT", "PX_SCRIPT", "font_faces", "px_script",
-    "page_script", "PAGES", "_PAGE_NAMES", "LIST_MAX", "_BOTS", "_e", "PX_EFFECTS", "PX_ONESHOTS",
+    "page_script", "PAGES", "LIVE_PAGES", "_PAGE_NAMES", "LIST_MAX", "_BOTS", "_e", "PX_EFFECTS", "PX_ONESHOTS",
     "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN", "_PX_LINK", "PX_STATE", "PX_ACTIONS",
     "_PX_HEX", "px_table", "px_state", "_px_progress", "px_frame", "_fixed3", "px_strip",
     "px_job_strip", "duration", "_num", "_short", "_ticket", "_job_label", "anchor",
@@ -84,7 +87,7 @@ def key(module: ModuleType, attr: str) -> str:
 def digests(root: Path) -> dict[str, str]:
     found = {
         key(module, attr): sha(getattr(module, attr))
-        for module, attr in CSS_ORDER + SCRIPT_ORDER if module in (common, shell, usage_chip)
+        for module, attr in CSS_ORDER + SCRIPT_ORDER if module in (common, shell, usage_chip, mc_shell)
     }
     found["PX_SCRIPT"] = sha(page.PX_SCRIPT)
     values = substitutions(None)
@@ -151,7 +154,7 @@ def test_every_page_links_the_static_css_and_script(site) -> None:
 
 
 def test_every_page_has_one_golden_file() -> None:
-    assert set(PAGE_FILES) == set(page.PAGES)
+    assert set(PAGE_FILES) == set(page.LIVE_PAGES)
     assert len(set(PAGE_FILES.values())) == len(PAGE_FILES)
     for stem in PAGE_FILES.values():
         assert (Path(__file__).parent / f"{stem}.py").is_file(), stem

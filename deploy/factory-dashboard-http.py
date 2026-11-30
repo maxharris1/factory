@@ -152,7 +152,8 @@ DEFAULT_PORT = 8787
 MAX_BYTES = 8 * 1024 * 1024
 PAGES = (
     "index.html", "activity.html", "efficiency.html", "evals.html", "job.html", "health.html", "ticket.html",
-    "settings.html",
+    "settings.html", "floor.html", "inbox.html", "backlog.html", "tickets.html", "story.html", "report.html",
+    "machine.html", "accounts.html",
 )
 STATIC_ASSETS = ("app.css", "app.js", "auth.js")
 STATIC_ROUTES = {

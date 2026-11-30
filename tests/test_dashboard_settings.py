@@ -12,6 +12,7 @@ import pytest
 
 from lib import live_settings
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
+from lib.dashboard_page import LIVE_PAGES
 from lib.settings_apply import Applier, SettingsRequest, append_audit, claim_lock
 from tests import test_dashboard_layout as layout
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
@@ -221,8 +222,8 @@ def test_a_pending_change_naming_an_unknown_service_stays_pending(tmp_path: Path
 
 def test_settings_is_off_the_nav_and_marks_system_current(tmp_path: Path) -> None:
     pages = render_pages(_snapshot(tmp_path))
-    for name, html in pages.items():
-        assert 'href="settings.html"' not in _section(html, "nav"), name
+    for name in LIVE_PAGES:
+        assert 'href="settings.html"' not in _section(pages[name], "nav"), name
     assert '<a href="health.html" aria-current="page">System</a>' in _section(pages["settings.html"], "nav")
 
 

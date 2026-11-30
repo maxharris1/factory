@@ -636,7 +636,8 @@ def _pages(tmp_path: Path) -> dict[str, str]:
 def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
     for name, html in _pages(tmp_path).items():
         keys = re.findall(r'<canvas class="px"[^>]*data-px-key="([^"]+)"', html)
-        shell = ["caret", "band", "attention"] + ([] if name == "activity.html" else ["attention-phone"])
+        strip = ["attention"] + ([] if name == "activity.html" else ["attention-phone"])
+        shell = ["caret", "band"] + (strip if name in page.LIVE_PAGES else [])
         assert keys[: len(shell)] == shell, name
         own = keys[len(shell):]
         if name == "index.html":

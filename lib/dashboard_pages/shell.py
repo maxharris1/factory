@@ -70,7 +70,7 @@ def px_script() -> str:
 NAV_PAGES = ("index.html", "job.html", "activity.html", "efficiency.html", "health.html")
 
 
-PAGES = (*NAV_PAGES, "evals.html", "settings.html", "ticket.html")
+LIVE_PAGES = (*NAV_PAGES, "evals.html", "settings.html", "ticket.html")
 
 
 _NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html", "ticket.html": "job.html"}
@@ -570,9 +570,14 @@ _PANELS = {
 
 def _page(snapshot: dict, name: str) -> str:
     page, label = _PAGE_NAMES[name]
-    refresh = int(snapshot["refresh_seconds"])
     panels = "".join(draw(snapshot) for draw in _PANELS[name])
     heading = "" if name == "ticket.html" else f'<h1 class="vh">{_e(label)}</h1>'
+    return document(snapshot, page, label, _topbar(snapshot, name), heading + panels)
+
+
+def document(snapshot: dict, page: str, label: str, topbar: str, main: str) -> str:
+    """A whole page around its top bar and main: the head, skip link, status line and script."""
+    refresh = int(snapshot["refresh_seconds"])
     return "\n".join(
         [
             "<!doctype html>",
@@ -589,8 +594,8 @@ def _page(snapshot: dict, name: str) -> str:
             f'data-generated="{float(snapshot["generated_at_epoch"])!r}" '
             f'data-refresh="{refresh}">',
             '<a class="skip" id="skip" href="#hud">Skip to content</a>',
-            _topbar(snapshot, name),
-            f'<main id="hud" tabindex="-1">{heading}{panels}</main>',
+            topbar,
+            f'<main id="hud" tabindex="-1">{main}</main>',
             _statusline(snapshot),
             '<script src="/app.js" defer></script>',
             "</body></html>",

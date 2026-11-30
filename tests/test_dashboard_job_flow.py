@@ -87,6 +87,7 @@ def _with_finished_tickets(tmp_path: Path) -> dict:
 
 def test_nav_order_is_lanes_jobs_activity_efficiency_on_every_page(tmp_path: Path) -> None:
     pages = render_pages(_snapshot(tmp_path))
+    pages = {name: pages[name] for name in dashboard_page.LIVE_PAGES}
     assert set(pages) == {name for name, _ in NAV} | set(NAV_PARENT)
     assert list(dashboard_page.NAV_PAGES) == [name for name, _ in NAV]
     for name, html in pages.items():
