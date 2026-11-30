@@ -2201,6 +2201,13 @@ def crash_at(point: str) -> tuple[object, str, Callable]:
             raise Crash
         return call
 
+    def on_the_gone_folder(crash):
+        def call(path, *args, **kwargs):
+            if path.name.endswith(job_leftovers.GONE):
+                return crash(path, *args, **kwargs)
+            return real_remove(path, *args, **kwargs)
+        return call
+
     def on_the_third_rename(source, target):
         renames.append(source)
         if len(renames) == 3:
@@ -2211,8 +2218,10 @@ def crash_at(point: str) -> tuple[object, str, Callable]:
         "after the rename": (job_leftovers, "archive", at_once),
         "partway through the archive": (job_leftovers.os, "rename", on_the_third_rename),
         "after the archive": (job_leftovers, "archive", after(real_archive)),
-        "after .claimed is deleted": (job_leftovers.scratch, "remove", at_once),
-        "after the folder is deleted": (job_leftovers.scratch, "remove", after(real_remove)),
+        "after .claimed is deleted": (job_leftovers.scratch, "remove",
+                                      on_the_gone_folder(at_once)),
+        "after the folder is deleted": (job_leftovers.scratch, "remove",
+                                        on_the_gone_folder(after(real_remove))),
     }[point]
 
 
@@ -3124,7 +3133,7 @@ def kept_archive(root: Path, job_id: str, at: float | None = None) -> Path:
     return kept
 
 
-def archived(root: Path) -> list[str]:
+def kept_ids(root: Path) -> list[str]:
     return sorted(path.name for path in (root / job_leftovers.KEPT_ROOT).iterdir())
 
 
@@ -3138,7 +3147,7 @@ def test_prune_kept_keeps_only_the_newest_archives_of_the_bot(tmp_path: Path) ->
     pruned = job_leftovers.prune_kept(tmp_path, now=NOW, owned=frozenset({*mine, "waiting"}))
 
     assert pruned == 5
-    assert archived(tmp_path) == sorted([*mine[:15], "theirs", "waiting"])
+    assert kept_ids(tmp_path) == sorted([*mine[:15], "theirs", "waiting"])
 
 
 def test_prune_kept_drops_a_day_old_archive_under_the_cap(tmp_path: Path) -> None:
@@ -3149,7 +3158,7 @@ def test_prune_kept_drops_a_day_old_archive_under_the_cap(tmp_path: Path) -> Non
     os.utime(unreadable / job_leftovers.KEPT_JSON, (NOW - 25 * HOUR, NOW - 25 * HOUR))
 
     assert job_leftovers.prune_kept(tmp_path, now=NOW) == 2
-    assert archived(tmp_path) == ["fresh"]
+    assert kept_ids(tmp_path) == ["fresh"]
 
 
 def test_a_bot_pass_prunes_its_old_archives_and_leaves_another_bots(tmp_path: Path) -> None:
@@ -3161,4 +3170,4 @@ def test_a_bot_pass_prunes_its_old_archives_and_leaves_another_bots(tmp_path: Pa
 
     job_cleanup.device_step(root, plan, scan=no_process_holds)
 
-    assert archived(root) == ["theirs1"]
+    assert kept_ids(root) == ["theirs1"]
