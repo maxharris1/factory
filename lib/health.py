@@ -1718,8 +1718,6 @@ def measure_storage(machines: MachinesConfig | None, db: Path,
         return (*box, *pool.map(lambda item: remote_storage(transport, item), targets))
 
 
-# --- disk (#2275) ----------------------------------------------------------------------------
-
 VHDX_PATH = r"B:\WSL\Ubuntu-24.04\ext4.vhdx"
 DISK_SECONDS = 300.0
 DISK_STALE_SECONDS = 3 * DISK_SECONDS
@@ -1741,9 +1739,9 @@ _DISK_ERROR = re.compile(r"[A-Za-z0-9 ._-]{1,40}")
 
 
 class DiskKind(StrEnum):
-    VHDX = "vhdx"  # the WSL disk image's file size, orch host only
-    WINDOWS = "windows"  # the Windows volume holding the image, orch host only
-    DEVICE = "device"  # the device's own disk: the host's checkout, a device's workdir_root
+    VHDX = "vhdx"
+    WINDOWS = "windows"
+    DEVICE = "device"
 
 
 @dataclass(frozen=True)
@@ -1843,7 +1841,7 @@ class DiskProber:
         key = (device, str(kinds[0]))
         try:
             readings = measure()
-        except Exception as exc:  # a probe never stops the others or the poller
+        except Exception as exc:
             if key not in self._failing:
                 self.log(f"health: disk {kinds[0]} on {device} failed: {type(exc).__name__}")
             self._failing.add(key)

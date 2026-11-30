@@ -952,7 +952,6 @@ def vhdx_file(mounts: Path, size: int) -> Path:
 
 
 def volume(target: object = None) -> SimpleNamespace:
-    """A B: volume of 1000 4 KiB blocks, 400 used."""
     return SimpleNamespace(f_blocks=1000, f_bfree=600, f_bavail=600, f_frsize=4096)
 
 
