@@ -404,6 +404,7 @@ def test_a_function_sees_the_bindings_of_the_moment_it_is_called(tmp_path):
         "unresolved escapes.py:3 lib.feeder.escaped",
         "unresolved called_inside.py:3 lib.feeder.inside",
         "unresolved decorated.py:5 lib.feeder.decorated",
+        "unresolved nested.py:5 lib.feeder.sqrt",
     }
 
 
@@ -421,4 +422,37 @@ def test_a_submodule_attribute_needs_its_import_to_run_first(tmp_path):
     assert unresolved(result) == {
         "unresolved before.py:2 lib.feeder.core",
         "unresolved one_branch.py:5 lib.feeder.core",
+    }
+
+
+def test_a_body_that_may_run_at_any_later_moment_sees_every_later_binding(tmp_path):
+    result = feeder_package(tmp_path, {
+        "lambda_called_early.py": "import math as f\ng = lambda: f.sqrt(4)\nprint(g())\nimport lib.feeder as f\n",
+        "generator.py": "import math as f\ndef gen():\n    yield f.sqrt(4)\nit = gen()\nimport lib.feeder as f\nnext(it)\n",
+        "coroutine.py": "import asyncio\nimport math as f\nasync def co():\n    return f.sqrt(4)\nc = co()\nimport lib.feeder as f\nasyncio.run(c)\n",
+        "escaped_mid_file.py": "import math\nimport lib.feeder as f\ndef use():\n    return f.gone\nh = [use]\nh[0]()\nf = math\n",
+        "method_mid_file.py": "import math\nimport lib.feeder as f\nclass C:\n    def m(self):\n        return f.method\nC().m()\nf = math\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert unresolved(result) == {
+        "unresolved generator.py:3 lib.feeder.sqrt",
+        "unresolved coroutine.py:4 lib.feeder.sqrt",
+        "unresolved escaped_mid_file.py:4 lib.feeder.gone",
+        "unresolved method_mid_file.py:5 lib.feeder.method",
+    }
+
+
+def test_a_submodule_imported_inside_a_function_counts_only_once_that_import_runs(tmp_path):
+    result = feeder_package(tmp_path, {
+        "used_before_call.py": "import lib.feeder\nprint(lib.feeder.core)\ndef load():\n    import lib.feeder.core\nload()\n",
+        "used_before_import.py": "import lib.feeder\ndef g():\n    print(lib.feeder.core)\n    from lib.feeder import core\ng()\n",
+        "used_after_import.py": "import lib.feeder\ndef g():\n    from lib.feeder import core\n    return lib.feeder.core.existing\ng()\n",
+        "generator_not_run.py": "import lib.feeder\ndef load():\n    import lib.feeder.core\n    yield\nload()\nprint(lib.feeder.core)\n",
+        "loaded_by_callee.py": "import lib.feeder\ndef load():\n    import lib.feeder.core\ndef main():\n    load()\n    return lib.feeder.core.existing\nmain()\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert unresolved(result) == {
+        "unresolved used_before_call.py:2 lib.feeder.core",
+        "unresolved used_before_import.py:3 lib.feeder.core",
+        "unresolved generator_not_run.py:6 lib.feeder.core",
     }
