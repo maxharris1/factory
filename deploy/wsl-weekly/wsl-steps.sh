@@ -6,7 +6,7 @@
 #   cleanup [--dry-run] (root) /tmp >24h & not held, npm+deno caches, old playwright,
 #                              dangling docker images, apt-get clean, fstrim
 #   drain            (factory) read-only: exit 0 if idle, 10 if busy (prints why)
-#   dbbackup         (factory) orch db-backup weekly-compact
+#   dbbackup         (factory) orch db-backup weekly-compact --db <dispatcher db>
 #   stop-services    (factory) self-heal, poller, waiters, webhook stop (deploy scripts)
 #   start-services   (factory) same, start
 #   pidns            (factory) update ~/.config/factory/host-pidns if the namespace changed
@@ -111,7 +111,7 @@ PY
 
 dbbackup)
   need_user factory
-  cd $FH/factory && ORCH_DB=$DB orch db-backup weekly-compact ;;
+  cd $FH/factory && orch db-backup weekly-compact --db "$DB" ;;
 
 stop-services)
   need_user factory
