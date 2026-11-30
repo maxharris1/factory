@@ -74,23 +74,18 @@ def driver_waiting(snapshot: dict) -> int | None:
     return len(rows) + ((snapshot.get("attention") or {}).get("driver") or {}).get("more", 0)
 
 
-def _median(ages: list[int]) -> int:
-    return sorted(ages)[(len(ages) - 1) // 2]
+def _stage(name: str, ages: list[int | None], runner: bool = False) -> Slowest | None:
+    known = sorted(age for age in ages if age is not None)
+    return Slowest(name, len(ages), known[(len(known) - 1) // 2], runner) if known else None
 
 
 def _slowest(snapshot: dict, columns: list[dict]) -> Slowest | None:
-    stages = []
-    for col in columns:
-        ages = [card["ticket"]["state_age_seconds"] for card in col["cards"]
-                if card["kind"] not in ("live", "stale") and card["ticket"].get("state_age_seconds") is not None]
-        if ages:
-            stages.append(Slowest(col["name"], len(ages), _median(ages), False))
-    ci = [card for card in snapshot["ci_lane"]["cards"].values()
-          if card["wait"] and card["wait"]["waiting_seconds"] is not None]
-    if ci:
-        ages = [card["wait"]["waiting_seconds"] for card in ci]
-        stages.append(Slowest("CI", len(ci), _median(ages), all(card["status"] == "queued" for card in ci)))
-    return max(stages, key=lambda stage: stage.seconds, default=None)
+    stages = [_stage(col["name"], [card["ticket"].get("state_age_seconds") for card in col["cards"]
+                                   if card["kind"] not in ("live", "stale")]) for col in columns]
+    ci = [card for card in snapshot["ci_lane"]["cards"].values() if card["wait"]]
+    stages.append(_stage("CI", [card["wait"]["waiting_seconds"] for card in ci],
+                         all(card["status"] == "queued" for card in ci)))
+    return max(filter(None, stages), key=lambda stage: stage.seconds, default=None)
 
 
 def pulse_model(snapshot: dict) -> Pulse:
@@ -101,7 +96,7 @@ def pulse_model(snapshot: dict) -> Pulse:
     return Pulse(
         working=len(snapshot["running"]),
         waiting=sum(card["kind"] not in ("live", "stale") for col in columns for card in col["cards"]),
-        shipped=sum(card["ago"] is not None and card["ago"] <= SHIPPED_WINDOW_SECONDS
+        shipped=sum(card["ago"] is not None and 0 <= card["ago"] <= SHIPPED_WINDOW_SECONDS
                     for card in tickets["shelf"]["tiles"]),
         slowest=_slowest(snapshot, columns),
         you=len(inbox_tickets(snapshot)),
@@ -113,24 +108,24 @@ def pulse_model(snapshot: dict) -> Pulse:
 def _pulse(snapshot: dict) -> str:
     pulse = pulse_model(snapshot)
     links = [
-        ("floor.html", f"<b>{pulse.working}</b> working"),
-        ("floor.html", f"<b>{pulse.waiting}</b> waiting"),
-        ("tickets.html", f"<b>{pulse.shipped}</b> shipped in 24h"),
+        ("working", "floor.html", f"<b>{pulse.working}</b> working"),
+        ("waiting", "floor.html", f"<b>{pulse.waiting}</b> waiting"),
+        ("shipped", "tickets.html", f"<b>{pulse.shipped}</b> shipped in 24h"),
     ]
     if pulse.slowest:
         stage = pulse.slowest
         runner = " for a runner" if stage.runner else ""
-        links.append(("floor.html", f"slowest point: {_e(stage.stage)} · <b>{stage.waiting}</b> waiting "
-                                    f"<b>{_e(duration(stage.seconds))}</b>{runner}"))
-    links.append(("inbox.html", f"you <b>{pulse.you}</b>"))
+        links.append(("slowest", "floor.html", f"slowest point: {_e(stage.stage)} · <b>{stage.waiting}</b> waiting "
+                                               f"<b>{_e(duration(stage.seconds))}</b>{runner}"))
+    links.append(("you", "inbox.html", f"you <b>{pulse.you}</b>"))
     if pulse.driver is not None:
-        links.append(("inbox.html", f"driver <b>{pulse.driver}</b>"))
+        links.append(("driver", "inbox.html", f"driver <b>{pulse.driver}</b>"))
     machine = "unknown" if pulse.down is None else f"<b>{pulse.down}</b> down" if pulse.down else "ok"
-    links.append(("machine.html", f"machine {machine}"))
+    links.append(("machine", "machine.html", f"machine {machine}"))
     sep = '<span class="mc-sep" aria-hidden="true"> · </span>'
     return (
         '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">'
-        + sep.join(f'<a href="{href}">{text}</a>' for href, text in links)
+        + sep.join(f'<a href="{href}" data-metric="{metric}">{text}</a>' for metric, href, text in links)
         + "</nav>"
     )
 

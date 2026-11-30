@@ -264,8 +264,53 @@ def test_pulse_is_off_on_floor(seeded: dict) -> None:
             assert _pulse_html(pages[name]), name
 
 
+@pytest.fixture(scope="module")
+def edges(seeded: dict) -> dict:
+    now = seeded["generated_at_epoch"]
+    return _with(seeded, [
+        ("1", "building", 600), ("2", "building"),
+        ("3", "merged", None, now - 86401), ("4", "merged", None, now - 86400),
+        ("5", "merged", None, now), ("6", "merged", None, now + 7200), ("7", "merged", None, now + 1),
+    ], ci=[("queued", 30), ("queued", None)])
+
+
+def test_slowest_point_counts_every_waiting_ticket_and_takes_the_median_of_known_ages(edges: dict) -> None:
+    assert mc_shell.pulse_model(edges).slowest == mc_shell.Slowest("Build", 2, 600, False)
+    assert "slowest point: Build · 2 waiting 10m 00s · " in _pulse_text(edges)
+
+
+def test_ci_slowest_point_counts_cards_waiting_with_an_unknown_age(seeded: dict) -> None:
+    lane = _with(seeded, [], ci=[("queued", 30)])
+    lane["ci_lane"]["cards"]["maxharris1/cleffy#ci1"] = {"status": "queued", "wait": {"waiting_seconds": None}}
+    assert mc_shell.pulse_model(lane).slowest == mc_shell.Slowest("CI", 2, 30, True)
+
+
+def test_shipped_counts_only_the_snapshot_24_hour_window(edges: dict) -> None:
+    assert mc_shell.pulse_model(edges).shipped == 2
+    assert "· 2 shipped in 24h ·" in _pulse_text(edges)
+
+
+def test_each_pulse_link_has_its_own_metric(busy: dict) -> None:
+    metrics = re.findall(r'data-metric="([^"]+)"', _pulse_html(_mc_html(busy)))
+    assert metrics == ["working", "waiting", "shipped", "slowest", "you", "driver", "machine"]
+
+
 @needs_node
-@pytest.mark.parametrize("case", ["seeded", "empty", "busy"])
+def test_a_poll_keeps_focus_on_the_working_link(tmp_path: Path, seeded: dict) -> None:
+    later = copy.deepcopy(seeded)
+    later["running"] = seeded["running"][1:]
+    later["generated_at_epoch"] += 5
+    actions = [["focus", ["href", "floor.html"]], ["focused", "data-metric"], ["poll", later],
+               ["focused", "data-metric"]]
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(seeded)["app.js"], seeded, "inbox", ["mc-pulse"],
+                      actions)
+    assert len(seeded["running"]) > 1
+    assert out["text"]["mc-pulse"].startswith(f"{len(later['running'])} working")
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [["a", "working"]] * 2
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "edges"])
 def test_the_script_pulse_is_the_server_pulse(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     script = render_static_assets(snapshot)["app.js"]
@@ -273,3 +318,4 @@ def test_the_script_pulse_is_the_server_pulse(tmp_path: Path, request, case: str
     server = _pulse_html(_mc_html(snapshot))
     assert out["text"]["mc-pulse"] == re.sub(r"<[^>]+>", "", server)
     assert re.findall(r'href="([^"]+)"', out["html"]["mc-pulse"]) == re.findall(r'href="([^"]+)"', server)
+    assert re.findall(r'data-metric="([^"]+)"', out["html"]["mc-pulse"]) == re.findall(r'data-metric="([^"]+)"', server)
