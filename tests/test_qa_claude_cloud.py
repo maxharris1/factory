@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,7 +24,17 @@ from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import OrchConfig, load_orch_yml
-from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import (
+    AccountState,
+    AccountStateReader,
+    AccountTarget,
+    EnvironmentMap,
+    Lane,
+    Launched,
+    LaunchFailed,
+    RunnerOutage,
+    UsageLimit,
+)
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
@@ -193,6 +203,9 @@ if "--cloud" in argv:
         sys.stdout.flush()
         time.sleep(30)
         sys.exit(124)
+    if os.environ.get("CLAUDE_CONFIG_DIR") in mode.get("limited_config_dirs", []):
+        sys.stderr.write("Error: usage limit reached\\n")
+        sys.exit(1)
     if mode.get("launch_error"):
         err = mode["launch_error"]
         sys.stderr.write(err["text"] + "\\n")
@@ -229,11 +242,12 @@ def _runner(
     bin_dir: Path | None = None,
     config_dir: Path | None = None,
     extra_env: dict[str, str] | None = None,
-    environments: dict[str, str] | None = None,
+    environments: EnvironmentMap | None = None,
     repo_url_template: str | None = None,
     launch_timeout: int = 30,
     run: RunCommand = _default_run,
     run_pty: RunPtyCommand = _default_run_pty,
+    account_states: AccountStateReader | None = None,
 ) -> tuple[ClaudeCloudRunner, Path]:
     if source is None and repo_url_template is None:
         source, _ = _source_repo(tmp_path)
@@ -260,7 +274,10 @@ def _runner(
         if environments is None
         else environments,
     )
-    return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ=env, run=run, run_pty=run_pty), state_dir
+    runner = ClaudeCloudRunner(
+        cfg, home=tmp_path / "home", environ=env, run=run, run_pty=run_pty, account_states=account_states
+    )
+    return runner, state_dir
 
 
 def _lane(
@@ -2138,7 +2155,7 @@ def _ssh_runner(
     *,
     target: BotSshTarget | None = None,
     config_dir: Path | None = None,
-    environments: dict[str, str] | None = None,
+    environments: EnvironmentMap | None = None,
 ) -> ClaudeCloudRunner:
     source, _ = _source_repo(tmp_path)
     bot = target or _bot_target(tmp_path)
@@ -2697,3 +2714,243 @@ def test_worker_restarted_into_ssh_mode_times_out_a_locally_launched_lane(
     assert [lane[3] for lane in lab.lanes()] == ["timed-out"]
     assert _requests(transport, "stop") == []
 
+
+
+@contextlib.contextmanager
+def _sealed_accounts(tmp_path: Path, *names: str) -> Iterator[list[Path]]:
+    dirs = []
+    for name in names:
+        config_dir = tmp_path / f"claude-{name}"
+        config_dir.mkdir()
+        (config_dir / ".credentials.json").write_text('{"token":"sk-ant-do-not-read-me"}\n', encoding="utf-8")
+        (config_dir / ".credentials.json").chmod(0o000)
+        dirs.append(config_dir)
+    try:
+        yield dirs
+    finally:
+        for config_dir in dirs:
+            (config_dir / ".credentials.json").chmod(0o600)
+
+
+def _pool(**targets: Path | str) -> dict[str, tuple[AccountTarget[str], ...]]:
+    return {"qa-pool": tuple(AccountTarget(name.replace("_", "-"), str(target)) for name, target in targets.items())}
+
+
+def _states(**by_name: AccountState) -> AccountStateReader:
+    states = {name.replace("_", "-"): state for name, state in by_name.items()}
+    return lambda accounts: {account: states[account] for account in accounts if account in states}
+
+
+def _recording_run(log: list[tuple[list[str], Mapping[str, str] | None]]) -> RunCommand:
+    def run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        log.append((list(argv), kwargs.get("env")))  # type: ignore[arg-type]
+        return _default_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    return run
+
+
+def _checkouts_prepared(log: list[tuple[list[str], Mapping[str, str] | None]]) -> int:
+    return sum(1 for argv, _env in log if argv[:2] == ["git", "checkout"])
+
+
+def _launch_accounts(state_dir: Path) -> list[str | None]:
+    return [call["claude_config_dir"] for call in _calls(state_dir) if "-p" not in call["argv"]]
+
+
+def _marker_config_dir(runner: ClaudeCloudRunner, lane: Lane, launched: Launched) -> tuple[str, str]:
+    lane_record = json.loads(runner._lane_marker(lane.lane_id).read_text(encoding="utf-8"))
+    session_record = json.loads(runner._session_marker(launched.agent_id).read_text(encoding="utf-8"))
+    return lane_record["config_dir"], session_record["config_dir"]
+
+
+def test_config_from_env_reads_account_lists_and_refuses_malformed_json() -> None:
+    cfg = ClaudeCloudConfig.from_env(
+        {
+            ENVIRONMENTS_ENV: json.dumps(
+                {
+                    "qa-pool": [
+                        {"account": "acct-a", "target": "/srv/claude-a"},
+                        {"account": "acct-b", "target": "ccpool_b"},
+                    ],
+                    "qa-legacy": "/srv/claude-legacy",
+                }
+            )
+        }
+    )
+    assert dict(cfg.environments) == {
+        "qa-pool": (AccountTarget("acct-a", "/srv/claude-a"), AccountTarget("acct-b", "ccpool_b")),
+        "qa-legacy": "/srv/claude-legacy",
+    }
+    assert dict(ClaudeCloudConfig.from_env({}).environments) == {}
+    with pytest.raises(LaunchFailed):
+        ClaudeCloudConfig.from_env({ENVIRONMENTS_ENV: '{"qa-pool": '})
+
+
+@pytest.mark.parametrize("kind", ["config-dir", "ccpool"])
+def test_one_entry_account_list_launches_like_the_single_account_path(tmp_path: Path, kind: str) -> None:
+    source, _ = _source_repo(tmp_path)
+    with _sealed_accounts(tmp_path, "a") as (account_dir,):
+        target = str(account_dir) if kind == "config-dir" else "ccpool_qa_a"
+        scalar, state_dir = _runner(tmp_path, source=source, environments={"qa-pool": target})
+        listed, _ = _runner(tmp_path, source=source, bin_dir=tmp_path / "bin", environments=_pool(acct_a=target))
+        scalar_lane = _lane("lane-scalar", environment="qa-pool")
+        listed_lane = _lane("lane-listed", environment="qa-pool")
+
+        scalar_launch = scalar.launch(scalar_lane)
+        listed_launch = listed.launch(listed_lane)
+
+        scalar_call, listed_call = _calls(state_dir)
+        assert listed_call["argv"] == scalar_call["argv"]
+        assert listed_call["claude_config_dir"] == scalar_call["claude_config_dir"]
+        assert listed_call["cwd"] == scalar_call["cwd"]
+        assert _marker_config_dir(listed, listed_lane, listed_launch) == _marker_config_dir(
+            scalar, scalar_lane, scalar_launch
+        )
+
+
+def test_pooled_launch_picks_the_account_with_the_most_headroom(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(
+            tmp_path,
+            environments=_pool(acct_a=account_a, acct_b=account_b),
+            account_states=_states(acct_a=AccountState(score=0.2), acct_b=AccountState(score=0.9)),
+        )
+        lane = _lane(environment="qa-pool")
+
+        launched = runner.launch(lane)
+
+        assert _launch_accounts(state_dir) == [str(account_b)]
+        assert "--environment" not in _calls(state_dir)[0]["argv"]
+        assert _marker_config_dir(runner, lane, launched) == (str(account_b), str(account_b))
+
+
+@pytest.mark.parametrize(
+    "unavailable", [AccountState(score=1.0, paused=True), AccountState(score=1.0, signed_in=False)]
+)
+def test_pooled_launch_skips_a_paused_or_signed_out_account(tmp_path: Path, unavailable: AccountState) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(
+            tmp_path,
+            environments=_pool(acct_a=account_a, acct_b=account_b),
+            account_states=_states(acct_a=unavailable, acct_b=AccountState(score=0.1)),
+        )
+
+        runner.launch(_lane(environment="qa-pool"))
+
+        assert _launch_accounts(state_dir) == [str(account_b)]
+
+
+def test_pooled_launch_retries_the_next_account_on_usage_limit_and_stops_under_it(tmp_path: Path) -> None:
+    log: list[tuple[list[str], Mapping[str, str] | None]] = []
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(
+            tmp_path,
+            environments=_pool(acct_a=account_a, acct_b=account_b),
+            account_states=_states(acct_a=AccountState(score=0.9), acct_b=AccountState(score=0.1)),
+            run=_recording_run(log),
+        )
+        (state_dir / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(account_a)], "session_config_dir": str(account_b)}),
+            encoding="utf-8",
+        )
+        lane = _lane(environment="qa-pool")
+
+        launched = runner.launch(lane)
+
+        assert _launch_accounts(state_dir) == [str(account_a), str(account_b)]
+        assert _checkouts_prepared(log) == 1
+        assert _marker_config_dir(runner, lane, launched) == (str(account_b), str(account_b))
+
+        runner.stop(launched.agent_id)
+        assert _stop_accounts(state_dir) == [str(account_b)]
+        assert runner.status(launched.agent_id) == "ended"
+
+
+def test_pooled_launch_raises_usage_limit_after_one_attempt_per_account(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(tmp_path, environments=_pool(acct_a=account_a, acct_b=account_b))
+        (state_dir / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(account_a), str(account_b)]}), encoding="utf-8"
+        )
+        lane = _lane(environment="qa-pool")
+
+        with pytest.raises(UsageLimit):
+            runner.launch(lane)
+
+        assert _launch_accounts(state_dir) == [str(account_a), str(account_b)]
+        assert not runner._lane_marker(lane.lane_id).exists()
+
+
+def test_pooled_launch_with_no_eligible_account_fails_without_preparing_a_checkout(tmp_path: Path) -> None:
+    log: list[tuple[list[str], Mapping[str, str] | None]] = []
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(
+            tmp_path,
+            environments=_pool(acct_a=account_a, acct_b=account_b),
+            account_states=_states(acct_a=AccountState(paused=True), acct_b=AccountState(signed_in=False)),
+            run=_recording_run(log),
+        )
+
+        with pytest.raises(LaunchFailed):
+            runner.launch(_lane(environment="qa-pool"))
+
+        assert _calls(state_dir) == []
+        assert log == []
+        assert not runner.checkout_path_for("acme/widgets", "main").exists()
+
+
+def test_pooled_ping_without_config_dir_env_uses_the_first_mapped_config_dir(tmp_path: Path) -> None:
+    log: list[tuple[list[str], Mapping[str, str] | None]] = []
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _runner(
+            tmp_path,
+            environments={
+                "qa-ccpool": "ccpool_qa_prod_01",
+                **_pool(acct_p="ccpool_qa_pool", acct_a=account_a, acct_b=account_b),
+            },
+            run=_recording_run(log),
+        )
+        runner.config = replace(runner.config, config_dir=None)
+
+        assert runner.ping() == "2.1.323"
+
+        [(argv, env)] = log
+        assert argv == ["claude", "--version"]
+        assert env is not None and env["CLAUDE_CONFIG_DIR"] == str(account_a)
+
+
+def test_remote_pooled_launch_retries_the_next_account_on_usage_limit(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    runner = _ssh_runner(tmp_path, transport, target=target, environments=_pool(acct_a=account_a, acct_b=account_b))
+    (bot_state / "mode.json").write_text(json.dumps({"limited_config_dirs": [str(account_a)]}), encoding="utf-8")
+    lane = _lane(environment="qa-pool")
+
+    launched = runner.launch(lane)
+
+    assert [request["config_dir"] for request in _requests(transport, "launch")] == [str(account_a), str(account_b)]
+    assert _marker_config_dir(runner, lane, launched) == (str(account_b), str(account_b))
+    session = json.loads(runner._session_marker(launched.agent_id).read_text(encoding="utf-8"))
+    assert session["host"] == target.label
+
+
+def test_create_hands_the_account_state_reader_to_the_claude_cloud_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def reader(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        seen.append(tuple(accounts))
+        return {account: AccountState(paused=True) for account in accounts}
+
+    monkeypatch.setenv(WORK_ROOT_ENV, str(tmp_path / "work"))
+    monkeypatch.setenv(
+        ENVIRONMENTS_ENV,
+        json.dumps({"qa-pool": [{"account": "acct-a", "target": "/srv/a"}, {"account": "acct-b", "target": "/srv/b"}]}),
+    )
+    runner = qa_runners.create(RUNNER_NAME, account_states=reader)
+
+    with pytest.raises(LaunchFailed, match="signed in"):
+        runner.launch(_lane(environment="qa-pool"))
+    assert seen == [("acct-a", "acct-b")]

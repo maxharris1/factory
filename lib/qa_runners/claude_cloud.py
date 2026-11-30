@@ -8,7 +8,9 @@ issue #780 (recorded in PR #1664):
   `ccpool_...` pool IDs via `--environment`; logical environment names from
   `factory.md` (`qa.claude_cloud.environment`) are resolved via
   ORCH_QA_CLAUDE_ENVIRONMENTS to either a `ccpool_...` ID or a dedicated
-  per-environment CLAUDE_CONFIG_DIR pre-configured with `/remote-env`. Unmapped
+  per-environment CLAUDE_CONFIG_DIR pre-configured with `/remote-env`, or to a
+  list of such targets, one per Claude account. A list launches on the account
+  with the most headroom and falls back to the next on UsageLimit. Unmapped
   non-`ccpool_` names fail closed with LaunchFailed.
 - Pre-accepted folder trust for the checkout path is a one-time host step; an
   interactive trust prompt fails fast with LaunchFailed and is never accepted
@@ -66,6 +68,7 @@ from lib.qa_runners import (
 )
 from lib.qa_runners import _claude_cloud_exec
 from lib.qa_runners._claude_cloud_exec import LaunchRequest, StopRequest, VersionRequest
+from lib.qa_runners.pool import AccountPool, AccountStateReader, AccountTarget, EnvironmentMap, parse_environment_map
 from lib.remote import (
     LOGIN_NAME,
     LOGIN_SHELL,
@@ -463,30 +466,6 @@ def _parse_int_env(env: Mapping[str, str], name: str, default: int) -> int:
     return default
 
 
-def _parse_environments_env(raw: str) -> Mapping[str, str]:
-    text = raw.strip()
-    if not text:
-        return MappingProxyType({})
-    parsed: dict[str, str] = {}
-    if text.startswith("{"):
-        try:
-            obj = json.loads(text)
-        except ValueError:
-            return MappingProxyType({})
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                if isinstance(key, str) and isinstance(value, str) and key.strip() and value.strip():
-                    parsed[key.strip()] = value.strip()
-        return MappingProxyType(parsed)
-    for entry in text.split(","):
-        if "=" not in entry:
-            continue
-        key, value = entry.split("=", 1)
-        if key.strip() and value.strip():
-            parsed[key.strip()] = value.strip()
-    return MappingProxyType(parsed)
-
-
 def _default_run(
     argv: Sequence[str],
     *,
@@ -613,6 +592,36 @@ def _default_run_pty(
     if timed_out:
         raise subprocess.TimeoutExpired(list(argv), timeout, output=output)
     return subprocess.CompletedProcess(list(argv), proc.returncode, output, "")
+
+
+@dataclass(frozen=True)
+class _Account:
+    cli_environment: str | None
+    config_dir: str
+
+
+@dataclass(frozen=True)
+class _Started:
+    launched: Launched
+    machine: str
+    checkout: str
+    config_dir: str
+
+
+def _started(proc: subprocess.CompletedProcess[str], checkout: str, config_dir: str) -> _Started:
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    if _looks_like_trust_prompt(combined):
+        raise LaunchFailed(
+            f"claude workspace trust is not accepted for {checkout}; "
+            "pre-trust this folder once with the QA worker's Claude config directory"
+        )
+    if proc.returncode != 0:
+        raise _classify_cli_failure("claude --cloud failed", combined, proc.returncode)
+    err_text = _claude_cloud_exec.launch_payload_error(combined)
+    if err_text is not None:
+        raise _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
+    launched, machine = parse_launch_output(combined)
+    return _Started(launched, machine, checkout, config_dir)
 
 
 def parse_launch_output(output: str) -> tuple[Launched, str]:
@@ -805,7 +814,7 @@ class ClaudeCloudConfig:
     stop_timeout_seconds: int = DEFAULT_STOP_TIMEOUT_SECONDS
     repo_url_template: str = DEFAULT_REPO_URL_TEMPLATE
     stop_message: str = DEFAULT_STOP_MESSAGE
-    environments: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    environments: EnvironmentMap = field(default_factory=lambda: MappingProxyType({}))
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ClaudeCloudConfig:
@@ -818,7 +827,7 @@ class ClaudeCloudConfig:
         launch_timeout = _parse_int_env(env, LAUNCH_TIMEOUT_ENV, DEFAULT_LAUNCH_TIMEOUT_SECONDS)
         stop_timeout = _parse_int_env(env, STOP_TIMEOUT_ENV, DEFAULT_STOP_TIMEOUT_SECONDS)
         url_template = env.get(REPO_URL_TEMPLATE_ENV) or DEFAULT_REPO_URL_TEMPLATE
-        environments = _parse_environments_env(env.get(ENVIRONMENTS_ENV, ""))
+        environments = parse_environment_map(env.get(ENVIRONMENTS_ENV, ""))
         return cls(
             config_dir=config_dir,
             work_root=work_root,
@@ -842,8 +851,10 @@ class ClaudeCloudRunner:
         environ: Mapping[str, str] | None = None,
         remote: Callable[[], BotSshTarget | None] = _no_remote,
         transport: ByteTransport | None = None,
+        account_states: AccountStateReader | None = None,
     ) -> None:
         self.config = config or ClaudeCloudConfig.from_env(environ)
+        self._account_states = account_states
         self._run = run
         self._run_pty = run_pty
         self._home = Path.home() if home is None else Path(home)
@@ -910,6 +921,16 @@ class ClaudeCloudRunner:
             raise LaunchFailed(f"{CONFIG_DIR_ENV} is not set")
         return self._validate_config_dir(str(self.config.config_dir), CONFIG_DIR_ENV)
 
+    def _version_config_dir(self) -> str:
+        if self.config.config_dir is not None:
+            return self._config_dir()
+        for name, mapped in self.config.environments.items():
+            targets = (mapped,) if isinstance(mapped, str) else tuple(entry.target for entry in mapped)
+            for target in targets:
+                if Path(target.strip()).is_absolute():
+                    return self._validate_config_dir(target, f"{ENVIRONMENTS_ENV}[{name}]")
+        raise LaunchFailed(f"{CONFIG_DIR_ENV} is not set")
+
     def _cli_env(self, config_dir: str | None = None) -> dict[str, str]:
         resolved = self._config_dir() if config_dir is None else self._validate_config_dir(config_dir, CONFIG_DIR_ENV)
         base = {
@@ -919,25 +940,29 @@ class ClaudeCloudRunner:
         }
         return account_environ(base, "claude", resolved)
 
-    def _resolve_environment(self, lane: Lane) -> tuple[str | None, str]:
-        """Resolve lane.environment_name to (cli --environment ccpool_id | None, CLAUDE_CONFIG_DIR)."""
+    def _resolve_target(self, name: str, mapped: str) -> _Account:
+        target = mapped.strip()
+        if _CCPOOL_ID.fullmatch(target):
+            return _Account(target, self._config_dir())
+        if Path(target).is_absolute():
+            return _Account(None, self._validate_config_dir(target, f"{ENVIRONMENTS_ENV}[{name}]"))
+        raise LaunchFailed(
+            f"invalid {ENVIRONMENTS_ENV} target for {name!r}: expected a ccpool_... id or absolute config directory path"
+        )
+
+    def _resolve_environment(self, lane: Lane) -> _Account | tuple[AccountTarget[_Account], ...]:
         name = (lane.environment_name or "").strip()
         if not name:
             raise LaunchFailed("qa.claude_cloud.environment is empty")
         if not _SAFE_OPTION_VALUE.fullmatch(name):
             raise LaunchFailed(f"unsafe environment name: {lane.environment_name!r}")
         mapped = self.config.environments.get(name)
+        if isinstance(mapped, str):
+            return self._resolve_target(name, mapped)
         if mapped is not None:
-            target = mapped.strip()
-            if _CCPOOL_ID.fullmatch(target):
-                return target, self._config_dir()
-            if Path(target).is_absolute():
-                return None, self._validate_config_dir(target, f"{ENVIRONMENTS_ENV}[{name}]")
-            raise LaunchFailed(
-                f"invalid {ENVIRONMENTS_ENV} target for {name!r}: expected a ccpool_... id or absolute config directory path"
-            )
+            return tuple(AccountTarget(entry.account, self._resolve_target(name, entry.target)) for entry in mapped)
         if _CCPOOL_ID.fullmatch(name):
-            return name, self._config_dir()
+            return _Account(name, self._config_dir())
         raise LaunchFailed(
             f"Claude Code --environment expects a self-hosted environment id (ccpool_...), got {name!r}; "
             f"map {name!r} in {ENVIRONMENTS_ENV} to a ccpool_... id or a dedicated /remote-env config directory"
@@ -1159,50 +1184,44 @@ class ClaudeCloudRunner:
                 return saved
 
             remote_url = self._validate_lane(lane)
-            cli_environment, resolved_config_dir = self._resolve_environment(lane)
+            accounts = self._resolve_environment(lane)
             helper = self._helper()
             if helper is None:
-                proc, checkout = self._local_launch(lane, remote_url, cli_environment, resolved_config_dir)
-                launch_config_dir = resolved_config_dir
+                started = self._local_launch(lane, remote_url, accounts)
             else:
-                proc, checkout, launch_config_dir = self._remote_launch(
-                    helper, lane, remote_url, cli_environment, resolved_config_dir
-                )
-
-            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-            if _looks_like_trust_prompt(combined):
-                raise LaunchFailed(
-                    f"claude workspace trust is not accepted for {checkout}; "
-                    "pre-trust this folder once with the QA worker's Claude config directory"
-                )
-            if proc.returncode != 0:
-                raise _classify_cli_failure("claude --cloud failed", combined, proc.returncode)
-            err_text = _claude_cloud_exec.launch_payload_error(combined)
-            if err_text is not None:
-                raise _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
-
-            launched, machine = parse_launch_output(combined)
+                started = self._pick(accounts, lambda account: self._remote_launch(helper, lane, remote_url, account))
             self._persist_markers(
                 lane,
-                launched,
-                checkout=checkout,
-                machine=machine,
-                config_dir=launch_config_dir,
+                started.launched,
+                checkout=started.checkout,
+                machine=started.machine,
+                config_dir=started.config_dir,
                 host=None if helper is None else helper.target.label,
             )
-            self._by_lane[lane.lane_id] = launched
-            return launched
+            self._by_lane[lane.lane_id] = started.launched
+            return started.launched
+
+    def _pick(
+        self, accounts: _Account | tuple[AccountTarget[_Account], ...], attempt: Callable[[_Account], _Started]
+    ) -> _Started:
+        if isinstance(accounts, _Account):
+            return attempt(accounts)
+        return AccountPool(accounts, self._account_states).launch(lambda target: attempt(target.target))
 
     def _local_launch(
-        self, lane: Lane, remote_url: str, cli_environment: str | None, config_dir: str
-    ) -> tuple[subprocess.CompletedProcess[str], str]:
-        cli_env = self._cli_env(config_dir)
+        self, lane: Lane, remote_url: str, accounts: _Account | tuple[AccountTarget[_Account], ...]
+    ) -> _Started:
         checkout = self.checkout_path_for(lane.repo, lane.base_ref)
         checkout_lock = checkout.parent / f"{checkout.name}.lock"
+        prepared = False
 
-        with self._lock(checkout_lock):
-            self._prepare_checkout(lane, remote_url)
-            argv = self.build_launch_argv(lane, cli_environment=cli_environment)
+        def attempt(account: _Account) -> _Started:
+            nonlocal prepared
+            cli_env = self._cli_env(account.config_dir)
+            if not prepared:
+                self._prepare_checkout(lane, remote_url)
+                prepared = True
+            argv = self.build_launch_argv(lane, cli_environment=account.cli_environment)
             try:
                 proc = self._run_pty(
                     argv,
@@ -1221,16 +1240,12 @@ class ClaudeCloudRunner:
                 raise RunnerOutage("claude --cloud launch timed out") from None
             except OSError as exc:
                 raise RunnerOutage(f"claude invocation failed: {exc}") from None
-        return proc, str(checkout)
+            return _started(proc, str(checkout), account.config_dir)
 
-    def _remote_launch(
-        self,
-        helper: _RemoteHelper,
-        lane: Lane,
-        remote_url: str,
-        cli_environment: str | None,
-        config_dir: str,
-    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        with self._lock(checkout_lock):
+            return self._pick(accounts, attempt)
+
+    def _remote_launch(self, helper: _RemoteHelper, lane: Lane, remote_url: str, account: _Account) -> _Started:
         launch_timeout = self.config.launch_timeout_seconds
         proc, reply = helper.run(
             LaunchRequest(
@@ -1241,8 +1256,8 @@ class ClaudeCloudRunner:
                 work_root=helper.target.work_root,
                 repo_cache=helper.target.repo_cache,
                 lane_id=lane.lane_id,
-                config_dir=config_dir,
-                cli_environment=cli_environment,
+                config_dir=account.config_dir,
+                cli_environment=account.cli_environment,
                 model=lane.model,
                 claude_binary=self.config.claude_binary,
                 git_binary=self.config.git_binary,
@@ -1251,8 +1266,10 @@ class ClaudeCloudRunner:
             ),
             timeout=launch_timeout + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS + _SSH_SLACK_SECONDS,
         )
-        launch_config_dir = reply.get("config_dir", config_dir)
-        return proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
+        launch_config_dir = reply.get("config_dir", account.config_dir)
+        return _started(
+            proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
+        )
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.
@@ -1365,7 +1382,7 @@ class ClaudeCloudRunner:
         try:
             return self._run(
                 [self.config.claude_binary, "--version"],
-                env=self._cli_env(),
+                env=self._cli_env(self._version_config_dir()),
                 timeout=DEFAULT_VERSION_TIMEOUT_SECONDS,
             )
         except FileNotFoundError:
@@ -1383,7 +1400,7 @@ class ClaudeCloudRunner:
             proc, _reply = helper.run(
                 VersionRequest(
                     claude_binary=self.config.claude_binary,
-                    config_dir=self._config_dir(),
+                    config_dir=self._version_config_dir(),
                     timeout=float(DEFAULT_VERSION_TIMEOUT_SECONDS),
                 ),
                 timeout=DEFAULT_VERSION_TIMEOUT_SECONDS + _SSH_SLACK_SECONDS,
@@ -1413,7 +1430,6 @@ class ClaudeCloudRunner:
         return AgentInfo(machine=machine, version=agent_version)
 
     def ping(self) -> str:
-        self._config_dir()
         return self._cli_version()
 
 
@@ -1421,4 +1437,4 @@ def _for_host(machines: MachinesConfig) -> ClaudeCloudRunner:
     return ClaudeCloudRunner(remote=lambda: remote_target_from_machines(machines))
 
 
-register(RUNNER_NAME, ClaudeCloudRunner, for_host=_for_host)
+register(RUNNER_NAME, ClaudeCloudRunner, accepts_account_states=True, for_host=_for_host)
