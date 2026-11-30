@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import pytest
 
 from tests.conftest import reap_home, sandbox_env
 from tests.procs import alive
+from tests.test_host_pidns import fake_proc
 from tests.test_oom import linux
 from tests.test_poller_service import fake_systemd, scope_units
 
@@ -426,6 +428,142 @@ def test_ensure_honours_a_hold_written_after_its_last_pid_lookup(home: Path, tmp
     assert reads.read_text().count("\n") >= 2
     assert not (state / "qa-worker.log").exists()
     assert _starts(home) == []
+
+
+def _retire(home: Path) -> Path:
+    retired = home / ".config/factory/orch-retired"
+    retired.parent.mkdir(parents=True, exist_ok=True)
+    retired.write_text("pc 2026-11-29T12:00Z\n", encoding="utf-8")
+    return retired
+
+
+def _args(home: Path, command: str) -> tuple[str, ...]:
+    return (command, str(_state(home))) if command == "_supervise" else (command,)
+
+
+@pytest.mark.parametrize("command", ["start", "restart", "ensure", "_supervise"])
+def test_a_retired_host_starts_no_qa_worker(home: Path, command: str) -> None:
+    _state(home).mkdir(parents=True)
+    retired = _retire(home)
+
+    result = _service(home, *_args(home, command))
+
+    assert result.returncode == 79, result.stderr
+    assert str(retired) in result.stderr
+    assert _starts(home) == []
+    assert not (_state(home) / "qa-worker.pid").exists()
+    assert not (_state(home) / "qa-worker.log").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root creates directories under a read-only parent")
+@pytest.mark.parametrize("command", ["start", "restart", "ensure"])
+def test_a_retired_host_refuses_before_creating_state(home: Path, command: str) -> None:
+    retired = _retire(home)
+    archived = home / "archived"
+    archived.mkdir()
+    archived.chmod(0o555)
+    try:
+        result = _service(home, command, ORCH_STATE_DIR=str(archived / "state"))
+    finally:
+        archived.chmod(0o755)
+
+    assert result.returncode == 79, result.stderr
+    assert str(retired) in result.stderr
+    assert not (archived / "state").exists()
+    assert _starts(home) == []
+
+
+@pytest.mark.parametrize("command", ["start", "restart", "ensure"])
+def test_a_host_retired_while_queued_on_the_service_lock_starts_no_qa_worker(
+    home: Path, command: str
+) -> None:
+    _state(home).mkdir(parents=True)
+    lock = os.open(_state(home) / "qa-worker-service.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def retire_then_unlock() -> None:
+        time.sleep(1)
+        _retire(home)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+    retirer = threading.Thread(target=retire_then_unlock)
+    retirer.start()
+    try:
+        result = _service(home, command)
+    finally:
+        retirer.join()
+        os.close(lock)
+
+    assert result.returncode == 79, result.stderr
+    assert "orch-retired" in result.stderr
+    assert _starts(home) == []
+    assert not (_state(home) / "qa-worker.pid").exists()
+
+
+def test_a_running_supervisor_starts_no_worker_once_the_host_is_retired(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    supervisor = _supervisor(home)
+    first = _wait_for(lambda: _starts(home))
+    _retire(home)
+    os.kill(first[0], signal.SIGTERM)
+
+    _wait_for(lambda: not alive(supervisor))
+    time.sleep(0.6)
+    assert _starts(home) == first
+    assert not (_state(home) / "qa-worker.pid").exists()
+    assert "retired as the orch host" in (_state(home) / "qa-worker.log").read_text()
+
+
+def test_stop_and_status_still_work_on_a_retired_host(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    supervisor = _supervisor(home)
+    worker = _wait_for(lambda: _starts(home))[0]
+    _retire(home)
+
+    assert _service(home, "status").returncode == 0
+    stopped = _service(home, "stop")
+    assert stopped.returncode == 0, stopped.stderr
+    assert not alive(supervisor) and not alive(worker)
+    assert (_state(home) / "qa-worker.stopped").exists()
+    assert _service(home, "status").returncode == 3
+
+
+@pytest.mark.parametrize("command", ["start", "stop", "restart", "ensure", "_supervise"])
+def test_the_service_refuses_outside_the_host_pid_namespace(
+    home: Path, tmp_path: Path, command: str
+) -> None:
+    state = _state(home)
+    state.mkdir(parents=True)
+    (state / "qa-worker.pid").write_text("1667506\n", encoding="utf-8")
+    before = sorted(p.relative_to(home) for p in home.rglob("*"))
+    proc = fake_proc(tmp_path, "1728748\t61")
+
+    result = _service(home, *_args(home, command), ORCH_PROC_DIR=str(proc))
+
+    assert result.returncode == 4, result.stderr
+    assert f"refusing to {command} from a non-host PID namespace" in result.stderr
+    assert (state / "qa-worker.pid").read_text(encoding="utf-8") == "1667506\n"
+    assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
+    assert _starts(home) == []
+
+
+@pytest.mark.parametrize("command", ["start", "stop", "restart", "ensure"])
+def test_the_pid_namespace_refusal_creates_no_state(home: Path, tmp_path: Path, command: str) -> None:
+    before = sorted(p.relative_to(home) for p in home.rglob("*"))
+    proc = fake_proc(tmp_path, "1728748\t61")
+
+    result = _service(home, command, ORCH_PROC_DIR=str(proc))
+
+    assert result.returncode == 4, result.stderr
+    assert not _state(home).exists()
+    assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
+
+
+def test_status_still_answers_outside_the_host_pid_namespace(home: Path, tmp_path: Path) -> None:
+    proc = fake_proc(tmp_path, "1728748\t61")
+    result = _service(home, "status", ORCH_PROC_DIR=str(proc))
+    assert result.returncode == 3, result.stderr
+    assert "refusing" not in result.stderr
 
 
 def test_an_unknown_command_exits_2(home: Path) -> None:

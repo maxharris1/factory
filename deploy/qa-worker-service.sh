@@ -9,6 +9,10 @@
 #   qa-worker-service.sh restart             stop, then start
 #   qa-worker-service.sh ensure              start unless running or held stopped
 #   qa-worker-service.sh status              exit 0 if running, 3 if not
+#
+# On a host retired as the orch host (~/.config/factory/orch-retired),
+# start, restart and ensure do nothing and exit 79; stop and status still
+# work, and a running supervisor exits once its worker exits.
 set -euo pipefail
 
 usage() {
@@ -29,17 +33,8 @@ if [[ "$COMMAND" == _supervise ]]; then
     (($# >= 2)) || usage
     STATE="$2"
 fi
-case "$COMMAND" in
-    start | stop | restart | ensure) mkdir -p "$STATE" ;;
-esac
-if [[ -d "$STATE" ]]; then
-    STATE="$(cd "$STATE" && pwd -P)"
-fi
-PIDFILE="${STATE}/qa-worker.pid"
-LOG="${STATE}/qa-worker.log"
-STOPPED="${STATE}/qa-worker.stopped"
-SERVICE_LOCK="${STATE}/qa-worker-service.lock"
 PROC="${ORCH_PROC_DIR:-/proc}"
+CONFIG="${HOME}/.config/factory"
 RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
 START_WAIT="${ORCH_QA_WORKER_START_WAIT:-15}"
 STOP_WAIT="${ORCH_QA_WORKER_STOP_WAIT:-60}"
@@ -79,8 +74,31 @@ owns_pidfile() {
     [[ "$(head -n 1 "$PIDFILE" 2>/dev/null || true)" == "$$" ]]
 }
 
+retired() {
+    [[ -e "${CONFIG}/orch-retired" ]]
+}
+
+refuse_if_retired() {
+    local retired="${CONFIG}/orch-retired"
+    retired || return 0
+    echo "qa-worker-service: refusing to $1 on a host retired as the orch host (${retired}: $(head -n 1 "$retired" 2>/dev/null || true))" >&2
+    exit 79
+}
+
+use_state() {
+    if [[ "${1:-}" == create ]]; then
+        mkdir -p "$STATE" || return
+    fi
+    if [[ -d "$STATE" ]]; then
+        STATE="$(cd "$STATE" && pwd -P)" || return
+    fi
+    PIDFILE="${STATE}/qa-worker.pid"
+    LOG="${STATE}/qa-worker.log"
+    STOPPED="${STATE}/qa-worker.stopped"
+    SERVICE_LOCK="${STATE}/qa-worker-service.lock"
+}
+
 service_lock() {
-    mkdir -p "$STATE"
     exec 9>>"$SERVICE_LOCK"
     if command -v flock >/dev/null 2>&1; then
         flock 9
@@ -126,6 +144,10 @@ supervise() {
     export ORCH_DB="${ORCH_DB:-${STATE}/orch.db}"
     export PYTHONUNBUFFERED=1
     while should_run; do
+        if retired; then
+            say "this host is retired as the orch host (${CONFIG}/orch-retired); exiting"
+            break
+        fi
         say "starting orch qa-worker"
         "${HOME}/.local/bin/orch" qa-worker &
         worker=$!
@@ -146,7 +168,6 @@ supervise() {
 }
 
 start() {
-    mkdir -p "$STATE"
     rm -f "$STOPPED"
     launch
 }
@@ -198,7 +219,6 @@ stop_launch() {
 
 stop() {
     local pid i
-    mkdir -p "$STATE"
     : >"$STOPPED"
     if ! pid="$(running_pid)"; then
         echo "qa worker supervisor is not running"
@@ -245,11 +265,11 @@ status() {
 }
 
 case "$COMMAND" in
-    _supervise) supervise ;;
-    start) service_lock && start ;;
-    stop) service_lock && stop ;;
-    restart) service_lock && restart ;;
-    ensure) service_lock && ensure ;;
-    status) status ;;
+    _supervise) factory_host_pidns_or_refuse _supervise && refuse_if_retired _supervise && use_state && supervise ;;
+    start) factory_host_pidns_or_refuse start && refuse_if_retired start && use_state create && service_lock && refuse_if_retired start && start ;;
+    stop) factory_host_pidns_or_refuse stop && use_state create && service_lock && stop ;;
+    restart) factory_host_pidns_or_refuse restart && refuse_if_retired restart && use_state create && service_lock && refuse_if_retired restart && restart ;;
+    ensure) factory_host_pidns_or_refuse ensure && refuse_if_retired ensure && use_state create && service_lock && refuse_if_retired ensure && ensure ;;
+    status) use_state && status ;;
     *) usage ;;
 esac
