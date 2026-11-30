@@ -76,6 +76,11 @@ def test_late_ready_cannot_fail_retry_whose_worker_never_started(tmp_path: Path,
     assert not never_started(pool.placement(first.id))
     board.ready(pr, sha(1), 'first-old-ready')
     board.poll()
+    assert pool.claim('claude') is None
+    late = 'first-late-old-ready'
+    board.queue.finish(first.id, owner='claude',
+                       handoff_comment_id=late if first_handoff_recorded else None)
+    board.poll()
     retry, placement = pool.claim('claude')
     assert never_started(placement)
     assert derive(last_activity_at=retry.last_activity_at, now=board.now[0],
@@ -83,9 +88,7 @@ def test_late_ready_cannot_fail_retry_whose_worker_never_started(tmp_path: Path,
     print('retry worker never started:', never_started(placement),
           'derived state:', derive(last_activity_at=retry.last_activity_at,
           now=board.now[0], placement=placement, stale_seconds=120))
-    late = board.ready(pr, sha(1), 'first-late-old-ready')
-    if first_handoff_recorded:
-        board.queue.finish(first.id, owner='claude', handoff_comment_id=late)
+    board.ready(pr, sha(1), late)
     print('first', first.id, 'retry', retry.id, 'late attributed',
           board.dispatcher._update_job_before(board.snapshot(pr), pr.comments[-1]))
     board.poll()
@@ -150,16 +153,19 @@ def test_late_ready_from_first_running_job_is_not_a_second_attempt(tmp_path: Pat
     board = Board(tmp_path)
     pr = board.open("42", sha(1))
     board.build_and_approve(pr, mergeable=False)
-    board.claim("claude")
+    first = board.claim("claude")
     board.ready(pr, sha(1), "first-old-ready")
     board.poll()
-    assert [job["state"] for job in board.jobs("update-from-main")] == ["running", "queued"]
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["running"]
     board.ready(pr, sha(1), "first-late-old-ready")
+    board.poll()
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["running"]
+    board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
     board.poll()
 
     row = board.state("42")
     assert (row["update_failures"], row["stuck"]) == (1, 0)
-    assert [job["state"] for job in board.jobs("update-from-main")] == ["running", "queued"]
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["failed", "queued"]
 
 
 def test_a_started_pool_retrys_own_old_head_ready_is_the_second_failure(tmp_path: Path) -> None:
@@ -170,6 +176,8 @@ def test_a_started_pool_retrys_own_old_head_ready_is_the_second_failure(tmp_path
     first, _ = pool.claim("claude")
     pool.attach_worker(first.id, owner="claude", pid=os.getpid())
     board.ready(pr, sha(1), "first-old-ready")
+    board.poll()
+    board.queue.finish(first.id, owner="claude", handoff_comment_id="first-old-ready")
     board.poll()
     retry, _ = pool.claim("claude")
     pool.attach_worker(retry.id, owner="claude", pid=os.getpid())
@@ -197,11 +205,13 @@ def test_the_recorded_handoff_id_wins_over_a_newer_started_job(tmp_path: Path) -
     pool.attach_worker(first.id, owner="claude", pid=os.getpid())
     board.ready(pr, sha(1), "first-old-ready")
     board.poll()
+    board.queue.finish(first.id, owner="claude", handoff_comment_id="first-late-old-ready")
+    board.poll()
     retry, _ = pool.claim("claude")
     pool.attach_worker(retry.id, owner="claude", pid=os.getpid())
-    late = board.ready(pr, sha(1), "first-late-old-ready")
+    board.ready(pr, sha(1), "retry-old-ready")
     assert _attributed(board, pr) == retry.id
-    board.queue.finish(first.id, owner="claude", handoff_comment_id=late)
+    board.ready(pr, sha(1), "first-late-old-ready")
     assert _attributed(board, pr) == first.id
 
 
@@ -229,6 +239,8 @@ def test_a_job_failed_unstarted_is_never_charged(tmp_path: Path) -> None:
     first = board.claim("claude")
     board.ready(pr, sha(1), "first-old-ready")
     board.poll()
+    board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
+    board.poll()
     retry = board.claim("claude")
     with board.queue.connect() as connection:
         record_job_event(connection, retry.id, FAILED_UNSTARTED, "test", board.now[0])
@@ -245,9 +257,11 @@ def test_a_ready_from_before_the_update_was_queued_is_not_its_handoff(
     board.now[0] = 132.5
     pr = board.open("42", sha(1))
     board.build_and_approve(pr, mergeable=False)
-    board.claim("claude")
+    first = board.claim("claude")
     pr.push(sha(2), state="dirty")
     board.ready(pr, sha(2), "first-dirty-ready")
+    board.poll()
+    board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
     board.poll()
     assert board.state("42")["update_failures"] == 1
     retry = board.claim("claude")
@@ -265,9 +279,11 @@ def test_a_ready_handled_as_an_update_failure_is_no_later_jobs_handoff(tmp_path:
     board = Board(tmp_path)
     pr = board.open("42", sha(1))
     board.build_and_approve(pr, mergeable=False)
-    board.claim("claude")
+    first = board.claim("claude")
     pr.push(sha(2), state="dirty")
     board.ready(pr, sha(2), "first-dirty-ready")
+    board.poll()
+    board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
     board.poll()
     assert board.outcome("first-dirty-ready") == "update-failed-1"
     retry = board.claim("claude")
