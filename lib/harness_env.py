@@ -48,7 +48,7 @@ SHARED_CACHES = MappingProxyType(
         "NODE_COMPILE_CACHE": "node-compile",
     }
 )
-_OVERRIDDEN_BY = MappingProxyType({"npm_config_cache": ("npm_config_cache", "NPM_CONFIG_CACHE")})
+_CASE_INSENSITIVE = frozenset({"npm_config_cache"})
 NEVER_INDEX = ".metadata_never_index"
 
 _BY_HARNESS = {
@@ -100,19 +100,28 @@ def _usable_dir(path: str) -> bool:
     return os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
 
 
-def _overridden_by(name: str) -> tuple[str, ...]:
-    return _OVERRIDDEN_BY.get(name, (name,))
+def _overridden(name: str, environ: Mapping[str, str]) -> bool:
+    if name in environ:
+        return True
+    return name in _CASE_INSENSITIVE and any(key.lower() == name for key in environ)
+
+
+def _unset_sh(name: str) -> str:
+    test = f'[ -z "${{{name}+x}}" ] && '
+    if name in _CASE_INSENSITIVE:
+        program = f'BEGIN {{ for (k in ENVIRON) if (tolower(k) == "{name}") exit 1 }}'
+        test += f"awk {shlex.quote(program)} && "
+    return test
 
 
 def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
-    root = os.path.abspath(shared_cache_root(environ, platform))
+    root = os.path.join(os.getcwd(), shared_cache_root(environ, platform))
     if not _usable_dir(root):
         return {}
     env = {}
     for name, sub in SHARED_CACHES.items():
         path = os.path.join(root, sub)
-        overridden = any(alias in environ for alias in _overridden_by(name))
-        if not overridden and (not os.path.lexists(path) or _usable_dir(path)):
+        if not _overridden(name, environ) and (not os.path.lexists(path) or _usable_dir(path)):
             env[name] = path
     return env
 
@@ -121,7 +130,7 @@ def shared_cache_sh() -> str:
     usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
     exports = "".join(
         f'p="$r"/{shlex.quote(sub)}; '
-        + "".join(f'[ -z "${{{alias}+x}}" ] && ' for alias in _overridden_by(name))
+        + _unset_sh(name)
         + f'{{ {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
         for name, sub in SHARED_CACHES.items()
     )

@@ -178,6 +178,10 @@ def _npm_uppercase_override(tmp_path: Path) -> dict[str, str]:
     return {**_usable(tmp_path), "NPM_CONFIG_CACHE": str(tmp_path / "custom")}
 
 
+def _npm_mixed_case_override(tmp_path: Path) -> dict[str, str]:
+    return {**_usable(tmp_path), "Npm_Config_Cache": str(tmp_path / "custom")}
+
+
 def _npm_dangling_link(tmp_path: Path) -> dict[str, str]:
     environ = _usable(tmp_path)
     (Path(environ[SHARED_CACHE_ENV]) / "npm").symlink_to(tmp_path / "removed-volume" / "npm")
@@ -189,8 +193,17 @@ def _relative_root(tmp_path: Path) -> dict[str, str]:
     return {SHARED_CACHE_ENV: "cache"}
 
 
+def _link_then_parent(tmp_path: Path, decoy: bool = True) -> dict[str, str]:
+    (tmp_path / "volume" / "child").mkdir(parents=True)
+    (tmp_path / "volume" / "cache").mkdir()
+    if decoy:
+        (tmp_path / "cache").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "volume" / "child")
+    return {SHARED_CACHE_ENV: str(tmp_path / "link" / ".." / "cache")}
+
+
 def _under(environ: dict[str, str], skip: tuple[str, ...] = ()) -> dict[str, str]:
-    root = os.path.abspath(environ[SHARED_CACHE_ENV])
+    root = os.path.join(os.getcwd(), environ[SHARED_CACHE_ENV])
     return {name: os.path.join(root, sub) for name, sub in SHARED_CACHES.items() if name not in skip}
 
 
@@ -207,8 +220,11 @@ CACHE_CASES = [
     pytest.param(_read_only_npm, lambda e: _under(e, ("npm_config_cache",)), id="read-only-subdir", marks=ROOTLESS),
     pytest.param(_npm_is_a_file, lambda e: _under(e, ("npm_config_cache",)), id="subdir-is-a-file"),
     pytest.param(_npm_uppercase_override, lambda e: _under(e, ("npm_config_cache",)), id="npm-uppercase-override"),
+    pytest.param(_npm_mixed_case_override, lambda e: _under(e, ("npm_config_cache",)), id="npm-mixed-case-override"),
     pytest.param(_npm_dangling_link, lambda e: _under(e, ("npm_config_cache",)), id="dangling-subdir-link"),
     pytest.param(_relative_root, lambda e: _under(e), id="relative-root-is-absolute"),
+    pytest.param(_link_then_parent, lambda e: _under(e), id="link-then-parent-root"),
+    pytest.param(lambda p: _link_then_parent(p, decoy=False), lambda e: _under(e), id="link-then-parent-root-only"),
 ]
 
 
@@ -235,6 +251,56 @@ def test_shared_caches_follow_one_rule_in_python_and_shell(
     monkeypatch.chdir(tmp_path)
     environ = arrange(tmp_path)
     assert caches(environ) == expected(environ)
+
+
+@pytest.mark.parametrize("caches", [_python_caches, _shell_caches], ids=["python", "shell"])
+@pytest.mark.parametrize("decoy", [True, False], ids=["decoy", "no-decoy"])
+def test_injected_caches_sit_in_the_configured_root_through_a_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caches, decoy: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    environ = _link_then_parent(tmp_path, decoy)
+    injected = caches(environ)
+    assert set(injected) == set(SHARED_CACHES)
+    for path in injected.values():
+        assert os.path.samefile(environ[SHARED_CACHE_ENV], Path(path).parent)
+
+
+def test_shell_resolves_a_relative_root_from_an_inherited_logical_directory(tmp_path: Path) -> None:
+    _link_then_parent(tmp_path)
+    uv = subprocess.run(
+        ["bash", "-c", shared_cache_sh() + 'printf %s "$UV_CACHE_DIR"'],
+        cwd=tmp_path / "volume",
+        env={"PATH": os.environ["PATH"], "PWD": str(tmp_path / "link" / ".."), SHARED_CACHE_ENV: "cache"},
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert os.path.samefile(tmp_path / "volume" / "cache", Path(uv).parent)
+
+
+NPM = shutil.which("npm")
+
+
+def _npm_cache(environ: dict[str, str]) -> str:
+    return subprocess.run(
+        [NPM, "config", "get", "cache"], env=environ, capture_output=True, text=True, check=True, timeout=60
+    ).stdout.strip()
+
+
+@pytest.mark.skipif(NPM is None, reason="needs npm")
+@pytest.mark.parametrize("caches", [_python_caches, _shell_caches], ids=["python", "shell"])
+@pytest.mark.parametrize("spelling", ["npm_config_cache", "NPM_CONFIG_CACHE", "Npm_Config_Cache", "nPm_CoNfIg_CaChE"])
+def test_npm_keeps_an_override_spelled_in_any_case(tmp_path: Path, caches, spelling: str) -> None:
+    (tmp_path / "shared").mkdir()
+    environ = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "NPM_CONFIG_USERCONFIG": str(tmp_path / "npmrc"),
+        "NPM_CONFIG_GLOBALCONFIG": str(tmp_path / "global-npmrc"),
+        SHARED_CACHE_ENV: str(tmp_path / "shared"),
+        spelling: str(tmp_path / "custom"),
+    }
+    injected = {**environ, **caches(environ)}
+    assert _npm_cache(injected) == _npm_cache(environ) == str(tmp_path / "custom")
 
 
 def test_the_shared_cache_root_is_the_override_then_the_platform_default() -> None:
