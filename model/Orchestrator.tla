@@ -82,7 +82,7 @@ ASSUME Omit \subseteq Decided \cup Guards
 
 TypeOK ==
   /\ state \in States
-  /\ paused \in {"none", "questions", "building", "fixing", "review", "ship"}
+  /\ paused \in {"none", "questions", "building", "fixing", "review", "ship", "repeat"}
   /\ cap \in {0, 1, 3}
   /\ configOk \in BOOLEAN
   /\ flags \in [
@@ -93,7 +93,6 @@ TypeOK ==
   /\ external \in {"none"} \cup HandoffFrom
   /\ counts \in [
        round: 0..4,
-       acUnmet: 0..2,
        gate: 0..3,
        planGaps: 0..2,
        deaths: 0..2,
@@ -114,7 +113,7 @@ Init ==
        stack: {"none", "parent"}
      ]
   /\ counts = [
-       round |-> 0, acUnmet |-> 0, gate |-> 0,
+       round |-> 0, gate |-> 0,
        planGaps |-> 0, deaths |-> 0, declines |-> 0,
        extra |-> 0, updates |-> 0
      ]
@@ -171,7 +170,7 @@ T5Ask ==
 T5Answer ==
   /\ "T5" \notin Omit
   /\ state = "waiting-max"
-  /\ paused # "ship"
+  /\ paused \notin {"ship", "repeat"}
   /\ state' = paused
   /\ paused' = "none"
   /\ external' = external
@@ -391,30 +390,30 @@ T6JobStuck ==
   /\ QaFollowsHead
 
 \* T3. REVISE under the effective cap (cap plus Max's extra rounds) queues fix.
-\* At it, or a second AC-unmet verdict: capped.
 \* A REVISE also replaces a held APPROVE (T4H, issue #86).
 T3Revise ==
   /\ "T3" \notin Omit
   /\ state \in {"review", "awaiting-ok"}
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
-  /\ \/ /\ counts.acUnmet = 1
-        /\ state' = "capped"
-        /\ counts' = [counts EXCEPT !.acUnmet = 2, !.deaths = 0]
-     \/ /\ counts.round + 1 < cap + counts.extra
+  /\ \/ /\ counts.round + 1 < cap + counts.extra
         /\ state' = "fixing"
         /\ counts' = [counts EXCEPT !.round = @ + 1, !.deaths = 0]
      \/ /\ counts.round + 1 >= cap + counts.extra
         /\ state' = "capped"
         /\ counts' = [counts EXCEPT !.round = cap + counts.extra, !.deaths = 0]
-     \/ /\ counts.acUnmet = 0
-        /\ counts.round + 1 < cap + counts.extra
-        /\ state' = "fixing"
-        /\ counts' = [counts EXCEPT !.acUnmet = 1, !.round = @ + 1, !.deaths = 0]
-     \/ /\ counts.acUnmet = 0
-        /\ counts.round + 1 >= cap + counts.extra
-        /\ state' = "capped"
-        /\ counts' = [counts EXCEPT !.acUnmet = 1, !.round = cap + counts.extra, !.deaths = 0]
+  /\ QaFollowsHead
+
+\* #2125. A REVISE that blocks again on an earlier round's finding.
+T3Repeat ==
+  /\ "T3" \notin Omit
+  /\ state \in {"review", "awaiting-ok"}
+  /\ state' = "waiting-max"
+  /\ paused' = "repeat"
+  /\ external' = external /\ cap' = cap /\ configOk' = configOk
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
+  /\ counts' = [counts EXCEPT !.deaths = 0,
+       !.round = IF @ + 1 >= cap + counts.extra THEN cap + counts.extra ELSE @ + 1]
   /\ QaFollowsHead
 
 T3Unsat ==
@@ -707,12 +706,24 @@ MaxGoAfterBlocked ==
 
 \* #1420. The round steps back one so the re-review counts the stopped round.
 ApproverOverrule ==
-  /\ state = "capped"
+  /\ state = "capped" \/ (state = "waiting-max" /\ paused = "repeat")
   /\ counts.round >= 1
   /\ state' = "review"
   /\ keep
   /\ flags' = flags
   /\ counts' = [counts EXCEPT !.round = @ - 1, !.deaths = 0]
+  /\ QaFollowsHead
+
+\* #2125. Only an approver's go releases a repeat stop. Bounded at 1 for TLC,
+\* as MaxOkAnotherRound: a later go keeps it.
+RepeatAnotherRound ==
+  /\ state = "waiting-max"
+  /\ paused = "repeat"
+  /\ state' = "fixing"
+  /\ keep
+  /\ flags' = flags
+  /\ counts' = [counts EXCEPT !.deaths = 0, !.gate = 0,
+       !.extra = IF counts.round >= cap + counts.extra THEN 1 ELSE @]
   /\ QaFollowsHead
 
 \* #611. TLC bounds extra at 1, so a second extra round this way is not modeled.
@@ -1024,7 +1035,7 @@ Factory ==
   \/ T1PPlanOverSize \/ T1PPlanAutoSplit
   \/ T2ReadyGreen \/ T2CiRed \/ T2CiRedStuck \/ T2ReadyCovered
   \/ T6JobRetry \/ T6JobStuck
-  \/ T3Revise \/ T3Unsat \/ T7Blocked
+  \/ T3Revise \/ T3Repeat \/ T3Unsat \/ T7Blocked
   \/ T4Approve \/ T4ApproveCiRed \/ T4HeadMoves \/ T4PatchDiffers
   \/ T4ShipMerge \/ T4ShipHandoff \/ T4ShipAfter
   \/ T4Hold \/ T4HoldOk \/ T4HoldOkQueue \/ T4HoldOkHandoff
@@ -1032,7 +1043,7 @@ Factory ==
   \/ T8Ok \/ T8Decline \/ T8DeclineStuck
   \/ T9PostMerge \/ MergedDone \/ T9Pass \/ T9Fail
   \/ MaxOkAnotherRound \/ MaxGoAfterBlocked \/ ReenterAfterHandoff \/ MergeObserved
-  \/ T1UnsatFix \/ ApproverOverrule
+  \/ T1UnsatFix \/ ApproverOverrule \/ RepeatAnotherRound
   \/ MaxOkAfterHandoff \/ ReopenAfterHandoff
   \/ T4ShipQueue \/ QueueMerge \/ QueueConflict \/ QueueClosed
   \/ QueueGoPlan \/ QueueGoBuild
@@ -1055,13 +1066,15 @@ QuestionsBeforeBuilding ==
   state \in AfterGo => flags.questionsDone
 
 QuestionResumes ==
-  /\ Prior = "waiting-max" => paused \in {"questions", "building", "fixing", "review", "ship"}
+  /\ Prior = "waiting-max" =>
+       paused \in {"questions", "building", "fixing", "review", "ship", "repeat"}
   /\ Prior # "waiting-max" => paused = "none"
   /\ paused = "questions" => ~flags.questionsDone /\ cap = 0
   /\ paused = "building" => flags.questionsDone /\ cap = 0
   /\ paused = "fixing" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "review" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "ship" => flags.questionsDone /\ cap \in {1, 3} /\ flags.covered
+  /\ paused = "repeat" => flags.questionsDone /\ cap \in {1, 3} /\ counts.round >= 1
 
 MappedBeforeBuilding ==
   /\ state \in {"planning", "plan-check"} => flags.questionsDone /\ ~flags.planOk
@@ -1076,7 +1089,6 @@ CountersBounded ==
   /\ counts.deaths = 2 => Prior = "stuck"
   /\ counts.updates = 2 => Prior = "stuck"
   /\ counts.updates = 1 => Prior = "updating"
-  /\ counts.acUnmet <= 2
   /\ paused = "ship" => qa.envFails = 2
   /\ qa.envFails = 2 => Prior \in {"waiting-max", "merged", "post-merge", "done", "abandoned"}
   /\ ~qa.gate \/ ~flags.covered => qa.run = "none" /\ qa.envFails = 0
@@ -1127,6 +1139,13 @@ T2Decided ==
 T3Decided ==
   state \in {"review", "awaiting-ok"} => ENABLED T3Revise /\ ENABLED T3Unsat
 
+\* #2125. Under stop_on: rounds.
+RepeatDecided ==
+  /\ state \in {"review", "awaiting-ok"} => ENABLED T3Repeat
+  /\ state = "waiting-max" /\ paused = "repeat" =>
+       /\ ENABLED RepeatAnotherRound /\ ENABLED ApproverOverrule
+       /\ ~ENABLED T5Answer /\ ~ENABLED QaParkAnswered /\ ~ENABLED T1UnsatFix
+
 T4Decided ==
   /\ state = "review" => ENABLED T4Approve
   /\ state = "review" /\ counts.gate < 2 => ENABLED T4ApproveCiRed
@@ -1149,7 +1168,7 @@ QaDecided ==
 
 T5Decided ==
   /\ state \in {"questions", "building", "fixing"} => ENABLED T5Ask
-  /\ state = "waiting-max" /\ paused # "ship" => ENABLED T5Answer
+  /\ state = "waiting-max" /\ paused \notin {"ship", "repeat"} => ENABLED T5Answer
   /\ state = "waiting-max" => ENABLED T5Abandon
   /\ state \in MaxHandoffFrom \/ (state = "waiting-max" /\ PastGo) => ENABLED T5Handoff
 
@@ -1291,7 +1310,6 @@ GatedFirstRoundToQaPark ==
 
 ChartSlice ==
   /\ ~qa.gate \/ GatedFirstRoundToQaPark
-  /\ counts.acUnmet = 0
   /\ counts.extra = 0 \/ state = "fixing"
   /\ ~flags.reopenHold \/ (state = "fixing" /\ counts.gate = 0 /\ counts.deaths = 0)
   /\ cap \in {0, 3}

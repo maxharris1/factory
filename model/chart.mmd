@@ -61,7 +61,7 @@ stateDiagram-v2
   s10 --> s11: BLOCKED
   s10 --> s14: APPROVE on the current head
   s10 --> s16: APPROVE on red CI, CI fix or REVISE, under the round cap or trusted kind=rebase, rebase-only fix
-  s10 --> s5: REVISE with unsat=, the criterion goes to Max
+  s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
   s3 --> s15: job dies twice (T6) or CI red three times
   s4 --> s15: job dies twice (T6)
   s11 --> s10: approver's go, fresh review at the same round
@@ -82,11 +82,11 @@ stateDiagram-v2
   s16 --> s10: ready, CI green
   s16 --> s14: ready at the approved patch, CI green
   s16 --> s5: a product question
-  s5 --> s10: answer, same step resumes
-  s5 --> s16: approver's building go on an unsat= REVISE, fix round or answer, same step resumes
+  s5 --> s10: approver's go names Overrule the finding at a repeat stop, review at the same round or answer, same step resumes
+  s5 --> s16: approver's go at a repeat stop, the paused fix resumes or approver's building go on an unsat= REVISE, fix round or answer, same step resumes
   s17 --> s10: head changed and the patch differs
   s17 --> s16: REVISE, under the round cap or PR dirty or behind, base update or trusted kind=rebase, rebase-only fix
-  s17 --> s5: REVISE with unsat=, the criterion goes to Max
+  s17 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
   s17 --> s12: approver's OK at the head, ship = handoff, finish_line ready-for-review or Max hands it off (answers state=handed-off)
   s17 --> s18: approver's OK at the head, finish_line merge
   s17 --> s8: approver's OK at the head, or approver removes a label-only hold
@@ -106,18 +106,18 @@ stateDiagram-v2
   s16 --> s15: CI red three times or job dies twice (T6)
   s21 --> s10: non-trivial update, cross-family re-review
   s21 --> s18: trivial update, approval carried
+  s10 --> s22: REVISE at the cap
   s14 --> s5: QA environment fails twice at one head
   s21 --> s15: two failed updates (update-failed-2)
   s18 --> s16: trusted kind=rebase, rebase-only fix
   s19 --> s16: trusted kind=rebase, rebase-only fix or declined
-  s10 --> s22: REVISE at the cap
   s22 --> s10: approver's go names Overrule the finding, review at the same round
   s22 --> s16: trusted kind=rebase, rebase-only fix or Max okays one more round
   s22 --> s12: Max hands it off (answers state=handed-off)
   s22 --> s20: Max moves the Linear issue to a handoff state
-  s5 --> s14: answer, QA runs again at the same head
   s17 --> s22: REVISE at the cap
   s20 --> s22: Linear back to a started state, the prior state resumes
+  s5 --> s14: answer, QA runs again at the same head
   s19 --> s15: 3rd decline
   s3 --> s3: CI red, fix
   s16 --> s16: CI red, fix

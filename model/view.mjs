@@ -58,6 +58,7 @@ export const step = (action, from, to) => {
   if (action === "T6JobStuck") return "job dies twice (T6)";
   if (action === "T3Revise" && to.state === "fixing") return "REVISE, under the round cap";
   if (action === "T3Revise") return "REVISE at the cap";
+  if (action === "T3Repeat") return "REVISE repeats a blocking finding, the fix waits for Max";
   if (action === "T3Unsat") return "REVISE with unsat=, the criterion goes to Max";
   if (action === "T7Blocked") return "BLOCKED";
   if (action === "T4Approve") return "APPROVE on the current head";
@@ -83,7 +84,11 @@ export const step = (action, from, to) => {
   if (action === "MaxOkAnotherRound") return "Max okays one more round";
   if (action === "MaxOkAfterHandoff") return "approver's go at the cap, one more round";
   if (action === "MaxGoAfterBlocked") return "approver's go, fresh review at the same round";
+  if (action === "ApproverOverrule" && from.state === "waiting-max") {
+    return "approver's go names Overrule the finding at a repeat stop, review at the same round";
+  }
   if (action === "ApproverOverrule") return "approver's go names Overrule the finding, review at the same round";
+  if (action === "RepeatAnotherRound") return "approver's go at a repeat stop, the paused fix resumes";
   if (action === "T1UnsatFix") return "approver's building go on an unsat= REVISE, fix round";
   if (action === "ReenterAfterHandoff") return "trusted ready at a new head, within the effective cap";
   if (action === "ReopenAfterHandoff") return "approver's building go within the cap, reopen";

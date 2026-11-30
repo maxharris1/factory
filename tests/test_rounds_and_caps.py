@@ -226,7 +226,7 @@ def test_ready_after_the_cap_queues_nothing_and_flags_attention(tmp_path: Path) 
 
 
 def test_ready_on_a_capped_ticket_with_rounds_left_queues_nothing(tmp_path: Path) -> None:
-    # A second AC-unmet verdict caps a ticket with rounds still left.
+    # A stalled round under stop_on: convergence caps a ticket with rounds still left.
     flow = Flow(tmp_path)
     assert flow.go("go-1") == "queued-build"
     flow.finish("claude")

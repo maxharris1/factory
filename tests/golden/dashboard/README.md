@@ -23,6 +23,7 @@ Neither commit has the panels added since, so copy their files too: `lib/dashboa
 `_routing.html` renders the checked-in `config/routing.yml`, so copy it too, with `lib/role_router.py` to read its `shares` block,
 and `lib/dashboard_pages/routing.py`, `lib/exposure.py` and `lib/harnesses/__init__.py` to draw each role's runs line.
 `_needs_max.html` draws the inbox cards added since, so copy `lib/dashboard_pages/cockpit.py` too.
+`_next.html` and `_next.idle.html` draw the arrow labels of the checked-in `model/chart.mmd`, so copy it too.
 From the repo root, with `sha` set to one of them:
 
     git worktree add --detach /tmp/golden-$sha $sha
@@ -39,5 +40,6 @@ From the repo root, with `sha` set to one of them:
     cp lib/exposure.py /tmp/golden-$sha/lib/exposure.py
     cp lib/harnesses/__init__.py /tmp/golden-$sha/lib/harnesses/__init__.py
     cp lib/dashboard_pages/cockpit.py /tmp/golden-$sha/lib/dashboard_pages/cockpit.py
+    cp model/chart.mmd /tmp/golden-$sha/model/chart.mmd
     (cd /tmp/golden-$sha && GOLDEN_UPDATE=1 python3 -m pytest -q -p no:cacheprovider tests/test_dashboard_golden.py)
     diff -r tests/golden/dashboard /tmp/golden-$sha/tests/golden/dashboard
