@@ -2383,7 +2383,7 @@ def test_audit_gap_lines_name_only_kind_scenario_and_lane() -> None:
 def test_spec_audit_section_names_the_finish_that_calls_it() -> None:
     root = Path(__file__).resolve().parents[1]
     assert "from lib.qa_audit import" in (root / "lib" / "qa_cloud.py").read_text(encoding="utf-8")
-    spec = (root / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    spec = (root / "docs" / "architecture" / "qa.md").read_text(encoding="utf-8")
     section = spec.split("\n### QA receipts audit\n", 1)[1].split("\n## ", 1)[0]
     assert "Nothing calls it yet" not in section
     assert "section 4.2.2, Finish" in section
