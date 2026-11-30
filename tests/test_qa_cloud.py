@@ -1243,6 +1243,32 @@ def test_a_runner_backoff_restarts_the_wait_while_the_base_fetch_fails(tmp_path:
     assert fetches == []
 
 
+def test_a_runner_backoff_never_reads_factory_md(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    job = lab.enqueue(ids=2)
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    known = lab.worker.factory
+    fetches: list[float] = []
+
+    def outage(repo: str):
+        if lab.run.now[0] < 1300:
+            fetches.append(lab.run.now[0])
+            raise OSError("factory.md returned HTTP 503")
+        return known(repo)
+
+    lab.worker.factory = outage
+    while lab.run.now[0] < 1300:
+        lab.tick()
+    assert fetches == []
+    lab.run.dispatcher.reconcile_jobs()
+    lab.tick()
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert lab.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job) == []
+
+
 def _cancel_by_new_head(lab: Lab) -> None:
     lab.run.finish("codex", "v1")
     lab.run.post("v1", verdict(HEAD_A, "REVISE"))
@@ -2157,15 +2183,66 @@ def test_restarted_worker_reads_stored_evidence(tmp_path: Path) -> None:
     assert_no_signed_link(lab)
 
 
-def test_a_repo_without_qa_storage_is_never_claimed(tmp_path: Path) -> None:
+def test_a_repo_without_qa_storage_fails_its_job(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.worker.evidence = {}
     job = lab.enqueue(ids=1)
     lab.tick()
 
-    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    reason = f"no plan for {REPO}: ValueError: orch.yml has no projects[].qa_storage for this repo"
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("failed",)]
+    assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job) == [(reason,)]
     assert lab.launched() == []
-    assert f"qa job {job}: no plan: ValueError: orch.yml has no projects[].qa_storage for this repo" in lab.logs
+    assert f"qa job {job}: failed, {reason}" in lab.logs
+
+
+UNKNOWN_REPO = "maxharris1/unknown-repo"
+
+
+def _unknown_repo_lab(tmp_path: Path) -> Lab:
+    lab = Lab(tmp_path, lanes=1)
+    known = lab.worker.factory
+
+    def factory(repo: str):
+        if repo == UNKNOWN_REPO:
+            raise KeyError(repo)
+        return known(repo)
+
+    lab.worker.factory = factory
+    return lab
+
+
+def test_a_queued_job_whose_plan_raises_fails_with_the_reason(tmp_path: Path) -> None:
+    lab = _unknown_repo_lab(tmp_path)
+    job = lab.enqueue(ids=1, repo=UNKNOWN_REPO)
+    lab.tick()
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("failed",)]
+    [(detail,)] = lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job)
+    assert UNKNOWN_REPO in detail and "KeyError" in detail
+    assert job not in {item.id for item in lab.run.queue.outstanding()}
+    assert lab.lanes() == []
+    assert lab.launched() == []
+    [(stamped, finished)] = lab.run.rows("SELECT last_activity_at, finished_at FROM jobs WHERE id = ?", job)
+    assert stamped == finished
+
+    lab.tick(2)
+
+    assert lab.run.rows("SELECT last_activity_at FROM jobs WHERE id = ?", job) == [(stamped,)]
+    assert len([line for line in lab.logs if "no plan" in line]) == 1
+
+
+def test_a_no_plan_job_on_a_backed_off_runner_fails_instead_of_waiting(tmp_path: Path) -> None:
+    lab = _unknown_repo_lab(tmp_path)
+    with lab.worker.queue.connect() as connection:
+        connection.execute("INSERT INTO qa_runner_backoff (runner, until) VALUES ('claude-cloud', 1e300)")
+    job = lab.enqueue(ids=1, repo=UNKNOWN_REPO)
+    lab.tick()
+
+    [(state, stamped)] = lab.run.rows("SELECT state, last_activity_at FROM jobs WHERE id = ?", job)
+    assert state == "failed"
+    lab.tick(2)
+    assert lab.run.rows("SELECT state, last_activity_at FROM jobs WHERE id = ?", job) == [("failed", stamped)]
 
 
 def test_verified_without_after_screenshot_posts_blocked_naming_it(tmp_path: Path) -> None:
