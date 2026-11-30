@@ -7,6 +7,34 @@
 # Restart=always brings a killed or crashed worker back by itself. Every
 # fact a run needs is in orch.db, so a restarted worker carries on.
 #
+# Run it as the factory OS user. That user owns orch.db, the evidence root,
+# qa-cloud.env and orch's gh sign-in. When machines.yml names an orch_host
+# that is not local: true and lists a claude harness, and the worker runs as
+# another user than that harness's bot, claude-cloud reaches claude-bot over the build jobs' SSH path and uses
+# claude-bot's Claude sign-in. Checkouts then go under the bot's
+# <workdir_root>/qa-claude/checkouts/.
+#
+# The QA cloud env file is ~/.config/factory/qa-cloud.env with mode 0600.
+# It loads after orch-poll.env, so it wins on a shared name. systemd does
+# not check its mode or owner, and ORCH_QA_CLOUD_ENV_FILE does not move it.
+# deploy/qa-worker-service.sh refuses any other mode with exit 78.
+#
+# Required names. The two variables that the project's
+# qa_storage.access_key_env and secret_key_env name in orch.local.yml
+# (QA_S3_KEY_ID and QA_S3_SECRET in the orch.yml example).
+# ORCH_QA_CLAUDE_CONFIG_DIR for claude-cloud. CURSOR_API_KEY, or the name
+# in ORCH_QA_CURSOR_API_KEY_ENV, for cursor-cloud.
+#
+# Optional claude-cloud settings, per docs/SPEC.md 4.2.2.
+# ORCH_QA_CLAUDE_ENVIRONMENTS, ORCH_QA_CLAUDE_WORK_ROOT,
+# ORCH_QA_CLAUDE_REPO_CACHE, ORCH_QA_CLAUDE_BINARY,
+# ORCH_QA_CLAUDE_TIMEOUT_SECONDS and ORCH_QA_CLAUDE_STOP_TIMEOUT_SECONDS.
+# In SSH mode the config directory paths name directories on claude-bot's
+# host.
+#
+# On a host without a systemd user session this unit is unused.
+# deploy/qa-worker-service.sh runs the worker there.
+#
 # Nothing in this repository installs, enables or starts this unit.
 [Unit]
 Description=Factory QA worker (coordinates cloud QA lanes for qa jobs)
@@ -15,6 +43,7 @@ Description=Factory QA worker (coordinates cloud QA lanes for qa jobs)
 Type=simple
 WorkingDirectory=%h/factory
 EnvironmentFile=-%h/.config/factory/orch-poll.env
+EnvironmentFile=-%h/.config/factory/qa-cloud.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/.local/bin/orch qa-worker
 Restart=always
