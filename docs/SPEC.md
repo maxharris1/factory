@@ -488,7 +488,7 @@ Optional:
   | `qa.evidence.video` | `multi-step` \| `always` \| `never` | `multi-step` | When a run records video. |
   | `qa.evidence.trace` | `on-failure` \| `always` \| `never` | `on-failure` | When a run keeps a trace. |
 
-  `check-config` refuses an unknown key anywhere in `qa`, any value outside its row, and a `qa` that is not a mapping. The poller, feeder and waiter read a bad block as warnings plus `qa is off: its block is invalid`, and treat QA as off. `qa` is a trust section (T4H). This repo sets none.
+  `check-config` refuses an unknown key anywhere in `qa`, any value outside its row, and a `qa` that is not a mapping. The poller, feeder and waiter read a bad block as warnings plus `qa is off: its block is invalid`, and treat QA as off. `qa` is a trust section (T4H). This repo sets `qa` in report mode on the claude-cloud runner with `visual_hold: false`.
 
 Free-text sections after the front block:
 

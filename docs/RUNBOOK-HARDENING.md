@@ -44,7 +44,7 @@ git push -u origin \
 After `main` advances and self-deploy runs (~2 minutes), verify on `pc`:
 
 ```bash
-bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md
+bin/orch check-config --orch orch.yml --machines machines.yml --factory maxharris1/factory=factory.md
 bin/orch doctor-runtime
 bin/orch status
 ```
@@ -124,7 +124,7 @@ github_app:
 Verify zero overlap errors or warnings:
 
 ```bash
-bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md
+bin/orch check-config --orch orch.yml --machines machines.yml --factory maxharris1/factory=factory.md
 ```
 
 ---
@@ -333,7 +333,7 @@ Run every check below and confirm zero errors:
 
 ```bash
 # 1. Strict config validation (no overlap errors, no placeholder warnings on local overlay)
-bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md
+bin/orch check-config --orch orch.yml --machines machines.yml --factory maxharris1/factory=factory.md
 
 # 2. Pinned pstack skills verified across installed harnesses
 bin/orch doctor --home "$HOME"
