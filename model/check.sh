@@ -190,6 +190,7 @@ grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not che
 grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
 grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseKeepsExtra"
 grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReviewsAtR"
+grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatCountsStoppedRound"
 for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
 done
@@ -206,6 +207,7 @@ grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not 
 grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseSpendsNoRound"
 grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseKeepsExtra"
 grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReviewsAtR"
+grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatCountsStoppedRound"
 for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done

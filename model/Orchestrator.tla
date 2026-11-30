@@ -92,7 +92,7 @@ TypeOK ==
      ]
   /\ external \in {"none"} \cup HandoffFrom
   /\ counts \in [
-       round: 0..4,
+       round: 0..5,
        gate: 0..3,
        planGaps: 0..2,
        deaths: 0..2,
@@ -327,8 +327,12 @@ T2ReadyGreen ==
         /\ cap' = cap
   /\ QaFollowsHead
 
+PastCap == counts.round > cap + counts.extra
+
+\* #2125. A TLC bound: past the cap, a rebase re-reviews the stopped round.
 RebaseRound ==
-  IF flags.rebase = "capped" /\ counts.round > 0 THEN counts.round - 1 ELSE counts.round
+  IF (flags.rebase = "capped" \/ PastCap) /\ counts.round > 0
+  THEN counts.round - 1 ELSE counts.round
 
 T2CiRed ==
   /\ "T2" \notin Omit
@@ -404,7 +408,8 @@ T3Revise ==
         /\ counts' = [counts EXCEPT !.round = cap + counts.extra, !.deaths = 0]
   /\ QaFollowsHead
 
-\* #2125. A REVISE that blocks again on an earlier round's finding.
+\* #2125. A REVISE that blocks again on an earlier round's finding. Past the
+\* cap, the round saturates for TLC, as extra does.
 T3Repeat ==
   /\ "T3" \notin Omit
   /\ state \in {"review", "awaiting-ok"}
@@ -413,7 +418,7 @@ T3Repeat ==
   /\ external' = external /\ cap' = cap /\ configOk' = configOk
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
   /\ counts' = [counts EXCEPT !.deaths = 0,
-       !.round = IF @ + 1 >= cap + counts.extra THEN cap + counts.extra ELSE @ + 1]
+       !.round = IF PastCap THEN @ ELSE @ + 1]
   /\ QaFollowsHead
 
 T3Unsat ==
@@ -1082,7 +1087,7 @@ MappedBeforeBuilding ==
 
 CountersBounded ==
   /\ cap = 0 => counts.round = 0 /\ counts.extra = 0
-  /\ cap \in {1, 3} => counts.round <= cap + counts.extra
+  /\ cap \in {1, 3} => counts.round <= cap + counts.extra + 1
   /\ counts.gate = 3 => Prior = "stuck"
   /\ counts.declines = 3 => Prior = "stuck"
   /\ counts.planGaps = 2 => Prior = "stuck"
@@ -1200,6 +1205,10 @@ HandedOffDecided ==
 HandoffCountsApprovedRound ==
   [][MaxOkAfterHandoff \/ ReenterAfterHandoff \/ ReopenAfterHandoff
        => counts'.round = counts.round + 1]_vars
+
+RepeatCountsStoppedRound ==
+  [][/\ (T3Repeat /\ counts.extra = 0) => counts'.round = counts.round + 1
+     /\ (ApproverOverrule /\ paused = "repeat") => counts'.round = counts.round - 1]_vars
 
 RebaseDecided ==
   /\ state \in RebaseFrom => ENABLED RebaseQueued
