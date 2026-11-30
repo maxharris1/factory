@@ -131,6 +131,7 @@ One row per wake the dispatcher sends Grok Bot: each `action` in `lib.dispatch.c
 | `account-signin` | A device dropped an account's sign-in (`detail.reading`). `ticket_id` is `<account>@<device>`, not a ticket. | Tell Max once for wakes that arrive together. Ask him to sign in from Settings. Never run a login or copy one from another device. |
 | `usage-record` | A Cursor account's newest usage record is over 24 hours old (`detail.observed_at`). `ticket_id` is `usage-record:<account>`, not a ticket. | Tell Max once. Give him the `orch usage record` command from `detail.detail`. Never read Cursor login, token or config files. |
 | `device-unreachable` | The poller's SSH probe of a device has failed past the health threshold (`detail.reason`). `ticket_id` is `ssh@<device>`, not a ticket. | Tell Max once per wake. Ask him to fix SSH to the device. Never run ssh, read or copy keys, or change Tailscale. |
+| `disk-usage-high` | `/` on the orch host holds more than the alert line (300 GiB, `ORCH_DISK_ALERT_GIB`). `ticket_id` is `disk@<host>`, not a ticket. At most one wake a day. | Tell Max once per wake with `detail.detail`. Never delete files, prune Docker or clean worktrees yourself. |
 | `done` | The ticket finished. `detail.outcome` and `follow_up_owner` name what is left; `detail.followup_issue` names the parked follow-up issue. | Run Follow-up triage on `followup_issue`. Act by hand on a `detail.note`, such as an unmoved Linear issue. |
 
 ## Stalled ticket

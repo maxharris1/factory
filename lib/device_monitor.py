@@ -89,6 +89,10 @@ Reachability. After the sign-in check, `check_reachability` queues one
 `device-unreachable` Grok wake per down stretch for each device probe
 down past the health threshold (lib/device_wake.py).
 
+Disk. Then, at most once an hour, `check_disk` measures / on the orch host
+and raises or clears its `disk-usage-high` flag, queueing at most one Grok
+wake a day while it stays over the alert line (lib/disk_wake.py).
+
 Memory. After reconcile and before `check_sign_ins`, `check_memory` reads
 /proc/meminfo and /proc/pressure/memory on each enabled device not
 draining (#1226): on the orch host directly, on any other device in one SSH
@@ -153,6 +157,7 @@ SignIns = Callable[[MachinesConfig, float, bool], object]
 Reading = tuple[str | None, str | None]
 MemoryRead = Callable[[Device, bool], Reading]
 
+DISK_CHECK_SECONDS = 60 * 60
 _MEMORY_FILES = ("meminfo", "pressure/memory")
 _MEMORY_MARK = "#orch-memory"
 
@@ -264,6 +269,7 @@ class DeviceMonitor:
         sign_ins: SignIns | None = None,
         memory: MemoryRead | None = None,
         device_wake: Callable[[MachinesConfig, float], object] | None = None,
+        disk_wake: Callable[[MachinesConfig, float], object] | None = None,
         cgroup_root: Path = CGROUP_ROOT,
     ):
         self.pool = pool
@@ -276,6 +282,8 @@ class DeviceMonitor:
         self.sign_ins = sign_ins
         self.memory = memory
         self.device_wake = device_wake
+        self.disk_wake = disk_wake
+        self._disk_checked: float | None = None
         self.cgroup_root = cgroup_root
         self._memory_held: set[str] = set()
         self._memory_notes: dict[str, str] = {}
@@ -316,6 +324,14 @@ class DeviceMonitor:
     def check_reachability(self, now: float) -> None:
         if self.device_wake is not None:
             self.device_wake(self.config, now)
+
+    def check_disk(self, now: float) -> bool:
+        if self.disk_wake is None or (self._disk_checked is not None
+                                      and now - self._disk_checked < DISK_CHECK_SECONDS):
+            return False
+        self._disk_checked = now
+        self.disk_wake(self.config, now)
+        return True
 
     def check_memory(self, log: Log) -> tuple[tuple[str, str], ...]:
         """Hold each over-limit device `memory-wait`, clear the rest; the held, in order."""

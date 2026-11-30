@@ -130,6 +130,18 @@ def _no_real_ssh(tmp_path_factory: pytest.TempPathFactory):
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _no_disk_alert():
+    """`orch poll` measures the test host's real / (lib/disk_wake.py)."""
+    previous = os.environ.get("ORCH_DISK_ALERT_GIB")
+    os.environ["ORCH_DISK_ALERT_GIB"] = "1e9"
+    yield
+    if previous is None:
+        del os.environ["ORCH_DISK_ALERT_GIB"]
+    else:
+        os.environ["ORCH_DISK_ALERT_GIB"] = previous
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _signed_in_harnesses(_no_real_ssh: Path, tmp_path_factory: pytest.TempPathFactory):
     guard = tmp_path_factory.mktemp("signed-in-harnesses")
     replies = {
