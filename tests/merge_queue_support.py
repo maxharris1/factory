@@ -45,7 +45,7 @@ class PR:
     number: str
     head: str
     comments: list[Comment] = field(default_factory=list)
-    ci: dict[str, str] = field(default_factory=dict)
+    ci: dict[str, str | CIResult] = field(default_factory=dict)
     mergeable: bool | None = True
     mergeable_state: str | None = "clean"
     merged: bool = False
@@ -181,7 +181,10 @@ class Board:
             factory=self.factory,
             comments=tuple(pr.comments),
             current_head=pr.head,
-            ci={head: CIResult(status) for head, status in pr.ci.items()},
+            ci={
+                head: status if isinstance(status, CIResult) else CIResult(status)
+                for head, status in pr.ci.items()
+            },
             risk="high",
             pr_number=pr.number,
             ticket_url=f"https://github.com/{pr.repo}/pull/{pr.number}",
