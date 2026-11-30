@@ -404,9 +404,9 @@ The board is written after `merge-queue`, `verify-handoffs` and
 `reconcile-jobs`, from each ticket's last read that cycle, so a head, merge
 or close those phases read clears the old head's failures in the same cycle.
 
-**State backup (issue #108, #66).** At most every
-`$ORCH_DB_BACKUP_EVERY` seconds (default 21600; 0 means every cycle) `orch
-poll` backs `orch.db` up with SQLite's online backup API to `$ORCH_DB_BACKUP`, default
+**State backup (issue #108, #66).** At most every `$ORCH_DB_BACKUP_EVERY`
+seconds (default 21600; 0 means every cycle) `orch poll` backs `orch.db` up
+with SQLite's online backup API to `$ORCH_DB_BACKUP`, default
 `~/.local/share/factory/backup/orch.db` (beside the venv, outside the state
 directory a reboot lost), written to a temp file, fsynced and renamed into
 place. A backup path in the database's own directory is refused. A failed
@@ -431,7 +431,8 @@ has it soon after midnight Monday, and a poller down over Monday takes it
 on its first later cycle that week. Snapshots dated more than four weeks
 before the current Monday are deleted, and the newest is always kept. An
 operator-compressed `.db.gz` copy counts as a snapshot (weekly or labelled)
-and is pruned the same way. A failed snapshot is one `poll_errors` row (`weekly-snapshot:<ErrorClass>`).
+and is pruned the same way. A failed snapshot is one `poll_errors` row
+(`weekly-snapshot:<ErrorClass>`).
 These are the `--baseline` inputs for `orch eval-report --db`.
 
 **Linear webhook (optional, issue #55).** `linear_webhook` turns on
