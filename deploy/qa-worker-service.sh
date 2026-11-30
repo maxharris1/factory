@@ -138,11 +138,12 @@ run_while_wanted() {
     (
         nap=""
         trap 'kill -TERM ${nap} 2>/dev/null; exit 0' TERM
-        while kill -0 "$pid" 2>/dev/null && should_run; do
+        while kill -0 "$$" 2>/dev/null && kill -0 "$pid" 2>/dev/null && should_run; do
             sleep "$POLL_SEC" &
             nap=$!
             wait "$nap" || true
         done
+        kill -0 "$$" 2>/dev/null || exit 0
         kill -TERM "$pid" 2>/dev/null || true
     ) &
     pause=$!

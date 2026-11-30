@@ -401,6 +401,7 @@ def test_stop_kills_the_worker_a_killed_supervisor_left_behind(home: Path) -> No
     assert _service(home, "ensure").returncode == 0
     _wait_for(lambda: len(_starts(home)) >= 3)
     assert "another qa worker holds this database" in (_state(home) / "qa-worker.log").read_text()
+    time.sleep(1)
     assert alive(orphan)
 
     stopped = _service(home, "stop")
