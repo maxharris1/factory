@@ -293,9 +293,8 @@ def _no_real_db_backup(tmp_path_factory: pytest.TempPathFactory):
 
 @pytest.fixture(autouse=True)
 def _0_reap_spawned_groups(request: pytest.FixtureRequest):
-    """Kill the group of every orch-keeper or qa-worker `_supervise` loop this
-    test's processes started, after the test's own fixtures and before the
-    leak check. Torn down ahead of `_0_no_leaked_processes`, which sorts first."""
+    """Sorts after `_0_no_leaked_processes`, so pytest tears it down first and
+    the leak check runs after the loops are reaped."""
     from tests import child_reaper
 
     root = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None

@@ -75,18 +75,14 @@ def environ(pid: int) -> list[bytes] | None:
 
 
 def names(command: str, path: Path) -> bool:
-    """True when command names path or a path under it as a whole argument or prefix of one."""
+    """True when command names path, or a path under it, as an argument or the value after an `=`."""
     return any(re.search(rf"(?:^|[\s=]){re.escape(str(form))}(?:/|\s|$)", command)
                for form in {path, Path(os.path.realpath(path))})
 
 
 def loops(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
-    """The orch-keeper and qa-worker `_supervise` loops one of tags owns.
-
-    A loop is owned when its environment carries one of tags. Where the
-    environment cannot be read, a `_supervise` loop is owned when its state
-    path lies under root; a keeper names no path, so it is never owned then.
-    """
+    """The orch-keeper and qa-worker `_supervise` loops whose environment carries one of tags,
+    or, where it cannot be read, `_supervise` loops whose state lies under root."""
     marks = {f"{TAG}={tag}".encode() for tag in tags if tag}
     found = []
     for pid, command in _commands():
@@ -105,10 +101,7 @@ def loops(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
 
 
 def kill(groups: Iterable[int], pids: Iterable[int] = ()) -> None:
-    """SIGKILL every member of groups and each of pids, then wait until all are gone.
-
-    pytest's own group is never signalled as a whole.
-    """
+    """SIGKILL each of pids and every member of groups except pytest's own, then wait up to 5 s for them to go."""
     own = os.getpgrp()
     groups = set(groups) - {own}
     pids = set(pids)
@@ -128,7 +121,7 @@ def kill(groups: Iterable[int], pids: Iterable[int] = ()) -> None:
 
 
 def reap(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
-    """Kill the whole group of every loop tags own; in pytest's own group, only the loop."""
+    """The loops tags own, each killed with its whole group, or alone where it shares pytest's group."""
     found = loops(tags, root)
     own = os.getpgrp()
     kill({proc.pgid for proc in found}, {proc.pid for proc in found if proc.pgid == own})
@@ -136,7 +129,7 @@ def reap(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
 
 
 def sweep(tags: Iterable[str], root: Path, grace: float) -> list[Proc]:
-    """Give the loops tags own grace seconds to end by themselves, then reap the rest."""
+    """The loops tags own that were still running after grace seconds, now reaped."""
     tags = set(tags)
     deadline = time.monotonic() + grace
     while loops(tags, root) and time.monotonic() < deadline:

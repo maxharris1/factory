@@ -155,7 +155,8 @@ def test_reap_in_pytests_own_group_kills_only_the_loop(tmp_path: Path) -> None:
 
 
 def test_reap_spares_a_sibling_basetemps_loops_and_a_process_that_only_names_orch_keeper(tmp_path: Path) -> None:
-    """#2340 f-1: pytest-10 shares pytest-1's prefix, and its loops carry another session's tag."""
+    """#2340 f-1: pytest-10 shares pytest-1's prefix, loops with another session's tag are not ours,
+    and a process that only names orch-keeper is not a keeper."""
     (mine := tmp_path / "pytest-1").mkdir()
     (other := tmp_path / "pytest-10").mkdir()
     foreign = {**os.environ, TAG: uuid.uuid4().hex}
