@@ -835,7 +835,7 @@ def assert_whole_plain_checkout(m: Mirrored, job_id: str, head: str) -> None:
     assert m.alternates(job_id) is None
     assert git("rev-parse", "HEAD", cwd=m.job(job_id)) == head
     git("fsck", "--full", cwd=m.job(job_id))
-    git("rev-list", "--objects", "--verify-objects", "--all", cwd=m.job(job_id))
+    git("rev-list", "--objects", "--verify-objects", "--all", "--reflog", "--indexed-objects", cwd=m.job(job_id))
 
 
 @pytest.mark.parametrize("how", ["missing", "garbage", "wrong hash"])
@@ -948,6 +948,45 @@ def test_a_rerun_refetches_its_head_when_only_a_pull_ref_still_holds_it(tmp_path
 
     assert_whole_plain_checkout(m, "job1", feature)
     assert (m.job("job1") / "feature-file").read_text(encoding="utf-8") == "feature\n"
+
+
+def _visited_feature_then_mirror_lost_it(m: Mirrored, visit: tuple[str, ...]) -> tuple[str, str]:
+    main = git("rev-parse", "main", cwd=m.origin)
+    git("checkout", "-q", "-b", "feature", cwd=m.origin)
+    feature = m.commit("feature-file", "feature\n")
+    git("update-ref", "refs/pull/1/head", feature, cwd=m.origin)
+    git("checkout", "-q", "main", cwd=m.origin)
+    assert m.checkout("job1", head=main) == f"orch-checkout: ok {main} new mirror"
+    git(*visit, cwd=m.job("job1"))
+    git("checkout", "-q", "--detach", main, cwd=m.job("job1"))
+    git("branch", "-D", "feature", cwd=m.origin)
+    m.checkout("job2")
+    m.damage("origin/main:README", "garbage")
+    return main, feature
+
+
+def test_a_rerun_refetches_what_its_reflog_still_needs_before_it_stops_borrowing(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    main, feature = _visited_feature_then_mirror_lost_it(m, ("checkout", "-q", "--detach", "origin/feature"))
+
+    assert m.checkout("job1", head=main) == f"orch-checkout: ok {main} reused"
+
+    assert_whole_plain_checkout(m, "job1", main)
+    git("checkout", "-q", "-", cwd=m.job("job1"))
+    assert git("rev-parse", "HEAD", cwd=m.job("job1")) == feature
+
+
+def test_a_rerun_refetches_its_local_branches_before_it_stops_borrowing(tmp_path: Path) -> None:
+    m = Mirrored(tmp_path)
+    main, feature = _visited_feature_then_mirror_lost_it(
+        m, ("checkout", "-q", "-b", "saved-feature", "origin/feature"),
+    )
+
+    assert m.checkout("job1", head=main) == f"orch-checkout: ok {main} reused"
+
+    assert_whole_plain_checkout(m, "job1", main)
+    assert git("rev-parse", "saved-feature", cwd=m.job("job1")) == feature
+    assert git("show", "saved-feature:feature-file", cwd=m.job("job1")) == "feature"
 
 
 def test_a_partial_git_left_borrowing_an_unreadable_mirror_stops_borrowing(tmp_path: Path) -> None:
