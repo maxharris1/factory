@@ -593,6 +593,13 @@ def test_darwin_hostile_workdir_and_environment_values_reach_the_command_verbati
     assert not any(tmp_path.rglob("pwn*"))
 
 
+def test_darwin_start_keeps_spotlight_out_of_the_work_root(tmp_path: Path, mac_ssh) -> None:
+    t = target(tmp_path)
+    proc = start(t, ["true"])
+    assert proc.wait(timeout=30) == 0, proc.stderr.read()
+    assert (Path(t.workdir_root) / ".metadata_never_index").is_file()
+
+
 # --- orch job run and the poller on a Mac -----------------------------------
 
 
