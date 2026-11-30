@@ -52,7 +52,12 @@ if ($DryRun) {
 $idle = $false; $compacted = $false; $err = ''; $svc = ''
 # (c) wait for idle, shutdown + compact; always bring things back up
 try {
-  try { Disable-ScheduledTask -TaskName $task -EA Stop | Out-Null; L "keepalive task: $((Get-ScheduledTask -TaskName $task).State)" } catch { L "keepalive disable failed: $_" }
+  try {
+    Disable-ScheduledTask -TaskName $task -EA Stop | Out-Null
+    $state = (Get-ScheduledTask -TaskName $task -EA Stop).State
+    L "keepalive task: $state"
+    if ("$state" -ne 'Disabled') { throw "task state is $state" }
+  } catch { throw "keepalive disable failed: $_" }
   $deadline = (Get-Date).Date.AddHours(7)
   if ((Get-Date) -ge $deadline) { L 'started after 7:00 AM (late run); cleanup only' }
   while ((Get-Date) -lt $deadline) {
@@ -92,18 +97,22 @@ try {
   }
 } catch { $err = "error: $_"; L $err }
 finally {
-  try { Enable-ScheduledTask -TaskName $task -EA Stop | Out-Null; L "keepalive task: $((Get-ScheduledTask -TaskName $task).State)" } catch { L "keepalive enable failed: $_" }
-  if (Test-Path "$lnk.disabled") { Rename-Item "$lnk.disabled" (Split-Path $lnk -Leaf); L 'startup lnk restored' }
-  if ($idle) {
-    $o = Plain (& wsl.exe -d $distro -u factory --exec /bin/true 2>&1); L "WSL start exit $LASTEXITCODE $o"
-    Start-Sleep 20
-    if (Test-Path $dk) {
-      $o = Plain (& $dk desktop start --detach 2>&1); L "docker desktop start exit $LASTEXITCODE $o"
-      if ($LASTEXITCODE -ne 0 -and (Test-Path $dkApp)) { Start-Process $dkApp; L 'launched Docker Desktop.exe' }
+  try {
+    if ($idle) {
+      $o = Plain (& wsl.exe -d $distro -u factory --exec /bin/true 2>&1); L "WSL start exit $LASTEXITCODE $o"
+      Start-Sleep 20
+      if (Test-Path $dk) {
+        $o = Plain (& $dk desktop start --detach 2>&1); L "docker desktop start exit $LASTEXITCODE $o"
+        if ($LASTEXITCODE -ne 0 -and (Test-Path $dkApp)) { Start-Process $dkApp; L 'launched Docker Desktop.exe' }
+      }
+      W 'factory' 'pidns' | Out-Null
+      W 'factory' 'start-services' | Out-Null
+      $svc = if ($wrc -eq 0) { 'services up' } else { 'SERVICES NOT ALL UP' }
     }
-    W 'factory' 'pidns' | Out-Null
-    W 'factory' 'start-services' | Out-Null
-    $svc = if ($wrc -eq 0) { 'services up' } else { 'SERVICES NOT ALL UP' }
+  } catch { $svc = "SERVICES NOT ALL UP (restart error: $_)"; L $svc }
+  finally {
+    if (Test-Path "$lnk.disabled") { Rename-Item "$lnk.disabled" (Split-Path $lnk -Leaf); L 'startup lnk restored' }
+    try { Enable-ScheduledTask -TaskName $task -EA Stop | Out-Null; L "keepalive task: $((Get-ScheduledTask -TaskName $task).State)" } catch { L "keepalive enable failed: $_" }
   }
 }
 if (-not $idle) {

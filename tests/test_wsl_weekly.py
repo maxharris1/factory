@@ -41,13 +41,19 @@ HARNESS = r"""
 $cfg = $env:WEEKLY_CFG | ConvertFrom-Json
 $global:Now = [datetime]'2026-11-29T04:00:00'
 $global:Drains = [Collections.Queue]::new([object[]]@($cfg.drain))
+$global:TaskState = 'Ready'
 function Ev($e) { Add-Content -Path $env:WEEKLY_EVENTS -Value $e }
 function Get-Date { param([string]$Format) if ($Format) { $global:Now.ToString($Format) } else { $global:Now } }
 function Start-Sleep { param([int]$Seconds) $global:Now = $global:Now.AddSeconds($Seconds) }
 function Get-TimeZone { [pscustomobject]@{ Id = 'test' } }
-function Disable-ScheduledTask { [CmdletBinding()] param([string]$TaskName) Ev "disable $TaskName" }
-function Enable-ScheduledTask { [CmdletBinding()] param([string]$TaskName) Ev "enable $TaskName" }
-function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) [pscustomobject]@{ State = 'stub' } }
+function Disable-ScheduledTask {
+  [CmdletBinding()] param([string]$TaskName)
+  Ev "disable $TaskName"
+  if ($cfg.disable -eq 'throw') { throw 'Access denied' }
+  if ($cfg.disable -ne 'noop') { $global:TaskState = 'Disabled' }
+}
+function Enable-ScheduledTask { [CmdletBinding()] param([string]$TaskName) Ev "enable $TaskName"; $global:TaskState = 'Ready' }
+function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) [pscustomobject]@{ State = $global:TaskState } }
 function diskpart {
   if ([IO.File]::ReadAllText($args[1]) -notmatch 'compact vdisk') { return }
   Ev 'compact'
@@ -56,11 +62,11 @@ function diskpart {
 }
 function wsl.exe {
   $global:LASTEXITCODE = 0
-  if ($args -contains '--shutdown') { Ev 'shutdown'; if ($cfg.throw_on_shutdown) { throw 'shutdown blew up' }; return }
   if ($args -contains '--running') { return '' }
-  if ([string]$args[-1] -notmatch ' -- (\S+)') { return }
-  $step = $Matches[1]
+  $step = if ($args -contains '--shutdown') { 'shutdown' } elseif ($args -contains '/bin/true') { 'wsl-start' }
+          elseif ([string]$args[-1] -match ' -- (\S+)') { $Matches[1] } else { return }
   Ev $step
+  if ($step -eq $cfg.throw_on) { throw "$step blew up" }
   $global:LASTEXITCODE = switch ($step) {
     'drain' { if ($global:Drains.Count) { $global:Drains.Dequeue() } else { $cfg.drain_rest } }
     'dbbackup' { $cfg.dbbackup }
@@ -79,8 +85,12 @@ WINDOW_SCENARIOS = {
     "busy-while-stopping": {"drain": [0, 10], "drain_rest": 10},
     "compact-failed": {"diskpart": 1},
     "services-restart-failed": {"start_services": 1},
-    "shutdown-threw": {"throw_on_shutdown": True},
+    "shutdown-threw": {"throw_on": "shutdown"},
+    "services-restart-threw": {"throw_on": "start-services"},
+    "pidns-threw": {"throw_on": "pidns"},
 }
+WINDOW_STEPS = ("drain", "dbbackup", "stop-services", "shutdown", "compact",
+                "wsl-start", "pidns", "start-services")
 
 
 def run_weekly(tmp_path, **scenario):
@@ -88,7 +98,7 @@ def run_weekly(tmp_path, **scenario):
     if pwsh is None:
         pytest.skip("pwsh is not installed")
     cfg = {"drain": [0, 0], "drain_rest": 0, "dbbackup": 0, "diskpart": 0,
-           "start_services": 0, "throw_on_shutdown": False, **scenario}
+           "start_services": 0, "throw_on": None, "disable": "ok", **scenario}
     base = tmp_path / "maint-weekly"
     base.mkdir()
     Path(f"{base}\\wsl-steps.sh").write_text("")
@@ -104,15 +114,22 @@ def run_weekly(tmp_path, **scenario):
                             env=env, capture_output=True, text=True, timeout=60)
     log = "".join(f.read_text() for f in (base / "logs").glob("*.log"))
     assert result.returncode == 0 and "=== done" in log, result.stdout + result.stderr + log
-    return events.read_text().splitlines()
+    return events.read_text().splitlines(), log
 
 
 @pytest.mark.parametrize("scenario", WINDOW_SCENARIOS.values(), ids=WINDOW_SCENARIOS.keys())
 def test_keepalive_is_off_for_the_whole_window_and_always_comes_back(tmp_path, scenario):
-    events = run_weekly(tmp_path, **scenario)
+    events, _ = run_weekly(tmp_path, **scenario)
     toggles = [e for e in events if e.endswith(KEEPALIVE)]
     assert toggles == [f"disable {KEEPALIVE}", f"enable {KEEPALIVE}"], events
-    window = [i for i, e in enumerate(events)
-              if e in ("drain", "dbbackup", "stop-services", "shutdown", "compact")]
+    window = [i for i, e in enumerate(events) if e in WINDOW_STEPS]
     assert events.index(toggles[0]) < window[0], events
     assert events.index(toggles[1]) > window[-1], events
+
+
+@pytest.mark.parametrize("disable", ["throw", "noop"])
+def test_maintenance_is_skipped_when_the_keepalive_stays_enabled(tmp_path, disable):
+    events, log = run_weekly(tmp_path, disable=disable)
+    assert not [e for e in events if e in WINDOW_STEPS], events
+    assert [e for e in events if e.endswith(KEEPALIVE)] == [f"disable {KEEPALIVE}", f"enable {KEEPALIVE}"], events
+    assert "keepalive disable failed" in log and "shrink skipped" in log, log
