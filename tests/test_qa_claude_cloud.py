@@ -3245,6 +3245,34 @@ def test_db_reader_follows_adopted_machines_settings_without_a_restart(tmp_path:
     assert _plan_order(reader, "newly-paused", "onboarded", "claude-default") == ["onboarded", "claude-default"]
 
 
+def test_db_reader_keeps_an_adopted_pause_after_the_account_leaves_machines_yml(tmp_path: Path) -> None:
+    queue, _ = _db_world(tmp_path)
+    path = tmp_path / "live" / "machines.yml"
+    path.parent.mkdir()
+    path.write_text(_LIVE_MACHINES.replace("signed_in_on: [pc]", "signed_in_on: [box]\n    paused: true"), encoding="utf-8")
+    initial, findings = load_machines_yml(path)
+    assert initial is not None, findings
+    now = queue.now()
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _, adopted = live_settings.adopted(connection, path)
+        connection.commit()
+        account_doctor.write(
+            connection, [account_doctor.SignIn("onboarded", "box", "ok", None, None, None, now, "")], adopted, None, now
+        )
+    reader = db_account_reader(queue, latest_machines(path, initial))
+    assert _plan_order(reader, "onboarded") == []
+
+    path.write_text(_LIVE_MACHINES.split("accounts:")[0], encoding="utf-8")
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live = live_settings.requested(connection, path)
+        connection.commit()
+    assert live.accounts["onboarded"].paused and live.adopted_accounts["onboarded"].paused
+
+    assert _plan_order(reader, "onboarded") == []
+
+
 OTHER_REPO = "acme/other"
 
 

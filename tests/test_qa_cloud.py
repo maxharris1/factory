@@ -1222,6 +1222,27 @@ def test_a_restarted_worker_keeps_the_runner_backoff(tmp_path: Path) -> None:
     assert len(fake.launched) == 1
 
 
+def test_a_runner_backoff_restarts_the_wait_while_the_base_fetch_fails(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    job = lab.enqueue(ids=2)
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick()
+    lab.worker = lab.new_worker()
+    fetches: list[float] = []
+
+    def unreachable(repo: str, branch: str, head: str) -> str:
+        fetches.append(lab.run.now[0])
+        raise OSError("base fetch outage")
+
+    lab.worker.base_commit = unreachable
+    while lab.run.now[0] < 1300:
+        lab.tick()
+    lab.run.dispatcher.reconcile_jobs()
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    assert fetches == []
+
+
 def _cancel_by_new_head(lab: Lab) -> None:
     lab.run.finish("codex", "v1")
     lab.run.post("v1", verdict(HEAD_A, "REVISE"))

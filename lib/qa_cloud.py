@@ -453,15 +453,16 @@ def placement_machines(connection: sqlite3.Connection, machines: MachinesConfig 
 def read_account_states(
     connection: sqlite3.Connection, machines: MachinesConfig | None, accounts: Sequence[str], now: float
 ) -> dict[str, AccountState]:
-    config = placement_machines(connection, machines)
+    live = live_settings.peek(connection)
+    config = live.placement_config(machines) if live is not None and machines is not None else machines
+    known = {} if live is None else live.accounts
     loads = device_pool.account_loads(connection, config, now)
     states: dict[str, AccountState] = {}
     for account in accounts:
         declared = None if config is None else config.account(account)
-        if config is None:
-            paused, signed_in = False, (account, orch_host(None)) not in loads.signed_out
-        elif declared is None:
-            paused, signed_in = False, (account, config.orch_host) not in loads.signed_out
+        if declared is None:
+            paused = account in known and known[account].paused
+            signed_in = (account, orch_host(config)) not in loads.signed_out
         else:
             paused = declared.paused
             signed_in = account in loads.signed_in_on(config, config.orch_host, declared.harness)
@@ -664,17 +665,18 @@ class QaWorker:
             if low[repo]:
                 self._restart_wait(job)
                 continue
-            try:
-                plan = self._plan(job)
-            except Exception as exc:
-                self.log(f"qa job {job.id}: no plan: {type(exc).__name__}: {exc}")
-                continue
             with self.queue.connect() as connection:
                 if connection.execute(
                     "SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?", (runner, now)
                 ).fetchone() is not None:
                     _restart_wait(connection, job.id, now)
                     continue
+            try:
+                plan = self._plan(job)
+            except Exception as exc:
+                self.log(f"qa job {job.id}: no plan: {type(exc).__name__}: {exc}")
+                continue
+            with self.queue.connect() as connection:
                 reason = self._yields(connection, job.id, runner, plan.qa, now)
                 if reason is not None:
                     _restart_wait(connection, job.id, now)
