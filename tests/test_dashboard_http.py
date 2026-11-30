@@ -1537,6 +1537,34 @@ def test_a_malformed_ask_is_400(ask_client: Client, fake_github, query: str, cod
     assert comment_reads(fake_github) == []
 
 
+def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -> None:
+    body = ("<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+            "**Restatement**\nAdd a read cap.\n\n**Questions**\n"
+            "- [product] Cap per session or per approver?\n"
+            "  - Per session\n  - Per approver\n  Default: Per session\n"
+            "- [observable] Does the log keep the query?\n"
+            "- Is 60 seconds long enough?\n")
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"]) == (200, body)
+    assert reply["parsed"] == {"kind": "questions", "questions": [
+        {"text": "Cap per session or per approver?", "options": ["Per session", "Per approver"],
+         "default": "Per session", "tag": "product"},
+        {"text": "Does the log keep the query?", "options": [], "default": None, "tag": "observable"},
+        {"text": "Is 60 seconds long enough?", "options": [], "default": None, "tag": None},
+    ]}
+
+
+def test_a_long_question_handoff_keeps_its_last_question(ask_client: Client, fake_github) -> None:
+    body = ("<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+            + "x" * 9000 + "\n\n- [product] Which colour?\n")
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["truncated"]) == (200, True)
+    assert reply["parsed"]["questions"] == [
+        {"text": "Which colour?", "options": [], "default": None, "tag": "product"}]
+
+
 @pytest.mark.parametrize("body", [
     "I looked at the logs and I am not sure the retry is safe here.\n\nWhat do you think?",
     "<!-- orch:v1 kind=verdict from=reviewer -->\n**Verdict:** APPROVE\n\nLooks good.",

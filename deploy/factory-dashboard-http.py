@@ -117,9 +117,11 @@ taken is removed after 120 seconds.
 GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 (session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
 in wait.comment_id, read with his token: id, author, created_at, url, text
-(the body cut to 8000 characters) and truncated. An unnamed id is 404 before
-GitHub is called. A comment is cached 60 seconds, and a session past 30
-GitHub reads in a minute gets 429 rate-limited with retry_after.
+(the body cut to 8000 characters), truncated and parsed. parsed holds the
+questions (text, options, default, tag) of the whole body when the comment is
+a kind=questions handoff, else {}. An unnamed id is 404 before GitHub is
+called. A comment is cached 60 seconds, and a session past 30 GitHub reads in
+a minute gets 429 rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -1707,6 +1709,68 @@ class Ask(NamedTuple):
     parsed: dict
 
 
+class AskedQuestion(NamedTuple):
+    text: str
+    options: tuple[str, ...]
+    default: str | None
+    tag: str | None
+
+
+ORCH_HEADER = re.compile(r"<!--\s*orch:v1\b\s*(.*?)\s*-->|`orch:v1\b\s*(.*?)\s*`")
+LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
+TAGGED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
+DEFAULT_LINE = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
+
+
+def is_question_handoff(first_line: str) -> bool:
+    header = ORCH_HEADER.fullmatch(first_line.strip())
+    return header is not None and "kind=questions" in (header.group(1) or header.group(2)).split()
+
+
+def asked_question(item: str, indent: int, following: list[str]) -> AskedQuestion:
+    tagged = TAGGED.fullmatch(item)
+    tag, text = tagged.groups() if tagged else (None, item)
+    options: list[str] = []
+    default = None
+    for line in following:
+        item_match = LIST_ITEM.match(line)
+        default_match = DEFAULT_LINE.match(line)
+        found = item_match or default_match
+        if found is None:
+            if line.strip():
+                break
+            continue
+        if len(found.group(1)) <= indent or (item_match and TAGGED.fullmatch(item_match.group(2))):
+            break
+        if item_match:
+            options.append(found.group(2))
+        else:
+            default = found.group(2)
+    return AskedQuestion(text, tuple(options), default, tag)
+
+
+def parse_questions(body: str) -> list[AskedQuestion] | None:
+    first, *lines = body.splitlines() or [""]
+    if not is_question_handoff(first):
+        return None
+    marker = next((i for i, line in enumerate(lines) if line.strip() == "**Questions**"), None)
+    if marker is not None:
+        lines = lines[marker + 1:]
+    items = [(i, match) for i, line in enumerate(lines) if (match := LIST_ITEM.match(line))]
+    if not items:
+        return []
+    top = min(len(match.group(1)) for _, match in items)
+    return [asked_question(match.group(2), top, lines[i + 1:])
+            for i, match in items if len(match.group(1)) == top]
+
+
+def parse_ask(body: str) -> dict:
+    questions = parse_questions(body)
+    if questions is not None:
+        return {"kind": "questions", "questions": [question._asdict() for question in questions]}
+    return {}
+
+
 def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
     tickets = status.get("tickets")
     return any(
@@ -1727,7 +1791,7 @@ def read_ask(comment_id: str, comment: dict) -> Ask:
             and isinstance(url, str) and isinstance(body, str)):
         raise ApiError(502, "github")
     return Ask(comment_id, author, created_at, url, body[:MAX_ASK_TEXT],
-               len(body) > MAX_ASK_TEXT, {})
+               len(body) > MAX_ASK_TEXT, parse_ask(body))
 
 
 class AskReads:
