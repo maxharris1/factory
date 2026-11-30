@@ -10,7 +10,6 @@ after the worker that started it is gone. The scripts run locally through
 from __future__ import annotations
 
 import os
-import resource
 import shlex
 import shutil
 import signal
@@ -1075,6 +1074,7 @@ def test_the_keeper_stays_through_stop_signals_until_it_is_alone_in_its_session(
 
 
 TICK = 2.0
+BURN = "import time\nwhile time.process_time() < 0.5: pass"
 MEMBERS = {
     "one member": ("sleep 6", 6.0),
     "member hands off to a child": (
@@ -1099,8 +1099,8 @@ def test_the_keeper_stays_while_a_member_lives_and_leaves_within_two_ticks(
     keeper_script = remote.KEEPER if sys.platform == "linux" else remote._DARWIN_KEEPER
     job_dir = tmp_path / "job"
     job_dir.mkdir()
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic()
+    stranger = subprocess.Popen([sys.executable, "-c", BURN])
     keeper = subprocess.Popen(
         ["sh", "-c", f'({member} </dev/null >/dev/null 2>&1 &); exec sh -c "$K" orch-keeper $$'],
         cwd=job_dir,
@@ -1116,14 +1116,18 @@ def test_the_keeper_stays_while_a_member_lives_and_leaves_within_two_ticks(
             os.kill(keeper.pid, signum)
         if delete_dir:
             shutil.rmtree(job_dir)
-        keeper.wait(timeout=last_member_ends + 3 * TICK)
+        deadline = started + last_member_ends + 3 * TICK
+        while not (waited := os.wait4(keeper.pid, os.WNOHANG))[0] and time.monotonic() < deadline:
+            time.sleep(0.05)
         elapsed = time.monotonic() - started
+        assert waited[0] == keeper.pid, "the keeper leaves within three ticks"
+        keeper.returncode = os.waitstatus_to_exitcode(waited[1])
     finally:
+        stranger.wait()
         if keeper.poll() is None:
             os.killpg(keeper.pid, signal.SIGKILL)
             keeper.wait()
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+    cpu = waited[2].ru_utime + waited[2].ru_stime
     print(f"keeper held {elapsed:.2f}s and used {cpu:.3f}s of CPU ({100 * cpu / elapsed:.2f}%)")
     assert elapsed >= last_member_ends, "the keeper stays while a member lives"
     assert elapsed <= last_member_ends + 2 * TICK + 1, "the keeper leaves within two ticks"
