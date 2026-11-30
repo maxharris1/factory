@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 from lib.device_pool import DevicePool
+from lib.dispatch.constants import UPDATE_READY_GRACE_SECONDS
+from lib.dispatch.types import CIChange, CIResult
 from lib.dispatcher import ShipError
 from lib.factory_md import HoldConfig
 from lib.queue import retire_requeued
@@ -327,6 +329,110 @@ def test_ready_entries_merge_past_a_held_head_even_when_files_overlap(tmp_path: 
     assert board.actions.merges == [(True, first.head), (True, second.head), (True, head.head)]
     assert board.state("1")["workflow_state"] == "merged"
     assert board.state("1")["queue_hold_head"] is None
+
+
+def test_dirty_entries_behind_a_held_head_update_one_at_a_time_and_merge_past(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, first, second = _queue_of(board, "1", "2", "3")
+    head.labels = ("factory:hold",)
+    first.conflict()
+    second.conflict()
+
+    # Poll 1: queues one update-from-main for #2 (not #3).
+    board.poll()
+    assert board.state("1")["workflow_state"] == "merge-queue"
+    assert board.state("2")["workflow_state"] == "updating"
+    assert board.state("3")["workflow_state"] == "merge-queue"
+    assert [job["ticket_id"] for job in board.jobs("update-from-main")] == ["2"]
+
+    # Poll 2 while #2 is still updating: still at most one update in flight.
+    board.poll()
+    assert [job["ticket_id"] for job in board.jobs("update-from-main")] == ["2"]
+
+    # #2 finishes update-from-main and merges past held #1; #3 does not queue on the merge poll.
+    board.finish("claude")
+    first.push(sha(20))
+    board.ready(first, sha(20))
+    board.poll()
+    assert board.actions.merges == [(True, sha(20))]
+    assert board.state("2")["workflow_state"] == "merged"
+    assert board.state("3")["workflow_state"] == "merge-queue"
+    assert [job["ticket_id"] for job in board.jobs("update-from-main")] == ["2"]
+
+    # Next poll queues update-from-main for #3.
+    board.poll()
+    assert board.state("3")["workflow_state"] == "updating"
+    assert [job["ticket_id"] for job in board.jobs("update-from-main")] == ["2", "3"]
+
+
+def test_base_workflow_stale_entry_behind_a_held_head_updates_and_merges_past(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, stale = _queue_of(board, "1", "2")
+    head.labels = ("factory:hold",)
+    stale.ci[stale.head] = CIResult(
+        "pending", stale=(CIChange("base-workflow", board.now[0]),)
+    )
+
+    board.poll()
+    assert board.state("2")["workflow_state"] == "updating"
+    [job] = board.jobs("update-from-main")
+    assert job["ticket_id"] == "2"
+    assert "changed a CI workflow" in job["detail"]
+
+    board.finish("claude")
+    stale.push(sha(21))
+    board.ready(stale, sha(21))
+    board.poll()
+    assert board.actions.merges == [(True, sha(21))]
+    assert board.state("2")["workflow_state"] == "merged"
+    assert board.state("1")["workflow_state"] == "merge-queue"
+
+
+def test_ready_entry_merges_ahead_of_dirty_entry_behind_a_held_head_before_updating(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, dirty, ready = _queue_of(board, "1", "2", "3")
+    head.labels = ("factory:hold",)
+    dirty.conflict()
+
+    # Poll 1 merges #3 without queueing an update on #2 on the same poll.
+    board.poll()
+    assert board.actions.merges == [(True, ready.head)]
+    assert board.state("3")["workflow_state"] == "merged"
+    assert board.jobs("update-from-main") == []
+
+    # Poll 2 queues the update on #2 against the post-merge base.
+    board.poll()
+    assert board.state("2")["workflow_state"] == "updating"
+    assert [job["ticket_id"] for job in board.jobs("update-from-main")] == ["2"]
+
+
+def test_unanswered_update_behind_a_held_head_still_settles_and_retries(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig(approver="grok-login"))
+    head, dirty = _queue_of(board, "1", "2")
+    head.labels = ("factory:hold",)
+    dirty.conflict()
+
+    board.poll()
+    assert board.state("2")["workflow_state"] == "updating"
+    job = board.claim("claude")
+    board.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+
+    board.now[0] += UPDATE_READY_GRACE_SECONDS + 1
+    board.poll()
+    row = board.state("2")
+    assert (row["workflow_state"], row["update_failures"]) == ("merge-queue", 1)
+
+    board.poll()
+    assert board.state("2")["workflow_state"] == "updating"
+    assert len(board.jobs("update-from-main")) == 2
 
 
 def test_hold_still_blocks_a_queued_ship_merge(tmp_path: Path) -> None:
