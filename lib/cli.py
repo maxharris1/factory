@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,9 +57,8 @@ from lib import (
     worktrees,
 )
 from lib.dashboard_cli import main as dashboard_main
-from lib.dashboard_push import LivePusher, PollPusher, poll_pusher_for, push_timer_tick
+from lib.dashboard_push import LivePusher, push_timer_tick
 from lib.dispatch.constants import HARNESS_WORK
-from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatch.helpers import _retry_of
 from lib.dispatch.poll import sleep_on_either_clock
 from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
@@ -222,7 +221,10 @@ from lib.commands.qa import (
     _qa_worker,
 )
 from lib.commands.poll import (
+    _AfterPoll,
+    _dashboard_pusher,
     _feeder,
+    _merge_kick,
     _migrate_usage,
     _moved_head_probe,
     _runtime,
@@ -1362,79 +1364,6 @@ def _poll(argv: list[str]) -> int:
     except KeyboardInterrupt:
         return 130
     return 0
-
-
-class _AfterPoll:
-    """The poll loop's after-cycle hook: the #66 backup, the dashboard push,
-    then the #219 self-deploy kick after a merge of the factory's own repo."""
-
-    def __init__(
-        self,
-        backup: Callable[[], None],
-        pusher: PollPusher | None,
-        kick: Callable[[], None] | None = None,
-    ) -> None:
-        self.backup = backup
-        self.pusher = pusher
-        self.kick = kick
-        self.cycle_clock: CycleClock | None = None
-
-    def __call__(self) -> None:
-        with self._step("backup"):
-            self.backup()
-        if self.pusher is not None:
-            with self._step("dashboard-push"):
-                self.pusher()
-        if self.kick is not None:
-            with self._step("self-deploy"):
-                self.kick()
-
-    def _step(self, name: str) -> AbstractContextManager[None]:
-        return nullcontext() if self.cycle_clock is None else self.cycle_clock.step(name)
-
-
-def _merge_kick(dispatcher: Dispatcher, orch_path: Path | None) -> Callable[[], None]:
-    from lib import heal, self_deploy
-
-    return self_deploy.MergeKick(
-        lambda: dispatcher.merged_this_poll,
-        repo=self_deploy.own_repo(ROOT),
-        on_error=lambda exc: dispatcher.record_poll_error(
-            "self-deploy", "-", f"kick:{type(exc).__name__}"
-        ),
-        secret_names=heal._webhook(orch_path).secret_names,
-    )
-
-
-def _dashboard_pusher(db_path: Path, orch_path: Path | None) -> tuple[PollPusher | None, float]:
-    """The poll loop's dashboard push hook (None when push is not set) and
-    its push interval in seconds.
-
-    `_runtime` has already validated the file strictly; this reads only its
-    dashboard section. Placeholders elsewhere do not matter here.
-    """
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
-    config, findings = load_orch_yml(config_path, allow_placeholders=True)
-    if config is None or any(item.severity == "error" for item in findings):
-        return None, 0.0
-    push = config.dashboard.push
-    # How often a push starts while all is well: the dashboard writer's interval.
-    every = (push.every_minutes or 0) * 60
-    interval = every if every and not push.live else config.poll_seconds
-
-    def log(line: str) -> None:
-        print(line, file=sys.stderr, flush=True)
-
-    pusher = poll_pusher_for(
-        push,
-        db=db_path,
-        orch=orch_path,
-        environ=os.environ,
-        log=log,
-        poll_seconds=config.poll_seconds,
-        record=lambda ok: health.push_result(db_path, ok, interval=interval, log=log),
-    )
-    return pusher, float(interval)
 
 
 def _init_db(argv: list[str]) -> int:
