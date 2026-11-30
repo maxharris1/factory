@@ -2501,6 +2501,7 @@ def _read_db(
             if len(driver_inbox) < DRIVER_INBOX_LIMIT:
                 driver_inbox.append({
                     **flag,
+                    "reason": _clean(row["reason"], 64),
                     "raised_at": epoch.cell(row["raised_at"]),
                     "wake": wakes.get((str(row["repo"]).lower(), str(row["ticket_id"]))),
                 })

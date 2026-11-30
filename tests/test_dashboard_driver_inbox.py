@@ -2,10 +2,13 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from lib.attention import DRIVER_WAKE_UNANSWERED, raise_flag
 from lib.dashboard import collect_snapshot, redact
+from lib.feeder import INTAKE_REFUSED, TARGET_BRANCH_MISSING
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake, finish_wake
-from lib.queue import Job, JobRequest, SQLiteJobQueue
+from lib.queue import SUBMITTED_INVALID, Job, JobRequest, SQLiteJobQueue
 from tests.test_orchestrator_pull import REPO, _make_db
 
 NOW = 1_800_000_000.0
@@ -76,6 +79,16 @@ def test_open_flags_are_rows_and_finished_tickets_are_not(tmp_path: Path) -> Non
     assert row["wake"] is None
 
 
+@pytest.mark.parametrize(
+    "reason", ["ready-after-cap", INTAKE_REFUSED, TARGET_BRANCH_MISSING, SUBMITTED_INVALID, DRIVER_WAKE_UNANSWERED]
+)
+def test_row_keeps_the_flags_own_reason(tmp_path: Path, reason: str) -> None:
+    db, _queue, _clock = _make_db(tmp_path)
+    _flag(db, "7", NOW - 50, reason=reason)
+
+    assert _rows(_snapshot(tmp_path, db))["7"]["reason"] == reason
+
+
 def test_claimed_wake_shows_who_picked_it_up(tmp_path: Path) -> None:
     db, queue, clock = _make_db(tmp_path)
     _flag(db, "7", NOW - 50)
@@ -140,7 +153,7 @@ def _strings(value: object):
 
 def test_secrets_are_redacted(tmp_path: Path) -> None:
     db, queue, _clock = _make_db(tmp_path)
-    _flag(db, "7", NOW - 50, detail=f"token {SECRET} leaked")
+    _flag(db, "7", NOW - 50, detail=f"token {SECRET} leaked", reason=f"odd {SECRET}")
     job = _wake(db, queue, "7", 1000.0)
     claimed = claim_next(db, claimer=f"driver {SECRET}", now=lambda: 1010.0)
     assert claimed is not None
