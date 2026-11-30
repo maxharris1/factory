@@ -3077,6 +3077,27 @@ def test_an_edit_to_a_tracked_file_in_a_build_tree_is_saved_and_its_artifacts_ar
     assert (fresh / "build" / "gen.py").read_text() == "uncommitted source edit\n"
 
 
+def test_a_new_build_tree_source_staged_then_edited_keeps_its_latest_contents(
+    tmp_path: Path
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    start = json.loads((root / "jobs" / "j.json").read_text())["start"]
+    (folder / "build").mkdir()
+    (folder / "build" / "gen.py").write_text("staged source\n")
+    git_out(folder, "add", "build/gen.py")
+    (folder / "build" / "gen.py").write_text("newer working source\n")
+    write_random(folder / "build" / "out" / "blob")
+
+    report = collect_stale(tmp_path, root)
+
+    assert_retired(root, report)
+    patch = root / "jobs-kept" / "j" / "worktree.patch"
+    assert b"build/out/blob" not in patch.read_bytes()
+    fresh = apply_to_a_fresh_worktree(tmp_path, root, start, patch)
+    assert (fresh / "build" / "gen.py").read_text() == "newer working source\n"
+
+
 def test_a_refused_save_puts_the_folder_back_with_every_file(tmp_path: Path) -> None:
     root = work_root(tmp_path)
     folder = stale_worktree(tmp_path, root)

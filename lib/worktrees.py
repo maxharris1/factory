@@ -476,9 +476,9 @@ def owns(root: Path, record: Path, folder: Path) -> bool:
 def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
     """Save a dead job's work before its worktree folder is deleted (#1297).
 
-    Uncommitted changes, and untracked files outside ARTIFACT_TREES, go to
-    `dest/worktree.patch` (the first free `.1`, `.2` name; one already
-    holding the same patch is kept),
+    Uncommitted changes to paths tracked by HEAD or the index, and untracked
+    files outside ARTIFACT_TREES, go to `dest/worktree.patch` (the first free
+    `.1`, `.2` name; one already holding the same patch is kept),
     applicable with `git apply` on HEAD. Staged content that differs from it
     goes to `dest/index.patch` the same way. Unpushed commits are pinned by
     `_pin_if_unpushed`. A nested git repository, conflict stages in the index,
@@ -497,6 +497,9 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="orch-patch-") as staging:
             index = {"GIT_INDEX_FILE": str(Path(staging) / "index")}
             _git(folder, "read-tree", "HEAD", env=index)
+            tracked = _git_bytes(folder, "ls-files", "-z")
+            _git_bytes(folder, "update-index", "--add", "--remove", "-z", "--stdin",
+                       env=index, stdin=tracked)
             _git(folder, "add", "-A", "--", ".", *_ARTIFACTS_EXCLUDED, env=index)
             _git(folder, "add", "-u", env=index)
             raw = _git(folder, "diff", "--cached", "--raw", "HEAD", env=index)
@@ -871,12 +874,13 @@ def _git(cwd: Path, *args: str, network: bool = False, env: dict[str, str] | Non
     return _run_git(cwd, args, network=network, env=env, text=True).stdout
 
 
-def _git_bytes(cwd: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
-    return _run_git(cwd, args, network=False, env=env, text=False).stdout
+def _git_bytes(cwd: Path, *args: str, env: dict[str, str] | None = None,
+               stdin: bytes | None = None) -> bytes:
+    return _run_git(cwd, args, network=False, env=env, text=False, stdin=stdin).stdout
 
 
 def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, str] | None,
-             text: bool) -> subprocess.CompletedProcess:
+             text: bool, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
     try:
         result = subprocess.run(
@@ -884,6 +888,7 @@ def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, 
             cwd=cwd,
             env=environment,
             text=text,
+            input=stdin,
             capture_output=True,
             check=False,
             timeout=NETWORK_TIMEOUT_SECONDS if network else LOCAL_TIMEOUT_SECONDS,
