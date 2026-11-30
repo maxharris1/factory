@@ -1759,6 +1759,16 @@ service's `*-service.log`. State is kept in `self-heal.state.json`, written
 atomically; a corrupt file is logged and started fresh. `orch heal
 --dry-run` logs what it would do and runs nothing.
 
+Each pass that is not a dry run also records why each component it owns on
+its device was or was not restarted: one row per component in the
+`self_heal` table of `orch.health.db`, with the decision (`restart`, `skip`,
+`defer`, `drain`, `settling` or `none`), a reason code such as `backoff`,
+`held-stopped` or `draining` (`HEAL_REASONS` in `lib/heal.py`), and the
+backoff's end, the last restart time or the restart's exit code. A pass
+replaces only the rows of the services its account owns. It never creates
+`orch.health.db`, and a failed write is one `decisions not recorded` log line
+that changes nothing else.
+
 `deploy/install.sh` runs `deploy/self-heal.sh install-autostart`. Where a
 systemd user session exists (`systemctl --user show-environment` works), it
 installs and enables
