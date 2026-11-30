@@ -128,9 +128,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -144,6 +144,8 @@ case $cfg in
   omit-hold-guard.cfg) {omit_hold_guard} ;;
   omit-tst.cfg) {omit_tst} ;;
   omit-stack-round.cfg) {omit_stack_round} ;;
+  omit-stall.cfg) {omit_stall} ;;
+  Convergence.cfg) {convergence} ;;
 esac
 exit 0
 """
@@ -151,7 +153,9 @@ exit 0
 QA_GUARD_BREAKS = "breaks ShipNeedsCoveredQa '1. ship = merge, QA covers the head: merged'"
 TRB_BREAKS = "breaks RebaseDecided '1. ready, CI green: review'"
 STACK_RULES = "NoShipIntoParent, StackHeldStartsNoJob, StackDecided, StackSpendsNoRound"
-STACK_FIXTURES = {
+PROBE_RULES = ("EarlierRevises", "RebaseReviewGetsNoRound")
+PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(PROBE_RULES)}\\n' > \"$out/report.md\""
+BREAK_FIXTURES = {
     "omit-stack-guard": ("NoShipIntoParent", "ship = merge, QA covers the head", "merged"),
     "omit-hold-guard": (
         "StackHeldStartsNoJob",
@@ -164,14 +168,20 @@ STACK_FIXTURES = {
         "parent merged, retarget rebase, one scoped review",
         "review",
     ),
+    "omit-stall": (
+        "StalledStops",
+        "REVISE at the cap, still converging, one more round",
+        "fixing",
+    ),
 }
 
 
-def stack_breaks(**override: str) -> dict[str, str]:
+def fixture_breaks(**override: str) -> dict[str, str]:
     cases = {
         name.replace("-", "_"): f"breaks {rule} '1. {label}: {end}'"
-        for name, (rule, label, end) in STACK_FIXTURES.items()
+        for name, (rule, label, end) in BREAK_FIXTURES.items()
     }
+    cases["convergence"] = PROBE_HOLDS
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -202,7 +212,7 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
             t1_steps=t1_steps,
             qa_guard=QA_GUARD_BREAKS,
             trb=TRB_BREAKS,
-            **stack_breaks(),
+            **fixture_breaks(),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -246,7 +256,7 @@ def test_check_sh_fails_when_the_qa_guard_fixture_does_not_break(
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=qa_guard,
             trb=TRB_BREAKS,
-            **stack_breaks(),
+            **fixture_breaks(),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -286,7 +296,7 @@ def test_check_sh_fails_when_the_trb_fixture_does_not_break(
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=QA_GUARD_BREAKS,
             trb=trb,
-            **stack_breaks(),
+            **fixture_breaks(),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -298,14 +308,14 @@ def test_check_sh_fails_when_the_trb_fixture_does_not_break(
     assert message in result.stderr
 
 
-@pytest.mark.parametrize("fixture", sorted(STACK_FIXTURES))
+@pytest.mark.parametrize("fixture", sorted(BREAK_FIXTURES))
 @pytest.mark.parametrize("how", ["holds", "ends-elsewhere"])
-def test_check_sh_fails_when_a_stack_fixture_does_not_break(
+def test_check_sh_fails_when_a_break_fixture_does_not_break(
     tmp_path: Path,
     fixture: str,
     how: str,
 ) -> None:
-    rule, label, end = STACK_FIXTURES[fixture]
+    rule, label, end = BREAK_FIXTURES[fixture]
     if how == "holds":
         case = f"printf '## Rules that hold\\n{rule}\\n' > \"$out/report.md\""
         message = f"{fixture} exited 0, expected 1"
@@ -321,7 +331,87 @@ def test_check_sh_fails_when_a_stack_fixture_does_not_break(
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=QA_GUARD_BREAKS,
             trb=TRB_BREAKS,
-            **stack_breaks(**{fixture.replace("-", "_"): case}),
+            **fixture_breaks(**{fixture.replace("-", "_"): case}),
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize("rule", ["ConvergenceDecided", "StalledStops", "ContinueNeverCaps"])
+@pytest.mark.parametrize(
+    ("report", "marker"),
+    [("phase 1", "T1KindGo"), ("T9-enabled", "T9Decided")],
+    ids=["phase-1", "t9-enabled"],
+)
+def test_check_sh_fails_when_a_report_leaves_out_a_convergence_rule(
+    tmp_path: Path,
+    rule: str,
+    report: str,
+    marker: str,
+) -> None:
+    _bin_dir, env = sandbox(tmp_path)
+    text = FAKE_STATECHART.format(
+        chart=ROOT / "model" / "chart.mmd",
+        t1_steps="1. brief and acceptance criteria posted: questions",
+        qa_guard=QA_GUARD_BREAKS,
+        trb=TRB_BREAKS,
+        **fixture_breaks(),
+    )
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        "\n".join(
+            line.replace(f"{rule}, ", "") if marker in line else line
+            for line in text.split("\n")
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert f"{report} report did not check {rule}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("probe", "message"),
+    [
+        *(
+            (
+                f"printf '## Rules that hold\\n{other}\\n' > \"$out/report.md\"",
+                f"convergence probe did not check {rule}",
+            )
+            for rule, other in zip(PROBE_RULES, reversed(PROBE_RULES))
+        ),
+        (
+            "breaks EarlierRevises '1. approver''s go names Overrule the finding, review at the same round: review'",
+            "convergence probe exited 1, expected 0",
+        ),
+    ],
+    ids=["no-earlier-revises", "no-rebase-review-rule", "breaks"],
+)
+def test_check_sh_fails_when_the_convergence_probe_does_not_hold(
+    tmp_path: Path,
+    probe: str,
+    message: str,
+) -> None:
+    _bin_dir, env = sandbox(tmp_path)
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        FAKE_STATECHART.format(
+            chart=ROOT / "model" / "chart.mmd",
+            t1_steps="1. brief and acceptance criteria posted: questions",
+            qa_guard=QA_GUARD_BREAKS,
+            trb=TRB_BREAKS,
+            **fixture_breaks(convergence=probe),
         ),
     )
     env["STATECHART"] = str(fake)

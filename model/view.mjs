@@ -58,6 +58,8 @@ export const step = (action, from, to) => {
   if (action === "T6JobStuck") return "job dies twice (T6)";
   if (action === "T3Revise" && to.state === "fixing") return "REVISE, under the round cap";
   if (action === "T3Revise") return "REVISE at the cap";
+  if (action === "T3Continue") return "REVISE at the cap, still converging, one more round";
+  if (action === "T3Stalled") return "REVISE with a second flat round, stalled";
   if (action === "T3Repeat") return "REVISE repeats a blocking finding, the fix waits for Max";
   if (action === "T3Unsat") return "REVISE with unsat=, the criterion goes to Max";
   if (action === "T7Blocked") return "BLOCKED";
