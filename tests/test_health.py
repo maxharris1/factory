@@ -1405,6 +1405,28 @@ def test_the_page_ages_component_states_with_an_unchanged_snapshot(tmp_path: Pat
         assert attention_count(later_out) == "1"
 
 
+def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path) -> None:
+    """#2313: with push off, the leftover dashboard and dashboard-push rows are
+    retired, so an old snapshot of them asks for no attention on the page."""
+    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    db, _ = make_db(tmp_path, PAGE_NOW)
+    store(db, PAGE_NOW).beat("poller", "box", pid=101, version="unknown")
+    store(db, PAGE_NOW).beat("waiter", "box", bot="codex-bot", pid=102, version="unknown")
+    store(db, PAGE_NOW - 100).beat("dashboard", "box", pid=103, version="unknown", interval=30)
+    store(db, PAGE_NOW - 100).beat("dashboard-push", "box", pid=103, version="unknown", interval=30)
+    data = snapshot(tmp_path, db, PAGE_NOW, machines=ONLY_CODEX, config=orch(push=False))
+    retired = {c["component"]: (c["state"], c["configured"]) for c in data["health"]["components"]
+               if c["component"].startswith("dashboard")}
+    assert retired == {"dashboard": ("stale", False), "dashboard-push": ("stale", False)}
+    assert data["attention"]["items"] == []
+    page = _run_page(tmp_path, data, "health", BAR + ["hud", "broken", "components"])
+    assert "2 configured · 2 up · " in page["text"]["components"]
+    assert attention_count(page) == "0"
+
+
 def test_the_activity_page_lists_an_old_snapshot_once(tmp_path: Path) -> None:
     from tests.test_dashboard_layout import BAR, NODE, _run_page
 
@@ -2078,6 +2100,42 @@ def test_a_restarted_pollers_failure_outranks_the_old_pollers_success(tmp_path: 
     (item,) = pushes(health.load_report(db, NOW))
     assert (item.state, item.reason) == ("stale", "push failing, last pushed 20s ago")
 
+
+LEFTOVER_DASHBOARD = row(component="dashboard", bot="", interval_seconds=30.0, last_seen=NOW - 900)
+
+
+@pytest.mark.parametrize("push, state, reason", [
+    (push_row(last_seen=NOW - 40, checked_at=NOW - 5), "stale", "push failing, last pushed 40s ago"),
+    (push_row(last_seen=NOW - 300, checked_at=NOW - 5), "down", "push failing, last pushed 5m ago"),
+])
+def test_push_rows_are_not_configured_when_push_is_off(
+    push: health.Heartbeat, state: str, reason: str,
+) -> None:
+    """#2313: a box that stopped pushing keeps its old rows; none of them is broken."""
+    report = health.build_report((POLLER_UP, LEFTOVER_DASHBOARD, push), NOW,
+                                 expected=health.expected_components(None, orch(push=False)))
+    listed = {c.component: (c.state, c.reason, c.configured) for c in report.components}
+    assert listed["dashboard-push"] == (state, reason, False)
+    assert listed["dashboard"][2] is False
+    data = health.report_json(report, NOW)
+    assert (data["down"], data["stale"], data["attention"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("push, state, reason, counts", [
+    (push_row(last_seen=NOW - 40, checked_at=NOW - 5), "stale", "push failing, last pushed 40s ago",
+     (1, 1, 0)),
+    (push_row(last_seen=NOW - 300, checked_at=NOW - 5), "down", "push failing, last pushed 5m ago",
+     (2, 0, 0)),
+])
+def test_a_failing_ssh_push_is_reported_as_before(
+    push: health.Heartbeat, state: str, reason: str, counts: tuple[int, int, int],
+) -> None:
+    report = health.build_report((POLLER_UP, LEFTOVER_DASHBOARD, push), NOW,
+                                 expected=health.expected_components(None, orch(push=True)))
+    (item,) = pushes(report)
+    assert (item.state, item.reason, item.configured) == (state, reason, True)
+    data = health.report_json(report, NOW)
+    assert (data["down"], data["stale"], data["attention"]) == counts
 
 
 HEAD_SHA = "1a2b3c4d5e6f" + "0" * 28
