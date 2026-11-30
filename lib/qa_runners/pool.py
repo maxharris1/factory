@@ -99,11 +99,12 @@ def parse_environment_map(raw: str) -> EnvironmentMap:
     return MappingProxyType(parsed)
 
 
-def pooled_accounts(environments: EnvironmentMap) -> frozenset[str] | None:
-    pools = [value for value in environments.values() if isinstance(value, tuple)]
-    if not pools:
-        return None
-    return frozenset(target.account for pool in pools for target in pool)
+def pools(environments: EnvironmentMap) -> dict[str, frozenset[str]]:
+    return {
+        name: frozenset(target.account for target in value)
+        for name, value in environments.items()
+        if isinstance(value, tuple)
+    }
 
 
 class AccountPool(Generic[T]):

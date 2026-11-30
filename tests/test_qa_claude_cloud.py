@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -20,13 +21,18 @@ from unittest import mock
 
 import pytest
 
-from lib import cli, qa_runners, qa_smoke
+from lib import account_doctor, cli, lane_limit, live_settings, qa_runners, qa_smoke, usage_readings
 from lib.commands import qa as qa_command
+from lib.device_pool import UNREAD_HEADROOM
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
-from lib.machines_yml import Device, MachinesConfig, load_machines_yml
+from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import OrchConfig, load_orch_yml
+from lib.qa_cloud import (
+    db_account_reader, latest_machines, read_account_states, recipient_serving, serving_accounts_for,
+)
 from lib.qa_runners import (
+    AccountPool,
     AccountState,
     AccountStateReader,
     AccountTarget,
@@ -62,7 +68,9 @@ from lib.qa_runners.claude_cloud import (
     remote_target_from_machines,
 )
 from lib.remote import ByteTransport, Exchanged, RemoteTarget, ssh_argv
-from tests.test_qa_cloud import Lab
+from lib.queue import JobRequest, SQLiteJobQueue
+from tests.qa_support import REPO
+from tests.test_qa_cloud import SHARED, Lab
 
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -3031,3 +3039,374 @@ def test_create_hands_the_account_state_reader_to_the_claude_cloud_runner(
     with pytest.raises(LaunchFailed, match="signed in"):
         runner.launch(_lane(environment="qa-pool"))
     assert seen == [("acct-a", "acct-b")]
+
+
+def _db_world(tmp_path: Path, *, paused: frozenset[str] = frozenset()) -> tuple[SQLiteJobQueue, MachinesConfig]:
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "orch.db", clock=lambda: 1_800_000_000.0)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+    return queue, _db_machines(tmp_path, paused=paused)
+
+
+def _db_machines(tmp_path: Path, *, paused: frozenset[str] = frozenset()) -> MachinesConfig:
+    accounts = tuple(
+        Account(name, "claude", signed_in_on=frozenset({"here"}), paused=name in paused) for name in ("acct-a", "acct-b")
+    )
+    return replace(_local_machines(tmp_path), accounts=accounts)
+
+
+def _headroom(queue: SQLiteJobQueue, **left: float) -> None:
+    now = queue.now()
+    with queue.connect() as connection:
+        for name, headroom in left.items():
+            reading = usage_readings.Reading("five_hour", round(1 - headroom, 6), int(now) + 3600, now)
+            usage_readings.store(
+                connection, harness="claude", bot="claude-bot", device="here", job_id="seed",
+                readings=[reading], account=name.replace("_", "-"), own_login=False,
+            )
+
+
+def _limit(queue: SQLiteJobQueue, account: str) -> None:
+    job = queue.enqueue(
+        JobRequest(repo="acme/widgets", ticket_id="9", action="build", recipient="claude",
+                   source_comment_id=f"go-{account}", timeout_seconds=3600),
+        dedupe_key=f"build:9:{account}",
+    ).id
+    now = queue.now()
+    with queue.connect() as connection:
+        assert lane_limit.record(connection, job_id=job, harness="claude", bot="claude-bot", account=account,
+                                 limit=lane_limit.UsageLimit(int(now) + 3600), now=now) is not None
+
+
+def _db_launch(tmp_path: Path, queue: SQLiteJobQueue, machines: MachinesConfig) -> str:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _runner(
+            tmp_path,
+            environments=_pool(acct_a=account_a, acct_b=account_b),
+            account_states=db_account_reader(queue, lambda: machines),
+        )
+        runner.launch(_lane(environment="qa-pool"))
+        (config_dir,) = _launch_accounts(state_dir)
+    return {str(account_a): "acct-a", str(account_b): "acct-b"}[config_dir]
+
+
+@pytest.mark.parametrize(("left", "picked"), [((0.2, 0.9), "acct-b"), ((0.9, 0.2), "acct-a")])
+def test_db_reader_launches_under_the_account_with_the_most_headroom(
+    tmp_path: Path, left: tuple[float, float], picked: str
+) -> None:
+    queue, machines = _db_world(tmp_path)
+    _headroom(queue, acct_a=left[0], acct_b=left[1])
+
+    assert _db_launch(tmp_path, queue, machines) == picked
+
+
+def test_db_reader_skips_an_account_paused_in_machines_config(tmp_path: Path) -> None:
+    queue, machines = _db_world(tmp_path, paused=frozenset({"acct-a"}))
+    _headroom(queue, acct_a=0.9, acct_b=0.2)
+
+    assert _db_launch(tmp_path, queue, machines) == "acct-b"
+
+
+def _hold(connection: sqlite3.Connection, machines: MachinesConfig, now: float) -> None:
+    account_doctor.hold(connection, "acct-a", "here", "runtime", "signed out", now)
+
+
+def _not_ok(connection: sqlite3.Connection, machines: MachinesConfig, now: float) -> None:
+    rows = [
+        account_doctor.SignIn(account, "here", status, None, None, None, now, "")
+        for account, status in (("acct-a", "mismatch"), ("acct-b", "ok"))
+    ]
+    account_doctor.write(connection, rows, machines, None, now)
+
+
+@pytest.mark.parametrize("sign_out", [_hold, _not_ok], ids=["signin-hold", "signin-not-ok"])
+def test_db_reader_skips_an_account_not_signed_in_on_the_orch_host(
+    tmp_path: Path, sign_out: Callable[[sqlite3.Connection, MachinesConfig, float], None]
+) -> None:
+    queue, machines = _db_world(tmp_path)
+    _headroom(queue, acct_a=0.9, acct_b=0.2)
+    with queue.connect() as connection:
+        sign_out(connection, machines, queue.now())
+
+    assert _db_launch(tmp_path, queue, machines) == "acct-b"
+
+
+def test_db_reader_skips_an_account_with_an_active_lane_limit(tmp_path: Path) -> None:
+    queue, machines = _db_world(tmp_path)
+    _headroom(queue, acct_a=0.9, acct_b=0.2)
+    _limit(queue, "acct-a")
+
+    assert _db_launch(tmp_path, queue, machines) == "acct-b"
+
+
+@pytest.mark.parametrize(
+    ("pooled", "limited", "yields"),
+    [(True, ("acct-a",), False), (True, ("acct-a", "acct-b"), True), (False, ("acct-a",), True)],
+    ids=["one-pooled-limited", "every-pooled-limited", "unpooled"],
+)
+def test_a_limit_on_one_pooled_account_leaves_qa_claiming(
+    tmp_path: Path, pooled: bool, limited: tuple[str, ...], yields: bool
+) -> None:
+    environments = {"full-stack": _pool(acct_a="/srv/a", acct_b="/srv/b")["qa-pool"] if pooled else "/srv/a"}
+    runners = {RUNNER_NAME: ClaudeCloudRunner(ClaudeCloudConfig(None, environments=environments))}
+    lab = Lab(tmp_path, lanes=1, shares_usage_with=SHARED)
+    lab.worker.serving = serving_accounts_for(runners)
+    job = lab.enqueue(ids=2)
+    for account in limited:
+        _limit(lab.run.queue, account)
+
+    lab.tick()
+
+    assert len(lab.fakes[RUNNER_NAME].launched) == (0 if yields else 1)
+    yielded = lab.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-yielded'", job)
+    assert yielded == ([("qa-yielded",)] if yields else [])
+
+
+def test_read_account_states_without_machines_reads_only_the_database(tmp_path: Path) -> None:
+    queue, _ = _db_world(tmp_path)
+    _headroom(queue, acct_a=0.3)
+    _limit(queue, "acct-b")
+    with _sealed_accounts(tmp_path, "a", "b") as sealed, queue.connect() as connection:
+        states = read_account_states(connection, None, ["acct-a", "acct-b"], queue.now())
+        for config_dir in sealed:
+            with pytest.raises(PermissionError):
+                (config_dir / ".credentials.json").read_text()
+
+    assert states == {
+        "acct-a": AccountState(score=0.3),
+        "acct-b": AccountState(score=UNREAD_HEADROOM, limited=True),
+    }
+
+
+def _plan_order(reader: AccountStateReader, *accounts: str) -> list[str]:
+    pool = AccountPool([AccountTarget(name, name) for name in accounts], reader)
+    return [target.account for target in pool.plan().order]
+
+
+def test_spec_mapping_rule_for_undeclared_accounts_matches_the_reader(tmp_path: Path) -> None:
+    queue, machines = _db_world(tmp_path)
+    assert _plan_order(db_account_reader(queue, lambda: machines), "unknown-a", "unknown-b", "claude-default") == [
+        "claude-default"
+    ]
+    assert _plan_order(db_account_reader(queue, lambda: None), "unknown-a", "unknown-b") == ["unknown-a", "unknown-b"]
+
+    spec = (Path(__file__).resolve().parents[1] / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    mapping = next(line for line in spec.splitlines() if line.startswith(f"- `{ENVIRONMENTS_ENV}`"))
+    assert "unread headroom" not in mapping
+    assert "The worker skips an id `machines.yml` does not declare, other than `claude-default`." in mapping
+    assert "Without `machines.yml`, it tries every mapped id" in mapping
+
+
+def test_db_reader_without_machines_skips_a_held_or_signing_out_account(tmp_path: Path) -> None:
+    queue, _ = _db_world(tmp_path)
+    now = queue.now()
+    with queue.connect() as connection:
+        account_doctor.hold(connection, "held", orch_host(None), "runtime", "signed out", now)
+        assert account_doctor.reserve_pair(connection, "logging-out", orch_host(None), "test", now)
+        connection.commit()
+
+    assert _plan_order(db_account_reader(queue, lambda: None), "held", "logging-out", "ready") == ["ready"]
+
+
+_LIVE_MACHINES = """\
+orch_host: box
+devices:
+  - name: box
+    local: true
+    slot_max: 2
+    home: /home/{bot}
+    harnesses: {claude: claude-bot}
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 2
+    harnesses: {claude: claude-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: pc-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+accounts:
+  - id: onboarded
+    harness: claude
+    signed_in_on: [pc]
+"""
+
+
+def test_db_reader_follows_adopted_machines_settings_without_a_restart(tmp_path: Path) -> None:
+    queue, _ = _db_world(tmp_path)
+    path = tmp_path / "live" / "machines.yml"
+    path.parent.mkdir()
+    path.write_text(_LIVE_MACHINES, encoding="utf-8")
+    initial, findings = load_machines_yml(path)
+    assert initial is not None, findings
+    reader = db_account_reader(queue, latest_machines(path, initial))
+    reader(["onboarded"])
+    path.write_text(
+        _LIVE_MACHINES.replace("signed_in_on: [pc]", "signed_in_on: [pc, box]")
+        + "  - id: newly-paused\n    harness: claude\n    signed_in_on: [box]\n    paused: true\n",
+        encoding="utf-8",
+    )
+    now = queue.now()
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _, adopted = live_settings.adopted(connection, path)
+        connection.commit()
+        rows = [
+            account_doctor.SignIn(name, "box", "ok", None, None, None, now, "")
+            for name in ("onboarded", "newly-paused")
+        ]
+        account_doctor.write(connection, rows, adopted, None, now)
+
+    assert _plan_order(reader, "newly-paused", "onboarded", "claude-default") == ["onboarded", "claude-default"]
+
+
+def test_db_reader_keeps_an_adopted_pause_after_the_account_leaves_machines_yml(tmp_path: Path) -> None:
+    queue, _ = _db_world(tmp_path)
+    path = tmp_path / "live" / "machines.yml"
+    path.parent.mkdir()
+    path.write_text(_LIVE_MACHINES.replace("signed_in_on: [pc]", "signed_in_on: [box]\n    paused: true"), encoding="utf-8")
+    initial, findings = load_machines_yml(path)
+    assert initial is not None, findings
+    now = queue.now()
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _, adopted = live_settings.adopted(connection, path)
+        connection.commit()
+        account_doctor.write(
+            connection, [account_doctor.SignIn("onboarded", "box", "ok", None, None, None, now, "")], adopted, None, now
+        )
+    reader = db_account_reader(queue, latest_machines(path, initial))
+    assert _plan_order(reader, "onboarded") == []
+
+    path.write_text(_LIVE_MACHINES.split("accounts:")[0], encoding="utf-8")
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live = live_settings.requested(connection, path)
+        connection.commit()
+    assert live.accounts["onboarded"].paused and live.adopted_accounts["onboarded"].paused
+
+    assert _plan_order(reader, "onboarded") == []
+
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live, _ = live_settings.adopted(connection, path)
+        connection.commit()
+    assert "onboarded" not in live.accounts
+
+    assert _plan_order(reader, "onboarded", "claude-default") == ["claude-default"]
+    restarted, findings = load_machines_yml(path)
+    assert restarted is not None, findings
+    assert _plan_order(db_account_reader(queue, lambda: restarted), "onboarded") == []
+
+
+OTHER_REPO = "acme/other"
+
+
+def _pooled_lab(
+    tmp_path: Path, environments: EnvironmentMap, machines: MachinesConfig | None = None
+) -> tuple[Lab, Path]:
+    lab = Lab(tmp_path / "lab", lanes=1, shares_usage_with=SHARED)
+    runner, state_dir = _runner(
+        tmp_path, environments=environments, account_states=db_account_reader(lab.run.queue, lambda: machines)
+    )
+    lab.fakes[RUNNER_NAME] = runner
+    lab.worker = lab.new_worker()
+    lab.worker.serving = serving_accounts_for({RUNNER_NAME: runner})
+    base = lab.run.thread.base.factory
+    assert base.qa is not None
+    other = replace(base, qa=replace(base.qa, runners=(QaRunner(RUNNER_NAME, "other-env"),)))
+    lab.worker.factory = lambda repo: other if repo == OTHER_REPO else base
+    lab.worker.evidence = {**lab.evidence, OTHER_REPO: lab.evidence[REPO.lower()]}
+    return lab, state_dir
+
+
+def _job_state(lab: Lab, job: str) -> str:
+    [(state,)] = lab.run.rows("SELECT state FROM jobs WHERE id = ?", job)
+    return state
+
+
+def _yields(lab: Lab, job: str) -> list[str]:
+    return [detail for (detail,) in lab.run.rows(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-yielded'", job
+    )]
+
+
+def test_a_limit_under_a_scalar_environment_pauses_qa_recipient_wide(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        lab, state_dir = _pooled_lab(
+            tmp_path, {"full-stack": str(account_a), "other-env": (AccountTarget("acct-b", str(account_b)),)}
+        )
+        job = lab.enqueue(ids=1)
+        _limit(lab.run.queue, "acct-a")
+
+        lab.tick()
+
+    assert _job_state(lab, job) == "queued"
+    assert len(_yields(lab, job)) == 1
+    assert _launch_accounts(state_dir) == []
+
+
+def test_a_limited_pool_yields_without_holding_back_another_environments_pool(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        lab, state_dir = _pooled_lab(tmp_path, {
+            "full-stack": (AccountTarget("acct-a", str(account_a)),),
+            "other-env": (AccountTarget("acct-b", str(account_b)),),
+        })
+        limited = lab.enqueue(ids=1)
+        _limit(lab.run.queue, "acct-a")
+
+        lab.tick()
+        free = lab.enqueue(ids=1, ticket="785", repo=OTHER_REPO)
+        lab.tick()
+
+    assert _job_state(lab, limited) == "queued"
+    assert len(_yields(lab, limited)) == 1
+    assert lab.run.rows("SELECT runner FROM qa_runner_backoff") == []
+    assert _launch_accounts(state_dir) == [str(account_b)]
+
+
+def test_qa_requeued_for_usage_yields_to_a_queued_build_while_one_serving_account_is_free(tmp_path: Path) -> None:
+    machines = _db_machines(tmp_path)
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        lab, state_dir = _pooled_lab(tmp_path, {"full-stack": (
+            AccountTarget("acct-a", str(account_a)), AccountTarget("acct-b", str(account_b)),
+        )}, machines)
+        lab.worker.recipient_serving = recipient_serving(lambda: machines)
+        (state_dir / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(account_a), str(account_b)]}), encoding="utf-8"
+        )
+        job = lab.enqueue(ids=1)
+        lab.tick()
+        assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+            ("claude-cloud:UsageLimit",)
+        ]
+        (state_dir / "mode.json").unlink()
+        _limit(lab.run.queue, "acct-a")
+        lab.run.now[0] += 301
+
+        lab.tick()
+
+    assert _job_state(lab, job) == "queued"
+    assert _yields(lab, job) == ["behind queued claude jobs"]
+    assert len(_launch_accounts(state_dir)) == 2
+
+
+def test_only_config_dir_targets_switch_the_login_between_pooled_accounts(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        (tmp_path / "shared").mkdir()
+        (tmp_path / "distinct").mkdir()
+        shared, shared_state = _runner(
+            tmp_path / "shared", environments=_pool(first="ccpool_first", second="ccpool_second")
+        )
+        (shared_state / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(shared.config.config_dir)]}), encoding="utf-8"
+        )
+        with pytest.raises(UsageLimit):
+            shared.launch(_lane("lane-shared", environment="qa-pool"))
+        assert _launch_accounts(shared_state) == [str(shared.config.config_dir)] * 2
+
+        distinct, distinct_state = _runner(tmp_path / "distinct", environments=_pool(first=account_a, second=account_b))
+        (distinct_state / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [str(account_a)]}), encoding="utf-8"
+        )
+        distinct.launch(_lane("lane-distinct", environment="qa-pool"))
+        assert _launch_accounts(distinct_state) == [str(account_a), str(account_b)]

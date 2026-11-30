@@ -127,6 +127,7 @@ def test_the_qa_worker_runtime_reads_its_pins_from_orch_yml(
     monkeypatch.setenv("ORCH_NO_LOCAL_OVERLAY", "1")
     monkeypatch.setattr(qa_command, "_machines_config", lambda path, *, required: CONFIG)
     monkeypatch.setattr(common_command, "_machines_path", lambda path: None)
+    monkeypatch.setattr(qa_command, "latest_machines", lambda path, loaded: lambda: loaded)
     orch = tmp_path / "orch.yml"
     write_orch(orch, "[pc]")
     database = tmp_path / "orch.db"
