@@ -2715,7 +2715,6 @@ def test_worker_restarted_into_ssh_mode_times_out_a_locally_launched_lane(
     assert _requests(transport, "stop") == []
 
 
-
 @contextlib.contextmanager
 def _sealed_accounts(tmp_path: Path, *names: str) -> Iterator[list[Path]]:
     dirs = []
@@ -2742,9 +2741,15 @@ def _states(**by_name: AccountState) -> AccountStateReader:
 
 
 def _recording_run(log: list[tuple[list[str], Mapping[str, str] | None]]) -> RunCommand:
-    def run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        log.append((list(argv), kwargs.get("env")))  # type: ignore[arg-type]
-        return _default_run(argv, **kwargs)  # type: ignore[arg-type]
+    def run(
+        argv: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int = claude_cloud.DEFAULT_STOP_TIMEOUT_SECONDS,
+    ) -> subprocess.CompletedProcess[str]:
+        log.append((list(argv), env))
+        return _default_run(argv, cwd=cwd, env=env, timeout=timeout)
 
     return run
 
