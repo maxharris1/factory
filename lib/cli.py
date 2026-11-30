@@ -40,7 +40,6 @@ from lib import (
     health,
     job_run,
     job_token,
-    linear_webhook,
     oom,
     placed_run,
     skill_preflight,
@@ -88,7 +87,6 @@ from lib.orch_yml import (
     refused_harness_findings,
     linear_approver_findings,
     load_orch_yml,
-    parse_bind,
 )
 from lib.poll_source import (
     FedPulls,
@@ -212,6 +210,7 @@ from lib.commands.wait import (
 )
 from lib.commands.ops import (
     _eval_report,
+    _linear_webhook,
     _log_message,
 )
 
@@ -2004,79 +2003,6 @@ def _read_brief(path: str | None) -> bytes | None:
     if len(data) > MAX_BRIEF_BYTES:
         raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
     return data
-
-
-def _linear_webhook(argv: list[str]) -> int:
-    parser = _Parser(prog="orch linear-webhook", add_help=True)
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    serve = commands.add_parser("serve")
-    serve.add_argument("--db", type=Path)
-    serve.add_argument("--orch", type=Path)
-    serve.add_argument("--bind")
-    args = parser.parse_args(argv)
-    try:
-        config = _runtime_config(args.orch)
-    except ValueError as exc:
-        print(f"orch linear-webhook: {exc}", file=sys.stderr)
-        return 1
-    webhook = config.linear_webhook
-    if webhook is None:
-        print(
-            "orch linear-webhook: linear_webhook is not configured in orch.yml",
-            file=sys.stderr,
-        )
-        return 2
-    bind = parse_bind(args.bind) if args.bind is not None else (
-        webhook.host,
-        webhook.port,
-    )
-    if bind is None:
-        print("orch linear-webhook: --bind must be host:port", file=sys.stderr)
-        return 2
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(line_buffering=True)
-    try:
-        path = _db_path(args.db)
-        if not path.is_file():
-            raise ValueError(
-                f"dispatcher database {path} does not exist; run orch init-db first"
-            )
-        app = linear_webhook.WebhookApp(
-            secret=linear_webhook.read_secret(webhook.secret_file),
-            project_ids=frozenset(
-                project_id
-                for project in config.projects
-                for project_id in project.linear_project_ids
-            ),
-            db_path=path,
-            path=webhook.path,
-            log=linear_webhook.utc_log,
-        )
-        server = linear_webhook.make_server(app, *bind)
-    except (
-        linear_webhook.WebhookSecretError,
-        WaitError,
-        OSError,
-        sqlite3.Error,
-        ValueError,
-    ) as exc:
-        print(f"orch linear-webhook: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    host, port = server.server_address[:2]
-    shown = f"[{host}]" if ":" in str(host) else str(host)
-    linear_webhook.utc_log(f"linear-webhook: listening on {shown}:{port}{webhook.path}")
-    signal.signal(signal.SIGTERM, _exit_on_term)
-    try:
-        # Heartbeat (#92), and the tunnel probe when public_url is set.
-        with health.listener_beats(path, webhook.public_url):
-            server.serve_forever()
-    except KeyboardInterrupt:
-        return 130
-    finally:
-        server.server_close()
-    return 0
 
 
 def _usage(argv: list[str]) -> int:
