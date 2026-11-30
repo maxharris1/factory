@@ -446,7 +446,7 @@ def test_a_push_publishes_with_an_active_limit_limited_at_a_datetime_string(
         assert code == 0
         assert len(capture.sent) == 1
         sent[limited_at] = sorted(path.name for path in capture.sent[0])
-    assert len(sent[STAMP]) == 14
+    assert len(sent[STAMP]) == 22
     assert sent[STAMP] == sent[STAMP_EPOCH]
 
 

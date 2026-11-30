@@ -271,3 +271,19 @@ def test_app_css_and_static_assets_list_match_server_routes() -> None:
     for name in STATIC_ASSETS:
         assert mod.STATIC_ROUTES[f"/{name}"] == name
         assert mod.STATIC_ROUTES[f"/static/{name}"] == name
+
+
+def _named_pages(text: str, start: str, end: str) -> set[str]:
+    section = text.split(start, 1)[1].split(end, 1)[0]
+    return set(re.findall(r"([a-z]+\.html)", section))
+
+
+@pytest.mark.parametrize(("doc", "start", "end"), [
+    ("README.md", "The HTTP server answers GET and HEAD", "Every other path"),
+    ("deploy/factory-dashboard-http.py", "answers GET and HEAD for the snapshot", "Every other path"),
+    ("lib/dashboard_cli.py", "`snapshot` writes", "tickets.json"),
+])
+def test_docs_name_every_served_and_written_page(doc: str, start: str, end: str) -> None:
+    served = {path.lstrip("/") for path in _load_server().ROUTES if path.endswith(".html")}
+    assert served == set(PAGES)
+    assert _named_pages((ROOT / doc).read_text(), start, end) == served

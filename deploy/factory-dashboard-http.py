@@ -16,8 +16,10 @@ empty. This server:
   and neither / nor $HOME nor any directory that contains $HOME (it is
   resolved through symlinks before those checks);
 - answers GET and HEAD for the snapshot, and only for /, /status.json, the
-  pages (/index.html, /activity.html, /efficiency.html, /evals.html, /job.html,
-  /health.html, /ticket.html, /settings.html), /tickets.json (the ticket
+  live pages (/index.html, /activity.html, /efficiency.html, /evals.html,
+  /job.html, /health.html, /ticket.html, /settings.html), the new shell's
+  pages (/floor.html, /inbox.html, /backlog.html, /tickets.html, /story.html,
+  /report.html, /machine.html, /accounts.html), /tickets.json (the ticket
   records) and /evals.json (the weekly eval bundle), the files `orch dashboard
   push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
@@ -152,7 +154,8 @@ DEFAULT_PORT = 8787
 MAX_BYTES = 8 * 1024 * 1024
 PAGES = (
     "index.html", "activity.html", "efficiency.html", "evals.html", "job.html", "health.html", "ticket.html",
-    "settings.html",
+    "settings.html", "floor.html", "inbox.html", "backlog.html", "tickets.html", "story.html", "report.html",
+    "machine.html", "accounts.html",
 )
 STATIC_ASSETS = ("app.css", "app.js", "auth.js")
 STATIC_ROUTES = {

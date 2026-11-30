@@ -62,6 +62,10 @@ def _inner(html: str, ident: str) -> str:
     return whole[whole.index(">") + 1 : whole.rindex("<")]
 
 
+def _live(snapshot: dict) -> dict[str, str]:
+    return {name: html for name, html in render_pages(snapshot).items() if name in page.LIVE_PAGES}
+
+
 def _footer(html: str) -> str:
     match = re.search(r'<footer class="statusline" id="statusline" aria-label="Status line">.*?</footer>', html, flags=re.S)
     assert match
@@ -382,7 +386,7 @@ def _clear(snapshot: dict) -> dict:
 
 
 def test_the_strip_is_absent_when_the_count_is_zero(base: dict) -> None:
-    for name, html in render_pages(_clear(base)).items():
+    for name, html in _live(_clear(base)).items():
         assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention" hidden></div>' in html, name
         assert "attention-count" not in _no_script(html)
         assert 'data-px-key="attention"' not in html
@@ -905,8 +909,8 @@ def test_script_strips_with_rate_load_and_seed_are_the_server_strips(tmp_path: P
 
 
 def test_nav_labels_current_item_and_file_names_on_every_page(base: dict) -> None:
-    pages = render_pages(base)
-    assert tuple(pages) == PAGES == page.PAGES
+    pages = _live(base)
+    assert tuple(pages) == PAGES == page.LIVE_PAGES
     assert page.NAV_PAGES == tuple(name for name, _ in NAV)
     for name, html in pages.items():
         nav = _section(html, "nav")
@@ -936,7 +940,7 @@ def test_slots_open_the_ticket_page_and_shell_links_only_name_the_pages(base: di
     for name, html in pages.items():
         shell = html[html.index('<header class="topbar"') : html.index("</header>")] + _footer(html)
         for href in re.findall(r'href="([^"#]+)', shell):
-            assert href in PAGES, (name, href)
+            assert href in (PAGES if name in PAGES else page.PAGES), (name, href)
 
 
 def test_main_keeps_the_ticket_box_model() -> None:
@@ -1358,7 +1362,7 @@ def _panel_hrefs(markup: str) -> list[str]:
 
 def test_strip_ticket_links_follow_the_activity_panel_rule(base: dict) -> None:
     snapshot = _ticket_items(base)
-    pages = render_pages(snapshot)
+    pages = _live(snapshot)
     assert _panel_hrefs(_section(pages["activity.html"], "attention")) == TICKET_HREFS
     for name, html in pages.items():
         want = [] if name == "activity.html" else STRIP_HREFS
@@ -1425,7 +1429,7 @@ def test_off_nav_pages_keep_their_h1_and_mark_their_parent_tab(base: dict, name:
 
 def test_the_strip_and_status_line_are_labelled(base: dict) -> None:
     for snapshot in (base, _clear(base)):
-        for name, html in render_pages(snapshot).items():
+        for name, html in _live(snapshot).items():
             assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention"' in html, name
             assert '<footer class="statusline" id="statusline" aria-label="Status line">' in html, name
 

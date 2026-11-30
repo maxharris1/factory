@@ -18,8 +18,9 @@ def moved_files(root: Path, name: str) -> set[str]:
     moved = set()
     with mock.patch.object(shell, name, lambda *args: real(*args) + "<i>changed</i>"):
         for case, snapshot in cases.items():
-            for page, html in render(snapshot).items():
-                stem = PAGE_FILES[page]
+            pages = render(snapshot)
+            for page, stem in PAGE_FILES.items():
+                html = pages[page]
                 golden = importlib.import_module(f"tests.golden.{stem}").GOLDEN
                 if sha(split(html)["chrome"]) != golden[f"{case}/chrome"]:
                     moved.add(stem)

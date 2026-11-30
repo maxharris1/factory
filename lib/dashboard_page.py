@@ -14,8 +14,8 @@ from pathlib import Path
 
 from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, lanes, routing, routing_editor, settings, shell, system,
-    ticket_detail, tickets, usage_chip,
+    activity, ci, cockpit, common, counts, efficiency, evals, lanes, mc_shell, routing, routing_editor, settings, shell,
+    system, ticket_detail, tickets, usage_chip,
 )
 from lib.dashboard_pages.activity import (  # noqa: F401
     _ATTENTION, _HEALTH_LINK, _VERDICT, _attention, _health_link, _relay, relay_threads,
@@ -29,8 +29,9 @@ from lib.dashboard_pages.lanes import (  # noqa: F401
     _FEEDER_STATE, TILE_STATE, _feeder, _intake, _just_happened, _lanes, _linear_webhook,
     _queue_lane, _slot, intake_groups, lane_devices, lanes_script, probe_down, queue_speed,
 )
+from lib.dashboard_pages.mc_shell import MC_NAV, MC_PAGES, McPage, mc_page  # noqa: F401
 from lib.dashboard_pages.shell import (  # noqa: F401
-    _PAGE_NAMES, _PANELS, _PX_BAD, _PX_HEX, _PX_LINK, NAV_PAGES, PAGES, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN,
+    _PAGE_NAMES, _PANELS, _PX_BAD, _PX_HEX, _PX_LINK, LIVE_PAGES, NAV_PAGES, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN,
     PX_EFFECTS, PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT, PX_STATE, STATUS_ABSENT_LINK, STATUS_LINKS,
     _attention_strip, _band, _count, _fixed3, _page, _px_progress, _segment, _statusline,
     _topbar, header_load, px_frame, px_job_strip, px_script, px_state, px_strip, px_table,
@@ -51,6 +52,8 @@ from lib.pr_title import label  # noqa: F401
 
 POLL_MS = 1500
 
+PAGES = (*LIVE_PAGES, *(mc.name for mc in MC_PAGES))
+
 # The Omarchy pair (Geist for text, JetBrains Mono for numbers and labels),
 # vendored under lib/fonts with their OFL licenses; see lib/fonts/README.md.
 # Each is (family, file, weight range).
@@ -64,14 +67,14 @@ CSS = "".join((
     common.CSS_BASE, shell.CSS, common.CSS_PANEL, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
     system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
     routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
-    shell.CSS_PX,
+    shell.CSS_PX, mc_shell.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
     common.SCRIPT_HEAD, shell.SCRIPT, lanes.SCRIPT, ci.SCRIPT, activity.SCRIPT, tickets.SCRIPT_TICKETS, counts.SCRIPT,
     system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT, usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT,
     routing_editor.SCRIPT, common.SCRIPT_GITHUB, cockpit.SCRIPT, ticket_detail.SCRIPT, settings.SCRIPT,
-    common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS,
+    common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, mc_shell.SCRIPT,
     common.SCRIPT_TAIL,
 ))
 
@@ -127,4 +130,7 @@ def render_static_assets(snapshot: dict) -> dict[str, str]:
 
 def render_pages(snapshot: dict) -> dict[str, str]:
     """Every page, by file name. Every value is escaped and already redacted."""
-    return {name: _page(snapshot, name) for name in PAGES}
+    return {
+        **{name: _page(snapshot, name) for name in LIVE_PAGES},
+        **{mc.name: mc_page(snapshot, mc) for mc in MC_PAGES},
+    }
