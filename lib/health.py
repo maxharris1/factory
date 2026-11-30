@@ -1601,6 +1601,20 @@ def read_device_sync(db: Path) -> list[device_sync.Row]:
 
 INODE_ALERT_PERCENT = 85
 STORAGE_TIMEOUT = 15.0
+DISK_ALERT_GIB = 300
+
+
+def disk_alert_bytes(environ: Mapping[str, str] = os.environ) -> int:
+    try:
+        gib = float(environ.get("ORCH_DISK_ALERT_GIB", DISK_ALERT_GIB))
+    except ValueError:
+        gib = DISK_ALERT_GIB
+    if not 0 < gib < math.inf:
+        gib = DISK_ALERT_GIB
+    return int(gib * 2**30)
+
+
+DISK_ALERT_BYTES = disk_alert_bytes()
 
 
 @dataclass(frozen=True)
@@ -1611,6 +1625,7 @@ class Storage:
     inodes: int | None
     free: int | None = None
     error: str | None = None
+    used_bytes: int | None = None
 
     @property
     def alert(self) -> bool:
@@ -1645,7 +1660,8 @@ def box_storage(device: str, paths: Iterable[Path],
         found.append(Storage(device, str(mount),
                              _df_percent(st.f_blocks - st.f_bfree, st.f_bavail),
                              _df_percent(st.f_files - st.f_ffree, st.f_ffree),
-                             st.f_bavail * st.f_frsize))
+                             st.f_bavail * st.f_frsize,
+                             used_bytes=(st.f_blocks - st.f_bfree) * st.f_frsize))
     return found
 
 
