@@ -14,7 +14,14 @@ from lib.dashboard_pages import efficiency
 from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_ticket, make_db, seeded
-from tests.test_dashboard_accounts import CURSOR_REASON, CURSOR_RESET, cursor_snapshot, recorded_cursor_snapshot
+from tests.test_dashboard_accounts import (
+    CURSOR_REASON,
+    CURSOR_RESET,
+    cursor_snapshot,
+    cursor_world,
+    record_cursor,
+    recorded_cursor_snapshot,
+)
 from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_layout import _run_page, _section, _text, needs_node
 from tests.test_dashboard_telemetry import add_telemetry
@@ -1079,14 +1086,30 @@ def test_a_recorded_cursor_window_that_has_reset_still_blanks(tmp_path: Path) ->
     assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"]) == ("stale", None)
 
 
+def _readme() -> str:
+    return " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
+
+
 def test_the_readme_states_the_stale_cursor_exception_the_snapshot_follows(tmp_path: Path) -> None:
-    readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
+    readme = _readme()
     cursor = _cursor_entry(recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT))
     assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"], cursor["headroom"]) == ("stale", 0.31, None)
     for phrase in ("is `stale` and its `used` is null, except that a Cursor window whose recorded reading is older "
                    "than 24 hours but has not reset keeps its recorded `used`",
-                   "That stale value never counts as headroom"):
+                   "That stale value never counts as headroom: when no window is fresh, the account's `headroom` "
+                   "stays null"):
         assert phrase in readme, phrase
+
+
+def test_the_readme_states_a_fresh_cursor_window_beside_a_stale_one_is_the_headroom(tmp_path: Path) -> None:
+    db, machines = cursor_world(tmp_path, usage_tables=True)
+    record_cursor(db, machines, window="weekly", used="0.31", observed_at=STALE_AT)
+    record_cursor(db, machines, window="five_hour", used="0.20", observed_at=NOW - 60, resets_at=int(NOW + 3600))
+    cursor = _cursor_entry(collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines))
+    assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"]) == ("stale", 0.31)
+    assert (cursor["five_hour"]["state"], cursor["five_hour"]["used"], cursor["headroom"]) == ("ok", 0.2, 0.8)
+    phrase = "A fresh window beside a stale one is the account's headroom on its own"
+    assert phrase in _readme(), phrase
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
