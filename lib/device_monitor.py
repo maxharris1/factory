@@ -81,7 +81,9 @@ poll, at once on the poll after a new sign-in hold appears, every
 `HELD_INTERVAL_SECONDS` while any hold is open, every `INTERVAL_SECONDS`
 otherwise, and once on the poll after reload adopts a changed
 machines.yml. After either, the sign-in wake (lib/signin_wake.py) queues
-one Grok wake for each drop not yet announced, even when the pass raised.
+one Grok wake for each drop not yet announced, even when the pass raised,
+and the usage-record reminder (lib/usage_record.py `remind`) queues one for
+each manually recorded Cursor reading that went stale.
 
 Memory. After reconcile and before `check_sign_ins`, `check_memory` reads
 /proc/meminfo and /proc/pressure/memory on each enabled device not

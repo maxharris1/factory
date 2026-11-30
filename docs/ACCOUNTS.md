@@ -408,6 +408,11 @@ record`. There is no pooled row. A Cursor account with no reading shows its
 plan and `not tracked: <reason>` instead, on its own muted row on
 Efficiency; the reason comes from `NOT_TRACKED` in `lib/usage_readings.py`.
 
+Once an account's newest record is older than 24 hours, the poller wakes
+Grok once for that record, on any day of the week, to ask Max to record a
+fresh one with `orch usage record`. Only a newer record rearms the wake.
+Nothing reads a Cursor credential.
+
 ### Cursor builds and reviews
 
 Max allowed Cursor as a build and review harness, so `orch.yml` no longer
