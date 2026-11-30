@@ -174,7 +174,7 @@ expect_clean() {
   fi
 }
 
-echo "1/16 phase 1 model (T9 off)"
+echo "1/17 phase 1 model (T9 off)"
 run_statechart "$root/model/Orchestrator.cfg"
 expect_clean "phase 1" 0
 grep -q '^## Rules that hold$' "$RUN_OUT/report.md" || fail "phase 1 report has no holding rules"
@@ -197,14 +197,14 @@ done
 for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
 done
-for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided; do
+for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided ResumeKeepsCi GrantKeepsGate RedCountedOnce; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
 done
 if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "phase 1 report contains a broken rule"
 fi
 
-echo "2/16 model with T9 enabled"
+echo "2/17 model with T9 enabled"
 run_statechart "$root/model/OrchestratorAll.cfg"
 expect_clean "T9-enabled" 0
 grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
@@ -220,14 +220,14 @@ done
 for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done
-for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided; do
+for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided ResumeKeepsCi GrantKeepsGate RedCountedOnce; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done
 if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "T9-enabled report contains a broken rule"
 fi
 
-echo "3/16 phase 1 chart"
+echo "3/17 phase 1 chart"
 run_statechart "$root/model/chart.cfg"
 expect_clean "phase 1 chart" 0
 got=$(state_labels "$RUN_OUT/chart.mmd")
@@ -238,7 +238,7 @@ if state_labels "$RUN_OUT/chart.mmd" | grep -qx 'post-merge'; then
 fi
 grep -q 'kind=go' "$RUN_OUT/chart.mmd" || fail "phase 1 chart has no kind=go handoff"
 
-echo "4/16 section 4.1 chart"
+echo "4/17 section 4.1 chart"
 run_statechart "$root/model/chart-all.cfg"
 expect_clean "section 4.1 chart" 0
 got=$(state_labels "$RUN_OUT/chart.mmd")
@@ -261,57 +261,57 @@ drawn=$(mktemp)
 add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
 diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"
 
-echo "5/16 fixture omitting T1"
+echo "5/17 fixture omitting T1"
 run_statechart "$root/model/fixtures/omit-t1.cfg"
 expect_clean "omit-t1" 1
 expect_break "omit-t1" T1KindGo questions
 
-echo "6/16 fixture omitting T1P"
+echo "6/17 fixture omitting T1P"
 run_statechart "$root/model/fixtures/omit-t1p.cfg"
 expect_clean "omit-t1p" 1
 expect_break "omit-t1p" T1PDecided planning
 
-echo "7/16 fixture dropping the covered guard on ship = merge"
+echo "7/17 fixture dropping the covered guard on ship = merge"
 run_statechart "$root/model/fixtures/omit-ship-guard.cfg"
 expect_clean "omit-ship-guard" 1
 expect_break "omit-ship-guard" ShipPinnedToCoveredHead merged
 
-echo "8/16 fixture dropping the QA guard on ship = merge"
+echo "8/17 fixture dropping the QA guard on ship = merge"
 run_statechart "$root/model/fixtures/omit-qa-guard.cfg"
 expect_clean "omit-qa-guard" 1
 expect_break "omit-qa-guard" ShipNeedsCoveredQa merged
 
-echo "9/16 fixture omitting TRB"
+echo "9/17 fixture omitting TRB"
 run_statechart "$root/model/fixtures/omit-trb.cfg"
 expect_clean "omit-trb" 1
 expect_break "omit-trb" RebaseDecided review
 
-echo "10/16 fixture dropping the stacked guard on ship = merge"
+echo "10/17 fixture dropping the stacked guard on ship = merge"
 run_statechart "$root/model/fixtures/omit-stack-guard.cfg"
 expect_clean "omit-stack-guard" 1
 expect_break "omit-stack-guard" NoShipIntoParent merged
 
-echo "11/16 fixture letting a held stacked child start a job"
+echo "11/17 fixture letting a held stacked child start a job"
 run_statechart "$root/model/fixtures/omit-hold-guard.cfg"
 expect_clean "omit-hold-guard" 1
 expect_break "omit-hold-guard" StackHeldStartsNoJob ship
 
-echo "12/16 fixture omitting TST"
+echo "12/17 fixture omitting TST"
 run_statechart "$root/model/fixtures/omit-tst.cfg"
 expect_clean "omit-tst" 1
 expect_break "omit-tst" StackDecided ship
 
-echo "13/16 fixture letting the scoped review spend a round"
+echo "13/17 fixture letting the scoped review spend a round"
 run_statechart "$root/model/fixtures/omit-stack-round.cfg"
 expect_clean "omit-stack-round" 1
 expect_break "omit-stack-round" StackSpendsNoRound review
 
-echo "14/16 fixture dropping the stall on a second flat round"
+echo "14/17 fixture dropping the stall on a second flat round"
 run_statechart "$root/model/fixtures/omit-stall.cfg"
 expect_clean "omit-stall" 1
 expect_break "omit-stall" StalledStops fixing
 
-echo "15/16 convergence against the REVISEs of earlier rounds"
+echo "15/17 convergence against the REVISEs of earlier rounds"
 run_statechart "$root/model/Convergence.cfg" "$root/model/Convergence.tla"
 expect_clean "convergence probe" 0
 for rule in EarlierRevises RebaseReviewGetsNoRound; do
@@ -321,9 +321,19 @@ if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "convergence probe report contains a broken rule"
 fi
 
-echo "16/16 fixture dropping the CI guard on APPROVE"
+echo "16/17 fixture dropping the CI guard on APPROVE"
 run_statechart "$root/model/fixtures/omit-ci-guard.cfg"
 expect_clean "omit-ci-guard" 1
 expect_break "omit-ci-guard" ShipNeedsGreenCi ship
+
+echo "17/17 CI and the red gate across same-head resumes and round grants"
+run_statechart "$root/model/CiResume.cfg" "$root/model/CiResume.tla"
+expect_clean "CI resume probe" 0
+for rule in ShipOnlyOnGreenHead GateCountsRedHeads ThirdRedStops; do
+  grep -q "$rule" "$RUN_OUT/report.md" || fail "CI resume probe did not check $rule"
+done
+if grep -q ' breaks$' "$RUN_OUT/report.md"; then
+  fail "CI resume probe report contains a broken rule"
+fi
 
 echo "statechart ok"
