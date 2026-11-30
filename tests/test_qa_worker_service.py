@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import signal
+import subprocess
+import time
 from pathlib import Path
+
+import pytest
+
+from tests.conftest import reap_home, sandbox_env
+from tests.procs import alive
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "orch-qa-worker.service"
@@ -27,3 +37,203 @@ def test_unit_holds_no_credentials_and_nothing_installs_it() -> None:
     for path in (ROOT / "deploy").iterdir():
         if path.is_file() and path != UNIT:
             assert "orch-qa-worker" not in path.read_text(encoding="utf-8", errors="replace"), path
+
+
+SERVICE = ROOT / "deploy" / "qa-worker-service.sh"
+
+FAKE_ORCH = """#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+
+assert sys.argv[1:] == ["qa-worker"], sys.argv
+with (Path(os.environ["HOME"]) / "starts").open("a") as handle:
+    handle.write(f"{os.getpid()} {os.environ.get('ORCH_DB', '')}\\n")
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.2)
+"""
+
+
+def _make_home(home: Path) -> Path:
+    orch = home / ".local" / "bin" / "orch"
+    orch.parent.mkdir(parents=True)
+    orch.write_text(FAKE_ORCH, encoding="utf-8")
+    orch.chmod(0o755)
+    return home
+
+
+@pytest.fixture
+def home(tmp_path: Path):
+    home = _make_home(tmp_path / "home")
+    try:
+        yield home
+    finally:
+        try:
+            _service(home, "stop")
+        finally:
+            for pid in _starts(home):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            reap_home(home)
+
+
+def _state(home: Path) -> Path:
+    return home / ".local/state/factory"
+
+
+def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    env = sandbox_env(home, **{"PATH": "/usr/bin:/bin", "ORCH_QA_WORKER_RESTART_SEC": "0.2", **extra})
+    env = {name: value for name, value in env.items()
+           if value != "<unset>" and (name != "ORCH_DB" or name in extra)}
+    return subprocess.run(
+        ["bash", str(SERVICE), *args], env=env, text=True, capture_output=True, timeout=60, check=False,
+    )
+
+
+def _start_lines(home: Path) -> list[list[str]]:
+    path = home / "starts"
+    if not path.exists():
+        return []
+    return [line.split(" ", 1) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _starts(home: Path) -> list[int]:
+    return [int(pid) for pid, _ in _start_lines(home)]
+
+
+def _wait_for(predicate, seconds: float = 15.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+def _supervisor(home: Path) -> int:
+    return int((_state(home) / "qa-worker.pid").read_text().strip())
+
+
+def test_start_status_and_stop_drive_one_supervised_worker(home: Path) -> None:
+    started = _service(home, "start")
+    assert started.returncode == 0, started.stderr
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    assert alive(worker) and alive(supervisor)
+    assert _start_lines(home)[0][1] == str(_state(home) / "orch.db")
+
+    again = _service(home, "start")
+    assert again.returncode == 0, again.stderr
+    assert "already running" in again.stdout
+    assert _supervisor(home) == supervisor
+
+    running = _service(home, "status")
+    assert running.returncode == 0, running.stdout
+    assert str(supervisor) in running.stdout
+
+    stopped = _service(home, "stop")
+    assert stopped.returncode == 0, stopped.stderr
+    assert (_state(home) / "qa-worker.stopped").exists()
+    assert not alive(supervisor) and not alive(worker)
+    time.sleep(0.6)
+    assert len(_starts(home)) == 1
+
+    assert _service(home, "status").returncode == 3
+
+    restarted = _service(home, "start")
+    assert restarted.returncode == 0, restarted.stderr
+    assert not (_state(home) / "qa-worker.stopped").exists()
+    _wait_for(lambda: len(_starts(home)) == 2)
+    assert _service(home, "status").returncode == 0
+    assert (_state(home) / "qa-worker-service.lock").exists()
+
+
+def test_a_killed_worker_is_restarted_by_the_same_supervisor(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    first = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+
+    os.kill(first, signal.SIGKILL)
+    second = _wait_for(lambda: len(_starts(home)) >= 2 and _starts(home)[1])
+    assert second != first and alive(second)
+    assert _supervisor(home) == supervisor and alive(supervisor)
+    assert "restarting in 0.2s" in (_state(home) / "qa-worker.log").read_text()
+
+
+def test_the_default_restart_pause_is_five_seconds(home: Path) -> None:
+    assert _service(home, "start", ORCH_QA_WORKER_RESTART_SEC="<unset>").returncode == 0
+    first = _wait_for(lambda: _starts(home))[0]
+    os.kill(first, signal.SIGKILL)
+    log = _state(home) / "qa-worker.log"
+    _wait_for(lambda: "restarting in 5s" in log.read_text())
+    supervisor = _supervisor(home)
+    assert _service(home, "stop").returncode == 0
+    assert not alive(supervisor)
+    assert len(_starts(home)) == 1
+
+
+def test_orch_db_from_the_environment_reaches_the_worker(home: Path, tmp_path: Path) -> None:
+    db = tmp_path / "elsewhere.db"
+    assert _service(home, "start", ORCH_DB=str(db)).returncode == 0
+    _wait_for(lambda: _start_lines(home))
+    assert _start_lines(home)[0][1] == str(db)
+
+
+def test_a_supervisor_the_pidfile_no_longer_names_exits(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
+    worker = _wait_for(lambda: _starts(home))[0]
+    supervisor = _supervisor(home)
+    (_state(home) / "qa-worker.pid").write_text("1\n")
+    os.kill(worker, signal.SIGKILL)
+    _wait_for(lambda: not alive(supervisor))
+    assert len(_starts(home)) == 1
+
+
+def _assert_spared(home: Path, pid: int) -> None:
+    (_state(home) / "qa-worker.pid").write_text(f"{pid}\n")
+    status = _service(home, "status")
+    assert status.returncode == 3, status.stdout
+    assert alive(pid)
+    stop = _service(home, "stop")
+    assert stop.returncode == 0, stop.stderr
+    assert alive(pid)
+    start = _service(home, "start")
+    assert start.returncode == 0, start.stderr
+    assert alive(pid)
+    assert _supervisor(home) != pid
+    assert _service(home, "status").returncode == 0
+
+
+def test_a_pidfile_naming_an_unrelated_process_is_never_signalled(home: Path) -> None:
+    _state(home).mkdir(parents=True)
+    sleeper = subprocess.Popen(["sleep", "60"])
+    try:
+        _assert_spared(home, sleeper.pid)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_a_pidfile_naming_another_states_supervisor_is_never_signalled(home: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other-state"
+    assert _service(home, "start", ORCH_STATE_DIR=str(other)).returncode == 0
+    try:
+        foreign = int((other / "qa-worker.pid").read_text().strip())
+        _state(home).mkdir(parents=True)
+        _assert_spared(home, foreign)
+    finally:
+        _service(home, "stop", ORCH_STATE_DIR=str(other))
+
+
+def test_an_unknown_command_exits_2(home: Path) -> None:
+    for args in ((), ("restart-now",)):
+        result = _service(home, *args)
+        assert result.returncode == 2, args
+        assert "usage" in result.stderr
+
+
+def test_the_service_script_is_strict_bash() -> None:
+    text = SERVICE.read_text(encoding="utf-8")
+    assert text.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in text

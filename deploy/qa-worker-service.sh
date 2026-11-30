@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Run `orch qa-worker` under a restart supervisor, on a host without a systemd
+# user session. A small supervisor loop owns the worker and starts it again
+# whenever it exits or is killed.
+#
+#   qa-worker-service.sh start               start unless running; clears a stop
+#   qa-worker-service.sh stop                stop the supervisor and its worker,
+#                                            and hold them stopped
+#   qa-worker-service.sh status              exit 0 if running, 3 if not
+set -euo pipefail
+
+usage() {
+    echo "usage: qa-worker-service.sh {start|stop|status}" >&2
+    exit 2
+}
+
+COMMAND="${1:-}"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF="${HERE}/$(basename "${BASH_SOURCE[0]}")"
+# shellcheck source=deploy/host-pidns.sh
+. "${HERE}/host-pidns.sh"
+
+STATE="${ORCH_STATE_DIR:-${HOME}/.local/state/factory}"
+if [[ "$COMMAND" == _supervise ]]; then
+    (($# >= 2)) || usage
+    STATE="$2"
+fi
+PIDFILE="${STATE}/qa-worker.pid"
+LOG="${STATE}/qa-worker.log"
+STOPPED="${STATE}/qa-worker.stopped"
+SERVICE_LOCK="${STATE}/qa-worker-service.lock"
+PROC="${ORCH_PROC_DIR:-/proc}"
+RESTART_SEC="${ORCH_QA_WORKER_RESTART_SEC:-5}"
+START_WAIT="${ORCH_QA_WORKER_START_WAIT:-15}"
+STOP_WAIT="${ORCH_QA_WORKER_STOP_WAIT:-60}"
+
+export PATH="${HOME}/.local/bin${PATH:+:${PATH}}:/usr/local/bin:/usr/bin:/bin:/usr/sbin"
+
+say() { printf '%s qa-worker-service: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+
+is_supervisor_argv() {
+    local -a argv=("$@")
+    local n=${#argv[@]}
+    ((n >= 3)) || return 1
+    [[ "${argv[n - 3]}" =~ (^|/)qa-worker-service\.sh$ &&
+        "${argv[n - 2]}" == _supervise && "${argv[n - 1]}" == "$STATE" ]]
+}
+
+running_pid() {
+    local pid command
+    local -a argv=()
+    [[ -r "$PIDFILE" ]] || return 1
+    pid="$(head -n 1 "$PIDFILE" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -d "$PROC" ]]; then
+        [[ -r "${PROC}/${pid}/cmdline" ]] || return 1
+        mapfile -d '' -t argv <"${PROC}/${pid}/cmdline" || return 1
+        is_supervisor_argv "${argv[@]}" || return 1
+    else
+        command="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || return 1
+        [[ "$command" == *"qa-worker-service.sh _supervise ${STATE}" ]] || return 1
+    fi
+    printf '%s\n' "$pid"
+}
+
+owns_pidfile() {
+    [[ "$(head -n 1 "$PIDFILE" 2>/dev/null || true)" == "$$" ]]
+}
+
+service_lock() {
+    mkdir -p "$STATE"
+    exec 9>>"$SERVICE_LOCK"
+    if command -v flock >/dev/null 2>&1; then
+        flock 9
+    elif command -v perl >/dev/null 2>&1; then
+        LC_ALL=C perl -MFcntl=:flock -e 'open(my $fh, ">&=", 9) or die "$!\n"; flock($fh, LOCK_EX) or die "$!\n"'
+    fi
+}
+
+supervise() {
+    local child="" status stopping=""
+    trap 'stopping=1; [[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null || true' TERM INT HUP
+    mkdir -p "$STATE"
+    printf '%s\n' "$$" >"${PIDFILE}.$$"
+    mv -f "${PIDFILE}.$$" "$PIDFILE"
+    export ORCH_DB="${ORCH_DB:-${STATE}/orch.db}"
+    export PYTHONUNBUFFERED=1
+    while [[ -z "$stopping" && ! -e "$STOPPED" ]]; do
+        if ! owns_pidfile; then
+            say "${PIDFILE} no longer names this supervisor (pid $$); exiting"
+            break
+        fi
+        say "starting orch qa-worker"
+        "${HOME}/.local/bin/orch" qa-worker 9>&- &
+        child=$!
+        [[ -z "$stopping" ]] || kill -TERM "$child" 2>/dev/null || true
+        status=0
+        wait "$child" || status=$?
+        while kill -0 "$child" 2>/dev/null; do
+            status=0
+            wait "$child" || status=$?
+        done
+        [[ -z "$stopping" && ! -e "$STOPPED" ]] || break
+        say "orch qa-worker exited ${status}; restarting in ${RESTART_SEC}s"
+        sleep "$RESTART_SEC" &
+        child=$!
+        [[ -z "$stopping" ]] || kill -TERM "$child" 2>/dev/null || true
+        wait "$child" || true
+    done
+    say "supervisor stopped"
+    if owns_pidfile; then
+        rm -f "$PIDFILE"
+    fi
+}
+
+start() {
+    local pid child i
+    mkdir -p "$STATE"
+    rm -f "$STOPPED"
+    if pid="$(running_pid)"; then
+        echo "qa worker supervisor already running (pid ${pid})"
+        return 0
+    fi
+    factory_detach bash "$SELF" _supervise "$STATE" >>"$LOG" 2>&1 </dev/null 9>&-
+    child=$!
+    for ((i = 0; i < START_WAIT * 10; i++)); do
+        if pid="$(running_pid)"; then
+            echo "started qa worker supervisor (pid ${pid})"
+            return 0
+        fi
+        if ! kill -0 "$child" 2>/dev/null; then
+            echo "qa worker supervisor exited at startup; see ${LOG}" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    echo "qa worker supervisor did not write ${PIDFILE} within ${START_WAIT}s; see ${LOG}" >&2
+    return 1
+}
+
+stop() {
+    local pid i
+    mkdir -p "$STATE"
+    : >"$STOPPED"
+    if ! pid="$(running_pid)"; then
+        echo "qa worker supervisor is not running"
+        return 0
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((i = 0; i < STOP_WAIT * 10; i++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "stopped qa worker supervisor (pid ${pid})"
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "qa worker supervisor (pid ${pid}) did not exit within ${STOP_WAIT}s" >&2
+    return 1
+}
+
+status() {
+    local pid
+    if pid="$(running_pid)"; then
+        echo "running (pid ${pid})"
+        return 0
+    fi
+    if [[ -e "$STOPPED" ]]; then
+        echo "stopped (held by ${STOPPED})"
+    else
+        echo "not running"
+    fi
+    return 3
+}
+
+case "$COMMAND" in
+    _supervise) supervise ;;
+    start) service_lock && start ;;
+    stop) service_lock && stop ;;
+    status) status ;;
+    *) usage ;;
+esac
