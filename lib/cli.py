@@ -218,6 +218,7 @@ from lib.commands.poll import (
     _runtime,
 )
 from lib.commands.wait import (
+    _orchestrator,
     _run_orchestrator,
     _wait_orchestrator,
 )
@@ -1005,94 +1006,6 @@ def _wait(argv: list[str]) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
-    return 0
-
-
-def _orchestrator(argv: list[str]) -> int:
-    from lib import orchestrator_pull
-
-    if not argv or argv[0] in ("-h", "--help"):
-        print(
-            "usage: orch orchestrator (ack | heartbeat | finish) <job-id> --token TOKEN [--db PATH] ...",
-            file=sys.stderr if not argv else sys.stdout,
-        )
-        return 0 if argv else 2
-    sub, rest = argv[0], argv[1:]
-    if sub not in ("ack", "heartbeat", "finish"):
-        print(f"orch orchestrator: unknown subcommand {sub!r}", file=sys.stderr)
-        return 2
-    parser = _Parser(prog=f"orch orchestrator {sub}", add_help=True)
-    parser.add_argument("job_id")
-    parser.add_argument("--token", required=True)
-    parser.add_argument("--db", type=Path)
-    if sub in ("ack", "heartbeat"):
-        parser.add_argument(
-            "--lease-seconds", type=float, default=orchestrator_pull.DEFAULT_LEASE_SECONDS
-        )
-    else:
-        parser.add_argument("--result", type=str)
-        parser.add_argument("--release", action="store_true")
-        parser.add_argument("--harness", type=str)
-        parser.add_argument("--repo", type=str, default="")
-        parser.add_argument("--tokens-in", type=int)
-        parser.add_argument("--tokens-cached", type=int, default=0)
-        parser.add_argument("--tokens-out", type=int)
-        parser.add_argument("--cost-usd", type=float)
-        parser.add_argument("--elapsed-seconds", type=float, default=0.0)
-        parser.add_argument("--turns", type=int, default=1)
-        parser.add_argument("--exit-code", type=int, default=0)
-        parser.add_argument("--exit-reason", type=str, default="done")
-    args = parser.parse_args(rest)
-    database = _db_path(args.db)
-    try:
-        if sub == "ack":
-            ok = orchestrator_pull.ack_wake(
-                database, args.job_id, lease_token=args.token, lease_seconds=args.lease_seconds
-            )
-        elif sub == "heartbeat":
-            ok = orchestrator_pull.heartbeat_wake(
-                database, args.job_id, lease_token=args.token, lease_seconds=args.lease_seconds
-            )
-        else:
-            usage = None
-            if (
-                args.harness is not None
-                or args.tokens_in is not None
-                or args.tokens_out is not None
-                or args.cost_usd is not None
-            ):
-                usage = orchestrator_pull.OrchestratorUsage(
-                    harness=args.harness or "orchestrator",
-                    repo=args.repo,
-                    tokens_in=args.tokens_in,
-                    tokens_cached=args.tokens_cached,
-                    tokens_out=args.tokens_out,
-                    cost_usd=args.cost_usd,
-                    elapsed_seconds=args.elapsed_seconds,
-                    turns=args.turns,
-                    exit_code=args.exit_code,
-                    exit_reason=args.exit_reason,
-                )
-            ok = orchestrator_pull.finish_wake(
-                database,
-                args.job_id,
-                lease_token=args.token,
-                result=args.result,
-                release=args.release,
-                usage=usage,
-            )
-    except ValueError as exc:
-        print(f"orch orchestrator {sub}: {exc}", file=sys.stderr)
-        return 2
-    except WaitError as exc:
-        print(f"orch orchestrator {sub}: {exc}", file=sys.stderr)
-        return 1
-    if not ok:
-        print(
-            f"orch orchestrator {sub}: lease not active or token mismatch for {args.job_id}",
-            file=sys.stderr,
-        )
-        return 1
     return 0
 
 
