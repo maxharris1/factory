@@ -86,6 +86,9 @@ succeeded, since the first listener that checked it started, so no
 listener restart (same or new PID) and no reboot resets the clock; while
 the tunnel loop holds, since the held record was written if that is
 earlier. A tunnel with none of these raises no item.
+A configured device probe down longer than DEVICE_UNREACHABLE_SECONDS is a
+"device-unreachable" item, timed the same way. While a device's probe is
+down, its waiters are down too, so they do not count as live.
 The item makes `orch health` exit 3 and is `needs_attention` in its JSON,
 which the hourly momentum check reads.
 
@@ -162,6 +165,8 @@ TUNNEL_SEEN = 405
 TUNNEL_HELD = "linear-webhook-tunnel.held"
 PORT_HELD = "port held by another owner"
 TUNNEL_DOWN = "tunnel-down"
+DEVICE_UNREACHABLE = "device-unreachable"
+DEVICE_UNREACHABLE_SECONDS = 15 * 60.0
 BAD_JOB_TIME = "bad-job-time"
 BAD_JOB_TIMES_SHOWN = 20
 _HELD_RECORD = re.compile(r"([1-9][0-9]{0,4}) ([A-Za-z0-9][A-Za-z0-9._@-]*)")
@@ -1395,8 +1400,10 @@ def build_report(
     code; `devices` are the factory checkouts' sync states; `tunnel_held`
     is the `PORT on HOST` the tunnel loop gave up on, if any, and
     `tunnel_held_since` when it wrote that record; a tunnel down longer than
-    `tunnel_alert_seconds` needs attention (None: never); `uptime` is
-    the reader's boot and monotonic clock at `now` (`_age`)."""
+    `tunnel_alert_seconds` needs attention (None: never), as does a device
+    probe down longer than DEVICE_UNREACHABLE_SECONDS, and that device's
+    waiters are down; `uptime` is the reader's boot and monotonic clock at
+    `now` (`_age`)."""
     checkout = checkout_version
     checkouts = tuple(devices)
     if rows is None and not tunnel_held:
@@ -1435,6 +1442,12 @@ def build_report(
     if tunnel_held:
         components = [replace(c, state=DOWN, reason=f"{PORT_HELD}: {tunnel_held}")
                       if c.component == TUNNEL else c for c in components]
+    unreachable = {c.device: c for c in components
+                   if c.component == DEVICE_PROBE and c.state == DOWN and c.configured
+                   and _down_since(c, None) is not None}
+    components = [replace(c, state=DOWN, reason=f"device {unreachable[c.device].reason}")
+                  if c.component == WAITER and c.device in unreachable else c
+                  for c in components]
     components.sort(key=lambda c: (COMPONENTS.index(c.component), c.bot, c.device))
     jobs: dict[str, list[str]] = {}
     for job_id, recipient in queued:
@@ -1453,6 +1466,11 @@ def build_report(
             flags.append(NoWaiter(harness, bot, tuple(jobs[harness])))
     attention = []
     for c in components:
+        if c.component == DEVICE_PROBE and c.device in unreachable:
+            since = _down_since(c, None)
+            if now - since > DEVICE_UNREACHABLE_SECONDS:
+                attention.append(Attention(DEVICE_UNREACHABLE, c.label, c.reason, since, c.anchor))
+            continue
         if (tunnel_alert_seconds is None or c.component != TUNNEL or c.state != DOWN
                 or not c.configured):
             continue
