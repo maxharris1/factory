@@ -343,6 +343,34 @@ def test_a_longer_cache_ttl_replays_an_entry_stored_under_a_shorter_one(server: 
     assert server.paths() == ["/repos/o/r"]
 
 
+def test_a_zero_cache_ttl_neither_replays_nor_stores(server: Server) -> None:
+    now = [100.0]
+    server.script("/zero", Reply(body="old"), Reply(body="fresh"))
+    http_client = client(server.port, clock=lambda: now[0])
+
+    zero = http_client.run(["api", "--cache", "0s", "zero"], None, 5)
+    cached = http_client.run(["api", "--cache", "1h", "zero"], None, 5)
+
+    assert (zero.replayed, zero.stdout) == (False, "old")
+    assert (cached.replayed, cached.stdout) == (False, "fresh")
+    assert server.paths() == ["/zero"] * 2
+
+
+def test_storing_one_entry_keeps_an_older_one_for_a_later_longer_read(server: Server) -> None:
+    now = [100.0]
+    server.script("/a", Reply(body="a1"), Reply(body="a2"))
+    server.script("/b", Reply(body="b1"))
+    http_client = client(server.port, clock=lambda: now[0])
+
+    http_client.run(["api", "--cache", "1s", "a"], None, 5)
+    now[0] += 2
+    http_client.run(["api", "--cache", "1s", "b"], None, 5)
+    later = http_client.run(["api", "--cache", "1h", "a"], None, 5)
+
+    assert (later.replayed, later.stdout) == (True, "a1")
+    assert server.paths() == ["/a", "/b"]
+
+
 def test_app_account_uses_its_app_token_and_others_use_the_login(server: Server, tmp_path: Path) -> None:
     gh = FakeGh()
     http_client = client(server.port, gh, app_dir(tmp_path))

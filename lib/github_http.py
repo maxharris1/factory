@@ -85,7 +85,7 @@ def parse_api_read(args: Sequence[str]) -> ApiRead | None:
         elif flag == "--cache":
             if not _TTL.fullmatch(value):
                 return None
-            ttl = sum(int(amount) * _TTL_UNIT_SECONDS[unit] for amount, unit in _TTL_PART.findall(value))
+            ttl = sum(int(amount) * _TTL_UNIT_SECONDS[unit] for amount, unit in _TTL_PART.findall(value)) or None
         else:
             name, colon, text = value.partition(":")
             name = name.strip()
@@ -311,7 +311,6 @@ class GitHubHttp:
         self._pool_size = pool_size
         self._idle: list[http.client.HTTPConnection] = []
         self._cache: dict[tuple[object, ...], tuple[float, Response]] = {}
-        self._horizon = 0.0
         self._lock = threading.Lock()
 
     def run(self, args: Sequence[str], account: str | None, timeout: float) -> GhResult | None:
@@ -367,14 +366,12 @@ class GitHubHttp:
 
     def _cached(self, key: tuple[object, ...], ttl: float) -> Response | None:
         with self._lock:
-            self._horizon = max(self._horizon, ttl)
             entry = self._cache.get(key)
         return entry[1] if entry is not None and self._clock() - entry[0] < ttl else None
 
     def _store(self, key: tuple[object, ...], response: Response) -> None:
         now = self._clock()
         with self._lock:
-            self._cache = {k: entry for k, entry in self._cache.items() if now - entry[0] < self._horizon}
             self._cache[key] = (now, response)
 
     def _exchange(self, read: ApiRead, token: str, deadline: _Deadline) -> Response:
