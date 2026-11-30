@@ -81,6 +81,12 @@ _SECRET_IN_TEXT = re.compile(
     r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
     re.IGNORECASE,
 )
+_USAGE_LIMIT_PATTERNS = (
+    re.compile(r"\b(?:usage limit|limit reached|hit your limit|rate limit|rate_limit_error)\b", re.IGNORECASE),
+    re.compile(r"\b(?:too many requests|quota exceeded|spending limit|out of extra usage)\b", re.IGNORECASE),
+    re.compile(r"\b(?:credit balance is too low|exceeded (?:your |the )?(?:usage|rate|monthly|weekly|daily) limit)\b", re.IGNORECASE),
+    re.compile(r"(?:^|\b)(?:http|status|error:?)\s*429\b|\b429\s+too many requests\b", re.IGNORECASE),
+)
 
 _CLI_ENV_ALLOWLIST = frozenset(
     {
@@ -211,6 +217,12 @@ class VersionRequest:
 
 
 @dataclass(frozen=True)
+class LaunchAccount:
+    config_dir: str | None = None
+    cli_environment: str | None = None
+
+
+@dataclass(frozen=True)
 class LaunchRequest:
     repo: str
     base_ref: str
@@ -219,8 +231,7 @@ class LaunchRequest:
     work_root: str
     repo_cache: str
     lane_id: str
-    config_dir: str | None = None
-    cli_environment: str | None = None
+    accounts: tuple[LaunchAccount, ...] = (LaunchAccount(),)
     model: str | None = None
     claude_binary: str = DEFAULT_CLAUDE_BINARY
     git_binary: str = DEFAULT_GIT_BINARY
@@ -304,6 +315,20 @@ def _sanitize_error_text(text: str, *, max_len: int = 240) -> str:
 
 def _message_text(text: str) -> str:
     return _LOCATION_IN_TEXT.sub("<location>", _strip_ansi(text))
+
+
+def is_usage_limit(text: str) -> bool:
+    plain = _message_text(text)
+    return any(pattern.search(plain) for pattern in _USAGE_LIMIT_PATTERNS)
+
+
+def _hit_usage_limit(returncode: int, output: str) -> bool:
+    if _looks_like_trust_prompt(output):
+        return False
+    if returncode != 0:
+        return is_usage_limit(output)
+    err_text = launch_payload_error(output)
+    return err_text is not None and is_usage_limit(err_text)
 
 
 def _is_outage(text: str) -> bool:
@@ -1084,10 +1109,6 @@ def _parse_launch_request(raw: Mapping[str, object]) -> LaunchRequest:
     if not isinstance(brief_raw, str) or not brief_raw or "\x00" in brief_raw:
         raise _ExecError("invalid_request", "brief must be a non-empty string without NUL bytes")
 
-    cli_environment = _validate_optional_single_line_str(raw.get("cli_environment"), "cli_environment")
-    if cli_environment is not None and not _SAFE_OPTION_VALUE.fullmatch(cli_environment):
-        raise _ExecError("invalid_request", f"unsafe cli_environment: {cli_environment!r}")
-
     model = _validate_optional_single_line_str(raw.get("model"), "model")
     if model is not None and not _SAFE_OPTION_VALUE.fullmatch(model):
         raise _ExecError("invalid_request", f"unsafe model: {model!r}")
@@ -1100,14 +1121,28 @@ def _parse_launch_request(raw: Mapping[str, object]) -> LaunchRequest:
         work_root=_validate_single_line_str(raw.get("work_root"), "work_root"),
         repo_cache=_validate_single_line_str(raw.get("repo_cache"), "repo_cache"),
         lane_id=_validate_single_line_str(raw.get("lane_id"), "lane_id"),
-        config_dir=_validate_optional_single_line_str(raw.get("config_dir"), "config_dir"),
-        cli_environment=cli_environment,
+        accounts=_parse_launch_accounts(raw.get("accounts", [{}])),
         model=model,
         claude_binary=_str_or_default(raw, "claude_binary", DEFAULT_CLAUDE_BINARY),
         git_binary=_str_or_default(raw, "git_binary", DEFAULT_GIT_BINARY),
         timeout=_validate_timeout(raw.get("timeout"), "timeout", DEFAULT_LAUNCH_TIMEOUT),
         git_timeout=_validate_timeout(raw.get("git_timeout"), "git_timeout", DEFAULT_GIT_TIMEOUT),
     )
+
+
+def _parse_launch_accounts(raw: object) -> tuple[LaunchAccount, ...]:
+    if not isinstance(raw, list):
+        raise _ExecError("invalid_request", "accounts must be a list")
+    accounts: list[LaunchAccount] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            raise _ExecError("invalid_request", "each account must be a JSON object")
+        cli_environment = _validate_optional_single_line_str(entry.get("cli_environment"), "cli_environment")
+        if cli_environment is not None and not _SAFE_OPTION_VALUE.fullmatch(cli_environment):
+            raise _ExecError("invalid_request", f"unsafe cli_environment: {cli_environment!r}")
+        config_dir = _validate_optional_single_line_str(entry.get("config_dir"), "config_dir")
+        accounts.append(LaunchAccount(config_dir=config_dir, cli_environment=cli_environment))
+    return tuple(accounts)
 
 
 def _parse_stop_request(raw: Mapping[str, object]) -> StopRequest:
@@ -1246,7 +1281,9 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                 "checkout": receipt["checkout"],
                 "config_dir": receipt["config_dir"],
             }
-        reply = _launch_session(req, environ, home, work_root)
+        if not req.accounts:
+            raise _ExecError("no_account", "no account is eligible to launch this lane")
+        reply, account = _launch_session(req, environ, home, work_root)
         launch_output = str(reply["output"])
         session_id, view_url, machine = launch_fields(launch_output)
         failed = launch_payload_error(launch_output) is not None or _looks_like_trust_prompt(launch_output)
@@ -1259,18 +1296,17 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                     "url": view_url,
                     "machine": machine,
                     "checkout": str(reply["checkout"]),
-                    "config_dir": req.config_dir,
+                    "config_dir": account.config_dir,
                 },
             )
-        return {**reply, "config_dir": req.config_dir}
+        return {**reply, "config_dir": account.config_dir}
 
 
 def _launch_session(
     req: LaunchRequest, environ: Mapping[str, str], home: Path, work_root: Path
-) -> dict[str, object]:
+) -> tuple[dict[str, object], LaunchAccount]:
     cache_root = assert_safe_host_path(req.repo_cache, home=home)
     _assert_safe_source(req.remote_url, home=home)
-    cli_env = build_claude_env(environ, req.config_dir)
 
     owner, name = req.repo.split("/", 1)
     repo_cache = cache_root / f"{owner}__{name}.git"
@@ -1281,13 +1317,6 @@ def _launch_session(
     assert_safe_host_path(raw_checkout, home=home)
     checkout_lock = assert_safe_host_path(raw_checkout.parent / f"{raw_checkout.name}.lock", home=home)
 
-    argv = [req.claude_binary]
-    if req.cli_environment:
-        argv.extend(["--environment", req.cli_environment])
-    if req.model:
-        argv.extend(["--model", req.model])
-    argv.extend(["--cloud", req.brief])
-
     with _file_lock(checkout_lock):
         checkout = _prepare_checkout(
             req,
@@ -1297,26 +1326,11 @@ def _launch_session(
             env=environ,
             home=home,
         )
-        try:
-            proc = _run_pty(argv, cwd=checkout, env=cli_env, timeout=req.timeout)
-        except _TrustPromptDetected as exc:
-            raise _ExecError(
-                "trust_prompt",
-                f"claude workspace trust is not accepted for {checkout}",
-                output=exc.output,
-                checkout=str(checkout),
-            ) from None
-        except FileNotFoundError:
-            raise _ExecError("not_found", "claude binary is not installed", checkout=str(checkout)) from None
-        except subprocess.TimeoutExpired as exc:
-            raise _ExecError(
-                "timeout",
-                "claude --cloud launch timed out",
-                output=_bounded_text(exc.output),
-                checkout=str(checkout),
-            ) from None
-        except OSError as exc:
-            raise _ExecError("os_error", f"claude invocation failed: {exc}", checkout=str(checkout)) from None
+        last = len(req.accounts) - 1
+        for index, account in enumerate(req.accounts):
+            proc = _launch_claude(req, account, checkout, environ)
+            if index == last or not _hit_usage_limit(proc.returncode, proc.stdout or ""):
+                break
 
     output = proc.stdout or ""
     if proc.returncode != 0:
@@ -1328,7 +1342,38 @@ def _launch_session(
             output=output,
             checkout=str(checkout),
         )
-    return {"ok": True, "returncode": 0, "output": output, "checkout": str(checkout)}
+    return {"ok": True, "returncode": 0, "output": output, "checkout": str(checkout)}, account
+
+
+def _launch_claude(
+    req: LaunchRequest, account: LaunchAccount, checkout: Path, environ: Mapping[str, str]
+) -> subprocess.CompletedProcess[str]:
+    argv = [req.claude_binary]
+    if account.cli_environment:
+        argv.extend(["--environment", account.cli_environment])
+    if req.model:
+        argv.extend(["--model", req.model])
+    argv.extend(["--cloud", req.brief])
+    try:
+        return _run_pty(argv, cwd=checkout, env=build_claude_env(environ, account.config_dir), timeout=req.timeout)
+    except _TrustPromptDetected as exc:
+        raise _ExecError(
+            "trust_prompt",
+            f"claude workspace trust is not accepted for {checkout}",
+            output=exc.output,
+            checkout=str(checkout),
+        ) from None
+    except FileNotFoundError:
+        raise _ExecError("not_found", "claude binary is not installed", checkout=str(checkout)) from None
+    except subprocess.TimeoutExpired as exc:
+        raise _ExecError(
+            "timeout",
+            "claude --cloud launch timed out",
+            output=_bounded_text(exc.output),
+            checkout=str(checkout),
+        ) from None
+    except OSError as exc:
+        raise _ExecError("os_error", f"claude invocation failed: {exc}", checkout=str(checkout)) from None
 
 
 def _op_stop(req: StopRequest, environ: Mapping[str, str], home: Path) -> dict[str, object]:

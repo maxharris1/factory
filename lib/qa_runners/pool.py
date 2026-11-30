@@ -117,25 +117,37 @@ class AccountPool(Generic[T]):
         self._targets = tuple(targets)
         self._account_states = account_states
 
-    def launch(self, attempt: Callable[[AccountTarget[T]], R]) -> R:
+    def plan(self) -> AccountPlan[T]:
         accounts = [target.account for target in self._targets]
         read = self._account_states(accounts) if self._account_states is not None else {}
         states = {account: read.get(account, AccountState()) for account in accounts}
-        limited = any(state.limited for state in states.values())
         ranked = sorted(
             (_rank(states[target.account], index), target)
             for index, target in enumerate(self._targets)
             if states[target.account].eligible
         )
+        return AccountPlan(tuple(target for _, target in ranked), any(state.limited for state in states.values()))
+
+    def launch(self, attempt: Callable[[AccountTarget[T]], R]) -> R:
+        plan = self.plan()
         last_limit: UsageLimit | None = None
-        for _, target in ranked:
+        for target in plan.order:
             try:
                 return attempt(target)
             except UsageLimit as error:
                 last_limit = error
-        if limited or last_limit is not None:
-            raise UsageLimit("every pooled account is at its usage limit or unavailable") from last_limit
-        raise LaunchFailed("no pooled account is signed in and unpaused")
+        raise plan.exhausted(last_limit) from last_limit
+
+
+@dataclass(frozen=True)
+class AccountPlan(Generic[T]):
+    order: tuple[AccountTarget[T], ...]
+    limited: bool
+
+    def exhausted(self, last_limit: UsageLimit | None) -> UsageLimit | LaunchFailed:
+        if self.limited or last_limit is not None:
+            return UsageLimit("every pooled account is at its usage limit or unavailable")
+        return LaunchFailed("no pooled account is signed in and unpaused")
 
 
 def _rank(state: AccountState, index: int) -> tuple[float, int, int, tuple[float, int], int]:
