@@ -605,8 +605,8 @@ order:
    keys of every job and each key over 1 KB of every cold job (finished, with
    its ticket merged, done or abandoned), runs `VACUUM` and
    `wal_checkpoint(TRUNCATE)`, and prints the rows and bytes moved, the backup
-   path and the database size before and after. Without `--vacuum` it spills and leaves the file size
-   alone. `orch poll` and `orch wait` never vacuum.
+   path and the database size before and after. Without `--vacuum` it spills
+   and leaves the file size alone. `orch poll` and `orch wait` never vacuum.
 4. Start the poller and the waiters again.
 
 To undo it, stop them, move `orch.db` and its `-wal` and `-shm` aside (`orch
