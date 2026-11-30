@@ -1492,8 +1492,12 @@ def test_dispatcher_and_poller_modules_do_not_import_the_waiter_or_job_run() -> 
 
 
 def test_orch_poll_never_reaches_the_waiter() -> None:
-    tree = ast.parse((ROOT / "lib" / "cli.py").read_text(encoding="utf-8"))
-    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    functions = {
+        node.name: node
+        for path in (ROOT / "lib" / "cli.py", *sorted((ROOT / "lib" / "commands").glob("*.py")))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef)
+    }
     for name in ("_poll", "_runtime", "_init_db"):
         names = {
             n.id for n in ast.walk(functions[name]) if isinstance(n, ast.Name)

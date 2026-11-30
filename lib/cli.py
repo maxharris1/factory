@@ -222,15 +222,10 @@ from lib.commands.qa import (
     _qa_worker,
 )
 from lib.commands.poll import (
-    _classify_update,
     _feeder,
-    _hold_carry,
     _migrate_usage,
     _moved_head_probe,
-    _qa_diff,
-    _rebase_check,
-    _retarget_delta_probe,
-    _stack_bounds_probe,
+    _runtime,
 )
 
 # `orch job run` could not start a remote job (preflight or checkout failed,
@@ -1618,112 +1613,6 @@ def _inline_bytes(connection: sqlite3.Connection) -> int:
 def _file_bytes(database: Path) -> int:
     wal = Path(f"{database.resolve()}-wal")
     return database.stat().st_size + (wal.stat().st_size if wal.exists() else 0)
-
-
-def _runtime(
-    db_path: Path | None,
-    orch_path: Path | None,
-    *,
-    create: bool,
-    machines_path: Path | None = None,
-) -> tuple[Dispatcher, LivePollSource]:
-    config = _runtime_config(orch_path)
-    if not create and not config.trusted_logins:
-        raise ValueError("trusted_logins is required for polling")
-    if (
-        not create
-        and any(project.linear_project_ids for project in config.projects)
-        and not config.trusted_linear_users
-    ):
-        raise ValueError("trusted_linear_users is required for Linear polling")
-    if (
-        config.driver == "grok"
-        and config.grok is None
-        and any(project.grok_webhook for project in config.projects)
-    ):
-        raise ValueError("grok webhook env names are required for polling")
-    path = _db_path(db_path)
-    queue = (
-        SQLiteJobQueue(path, clock=time.time)
-        if create
-        else open_queue(path)
-    )
-    trusted: dict[str, dict[str, frozenset[str]]] = {
-        "github": dict(config.trusted_logins),
-        "linear": dict(config.trusted_linear_users),
-    }
-    if create and not any(trusted.values()):
-        trusted["github"]["init-db"] = frozenset({"init-db"})
-    delivery = wake_delivery(config)
-    t8 = T8Hook()
-    source = LivePollSource(
-        config,
-        risks=None if create else IntakeRisks(path),
-        fed_pulls=None if create else FedPulls(path),
-        gh_cache=None if create else GhCacheExpiries(path),
-        required_globs=None if create else RequiredGlobs(path),
-    )
-    devices = None
-    machines = None
-    if not create:
-        machines = _machines_config(machines_path, required=False)
-        if machines is not None:
-            from lib import self_deploy
-
-            transport = SshTransport()
-            repo = self_deploy.own_repo(ROOT)
-            devices = DeviceMonitor(
-                _device_pool(queue, machines, machines_path, orch=orch_path),
-                machines,
-                transport,
-                machines_path=_machines_path(machines_path),
-                memory=functools.partial(read_memory, transport),
-                sign_ins=functools.partial(usage_refresh.poll_pass, queue, SshTransport(), repo),
-                device_wake=functools.partial(device_wake.announce, queue, repo),
-            )
-    feeder = None
-    if not create and any(project.intake is not None for project in config.projects):
-        feeder = _feeder(config, queue, machines, source)
-    dispatcher = Dispatcher(
-        path,
-        queue,
-        trusted_logins=trusted,
-        review_actions=source.review_actions_by_repo(),
-        grok_delivery=delivery,
-        projects=config.projects,
-        hooks=(T7Hook(), t8),
-        devices=devices,
-        job_states=config.job_states,
-        log=lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True),
-        feeder=feeder,
-        update_classifier=_classify_update,
-        rebase_classifier=_rebase_check,
-        approvals=approvals(config),
-        refused_harnesses=config.refused_harnesses,
-        ci_logs=source.github.failed_run_logs,
-        ci_rerun=source.github.rerun_failed_jobs,
-        ci_full_rerun=source.github.rerun_workflow_runs,
-        ci_base_checks=source.github.base_checks,
-        ci_runs=source.github.run_jobs,
-        ci_job_log=source.github.job_log,
-        ci_pool=source.github.list_runners,
-        hold_carry=_hold_carry,
-        qa_diff=_qa_diff,
-        moved_head=_moved_head_probe,
-        stack_bounds=_stack_bounds_probe,
-        retarget_delta=_retarget_delta_probe,
-    )
-    source.error_sink = dispatcher.record_poll_error
-    source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)
-    source.github.warning_sink = source.warning_sink
-    source.deferral_sink = dispatcher.record_poll_deferral
-    source.terminal_sink = dispatcher.record_terminal
-    if config.linear_webhook is not None:
-        source.linear_dirty = linear_webhook.LinearDirtyQueue(path)
-        source.active_tickets = dispatcher.active_job_tickets
-        source.unpolled_tickets = dispatcher.unpolled_linear_tickets
-    t8.shipper = ReviewShipper(dispatcher, source)
-    return dispatcher, source
 
 
 def _job(argv: list[str]) -> int:
