@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import gzip
+import hashlib
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,7 @@ from lib.state_backup import (
     labelled_backup,
     prune_labelled,
     prune_snapshots,
+    prune_unlabelled,
     restore,
     weekly_snapshot,
 )
@@ -972,3 +974,298 @@ def test_eval_report_names_gunzip_for_a_compressed_baseline(tmp_path: Path, caps
 
     assert code == 1
     assert f"gunzip -k {compressed}" in capsys.readouterr().err
+SQLITE = b"SQLite format 3\x00"
+
+
+@pytest.fixture(autouse=True)
+def _scan_only_this_process(tmp_path_factory, monkeypatch) -> None:
+    from lib import job_cleanup
+
+    proc = tmp_path_factory.mktemp("proc")
+    (proc / "self").symlink_to(f"/proc/{os.getpid()}")
+    (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+    monkeypatch.setattr(job_cleanup, "PROC", proc)
+
+
+def _db_file(path: Path, age: timedelta, body: bytes = b"") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(SQLITE + body + path.name.encode())
+    stamp = (NOW - age).timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _unlabelled_layout(tmp_path: Path, rolling_age: timedelta = timedelta(hours=1)):
+    state = tmp_path / "state"
+    root = tmp_path / "backup"
+    live = _db_file(state / "orch.db", timedelta(days=30))
+    for suffix in ("-wal", "-shm", ".tmp"):
+        _db_file(state / f"orch.db{suffix}", timedelta(days=30))
+    rolling = _db_file(root / "orch.db", rolling_age)
+    _db_file(root / "weekly" / "orch-2020-01-06.db", timedelta(days=900))
+    _db_file(root / "manual" / "orch-20200101T000000Z-x.db", timedelta(days=900))
+    return state, root, live, rolling
+
+
+def _digests(directory: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_unlabelled_keeps_newest_five_and_under_48h(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    old = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 11)]
+    young = [_db_file(root / f"orch.db.pre-{hours}h", timedelta(hours=hours)) for hours in (1, 47)]
+    old_in_root = [
+        _db_file(root / f"pre-cursor-usage-{days}", timedelta(days=days)) for days in range(3, 9)
+    ]
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {*old[5:], *old_in_root[3:]}
+    for path in [*old[:5], *young, *old_in_root[:3]]:
+        assert path.exists(), path
+        assert kept[path] in {"newest", "young"}
+    assert kept[young[1]] == "young"
+    for path in [*old[5:], *old_in_root[3:]]:
+        assert not path.exists(), path
+
+
+def test_unlabelled_age_is_the_newest_of_copy_wal_and_shm(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 9)]
+    _db_file(state / "orch.db.bak-8-wal", timedelta(hours=2))
+
+    removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {copies[4]}
+    assert kept[copies[5]] in {"newest", "young"}
+
+
+def test_unlabelled_never_touches_live_wal_shm_tmp_rolling(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 12):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+        _db_file(root / f"orch.db.bak-{days}", timedelta(days=days))
+    _db_file(root / "orch.db.tmp", timedelta(days=30))
+    protected = [live, *(state / f"orch.db{s}" for s in ("-wal", "-shm", ".tmp")), rolling,
+                 root / "orch.db.tmp"]
+    before = {path: path.read_bytes() for path in protected}
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert removed
+    assert {path: path.read_bytes() for path in protected} == before
+    assert not set(removed) & set(protected)
+
+
+def test_unlabelled_leaves_weekly_and_manual(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    _db_file(root / "weekly" / "orch.db.bak-old", timedelta(days=900))
+    _db_file(root / "manual" / "orch.db.bak-old", timedelta(days=900))
+    for days in range(3, 12):
+        _db_file(root / f"orch.db.bak-{days}", timedelta(days=days))
+    weekly, manual = _digests(root / "weekly"), _digests(root / "manual")
+
+    prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert _digests(root / "weekly") == weekly
+    assert _digests(root / "manual") == manual
+
+
+def test_unlabelled_takes_wal_shm_with_copy(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 10)]
+    for copy in copies:
+        for suffix in ("-wal", "-shm"):
+            _db_file(copy.with_name(copy.name + suffix), timedelta(days=60))
+
+    removed, _ = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == set(copies[5:])
+    for copy in copies[5:]:
+        assert removed[copy] > 0
+        assert not any(copy.with_name(copy.name + s).exists() for s in ("", "-wal", "-shm"))
+    for copy in copies[:5]:
+        assert all(copy.with_name(copy.name + s).exists() for s in ("", "-wal", "-shm"))
+
+
+def test_unrecognised_name_kept_and_reported(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    odd = [
+        _db_file(state / "orch.db.weird", timedelta(days=90)),
+        _db_file(state / "orch.db.bak", timedelta(days=90)),
+        _db_file(root / "orch-copy.db", timedelta(days=90)),
+        _db_file(root / "orch.db.bak-x.lock", timedelta(days=90)),
+    ]
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert removed == {}
+    for path in odd:
+        assert path.exists()
+        assert kept[path] == "unrecognised"
+
+
+def test_non_sqlite_match_kept(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 10):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+    text = state / "orch.db.bak-notes"
+    text.write_bytes(b"not a database at all")
+    os.utime(text, ((NOW - timedelta(days=99)).timestamp(),) * 2)
+
+    removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert text.exists()
+    assert text not in removed
+    assert kept[text] == "not-sqlite"
+
+
+def test_hardlink_to_live_kept(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 10):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+    linked = state / "orch.db.bak-linked"
+    os.link(live, linked)
+    rolling_link = root / "orch.db.pre-rolling"
+    os.link(rolling, rolling_link)
+    for days in range(3, 10):
+        _db_file(root / f"orch.db.bak-{days}", timedelta(days=days))
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert linked.exists() and rolling_link.exists()
+    assert kept[linked] == "live"
+    assert kept[rolling_link] == "rolling"
+    assert live.read_bytes().startswith(SQLITE)
+
+
+def _stale_by_age(rolling: Path) -> None:
+    os.utime(rolling, ((NOW - timedelta(hours=24, seconds=1)).timestamp(),) * 2)
+
+
+def _replaced_by_directory(rolling: Path) -> None:
+    rolling.unlink()
+    rolling.mkdir()
+    os.utime(rolling, (NOW.timestamp(),) * 2)
+
+
+def _not_sqlite(rolling: Path) -> None:
+    rolling.write_bytes(b"not a database at all")
+    os.utime(rolling, (NOW.timestamp(),) * 2)
+
+
+@pytest.mark.parametrize(
+    "spoil", [_stale_by_age, Path.unlink, _replaced_by_directory, _not_sqlite]
+)
+def test_stale_rolling_backup_blocks_prune(tmp_path: Path, spoil) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    spoil(rolling)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 12)]
+
+    removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+
+    assert removed == {}
+    assert all(copy.exists() for copy in copies)
+    assert {kept[copy] for copy in copies[5:]} == {"rolling-backup-stale"}
+
+
+def _sqlite_copy(path: Path, age: timedelta) -> Path:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE t (x)")
+        connection.execute("INSERT INTO t VALUES (1)")
+        connection.commit()
+    os.utime(path, ((NOW - age).timestamp(),) * 2)
+    return path
+
+
+def _hold_with_sqlite(copy: Path):
+    connection = sqlite3.connect(f"{copy.resolve().as_uri()}?mode=ro", uri=True)
+    assert connection.execute("SELECT x FROM t").fetchall() == [(1,)]
+    return connection
+
+
+def _hold_its_wal(copy: Path):
+    wal = copy.with_name(copy.name + "-wal")
+    _db_file(wal, timedelta(days=60))
+    return open(wal, "rb")
+
+
+@pytest.mark.parametrize("hold", [_hold_with_sqlite, _hold_its_wal])
+def test_unlabelled_keeps_a_copy_held_open(tmp_path: Path, hold) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_sqlite_copy(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 10)]
+    held = copies[-1]
+
+    with closing(hold(held)):
+        held_files = sorted(state.glob(held.name + "*"))
+        removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {copies[5]}
+    assert kept[held] == "held-open"
+    assert all(path.exists() for path in held_files)
+
+
+def test_unlabelled_holding_one_copy_keeps_no_other_copy_sharing_its_prefix(
+    tmp_path: Path,
+) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for index in range(5):
+        _sqlite_copy(state / f"orch.db.bak-new-{index}", timedelta(hours=80 + index))
+    extra = _sqlite_copy(state / "orch.db.bak-20260901-extra", timedelta(hours=85))
+    unopened = _sqlite_copy(state / "orch.db.bak-20260901", timedelta(hours=86))
+
+    with closing(_hold_with_sqlite(extra)):
+        removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {unopened}
+    assert not unopened.exists()
+    assert kept[extra] == "held-open"
+    assert extra.exists()
+
+
+def test_unlabelled_removes_nothing_when_the_held_scan_fails(tmp_path: Path, monkeypatch) -> None:
+    from lib import job_cleanup
+
+    monkeypatch.setattr(job_cleanup, "jobs_held_open", lambda directory: None)
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 10)]
+
+    removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert removed == {}
+    assert all(copy.exists() for copy in copies)
+    assert {kept[copy] for copy in copies[5:]} == {"held-scan-failed"}
+
+
+def test_unlabelled_dry_run_deletes_nothing(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    for days in range(3, 12):
+        _db_file(state / f"orch.db.bak-{days}", timedelta(days=days))
+        _db_file(root / f"orch.db.pre-{days}", timedelta(days=days))
+    before = _digests(tmp_path)
+
+    dry, dry_kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling, dry_run=True)
+
+    assert _digests(tmp_path) == before
+    assert len(dry) == 8
+    real, real_kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
+    assert real == dry
+    assert real_kept == dry_kept
+
+
+def test_unlabelled_of_a_missing_directory_removes_nothing(tmp_path: Path) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+
+    assert prune_unlabelled([tmp_path / "absent"], NOW, live=live, rolling=rolling) == ({}, {})
+
+
+def test_unlabelled_policy_no_looser_than_labelled() -> None:
+    from lib import state_backup
+
+    assert state_backup.KEEP_LABELLED == 5
+    assert state_backup.LABELLED_MIN_AGE == timedelta(hours=48)

@@ -6,7 +6,6 @@ import argparse
 import contextlib
 import fcntl
 import functools
-import getpass
 import json
 import os
 import re
@@ -28,8 +27,6 @@ from types import FrameType
 from typing import Any
 
 from lib import (
-    account_doctor,
-    account_home,
     codex_rollout,
     codex_sandbox,
     containers,
@@ -96,7 +93,7 @@ from lib.linear_upload import HttpLinear
 from lib.qa_cloud import QaWorker
 from lib.qa_storage import S3Storage, StorageError, sweep
 from lib.pstack_models import rules_text
-from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
+from lib.pstack_pin import Mode, install_skills, remove_claude_extras, unstable_checkout
 from lib.handoff_check import (
     Expected,
     Read,
@@ -205,6 +202,9 @@ from lib.commands.wait import (
     _wait_orchestrator,
 )
 from lib.commands.ops import (
+    _accounts,
+    _accounts_doctor,
+    _accounts_prepare,
     _eval_report,
     _linear_webhook,
     _log_message,
@@ -1997,71 +1997,3 @@ def _read_brief(path: str | None) -> bytes | None:
     if len(data) > MAX_BRIEF_BYTES:
         raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
     return data
-
-
-def _accounts(argv: list[str]) -> int:
-    if argv[:1] == ["signin-broker"]:
-        from lib import signin_broker
-
-        return signin_broker.main(argv[1:])
-    parser = _Parser(prog="orch accounts", add_help=True, allow_abbrev=False)
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    prepare = commands.add_parser("prepare", allow_abbrev=False)
-    prepare.add_argument("--device", required=True)
-    prepare.add_argument("--account")
-    prepare.add_argument("--machines", type=Path)
-    prepare.set_defaults(run=_accounts_prepare)
-    doctor = commands.add_parser("doctor", allow_abbrev=False)
-    doctor.add_argument("--db", type=Path)
-    doctor.add_argument("--machines", type=Path)
-    doctor.add_argument("--json", action="store_true")
-    doctor.set_defaults(run=_accounts_doctor)
-    args = parser.parse_args(argv)
-    return args.run(args, f"orch accounts {args.command}")
-
-
-def _accounts_prepare(args: argparse.Namespace, prog: str) -> int:
-    try:
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        changes = account_home.prepare(
-            machines, args.device, getpass.getuser(), Path.home(), args.account
-        )
-    except ValueError as exc:
-        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 2
-    except OSError as exc:
-        print(f"{prog}: {exc}", file=sys.stderr)
-        return 1
-    for change in changes:
-        print(f"{change.action} {change.path}" + (f" ({change.detail})" if change.detail else ""))
-    if not changes:
-        print("ok: nothing to change")
-    return 1 if any(change.action == "conflict" for change in changes) else 0
-
-
-def _accounts_doctor(args: argparse.Namespace, prog: str) -> int:
-    from lib import self_deploy
-
-    try:
-        path = _db_path(args.db)
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        with contextlib.closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as connection:
-            rows = account_doctor.run(
-                connection, machines, SshTransport(), time.time(), self_deploy.own_repo(ROOT)
-            )
-    except (ValueError, WaitError) as exc:
-        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 2
-    except (sqlite3.Error, OSError) as exc:
-        print(f"{prog}: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps([asdict(row) for row in rows]))
-        return 0
-    for row in rows:
-        print(f"{row.account}@{row.device} {row.status} {row.auth_method or '-'} {row.detail}".rstrip())
-    return 0
-
-
