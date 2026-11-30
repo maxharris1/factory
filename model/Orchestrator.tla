@@ -73,7 +73,7 @@ LinearFrom == HandoffFrom \cup {
   "handed-off-externally"
 }
 
-Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound", "Stall"}
+Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound", "Stall", "CiGuard"}
 
 QaRuns == {"none", "running", "pass", "fail", "env-failed", "not-required"}
 
@@ -117,7 +117,7 @@ Init ==
        covered: {FALSE}, planOk: {FALSE}, questionsDone: {FALSE},
        byHand: {FALSE}, reopenHold: {FALSE}, rebase: {"none"},
        stack: {"none", "parent"}, stopOn: {"rounds", "convergence"},
-       startBeforeCi: {FALSE}
+       startBeforeCi: BOOLEAN
      ]
   /\ counts = [
        round |-> 0, gate |-> 0,
@@ -376,6 +376,35 @@ T2ReadyGreen ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
+T2ReadyPending ==
+  /\ "T2" \notin Omit
+  /\ flags.startBeforeCi
+  /\ state \in {"building", "fixing"}
+  /\ flags.rebase = "none"
+  /\ state' = "review"
+  /\ paused' = "none"
+  /\ external' = external
+  /\ configOk' = configOk
+  /\ flags' = [flags EXCEPT !.covered = FALSE]
+  /\ counts' = [counts EXCEPT !.deaths = 0]
+  /\ \/ /\ cap = 0
+        /\ cap' \in {1, 3}
+     \/ /\ cap \in {1, 3}
+        /\ cap' = cap
+  /\ QaFollowsHead
+  /\ ci' = "pending"
+
+CiSettles ==
+  /\ state = "review"
+  /\ ci = "pending"
+  /\ ci' \in {"green", "red"}
+  /\ UNCHANGED <<state, paused, cap, configOk, flags, counts, external, qa>>
+
+ReviseReadsCi == ci # "pending" /\ (ci = "red" => counts.gate < 2)
+
+ReviseGate(c) ==
+  IF ~flags.startBeforeCi THEN c ELSE [c EXCEPT !.gate = IF ci = "red" THEN @ + 1 ELSE 0]
+
 PastCap == counts.round > cap + counts.extra
 
 AtCap == counts.round + 1 >= cap + counts.extra
@@ -455,6 +484,7 @@ T6JobStuck ==
 \* A REVISE also replaces a held APPROVE (T4H, issue #86).
 T3Revise ==
   /\ "T3" \notin Omit
+  /\ ReviseReadsCi
   /\ state \in {"review", "awaiting-ok"}
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
@@ -462,17 +492,18 @@ T3Revise ==
        /\ ~Stalls(low)
        /\ \/ /\ ~AtCap
              /\ state' = "fixing"
-             /\ counts' = Counted([counts EXCEPT !.round = @ + 1, !.deaths = 0], low)
+             /\ counts' = ReviseGate(Counted([counts EXCEPT !.round = @ + 1, !.deaths = 0], low))
           \/ /\ AtCap
              /\ ~Conv \/ flags.rebase = "review"
              /\ state' = "capped"
-             /\ counts' = Counted([counts EXCEPT !.round = cap + counts.extra, !.deaths = 0], low)
+             /\ counts' = ReviseGate(Counted([counts EXCEPT !.round = cap + counts.extra, !.deaths = 0], low))
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 \* #2150. Past the cap, the round saturates for TLC, as in T3Repeat.
 T3Continue ==
   /\ "T3" \notin Omit
+  /\ ReviseReadsCi
   /\ state \in {"review", "awaiting-ok"}
   /\ Conv /\ AtCap /\ flags.rebase # "review"
   /\ state' = "fixing"
@@ -480,20 +511,21 @@ T3Continue ==
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
   /\ \E low \in Lows :
        /\ ~Stalls(low)
-       /\ counts' = Counted([counts EXCEPT !.deaths = 0, !.extra = 1,
-            !.round = IF PastCap THEN @ ELSE @ + 1], low)
+       /\ counts' = ReviseGate(Counted([counts EXCEPT !.deaths = 0, !.extra = 1,
+            !.round = IF PastCap THEN @ ELSE @ + 1], low))
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 T3Stalled ==
   /\ "T3" \notin Omit
+  /\ ReviseReadsCi
   /\ state \in {"review", "awaiting-ok"}
   /\ Conv /\ counts.flat >= 1
   /\ state' = "capped"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
-  /\ counts' = Counted([counts EXCEPT !.deaths = 0,
-       !.round = IF PastCap THEN @ ELSE @ + 1], FALSE)
+  /\ counts' = ReviseGate(Counted([counts EXCEPT !.deaths = 0,
+       !.round = IF PastCap THEN @ ELSE @ + 1], FALSE))
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -509,6 +541,17 @@ T3Repeat ==
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
   /\ counts' = Counted([counts EXCEPT !.deaths = 0,
        !.round = IF PastCap THEN @ ELSE @ + 1], FALSE)
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+T3ReviseCiRedStuck ==
+  /\ "T3" \notin Omit
+  /\ state \in {"review", "awaiting-ok"}
+  /\ flags.startBeforeCi /\ ci = "red" /\ counts.gate = 2
+  /\ state' = "stuck"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
+  /\ counts' = [counts EXCEPT !.gate = 3, !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -540,21 +583,34 @@ T7Blocked ==
 T4Approve ==
   /\ "T4" \notin Omit
   /\ state = "review"
+  /\ ci = "green" \/ "CiGuard" \in Omit
   /\ state' = "ship"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = TRUE, !.reopenHold = FALSE, !.rebase = "none"]
-  /\ counts' = [counts EXCEPT !.deaths = 0]
+  /\ counts' = [counts EXCEPT !.deaths = 0, !.gate = IF flags.startBeforeCi THEN 0 ELSE @]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 T4ApproveCiRed ==
   /\ "T4" \notin Omit
   /\ state = "review"
+  /\ ~flags.startBeforeCi \/ ci = "red"
   /\ counts.gate < 2
   /\ state' = "fixing"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = TRUE, !.rebase = "none"]
   /\ counts' = [counts EXCEPT !.gate = @ + 1, !.deaths = 0]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+T4ApproveCiRedStuck ==
+  /\ "T4" \notin Omit
+  /\ state = "review"
+  /\ flags.startBeforeCi /\ ci = "red" /\ counts.gate = 2
+  /\ state' = "stuck"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.covered = TRUE, !.rebase = "none"]
+  /\ counts' = [counts EXCEPT !.gate = 3, !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -1186,10 +1242,10 @@ Factory ==
   \/ T1KindGoPlan \/ T1KindGoBuild
   \/ T1PPlanPosted \/ T1PPlanGapOnce \/ T1PPlanGapStuck \/ T1PPlanMapped
   \/ T1PPlanOverSize \/ T1PPlanAutoSplit
-  \/ T2ReadyGreen \/ T2CiRed \/ T2CiRedStuck \/ T2ReadyCovered
+  \/ T2ReadyGreen \/ T2ReadyPending \/ CiSettles \/ T2CiRed \/ T2CiRedStuck \/ T2ReadyCovered
   \/ T6JobRetry \/ T6JobStuck
-  \/ T3Revise \/ T3Continue \/ T3Stalled \/ T3Repeat \/ T3Unsat \/ T7Blocked
-  \/ T4Approve \/ T4ApproveCiRed \/ T4HeadMoves \/ T4PatchDiffers
+  \/ T3Revise \/ T3Continue \/ T3Stalled \/ T3Repeat \/ T3Unsat \/ T3ReviseCiRedStuck \/ T7Blocked
+  \/ T4Approve \/ T4ApproveCiRed \/ T4ApproveCiRedStuck \/ T4HeadMoves \/ T4PatchDiffers
   \/ T4ShipMerge \/ T4ShipHandoff \/ T4ShipAfter
   \/ T4Hold \/ T4HoldOk \/ T4HoldOkQueue \/ T4HoldOkHandoff
   \/ T4HoldPatchDiffers \/ T4HoldBaseUpdate
@@ -1293,7 +1349,7 @@ T2Decided ==
   /\ state = "fixing" /\ flags.covered => ENABLED T2ReadyCovered
 
 T3Decided ==
-  state \in {"review", "awaiting-ok"} =>
+  state \in {"review", "awaiting-ok"} /\ ReviseReadsCi =>
     (ENABLED T3Revise \/ ENABLED T3Continue) /\ ENABLED T3Unsat
 
 RepeatDecided ==
@@ -1303,8 +1359,8 @@ RepeatDecided ==
        /\ ~ENABLED T5Answer /\ ~ENABLED QaParkAnswered /\ ~ENABLED T1UnsatFix
 
 T4Decided ==
-  /\ state = "review" => ENABLED T4Approve
-  /\ state = "review" /\ counts.gate < 2 => ENABLED T4ApproveCiRed
+  /\ state = "review" /\ ci = "green" => ENABLED T4Approve
+  /\ state = "review" /\ counts.gate < 2 /\ (~flags.startBeforeCi \/ ci = "red") => ENABLED T4ApproveCiRed
   /\ state = "ship" /\ flags.stack # "held" => ENABLED T4PatchDiffers
   /\ state = "ship" /\ flags.covered /\ QaCovers /\ flags.stack = "none" =>
        ENABLED T4ShipMerge /\ ENABLED T4ShipHandoff /\ ENABLED T4ShipAfter
@@ -1363,10 +1419,10 @@ RepeatCountsStoppedRound ==
 
 ConvergenceDecided ==
   state \in {"review", "awaiting-ok"} =>
-    /\ ENABLED (T3Revise /\ state' = "fixing") <=> ~AtCap
-    /\ ENABLED (T3Revise /\ state' = "capped") <=> AtCap /\ (~Conv \/ flags.rebase = "review")
-    /\ ENABLED T3Continue <=> AtCap /\ Conv /\ flags.rebase # "review"
-    /\ ENABLED T3Stalled <=> Conv /\ counts.flat >= 1
+    /\ ENABLED (T3Revise /\ state' = "fixing") <=> ReviseReadsCi /\ ~AtCap
+    /\ ENABLED (T3Revise /\ state' = "capped") <=> ReviseReadsCi /\ AtCap /\ (~Conv \/ flags.rebase = "review")
+    /\ ENABLED T3Continue <=> ReviseReadsCi /\ AtCap /\ Conv /\ flags.rebase # "review"
+    /\ ENABLED T3Stalled <=> ReviseReadsCi /\ Conv /\ counts.flat >= 1
     /\ ENABLED T3Repeat <=> ~Conv \/ counts.revised = 1
 
 \* A step rule: fixing with flat = 2 is legal after a repeat release or an unsat fix.
@@ -1472,6 +1528,29 @@ ParkKeepsCi ==
   [][/\ HoldsHead(state, paused) /\ state' = "waiting-max" => ci' = ci
      /\ state = "waiting-max" /\ state' \in ReviewedHead => ci' = ci]_vars
 
+ShipNeedsGreenCi ==
+  state \in {"ship", "awaiting-ok"} /\ flags.covered => ci = "green"
+
+PendingReviewNeedsKey ==
+  ci = "pending" =>
+    /\ flags.startBeforeCi
+    /\ Prior = "review" \/ (Prior = "waiting-max" /\ paused \in {"review", "repeat"})
+
+StartBeforeCiDecided ==
+  /\ flags.startBeforeCi /\ state \in {"building", "fixing"} /\ flags.rebase = "none"
+       => ENABLED T2ReadyPending
+  /\ state = "review" /\ ci = "pending" =>
+       /\ ENABLED (CiSettles /\ ci' = "green") /\ ENABLED (CiSettles /\ ci' = "red")
+       /\ ENABLED T3Unsat /\ ENABLED T7Blocked
+       /\ ~ENABLED T4Approve /\ ~ENABLED T4ApproveCiRed
+       /\ ~ENABLED T3Revise /\ ~ENABLED T3Continue /\ ~ENABLED T3Stalled
+  /\ state = "review" /\ flags.startBeforeCi /\ ci = "red" /\ counts.gate < 2 =>
+       /\ ENABLED (T4ApproveCiRed /\ state' = "fixing" /\ counts'.round = counts.round)
+       /\ ENABLED ((T3Revise \/ T3Continue) /\ counts'.gate = counts.gate + 1)
+       /\ ~ENABLED T4Approve
+  /\ state = "review" /\ ci = "red" /\ counts.gate = 2 =>
+       ENABLED T4ApproveCiRedStuck /\ ENABLED T3ReviseCiRedStuck
+
 ChartEdges ==
   /\ state = "intake" /\ configOk => ENABLED IntakeBrief
   /\ state = "planning" => ENABLED T1PPlanPosted
@@ -1528,7 +1607,7 @@ RoundsSlice ==
         /\ counts.gate = 0
         /\ counts.deaths = 0
 
-ChartSlice == IF Conv THEN ConvergenceToStall ELSE RoundsSlice
+ChartSlice == ~flags.startBeforeCi /\ IF Conv THEN ConvergenceToStall ELSE RoundsSlice
 
 \* Drawing bound for Linear's hand-off (TL). The chart draws the incident
 \* shapes: a capped or stuck ticket parked and resumed. Section 4.1 states the
