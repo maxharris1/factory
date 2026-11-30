@@ -1570,6 +1570,12 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
      "## Questions\n- Which cache size?\n  - Small\n  - Large\n",
      [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
       {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": None}]),
+    ("Questions: Should the brief keep the old pricing table?\n- Keep it\n- Drop it\n\n"
+     "## Questions\n- [default-able] Which cache size?\n - Small\n - Large\n Default: Small",
+     [{"text": "Should the brief keep the old pricing table?", "options": ["Keep it", "Drop it"],
+       "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": "Small",
+       "tag": "default-able"}]),
 ])
 def test_every_accepted_question_handoff_comes_back_whole(
         ask_client: Client, fake_github, asked_body: str, questions: list) -> None:

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.constants import _QUESTIONS_HEADING
 from lib.dispatch.questions import _offers
 from lib.handoff import parse_comment
 from lib.orchestrate import ClassifiedQuestion, questions_comment
@@ -164,3 +165,31 @@ def test_question_parse_agrees_with_the_dispatcher(body: str) -> None:
         assert offer.tag == question.tag
         assert tuple(o for o in offer.options if o != question.default) == question.options
         assert question.default is None or question.default in offer.options
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("Questions: Should the brief keep the old pricing table?\n- Keep it\n- Drop it\n\n"
+     "## Questions\n- [default-able] Which cache size?\n - Small\n - Large\n Default: Small",
+     [asked("Should the brief keep the old pricing table?", ["Keep it", "Drop it"]),
+      asked("Which cache size?", ["Small", "Large"], "Small", "default-able")]),
+    ("**Questions:** [product] Which tier ships first?\n\n**Questions**\n- Which cache size?\n",
+     [asked("Which tier ships first?", tag="product"), asked("Which cache size?")]),
+    ("## Questions: None.\n\n## Questions\n- Which cache size?\n",
+     [asked("Which cache size?")]),
+    ("Questions about the rollout?\n\n## Questions\n- Which cache size?\n",
+     [asked("Questions about the rollout?"), asked("Which cache size?")]),
+])
+def test_parse_questions_reads_a_question_inline_on_its_questions_heading(body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == expected
+
+
+@pytest.mark.parametrize("line", [
+    "Questions", "questions:", "## Questions", "### Questions:", "**Questions**", "**Questions:**",
+    "**Questions**:", "Questions: Which tier?", "**Questions:** Which tier?", "## Questions about X?",
+    "Questions.", "Questioning", "The Questions", "Questions:Which tier?",
+])
+def test_questions_heading_matches_the_dispatcher(line: str) -> None:
+    dispatcher = _QUESTIONS_HEADING.fullmatch(line)
+    dashboard = server.QUESTIONS_HEADING.fullmatch(line)
+    assert (dashboard is None) == (dispatcher is None)
+    assert dispatcher is None or dashboard.group("rest") == dispatcher.group("rest")

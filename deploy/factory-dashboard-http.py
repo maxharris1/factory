@@ -1721,7 +1721,10 @@ LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 TAGGED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
 DEFAULT_LINE = re.compile(r"^(\s*)(?:(?:[-*]|[0-9]+[.)])\s+)?Default:\s*(\S.*?)\s*$")
 FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
-QUESTIONS_HEADING = re.compile(r"(?:#{1,6}\s*)?(?:\*\*)?questions(?::\*\*|\*\*:?|:)?", re.IGNORECASE)
+QUESTIONS_HEADING = re.compile(
+    r"(?:#{1,6}\s*)?(?:\*\*)?(?P<asked>questions(?P<mark>:\*\*|\*\*:?|:)?(?:\s+(?P<rest>.*))?)",
+    re.IGNORECASE,
+)
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
 
 
@@ -1781,11 +1784,19 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     if not is_question_handoff(first):
         return None
     lines = collapse_fences(rest)
-    headings = [i for i, line in enumerate(lines) if line is not None and QUESTIONS_HEADING.fullmatch(line.strip())]
+    headings = [(i, heading) for i, line in enumerate(lines)
+                if line is not None and (heading := QUESTIONS_HEADING.fullmatch(line.strip()))]
     if not headings:
         return section_questions(lines)
-    return [question for start, end in zip(headings, [*headings[1:], len(lines)])
-            for question in section_questions(lines[start + 1:end])]
+    ends = [i for i, _ in headings[1:]] + [len(lines)]
+    return [question for (start, heading), end in zip(headings, ends)
+            for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
+
+
+def inline_question(heading: re.Match) -> list[str]:
+    if not heading.group("rest"):
+        return []
+    return [heading.group("rest") if heading.group("mark") else heading.group("asked")]
 
 
 def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
