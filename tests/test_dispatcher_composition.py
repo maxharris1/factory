@@ -28,6 +28,7 @@ from lib.dispatch.ship import ShipCoordinator, ShipPort
 from lib.dispatcher import Dispatcher
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.spec_docs import spec_files
 from tests.test_dispatcher import VERDICT
 from tests.test_first_cap_grant import rows
 from tests.test_round_grant import fix_keys
@@ -463,6 +464,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FENCED_CODE = re.compile(r"^```.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
 PRIVATE_REF = re.compile(r"`(_[A-Za-z][A-Za-z0-9_]*)`")
 MIXIN_REF = re.compile(r"`([A-Za-z][A-Za-z0-9_]*Mixin)`")
+DECISION_LOG = "SPEC-decisions-2026-11-10.md"
 
 
 def python_names(paths: Iterable[Path]) -> set[str]:
@@ -486,14 +488,25 @@ def python_names(paths: Iterable[Path]) -> set[str]:
     return names
 
 
+def live_spec_text() -> str:
+    spec, *rest = spec_files()
+    _, marker, live_spec = spec.read_text().partition("\n## 1. Goals\n")
+    assert marker
+    return "\n".join([live_spec, *(path.read_text() for path in rest if path.name != DECISION_LOG)])
+
+
+def test_live_spec_scan_covers_the_checklists_archive_but_not_the_decision_log() -> None:
+    text = live_spec_text()
+    assert "\n## 17. To-do checklist\n" in text
+    assert "## Decisions on 2026-11-10 (ET)" not in text
+
+
 def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
     lib_names = python_names((REPO_ROOT / "lib").rglob("*.py"))
     dispatch_names = python_names((REPO_ROOT / "lib/dispatch").rglob("*.py"))
 
-    _, marker, live_spec = (REPO_ROOT / "docs/SPEC.md").read_text().partition("\n## 1. Goals\n")
-    assert marker
     docs = {
-        "docs/SPEC.md": (FENCED_CODE.sub("", live_spec), lib_names),
+        "docs/SPEC.md": (FENCED_CODE.sub("", live_spec_text()), lib_names),
         "lib/dispatch/README.md": (
             FENCED_CODE.sub("", (REPO_ROOT / "lib/dispatch/README.md").read_text()),
             dispatch_names,
