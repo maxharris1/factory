@@ -6,11 +6,13 @@
 #   qa-worker-service.sh start               start unless running; clears a stop
 #   qa-worker-service.sh stop                stop the supervisor and its worker,
 #                                            and hold them stopped
+#   qa-worker-service.sh restart             stop, then start
+#   qa-worker-service.sh ensure              start unless running or held stopped
 #   qa-worker-service.sh status              exit 0 if running, 3 if not
 set -euo pipefail
 
 usage() {
-    echo "usage: qa-worker-service.sh {start|stop|status}" >&2
+    echo "usage: qa-worker-service.sh {start|stop|restart|ensure|status}" >&2
     exit 2
 }
 
@@ -18,6 +20,7 @@ COMMAND="${1:-}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="${HERE}/$(basename "${BASH_SOURCE[0]}")"
+CONTAIN="${HERE}/contain.sh"
 # shellcheck source=deploy/host-pidns.sh
 . "${HERE}/host-pidns.sh"
 
@@ -27,7 +30,7 @@ if [[ "$COMMAND" == _supervise ]]; then
     STATE="$2"
 fi
 case "$COMMAND" in
-    start | stop) mkdir -p "$STATE" ;;
+    start | stop | restart | ensure) mkdir -p "$STATE" ;;
 esac
 if [[ -d "$STATE" ]]; then
     STATE="$(cd "$STATE" && pwd -P)"
@@ -112,6 +115,10 @@ run_while_wanted() {
 supervise() {
     local worker="" pause="" status
     stopping=""
+    # The launcher's service lock arrives on fd 9; the launcher holds it until
+    # this pidfile appears. Closing it with `9>&-` on the launch instead leaks
+    # bash 3.2's saved copy of fd 9 here, and every later command then blocks.
+    exec 9>&-
     trap 'stopping=1; kill -TERM ${worker} ${pause} 2>/dev/null || true' TERM INT HUP
     mkdir -p "$STATE"
     printf '%s\n' "$$" >"${PIDFILE}.$$"
@@ -120,7 +127,7 @@ supervise() {
     export PYTHONUNBUFFERED=1
     while should_run; do
         say "starting orch qa-worker"
-        "${HOME}/.local/bin/orch" qa-worker 9>&- &
+        "${HOME}/.local/bin/orch" qa-worker &
         worker=$!
         run_while_wanted "$worker"
         worker=""
@@ -139,28 +146,54 @@ supervise() {
 }
 
 start() {
-    local pid child i
     mkdir -p "$STATE"
     rm -f "$STOPPED"
+    launch
+}
+
+launch() {
+    local pid child group i
     if pid="$(running_pid)"; then
         echo "qa worker supervisor already running (pid ${pid})"
         return 0
     fi
-    factory_detach bash "$SELF" _supervise "$STATE" >>"$LOG" 2>&1 </dev/null 9>&-
+    if [[ -e "$STOPPED" ]]; then
+        echo "qa worker supervisor held stopped by ${STOPPED}"
+        return 0
+    fi
+    factory_detach "$CONTAIN" qa-worker bash "$SELF" _supervise "$STATE" >>"$LOG" 2>&1 </dev/null
     child=$!
+    group="$child"
+    [[ "$(ps -o pgid= -p "$child" 2>/dev/null | tr -d ' ')" == "$child" ]] && group="-$child"
+    trap 'stop_launch "$child" "$group"; exit 1' INT TERM HUP
     for ((i = 0; i < START_WAIT * 10; i++)); do
         if pid="$(running_pid)"; then
+            trap - INT TERM HUP
             echo "started qa worker supervisor (pid ${pid})"
             return 0
         fi
         if ! kill -0 "$child" 2>/dev/null; then
+            stop_launch "$child" "$group"
             echo "qa worker supervisor exited at startup; see ${LOG}" >&2
             return 1
         fi
         sleep 0.1
     done
-    echo "qa worker supervisor did not write ${PIDFILE} within ${START_WAIT}s; see ${LOG}" >&2
+    echo "qa worker supervisor did not write ${PIDFILE} within ${START_WAIT}s; stopping it; see ${LOG}" >&2
+    stop_launch "$child" "$group"
     return 1
+}
+
+stop_launch() {
+    local target="$2" i
+    kill -TERM -- "$target" 2>/dev/null || true
+    for ((i = 0; i < STOP_WAIT * 10; i++)); do
+        kill -0 -- "$target" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL -- "$target" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+    trap - INT TERM HUP
 }
 
 stop() {
@@ -183,6 +216,20 @@ stop() {
     return 1
 }
 
+restart() {
+    local held=""
+    [[ -e "$STOPPED" ]] && held=1
+    stop && start && return 0
+    [[ -n "$held" ]] || rm -f "$STOPPED"
+    return 1
+}
+
+ensure() {
+    [[ -e "$STOPPED" ]] && return 0
+    running_pid >/dev/null && return 0
+    launch
+}
+
 status() {
     local pid
     if pid="$(running_pid)"; then
@@ -201,6 +248,8 @@ case "$COMMAND" in
     _supervise) supervise ;;
     start) service_lock && start ;;
     stop) service_lock && stop ;;
+    restart) service_lock && restart ;;
+    ensure) service_lock && ensure ;;
     status) status ;;
     *) usage ;;
 esac
