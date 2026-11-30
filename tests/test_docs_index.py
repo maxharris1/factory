@@ -283,3 +283,8 @@ def test_the_archive_index_describes_the_whole_decision_log():
     claimed = {int(d) for d in re.findall(r"2026-11-(\d\d)", description)}
     assert days and (not claimed or claimed == days), f"{description!r} names {sorted(claimed)}; the log has rows from Nov {min(days)} to Nov {max(days)}"
     assert "November" in description or "2026-11" in description
+
+
+def test_a_bare_policy_claim_is_named_not_crashed_on():
+    claims = repo_policy_claims("This repo sets `qa` in report mode with `visual_hold: false`.")
+    assert wrong_policy_claims({"qa": {"visual_hold": False}}, claims) == ["qa is not one `key: value` setting"]
