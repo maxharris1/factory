@@ -97,7 +97,9 @@ def _signed_in_on(
             (account.id, device.name), (None, None, None, None, None)
         )
         status = status if status in _STATUSES else None
-        reading, age = freshness.get((account.id, device.name), usage_readings.UNREAD) if tracked else (None, None)
+        reading, age, reason = (
+            freshness.get((account.id, device.name), usage_readings.UNREAD) if tracked else (None, None, None)
+        )
         entries.append({
             "device": device.name,
             "status": status,
@@ -111,6 +113,7 @@ def _signed_in_on(
             "login": device.login_for(account.harness),
             "reading": reading,
             "reading_age": age,
+            "reading_reason": reason,
         })
     return entries
 
@@ -158,7 +161,7 @@ def read_accounts(
     declared = frozenset(account.id for account in machines.accounts)
     sign_ins = _sign_ins(connection)
     stored = _stored(connection)
-    windows = usage_readings.newest_by_account(stored)
+    windows = usage_readings.newest_by_account(stored, now)
     freshness = usage_readings.freshness_by_pair(stored, now)
     running = _running(connection, machines)
     entries = []

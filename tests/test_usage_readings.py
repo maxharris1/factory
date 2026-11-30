@@ -1283,7 +1283,7 @@ def _account_headroom(db: Path, harness: str, account: str, now: float) -> float
     except sqlite3.Error:
         return None
     readings = usage_readings.newest_by_account(
-        row for row in rows if row.harness == harness
+        (row for row in rows if row.harness == harness), now
     ).get(account, {})
     return usage_readings.headroom(list(readings.values()), now)
 
@@ -1413,6 +1413,65 @@ def test_an_account_shared_by_devices_is_one_entry_with_the_newest_reading_per_w
     assert (claude["five_hour"]["used"], claude["five_hour"]["observed_at"]) == (0.3, CAPTURED - 30)
     assert (claude["seven_day"]["used"], claude["seven_day"]["observed_at"]) == (0.2, CAPTURED - 60)
     assert claude["headroom"] == 0.7 and claude["observed_at"] == CAPTURED - 30
+
+
+def _claude_on(tmp_path: Path, *stores: tuple[str, list[Reading]]) -> sqlite3.Connection:
+    db = tmp_path / "state" / "orch.db"
+    db.parent.mkdir()
+    assert _migrate(db, tmp_path / "manual") is True
+    connection = sqlite3.connect(db)
+    for device, readings in stores:
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device=device, job_id="j",
+                             readings=readings)
+    return connection
+
+
+def _seven_day(connection: sqlite3.Connection, now: float) -> tuple[Reading, dict]:
+    newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [], now)
+    return newest["claude-default"]["seven_day"], _accounts(read_usage(connection, now, SHARED))["claude"]
+
+
+T1, T2 = CAPTURED - 120, CAPTURED - 60
+
+
+def test_a_later_empty_reply_never_hides_a_fresh_number_from_another_device(tmp_path: Path) -> None:
+    connection = _claude_on(tmp_path, ("pc", [Reading("seven_day", 0.61, SEVEN_DAY_RESET, T1)]),
+                            ("box", [usage_readings.missing("seven_day", T2)]))
+    reading, claude = _seven_day(connection, CAPTURED)
+    assert reading.used == 0.61
+    assert claude["seven_day"] == {"used": 0.61, "resets_at": SEVEN_DAY_RESET, "observed_at": T1, "state": "ok"}
+    assert claude["state"] == "ok" and claude["headroom"] == 0.39
+
+
+@pytest.mark.parametrize("now", [T1 + usage_readings.STALE_SECONDS + 1, SEVEN_DAY_RESET + 1])
+def test_the_fresh_number_stops_counting_once_it_is_stale_or_reset(tmp_path: Path, now: float) -> None:
+    connection = _claude_on(tmp_path, ("pc", [Reading("seven_day", 0.61, SEVEN_DAY_RESET, T1)]),
+                            ("box", [usage_readings.missing("seven_day", T2)]))
+    reading, claude = _seven_day(connection, now)
+    assert usage_readings.window_state(reading, now) != "ok"
+    assert claude["seven_day"]["state"] != "ok" and claude["seven_day"]["used"] is None
+
+
+def test_a_newer_number_from_another_device_wins(tmp_path: Path) -> None:
+    connection = _claude_on(tmp_path, ("pc", [Reading("seven_day", 0.61, SEVEN_DAY_RESET, T1)]),
+                            ("box", [Reading("seven_day", 0.70, SEVEN_DAY_RESET, T2)]))
+    reading, claude = _seven_day(connection, CAPTURED)
+    assert reading.used == 0.70
+    assert claude["seven_day"]["used"] == 0.70 and claude["seven_day"]["state"] == "ok"
+
+
+@pytest.mark.parametrize("out", [reply({}, available=False), reply({"seven_day": {"utilization": 30}})])
+def test_a_get_usage_reply_without_rate_limits_is_a_no_reading_that_never_wins(tmp_path: Path, out: bytes) -> None:
+    connection = _claude_on(tmp_path, ("pc", [Reading("seven_day", 0.61, SEVEN_DAY_RESET, CAPTURED - 60)]),
+                            ("box", parse_get_usage(out, CAPTURED)))
+    rows = usage_readings.stored(connection) or []
+    box = [row for row in rows if row.device == "box"]
+    assert {row.window for row in box} == {"five_hour", "seven_day"}
+    assert all(row.used is None and row.resets_at is None for row in box)
+    assert usage_readings.freshness_by_pair(rows, CAPTURED + 60)[("claude-default", "box")] == \
+        usage_readings.Freshness("no reading", 60, "get_usage replied without usable rate limits")
+    _, claude = _seven_day(connection, CAPTURED + 60)
+    assert claude["seven_day"]["used"] == 0.61 and claude["seven_day"]["state"] == "ok"
 
 
 def test_a_database_without_the_table_reads_as_no_telemetry(tmp_path: Path) -> None:

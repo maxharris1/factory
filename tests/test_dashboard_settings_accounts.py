@@ -20,6 +20,7 @@ from tests.test_dashboard_accounts import (
     NOW,
     SIGN_INS,
     cursor_snapshot,
+    empty_reply_world,
     recorded_cursor_snapshot,
     sign_in,
     stale_world,
@@ -322,6 +323,24 @@ def test_script_draws_the_accounts_like_the_server(tmp_path: Path) -> None:
     assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
     for flag in NOT_DOCUMENTED:
         assert flag not in out["html"]["accounts"]
+
+
+REASON = '<span class="ac-when">no reading</span><span class="muted">get_usage replied without usable rate limits</span>'
+
+
+def test_a_device_row_whose_reply_had_no_numbers_says_why_after_no_reading(tmp_path: Path) -> None:
+    default = _card(_panel(_snapshot(tmp_path, make=empty_reply_world)), "claude-default")
+    assert REASON in _device(default, "box")
+    assert "replied without" not in _device(default, "pc") + _device(default, "mac")
+
+
+@needs_node
+def test_script_draws_the_no_reading_reason_like_the_server(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path, make=empty_reply_world)
+    out = _run(tmp_path / "run", snapshot)
+    server = _panel(snapshot)
+    assert REASON in out["html"]["accounts"]
+    assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
 
 
 @needs_node

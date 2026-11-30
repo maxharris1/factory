@@ -311,7 +311,7 @@ def account_loads(
         for account, names in devices_of.items()
     }
     running = Counter(account for account, _ in placed)
-    newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [])
+    newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [], now)
     read_at = {account: max(r.observed_at for r in windows.values()) for account, windows in newest.items()}
     pending = Counter(account for account, at in placed if at > read_at.get(account, -math.inf))
     fresh = {account: usage_readings.headroom(list(windows.values()), now) for account, windows in newest.items()}
