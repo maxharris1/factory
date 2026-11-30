@@ -755,6 +755,51 @@ def test_opening_a_database_from_before_the_claim_index_adds_it_and_keeps_its_jo
     assert claimed is not None and claimed.id == "old-job"
 
 
+_LOOKUP_INDEXES = [
+    ("idx_jobs_created_at", "jobs", ["created_at"]),
+    ("idx_jobs_repo_ticket", "jobs", ["repo", "ticket_id"]),
+]
+
+
+def _lookup_indexes(path: Path) -> list[tuple[str, str, list[str]]]:
+    with sqlite3.connect(path) as connection:
+        rows = connection.execute(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
+            " AND name IN ('idx_jobs_created_at', 'idx_jobs_repo_ticket') ORDER BY name"
+        ).fetchall()
+        return [
+            (name, table, [row[2] for row in connection.execute(f"PRAGMA index_info({name})")])
+            for name, table in rows
+        ]
+
+
+def test_a_fresh_database_has_the_created_at_and_ticket_indexes(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    make_queue(path, [10.0])
+    assert _lookup_indexes(path) == _LOOKUP_INDEXES
+
+
+def test_opening_an_old_database_adds_the_created_at_and_ticket_indexes_and_keeps_its_jobs(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queue.sqlite3"
+    _old_database(path)
+    assert _lookup_indexes(path) == []
+
+    queue = make_queue(path, [20.0])
+
+    assert _lookup_indexes(path) == _LOOKUP_INDEXES
+    claimed = queue.claim("claude")
+    assert claimed is not None and claimed.id == "old-job"
+
+
+def test_opening_a_database_twice_keeps_one_of_each_index(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    make_queue(path, [10.0])
+    make_queue(path, [20.0])
+    assert _lookup_indexes(path) == _LOOKUP_INDEXES
+
+
 @pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "old"])
 @pytest.mark.parametrize("ticket_state", [False, True], ids=["no-ticket-state", "ticket-state"])
 def test_the_claim_order_plan_searches_the_claim_index(

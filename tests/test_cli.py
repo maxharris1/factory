@@ -312,6 +312,7 @@ def test_db_spill_detail_dry_run_reads_without_the_poller_lock(
     assert re.search(r"^live: 1 rows, \d+ inline bytes$", out, re.M)
     assert re.search(r"^replayable: 0 rows, 0 inline bytes$", out, re.M)
     assert re.search(r"^cold: 2 rows, \d+ inline bytes$", out, re.M)
+    assert re.search(r"^would strip: 0 skill_preflight file maps, 0 inline bytes$", out, re.M)
     assert re.search(r"^would move: 10004 bytes$", out, re.M)
     assert re.search(r"^non-object rows: 0$", out, re.M)
     assert re.search(r"^  log +10004$", out, re.M)
@@ -331,6 +332,9 @@ def test_db_spill_detail_spills_after_a_checked_backup(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db = _spill_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "preflight", state="done", ticket_id="90",
+                detail='{"skill_preflight":{"files":{"a":"b"}}}')
 
     rc = cli.main(["db-spill-detail", "--db", str(db), "--dir", str(tmp_path / "backups")])
 
@@ -341,6 +345,7 @@ def test_db_spill_detail_spills_after_a_checked_backup(
         assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
     assert f"backup: {backup}" in out
     assert f"restore with: orch restore-db --db {db} --backup {backup}" in out
+    assert re.search(r"^stripped 1 skill_preflight file maps, -?\d+ inline bytes$", out, re.M)
     assert re.search(r"^moved 1 jobs by key, 2 cold jobs$", out, re.M)
     assert re.search(r"^moved \d+ inline bytes$", out, re.M)
     assert sorted((db.parent / "job-detail").iterdir()) == [

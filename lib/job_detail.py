@@ -23,6 +23,7 @@ BATCH = 200
 INLINE_LIMIT = 1024
 FINISHED_TICKET_STATES = ("merged", "done", "abandoned")
 CLASSES = ("live", "replayable", "cold")
+_UNSTRIPPED = "('queued', 'running')"
 _FINISHED = """EXISTS (
     SELECT 1 FROM ticket_state
     WHERE ticket_state.repo = lower(jobs.repo)
@@ -50,6 +51,7 @@ class Share:
 @dataclass(frozen=True)
 class Survey:
     classes: dict[str, Share]
+    strippable: Share
     movable_bytes: int
     non_object: int
     largest_keys: list[tuple[str, int]]
@@ -96,8 +98,9 @@ def load(directory: Path | None, job_id: str, detail: str | None) -> str | None:
         return detail
     if directory is None:
         raise JobDetailError(f"job {job_id}: spilled detail but no database directory")
-    del data[MARKER]
-    return _dump({**data, **_spilled(directory, job_id)})
+    names = data.pop(MARKER)
+    spill = _spilled(directory, job_id)
+    return _dump({**data, **{key: spill[key] for key in names if key in spill}})
 
 
 def load_row(connection: sqlite3.Connection, job_id: str, detail: str | None) -> str | None:
@@ -167,16 +170,45 @@ def spill_cold(connection: sqlite3.Connection) -> int:
             return moved
 
 
+def strip_preflight_files(connection: sqlite3.Connection) -> int:
+    stripped = 0
+    last = 0
+    while True:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            rows = connection.execute(
+                f"SELECT rowid, detail FROM jobs WHERE rowid > ? AND state NOT IN {_UNSTRIPPED} "
+                "AND instr(detail, '\"skill_preflight\"') > 0 ORDER BY rowid LIMIT ?",
+                (last, BATCH),
+            ).fetchall()
+            for rowid, detail in rows:
+                last = rowid
+                data = as_object(detail)
+                if data is None or not _strip_files(data):
+                    continue
+                connection.execute("UPDATE jobs SET detail = ? WHERE rowid = ?", (_dump(data), rowid))
+                stripped += 1
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        if len(rows) < BATCH:
+            return stripped
+
+
 def survey(connection: sqlite3.Connection) -> Survey:
     classify, params = _classification(connection)
     shares = {name: [0, 0] for name in CLASSES}
     keys: dict[str, int] = {}
     movable = 0
     non_object = 0
+    strippable = [0, 0]
     cursor = connection.execute(
-        f"SELECT {classify}, detail, coalesce(length(CAST(detail AS BLOB)), 0) FROM jobs", params
+        f"SELECT {classify}, state IN {_UNSTRIPPED}, detail, coalesce(length(CAST(detail AS BLOB)), 0) FROM jobs",
+        params,
     )
-    for kind, detail, size in cursor:
+    for kind, unstripped, detail, size in cursor:
         shares[kind][0] += 1
         shares[kind][1] += size
         data = as_object(detail)
@@ -185,10 +217,14 @@ def survey(connection: sqlite3.Connection) -> Survey:
             continue
         for key, key_size in _key_sizes(data):
             keys[key] = keys.get(key, 0) + key_size
-            if kind == "cold" and key_size > INLINE_LIMIT:
-                movable += key_size
+        if not unstripped and _strip_files(data):
+            strippable[0] += 1
+            strippable[1] += size - len(_dump(data).encode())
+        if kind == "cold":
+            movable += sum(key_size for _key, key_size in _key_sizes(data) if key_size > INLINE_LIMIT)
     return Survey(
         classes={name: Share(*share) for name, share in shares.items()},
+        strippable=Share(*strippable),
         movable_bytes=movable,
         non_object=non_object,
         largest_keys=sorted(keys.items(), key=lambda item: (-item[1], item[0]))[:10],
@@ -213,6 +249,17 @@ def _classification(connection: sqlite3.Connection) -> tuple[str, tuple[str, ...
         return _CLASSIFY.format(finished="0"), ()
     finished = _FINISHED.format(states=", ".join("?" * len(FINISHED_TICKET_STATES)))
     return _CLASSIFY.format(finished=finished), FINISHED_TICKET_STATES
+
+
+def _strip_files(data: dict[str, object]) -> bool:
+    entry = data.get("skill_preflight")
+    if not isinstance(entry, dict) or "files" not in entry:
+        return False
+    files = entry.pop("files")
+    if isinstance(files, dict):
+        entry.setdefault("checked_count", len(files))
+    entry.setdefault("ok", "error" not in entry)
+    return True
 
 
 def _key_sizes(data: dict[str, object]) -> Iterator[tuple[str, int]]:

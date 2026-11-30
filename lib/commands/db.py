@@ -144,6 +144,9 @@ def _db_spill_detail(argv: list[str]) -> int:
             connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
             try:
                 inline = _inline_bytes(connection)
+                stripped = job_detail.strip_preflight_files(connection)
+                print(f"stripped {stripped} skill_preflight file maps, {inline - _inline_bytes(connection)} inline bytes")
+                inline = _inline_bytes(connection)
                 by_key = job_detail.spill_existing(connection)
                 cold = job_detail.spill_cold(connection)
                 print(f"moved {by_key} jobs by key, {cold} cold jobs")
@@ -167,6 +170,7 @@ def _print_survey(survey: job_detail.Survey) -> None:
     for name in job_detail.CLASSES:
         share = survey.classes[name]
         print(f"{name}: {share.rows} rows, {share.inline_bytes} inline bytes")
+    print(f"would strip: {survey.strippable.rows} skill_preflight file maps, {survey.strippable.inline_bytes} inline bytes")
     print(f"would move: {survey.movable_bytes} bytes")
     print(f"non-object rows: {survey.non_object}")
     print("largest inline keys:")

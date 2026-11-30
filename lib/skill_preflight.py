@@ -64,8 +64,9 @@ absolute) and reads back one `<sha256> <path>` line per file, or
 The first problem in path order fails the job before launch:
 `preflight-missing: <path>` or `preflight-hash: <path>`. Either way the
 job's detail gets a `skill_preflight` entry: the device, the skills
-directory, the checkout, the lock commit, every path with the hash found
-there, and the error when there is one.
+directory, the checkout, the lock commit, ok, and how many paths were
+checked. A failing entry adds the error and the first LISTED (20) missing and
+mismatched paths, with the full count when there are more.
 """
 
 from __future__ import annotations
@@ -95,6 +96,7 @@ from lib.wait import OWNING_BOTS, retry_locked
 DETAIL_KEY = "skill_preflight"
 TIMEOUT_SECONDS = 120.0
 ABSENT = "-"
+LISTED = 20
 
 _SKILLS_DIR = {harness: rel for rel, harness in DIR_HARNESS.items()}
 
@@ -149,7 +151,9 @@ class Report:
     skills_dir: str
     checkout: str
     commit: str
-    found: dict[str, str]
+    checked_count: int
+    missing: tuple[str, ...]
+    mismatched: tuple[str, ...]
     error: str | None
     account_home: str | None
 
@@ -159,12 +163,19 @@ class Report:
             "root": f"{HOME_PREFIX}{self.skills_dir}",
             "checkout": self.checkout,
             "commit": self.commit,
-            "files": dict(sorted(self.found.items())),
+            "ok": self.error is None,
+            "checked_count": self.checked_count,
         }
         if self.account_home is not None:
             entry["account_home"] = self.account_home
-        if self.error is not None:
-            entry["error"] = self.error
+        if self.error is None:
+            return entry
+        entry["error"] = self.error
+        for key, paths in (("missing", self.missing), ("mismatched", self.mismatched)):
+            if paths:
+                entry[key] = list(paths[:LISTED])
+            if len(paths) > LISTED:
+                entry[f"{key}_count"] = len(paths)
         return entry
 
 
@@ -421,7 +432,10 @@ def check(
     error = compare(expected, found)
     if error is not None and install_errors:
         error = f"{error} (install-skills: {install_errors[0]})"
-    return Report(name, skills, checkout, pinned.commit, found, error, account_home)
+    missing = tuple(path for path in paths if path not in found)
+    mismatched = tuple(path for path in paths if path in found and found[path] != expected[path])
+    return Report(name, skills, checkout, pinned.commit, len(expected), missing, mismatched,
+                  error, account_home)
 
 
 def record(queue: SQLiteJobQueue, job: Job, entry: dict[str, object]) -> None:
@@ -488,7 +502,8 @@ def preflight(
             account_home=account_home,
         )
     except PreflightError as exc:
-        record(queue, job, {"device": device.name if device is not None else host, "error": str(exc)})
+        record(queue, job, {"device": device.name if device is not None else host, "ok": False,
+                            "error": str(exc)})
         raise
     record(queue, job, report.entry())
     if report.error is not None:

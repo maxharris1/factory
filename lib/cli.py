@@ -399,25 +399,32 @@ db-backup <label> [--db PATH] [--dir PATH]
 db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
   Move bulky job detail out of the database (#653, #1777). --dry-run opens
   the database read-only, takes no lock and prints the survey: rows and
-  inline bytes for live, replayable and cold jobs, the bytes the cold spill
-  would move, the rows whose detail is not a JSON object, and the ten
-  largest inline keys. Without it the command holds the poller's lock (it
+  inline bytes for live, replayable and cold jobs, the skill_preflight file
+  maps the run would strip and the inline bytes that frees, the bytes the
+  cold spill would move once they are stripped, the rows whose detail is not
+  a JSON object, and the ten largest inline keys as they are now. Without it the command holds the poller's lock (it
   refuses while `orch poll` runs), writes --dir/orch-<UTC stamp>-pre-spill.db
   with db-backup's labelled backup (--dir defaults to manual/ beside the
   backup-db path) and exits 1, changing no row, unless that copy passes
-  PRAGMA integrity_check. It then moves the fixed keys (lib/job_detail.py
-  SPILLED) of every job and each key over 1 KB of every cold job to
-  job-detail/<id>.json beside the database, and prints the rows and inline
-  bytes moved and the backup path. A rerun moves nothing new. --vacuum then
+  PRAGMA integrity_check. It then drops the per-path "files" map from the
+  inline skill_preflight of every job that is not queued or running, keeping
+  its count as checked_count and adding ok (#2290); a skill_preflight already
+  in job-detail/<id>.json keeps its map. It then moves the fixed keys
+  (lib/job_detail.py SPILLED) of every job and each key over 1 KB of every
+  cold job to job-detail/<id>.json beside the database, and prints the maps
+  stripped, the rows and inline bytes moved and the backup path. A rerun moves nothing new. --vacuum then
   runs VACUUM and wal_checkpoint(TRUNCATE) and prints the database size
   before and after; it exits 1 before the backup while any `orch wait`
   holds a waiter-<bot>.lock beside the database. Sequence: run --dry-run
   against the live database, stop the poller and the waiters, run with
   --vacuum, start them again. To undo, stop them, move orch.db and its -wal
   and -shm aside, and run `orch restore-db --db PATH --backup <printed
-  backup path>`; leave job-detail/ in place. Afterwards merged readers (the
-  dispatcher, the dashboard, briefs) see each job's full detail as before;
-  a raw SQL read of jobs.detail sees the slim row, whose "spilled" key
+  backup path>`; leave job-detail/ in place. A merged read takes from
+  job-detail/<id>.json only the keys the row's "spilled" key names, so the
+  restored rows read as before the run, file maps included. Afterwards
+  merged readers (the dispatcher, the dashboard, briefs) see each job's
+  detail as before, except that a stripped skill_preflight has no "files"
+  map; a raw SQL read of jobs.detail sees the slim row, whose "spilled" key
   names the keys now in job-detail/<id>.json.
 
 wait <bot> [--db PATH] [--machines PATH] [--orch PATH]
