@@ -1459,6 +1459,7 @@ bucket per owner, so company and personal data never share one (Max,
 | `evidence_root` | yes | Absolute host path where intake stores evidence. |
 | `evidence_budget_gib` | no | Whole GiB of evidence this repo may keep. Over it, recycling removes whole runs of closed tickets, oldest first. Left out, there is no budget. |
 | `min_free_gib` | no | Whole GiB that must stay free on the disk holding `evidence_root`. Below it, the QA worker claims no job for this repo. Left out, there is no floor. |
+| `lifecycle_days` | no | Whole days, default 30. `orch qa sweep` removes objects under `qa/<repo>/` older than this. It never touches `packs/`. |
 
 `check-config` refuses an unknown key, a missing required key and any value
 outside its row. A `factory.md` with `qa.enabled: true` needs its project's
@@ -1487,6 +1488,26 @@ plus one byte and keeps no partial file. A missing object is "not there
 yet", not an error. The QA worker calls `links_for_lane` before each launch
 (section 4.2.2), and the lane brief carries the links. No `repr`, log line
 or comment holds one.
+
+**Bucket sweep.** `orch qa sweep --repo OWNER/NAME [--dry-run]` lists
+`qa/<repo>/` in the project's bucket and deletes each object whose
+`LastModified`, as the store reports it, is older than `lifecycle_days`. It
+prints one line per key and a count. `--dry-run` prints the keys and
+deletes nothing. It lists no other prefix, so `packs/` is never touched.
+Run it from cron or by hand.
+
+**GCS lifecycle rule.** On Google Cloud Storage the bucket can expire the
+same objects itself. Write `lifecycle.json`:
+
+```json
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30, "matchesPrefix": ["qa/"]}}]}
+```
+
+Then run `gcloud storage buckets update gs://BUCKET_NAME --lifecycle-file=lifecycle.json`.
+`age` counts days since the object was created. Set it to the same value as
+`lifecycle_days`. When one bucket holds several repos with different
+values, use one rule per repo and narrow `matchesPrefix` to `qa/<repo>/`.
+The rule never matches `packs/`.
 
 **Signed pack keys.** `qa_lanes.pack_keys` is a JSON list of the
 `packs/<pack_id>` keys that `links_for_lane` signed for the lane. The worker

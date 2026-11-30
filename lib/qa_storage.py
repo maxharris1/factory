@@ -91,6 +91,12 @@ class LaneLinks:
     packs: tuple[DownloadLink, ...]
 
 
+@dataclass(frozen=True)
+class StoredObject:
+    key: str
+    modified: datetime
+
+
 class Storage(Protocol):
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink: ...
 
@@ -100,7 +106,20 @@ class Storage(Protocol):
 
     def list_keys(self, prefix: str) -> list[str]: ...
 
+    def list_objects(self, prefix: str) -> list[StoredObject]: ...
+
+    def delete(self, key: str) -> bool: ...
+
     def delete_prefix(self, prefix: str) -> int: ...
+
+
+def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = False) -> list[str]:
+    prefix = f"qa/{check_id(repo.split('/')[-1], 'repo name')}/"
+    old = sorted(o.key for o in storage.list_objects(prefix) if o.modified < cutoff)
+    if not dry_run:
+        for key in old:
+            storage.delete(key)
+    return old
 
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
@@ -298,7 +317,10 @@ class S3Storage:
                            else f"fetch {key}: {failure}")
 
     def list_keys(self, prefix: str) -> list[str]:
-        keys: list[str] = []
+        return [o.key for o in self.list_objects(prefix)]
+
+    def list_objects(self, prefix: str) -> list[StoredObject]:
+        objects: list[StoredObject] = []
         query = {"list-type": "2", "prefix": prefix}
         while True:
             body = self._send("GET", self._encoded_bucket_path, query, f"list {prefix}")
@@ -311,22 +333,29 @@ class S3Storage:
             if root is None or root.tag.rpartition("}")[2] != "ListBucketResult":
                 raise StorageError(f"list {prefix}: bad response")
             # GCS answers in its own XML namespaces, so tags match by local name.
-            keys += [node.text or "" for node in root.iterfind("{*}Contents/{*}Key")]
+            for node in root.iterfind("{*}Contents"):
+                try:
+                    modified = datetime.fromisoformat(
+                        (node.findtext("{*}LastModified") or "").replace("Z", "+00:00"))
+                except ValueError:
+                    modified = None
+                if modified is None or modified.tzinfo is None:
+                    raise StorageError(f"list {prefix}: bad response")
+                objects.append(StoredObject(node.findtext("{*}Key") or "", modified))
             token = root.findtext("{*}NextContinuationToken")
             if root.findtext("{*}IsTruncated") != "true" or not token:
-                return keys
+                return objects
             query = {**query, "continuation-token": token}
 
     def delete_prefix(self, prefix: str) -> int:
         _check_key(prefix)
         if not prefix.endswith("/"):
             raise ValueError("prefix must end with /")
-        deleted = 0
-        for key in self.list_keys(prefix):
-            path = f"{self._encoded_bucket_path}/{_uri_encode(key, keep_slash=True)}"
-            if self._send("DELETE", path, {}, f"delete {key}") is not None:
-                deleted += 1
-        return deleted
+        return sum(self.delete(key) for key in self.list_keys(prefix))
+
+    def delete(self, key: str) -> bool:
+        path = f"{self._encoded_bucket_path}/{_uri_encode(key, keep_slash=True)}"
+        return self._send("DELETE", path, {}, f"delete {key}") is not None
 
     def _send(self, method: str, path: str, query: Mapping[str, str], what: str) -> bytes | None:
         amz_date = self._now().astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

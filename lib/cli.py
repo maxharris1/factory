@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import FrameType
 from typing import Any, get_args
@@ -115,7 +115,7 @@ from lib.poll_source import (
 )
 from lib.linear_upload import HttpLinear
 from lib.qa_cloud import QaWorker
-from lib.qa_storage import S3Storage
+from lib.qa_storage import S3Storage, StorageError, sweep
 from lib.pstack_models import rules_text
 from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
 from lib.handoff_check import (
@@ -211,7 +211,8 @@ commands:
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
-  qa               qa smoke: health-check a QA runner and evidence root, no GitHub comment
+  qa               qa smoke: health-check a QA runner and evidence root, no GitHub comment;
+                   qa sweep: delete qa/ objects older than lifecycle_days
   init-db          create and initialize the dispatcher database
   backup-db        back up the dispatcher database (orch poll does each cycle)
   db-backup        labelled backup to take before a manual write to orch.db
@@ -299,6 +300,13 @@ qa smoke --repo OWNER/NAME --runner NAME [--orch PATH]
   the dashboard reads lane evidence. Removes everything it wrote, never
   creates the evidence root, posts no GitHub comment, signs no link and
   launches no lane. Prints one ok/fail line per check; exits 1 if any fail.
+
+qa sweep --repo OWNER/NAME [--orch PATH] [--dry-run]
+  Delete objects under qa/<name>/ in the project's qa_storage bucket whose
+  LastModified is older than qa_storage.lifecycle_days (default 30). Never
+  lists or touches packs/. Prints one deleted line per key and a count.
+  --dry-run prints the keys it would delete and deletes nothing. Exits 1
+  if the repo has no qa_storage entry or the store fails.
 
 poll [--db PATH] [--orch PATH] [--machines PATH] [--once] [--pidfile PATH]
   Poll GitHub and Linear, apply dispatcher transitions, and deliver work.
@@ -1343,7 +1351,13 @@ def _qa(argv: list[str]) -> int:
     smoke.add_argument("--repo", required=True)
     smoke.add_argument("--runner", required=True)
     smoke.add_argument("--orch", type=Path)
+    sweeper = commands.add_parser("sweep", allow_abbrev=False)
+    sweeper.add_argument("--repo", required=True)
+    sweeper.add_argument("--orch", type=Path)
+    sweeper.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "sweep":
+        return _qa_sweep(args)
     try:
         config = _runtime_config(args.orch)
         machines = _machines_config(None, required=False)
@@ -1354,6 +1368,30 @@ def _qa(argv: list[str]) -> int:
     for check in checks:
         print(check.line())
     return 0 if all(check.ok for check in checks) else 1
+
+
+def _qa_sweep(args: argparse.Namespace) -> int:
+    try:
+        config = _runtime_config(args.orch)
+        projects = {project.repo.lower(): project for project in config.projects}
+        project = projects.get(args.repo.lower())
+        if project is None:
+            raise ValueError(f"{args.repo} is not a project in orch.yml")
+        entry = project.qa_storage
+        if entry is None:
+            raise ValueError(f"{args.repo} has no projects[].qa_storage in orch.yml")
+        cutoff = datetime.now(timezone.utc) - timedelta(days=entry.lifecycle_days)
+        old = sweep(S3Storage.from_entry(entry), project.repo, cutoff, dry_run=args.dry_run)
+    except (ValueError, StorageError) as exc:
+        print(f"orch qa sweep: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    verb = "would delete" if args.dry_run else "deleted"
+    for key in old:
+        print(f"{verb} {key}")
+    name = project.repo.split("/")[-1]
+    outcome = "would be deleted" if args.dry_run else "deleted"
+    print(f"{len(old)} objects under qa/{name}/ older than {entry.lifecycle_days} days {outcome}")
+    return 0
 
 
 def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -> QaWorker:

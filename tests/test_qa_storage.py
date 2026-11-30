@@ -9,7 +9,7 @@ import logging
 import socket
 import traceback
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit
 
@@ -25,6 +25,7 @@ from lib.qa_storage import (
     _presign_query,
     links_for_lane,
     run_prefix,
+    sweep,
 )
 from tests.qa_support import FakeStorage
 
@@ -368,11 +369,14 @@ LIST_XMLNS = {"aws": S3_XMLNS, "gcs-interop": "http://doc.s3.amazonaws.com/2006-
 
 
 class FakeS3:
-    def __init__(self, keys: list[str], page: int = 1, xmlns: str | None = S3_XMLNS) -> None:
+    def __init__(self, keys: list[str], page: int = 1, xmlns: str | None = S3_XMLNS,
+                 modified: dict[str, str] | None = None) -> None:
         self.keys = set(keys)
+        self.modified = modified or {}
         self.page = page
         self.xmlns = xmlns
         self.requests: list[tuple[str, str]] = []
+        self.prefixes: list[str] = []
 
     def __call__(self, request, timeout: float) -> FakeResponse:
         assert timeout > 0
@@ -390,6 +394,7 @@ class FakeS3:
         assert method == "GET" and parts.path == "/qa-bucket"
         query = dict(parse_qsl(parts.query))
         assert query["list-type"] == "2"
+        self.prefixes.append(query["prefix"])
         matching = sorted(k for k in self.keys if k.startswith(query["prefix"]))
         start = int(query.get("continuation-token", "0"))
         chunk = matching[start:start + self.page]
@@ -397,7 +402,9 @@ class FakeS3:
         body = ['<?xml version="1.0" encoding="UTF-8"?>',
                 f'<ListBucketResult xmlns="{self.xmlns}">' if self.xmlns else "<ListBucketResult>",
                 f"<IsTruncated>{'true' if more else 'false'}</IsTruncated>"]
-        body += [f"<Contents><Key>{key}</Key><Size>1</Size></Contents>" for key in chunk]
+        body += [f"<Contents><Key>{key}</Key>"
+                 f"<LastModified>{self.modified.get(key, '2026-10-01T12:00:00.000Z')}</LastModified>"
+                 "<Size>1</Size></Contents>" for key in chunk]
         if more:
             body.append(f"<NextContinuationToken>{start + self.page}</NextContinuationToken>")
         body.append("</ListBucketResult>")
@@ -475,3 +482,48 @@ def test_delete_prefix_failures_raise_storage_error_without_the_request(name):
     assert "qa/widgets/run-7/" in str(err)
     assert err.__cause__ is None and err.__context__ is None
     assert AWS_SECRET not in "".join(traceback.format_exception(err))
+
+
+def _iso(when: datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+SWEEP_AGES = {"qa/widgets/run-old/lane-1/result.json": 31, "qa/widgets/run-new/lane-1/result.json": 29,
+              "packs/pack-a": 400, "qa/other/run-1/lane-1/result.json": 400}
+
+
+def _sweep_bucket(xmlns: str | None = S3_XMLNS) -> FakeS3:
+    return FakeS3(list(SWEEP_AGES), xmlns=xmlns,
+                  modified={key: _iso(NOW - timedelta(days=age)) for key, age in SWEEP_AGES.items()})
+
+
+@pytest.mark.parametrize("dialect", sorted(LIST_XMLNS))
+def test_ac4_sweep_removes_only_old_qa_objects(dialect):
+    bucket = _sweep_bucket(LIST_XMLNS[dialect])
+
+    old = sweep(_storage(bucket), "acme/widgets", NOW - timedelta(days=30))
+
+    assert old == ["qa/widgets/run-old/lane-1/result.json"]
+    assert bucket.keys == set(SWEEP_AGES) - set(old)
+    assert bucket.prefixes and all(prefix == "qa/widgets/" for prefix in bucket.prefixes)
+    assert ("DELETE", "/qa-bucket/packs/pack-a") not in bucket.requests
+
+
+def test_sweep_dry_run_names_old_objects_and_deletes_nothing():
+    bucket = _sweep_bucket()
+
+    old = sweep(_storage(bucket), "acme/widgets", NOW - timedelta(days=30), dry_run=True)
+
+    assert old == ["qa/widgets/run-old/lane-1/result.json"]
+    assert bucket.keys == set(SWEEP_AGES)
+    assert all(method == "GET" for method, _ in bucket.requests)
+
+
+@pytest.mark.parametrize("stamp", ["yesterday", ""])
+def test_a_listing_with_a_bad_last_modified_is_refused(stamp):
+    bucket = FakeS3(["qa/widgets/run-1/lane-1/result.json"],
+                    modified={"qa/widgets/run-1/lane-1/result.json": stamp})
+
+    with pytest.raises(StorageError, match="list qa/widgets/: bad response"):
+        sweep(_storage(bucket), "acme/widgets", NOW)
+    assert bucket.keys == {"qa/widgets/run-1/lane-1/result.json"}
