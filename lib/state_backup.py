@@ -26,9 +26,11 @@ pre-*) left beside the live database and the rolling copy (#2264);
 CycleBackup does not call it. It keeps the same newest
 KEEP_LABELLED and those younger than LABELLED_MIN_AGE, by the newest mtime of
 the copy and its -wal and -shm, and removes nothing while the rolling copy is
-missing or older than ROLLING_MAX_AGE. It deletes only regular SQLite files
-whose name matches, never the live or rolling database or a hard link to one,
-and reports every other file it kept with the reason.
+missing, not a regular SQLite file, or older than ROLLING_MAX_AGE. It deletes
+only regular SQLite files whose name matches, never the live or rolling database
+or a hard link to one, nor a copy job_cleanup.jobs_held_open finds open (or any
+copy when that scan fails), and reports every other file it kept with the
+reason.
 """
 
 from __future__ import annotations
@@ -481,9 +483,13 @@ def prune_unlabelled(
     """Prune the hand-made copies in directories by the policy above, deleting
     nothing when dry_run; return the copies removed with the bytes freed, and
     every other file kept with its reason."""
+    from lib.job_cleanup import jobs_held_open
+
     rolling_stat = _stat(rolling)
     stale = (
         rolling_stat is None
+        or not stat.S_ISREG(rolling_stat.st_mode)
+        or _header(rolling) != _SQLITE_HEADER
         or now - datetime.fromtimestamp(rolling_stat.st_mtime, UTC) > ROLLING_MAX_AGE
     )
     inodes = {
@@ -526,6 +532,7 @@ def prune_unlabelled(
             path: datetime.fromtimestamp(max(entries[file].st_mtime for file in files), UTC)
             for path, files in copies.items()
         }
+        candidates = []
         for rank, path in enumerate(sorted(ages, key=ages.__getitem__, reverse=True)):
             if now - ages[path] < LABELLED_MIN_AGE:
                 kept[path] = "young"
@@ -533,6 +540,14 @@ def prune_unlabelled(
                 kept[path] = "newest"
             elif stale:
                 kept[path] = "rolling-backup-stale"
+            else:
+                candidates.append(path)
+        held = jobs_held_open(directory) if candidates else set()
+        for path in candidates:
+            if held is None:
+                kept[path] = "held-scan-failed"
+            elif any(name == path.name or name.startswith(f"{path.name}-") for name in held):
+                kept[path] = "held-open"
             else:
                 removed[path] = sum(entries[file].st_blocks * 512 for file in copies[path])
                 if not dry_run:

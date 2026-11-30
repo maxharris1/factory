@@ -828,11 +828,27 @@ def test_hardlink_to_live_kept(tmp_path: Path) -> None:
     assert live.read_bytes().startswith(SQLITE)
 
 
-@pytest.mark.parametrize("rolling_age", [timedelta(hours=24, seconds=1), None])
-def test_stale_rolling_backup_blocks_prune(tmp_path: Path, rolling_age) -> None:
-    state, root, live, rolling = _unlabelled_layout(tmp_path, rolling_age or timedelta(0))
-    if rolling_age is None:
-        rolling.unlink()
+def _stale_by_age(rolling: Path) -> None:
+    os.utime(rolling, ((NOW - timedelta(hours=24, seconds=1)).timestamp(),) * 2)
+
+
+def _replaced_by_directory(rolling: Path) -> None:
+    rolling.unlink()
+    rolling.mkdir()
+    os.utime(rolling, (NOW.timestamp(),) * 2)
+
+
+def _not_sqlite(rolling: Path) -> None:
+    rolling.write_bytes(b"not a database at all")
+    os.utime(rolling, (NOW.timestamp(),) * 2)
+
+
+@pytest.mark.parametrize(
+    "spoil", [_stale_by_age, Path.unlink, _replaced_by_directory, _not_sqlite]
+)
+def test_stale_rolling_backup_blocks_prune(tmp_path: Path, spoil) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    spoil(rolling)
     copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 12)]
 
     removed, kept = prune_unlabelled([state, root], NOW, live=live, rolling=rolling)
@@ -840,6 +856,56 @@ def test_stale_rolling_backup_blocks_prune(tmp_path: Path, rolling_age) -> None:
     assert removed == {}
     assert all(copy.exists() for copy in copies)
     assert {kept[copy] for copy in copies[5:]} == {"rolling-backup-stale"}
+
+
+def _sqlite_copy(path: Path, age: timedelta) -> Path:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE t (x)")
+        connection.execute("INSERT INTO t VALUES (1)")
+        connection.commit()
+    os.utime(path, ((NOW - age).timestamp(),) * 2)
+    return path
+
+
+def _hold_with_sqlite(copy: Path):
+    connection = sqlite3.connect(f"{copy.resolve().as_uri()}?mode=ro", uri=True)
+    assert connection.execute("SELECT x FROM t").fetchall() == [(1,)]
+    return connection
+
+
+def _hold_its_wal(copy: Path):
+    wal = copy.with_name(copy.name + "-wal")
+    _db_file(wal, timedelta(days=60))
+    return open(wal, "rb")
+
+
+@pytest.mark.parametrize("hold", [_hold_with_sqlite, _hold_its_wal])
+def test_unlabelled_keeps_a_copy_held_open(tmp_path: Path, hold) -> None:
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_sqlite_copy(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 10)]
+    held = copies[-1]
+
+    with closing(hold(held)):
+        held_files = sorted(state.glob(held.name + "*"))
+        removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert set(removed) == {copies[5]}
+    assert kept[held] == "held-open"
+    assert all(path.exists() for path in held_files)
+
+
+def test_unlabelled_removes_nothing_when_the_held_scan_fails(tmp_path: Path, monkeypatch) -> None:
+    from lib import job_cleanup
+
+    monkeypatch.setattr(job_cleanup, "jobs_held_open", lambda directory: None)
+    state, root, live, rolling = _unlabelled_layout(tmp_path)
+    copies = [_db_file(state / f"orch.db.bak-{days}", timedelta(days=days)) for days in range(3, 10)]
+
+    removed, kept = prune_unlabelled([state], NOW, live=live, rolling=rolling)
+
+    assert removed == {}
+    assert all(copy.exists() for copy in copies)
+    assert {kept[copy] for copy in copies[5:]} == {"held-scan-failed"}
 
 
 def test_unlabelled_dry_run_deletes_nothing(tmp_path: Path) -> None:
