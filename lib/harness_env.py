@@ -12,12 +12,6 @@ not a machines.yml knob.
 
 harness_environ keeps Max's approver gh profile out of every run once the
 GitHub App switch is on (#122).
-
-Jobs share one machine-wide cache root (#2295) for browsers, npm, Deno, uv
-and node compile caches, so each bot user and job stops keeping its own
-gigabytes. shared_cache_env decides it for a local run and shared_cache_sh,
-the same rule in shell, on a remote device. A variable the job already has
-wins, and an unusable root or subdirectory is simply not used.
 """
 
 from __future__ import annotations
@@ -118,7 +112,6 @@ def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -
 
 
 def shared_cache_sh() -> str:
-    """shared_cache_env's rule as a bash fragment for a remote login shell."""
     usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
     exports = "".join(
         f'p="$r"/{shlex.quote(sub)}; [ -z "${{{name}+x}}" ] '
