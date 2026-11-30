@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG = "FACTORY_TEST_PROC_TAG"
-KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper", re.DOTALL)
+KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper(?P<darwin> \d+ \S+\.keeper\.pid)?", re.DOTALL)
 SUPERVISOR = re.compile(r"(?:\S*/)?bash (?:\S*/)?qa-worker-service\.sh _supervise (?P<state>\S+)")
 
 
@@ -80,20 +80,40 @@ def names(command: str, path: Path) -> bool:
                for form in {path, Path(os.path.realpath(path))})
 
 
+def cwd(pid: int) -> Path | None:
+    """pid's working directory, None where it cannot be read."""
+    if Path("/proc/self").exists():
+        try:
+            return Path(os.readlink(f"/proc/{pid}/cwd"))
+        except OSError:
+            return None
+    lsof = shutil.which("lsof", path=SYSTEM_PATH) or "lsof"
+    listing = subprocess.run(
+        [lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, check=False,
+    ).stdout
+    return next((Path(line[1:]) for line in listing.splitlines() if line.startswith("n")), None)
+
+
 def loops(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
     """The orch-keeper and qa-worker `_supervise` loops whose environment carries one of tags,
-    or, where it cannot be read, `_supervise` loops whose state lies under root."""
+    or, where it cannot be read, `_supervise` loops whose state lies under root and
+    lib/remote.py's Darwin keepers whose job directory, their cwd, lies under root."""
     marks = {f"{TAG}={tag}".encode() for tag in tags if tag}
     found = []
     for pid, command in _commands():
         supervisor = SUPERVISOR.fullmatch(command)
-        if not (supervisor or KEEPER.fullmatch(command)):
+        keeper = KEEPER.fullmatch(command)
+        if not (supervisor or keeper):
             continue
         env = environ(pid)
         if env is not None:
             owned = not marks.isdisjoint(env)
+        elif not root:
+            owned = False
+        elif supervisor:
+            owned = _under(Path(supervisor["state"]), root)
         else:
-            owned = bool(root and supervisor and _under(Path(supervisor["state"]), root))
+            owned = bool(keeper["darwin"] and (where := cwd(pid)) and _under(where, root))
         if owned:
             with contextlib.suppress(OSError):
                 found.append(Proc(pid, os.getpgid(pid), command))

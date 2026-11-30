@@ -12,11 +12,12 @@ from pathlib import Path
 
 import pytest
 
+from lib import remote
 from tests import procs
 from tests.procs import TAG, alive, open_files
 
 needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
-linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the keeper is Linux only")
+linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="job_run's session keeper is Linux only")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -118,6 +119,22 @@ def _keeper(cwd: Path, script: str = "sleep 60 & sleep 60; :", **options) -> sub
     return subprocess.Popen(["sh", "-c", script, "orch-keeper"], cwd=cwd, **options)
 
 
+DARWIN_START = (
+    'k=$(sh -c "$1" orch-keeper $$ .orch-worker-review.keeper.pid < /dev/null 2> /dev/null &); '
+    'echo "$k" > keeper; exec sleep 60'
+)
+
+
+def _darwin_start(job: Path, **options) -> subprocess.Popen:
+    """lib/remote.py's Darwin start: a group leader in the job directory forks the real keeper out of a subshell."""
+    return subprocess.Popen(["sh", "-c", DARWIN_START, "start", remote._DARWIN_KEEPER],
+                            cwd=job, start_new_session=True, **options)
+
+
+def _darwin_keeper(job: Path) -> int:
+    return int(_wait(lambda: (job / "keeper").exists() and (job / "keeper").read_text().strip()))
+
+
 def _owned(popen: subprocess.Popen, root: Path | None) -> procs.Proc:
     return _wait(lambda: next((proc for proc in procs.loops(_mine(), root) if proc.pid == popen.pid), None))
 
@@ -154,6 +171,25 @@ def test_reap_in_pytests_own_group_kills_only_the_loop(tmp_path: Path) -> None:
     assert alive(os.getpid())
 
 
+@pytest.mark.parametrize("environment", ["readable", "unreadable"])
+def test_reap_kills_the_real_darwin_keepers_group(tmp_path: Path, monkeypatch, environment: str) -> None:
+    """#2340 f-5: the Darwin keeper takes the start's group and a listing file after `orch-keeper`,
+    and macOS hides its environment, so its job directory under root proves it ours."""
+    if environment == "unreadable":
+        monkeypatch.setattr(procs, "environ", lambda pid: None)
+    (job := tmp_path / "job").mkdir()
+    start = _darwin_start(job)
+    try:
+        keeper = _darwin_keeper(job)
+        members = _wait(lambda: len(group := _group(start.pid)) >= 3 and group)
+        assert keeper in [proc.pid for proc in members]
+        assert [proc.pid for proc in procs.reap(_mine(), tmp_path)] == [keeper]
+        _assert_group_gone(start, members)
+    finally:
+        procs.kill([start.pid])
+        start.wait(timeout=5)
+
+
 def test_reap_spares_a_sibling_basetemps_loops_and_a_process_that_only_names_orch_keeper(tmp_path: Path) -> None:
     """#2340 f-1: pytest-10 shares pytest-1's prefix, loops with another session's tag are not ours,
     and a process that only names orch-keeper is not a keeper."""
@@ -165,6 +201,7 @@ def test_reap_spares_a_sibling_basetemps_loops_and_a_process_that_only_names_orc
         _keeper(mine, env=foreign, start_new_session=True),
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "orch-keeper", str(mine / "report.log")],
                          cwd=mine, start_new_session=True),
+        _darwin_start(other, env=foreign),
     ]
     try:
         _wait(lambda: all(_group(popen.pid) for popen in spared))
@@ -221,13 +258,20 @@ def test_sweep_with_nothing_running_returns_nothing(tmp_path: Path) -> None:
 UNMARKED = """
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+from lib import remote
 
 
 def test_leaves_its_loops_running(tmp_path):
     script = tmp_path / "qa-worker-service.sh"
     script.write_text("sleep 60 & sleep 60\\n", encoding="utf-8")
     loops = [subprocess.Popen(["bash", str(script), "_supervise", str(tmp_path / "state")], start_new_session=True)]
+    loops.append(subprocess.Popen(["sh", "-c", {darwin_start!r}, "start", remote._DARWIN_KEEPER],
+                                  cwd=tmp_path, start_new_session=True))
+    while not (tmp_path / "keeper").exists():
+        time.sleep(0.05)
     if sys.platform.startswith("linux"):
         loops.append(subprocess.Popen(["sh", "-c", "sleep 60 & sleep 60; :", "orch-keeper"], start_new_session=True))
     Path({record!r}).write_text(" ".join(str(loop.pid) for loop in loops))
@@ -238,7 +282,9 @@ def test_every_test_has_its_loops_groups_killed_at_teardown(tmp_path: Path) -> N
     """#2340 f-2: no marker or module opt-in decides whether a test's loops are reaped."""
     record = tmp_path / "pids"
     (case := tmp_path / "case").mkdir()
-    (case / "test_unmarked.py").write_text(UNMARKED.format(record=str(record)), encoding="utf-8")
+    (case / "test_unmarked.py").write_text(
+        UNMARKED.format(record=str(record), darwin_start=DARWIN_START), encoding="utf-8",
+    )
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:xdist",
          "-p", "tests.child_reaper", "-p", "tests.conftest", "--rootdir", str(case),
@@ -248,7 +294,7 @@ def test_every_test_has_its_loops_groups_killed_at_teardown(tmp_path: Path) -> N
     pids = [int(pid) for pid in record.read_text().split()]
     try:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert len(pids) == (2 if sys.platform.startswith("linux") else 1)
+        assert len(pids) == (3 if sys.platform.startswith("linux") else 2)
         assert [proc for proc in procs.processes() if proc.pgid in pids] == []
     finally:
         procs.kill(pids)
