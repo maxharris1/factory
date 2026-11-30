@@ -382,9 +382,6 @@ def test_gc_refuses_a_symlinked_jobs_directory(tmp_path: Path, origin: dict) -> 
 def test_gc_rechecks_owner_and_work_under_the_job_lock(
     tmp_path: Path, origin: dict, monkeypatch
 ) -> None:
-    # Regression (#52 F1.3): gc checked the owner and keep_reason, then took
-    # the lock and force-removed. A job re-run that reused and dirtied
-    # the worktree in between lost its checkout.
     root = tmp_path / "work"
     checkout = prepare(root, origin, 1, origin["main"])
     _age(root, 1, 30)
@@ -1067,22 +1064,24 @@ def test_a_worktree_prepare_killed_after_worktree_add_is_finished_by_the_rerun(
     root = tmp_path / "work"
     real_git = worktrees._git
 
-    def killed_after_add(cwd, *args, **kwargs):
+    def killed_during_add(cwd, *args, **kwargs):
         if args[:2] == ("worktree", "add"):
             real_git(cwd, "worktree", "add", "--no-checkout", *args[2:], **kwargs)
+            real_git(cwd, "worktree", "lock", "--reason", "initializing", args[-2])
             raise KeyboardInterrupt
         return real_git(cwd, *args, **kwargs)
 
-    monkeypatch.setattr(worktrees, "_git", killed_after_add)
+    monkeypatch.setattr(worktrees, "_git", killed_during_add)
     with pytest.raises(KeyboardInterrupt):
-        prepare(root, origin, 1, origin["main"])
+        prepare(root, origin, 1, origin["pr"])
     monkeypatch.setattr(worktrees, "_git", real_git)
 
-    checkout = prepare(root, origin, 1, origin["main"])
+    checkout = prepare(root, origin, 1, origin["pr"])
 
-    assert git("rev-parse", "HEAD", cwd=checkout.path) == origin["main"]
+    assert git("rev-parse", "HEAD", cwd=checkout.path) == origin["pr"]
     assert (checkout.path / "README").is_file(), "the rerun left an empty working tree"
-    assert (checkout.path / "README").read_text() == "one\n"
+    assert (checkout.path / "README").read_text() == "pr\n"
+    assert git("-C", str(checkout.clone), "for-each-ref", "refs/orch-kept/") == ""
 
 
 def test_finish_keeps_a_standalone_whose_commits_are_only_on_a_local_branch(
@@ -1181,3 +1180,99 @@ def test_gc_removes_a_standalone_whose_prepare_was_killed_after_cloning(
 
     assert not path.exists(), messages
     assert not path.with_suffix(".json").exists()
+
+
+def _bundled(tmp_path: Path, origin: dict, bundle: Path, ref: str) -> str:
+    fresh = tmp_path / "fresh"
+    git("clone", "-q", str(origin["bare"]), str(fresh))
+    git("fetch", "-q", str(bundle), f"{ref}:refs/restored", cwd=fresh)
+    return git("rev-parse", "refs/restored", cwd=fresh)
+
+
+def test_keep_work_bundles_every_stash_of_a_standalone(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    checkout = _standalone(root, origin, 1, monkeypatch)
+    stashes = []
+    for text in ("first\n", "second\n"):
+        (checkout.path / "README").write_text(text, encoding="utf-8")
+        git("stash", "-q", cwd=checkout.path)
+        stashes.append(git("rev-parse", "refs/stash", cwd=checkout.path))
+    dest = tmp_path / "kept"
+
+    worktrees.keep_work(root, checkout.record, checkout.path, dest)
+
+    restored = {_bundled(tmp_path / str(n), origin, dest / worktrees.BUNDLE, ref)
+                for n, ref in enumerate(("refs/orch-stash/0", "refs/orch-stash/1"))}
+    assert restored == set(stashes)
+
+
+def test_keep_work_bundles_the_pr_head_a_standalones_patch_applies_to(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.2)
+    with _held(_clone_lock_file(root)):
+        checkout = prepare(root, origin, 1, origin["pr"])
+    (checkout.path / "README").write_text("edited\n", encoding="utf-8")
+    dest = tmp_path / "kept"
+
+    worktrees.keep_work(root, checkout.record, checkout.path, dest)
+
+    assert (dest / worktrees.PATCH).is_file()
+    assert _bundled(tmp_path, origin, dest / worktrees.BUNDLE, "HEAD") == origin["pr"]
+
+
+def test_a_retry_that_cannot_lock_the_clone_to_adopt_a_kept_worktree_raises(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    first = prepare(root, origin, 1, origin["main"])
+    (first.path / "README").write_text("half done\n", encoding="utf-8")
+    assert worktrees.finish(first, lambda _m: None) is False
+    _orphan_pid(root, 1)
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 0.2)
+
+    with _held(_clone_lock_file(root)), pytest.raises(WorktreeError, match="cannot adopt"):
+        prepare(root, origin, 2, origin["main"], adopt=job_id(1))
+
+    assert (first.path / "README").read_text() == "half done\n"
+    assert not (root / "jobs" / job_id(2)).exists()
+    assert not (root / "jobs" / f"{job_id(2)}.json").exists()
+
+
+def test_a_rerun_refuses_a_standalone_that_cleanup_set_aside(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    checkout = _standalone(root, origin, 1, monkeypatch)
+    aside = checkout.path.rename(checkout.path.with_name(f"{job_id(1)}.cleanup"))
+    monkeypatch.setattr(worktrees, "CLONE_LOCK_WAIT_SECONDS", 30.0)
+
+    with pytest.raises(WorktreeError, match="set aside"):
+        prepare(root, origin, 1, origin["main"])
+
+    assert json.loads(checkout.record.read_text())["standalone"] is True
+    assert (aside / ".git").is_dir()
+
+
+def test_a_rerun_after_finish_was_killed_mid_removal_gets_a_complete_checkout(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    checkout = _standalone(root, origin, 1, monkeypatch)
+
+    def killed(path, *_args, **_kwargs):
+        (Path(path) / "README").unlink()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worktrees.shutil, "rmtree", killed)
+    with pytest.raises(KeyboardInterrupt):
+        worktrees.finish(checkout, lambda _m: None)
+    monkeypatch.undo()
+
+    again = prepare(root, origin, 1, origin["main"])
+
+    assert (again.path / "README").read_text() == "one\n"
+    assert git("status", "--porcelain", cwd=again.path) == ""

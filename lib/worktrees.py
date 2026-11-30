@@ -12,8 +12,7 @@ records older than N hours whose owning process is gone. Every operation on
 a job's checkout holds `<job-id>.git.lock`, then the clone lock unless the
 record, read under the job lock, is standalone; so a job re-run that takes
 the worktree over in between keeps it. gc removes only a worktree of the clone
-derived from the record's repo, never one the record merely names. A record
-is `"pending"` until its checkout is complete; a re-run discards that one.
+derived from the record's repo, never one the record merely names.
 
 The clone lock is waited on for at most CLONE_LOCK_WAIT_SECONDS. When that
 wait runs out, or the clone is corrupt while other worktrees depend on it,
@@ -174,8 +173,7 @@ def prepare(
             return _prepare_job_locked(root, checkout, url, head, pid, adopt, log)
         finally:
             for name in named:
-                if not any(os.path.lexists(jobs / f"{name}{suffix}") for suffix in ("", ".json")):
-                    _job_lock(jobs, name).unlink(missing_ok=True)
+                _drop_lock_if_gone(jobs, name)
 
 
 def _prepare_job_locked(
@@ -190,12 +188,14 @@ def _prepare_job_locked(
     loaded = _named_record(root, checkout.record)
     if loaded is not None and loaded[0].standalone and loaded[0].repo == checkout.repo:
         if _pending(loaded[1]):
-            _discard_pending(loaded[0])
+            _discard_pending_locked(loaded[0])
         elif (checkout.path / ".git").is_dir():
             _write_record(loaded[0], pid)
             return loaded[0]
+        elif any(os.path.lexists(f"{checkout.path}{suffix}") for suffix in _SET_ASIDE):
+            raise WorktreeError(f"{checkout.path} is set aside by cleanup")
     if adopt is not None and not os.path.lexists(checkout.path):
-        adopted = _adopt_kept(root, adopt, checkout, pid, log, standalone=True)
+        adopted = _adopt_kept_locked(root, adopt, checkout, pid, log, standalone=True)
         if adopted is not None:
             return adopted
     try:
@@ -208,6 +208,8 @@ def _prepare_job_locked(
                     return _prepare_locked(root, checkout, url, head, pid, adopt, log)
     except _LockTimeout as exc:
         reason = _one_line(exc)
+    if adopt is not None and _adoptable(root, adopt, checkout, standalone=False) is not None:
+        raise WorktreeError(f"cannot adopt the kept worktree of job {adopt}: {reason}")
     return _prepare_standalone(checkout, url, head, pid, reason, log)
 
 
@@ -224,8 +226,7 @@ def _prepare_locked(
     _ensure_clone(clone, url)
     loaded = _named_record(root, checkout.record)
     if loaded is not None and not loaded[0].standalone and _pending(loaded[1]):
-        _discard_pending(loaded[0])
-        _pin_then_prune_locked(clone)
+        _discard_pending_locked(loaded[0])
     if checkout.path.exists():
         if not checkout.record.is_file() or not (checkout.path / ".git").is_file():
             raise WorktreeError(f"{checkout.path} exists and is not this job's worktree")
@@ -233,7 +234,7 @@ def _prepare_locked(
         _write_record(reused, pid)
         return reused
     if adopt is not None:
-        adopted = _adopt_kept(root, adopt, checkout, pid, log, standalone=False)
+        adopted = _adopt_kept_locked(root, adopt, checkout, pid, log, standalone=False)
         if adopted is not None:
             return adopted
     target = _target(clone, head)
@@ -302,9 +303,17 @@ def _pending(data: dict) -> bool:
     return data.get("pending") is True
 
 
-def _discard_pending(checkout: JobCheckout) -> None:
+def _discard_pending_locked(checkout: JobCheckout) -> None:
+    shared = not checkout.standalone and checkout.clone.is_dir()
+    if shared:
+        try:
+            _git(checkout.clone, "worktree", "unlock", str(checkout.path))
+        except WorktreeError:
+            pass
     if not checkout.path.is_symlink():
         shutil.rmtree(checkout.path, ignore_errors=True)
+    if shared:
+        _pin_then_prune_locked(checkout.clone)
     checkout.record.unlink(missing_ok=True)
 
 
@@ -377,7 +386,7 @@ def detached_checkout(root: Path, repo: str, head: str, template: str) -> Iterat
                 pass
 
 
-def _adopt_kept(
+def _adopt_kept_locked(
     root: Path,
     adopt: str,
     checkout: JobCheckout,
@@ -386,13 +395,30 @@ def _adopt_kept(
     *,
     standalone: bool,
 ) -> JobCheckout | None:
-    """Move a kept, ownerless checkout of the same repo and mode to checkout's path.
+    adoptable = _adoptable(root, adopt, checkout, standalone=standalone)
+    if adoptable is None:
+        return None
+    previous, reason = adoptable
+    moved = replace(checkout, start=previous.start, standalone=standalone)
+    _write_record(moved, pid)
+    try:
+        if standalone:
+            os.rename(previous.path, moved.path)
+        else:
+            _git(checkout.clone, "worktree", "move", str(previous.path), str(moved.path))
+    except (WorktreeError, OSError) as exc:
+        moved.record.unlink(missing_ok=True)
+        raise WorktreeError(f"cannot move {previous.path}: {_one_line(exc)}") from exc
+    previous.record.unlink(missing_ok=True)
+    if log is not None:
+        log(f"reusing kept worktree of job {adopt} ({reason})")
+    return moved
 
-    The caller holds both jobs' locks, and the clone lock for a worktree.
-    None when there is nothing to adopt.
-    """
-    record = checkout.record.with_name(f"{adopt}.json")
-    loaded = _load_record(root, record)
+
+def _adoptable(
+    root: Path, adopt: str, checkout: JobCheckout, *, standalone: bool
+) -> tuple[JobCheckout, str] | None:
+    loaded = _load_record(root, checkout.record.with_name(f"{adopt}.json"))
     if loaded is None:
         return None
     previous, data, _created = loaded
@@ -408,22 +434,7 @@ def _adopt_kept(
     except WorktreeError:
         return None
     reason = keep_reason(previous.path, previous.start, standalone=standalone)
-    if reason is None:
-        return None
-    moved = replace(checkout, start=previous.start, standalone=standalone)
-    _write_record(moved, pid)
-    try:
-        if standalone:
-            os.rename(previous.path, moved.path)
-        else:
-            _git(checkout.clone, "worktree", "move", str(previous.path), str(moved.path))
-    except (WorktreeError, OSError) as exc:
-        moved.record.unlink(missing_ok=True)
-        raise WorktreeError(f"cannot move {previous.path}: {_one_line(exc)}") from exc
-    record.unlink(missing_ok=True)
-    if log is not None:
-        log(f"reusing kept worktree of job {adopt} ({reason})")
-    return moved
+    return None if reason is None else (previous, reason)
 
 
 def finish(checkout: JobCheckout, log: Log) -> bool:
@@ -548,7 +559,9 @@ def gc(
                 if fresh is None or fresh[0] != checkout:
                     continue  # finished or replaced meanwhile; next gc decides
                 reason = _gc_keep_reason(checkout, fresh[1])
-                if reason is None:
+                if reason is None and _pending(fresh[1]):
+                    _discard_pending_locked(checkout)
+                elif reason is None:
                     _remove_locked(checkout)
         except (WorktreeError, OSError) as exc:
             log(f"could not remove job worktree {checkout.path}: {_one_line(exc)}")
@@ -625,7 +638,8 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
             _save_kept(dest, INDEX_PATCH, lambda pending: pending.write_bytes(staged))
         head = _git(folder, "rev-parse", "--verify", "HEAD").strip()
         if checkout.standalone:
-            _bundle_if_unpushed(folder, checkout.start, dest)
+            if patch or staged or _unpushed(folder, "--all", checkout.start):
+                _bundle_all(folder, dest)
         else:
             _pin_if_unpushed(checkout.clone, checkout.job_id, head, checkout.start)
 
@@ -648,7 +662,6 @@ def retire_record(root: Path, record: Path) -> None:
         if not checkout.standalone and checkout.clone.is_dir():
             _pin_then_prune_locked(checkout.clone)
         record.unlink(missing_ok=True)
-        _job_lock(checkout.record.parent, checkout.job_id).unlink(missing_ok=True)
 
 
 def _named_record(root: Path, record: Path) -> tuple[JobCheckout, dict, float] | None:
@@ -705,11 +718,13 @@ def _pin_if_unpushed(clone: Path, job_id: str, head: str, start: str | None) -> 
             return
 
 
-def _bundle_if_unpushed(folder: Path, start: str | None, dest: Path) -> None:
-    """A full bundle: the commits it would leave out may be gone from the remote."""
-    if _unpushed(folder, "--all", start):
-        _save_kept(dest, BUNDLE, lambda pending: _git(
-            folder, "-c", "pack.threads=1", "bundle", "create", "--quiet", str(pending), "--all"))
+def _bundle_all(folder: Path, dest: Path) -> None:
+    if _git(folder, "for-each-ref", "refs/stash"):
+        stashes = _git(folder, "log", "-g", "--format=%H", "refs/stash").split()
+        for n, stash in enumerate(stashes):
+            _git(folder, "update-ref", f"refs/orch-stash/{n}", stash)
+    _save_kept(dest, BUNDLE, lambda pending: _git(
+        folder, "-c", "pack.threads=1", "bundle", "create", "--quiet", str(pending), "--all"))
 
 
 def _save_kept(dest: Path, name: str, write: Callable[[Path], object]) -> None:
@@ -771,6 +786,8 @@ def _remove_locked(checkout: JobCheckout) -> None:
         raise WorktreeError(f"{checkout.path} is a symlink, not a job worktree")
     if checkout.path.exists():
         _require_checkout_of(checkout.path, checkout)
+        if checkout.record.is_file():
+            _write_record(checkout, None, pending=True)
         if checkout.standalone:
             shutil.rmtree(checkout.path)
         else:
@@ -780,7 +797,6 @@ def _remove_locked(checkout: JobCheckout) -> None:
     if not checkout.standalone and checkout.clone.is_dir():
         _pin_then_prune_locked(checkout.clone)
     checkout.record.unlink(missing_ok=True)
-    _job_lock(checkout.record.parent, checkout.job_id).unlink(missing_ok=True)
 
 
 def _require_checkout_of(folder: Path, checkout: JobCheckout) -> None:
@@ -1002,8 +1018,6 @@ def _ps_stat(pid: int) -> _ProcStat | None:
 
 @contextmanager
 def _flock(lock: Path) -> Iterator[None]:
-    """Hold lock, a file its holder may unlink: a waiter that wakes on an
-    unlinked file retries on the one now at the path."""
     lock.parent.mkdir(parents=True, exist_ok=True)
     wait = CLONE_LOCK_WAIT_SECONDS
     deadline = time.monotonic() + wait
@@ -1036,17 +1050,23 @@ def _job_lock(jobs: Path, job_id: str) -> Path:
 
 @contextmanager
 def _job_locked(checkout: JobCheckout) -> Iterator[tuple[JobCheckout, dict, float] | None]:
-    """Hold the job's lock, then the clone lock unless its record, read under
-    the job lock, is a standalone one. Yields that record."""
     jobs = checkout.record.parent
     with _flock(_job_lock(jobs, checkout.job_id)):
-        loaded = _named_record(jobs.parent, checkout.record)
-        current = checkout if loaded is None else loaded[0]
-        if current.standalone:
-            yield loaded
-        else:
-            with _clone_lock(current.clone):
+        try:
+            loaded = _named_record(jobs.parent, checkout.record)
+            current = checkout if loaded is None else loaded[0]
+            if current.standalone:
                 yield loaded
+            else:
+                with _clone_lock(current.clone):
+                    yield loaded
+        finally:
+            _drop_lock_if_gone(jobs, checkout.job_id)
+
+
+def _drop_lock_if_gone(jobs: Path, job_id: str) -> None:
+    if not any(os.path.lexists(jobs / f"{job_id}{suffix}") for suffix in ("", ".json")):
+        _job_lock(jobs, job_id).unlink(missing_ok=True)
 
 
 def _git(cwd: Path, *args: str, network: bool = False, env: dict[str, str] | None = None) -> str:
