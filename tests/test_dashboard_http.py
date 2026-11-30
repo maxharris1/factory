@@ -1576,6 +1576,11 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
        "default": None, "tag": None},
       {"text": "Which cache size?", "options": ["Small", "Large"], "default": "Small",
        "tag": "default-able"}]),
+    ("Which export format?\n- CSV\n- JSON\n\n"
+     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Questions about the rollout: which environment goes first?",
+       "options": ["Staging", "Production"], "default": None, "tag": None}]),
 ])
 def test_every_accepted_question_handoff_comes_back_whole(
         ask_client: Client, fake_github, asked_body: str, questions: list) -> None:
