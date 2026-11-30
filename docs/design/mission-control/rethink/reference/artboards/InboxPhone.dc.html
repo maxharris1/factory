@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inbox on a phone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;white-space:nowrap}
+.btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 13px/1.3 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.tab{flex:1 1 0;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:52px;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+</style>
+</helmet>
+<div style="width: 390px; min-height: 1560px; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="inbox" compact="{{ true }}" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; padding: 14px 12px 20px; display: flex; flex-direction: column; gap: 12px">
+
+<div style="display: flex; align-items: center; gap: 10px">
+<h1 class="m" style="margin: 0; font-size: 18px; font-weight: 600">Inbox</h1>
+<div style="margin-left: auto; display: flex"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Yours&nbsp;<b style="color: #ff9e64">15</b></button><button type="button" class="btn" style="margin-left: -1px">Driver&#39;s 29</button></div>
+</div>
+
+<div class="pan" style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px">
+<span style="flex: 1 1 180px; font-size: 13px; color: #a9b1d6">11 of these are the same call: a review that stopped on a repeated finding.</span>
+<button type="button" class="btn" style="flex: 1 1 100%">Another round for all 11</button>
+<dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import>
+</div>
+
+<section class="pan" aria-label="The open decision" style="padding: 14px 12px 14px; box-shadow: inset 0 0 0 1px #7dcfff; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; align-items: baseline; gap: 8px"><span aria-hidden="true" style="flex: none; width: 8px; height: 8px; background: #ff9e64"></span><b class="m" style="font-size: 16px">cleffy#285</b><span class="m" style="font-size: 12px; color: #8b93b8">PR #291</span><span class="m" style="margin-left: auto; font-size: 12px; color: #ff9e64">2d 4h</span></div>
+<p style="margin: 0; font-size: 15px; line-height: 1.4">fix(viewer): re-settle the phone scroll position when the toolbar&#39;s clearance changes after an inset-only change</p>
+<div style="padding: 10px 12px; background: #0e0e14; box-shadow: 0 0 0 1px rgba(255,158,100,.5)"><span class="lab" style="color: #ff9e64">The ask · codex, round 2 of 2</span><p style="margin: 6px 0 0; font-size: 16px; line-height: 1.45; font-weight: 500">Should the builder get another round to scope the correction to inset-only changes, or should these differences from #229 be explicitly accepted?</p></div>
+<span class="m" style="font-size: 12px; color: #7dcfff">holds up 6 tickets</span>
+<p style="margin: 0; font-size: 13px; color: #a9b1d6">Still failing: opening lesson history moves the view from 933 to 867, and a toolbar-only resize moves it to 949. ac-1 and ac-3 are met, CI is green.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<button type="button" class="btn" style="flex: 2 1 150px; border-color: #9ece6a; color: #9ece6a">Another round</button>
+<button type="button" class="btn" style="flex: 1 1 150px">Overrule the finding</button>
+<button type="button" class="btn" style="flex: 1 1 90px">Split</button>
+<button type="button" class="btn" style="flex: 1 1 90px">Hand off</button>
+<button type="button" class="btn" style="flex: 1 1 90px">Close</button>
+</div>
+<a class="m" href="TicketPhone.dc.html" style="display: flex; align-items: center; min-height: 44px; font-size: 13px; color: #7dcfff">full story →</a>
+</section>
+
+<section class="pan" aria-label="The rest of your decisions">
+<sc-for list="{{ rest }}" as="it" hint-placeholder-count="6">
+<a href="TicketPhone.dc.html" style="display: block; padding: 11px 12px 12px; border-top: 1px solid #24283b">
+<span style="display: flex; align-items: baseline; gap: 8px"><span aria-hidden="true" style="flex: none; width: 8px; height: 8px; background: {{ it.tone }}"></span><b class="m" style="font-size: 13px">{{ it.id }}</b><span class="chip" style="color: {{ it.tone }}; border-color: {{ it.tone }}; background: #1a1b26">{{ it.kind }}</span><span class="m" style="margin-left: auto; font-size: 12px; color: #a9b1d6">{{ it.age }}</span></span>
+<span style="display: block; margin: 3px 0 0 16px; font-size: 13px; line-height: 1.4; color: #a9b1d6">{{ it.title }}</span>
+</a>
+</sc-for>
+<button type="button" class="btn" style="width: 100%; border-width: 1px 0 0">8 more</button>
+</section>
+
+</main>
+<nav aria-label="Screens" style="position: sticky; bottom: 0; display: flex; background: #13141c; border-top: 1px solid #24283b">
+<a class="tab" href="FloorPhone.dc.html">Floor</a>
+<a class="tab" href="InboxPhone.dc.html" style="color: #9ece6a; box-shadow: inset 0 2px 0 #9ece6a">Inbox <b style="color: #ff9e64">15</b></a>
+<a class="tab" href="Tickets.dc.html">Tickets</a>
+<a class="tab" href="Machine.dc.html" style="color: #f7768e">Machine <b>4</b></a>
+</nav>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":1560}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var A = '#ff9e64', R = '#f7768e';
+    var rest = [
+      ['cleffy#310', 'repeat', '1d 3h', 'fix(roster): detail-page count write must not overwrite a newer roster count', A],
+      ['aut0#AUT-2285', 'question', '5d 3h', 'The one-call prompt and example briefs are written and reviewed', A],
+      ['aut0#AUT-1971', 'criterion', '3d 7h', 'Usage section on the firm billing page, computed by the same function as the invoice', A],
+      ['aut0#AUT-2283', 'stuck', '6d 2h', 'stuck in review · job-failed-2', R],
+      ['aut0#AUT-2129', 'repeat', '4d 6h', 'chore: verify-aut0 skill + eval suite (pstack create-verification-skill)', A],
+      ['aut0#AUT-2281', 'repeat', '4d 6h', 'New determination letters record their servicing provider and source case', A]
+    ].map(function (r) { return { id: r[0], kind: r[1], age: r[2], title: r[3], tone: r[4] }; });
+    return { rest: rest };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Backlog</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.cell{flex:1 1 150px;min-width:0;display:flex;flex-direction:column;padding:10px 14px 12px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.n{font:600 26px/1.15 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.gate{display:grid;grid-template-columns:minmax(220px,1.2fr) minmax(200px,1fr) minmax(260px,1.6fr) minmax(140px,.8fr);gap:8px 20px;align-items:center;padding:12px 0;border-top:1px solid #24283b}
+.tk{display:inline-block;padding:1px 7px;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.12);font:12px/1.6 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;white-space:nowrap}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 16px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px">
+<span class="m" style="font-size: 12px; color: #8b93b8"><a href="Tickets.dc.html" style="text-decoration: underline">Tickets</a> / Backlog</span>
+<h1 class="m" style="flex: 1 0 100%; margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Backlog</h1>
+<span style="font-size: 14px; color: #a9b1d6">Tickets labelled ready in GitHub or Linear that have not entered the factory. Each row is one thing in the way, who can clear it, and what starts when it clears.</span>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<div class="cell"><span class="n">197</span><span style="font-size: 13px; color: #a9b1d6">labelled ready, all projects</span></div>
+<div class="cell"><span class="n">110</span><span style="font-size: 13px; color: #a9b1d6">already fed into the factory</span></div>
+<div class="cell" style="box-shadow: 0 0 0 1px rgba(255,158,100,.5)"><span class="n" style="color: #ff9e64">73</span><span style="font-size: 13px; color: #a9b1d6">waiting behind a gate</span></div>
+<div class="cell"><span class="n" style="color: #8b93b8">0</span><span style="font-size: 13px; color: #a9b1d6">can start right now</span></div>
+<div class="cell"><span class="n">20</span><span style="font-size: 13px; color: #a9b1d6">slots idle to take them</span></div>
+<div class="cell" style="flex: 2 1 300px; background: #1a1b26; justify-content: center"><span style="font-size: 15px; line-height: 1.45">Nothing can start, and capacity is not why. Clearing the two decisions in your inbox releases 6 tickets.</span></div>
+</div>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Gates</span><span class="sub">most tickets released first</span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 4px">
+<div style="display: flex; flex-wrap: wrap">
+<sc-for list="{{ filters }}" as="f" hint-placeholder-count="5"><button type="button" class="btn" onClick="{{ f.pick }}" style="margin-right: -1px; border-color: {{ f.line }}; color: {{ f.ink }}">{{ f.label }}</button></sc-for>
+</div>
+<span class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 12px; color: #a9b1d6"><span class="lab">who can clear it</span><span><span aria-hidden="true" style="display: inline-block; width: 8px; height: 8px; margin-right: 6px; background: #ff9e64"></span>you</span><span><span aria-hidden="true" style="display: inline-block; width: 8px; height: 8px; margin-right: 6px; background: #7aa2f7"></span>a bot working on it (the strip moves, in its colour)</span><span><span aria-hidden="true" style="display: inline-block; width: 8px; height: 8px; margin-right: 6px; background: #f7768e"></span>nobody yet</span></span>
+</div>
+<div style="overflow-x: auto"><div style="min-width: 940px">
+<div class="gate" style="border-top: 0; padding: 6px 0"><span class="lab">In the way</span><span class="lab">Who can clear it</span><span class="lab">Starts when it clears</span><span class="lab">Then</span></div>
+<sc-for list="{{ gates }}" as="g" hint-placeholder-count="6">
+<div class="gate">
+<div style="min-width: 0; display: flex; flex-direction: column; gap: 6px">
+<sc-for list="{{ g.blockers }}" as="b" hint-placeholder-count="1">
+<a href="Ticket.dc.html" style="display: flex; flex-direction: column"><b class="m" style="font-size: 14px">{{ b.id }}</b><span style="font-size: 13px; color: #a9b1d6">{{ b.where }}</span></a>
+</sc-for>
+</div>
+<div style="min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px">
+<span aria-hidden="true" style="display: block; width: 100%; height: 8px"><dc-import name="PixelStrip" effect="static" tint="{{ g.tone }}" strip-height="8" cell="4" seed="{{ g.seed }}" hint-size="100%,8px"></dc-import></span>
+<span class="m" style="font-size: 12px; color: {{ g.tone }}">{{ g.key }}</span>
+<sc-if value="{{ g.href }}" hint-placeholder-val="{{ false }}"><a class="btn" href="{{ g.href }}" style="border-color: {{ g.actInk }}; color: {{ g.actInk }}">{{ g.act }}</a></sc-if>
+<sc-if value="{{ g.isNew }}" hint-placeholder-val="{{ false }}"><span style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><button type="button" class="btn">{{ g.act }}</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></span></sc-if>
+</div>
+<div style="min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px">
+<b class="m" style="margin-right: 6px; font-size: 20px; letter-spacing: -0.02em">{{ g.n }}</b>
+<sc-for list="{{ g.opens }}" as="t" hint-placeholder-count="4"><span class="tk">{{ t.id }}</span></sc-for>
+</div>
+<span style="min-width: 0; font-size: 13px; color: #8b93b8">{{ g.then }}</span>
+</div>
+</sc-for>
+<div class="gate"><span style="grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px; color: #a9b1d6">57 more tickets wait, spread over 59 other blockers. Some wait on a file another ticket is changing, not on a dependency.<button type="button" class="btn">Show all gates</button></span></div>
+</div></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; padding-top: 12px; border-top: 1px solid #24283b; font-size: 13px; color: #a9b1d6"><span>The Then column is the second wave: what waits on the tickets a gate releases.</span><dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></div>
+</section>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+<section class="pan" style="flex: 1 1 420px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #414868"></span>Can start now</span><span class="sub">0 · in the order the feeder will take them</span></h2>
+<p style="margin: 0; font-size: 14px; color: #a9b1d6">No ticket is free of a gate. When one is, it shows here with its tier and the slot it is waiting for.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px"><button type="button" class="btn">Run this next…</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import><span class="m" style="font-size: 12px; color: #8b93b8">moves one GitHub ticket to the front of the feed, once its gates are clear · a Linear ticket opens in Linear</span></div>
+</section>
+<section class="pan" style="flex: 1 1 420px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Fed today</span><span class="sub">10 · most recent first</span></h2>
+<sc-for list="{{ fed }}" as="x" hint-placeholder-count="4">
+<a href="Ticket.dc.html" class="m" style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 6px 0; border-top: 1px solid #24283b; font-size: 12px; color: #a9b1d6"><b style="font-size: 13px; color: #c0caf5">{{ x.id }}</b><span style="flex: 1 1 140px; min-width: 0; font-family: 'Geist', sans-serif; font-size: 13px">{{ x.title }}</span><span style="color: #7dcfff">→ {{ x.pr }}</span><span style="color: #8b93b8">{{ x.age }}</span></a>
+</sc-for>
+<p class="m" style="margin: 8px 0 0; font-size: 12px; color: #8b93b8">6 more today</p>
+</section>
+</div>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1500}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var self = this;
+    var proj = (this.state || {}).proj || 'all';
+    var YOU = '#ff9e64', NOBODY = '#f7768e', UNKNOWN = '#8b93b8';
+    var ids = function (list) { return list.map(function (id) { return { id: id }; }); };
+    var gate = function (p, blockers, tone, key, n, opens, extra) {
+      var g = { proj: p, blockers: blockers, tone: tone, key: key, n: n, opens: ids(opens), then: '', href: '', act: '', actInk: '#ff9e64', isNew: false, seed: n.length + blockers.length };
+      for (var k in (extra || {})) g[k] = extra[k];
+      return g;
+    };
+    var all = [
+      gate('cleffy', [
+        { id: 'cleffy#285', where: 'review stopped on a repeat · waiting 2d 4h' },
+        { id: 'cleffy#310', where: 'review stopped on a repeat · waiting 1d 3h' }
+      ], YOU, 'you · both are in your inbox', '6', ['cleffy#347', '#348', '#263', '#304', '#319', '#260'], { href: 'Main.dc.html', act: 'Decide them →', then: '[what waits on these six]' }),
+      gate('aut0', [
+        { id: 'AUT-2298', where: '[where it is now]' }
+      ], UNKNOWN, '[who has it]', '6', ['AUT-2300', 'AUT-2301', 'AUT-2302', 'AUT-2303', 'AUT-2306', 'AUT-2307']),
+      gate('factory', [
+        { id: 'factory#796', where: 'open, but not labelled ready and not fed' }
+      ], NOBODY, 'nobody · it is not in the factory', '5', ['[5 tickets]'], { act: 'Label it ready', isNew: true }),
+      gate('aut0', [
+        { id: 'AUT-800', where: '[where it is now]' }
+      ], UNKNOWN, '[who has it]', '4', ['AUT-2442', 'AUT-2443', 'AUT-2444', 'AUT-2445']),
+      gate('factory', [
+        { id: 'factory#782', where: 'open, but not labelled ready and not fed' }
+      ], NOBODY, 'nobody · it is not in the factory', '2', ['[2 tickets]'], { act: 'Label it ready', isNew: true }),
+      gate('factory', [
+        { id: 'factory#797', where: 'open, but not labelled ready and not fed' },
+        { id: 'factory#798', where: 'open, but not labelled ready and not fed' }
+      ], NOBODY, 'nobody · neither is in the factory', '2', ['[1 ticket each]'], { act: 'Label them ready', isNew: true }),
+      gate('aut0', [
+        { id: 'AUT-2237', where: 'open, but not labelled ready and not fed' }
+      ], NOBODY, 'nobody · it is not in the factory', '1', ['[1 ticket]'], { href: '#open-in-linear', act: 'Open in Linear ↗', actInk: '#7dcfff' })
+    ];
+    var gates = all.filter(function (g) { return proj === 'all' || g.proj === proj; });
+    var filters = ['all', 'cleffy', 'aut0', 'factory', 'coo'].map(function (p) {
+      return { label: p, line: p === proj ? '#9ece6a' : '#414868', ink: p === proj ? '#9ece6a' : '#c0caf5', pick: function () { self.setState({ proj: p }); } };
+    });
+    var fed = [
+      ['factory#2112', 'QA worker super…', 'PR #2131', '1h 01m ago'],
+      ['factory#2045', 'Pool claude-cloud QA lanes across mapped accounts', 'PR #2129', '1h 10m ago'],
+      ['factory#2125', 'Model the repea…', 'PR #2127', '1h 19m ago'],
+      ['factory#2092', 'Queue one devi…', 'PR #2124', '1h 24m ago']
+    ].map(function (x) { return { id: x[0], title: x[1], pr: x[2], age: x[3] }; });
+    return { gates: gates, filters: filters, fed: fed };
+  }
+}
+</script>
+</body>
+</html>

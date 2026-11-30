@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ticket on a phone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:12px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0 0 8px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;white-space:nowrap}
+.btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 13px/1.3 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.tile{min-width:0;padding:8px 10px 10px;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.big{display:block;font:600 18px/1.25 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.step{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;padding:10px 0;border-top:1px solid #24283b}
+.tab{flex:1 1 0;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:52px;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+</style>
+</helmet>
+<div style="width: 390px; min-height: 1240px; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" compact="{{ true }}" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; padding: 12px 12px 20px; display: flex; flex-direction: column; gap: 12px">
+
+<div class="m" style="font-size: 12px; color: #8b93b8"><a href="Tickets.dc.html" style="text-decoration: underline">Tickets</a> / factory#2045</div>
+
+<section class="pan" style="padding: 0">
+<div aria-hidden="true" style="height: 24px"><dc-import name="PixelStrip" effect="patch" tint="#e0af68" strip-height="24" seed="5" hint-size="100%,24px"></dc-import></div>
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 12px">
+<div style="display: flex; align-items: baseline; gap: 8px"><b class="m" style="font-size: 20px; letter-spacing: -0.02em">factory#2045</b><span class="chip" style="color: #e0af68; border-color: rgba(224,175,104,.4); background: rgba(224,175,104,.09)">claude</span></div>
+<h1 style="margin: 0; font-size: 17px; line-height: 1.3; font-weight: 500">Pool claude-cloud QA lanes across mapped accounts</h1>
+<p style="margin: 0; font-size: 14px">Claude is <b style="color: #7dcfff">fixing</b> review round 2 of 3 on mac. Next: back to review, once CI is green.</p>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+<div class="tile"><span class="big">14m 59s</span><span class="m" style="font-size: 11px; color: #8b93b8">T+ on mac</span></div>
+<div class="tile"><span class="big" style="color: #9ece6a">19s ago</span><span class="m" style="font-size: 11px; color: #8b93b8">last heartbeat</span></div>
+<div class="tile"><span class="big">2 / 3</span><span class="m" style="font-size: 11px; color: #8b93b8">revise round</span></div>
+<div class="tile"><span class="big">$2.21</span><span class="m" style="font-size: 11px; color: #8b93b8">this job so far</span></div>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 8px"><a class="btn" href="https://github.com/maxharris1/factory/pull/2129" style="flex: 1 1 120px; color: #7dcfff">PR #2129 ↗</a><button type="button" class="btn" style="flex: 1 1 120px">Comment…</button></div>
+</div>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span>The story</span><span class="sub">4 steps</span></h2>
+<div class="step"><span class="m" style="font-size: 12px; color: #8b93b8">01</span><b class="m">intake</b><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4); background: rgba(169,177,214,.09)">script</span><span class="m" style="margin-left: auto; font-size: 12px; color: #8b93b8">1m 49s</span><span style="flex: 1 0 100%; font-size: 13px; color: #a9b1d6">The feeder picked up issue #2045 and opened PR #2129.</span></div>
+<div class="step"><span class="m" style="font-size: 12px; color: #8b93b8">02</span><b class="m">building</b><span class="chip" style="color: #e0af68; border-color: rgba(224,175,104,.4); background: rgba(224,175,104,.09)">claude</span><span class="m" style="margin-left: auto; font-size: 12px; color: #8b93b8">41m</span><span style="flex: 1 0 100%; font-size: 13px; color: #a9b1d6">Built the change and handed off a ready head.</span></div>
+<div class="step"><span class="m" style="font-size: 12px; color: #8b93b8">03</span><b class="m">review</b><span class="chip" style="color: #7aa2f7; border-color: rgba(122,162,247,.4); background: rgba(122,162,247,.09)">codex</span><span class="m" style="margin-left: auto; font-size: 12px; color: #8b93b8">11m</span><span style="flex: 1 0 100%; font-size: 13px; color: #a9b1d6">Round 1 ended and the ticket went to a fix round.</span></div>
+<div class="step" style="margin: 0 -12px; padding: 10px 12px; background: #24283b; box-shadow: inset 0 0 0 1px #7dcfff"><span class="m" style="font-size: 12px; color: #7dcfff">04</span><b class="m" style="color: #7dcfff">fixing · now</b><span class="chip" style="color: #e0af68; border-color: rgba(224,175,104,.4); background: rgba(224,175,104,.09)">claude</span><span class="m" style="margin-left: auto; font-size: 12px">15m so far</span><span class="m" style="flex: 1 0 100%; font-size: 12px; color: #a9b1d6">claude-opus-5-5 · medium · mac · 3.8M tokens in · 50 commands</span></div>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span>Checks on PR #2129</span><span class="sub" style="color: #f7768e">1 failed</span></h2>
+<span aria-hidden="true" style="display: flex; height: 6px; background: #414868"><span style="width: 74%; background: #9ece6a"></span><span style="width: 5%; background: #f7768e"></span></span>
+<p class="m" style="margin: 8px 0 0; font-size: 12px; color: #a9b1d6">14 of 19 passed · 4 skipped · failed 45m 52s ago</p>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span>What can happen next</span></h2>
+<div class="m" style="display: flex; flex-direction: column; font-size: 12px">
+<span style="display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid #24283b"><b style="flex: 0 0 84px; color: #9ece6a">review</b><span style="color: #a9b1d6">the normal way on: ready, CI green</span></span>
+<span style="display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid #24283b"><b style="flex: 0 0 84px; color: #ff9e64">your inbox</b><span style="color: #a9b1d6">a product question</span></span>
+<span style="display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid #24283b"><b style="flex: 0 0 84px; color: #f7768e">stuck</b><span style="color: #a9b1d6">CI red three times, or the job dies twice</span></span>
+</div>
+</section>
+
+</main>
+<nav aria-label="Screens" style="position: sticky; bottom: 0; display: flex; background: #13141c; border-top: 1px solid #24283b">
+<a class="tab" href="FloorPhone.dc.html">Floor</a>
+<a class="tab" href="InboxPhone.dc.html">Inbox <b style="color: #ff9e64">15</b></a>
+<a class="tab" href="Tickets.dc.html" style="color: #9ece6a; box-shadow: inset 0 2px 0 #9ece6a">Tickets</a>
+<a class="tab" href="Machine.dc.html" style="color: #f7768e">Machine <b>4</b></a>
+</nav>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":1240}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

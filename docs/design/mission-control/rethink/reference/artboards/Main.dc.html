@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inbox</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;padding:7px 14px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.btn:hover{border-color:#7dcfff}
+.own{flex:1 1 220px;min-width:0;display:flex;flex-direction:column;gap:2px;padding:10px 14px 12px;border:0;text-align:left;font:inherit;color:#c0caf5;cursor:pointer}
+.n{font:600 26px/1.15 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.fact{display:flex;flex-wrap:wrap;gap:2px 14px;padding:8px 0;border-top:1px solid #24283b;font-size:13px;line-height:1.5}
+.fk{flex:0 0 170px;font:12px/1.6 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="inbox" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Inbox</h1>
+<span style="font-size: 13px; color: #a9b1d6">Everything that is waiting, by who has to act. Pick a group to see exactly what is asked.</span>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<button type="button" class="own" onClick="{{ showYours }}" style="background: {{ tab.yoursBg }}; box-shadow: inset 0 0 0 1px {{ tab.yoursLine }}"><span class="n" style="color: #ff9e64">15</span><b>Yours</b><span style="font-size: 13px; color: #a9b1d6">a call only you can make</span></button>
+<button type="button" class="own" onClick="{{ showDriver }}" style="background: {{ tab.driverBg }}; box-shadow: inset 0 0 0 1px {{ tab.driverLine }}"><span class="n">29</span><b>The driver&#39;s</b><span style="font-size: 13px; color: #a9b1d6">Claude is on these, including the 11 with no CI runner</span></button>
+<a class="own" href="Backlog.dc.html" style="background: #1f2230; box-shadow: inset 0 0 0 1px rgba(255,255,255,.07)"><span class="n">73</span><b>On another ticket</b><span style="font-size: 13px; color: #a9b1d6">see what each one waits for →</span></a>
+<a class="own" href="Machine.dc.html" style="background: #1f2230; box-shadow: inset 0 0 0 1px rgba(255,255,255,.07)"><span class="n" style="color: #f7768e">4</span><b>The machine</b><span style="font-size: 13px; color: #a9b1d6">one device out of reach: fix it there →</span></a>
+</div>
+
+<sc-if value="{{ isYours }}" hint-placeholder-val="{{ true }}">
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<section class="pan" aria-label="Decisions waiting on you" style="flex: 1 1 380px; max-width: 480px">
+<sc-for list="{{ groups }}" as="g" hint-placeholder-count="4">
+<div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 12px 14px 6px">
+<span class="lab">{{ g.label }}</span>
+<span class="m" style="font-size: 12px; color: #8b93b8">{{ g.count }}</span>
+</div>
+<sc-for list="{{ g.items }}" as="it" hint-placeholder-count="3">
+<button type="button" onClick="{{ it.pick }}" style="display: block; box-sizing: border-box; width: 100%; padding: 9px 14px 10px; border: 0; border-top: 1px solid #24283b; background: {{ it.bg }}; box-shadow: {{ it.ring }}; color: #c0caf5; text-align: left; font: inherit; cursor: pointer">
+<span style="display: flex; align-items: baseline; gap: 8px">
+<span aria-hidden="true" style="flex: none; width: 8px; height: 8px; background: {{ it.tone }}"></span>
+<span class="m" style="font-size: 13px; font-weight: 600">{{ it.id }}</span>
+<span class="m" style="font-size: 12px; color: #8b93b8">{{ it.pr }}</span>
+<span class="m" style="margin-left: auto; font-size: 12px; color: #a9b1d6">{{ it.age }}</span>
+</span>
+<span style="display: block; margin: 2px 0 0 16px; font-size: 13px; line-height: 1.4; color: #a9b1d6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ it.title }}</span>
+<sc-if value="{{ it.holds }}" hint-placeholder-val="{{ false }}">
+<span class="m" style="display: block; margin: 4px 0 0 16px; font-size: 11px; color: #7dcfff">{{ it.holds }}</span>
+</sc-if>
+</button>
+</sc-for>
+</sc-for>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-top: 1px solid #24283b">
+<button type="button" class="btn">Another round for all 11 repeats</button>
+<dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import>
+</div>
+</section>
+
+<section class="pan" aria-label="The open decision" style="flex: 999 1 600px; padding: 18px 20px 20px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px">
+<span class="m" style="font-size: 22px; font-weight: 600; letter-spacing: -0.02em">{{ cur.id }}</span>
+<span class="chip" style="color: {{ cur.tone }}; border-color: {{ cur.tone }}; background: #1a1b26">{{ cur.chip }}</span>
+<a class="m" href="{{ cur.prUrl }}" style="font-size: 12px; color: #7dcfff">{{ cur.pr }} ↗</a>
+<a class="m" href="Ticket.dc.html" style="font-size: 12px; color: #7dcfff">full story →</a>
+<span class="m" style="margin-left: auto; font-size: 12px; color: #a9b1d6">waited <b style="color: #ff9e64">{{ cur.age }}</b></span>
+</div>
+<h2 style="margin: -10px 0 0; font-size: 16px; line-height: 1.4; font-weight: 400; color: #a9b1d6">{{ cur.title }}</h2>
+
+<div style="padding: 14px 16px 16px; background: #0e0e14; box-shadow: 0 0 0 1px rgba(255,158,100,.5)">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 8px"><span class="lab" style="color: #ff9e64">The ask</span><span class="m" style="font-size: 12px; color: #8b93b8">{{ cur.asker }}</span><dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></div>
+<p style="margin: 0; font-size: 19px; line-height: 1.45; font-weight: 500; color: #c0caf5">{{ cur.ask }}</p>
+<sc-if value="{{ cur.lead }}" hint-placeholder-val="{{ true }}"><p style="margin: 8px 0 0; font-size: 14px; color: #a9b1d6">{{ cur.lead }}</p></sc-if>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 8px">
+<span class="lab">Your options, and what each one does</span>
+<sc-if value="{{ cur.isQuestion }}" hint-placeholder-val="{{ false }}">
+<label style="display: flex; flex-direction: column; gap: 6px"><span class="m" style="font-size: 12px; color: #8b93b8">{{ cur.wordsLabel }}</span><textarea rows="3" style="box-sizing: border-box; width: 100%; padding: 8px 10px; border: 1px solid #414868; background: #0e0e14; color: #c0caf5; font: 13px/1.5 'JetBrains Mono', monospace"></textarea></label>
+</sc-if>
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<sc-for list="{{ cur.options }}" as="o" hint-placeholder-count="4">
+<div style="flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px; background: #1a1b26; box-shadow: 0 0 0 1px {{ o.line }}">
+<button type="button" class="btn" style="border-color: {{ o.edge }}; color: {{ o.ink }}">{{ o.label }}</button>
+<span style="font-size: 13px; line-height: 1.5; color: #a9b1d6">{{ o.does }}</span>
+<sc-if value="{{ o.isNew }}" hint-placeholder-val="{{ false }}"><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></sc-if>
+</div>
+</sc-for>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><button type="button" class="btn">Let the driver decide</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import><label style="flex: 1 1 280px; display: flex; align-items: center; gap: 8px"><span class="m" style="font-size: 12px; color: #8b93b8; white-space: nowrap">note with it</span><input type="text" style="flex: 1 1 auto; min-width: 0; padding: 6px 10px; border: 1px solid #414868; background: #0e0e14; color: #c0caf5; font: 12px 'JetBrains Mono', monospace"></label></div>
+</div>
+
+<div>
+<span class="lab">What you need to know to decide</span>
+<div style="margin-top: 6px">
+<sc-for list="{{ cur.facts }}" as="f" hint-placeholder-count="4">
+<div class="fact"><span class="fk">{{ f.k }}</span><span style="flex: 1 1 320px; min-width: 0; color: #c0caf5">{{ f.v }}</span></div>
+</sc-for>
+</div>
+<div class="m" style="display: flex; flex-wrap: wrap; gap: 6px 16px; padding-top: 10px; border-top: 1px solid #24283b; font-size: 12px"><span style="color: #8b93b8">read it in full</span><a href="{{ cur.src1 }}" style="color: #7dcfff">the reviewer&#39;s verdict ↗</a><a href="{{ cur.src2 }}" style="color: #7dcfff">the builder&#39;s last reply ↗</a></div>
+</div>
+</section>
+</div>
+</sc-if>
+
+<sc-if value="{{ isDriver }}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-direction: column; gap: 12px">
+<p style="margin: 0; font-size: 14px; color: #a9b1d6">Claude, the driver, owns these 29. They are grouped by cause, because one cause usually sits behind several flags. You can take any of them.</p>
+<sc-for list="{{ causes }}" as="c" hint-placeholder-count="4">
+<section class="pan" style="padding: 14px 16px 16px">
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px">
+<b class="m" style="font-size: 20px; letter-spacing: -0.02em">{{ c.n }}</b>
+<h2 style="margin: 0; font-size: 16px; font-weight: 500">{{ c.title }}</h2>
+<span class="chip" style="color: {{ c.needInk }}; border-color: {{ c.needInk }}; background: #1a1b26">{{ c.need }}</span>
+<span style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><sc-if value="{{ c.link }}" hint-placeholder-val="{{ false }}"><a class="btn" href="{{ c.link }}">{{ c.linkLabel }}</a></sc-if><button type="button" class="btn">Take it</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></span>
+</div>
+<div style="margin-top: 8px">
+<div class="fact"><span class="fk">what happened</span><span style="flex: 1 1 320px; min-width: 0">{{ c.what }}</span></div>
+<div class="fact"><span class="fk">why it matters</span><span style="flex: 1 1 320px; min-width: 0; color: #a9b1d6">{{ c.why }}</span></div>
+<div class="fact"><span class="fk">who has it</span><span style="flex: 1 1 320px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: #a9b1d6">[which driver session picked it up and when, and what it last reported · or: not picked up yet]<dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></span></div>
+</div>
+</section>
+</sc-for>
+<p class="m" style="margin: 0; font-size: 12px; color: #8b93b8">17 more flags were not captured for this mock-up.</p>
+</div>
+</sc-if>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1440}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var self = this;
+    var st = this.state || {};
+    var tabName = st.tab || 'yours';
+    var sel = st.sel || 'cleffy#285';
+    var AMBER = '#ff9e64', RED = '#f7768e', GREEN = '#9ece6a', HAIR = 'rgba(255,255,255,0.07)';
+    var repos = { aut0: 'aut0-code/aut0', cleffy: 'maxharris1/Cleffy', coo: 'maxharris1/coo' };
+    var six = 'cleffy#347 · #348 · #263 · #304 · #319 · #260 cannot be fed until this merges.';
+    var rows = [
+      ['cleffy#285', 'cleffy', '291', '2d 4h', 'repeat', "fix(viewer): re-settle the phone scroll position when the toolbar's clearance changes after an inset-only change", 'holds up 6 tickets', six],
+      ['cleffy#310', 'cleffy', '322', '1d 3h', 'repeat', 'fix(roster): detail-page count write must not overwrite a newer roster count (cut from #198 f-3)', 'holds up 6 tickets', six],
+      ['aut0#AUT-2129', 'aut0', '1472', '4d 6h', 'repeat', 'chore: verify-aut0 skill + eval suite (pstack create-verification-skill)', '', 'Nothing. It is at review round 12.'],
+      ['aut0#AUT-2281', 'aut0', '1481', '4d 6h', 'repeat', 'New determination letters record their servicing provider and source case', '', 'Nothing. It is at review round 5.'],
+      ['aut0#AUT-2542', 'aut0', '1508', '4d 5h', 'repeat', 'Shared de-identified example briefs and a PHI scan', '', 'Nothing. It is at review round 4.'],
+      ['aut0#AUT-2549', 'aut0', '1516', '3d 6h', 'repeat', 'Service-line writer ids and claim NPI matching', '', 'Nothing. It is at review round 3.'],
+      ['aut0#AUT-817', 'aut0', '1471', '2d 16h', 'repeat', 'Unassigned email queue offers no case suggestions and no re-match on assignment', '', 'Nothing.'],
+      ['cleffy#341', 'cleffy', '346', '23h 22m', 'repeat', 'Part 1: copy model, RLS and shared-PDF storage', '', 'Nothing.'],
+      ['coo#1068', 'coo', '', '[wait]', 'repeat', '[title]', '', 'Nothing.'],
+      ['coo#1069', 'coo', '', '[wait]', 'repeat', '[title]', '', 'Nothing.'],
+      ['coo#1074', 'coo', '', '[wait]', 'repeat', '[title]', '', 'Nothing.'],
+      ['aut0#AUT-2285', 'aut0', '1507', '5d 3h', 'question', 'The one-call prompt and example briefs are written and reviewed', '', 'Nothing.'],
+      ['aut0#AUT-1971', 'aut0', '1281', '3d 7h', 'unsat', 'Usage section on the firm billing page, computed by the same function as the invoice', '', 'Nothing.'],
+      ['aut0#AUT-2283', 'aut0', '1458', '6d 2h', 'stuck', 'stuck in review · job-failed-2', '', 'Nothing.'],
+      ['aut0#AUT-2550', 'aut0', '1517', '4d 5h', 'capped', 'capped: the review reached its round cap', '', 'Nothing.']
+    ];
+    var words = { repeat: 'repeated finding', question: 'question', unsat: 'criterion disputed', stuck: 'stuck', capped: 'capped' };
+    var opt = function (label, does, kind) {
+      return { label: label, does: does, isNew: kind === 'new', line: kind === 'go' ? 'rgba(158,206,106,0.5)' : HAIR, edge: kind === 'go' ? GREEN : '#414868', ink: kind === 'go' ? GREEN : '#c0caf5' };
+    };
+    var handOff = opt('Hand off', 'Leaves the factory with the PR open, for you or another tool to finish.');
+    var close = opt('Close', 'Ends the ticket and closes the PR.');
+    var overrule = opt('Overrule the finding', 'Records your decision and sends the current head for one more review. No fix, and no round is spent. Later reviewers are told, so they do not block on it again.', 'new');
+    var split = opt('Split', 'Closes this PR so smaller tickets can be filed. No more rounds run here.', 'new');
+    var wordsFor = { question: 'Your answer, in your words. It is posted on the PR for the builder.', unsat: 'The new wording for the criterion. Needed for Change the criterion.' };
+    var optionsFor = {
+      repeat: [opt('Another round', 'The builder resumes the fix on the repeated finding and the reviewer checks again. At the round cap this also adds one round. Another repeat comes back here.', 'go'), overrule, split, handOff, close],
+      unsat: [opt('Change the criterion', 'Your new wording replaces it. The review picks up at the same round against the new wording. No round is spent.', 'new'), opt('Fix round', 'The criterion stands. The builder gets a fix round and the reviewer checks again. The round counts.', 'go'), split, handOff, close],
+      capped: [opt('Another round', 'Adds one round past the cap and queues the fix.', 'go'), overrule, split, handOff, close],
+      question: [opt('Post the answer', 'Your words go to the builder, which picks the work up where it stopped.', 'go'), handOff, close],
+      stuck: [opt('Requeue', 'Puts the failed review job back in the queue for another attempt.', 'go'), handOff, close]
+    };
+    var blank = '[the ask, word for word, from the agent’s comment]';
+    var items = rows.map(function (r) {
+      var stopped = r[4] === 'stuck' || r[4] === 'capped';
+      var on = r[0] === sel;
+      var pull = 'https://github.com/' + repos[r[1]] + '/pull/' + r[2];
+      var it = {
+        id: r[0], pr: r[2] ? 'PR #' + r[2] : '', age: r[3], kind: r[4], title: r[5], holds: r[6],
+        prUrl: pull, src1: pull, src2: pull,
+        tone: stopped ? RED : AMBER, chip: words[r[4]], isQuestion: r[4] === 'question' || r[4] === 'unsat', wordsLabel: wordsFor[r[4]] || '',
+        asker: stopped ? 'the factory stopped it' : r[4] === 'question' ? 'the builder asks' : 'the reviewer asks',
+        ask: stopped ? 'This ticket has stopped and will not move by itself. What should happen to it?' : blank, lead: '',
+        options: optionsFor[r[4]],
+        facts: [
+          { k: 'where it stands', v: r[4] === 'stuck' ? 'job-failed-2: the review job died twice.' : '[criteria met and unmet, CI state, round]' },
+          { k: 'holds up', v: r[7] }
+        ],
+        bg: on ? '#292e42' : 'transparent', ring: on ? 'inset 0 0 0 1px #7dcfff' : 'none',
+        pick: function () { self.setState({ sel: r[0] }); }
+      };
+      return it;
+    });
+    var first = items[0];
+    first.asker = 'codex, the reviewer, asks · round 2 of 2 · Nov 27, 7:34 PM ET';
+    first.ask = 'Should the builder get another round to scope the correction to inset-only changes, or should these differences from #229 be explicitly accepted?';
+    first.lead = 'The original f-1 and f-3 examples are repaired, but both preservation rules still fail in the reproduced cases.';
+    first.options = [
+      opt('Another round', 'Claude scopes the fix to inset-only changes, for f-1 and f-3. Codex reviews again. A third repeat comes back here.', 'go'),
+      opt('Overrule the finding', 'Records that three differences from #229 are accepted: opening lesson history, a toolbar-only resize, and one resize order. Codex reviews this head once more, told of your decision. No round is spent.', 'new'),
+      split,
+      handOff,
+      opt('Close', 'Ends the ticket. The 6 tickets behind it then need their dependency removed.')
+    ];
+    first.facts = [
+      { k: 'where it stands', v: 'ac-1 met · ac-2 unmet · ac-3 met · CI green · round 2 of 2, after one extra round already granted on Nov 27' },
+      { k: 'still failing: f-1, repeated', v: 'Opening lesson history moves the view from 933 to 867. Growing only the toolbar moves it to 949. On #271 both stay at 933.' },
+      { k: 'still failing: f-3', v: 'Growing height and inset together, viewport first, ends at 931. #271 ends at 897.' },
+      { k: 'holds up', v: six }
+    ];
+    first.src1 = 'https://github.com/maxharris1/Cleffy/pull/291#issuecomment-7231020328';
+    first.src2 = 'https://github.com/maxharris1/Cleffy/pull/291#issuecomment-7230850475';
+    var by = function (kinds) { return items.filter(function (i) { return kinds.indexOf(i.kind) >= 0; }); };
+    var groups = [
+      { label: 'Review stopped on a repeat', count: '11', items: by(['repeat']) },
+      { label: 'A question for you', count: '1', items: by(['question']) },
+      { label: 'A criterion in dispute', count: '1', items: by(['unsat']) },
+      { label: 'Stopped, needs a call', count: '2', items: by(['stuck', 'capped']) }
+    ];
+    var cur = items.filter(function (i) { return i.id === sel; })[0] || first;
+    var cause = function (n, title, need, what, why, link, linkLabel) {
+      return { n: n, title: title, need: need, needInk: need === 'no call from you' ? '#8b93b8' : AMBER, what: what, why: why, link: link || '', linkLabel: linkLabel || '' };
+    };
+    var causes = [
+      cause('5', 'A ticket that others wait on is not in the factory', 'may need you', 'factory#796 gates 5 ready tickets and factory#782 gates 2. AUT-2237, factory#797 and factory#798 gate 1 each.', 'Each is open in a tracked repo but is neither labelled ready nor fed, so the tickets behind it can never start. Whether to feed each one is a product call.', 'Backlog.dc.html', 'See them in the backlog →'),
+      cause('4', 'CI never started on a pushed head', 'no call from you', 'AUT-2288, AUT-2534, AUT-2535 and AUT-2538: no check run or status within 10 minutes of the push. The flag notes that factory.md sets no ci.branches.', 'These PRs sit in Build with checks pending. They are 4 of the 11 that have waited about four days for a runner.', 'Floor.dc.html', 'See the CI lane →'),
+      cause('2', 'A review went past its round cap', 'may need you', 'AUT-2282: review round 7 is past the cap and no extra round was approved. A head was then pushed with no ready and went green, so nothing was queued.', 'The ticket cannot move until someone grants a round or ends it.'),
+      cause('1', 'A question has gone unanswered', 'yours: answer it', 'AUT-2285: the clarify wake has been unanswered for 56 min by the flag, and the ticket has been parked 5d 3h.', 'It is the question in your list.')
+    ];
+    var hi = function (yes) { return yes ? '#7dcfff' : HAIR; };
+    return {
+      isYours: tabName === 'yours', isDriver: tabName === 'driver',
+      tab: {
+        yoursLine: hi(tabName === 'yours'), yoursBg: tabName === 'yours' ? '#292e42' : '#1f2230',
+        driverLine: hi(tabName === 'driver'), driverBg: tabName === 'driver' ? '#292e42' : '#1f2230'
+      },
+      showYours: function () { self.setState({ tab: 'yours' }); },
+      showDriver: function () { self.setState({ tab: 'driver' }); },
+      groups: groups, cur: cur, causes: causes
+    };
+  }
+}
+</script>
+</body>
+</html>

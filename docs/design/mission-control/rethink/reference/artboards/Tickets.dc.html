@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tickets</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.on{border-color:#9ece6a;color:#9ece6a;position:relative}
+.hop{display:inline-block;margin:2px 0;padding:1px 7px;box-shadow:0 0 0 1px rgba(255,255,255,.12);font:12px/1.6 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6;white-space:nowrap}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px">
+<label style="flex: 1 1 280px; max-width: 420px; display: flex; align-items: center; gap: 10px"><span class="m" style="font-size: 12px; color: #8b93b8; white-space: nowrap">Find any ticket</span><input type="text" placeholder="factory#470, a PR number, or words from the title" style="flex: 1 1 auto; min-width: 0; padding: 7px 10px; border: 1px solid #414868; background: #0e0e14; color: #c0caf5; font: 12px 'JetBrains Mono', monospace"></label>
+<div style="display: flex; flex-wrap: wrap">
+<button type="button" class="btn on">all 1,604</button><button type="button" class="btn" style="margin-left: -1px">factory 931</button><button type="button" class="btn" style="margin-left: -1px">coo 515</button><button type="button" class="btn" style="margin-left: -1px">cleffy 121</button><button type="button" class="btn" style="margin-left: -1px">aut0 37</button>
+</div>
+<div style="display: flex; flex-wrap: wrap">
+<a class="btn" href="Backlog.dc.html" style="margin-right: -1px">backlog 73</a><button type="button" class="btn on">open 38</button><button type="button" class="btn" style="margin-left: -1px">shipped 1,364</button><button type="button" class="btn" style="margin-left: -1px">stopped 9</button>
+</div>
+
+</div>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Open tickets</span><span class="sub" style="display: flex; align-items: center; gap: 12px">38 open<span style="display: flex"><button type="button" class="btn" onClick="{{ showBoard }}" style="border-color: {{ view.boardLine }}; color: {{ view.boardInk }}">board</button><button type="button" class="btn" onClick="{{ showTable }}" style="margin-left: -1px; border-color: {{ view.tableLine }}; color: {{ view.tableInk }}">table</button></span></span></h2>
+<sc-if value="{{ isBoard }}" hint-placeholder-val="{{ true }}">
+<div style="overflow-x: auto"><div style="min-width: 1100px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; align-items: start">
+<sc-for list="{{ cols }}" as="c" hint-placeholder-count="6">
+<div style="min-width: 0; display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #24283b"><b class="m" style="font-size: 13px; color: {{ c.ink }}">{{ c.label }}</b><span class="m" style="font-size: 12px; color: {{ c.ink }}">{{ c.n }}</span></div>
+<span class="m" style="min-height: 34px; font-size: 11px; line-height: 1.5; color: #8b93b8">{{ c.states }}</span>
+<sc-for list="{{ c.cards }}" as="k" hint-placeholder-count="3">
+<a href="Ticket.dc.html" style="display: flex; flex-direction: column; gap: 3px; background: #24283b; box-shadow: 0 0 0 1px {{ k.line }}">
+<span aria-hidden="true" style="display: block; height: 6px"><dc-import name="PixelStrip" effect="{{ k.effect }}" tint="{{ k.tint }}" strip-height="6" cell="2" seed="{{ k.seed }}" hint-size="100%,6px"></dc-import></span>
+<b class="m" style="padding: 4px 10px 0; font-size: 13px">{{ k.id }} <span style="font-weight: 400; font-size: 12px; color: #8b93b8">{{ k.pr }}</span></b>
+<span class="m" style="padding: 0 10px; font-size: 12px; color: {{ k.ink }}">{{ k.what }}</span>
+<span class="m" style="padding: 0 10px 8px; font-size: 12px; color: #8b93b8">{{ k.age }}</span>
+</a>
+</sc-for>
+<sc-if value="{{ c.more }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn" style="border-style: dashed; text-align: left">{{ c.more }}</button></sc-if>
+<sc-if value="{{ c.empty }}" hint-placeholder-val="{{ false }}"><span class="m" style="padding: 10px; border: 1px dashed #414868; font-size: 12px; color: #8b93b8">{{ c.empty }}</span></sc-if>
+</div>
+</sc-for>
+</div></div>
+</sc-if>
+<sc-if value="{{ isTable }}" hint-placeholder-val="{{ false }}">
+<div>
+<div style="overflow-x: auto">
+<div style="min-width: 900px">
+<div class="m" style="display: grid; grid-template-columns: 190px minmax(0, 2.4fr) minmax(0, 1.3fr) minmax(0, 1.2fr) 60px 90px; gap: 0 14px; padding: 6px 0; border-bottom: 1px solid #24283b; font-size: 12px; color: #8b93b8"><span>ticket</span><span>what it is</span><span>where it is</span><span>waiting on</span><span style="text-align: right">round</span><span style="text-align: right">in this state</span></div>
+<sc-for list="{{ rows }}" as="r" hint-placeholder-count="14">
+<a href="Ticket.dc.html" style="display: grid; grid-template-columns: 190px minmax(0, 2.4fr) minmax(0, 1.3fr) minmax(0, 1.2fr) 60px 90px; gap: 0 14px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid #24283b">
+<span class="m" style="font-size: 13px; font-weight: 600; white-space: nowrap">{{ r.id }} <span style="font-weight: 400; font-size: 12px; color: #8b93b8">{{ r.pr }}</span></span>
+<span style="font-size: 13px; color: #a9b1d6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ r.title }}</span>
+<span class="m" style="display: flex; align-items: center; gap: 7px; font-size: 12px; color: #c0caf5"><span aria-hidden="true" style="flex: none; width: 8px; height: 8px; background: {{ r.tone }}"></span>{{ r.where }}</span>
+<span class="m" style="font-size: 12px; color: {{ r.ink }}">{{ r.wait }}</span>
+<span class="m" style="font-size: 12px; text-align: right; color: #a9b1d6">{{ r.round }}</span>
+<span class="m" style="font-size: 12px; text-align: right; color: #c0caf5">{{ r.age }}</span>
+</a>
+</sc-for>
+</div>
+</div>
+<button type="button" class="btn" style="margin-top: 12px">24 more</button>
+</div>
+</sc-if>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Shipped</span><span class="sub">1,364 · 1,348 merged · 16 handed off</span></h2>
+<div style="display: flex; flex-wrap: wrap; gap: 6px">
+<sc-for list="{{ shipped }}" as="s" hint-placeholder-count="10">
+<a href="Ticket.dc.html" class="m" style="display: flex; align-items: center; gap: 8px; padding: 5px 10px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07); font-size: 12px"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span><b>{{ s.id }}</b><span style="color: #8b93b8">{{ s.pr }} · {{ s.r }} · {{ s.age }}</span></a>
+</sc-for>
+</div>
+<button type="button" class="btn" style="margin-top: 12px">1,354 earlier</button>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Log</span><span class="sub">every handoff and verdict, one line per ticket, newest first</span></h2>
+<div style="display: flex; margin-bottom: 8px"><button type="button" class="btn on">all</button><button type="button" class="btn" style="margin-left: -1px">needs me</button><button type="button" class="btn" style="margin-left: -1px">shipped</button><button type="button" class="btn" style="margin-left: -1px">grok wakes</button></div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 6px; border-top: 1px solid #24283b">
+<a href="Ticket.dc.html" class="m" style="flex: 0 0 170px; font-size: 13px; font-weight: 600">factory#2112 <span style="font-weight: 400; color: #8b93b8">PR #2131</span></a>
+<span style="flex: 1 1 520px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px"><span class="hop">fed 1h 01m ago</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop"><span style="color: #e0af68">claude</span> fix 7m 03s ago</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop" style="box-shadow: 0 0 0 1px #7aa2f7; color: #c0caf5"><span style="color: #7aa2f7">codex</span> review · running 4m 02s</span></span>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 6px; border-top: 1px solid #24283b">
+<a href="Ticket.dc.html" class="m" style="flex: 0 0 170px; font-size: 13px; font-weight: 600">factory#2092 <span style="font-weight: 400; color: #8b93b8">PR #2124</span></a>
+<span style="flex: 1 1 520px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px"><span class="hop"><span style="color: #e0af68">claude</span> fix 12m 20s ago</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop"><span style="color: #7aa2f7">codex</span> review 5m 27s ago</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop" style="box-shadow: 0 0 0 1px rgba(115,218,202,.5)"><span style="color: #73daca">grok</span> done wake 1m 05s ago</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="chip" style="color: #9ece6a; border-color: rgba(158,206,106,.4); background: rgba(158,206,106,.09)">shipped</span><span class="m" style="font-size: 12px; color: #a9b1d6">merged 1m 15s ago</span></span>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 6px; border-top: 1px solid #24283b">
+<a href="Ticket.dc.html" class="m" style="flex: 0 0 170px; font-size: 13px; font-weight: 600">factory#1587 <span style="font-weight: 400; color: #8b93b8">PR #2101</span></a>
+<span style="flex: 1 1 520px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px"><span class="hop"><span style="color: #7aa2f7">codex</span> review 12m 26s ago</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop" style="box-shadow: 0 0 0 1px #e0af68; color: #c0caf5"><span style="color: #e0af68">claude</span> fix · running 10m 28s</span></span>
+</div>
+<details style="padding: 8px 6px; border-top: 1px solid #24283b">
+<summary style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; cursor: pointer; list-style: none">
+<span class="m" style="flex: 0 0 170px; font-size: 13px; font-weight: 600">12 tickets, same path</span>
+<span style="flex: 1 1 520px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px"><span class="hop">sent to plan</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop">plan</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="hop">auto-split</span><span aria-hidden="true" style="color: #8b93b8">→</span><span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.4); background: rgba(247,118,142,.09)">abandoned</span><span class="m" style="font-size: 12px; color: #a9b1d6">in plan-check · 1h 20m to 1d 10h ago</span></span>
+</summary>
+<p class="m" style="margin: 8px 0 0 182px; font-size: 12px; line-height: 1.7; color: #a9b1d6">factory#2107 · #1588 · #2103 · #2031 · #2085 · #2083 · #786 · #2038 · #2024 · #2011 · #1943 · cleffy#178<br><span style="color: #8b93b8">Ten planned by claude, two by gemini. Today these twelve identical threads are the whole Relay panel.</span></p>
+</details>
+</section>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1460}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var AMBER = '#ff9e64', RED = '#f7768e', LIVE = '#7dcfff', MUTED = '#8b93b8';
+    var row = function (id, pr, title, where, wait, round, age, tone) {
+      return { id: id, pr: pr, title: title, where: where, wait: wait, round: round, age: age, tone: tone, ink: tone === LIVE ? MUTED : tone };
+    };
+    var rows = [
+      row('aut0#AUT-2283', 'PR #1458', '[title]', 'stuck in review', 'you · job-failed-2', '—', '6d 2h', RED),
+      row('aut0#AUT-2478', 'PR #1498', '[title]', 'building · checks pending', 'a CI runner · 3d 23h', '1', '6d 1h', AMBER),
+      row('aut0#AUT-2287', 'PR #1500', '[title]', 'building · checks pending', 'a CI runner · 4d 4h', '1', '6d 0h', AMBER),
+      row('aut0#AUT-2285', 'PR #1507', 'The one-call prompt and example briefs are written and reviewed', 'parked', 'you · a question', '—', '5d 3h', AMBER),
+      row('aut0#AUT-2129', 'PR #1472', 'chore: verify-aut0 skill + eval suite (pstack create-verification-skill)', 'parked', 'you · repeated finding', '12', '4d 6h', AMBER),
+      row('aut0#AUT-2281', 'PR #1481', 'New determination letters record their servicing provider and source case', 'parked', 'you · repeated finding', '5', '4d 6h', AMBER),
+      row('aut0#AUT-2550', 'PR #1517', '[title]', 'capped', 'you · round cap reached', '—', '4d 5h', RED),
+      row('aut0#AUT-1971', 'PR #1281', 'Usage section on the firm billing page, computed by the same function as the invoice', 'parked', 'you · criterion disputed', '1', '3d 7h', AMBER),
+      row('cleffy#285', 'PR #291', "fix(viewer): re-settle the phone scroll position when the toolbar's clearance changes after an inset-only change", 'parked', 'you · holds 6 others', '—', '2d 4h', AMBER),
+      row('cleffy#310', 'PR #322', 'fix(roster): detail-page count write must not overwrite a newer roster count (cut from #198 f-3)', 'parked', 'you · holds 6 others', '—', '1d 3h', AMBER),
+      row('factory#2045', 'PR #2129', 'Pool claude-cloud QA lanes across mapped accounts', 'fixing · claude on mac', 'nothing: being worked', '2 / 3', '15m 00s', LIVE),
+      row('factory#1587', 'PR #2101', '[title]', 'fixing · claude on pc', 'nothing: being worked', '3 / 3', '10m 40s', LIVE),
+      row('factory#2125', 'PR #2127', 'Model the repea…', 'fixing · claude on pc', 'nothing: being worked', '2 / 3', '4m 16s', LIVE),
+      row('factory#2112', 'PR #2131', 'QA worker super…', 'review · codex on mac', 'nothing: being worked', '2 / 3', '4m 12s', LIVE)
+    ];
+    var shipped = [
+      ['factory#2092', 'PR #2124', 'r0', '1m 15s ago'], ['factory#2084', 'PR #2086', 'r1', '25m 31s ago'], ['factory#2089', 'PR #2094', 'r2', '29m 58s ago'],
+      ['factory#2080', 'PR #2081', 'r3', '34m 24s ago'], ['factory#1848', 'PR #2037', 'r1', '38m 23s ago'], ['factory#2061', 'PR #2128', 'r0', '46m 08s ago'],
+      ['factory#2111', 'PR #2115', 'r1', '1h 01m ago'], ['factory#2096', 'PR #2097', 'r1', '1h 06m ago'], ['factory#2044', 'PR #2047', 'r1', '1h 11m ago'],
+      ['factory#2060', 'PR #2065', 'r1', '1h 15m ago']
+    ].map(function (s) { return { id: s[0], pr: s[1], r: s[2], age: s[3] }; });
+    var self = this;
+    var mode = (this.state || {}).mode || 'board';
+    var HAIR = 'rgba(255,255,255,0.07)';
+    var card = function (id, pr, what, age, tone, effect, tint) {
+      return { id: id, pr: pr, what: what, age: age, ink: tone === 'live' ? '#c0caf5' : tone, line: tone === RED ? 'rgba(247,118,142,0.6)' : HAIR, effect: effect, tint: tint, seed: id.length };
+    };
+    var col = function (label, n, states, cards, more, empty, ink) {
+      return { label: label, n: n, states: states, cards: cards, more: more || '', empty: empty || '', ink: ink || '#c0caf5' };
+    };
+    var cols = [
+      col('Ask', '13', 'intake · questions · waiting on you', [
+        card('aut0#AUT-2285', 'PR #1507', 'on you · a question', 'waiting 5d 3h', AMBER, 'static', AMBER),
+        card('aut0#AUT-2129', 'PR #1472', 'on you · repeat · round 12', 'waiting 4d 6h', AMBER, 'static', AMBER),
+        card('aut0#AUT-2281', 'PR #1481', 'on you · repeat · round 5', 'waiting 4d 6h', AMBER, 'static', AMBER)
+      ], '10 more'),
+      col('Plan', '0', 'planning · plan-check', [], '', 'nothing in plan', MUTED),
+      col('Build', '15', 'building · fixing', [
+        card('factory#2045', 'PR #2129', 'fixing 2 / 3 · claude on mac', 'T+ 13m 57s', 'live', 'patch', '#e0af68'),
+        card('factory#1587', 'PR #2101', 'fixing 3 / 3 · claude on pc', 'T+ 10m 40s', 'live', 'patch', '#e0af68'),
+        card('factory#2125', 'PR #2127', 'fixing 2 / 3 · claude on pc', 'T+ 4m 16s', 'live', 'patch', '#e0af68'),
+        card('aut0#AUT-2478', 'PR #1498', 'on a CI runner · checks pending', 'waiting 3d 23h', AMBER, 'static', AMBER)
+      ], '11 more · 10 of them on a CI runner'),
+      col('Review', '1', 'review', [
+        card('factory#2112', 'PR #2131', 'in review · codex on mac', 'T+ 4m 12s', 'live', 'scan', '#7aa2f7')
+      ]),
+      col('Ship', '0', 'ship · awaiting-ok · merge-queue', [], '', 'nothing in ship', MUTED),
+      col('Stopped', '9', 'refused · stuck · abandoned · capped', [
+        card('aut0#AUT-2283', 'PR #1458', 'stuck in review · job-failed-2', '6d 2h', RED, 'static', RED),
+        card('aut0#AUT-2550', 'PR #1517', 'capped', '4d 5h', RED, 'static', RED),
+        card('factory#786', 'PR #2058', 'abandoned', '23h 31m', RED, 'static', RED)
+      ], '6 more', '', RED)
+    ];
+    var on = function (yes) { return yes ? '#9ece6a' : '#414868'; };
+    var view = { boardLine: on(mode === 'board'), boardInk: mode === 'board' ? '#9ece6a' : '#c0caf5', tableLine: on(mode === 'table'), tableInk: mode === 'table' ? '#9ece6a' : '#c0caf5' };
+    return {
+      rows: rows, shipped: shipped, cols: cols, view: view, isBoard: mode === 'board', isTable: mode === 'table',
+      showBoard: function () { self.setState({ mode: 'board' }); },
+      showTable: function () { self.setState({ mode: 'table' }); }
+    };
+  }
+}
+</script>
+</body>
+</html>

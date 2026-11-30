@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Floor</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.dev{display:flex;flex-wrap:wrap;gap:10px 16px;padding:12px;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.head{flex:0 0 150px;display:flex;flex-direction:column;gap:4px;font:12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.tiles{flex:999 1 420px;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.tgrid{flex:999 1 420px;min-width:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
+.idle{box-sizing:border-box;display:flex;flex-direction:column;min-height:60px;border:1px dashed #414868}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="floor" pulse="{{ false }}" hint-size="100%,72px"></dc-import>
+<nav aria-label="The line" class="m" style="box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: stretch; gap: 0 4px; padding: 0 24px; background: #1a1b26; border-bottom: 1px solid #24283b; font-size: 12px; color: #a9b1d6">
+<sc-for list="{{ stages }}" as="s" hint-placeholder-count="8">
+<a href="{{ s.href }}" style="flex: {{ s.grow }} 1 0; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 4px; padding: 7px 10px 8px 0; color: #a9b1d6">
+<span style="display: flex; align-items: baseline; gap: 7px; white-space: nowrap"><span class="lab" style="color: {{ s.lab }}">{{ s.label }}</span><b style="font-size: 16px; line-height: 1.2; color: {{ s.ink }}">{{ s.n }}</b><span style="color: {{ s.noteInk }}">{{ s.note }}</span></span>
+<span aria-hidden="true" style="display: block; height: 6px"><dc-import name="PixelStrip" effect="{{ s.effect }}" tint="{{ s.tint }}" done="{{ s.done }}" seed="{{ s.seed }}" strip-height="6" cell="2" hint-size="100%,6px"></dc-import></span>
+</a>
+</sc-for>
+<span style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 7px 0 8px 14px; border-left: 1px solid #24283b">
+<span style="font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #8b93b8">waits on</span>
+<a href="Main.dc.html" style="color: #ff9e64">you <b>15</b></a>
+<a href="Main.dc.html" style="color: #a9b1d6">driver <b>29</b></a>
+<a href="Machine.dc.html" style="display: flex; align-items: center; gap: 7px; color: #f7768e"><span aria-hidden="true" style="width: 8px; height: 8px; background: repeating-conic-gradient(#f7768e 0 25%, #5a2c3a 0 50%) 0 0 / 4px 4px"></span>machine <b>4 down</b></a>
+</span>
+</nav>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<section class="pan" style="flex: 999 1 640px; display: flex; flex-direction: column; gap: 8px">
+<h2 class="h2" style="margin-bottom: 4px"><span><span class="sq" aria-hidden="true"></span>Working now</span><span class="sub" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px"><span><b style="color: #9ece6a">4</b> running · <b style="color: #c0caf5">0</b> held · <b style="color: #c0caf5">20</b> idle · <b style="color: #c0caf5">0</b> queued</span><button type="button" class="btn">Pause intake</button><dc-import name="NewTag" kind="control" hint-size="96px,18px"></dc-import></span></h2>
+
+<div class="dev">
+<div class="head"><span style="display: flex; align-items: center; gap: 8px"><b style="font-size: 14px; color: #c0caf5">pc</b><span aria-hidden="true" style="display: block; width: 84px; height: 8px"><dc-import name="PixelStrip" effect="meter" tint="#9ece6a" used="2" slots="14" strip-height="8" cell="2" hint-size="84px,8px"></dc-import></span></span><span>2 / 14 slots</span><span>claude · codex · cursor · gemini</span></div>
+<div class="tgrid">
+<div style="min-width: 0"><dc-import name="SlotTile" bot="claude" effect="patch" ticket="factory#2125" action="fix" round="2/3" model="claude-opus-5-5 · medium" t="4m 04s" hb="32s" seed="1" hint-size="100%,132px"></dc-import></div>
+<div style="min-width: 0"><dc-import name="SlotTile" bot="claude" effect="patch" ticket="factory#1587" action="fix" round="3/3" model="claude-opus-5-5 · medium" t="10m 28s" hb="25s" seed="2" hint-size="100%,132px"></dc-import></div>
+<sc-for list="{{ idle12 }}" as="i" hint-placeholder-count="12"><div class="idle"><span aria-hidden="true" style="display: block; height: 16px"><dc-import name="PixelStrip" effect="twinkle" tint="#9ece6a" strip-height="16" cell="2" hint-size="100%,16px"></dc-import></span><span class="m" style="flex: 1 1 auto; display: flex; align-items: center; justify-content: center; font-size: 12px; color: #8b93b8">idle</span></div></sc-for>
+</div>
+</div>
+
+<div class="dev">
+<div class="head"><span style="display: flex; align-items: center; gap: 8px"><b style="font-size: 14px; color: #c0caf5">mac</b><span aria-hidden="true" style="display: block; width: 48px; height: 8px"><dc-import name="PixelStrip" effect="meter" tint="#9ece6a" used="2" slots="8" strip-height="8" cell="2" hint-size="48px,8px"></dc-import></span></span><span>2 / 8 slots</span><span>claude · codex</span></div>
+<div class="tgrid">
+<div style="min-width: 0"><dc-import name="SlotTile" bot="codex" effect="scan" ticket="factory#2112" action="review" round="2/3" model="gpt-6.2-sol · high" t="4m 02s" hb="30s" seed="3" hint-size="100%,132px"></dc-import></div>
+<div style="min-width: 0"><dc-import name="SlotTile" bot="claude" effect="patch" ticket="factory#2045" action="fix" round="2/3" model="claude-opus-5-5 · medium" t="13m 46s" hb="21s" seed="4" hint-size="100%,132px"></dc-import></div>
+<sc-for list="{{ idle6 }}" as="i" hint-placeholder-count="6"><div class="idle"><span aria-hidden="true" style="display: block; height: 16px"><dc-import name="PixelStrip" effect="twinkle" tint="#9ece6a" strip-height="16" cell="2" hint-size="100%,16px"></dc-import></span><span class="m" style="flex: 1 1 auto; display: flex; align-items: center; justify-content: center; font-size: 12px; color: #8b93b8">idle</span></div></sc-for>
+</div>
+</div>
+
+<div class="dev">
+<div class="head"><span style="display: flex; align-items: center; gap: 8px"><b style="font-size: 14px; color: #c0caf5">box</b><span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.4); background: rgba(247,118,142,.09)">probe down</span></span><span>0 / 2 slots</span><span>claude · codex · cursor</span></div>
+<div class="tiles"><span style="display: flex; align-items: center; gap: 3px"><span aria-hidden="true" style="width: 8px; height: 8px; background: #24283b"></span><span aria-hidden="true" style="width: 8px; height: 8px; background: #24283b"></span><span class="m" style="margin-left: 8px; font-size: 12px; color: #8b93b8">2 slots out of reach · <a href="Machine.dc.html" style="color: #f7768e">device never reached →</a></span></span></div>
+</div>
+
+<div class="dev" style="box-shadow: 0 0 0 1px rgba(255,158,100,.45)">
+<div class="head"><span style="display: flex; align-items: center; gap: 8px"><b style="font-size: 14px; color: #c0caf5">CI</b><span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.4); background: rgba(247,118,142,.09)">2 failed in 24 h</span></span><span>2 running · 11 waiting</span><span>self-hosted pool unread</span></div>
+<div style="flex: 999 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<sc-for list="{{ checks }}" as="c" hint-placeholder-count="4">
+<a href="Ticket.dc.html" class="m" style="flex: 1 1 230px; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; background: #24283b; box-shadow: 0 0 0 1px {{ c.line }}; font-size: 12px; color: #a9b1d6">
+<span><b style="font-size: 13px; color: #c0caf5">{{ c.id }}</b> {{ c.pr }}</span>
+<span aria-hidden="true" style="display: flex; height: 4px; background: #414868"><span style="width: {{ c.pass }}; background: #9ece6a"></span><span style="width: {{ c.run }}; background: #7dcfff"></span><span style="width: {{ c.fail }}; background: #f7768e"></span></span>
+<span style="color: {{ c.ink }}">{{ c.state }}</span>
+<span style="color: #8b93b8">{{ c.note }}</span>
+</a>
+</sc-for>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px">
+<span class="lab" style="color: #ff9e64">11 waiting · no runner yet · 3d 23h to 4d 4h</span>
+<span style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ stalled }}" as="t" hint-placeholder-count="11"><a href="Ticket.dc.html" class="chip" style="color: #a9b1d6; border-color: rgba(255,158,100,.4); background: rgba(255,158,100,.09)">{{ t.id }}</a></sc-for></span>
+</div>
+<span style="font-size: 13px; color: #a9b1d6">All eleven are Aut0, round 1, checks pending. The driver&#39;s note on four of them: no check run or status after 10 minutes on base, and factory.md sets no ci.branches.</span>
+</div>
+</div>
+</section>
+
+<div style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Headroom</span><span class="sub">what is left in each account&#39;s fullest window</span></h2>
+<sc-for list="{{ accounts }}" as="a" hint-placeholder-count="5">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 7px 0; border-top: 1px solid #24283b; font-size: 12px; color: #8b93b8">
+<span class="chip" style="color: {{ a.tint }}; border-color: {{ a.line }}; background: {{ a.wash }}">{{ a.bot }}</span>
+<span style="flex: 1 1 96px; min-width: 0; color: #c0caf5">{{ a.label }}</span>
+<span aria-hidden="true" style="display: block; width: 80px; height: 8px"><dc-import name="PixelStrip" effect="meter" tint="{{ a.ink }}" used="{{ a.cells }}" slots="20" still="{{ true }}" strip-height="8" cell="2" hint-size="80px,8px"></dc-import></span>
+<b style="flex: 0 0 36px; text-align: right; color: {{ a.ink }}">{{ a.left }}</b>
+<span style="flex: 1 0 100%; padding-left: 2px">{{ a.note }}</span>
+</div>
+</sc-for>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Tape</span><a class="sub" href="Tickets.dc.html" style="color: #7dcfff">full log →</a></h2>
+<sc-for list="{{ tape }}" as="e" hint-placeholder-count="6">
+<div class="m" style="display: flex; align-items: baseline; gap: 8px; padding: 6px 0; border-top: 1px solid #24283b; font-size: 12px; color: #a9b1d6">
+<span class="chip" style="color: {{ e.tint }}; border-color: {{ e.line }}; background: {{ e.wash }}">{{ e.bot }}</span>
+<a href="Ticket.dc.html" style="font-weight: 600">{{ e.id }}</a>
+<span>{{ e.what }}</span>
+<span style="margin-left: auto; color: #8b93b8">{{ e.age }}</span>
+</div>
+</sc-for>
+</section>
+
+</div>
+</div>
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1040}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var RGB = { claude: '224,175,104', codex: '122,162,247', cursor: '187,154,247', grok: '115,218,202', gemini: '169,177,214' };
+    var HEX = { claude: '#e0af68', codex: '#7aa2f7', cursor: '#bb9af7', grok: '#73daca', gemini: '#a9b1d6' };
+    var chip = function (bot, o) {
+      o.bot = bot; o.tint = HEX[bot]; o.line = 'rgba(' + RGB[bot] + ',0.4)'; o.wash = 'rgba(' + RGB[bot] + ',0.09)';
+      return o;
+    };
+    var hair = 'rgba(255,255,255,0.07)';
+    var stage = function (label, n, note, effect, tint, href, tone) {
+      var quiet = n === '0';
+      return { label: label, n: n, note: note, grow: 8 + label.length + note.length, effect: effect, tint: tint, href: href, seed: label.length, done: tone === 'done',
+        lab: tone === 'slow' ? '#ff9e64' : '#8b93b8', ink: tone === 'slow' ? '#ff9e64' : tone === 'done' ? '#9ece6a' : quiet ? '#8b93b8' : '#c0caf5', noteInk: tone === 'slow' ? '#ff9e64' : '#8b93b8' };
+    };
+    var stages = [
+      stage('Backlog', '73', '0 can start', 'conveyor', '#8b93b8', 'Backlog.dc.html'),
+      stage('Queue', '0', '', 'off', '#8b93b8', 'Tickets.dc.html'),
+      stage('Plan', '0', '', 'off', '#8b93b8', 'Tickets.dc.html'),
+      stage('Build', '3', 'fixing', 'patch', '#e0af68', 'Tickets.dc.html'),
+      stage('CI', '13', '11 no runner · 4d', 'static', '#ff9e64', 'Tickets.dc.html', 'slow'),
+      stage('Review', '1', '', 'scan', '#7aa2f7', 'Tickets.dc.html'),
+      stage('Ship', '0', '', 'off', '#8b93b8', 'Tickets.dc.html'),
+      stage('Shipped', '10', 'in 75m', 'off', '#9ece6a', 'Tickets.dc.html', 'done')
+    ];
+    var check = function (id, pr, pass, run, fail, state, note, bad) {
+      return { id: id, pr: pr, pass: pass, run: run, fail: fail, state: state, note: note, ink: bad ? '#f7768e' : '#c0caf5', line: bad ? 'rgba(247,118,142,0.6)' : hair };
+    };
+    var checks = [
+      check('factory#2112', 'PR #2131', '44%', '33%', '0%', 'checking · 4 of 9 passed, 3 running', 'github-hosted · started 10m 09s ago', false),
+      check('factory#2092', 'PR #2124', '89%', '11%', '0%', 'checking · 8 of 9 passed, 1 running', 'github-hosted · started 13m 44s ago', false),
+      check('factory#2125', 'PR #2127', '67%', '0%', '11%', 'failed 4m 43s ago · 6 of 9 passed, 1 failed', 'claude is fixing it now on pc', true),
+      check('factory#2045', 'PR #2129', '74%', '0%', '5%', 'failed 45m 52s ago · 14 of 19 passed, 1 failed', 'claude is fixing it now on mac', true)
+    ];
+    var stalled = ['AUT-2287', 'AUT-2288', 'AUT-2289', 'AUT-2449', 'AUT-2450', 'AUT-2451', 'AUT-2478', 'AUT-2534', 'AUT-2535', 'AUT-2538', 'AUT-2545'].map(function (id) { return { id: id }; });
+    var acct = function (bot, label, pct, note, tone) {
+      var ink = tone === 'bad' ? '#f7768e' : tone === 'none' ? '#8b93b8' : '#9ece6a';
+      return chip(bot, { label: label, left: pct === null ? 'n/a' : pct + '%', cells: pct === null ? 0 : Math.round(pct / 5), note: note, ink: ink });
+    };
+    var accounts = [
+      acct('claude', 'Claude Max 2', 87, '7-day only · resets in 5d 19h · 3 running · took 45 of the last 45 claude placements', 'ok'),
+      acct('codex', 'codex-default', 82, 'resets in 4d 19h · 32 recent placements', 'ok'),
+      acct('claude', 'claude-default', 38, '7-day only · resets in 4d 15h · 0 recent placements', 'ok'),
+      acct('gemini', 'Gemini Ultra', 13, '7-day window 87% used · resets in 1h 43m', 'bad'),
+      acct('cursor', 'Cursor Ultra', null, 'no fresh reading · last read 2d 6h ago at 31% used', 'none')
+    ];
+    var tape = [
+      chip('codex', { id: 'factory#2112', what: 'review', age: '20s ago' }),
+      chip('grok', { id: 'factory#2092', what: 'done · grok wake', age: '1m 05s ago' }),
+      chip('codex', { id: 'factory#2092', what: 'review', age: '5m 27s ago' }),
+      chip('claude', { id: 'factory#2112', what: 'fix', age: '7m 03s ago' }),
+      chip('claude', { id: 'factory#2092', what: 'fix', age: '12m 20s ago' }),
+      chip('codex', { id: 'factory#1587', what: 'review', age: '12m 26s ago' })
+    ];
+    var blanks = function (n) { var out = []; for (var i = 0; i < n; i++) out.push({ i: i }); return out; };
+    return { stages: stages, checks: checks, stalled: stalled, accounts: accounts, tape: tape, idle12: blanks(12), idle6: blanks(6) };
+  }
+}
+</script>
+</body>
+</html>
