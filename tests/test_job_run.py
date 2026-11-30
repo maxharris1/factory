@@ -22,8 +22,6 @@ from tests.fake_docker import Docker
 from tests.handoff_store import serve_job
 from tests.pool_helpers import LOCAL_BOX_MACHINES, pool_claim
 
-pytestmark = pytest.mark.spawns_group
-
 ROOT = Path(__file__).resolve().parents[1]
 ORCH = ROOT / "bin" / "orch"
 

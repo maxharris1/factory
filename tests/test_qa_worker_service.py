@@ -25,8 +25,6 @@ from tests.test_host_pidns import fake_proc
 from tests.test_oom import linux
 from tests.test_poller_service import fake_systemd, scope_units
 
-pytestmark = pytest.mark.spawns_group
-
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "orch-qa-worker.service"
 
@@ -131,13 +129,21 @@ def home(tmp_path: Path):
     try:
         yield home
     finally:
-        try:
-            _service(home, "stop")
-        finally:
-            for pid in _starts(home):
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
-            reap_home(home)
+        _stop(home)
+
+
+def _stop(home: Path) -> None:
+    try:
+        _service(home, "stop")
+    finally:
+        for pid in _starts(home):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        reap_home(home)
+        procs.kill(_groups.pop(home, set()))
+
+
+_groups: dict[Path, set[int]] = {}
 
 
 def _state(home: Path) -> Path:
@@ -148,9 +154,13 @@ def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProces
     env = sandbox_env(home, **{"PATH": "/usr/bin:/bin", "ORCH_QA_WORKER_RESTART_SEC": "0.2", **extra})
     env = {name: value for name, value in env.items()
            if value != "<unset>" and (name != "ORCH_DB" or name in extra)}
-    return subprocess.run(
+    done = subprocess.run(
         ["bash", str(SERVICE), *args], env=env, text=True, capture_output=True, timeout=60, check=False,
     )
+    _groups.setdefault(home, set()).update(
+        proc.pgid for proc in procs.loops({os.environ.get(procs.TAG, "")}, home.parent)
+    )
+    return done
 
 
 def _start_lines(home: Path) -> list[list[str]]:
@@ -178,14 +188,21 @@ def _supervisor(home: Path) -> int:
     return int((_state(home) / "qa-worker.pid").read_text().strip())
 
 
-def test_reap_ends_a_supervisor_and_its_worker_without_stop(home: Path, tmp_path: Path) -> None:
-    started = _service(home, "start")
-    assert started.returncode == 0, started.stderr
+def test_teardown_kills_what_a_killed_supervisor_left_in_its_group(home: Path) -> None:
+    assert _service(home, "start").returncode == 0
     worker = _wait_for(lambda: _starts(home))[0]
     supervisor = _supervisor(home)
-    assert supervisor in [proc.pid for proc in procs.reap([tmp_path])]
-    assert procs.spawned([tmp_path]) == []
-    assert not alive(supervisor) and not alive(worker)
+    os.kill(supervisor, signal.SIGKILL)
+    _wait_for(lambda: not alive(supervisor))
+    os.kill(worker, signal.SIGKILL)
+    _wait_for(lambda: not alive(worker))
+    assert _group(supervisor), "the supervisor's stable-run timer outlives it in its group"
+    _stop(home)
+    assert _group(supervisor) == []
+
+
+def _group(pgid: int) -> list[procs.Proc]:
+    return [proc for proc in procs.processes() if proc.pgid == pgid]
 
 
 def test_start_status_and_stop_drive_one_supervised_worker(home: Path) -> None:

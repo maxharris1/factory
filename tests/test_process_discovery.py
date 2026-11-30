@@ -17,8 +17,6 @@ from lib.machines_yml import load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 
-pytestmark = pytest.mark.spawns_group
-
 WRITER = (
     "import sys, time\n"
     "f = open(sys.argv[1], 'a')\n"

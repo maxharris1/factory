@@ -39,8 +39,6 @@ from tests.test_remote_start import (
 )
 from tests.user_manager import scope_refusal
 
-pytestmark = pytest.mark.spawns_group
-
 linux_path = pytest.mark.skipif(
     sys.platform != "linux", reason="runs the Linux path's scripts against /proc"
 )

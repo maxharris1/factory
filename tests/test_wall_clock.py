@@ -17,8 +17,6 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
-
 from lib import cli, job_run, telemetry
 from lib.job_state import RUN_DIED
 from lib.job_run import WALL_CLOCK, Budget
@@ -26,8 +24,6 @@ from tests.test_detached_remote_cli import harness, run_dirs, started_harness
 from tests.test_job_state import Poller
 from tests.test_liveness_requeue import _details, _job_run
 from tests.test_remote_start import Ssh, gone, kill_quietly, orch, wait_gone
-
-pytestmark = pytest.mark.spawns_group
 
 IGNORES_TERM = (
     "import os, signal, sys, time; "

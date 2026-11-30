@@ -7,15 +7,17 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
 
 from tests import procs
-from tests.procs import alive, open_files
+from tests.procs import TAG, alive, open_files
 
-pytestmark = pytest.mark.spawns_group
 needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the keeper is Linux only")
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _child() -> subprocess.Popen:
@@ -93,71 +95,159 @@ def _group(pgid: int) -> list[procs.Proc]:
     return [proc for proc in procs.processes() if proc.pgid == pgid]
 
 
-def _started(popen: subprocess.Popen, root: Path) -> list[procs.Proc]:
-    deadline = time.monotonic() + 5
+def _mine() -> set[str]:
+    return {os.environ[TAG]}
+
+
+def _wait(predicate, seconds: float = 10):
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if found := [proc for proc in procs.spawned([root]) if proc.pid == popen.pid]:
-            return found
+        if value := predicate():
+            return value
         time.sleep(0.05)
-    raise AssertionError(f"pid {popen.pid} never matched under {root}")
+    raise AssertionError("timed out")
+
+
+def _supervisor(where: Path, state: Path, **options) -> subprocess.Popen:
+    script = where / "qa-worker-service.sh"
+    script.write_text("sleep 60 & sleep 60\n", encoding="utf-8")
+    return subprocess.Popen(["bash", str(script), "_supervise", str(state)], start_new_session=True, **options)
 
 
 def _keeper(cwd: Path, script: str = "sleep 60 & sleep 60; :", **options) -> subprocess.Popen:
     return subprocess.Popen(["sh", "-c", script, "orch-keeper"], cwd=cwd, **options)
 
 
-def _assert_reaped(popen: subprocess.Popen, root: Path) -> None:
-    members = _group(popen.pid)
-    assert procs.reap([root])
+def _owned(popen: subprocess.Popen, root: Path | None) -> procs.Proc:
+    return _wait(lambda: next((proc for proc in procs.loops(_mine(), root) if proc.pid == popen.pid), None))
+
+
+def _assert_group_gone(popen: subprocess.Popen, members: list[procs.Proc]) -> None:
     popen.wait(timeout=5)
     assert _group(popen.pid) == []
     assert not any(alive(proc.pid) for proc in members)
 
 
-def test_reap_kills_a_keeper_group_and_its_straggler_child(tmp_path: Path) -> None:
-    keeper = _keeper(tmp_path, start_new_session=True)
-    _started(keeper, tmp_path)
-    assert len(_group(keeper.pid)) >= 2
-    _assert_reaped(keeper, tmp_path)
+def test_reap_kills_a_supervise_loop_group_and_its_straggler(tmp_path: Path) -> None:
+    loop = _supervisor(tmp_path, tmp_path / "state", cwd=tmp_path.parent)
+    _owned(loop, tmp_path)
+    members = _wait(lambda: len(group := _group(loop.pid)) >= 2 and group)
+    assert [proc.pid for proc in procs.reap(_mine(), tmp_path)] == [loop.pid]
+    _assert_group_gone(loop, members)
 
 
-def test_reap_kills_a_supervise_loop_named_by_its_state_path(tmp_path: Path) -> None:
-    script = tmp_path / "qa-worker-service.sh"
-    script.write_text("sleep 60 & sleep 60\n", encoding="utf-8")
-    loop = subprocess.Popen(
-        ["bash", str(script), "_supervise", str(tmp_path / "state")], cwd=tmp_path.parent, start_new_session=True,
-    )
-    _started(loop, tmp_path)
-    _assert_reaped(loop, tmp_path)
+@linux
+def test_reap_kills_a_keeper_group_by_its_tag_wherever_it_runs(tmp_path: Path) -> None:
+    keeper = _keeper(ROOT, start_new_session=True)
+    _owned(keeper, None)
+    members = _wait(lambda: len(group := _group(keeper.pid)) >= 2 and group)
+    assert [proc.pid for proc in procs.reap(_mine(), tmp_path)] == [keeper.pid]
+    _assert_group_gone(keeper, members)
 
 
-def test_reap_in_pytests_own_group_kills_only_the_match(tmp_path: Path) -> None:
+@linux
+def test_reap_in_pytests_own_group_kills_only_the_loop(tmp_path: Path) -> None:
     keeper = _keeper(tmp_path, "while sleep 0.1; do :; done")
-    _started(keeper, tmp_path)
-    procs.reap([tmp_path])
+    _owned(keeper, tmp_path)
+    procs.reap(_mine(), tmp_path)
     assert keeper.wait(timeout=5) < 0
     assert alive(os.getpid())
 
 
-def test_reap_spares_a_keeper_outside_the_roots(tmp_path: Path) -> None:
-    (mine := tmp_path / "mine").mkdir()
-    (other := tmp_path / "other").mkdir()
-    keeper = _keeper(other, start_new_session=True)
+def test_reap_spares_a_sibling_basetemps_loops_and_a_process_that_only_names_orch_keeper(tmp_path: Path) -> None:
+    """#2340 f-1: pytest-10 shares pytest-1's prefix, and its loops carry another session's tag."""
+    (mine := tmp_path / "pytest-1").mkdir()
+    (other := tmp_path / "pytest-10").mkdir()
+    foreign = {**os.environ, TAG: uuid.uuid4().hex}
+    spared = [
+        _supervisor(other, other / "state", cwd=other, env=foreign),
+        _keeper(mine, env=foreign, start_new_session=True),
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "orch-keeper", str(mine / "report.log")],
+                         cwd=mine, start_new_session=True),
+    ]
     try:
-        _started(keeper, other)
-        assert procs.reap([mine]) == []
-        assert keeper.poll() is None
+        _wait(lambda: all(_group(popen.pid) for popen in spared))
+        assert procs.reap(_mine(), mine) == []
+        assert all(popen.poll() is None for popen in spared)
     finally:
-        _assert_reaped(keeper, other)
+        procs.kill(popen.pid for popen in spared)
+        for popen in spared:
+            popen.wait(timeout=5)
 
 
-def test_sweep_kills_a_keeper_still_alive_after_the_grace(tmp_path: Path) -> None:
-    keeper = _keeper(tmp_path, start_new_session=True)
-    _started(keeper, tmp_path)
-    assert [proc.pid for proc in procs.sweep(tmp_path, grace=0.2)] == [keeper.pid]
-    keeper.wait(timeout=5)
-    assert procs.spawned([tmp_path]) == []
+KEEPER_RUN = """import sys
+from pathlib import Path
+from lib.job_run import run
+root = Path(sys.argv[1])
+run([sys.executable, "-c", "from pathlib import Path; Path('ready').touch(); import time; time.sleep(60)"],
+    beat=lambda: None, interval=60, log=print, cwd=root)
+"""
+
+
+@linux
+def test_reap_kills_a_real_runners_keeper_whose_cwd_is_not_the_tests(tmp_path: Path) -> None:
+    """#2340 f-3: the keeper runs in the runner's cwd, here the checkout, and names no test path."""
+    (root := tmp_path / "root").mkdir()
+    runner = subprocess.Popen(
+        [sys.executable, "-c", KEEPER_RUN, str(root)], cwd=ROOT, start_new_session=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT)}, stdout=subprocess.DEVNULL,
+    )
+    try:
+        _wait(lambda: (root / "ready").exists(), 30)
+        keeper = _wait(lambda: next((proc for proc in procs.loops(_mine())
+                                     if proc.pgid == runner.pid and procs.KEEPER.fullmatch(proc.command)), None))
+        assert os.readlink(f"/proc/{keeper.pid}/cwd") == str(ROOT)
+        members = _group(runner.pid)
+        assert keeper.pid in [proc.pid for proc in procs.reap(_mine(), root)]
+        _assert_group_gone(runner, members)
+    finally:
+        procs.kill([runner.pid])
+        runner.wait(timeout=5)
+
+
+def test_sweep_kills_a_loop_still_alive_after_the_grace(tmp_path: Path) -> None:
+    loop = _supervisor(tmp_path, tmp_path / "state")
+    _owned(loop, tmp_path)
+    assert [proc.pid for proc in procs.sweep(_mine(), tmp_path, grace=0.2)] == [loop.pid]
+    loop.wait(timeout=5)
+    assert procs.loops(_mine(), tmp_path) == []
 
 
 def test_sweep_with_nothing_running_returns_nothing(tmp_path: Path) -> None:
-    assert procs.sweep(tmp_path, grace=5) == []
+    assert procs.sweep(_mine(), tmp_path, grace=5) == []
+
+
+UNMARKED = """
+import subprocess
+import sys
+from pathlib import Path
+
+
+def test_leaves_its_loops_running(tmp_path):
+    script = tmp_path / "qa-worker-service.sh"
+    script.write_text("sleep 60 & sleep 60\\n", encoding="utf-8")
+    loops = [subprocess.Popen(["bash", str(script), "_supervise", str(tmp_path / "state")], start_new_session=True)]
+    if sys.platform.startswith("linux"):
+        loops.append(subprocess.Popen(["sh", "-c", "sleep 60 & sleep 60; :", "orch-keeper"], start_new_session=True))
+    Path({record!r}).write_text(" ".join(str(loop.pid) for loop in loops))
+"""
+
+
+def test_every_test_has_its_loops_groups_killed_at_teardown(tmp_path: Path) -> None:
+    """#2340 f-2: no marker or module opt-in decides whether a test's loops are reaped."""
+    record = tmp_path / "pids"
+    (case := tmp_path / "case").mkdir()
+    (case / "test_unmarked.py").write_text(UNMARKED.format(record=str(record)), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:xdist",
+         "-p", "tests.child_reaper", "-p", "tests.conftest", "--rootdir", str(case),
+         "--basetemp", str(tmp_path / "bt"), str(case / "test_unmarked.py")],
+        cwd=case, capture_output=True, text=True, timeout=120, env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    pids = [int(pid) for pid in record.read_text().split()]
+    try:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len(pids) == (2 if sys.platform.startswith("linux") else 1)
+        assert [proc for proc in procs.processes() if proc.pgid in pids] == []
+    finally:
+        procs.kill(pids)
