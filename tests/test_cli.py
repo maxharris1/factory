@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import tempfile
 from pathlib import Path
 
@@ -1100,6 +1101,48 @@ def test_qa_worker_posts_for_a_mixed_case_repo(tmp_path: Path, monkeypatch: pyte
 
     assert worker.post("MaxHarris1/Factory", 7, "body", "marker") == "comment-1"
     assert posted == [("MaxHarris1/Factory", 7, "body", "marker")]
+
+
+class SweepingWorker:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.swept = threading.Event()
+
+    def tick(self) -> None:
+        self.calls.append("tick")
+
+    def sweep_bucket(self) -> None:
+        self.calls.append("sweep")
+        self.swept.set()
+
+
+def qa_worker_with(monkeypatch: pytest.MonkeyPatch, worker: SweepingWorker) -> None:
+    monkeypatch.setattr(cli, "_runtime_config", lambda path: None)
+    monkeypatch.setattr(cli, "_qa_runtime", lambda path, config, orch=None: worker)
+
+
+def test_qa_worker_once_ticks_then_sweeps_the_bucket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = SweepingWorker()
+    qa_worker_with(monkeypatch, worker)
+
+    assert cli._qa_worker(["--db", str(tmp_path / "orch.db"), "--once"]) == 0
+    assert worker.calls == ["tick", "sweep"]
+
+
+def test_qa_worker_sweeps_the_bucket_while_a_tick_is_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = SweepingWorker()
+
+    def blocked_tick() -> None:
+        assert worker.swept.wait(timeout=10), "the sweep waited for the tick"
+        raise KeyboardInterrupt
+
+    worker.tick = blocked_tick
+    qa_worker_with(monkeypatch, worker)
+
+    assert cli._qa_worker(["--db", str(tmp_path / "orch.db")]) == 130
+    assert worker.calls[0] == "sweep"
 
 
 @pytest.mark.parametrize("doc", ["README.md", "USAGE"])

@@ -10,6 +10,8 @@ Max approved the plan's defaults and changed one of them. The box runner comes n
 
 **Update, 2026-11-19 (#1012).** Max asked that each factory Linux CI job take a free local `factory-linux` runner first and go to `ubuntu-latest` only when no local slot is free. A hosted `changes` job now routes each run from `FACTORY_LINUX_POOL` and the Actions runs API, and writes the slots that go hosted to its `hosted` output. This replaces the repo-wide `FACTORY_LINUX_RUNNER` switch. Nothing reads that variable any more, and Max deletes it with `gh variable delete FACTORY_LINUX_RUNNER --repo maxharris1/factory`.
 
+**Update, 2026-11-27 (#1778).** The three local test shards at `pytest -n 4` ran 12 workers and loaded the orch host (the PC) to about 14. Local shards now run `pytest -n 2` and hosted shards keep `-n 4`. The `test` job's timeout went from 15 to 25 minutes. See Capacity.
+
 ## Overflow to hosted runners
 
 Each Linux job takes a free local `factory-linux` runner first and runs on `ubuntu-latest` only when no local slot is free. Each Linux job has `needs: changes`. The `checks` job says:
@@ -28,7 +30,7 @@ The `changes` job runs on `ubuntu-latest` on every event, with `actions: read` a
 - **Router failure.** If the router fails, for example on a missing environment variable or an API error, it writes `hosted=[]` and warns, so every job stays local. If the `changes` job itself fails, every Linux job is skipped and the run goes red.
 - **Reruns.** "Re-run failed jobs" reuses the earlier `changes` output, so each job goes back where it ran. A rerun local job waits for the pool even when the pool is full, with no stall guard. "Re-run all jobs" reruns `changes` and routes every job again.
 - **Pin hosted by hand.** Setting `FACTORY_LINUX_POOL` to `{"online":0}` sends every new run's Linux jobs to `ubuntu-latest`. The PC sync overwrites it at its next held change of the online count.
-- **macOS** has no overflow. `macos` stays on `[self-hosted, macOS, factory-mac]`, and `macos-pickup` still cancels the run red after 10 minutes. `macos-pickup` itself is routed like the other Linux jobs.
+- **macOS** has no overflow. `macos` stays on `[self-hosted, macOS, factory-mac]`, and `macos-pickup` still cancels the run red once 10 minutes pass and every other job in the run has finished. `macos-pickup` itself is routed like the other Linux jobs.
 - **Billing.** `changes` is one billed hosted job per run, about 1 minute, or about 3,500 to 6,000 minutes a month at current volume. An overflowed job is billed like any hosted job. While the account is billing-blocked, `changes` cannot start, so every run goes red even with the pool idle.
 - **D21 still holds.** The credential checks in `tests/test_ci_workflow.py` apply to every job that can run on a self-hosted runner. `changes` is the one job that always runs hosted.
 - **Restarts.** The `factory` user's crontab on the PC runs `runner-pool-sync.sh ensure`, which starts the loop unless a running loop holds its `flock` lock. The kernel drops the lock when the loop exits. A hold file (`~/.config/factory/runner-pool-sync-hold`) stops the loop. The checklist has the commands.
@@ -65,7 +67,7 @@ Cost estimate (measured run counts, Nov 1 to 16): about 116 factory runs a day a
 
 ## Capacity
 
-Runner instances are not factory slots, and `machines.yml` and `orch.yml` are unchanged. The PC instances run under systemd limits (`Nice=10`, `CPUWeight=20`, `CPUQuota=400%`, `MemoryMax=6G`, IOPS caps on the VHDX device). The test shards run `pytest -n 4`, the worker count a 2-core hosted runner used, not `nproc * 2`, which would start 48 workers per shard on the PC. The checklist's first-week numbers decide whether instances go up or down.
+Runner instances are not factory slots, and `machines.yml` and `orch.yml` are unchanged. The PC instances run under systemd limits (`Nice=10`, `CPUWeight=20`, `CPUQuota=400%`, `MemoryMax=6G`, IOPS caps on the VHDX device). The test shards run `pytest -n 2` on the self-hosted pool and `pytest -n 4` on `ubuntu-latest`. Each shard picks its count from `runner.environment`, so the three local shards start at most 6 workers. 12 workers (3 shards at `-n 4`) were measured at a load of about 14 on the orch host. Neither count is `nproc * 2`, which would start 48 workers per shard on the PC. Local shards run slower, so the `test` job's timeout is 25 minutes. The checklist's first-week numbers decide whether instances go up or down.
 
 ## Fallback merge rule (not enabled)
 

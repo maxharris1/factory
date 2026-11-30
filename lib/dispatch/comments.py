@@ -85,7 +85,7 @@ class CommentsMixin:
         comments = sorted(ticket.comments, key=_comment_order)
         try:
             self._cancel_answered_jobs(ticket)
-            self._redrive_handoffs(ticket)
+            self.ship.redrive_handoffs(ticket)
             self._resume_unannounced_review(ticket)
             self._process_comments(ticket, comments)
             self._reopen_on_reviews(self._polled.get(key, ticket))
@@ -94,17 +94,17 @@ class CommentsMixin:
             self._requeue_unanswered_jobs(ticket)
             self._requeue_refused_reviews(ticket)
             self._review_after_green_rerun(ticket)
-            self._reconcile_handoff(self._polled.get(key, ticket))
+            self.ship.reconcile_handoff(self._polled.get(key, ticket))
         except BaseException as error:
             try:
-                self._settle_external_ships(ticket)
+                self.ship.settle_external_ships(ticket)
             except Exception as settle_error:
                 error.add_note(
                     f"settle also raised {type(settle_error).__name__}: {settle_error}"
                 )
             raise
-        self._settle_external_ships(ticket)
-        self._park_followups(ticket)
+        self.ship.settle_external_ships(ticket)
+        self.followups.park(ticket)
         try:
             self._finish_auto_split(ticket)
         except Exception as exc:
@@ -138,7 +138,7 @@ class CommentsMixin:
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         try:
-            self._qa_follow(self._polled.get(key, ticket))
+            self.qa.follow(self._polled.get(key, ticket))
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
@@ -217,17 +217,17 @@ class CommentsMixin:
                 continue
             kind = fields["kind"]
             if kind == "ok" and _holds(ticket):
-                outcome = self._read_ok(ticket, comment)
+                outcome = self.holds.read_ok(ticket, comment)
                 if outcome == OK_UNREAD:
                     continue
                 if outcome.startswith("rejected-"):
                     self._wake_comment_problem(ticket, comment, "rejected", outcome)
-                self._note_ok(ticket, comment, outcome)
+                self.holds.note_ok(ticket, comment, outcome)
                 self._mark_handled(ticket, comment.id, outcome)
                 continue
             if kind == "qa":
                 if ticket.factory.qa is not None:
-                    self._mark_handled(ticket, comment.id, self._qa_record(ticket, comment, fields))
+                    self._mark_handled(ticket, comment.id, self.qa.record(ticket, comment, fields))
                 continue
             if kind not in (
                 "go",
@@ -267,7 +267,7 @@ class CommentsMixin:
                     if (
                         self._review_context(ticket)[0]
                         in ("handed-off", *WATCHED_STATES)
-                        and self._ship_intent(ticket, comment.id) is None
+                        and self.ship.intent(ticket, comment.id) is None
                     ):
                         # #108: a verdict with no re-entry behind it wakes nobody.
                         self._mark_handled(ticket, comment.id, "after-handoff")
@@ -286,7 +286,7 @@ class CommentsMixin:
                     handled, outcome = self._t5_answers(ticket, comment, fields)
             except Exception as exc:
                 if isinstance(exc, RetryableShipError):
-                    self._discard_pending_ship_intent(
+                    self.ship.discard_pending_intent(
                         ticket,
                         comment.id,
                     )
@@ -325,11 +325,11 @@ class CommentsMixin:
         error = safe_ship_error(exc)
         eligible = _redrive_eligible(exc, ticket.factory.ship)
         attention = None if eligible else f"{ticket.factory.ship} ship failed: {error}"
-        if not self._mark_ship_intent_failed(
+        if not self.ship.mark_intent_failed(
             ticket, comment.id, error, redrive=eligible, ship_failed_detail=attention
         ):
             return
-        self._wake_ship_failed(ticket, comment, f"ship raised {error}")
+        self.ship.wake_failed(ticket, comment, f"ship raised {error}")
 
     def _slash_go(self, ticket: TrackedTicket, comment: Comment) -> str:
         if comment.edited_at is not None:
@@ -359,14 +359,14 @@ class CommentsMixin:
             return "rejected-edited"
         if not self.approvals.may_approve(comment.author):
             return "qa-ruling-not-from-approver"
-        return self._qa_ruling(ticket, comment, command)
+        return self.qa.ruling(ticket, comment, command)
 
     def _after_finish(
         self, ticket: TrackedTicket, comment: Comment, fields: Mapping[str, str] | None
     ) -> bool:
         if (
             self._review_context(ticket)[0] not in FINISHED_STATES
-            or self._ship_intent(ticket, comment.id) is not None
+            or self.ship.intent(ticket, comment.id) is not None
             or (fields is not None and fields["kind"] == "qa" and ticket.factory.qa is not None)
         ):
             return False

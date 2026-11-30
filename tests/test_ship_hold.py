@@ -1009,9 +1009,9 @@ def test_with_the_engine_on_pending_ci_waits_with_no_wake_and_lands_once_green(
     dispatcher, queue, actions = engine_at_new_head(tmp_path, FakeProbe(PURE))
 
     pending = moved(ci="pending")
-    decision = dispatcher._hold_decision(pending, NEW_HEAD)
+    decision = dispatcher.holds.decision(pending, NEW_HEAD)
     assert decision.blocks and decision.unread == "moved-head ci"
-    assert dispatcher._hold_gate(pending, approve(NEW_HEAD), NEW_HEAD) == (False, "hold-unread")
+    assert dispatcher.holds.gate(pending, approve(NEW_HEAD), NEW_HEAD) == (False, "hold-unread")
     assert grok_jobs(queue) == []
     assert engine_rows(queue)[0]["outcome"] == "waiting"
 
@@ -1028,7 +1028,7 @@ def test_with_the_engine_on_red_or_unknown_ci_blocks_without_waiting(
     if ci is None:
         ticket = replace(ticket, ci={})
 
-    decision = dispatcher._hold_decision(ticket, NEW_HEAD)
+    decision = dispatcher.holds.decision(ticket, NEW_HEAD)
 
     assert decision.blocks and decision.unread is None and decision.cleared is None
     [row] = engine_rows(queue)
@@ -1042,11 +1042,11 @@ def test_each_moved_head_ruling_is_logged_once_per_outcome_change(
     dispatcher, queue, _ = engine_at_new_head(tmp_path, FakeProbe(PURE))
 
     for _ in range(3):
-        dispatcher._hold_decision(moved(ci="pending"), NEW_HEAD)
+        dispatcher.holds.decision(moved(ci="pending"), NEW_HEAD)
     [row] = engine_rows(queue)
     assert row["outcome"] == "waiting"
     for _ in range(2):
-        dispatcher._hold_decision(moved(), NEW_HEAD)
+        dispatcher.holds.decision(moved(), NEW_HEAD)
 
     [row] = engine_rows(queue)
     assert row["outcome"] == "landed"
@@ -1092,7 +1092,7 @@ def test_patch_equivalence_does_not_bypass_engine_checks(tmp_path: Path) -> None
     dispatcher, queue, actions = engine_at_new_head(tmp_path, probe)
     actions.patch_ids[NEW_HEAD] = actions.patch_ids[HEAD]
 
-    decision = dispatcher._hold_decision(moved(), NEW_HEAD)
+    decision = dispatcher.holds.decision(moved(), NEW_HEAD)
     dispatcher.process(moved())
 
     assert decision.blocks
@@ -1124,7 +1124,7 @@ def test_with_the_engine_on_an_ok_at_the_same_head_clears_without_the_rule(
         approve(NEW_HEAD), ok(NEW_HEAD), head=NEW_HEAD, files=PR_FILES, factory=ENGINE
     )
 
-    decision = dispatcher._hold_decision(ticket, NEW_HEAD)
+    decision = dispatcher.holds.decision(ticket, NEW_HEAD)
 
     assert decision.cleared == "ok" and not decision.blocks
     assert probe.calls == []
@@ -1565,7 +1565,7 @@ def test_an_unknown_hold_field_read_leniently_still_holds(tmp_path: Path) -> Non
     assert factory.hold == HoldConfig(approver=APPROVER, paths=("src/**",))
     dispatcher, _queue, _actions = setup(tmp_path)
 
-    assert dispatcher._held(snapshot(factory=factory, files=("src/secrets.py",)), HEAD)
+    assert dispatcher.holds.held(snapshot(factory=factory, files=("src/secrets.py",)), HEAD)
 
 
 @pytest.mark.parametrize(

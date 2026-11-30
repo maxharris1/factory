@@ -33,6 +33,8 @@ class FakeStorage:
         self.signed: list[tuple[str, str, int]] = []
         self.fetched: list[str] = []
         self.fail: list[Exception] = []
+        self.delete_fail: list[Exception] = []
+        self.listed: list[str] = []
 
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink:
         self.signed.append(("upload", key, expires_s))
@@ -54,6 +56,18 @@ class FakeStorage:
             raise StorageError(f"fetch {key}: over {max_bytes} bytes")
         dest.write_bytes(data)
         return True
+
+    def list_keys(self, prefix: str) -> list[str]:
+        self.listed.append(prefix)
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
+    def delete_prefix(self, prefix: str) -> int:
+        if self.delete_fail:
+            raise self.delete_fail.pop(0)
+        keys = self.list_keys(prefix)
+        for key in keys:
+            del self.objects[key]
+        return len(keys)
 
 
 def bundle(*members: tuple[tarfile.TarInfo, bytes | None]) -> bytes:

@@ -1,7 +1,8 @@
 """QA runs (#763): decide each head's QA scope, queue the qa jobs, keep qa_runs.
 
-QaMixin is the only writer of qa_runs. decide_scope is pure: the caller
-gathers the facts.
+QaCoordinator, held as Dispatcher.qa, is the only writer of qa_runs and reaches
+the dispatcher only through QaPort. decide_scope is pure: the caller gathers the
+facts.
 """
 
 from __future__ import annotations
@@ -10,21 +11,22 @@ import json
 import re
 import sqlite3
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from lib import job_detail
 from lib.approver_commands import SlashQa
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.helpers import _comment_link, _scope
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, TrackedTicket
+from lib.dispatch.types import Comment, QaDiff, TrackedTicket
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, parse_comment
 from lib.qa_evidence import has_visual_evidence
-from lib.queue import QA_RECIPIENT, Job, JobRequest, cancel_queued
+from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
 from lib.update_check import HeadDiff
 
 if TYPE_CHECKING:
@@ -221,19 +223,121 @@ def _under_paths(qa: QaConfig, diff: HeadDiff | None) -> tuple[bool, int | None]
     return bool(changed), sum(changed)
 
 
-class QaMixin:
-    def _queue_qa(
+@runtime_checkable
+class QaPort(Protocol):
+    def _app_may_post(self, comment: Comment, fields: Mapping[str, str]) -> bool: ...
+
+    def _fresh_issue(self, ticket: TrackedTicket) -> TrackedTicket: ...
+
+    def _generation(self, repo: str, ticket_id: str) -> int: ...
+
+    def _is_handled(self, ticket: TrackedTicket, comment_id: str) -> bool: ...
+
+    def _mark_handled(
+        self,
+        ticket: TrackedTicket,
+        comment_id: str,
+        outcome: str,
+    ) -> None: ...
+
+    def _project_wake_detail(
+        self,
+        ticket: TrackedTicket,
+        detail: str,
+        *,
+        question: str | None = None,
+    ) -> str: ...
+
+    def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
+
+    def _record_retry(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        stuck_reason: str | None,
+        job: Job | None,
+        outcome: str,
+    ) -> str: ...
+
+    def _trusted(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+        expected_bot: str,
+        *,
+        role: str,
+    ) -> bool: ...
+
+    def _trusted_bots(self, comment: Comment) -> frozenset[str]: ...
+
+    def _trusted_reviewer(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+    ) -> bool: ...
+
+    def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
+
+    def record_poll_error(
+        self,
+        repo: str,
+        ticket_id: str,
+        error: str | BaseException,
+        detail: str | None = None,
+        *,
+        prefix: str = "",
+    ) -> None: ...
+
+    def record_poll_exception(
+        self,
+        repo: str,
+        ticket_id: str,
+        exc: BaseException,
+        *,
+        prefix: str = "",
+    ) -> None: ...
+
+    def wake_grok_once(
+        self,
+        ticket: TrackedTicket,
+        *,
+        reason: str,
+        source_comment_id: str,
+        detail: str,
+        head: str | None = None,
+        once_key: str | None = None,
+    ) -> None: ...
+
+
+class QaCoordinator:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        connect: Callable[[], sqlite3.Connection],
+        qa_diff: QaDiff | None,
+        port: QaPort,
+    ) -> None:
+        self.queue = queue
+        self.connect = connect
+        self.qa_diff = qa_diff
+        self.port = port
+
+    def enqueue(
         self, ticket: TrackedTicket, comment: Comment, *, head: str | None, review_round: int
     ) -> None:
         qa = ticket.factory.qa
         if qa is None or head is None:
             return
         try:
-            self._decide_qa(ticket, qa, comment, head, review_round)
+            self._decide(ticket, qa, comment, head, review_round)
         except Exception as exc:
-            self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+            self.port.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
-    def _decide_qa(
+    def _decide(
         self,
         ticket: TrackedTicket,
         qa: QaConfig,
@@ -242,7 +346,7 @@ class QaMixin:
         review_round: int,
     ) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        with self._connect() as connection:
+        with self.connect() as connection:
             if connection.execute(
                 "SELECT 1 FROM qa_runs WHERE repo = ? AND ticket_id = ? AND head = ? LIMIT 1",
                 (*key, head),
@@ -253,18 +357,18 @@ class QaMixin:
                 "repo = ? AND ticket_id = ? AND head != ? AND result IN ('PASS', 'FAIL')",
                 (*key, head),
             )
-        diff = self._qa_head_diff(ticket, baseline.head if baseline else None, head)
+        diff = self._head_diff(ticket, baseline.head if baseline else None, head)
         patch_id = diff.patch_id if diff is not None else None
         same_patch_pass = None
         if patch_id is not None:
-            with self._connect() as connection:
+            with self.connect() as connection:
                 same_patch_pass = _prior(
                     connection,
                     "repo = ? AND ticket_id = ? AND head != ? AND result = 'PASS' AND patch_id = ?",
                     (*key, head, patch_id),
                 )
         touched, lines = _under_paths(qa, diff)
-        live = self._qa_live(self._fresh_issue(ticket))
+        live = self._live(self.port._fresh_issue(ticket))
         live_ids = None if live is None else tuple(scenario.id for scenario in live.scenarios)
         decision = decide_scope(
             ScopeInput(
@@ -274,12 +378,12 @@ class QaMixin:
                 touched=touched,
                 lines=lines,
                 full_rerun_lines=qa.full_rerun_lines,
-                unpassed=self._qa_unpassed(ticket, live_ids or ()),
+                unpassed=self._unpassed(ticket, live_ids or ()),
             )
         )
-        generation = self._generation(ticket.repo, ticket.ticket_id)
+        generation = self.port._generation(ticket.repo, ticket.ticket_id)
         now = self.queue.now()
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if isinstance(decision, NoRun):
                 connection.execute(
@@ -296,22 +400,22 @@ class QaMixin:
                 )
             else:
                 for runner, arm in _arms(qa):
-                    self._queue_qa_run(
+                    self._queue_run(
                         connection, ticket, qa, comment, head, patch_id, review_round,
                         generation, decision, runner, arm, live,
                     )
             connection.commit()
 
-    def _qa_head_diff(self, ticket: TrackedTicket, since: str | None, head: str) -> HeadDiff | None:
+    def _head_diff(self, ticket: TrackedTicket, since: str | None, head: str) -> HeadDiff | None:
         if self.qa_diff is None:
             return None
         try:
             return self.qa_diff(ticket.repo, ticket.factory.base_branch, since, head)
         except Exception as exc:
-            self.record_poll_error(ticket.repo, ticket.ticket_id, f"qa-diff:{type(exc).__name__}")
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, f"qa-diff:{type(exc).__name__}")
             return None
 
-    def _queue_qa_run(
+    def _queue_run(
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
@@ -392,8 +496,8 @@ class QaMixin:
         )
         return job
 
-    def _qa_unpassed(self, ticket: TrackedTicket, live_ids: tuple[str, ...]) -> tuple[str, ...]:
-        with self._connect() as connection:
+    def _unpassed(self, ticket: TrackedTicket, live_ids: tuple[str, ...]) -> tuple[str, ...]:
+        with self.connect() as connection:
             reported = [
                 row["comment_id"]
                 for row in connection.execute(
@@ -413,7 +517,7 @@ class QaMixin:
                 latest.setdefault(qa_id, word)
         return tuple(qa_id for qa_id in live_ids if latest.get(qa_id) != "Verified")
 
-    def _qa_live(self, ticket: TrackedTicket) -> LiveScenarios | None:
+    def _live(self, ticket: TrackedTicket) -> LiveScenarios | None:
         from lib.evidence.criteria import issue_criteria
         from lib.evidence.scenarios import LiveScenarios, qa_scenarios
 
@@ -431,25 +535,25 @@ class QaMixin:
             fields = parse_comment(comment.body).as_dict()
         except HandoffError:
             return False
-        return fields["kind"] in ("plan", "ready") and self._trusted(
+        return fields["kind"] in ("plan", "ready") and self.port._trusted(
             ticket, comment, fields, f"{ticket.factory.builder_harness}-bot", role="builder"
         )
 
-    def _qa_record(
+    def record(
         self, ticket: TrackedTicket, comment: Comment, fields: dict[str, str]
     ) -> str:
         if not (
             fields.get("from") == ORCHESTRATOR
             and fields.get("role", "qa") == "qa"
-            and ORCHESTRATOR in self._trusted_bots(comment)
-            and self._app_may_post(comment, fields)
+            and ORCHESTRATOR in self.port._trusted_bots(comment)
+            and self.port._app_may_post(comment, fields)
         ):
             return "qa-untrusted"
         head = fields["head"]
         current = head == ticket.current_head
         states = OPEN_STATES if current else (*OPEN_STATES, "cancelled")
         marks = ", ".join("?" for _ in states)
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 f"""
@@ -481,11 +585,11 @@ class QaMixin:
             return "qa-stale"
         return "qa-reported" if row is not None else "qa-unmatched"
 
-    def _qa_ruling(self, ticket: TrackedTicket, comment: Comment, command: SlashQa) -> str:
+    def ruling(self, ticket: TrackedTicket, comment: Comment, command: SlashQa) -> str:
         target, args = "arm = 'primary'", ()
         if command.runner is not None:
             target, args = "lower(runner) = ?", (command.runner,)
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 f"""
@@ -507,12 +611,12 @@ class QaMixin:
             connection.commit()
         return "qa-ruling-no-run" if row is None else "qa-ruled"
 
-    def _qa_follow(self, ticket: TrackedTicket) -> None:
+    def follow(self, ticket: TrackedTicket) -> None:
         if ticket.factory.qa is None:
             return
         key = (ticket.repo.lower(), ticket.ticket_id)
         now = self.queue.now()
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """
@@ -547,19 +651,19 @@ class QaMixin:
             ).fetchall()
             connection.commit()
         if ticket.factory.qa.gate != "block":
-            self._wake_on_qa_fail(ticket, failed)
+            self._wake_on_fail(ticket, failed)
 
-    def _qa_gate(
+    def gate(
         self, ticket: TrackedTicket, verdict: str, head: str, *, since: float | None = None
     ) -> GateAction:
         qa = ticket.factory.qa
         if qa is None or qa.gate != "block":
             return Proceed()
         waited_out = since is not None and self.queue.now() - since >= qa.timeout_minutes * 60
-        return decide_gate(verdict, self._qa_status(ticket, head), waited_out=waited_out)
+        return decide_gate(verdict, self.status(ticket, head), waited_out=waited_out)
 
-    def _qa_status(self, ticket: TrackedTicket, head: str) -> QaStatus:
-        with self._connect() as connection:
+    def status(self, ticket: TrackedTicket, head: str) -> QaStatus:
+        with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT state, result, cause, reason, comment_id FROM qa_runs
@@ -594,14 +698,14 @@ class QaMixin:
             case _:
                 return EnvFailed(sum(_env_failure(item) for item in rows))
 
-    def _retry_qa(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
+    def retry(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
         from lib.evidence.scenarios import LiveScenarios, Scenario
 
         qa = ticket.factory.qa
         assert qa is not None
         key = (ticket.repo.lower(), ticket.ticket_id)
-        generation = self._generation(ticket.repo, ticket.ticket_id)
-        with self._connect() as connection:
+        generation = self.port._generation(ticket.repo, ticket.ticket_id)
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             last = connection.execute(
                 """
@@ -643,7 +747,7 @@ class QaMixin:
                 """,
                 (*key, head),
             ).fetchone()
-            self._queue_qa_run(
+            self._queue_run(
                 connection, ticket, qa, comment, head, last["patch_id"], int(last["round"]),
                 generation, Run(last["scope"], scenarios), last["runner"], "primary",
                 live, attempt=int(last["attempt"]) + 1,
@@ -651,7 +755,7 @@ class QaMixin:
             )
             connection.commit()
 
-    def _resume_qa_in_transaction(
+    def resume_in_transaction(
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
@@ -704,7 +808,7 @@ class QaMixin:
             regression=tuple(detail.get("regression") or ()),
             new=tuple(detail.get("new") or ()),
         )
-        self._queue_qa_run(
+        self._queue_run(
             connection,
             ticket,
             qa,
@@ -721,7 +825,7 @@ class QaMixin:
             dedupe_key=dedupe_key,
         )
 
-    def _rerun_hold_qa_in_transaction(
+    def rerun_hold_in_transaction(
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
@@ -745,7 +849,7 @@ class QaMixin:
             (*key, head),
         ).fetchone()
         if active is not None:
-            return self._record_retry(
+            return self.port._record_retry(
                 connection, ticket, comment, None, None, "rejected-retry-job-active"
             ), None
         last = connection.execute(
@@ -792,14 +896,14 @@ class QaMixin:
             review_round = int(last["round"])
             attempt = int(last["attempt"]) + 1 if last["head"] == head else 1
         else:
-            live = self._qa_live(ticket)
+            live = self._live(ticket)
             live_ids = () if live is None else tuple(scenario.id for scenario in live.scenarios)
             run = Run("full", live_ids) if live_ids else Run("smoke", ())
             runner = qa.runners[0].name
             patch_id = None
             review_round = int(row["review_round"])
             attempt = 1
-        job = self._queue_qa_run(
+        job = self._queue_run(
             connection,
             ticket,
             qa,
@@ -815,17 +919,17 @@ class QaMixin:
             attempt=attempt,
             dedupe_key=f"qa-rerun:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
         )
-        return self._record_retry(
+        return self.port._record_retry(
             connection, ticket, comment, None, job, "queued-rerun-qa"
         ), "awaiting-ok"
 
-    def _park_qa(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
-        self._pause_for_qa(ticket, comment, head)
-        self.wake_grok_once(
+    def park(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
+        self.pause(ticket, comment, head)
+        self.port.wake_grok_once(
             ticket,
             reason="qa-env-failed",
             source_comment_id=comment.id,
-            detail=self._project_wake_detail(
+            detail=self.port._project_wake_detail(
                 ticket,
                 f"waiting-max-qa: QA at {head} failed on its environment {ENV_RETRIES + 1} times; "
                 f"the APPROVE {_comment_link(comment)} waits for Max",
@@ -834,9 +938,9 @@ class QaMixin:
             once_key=head,
         )
 
-    def _pause_for_qa(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
-        generation = self._generation(ticket.repo, ticket.ticket_id)
-        with self._connect() as connection:
+    def pause(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
+        generation = self.port._generation(ticket.repo, ticket.ticket_id)
+        with self.connect() as connection:
             write_workflow_state(
                 connection,
                 ticket.repo,
@@ -854,11 +958,11 @@ class QaMixin:
                 guard="workflow_state IN ('review', 'awaiting-ok', 'fixing', 'merge-queue', 'waiting-external')",
             )
             connection.commit()
-        self._write_state_label(ticket, "waiting-max")
+        self.port._write_state_label(ticket, "waiting-max")
 
-    def _cancel_open_qa(self, ticket: TrackedTicket, reason: str) -> None:
+    def cancel_open(self, ticket: TrackedTicket, reason: str) -> None:
         now = self.queue.now()
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """
@@ -878,7 +982,7 @@ class QaMixin:
                 )
             connection.commit()
 
-    def _qa_fix(self, ticket: TrackedTicket, report_id: str) -> QaFix:
+    def fix(self, ticket: TrackedTicket, report_id: str) -> QaFix:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
         if report is None:
             return QaFix(f"comment:{report_id}", None, ())
@@ -889,7 +993,7 @@ class QaMixin:
             tuple(qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"),
         )
 
-    def _wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:
+    def wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
         drift = () if report is None else _tagged(report.body, "drift")
         if not drift:
@@ -898,7 +1002,7 @@ class QaMixin:
         assert qa is not None
         verify = qa.verify
         evidence = _EVIDENCE.search(report.body)
-        self.wake_grok_once(
+        self.port.wake_grok_once(
             ticket,
             reason="qa-skill-drift",
             source_comment_id=report.id,
@@ -922,20 +1026,20 @@ class QaMixin:
             once_key=report.id,
         )
 
-    def _wake_on_qa_fail(self, ticket: TrackedTicket, failed: list[sqlite3.Row]) -> None:
+    def _wake_on_fail(self, ticket: TrackedTicket, failed: list[sqlite3.Row]) -> None:
         comments = {comment.id: comment for comment in ticket.comments}
         for row in failed:
             report = comments.get(row["comment_id"])
             if report is None:
                 continue
-            self._wake_skill_drift(ticket, report.id, row["head"])
+            self.wake_skill_drift(ticket, report.id, row["head"])
             if not self._approved_head(ticket, row["head"]):
                 continue
             blocking = next(iter(_tagged(report.body, "blocking")), None)
             if blocking is None:
                 continue
             evidence = _EVIDENCE.search(report.body)
-            self.wake_grok_once(
+            self.port.wake_grok_once(
                 ticket,
                 reason="qa-failed",
                 source_comment_id=report.id,
@@ -964,27 +1068,27 @@ class QaMixin:
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "APPROVE"
                 and fields.get("head") == head
-                and self._trusted_reviewer(ticket, comment, fields)
+                and self.port._trusted_reviewer(ticket, comment, fields)
             ):
                 return True
         return False
 
-    def _record_unhandled_qa(self, ticket: TrackedTicket) -> None:
+    def record_unhandled(self, ticket: TrackedTicket) -> None:
         for comment in ticket.comments:
-            if comment.edited_at is not None or self._is_handled(ticket, comment.id):
+            if comment.edited_at is not None or self.port._is_handled(ticket, comment.id):
                 continue
             try:
                 fields = parse_comment(comment.body).as_dict()
             except HandoffError:
                 continue
             if fields["kind"] == "qa":
-                self._mark_handled(ticket, comment.id, self._qa_record(ticket, comment, fields))
+                self.port._mark_handled(ticket, comment.id, self.record(ticket, comment, fields))
 
-    def _carried_qa_source(self, run_id: str, reason: str) -> sqlite3.Row | None:
+    def _carried_source(self, run_id: str, reason: str) -> sqlite3.Row | None:
         seen = {run_id}
         current_reason = reason.removeprefix("rerun-qa:")
         last_source: sqlite3.Row | None = None
-        with self._connect() as connection:
+        with self.connect() as connection:
             while current_reason.startswith("carried:"):
                 source_id = current_reason.removeprefix("carried:")
                 if not source_id or source_id in seen:
@@ -1006,12 +1110,12 @@ class QaMixin:
                 current_reason = (source["reason"] or "").removeprefix("rerun-qa:")
         return last_source
 
-    def _visual_qa_hold(self, ticket: TrackedTicket) -> bool:
+    def visual_hold(self, ticket: TrackedTicket) -> bool:
         qa = ticket.factory.qa
         if qa is None or not qa.visual_hold:
             return False
-        self._record_unhandled_qa(ticket)
-        with self._connect() as connection:
+        self.record_unhandled(ticket)
+        with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT run_id, visual, evidence_dir FROM qa_runs
@@ -1035,13 +1139,13 @@ class QaMixin:
             connection.commit()
         return True
 
-    def _held_qa(
+    def held(
         self, ticket: TrackedTicket, head: str, visual: bool
     ) -> dict[str, object] | None:
         qa = ticket.factory.qa
         assert qa is not None
-        self._record_unhandled_qa(ticket)
-        with self._connect() as connection:
+        self.record_unhandled(ticket)
+        with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT run_id, scope, state, result, reason, comment_id, started_at, visual
@@ -1068,7 +1172,7 @@ class QaMixin:
         if row is not None and row["scope"] == "none":
             reason = (row["reason"] or "").removeprefix("rerun-qa:")
             if reason.startswith("carried:"):
-                source = self._carried_qa_source(row["run_id"], reason)
+                source = self._carried_source(row["run_id"], reason)
                 if source is not None and source["state"] == "reported" and source["comment_id"] is not None:
                     row = source
         if visual_source is not None and not (
@@ -1118,9 +1222,9 @@ class QaMixin:
             "summary": f"QA did not finish ({reason}).",
         }
 
-    def _qa_job_failed(self, job: Job) -> None:
+    def job_failed(self, job: Job) -> None:
         now = self.queue.now()
-        with self._connect() as connection:
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
@@ -1130,7 +1234,7 @@ class QaMixin:
                 (now, job.id),
             )
             connection.commit()
-        self._record_job_event_once(job, "qa-no-retry", "a qa job is never retried")
+        self.port._record_job_event_once(job, "qa-no-retry", "a qa job is never retried")
         self.queue.mark_failure_handled(job.id)
 
 

@@ -65,13 +65,6 @@ from lib.dispatch.core import (
 from lib.dispatch.detail import (
     DetailMixin,
 )
-from lib.dispatch.inbox import InboxMixin
-from lib.dispatch.eval_log import (
-    EvalLogMixin,
-)
-from lib.dispatch.followups import (
-    FollowupsMixin,
-)
 from lib.dispatch.errors_text import (
     _CREDENTIAL_WORD,
     _PLAIN_MESSAGE,
@@ -130,9 +123,6 @@ from lib.dispatch.helpers import (
     ship_mode,
     trusted_bots,
 )
-from lib.dispatch.holds import (
-    HoldsMixin,
-)
 from lib.dispatch.jobs import (
     JobsMixin,
 )
@@ -147,7 +137,6 @@ from lib.dispatch.poll import (
     PollMixin,
     _after_poll,
 )
-from lib.dispatch.qa import QaMixin
 from lib.dispatch.questions import (
     QuestionsMixin,
 )
@@ -164,9 +153,7 @@ from lib.dispatch.schema import (
 )
 from lib.dispatch.ship import (
     ReviewShipper,
-    ShipMixin,
 )
-from lib.dispatch.linear_states import LinearStatesMixin
 from lib.dispatch.tracking import (
     TrackingMixin,
 )
@@ -235,24 +222,17 @@ from lib.update_check import UpdateClass
 class Dispatcher(
     CommentsMixin,
     ReadyMixin,
-    QaMixin,
     VerdictMixin,
     CapsMixin,
     MergeQueueMixin,
-    HoldsMixin,
-    ShipMixin,
     QuestionsMixin,
     PlanMixin,
     RetryMixin,
     RebaseMixin,
     JobsMixin,
     DetailMixin,
-    InboxMixin,
-    FollowupsMixin,
     TrackingMixin,
-    LinearStatesMixin,
     PollMixin,
-    EvalLogMixin,
     SchemaMixin,
     DispatcherBase,
 ):

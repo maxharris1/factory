@@ -148,7 +148,8 @@ more. Max deletes it with
   even when the pool is full, because the stall guard runs only in
   `changes`. "Re-run all jobs" reruns `changes` and routes every job again.
 - **macOS never overflows.** `macos` stays on `factory-mac`, and
-  `macos-pickup` still cancels the run red after 10 minutes with no Mac.
+  `macos-pickup` still cancels the run red once 10 minutes pass with no Mac
+  and every other job in the run has finished.
   `macos-pickup` itself is routed like the other Linux jobs.
 - **Billing.** `changes` is one billed hosted job per run, about 1 minute,
   or about 3,500 to 6,000 minutes a month at current volume. An overflowed
@@ -290,7 +291,8 @@ Same rules, with these differences:
 - `./svc.sh install` and `./svc.sh start` install a launchd agent for the
   logged-in runner user; the Mac must stay awake and that user logged in.
 - If the Mac is asleep or offline, the `macos` job waits and `macos-pickup`
-  cancels the run red after 10 minutes. A rerun of failed jobs retries it.
+  cancels the run red once 10 minutes pass and every other job in the run has
+  finished. A rerun of failed jobs retries it.
 
 ## Check isolation (Max, after registering)
 

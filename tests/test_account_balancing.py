@@ -60,7 +60,7 @@ def _write_reading(queue: SQLiteJobQueue, account: str, used: float, at: float, 
         for window in usage_readings.WINDOWS:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, harness, f"{harness}-bot", used, int(at) + 3600, at, "probe", 0, at),
+                (account, "box", window, harness, f"{harness}-bot", used, int(at) + 3600, at, "probe", 0, at, None, None),
             )
 
 

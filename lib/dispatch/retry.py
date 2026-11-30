@@ -133,7 +133,7 @@ class RetryMixin:
     ) -> tuple[bool, str]:
         if not (
             self._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
-            and self._may_approve_go(comment.author)
+            and self.holds.may_approve_go(comment.author)
         ):
             return True, "rejected-retry-author"
         if not parse_comment(comment.body).body.strip():
@@ -209,7 +209,7 @@ class RetryMixin:
                 and ticket.factory.qa is not None
                 and ticket.current_head is not None
             ):
-                return self._rerun_hold_qa_in_transaction(connection, ticket, comment, row)
+                return self.qa.rerun_hold_in_transaction(connection, ticket, comment, row)
             return self._record_retry(
                 connection, ticket, comment, reason, None, "rejected-retry-not-stuck"
             ), None

@@ -21,7 +21,7 @@ class T1Mixin:
         trusted = self._trusted(
             ticket, comment, fields, "grok-bot", role="orchestrator"
         )
-        if not trusted and not self._approver_go(comment, fields):
+        if not trusted and not self.holds.approver_go(comment, fields):
             return True, "rejected-go-author"
         current = self._review_context(ticket)[0]
         state = fields.get("state")
@@ -45,7 +45,7 @@ class T1Mixin:
                 or self._resume_for_max(ticket, comment)
                 or self._resume_after_blocked(ticket, comment)
                 or self._resume_after_cap(ticket, comment, building=state == "building")
-                or (self._resume_after_hold(ticket, comment) if state == "building" else None)
+                or (self.holds.resume_after_hold(ticket, comment) if state == "building" else None)
             )
             if resumed is not None:
                 self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
