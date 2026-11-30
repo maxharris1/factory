@@ -444,11 +444,11 @@ def publish(rows: Sequence[Decision], facts: Facts, now: float,
     if facts.db is None:
         return
     path = health.health_path(facts.db)
-    if not path.is_file():
-        return
     owned = sorted(facts.owned)
     columns = ", ".join((*Decision._fields, "pass_at"))
     try:
+        if not path.is_file():
+            return
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True,
                                      timeout=health.BUSY_SECONDS,
                                      isolation_level=None)) as connection:

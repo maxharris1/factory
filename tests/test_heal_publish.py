@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -156,6 +157,35 @@ def test_a_failed_write_is_logged_and_the_pass_completes(
     assert (tmp_path / heal.STATE_NAME).is_file()
     assert [line.split(" self-heal: ")[1] for line in log_lines(tmp_path)
             if "not recorded" in line] == [f"decisions not recorded ({error})"]
+
+
+class LockingRuns(Runs):
+    def __init__(self, directory: Path):
+        super().__init__()
+        self.directory = directory
+
+    def __call__(self, argv, env, log_path):
+        self.directory.chmod(0)
+        return super().__call__(argv, env, log_path)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_an_unreadable_health_db_directory_is_logged_and_the_pass_completes(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    runs = LockingRuns(shared)
+    try:
+        actions, _, _ = run_heal(tmp_path, report(DOWN), host=facts(db=health_db(shared)),
+                                 runs=runs)
+    finally:
+        shared.chmod(0o700)
+    assert [(a.kind, a.label) for a in actions] == [(heal.RESTART, DOWN["label"])]
+    assert len(runs.calls) == 1
+    assert (tmp_path / heal.STATE_NAME).is_file()
+    assert [line.split(" self-heal: ")[1] for line in log_lines(tmp_path)
+            if "not recorded" in line] == ["decisions not recorded (PermissionError)"]
 
 
 def test_a_dry_run_records_nothing(tmp_path: Path) -> None:
