@@ -25,7 +25,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import FrameType
-from typing import Any, get_args
+from typing import Any
 
 from lib import (
     account_doctor,
@@ -48,9 +48,6 @@ from lib import (
     telemetry,
     trace,
     usage_probe,
-    usage_readings,
-    usage_record,
-    usage_refresh,
     waiter,
     worktrees,
 )
@@ -132,7 +129,6 @@ from lib.queue import (
 )
 from lib.remote import SshTransport
 from lib.role_router import RoutingError, load_routing_yml, routing_argv_for_detail
-from lib.state_backup import BackupError
 from lib.status import main as status_main
 from lib.update_check import (
     HeadDiff,
@@ -212,6 +208,10 @@ from lib.commands.ops import (
     _eval_report,
     _linear_webhook,
     _log_message,
+    _usage,
+    _usage_line,
+    _usage_migrate,
+    _usage_refresh,
 )
 
 # `orch job run` could not start a remote job (preflight or checkout failed,
@@ -844,20 +844,6 @@ def _exit_code(exc: SystemExit) -> int:
     if isinstance(code, int):
         return code
     return 2
-
-
-def _usage_migrate(args: argparse.Namespace) -> int:
-    try:
-        path = _db_path(args.db)
-        migrated = _migrate_usage(path)
-    except (BackupError, WaitError, OSError, sqlite3.Error) as exc:
-        print(f"orch usage migrate: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 1
-    if migrated:
-        print(f"migrated {path}")
-    else:
-        print(f"{path} already migrated")
-    return 0
 
 
 def _job(argv: list[str]) -> int:
@@ -2003,100 +1989,6 @@ def _read_brief(path: str | None) -> bytes | None:
     if len(data) > MAX_BRIEF_BYTES:
         raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
     return data
-
-
-def _usage(argv: list[str]) -> int:
-    parser = _Parser(prog="orch usage", add_help=True, allow_abbrev=False)
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    record = commands.add_parser("record", allow_abbrev=False)
-    record.add_argument("--account", required=True)
-    record.add_argument("--window", required=True)
-    record.add_argument("--used", required=True)
-    record.add_argument("--resets-at", required=True)
-    record.add_argument("--observed-at")
-    record.add_argument("--db", type=Path)
-    record.add_argument("--machines", type=Path)
-    migrate = commands.add_parser("migrate", allow_abbrev=False)
-    migrate.add_argument("--db", type=Path)
-    refresh = commands.add_parser("refresh", allow_abbrev=False)
-    refresh.add_argument("--db", type=Path)
-    refresh.add_argument("--machines", type=Path)
-    refresh.add_argument("--json", action="store_true")
-    args, unknown = parser.parse_known_args(argv)
-    prog = f"orch usage {args.command}"
-    if unknown:
-        print(f"{prog}: refused: unknown arguments (not echoed)", file=sys.stderr)
-        return 2
-    if args.command == "migrate":
-        return _usage_migrate(args)
-    if args.command == "refresh":
-        return _usage_refresh(args, prog)
-    try:
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        reading = usage_record.parse(
-            machines,
-            account=args.account,
-            window=args.window,
-            used=args.used,
-            resets_at=args.resets_at,
-            observed_at=args.observed_at,
-            now=time.time(),
-        )
-        written = usage_record.store(_db_path(args.db), reading)
-    except (WaitError, ValueError) as exc:
-        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 2
-    except sqlite3.Error as exc:
-        print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
-        return 1
-    print(f"recorded {reading.account} {reading.window}" if written else "kept newer reading")
-    return 0
-
-
-def _usage_refresh(args: argparse.Namespace, prog: str) -> int:
-    from lib import self_deploy
-
-    now = time.time()
-    try:
-        path = _db_path(args.db)
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        with contextlib.closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as connection:
-            results = usage_refresh.run(connection, machines, SshTransport(), now, self_deploy.own_repo(ROOT))
-            pairs = usage_refresh.report(results, usage_readings.stored(connection) or [], now)
-    except (ValueError, WaitError) as exc:
-        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 2
-    except (sqlite3.Error, OSError) as exc:
-        print(f"{prog}: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps([asdict(pair) for pair in pairs]))
-        return 0
-    for pair in pairs:
-        print(_usage_line(pair))
-    counts = [(sum(pair.outcome == outcome for pair in pairs), outcome) for outcome in get_args(usage_refresh.Outcome)]
-    print(f"{len(pairs)} pairs: " + ", ".join(f"{count} {outcome}" for count, outcome in counts if count))
-    return 0
-
-
-def _usage_line(pair: usage_refresh.PairUsage) -> str:
-    def percent(used: float | None) -> str:
-        return "-" if used is None else f"{round(used * 100)}%"
-
-    if pair.outcome == "read" and pair.reading_age is not None and pair.reading_age < 60:
-        tail = "read now"
-    else:
-        parts = []
-        if pair.reading_age is not None:
-            parts.append(f"{health.age_text(pair.reading_age)} old ({pair.source})")
-        if pair.outcome != "read":
-            parts.append(f"{pair.outcome}: {pair.detail}")
-        tail = "; ".join(parts)
-    return (
-        f"{pair.account}@{pair.device} {pair.status} 5h {percent(pair.five_hour)} 7d {percent(pair.seven_day)} {tail}"
-    ).rstrip()
 
 
 def _accounts(argv: list[str]) -> int:
