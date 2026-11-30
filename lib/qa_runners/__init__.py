@@ -122,7 +122,7 @@ from lib.qa_runners.pool import (  # noqa: E402, F401
     AccountTarget,
     EnvironmentMap,
     parse_environment_map,
-    pooled_accounts,
+    pools,
 )
 
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: E402, F401

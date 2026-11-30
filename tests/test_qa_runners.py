@@ -24,7 +24,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     parse_environment_map,
-    pooled_accounts,
+    pools,
 )
 from lib.qa_runners.claude_cloud import ENVIRONMENTS_ENV, WORK_ROOT_ENV
 from lib.qa_runners.fake import FakeRunner
@@ -103,8 +103,8 @@ def test_parse_environment_map_reads_account_lists_as_targets() -> None:
         "two": (AccountTarget("acct-a", "t-a"), AccountTarget("acct-b", "t-b")),
         "legacy": "t-c",
     }
-    assert pooled_accounts(parsed) == frozenset({"acct-a", "acct-b"})
-    assert pooled_accounts(parse_environment_map("legacy=t-c")) is None
+    assert pools(parsed) == {"one": frozenset({"acct-a"}), "two": frozenset({"acct-a", "acct-b"})}
+    assert pools(parse_environment_map("legacy=t-c")) == {}
 
 
 @pytest.mark.parametrize(
