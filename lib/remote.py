@@ -416,21 +416,21 @@ _DARWIN_MEMBER = (
 # its group instead of a session (#2311). It writes no file, so it outlives
 # its job directory. The listing is `pgrep -a -g`, several times cheaper than
 # `ps -A`; -a keeps the keeper, pgrep's ancestor, on it, and a listing
-# without the keeper is unusable. Each pid listed is checked again after the
-# listing, so the command substitution's subshell, gone by then, never
-# counts as a member. The start forks it from a subshell that exits at once,
-# so it is not the harness's child: a harness that waits for all its
-# children never waits on it. It prints its pid once it ignores those
-# signals, then closes its output, so the start reads the pid only from a
-# keeper a TERM can no longer end (#827 f-6).
+# without the keeper is unusable. pgrep replaces the command substitution's
+# subshell, so every other pid on the listing is a member, even one gone by
+# the time the listing is read: its successors may be in the group still.
+# The start forks it from a subshell that exits at once, so it is not the
+# harness's child: a harness that waits for all its children never waits on
+# it. It prints its pid once it ignores those signals, then closes its
+# output, so the start reads the pid only from a keeper a TERM can no longer
+# end (#827 f-6).
 _DARWIN_KEEPER = (
     'trap "" TERM INT HUP; echo "$$"; exec > /dev/null 2>&1; p=$1; w=; z=; '
     "while :; do sleep 2; "
     'set -- $(ps -o pgid= -p "$w" 2>/dev/null); [ "$1" = "$p" ] && continue; '
-    'l=$(pgrep -a -g "$p" 2>/dev/null); k=; n=; '
-    'for i in $l; do if [ "$i" = "$$" ]; then k=1; elif [ -z "$n" ]; then '
-    'set -- $(ps -o pgid= -p "$i" 2>/dev/null); [ "$1" = "$p" ] && n=$i; fi; done; '
-    'if [ -z "$k" ]; then :; elif [ -n "$n" ]; then w=$n; z=; '
+    'l=$(exec pgrep -a -g "$p" 2>/dev/null); k=; w=; '
+    'for i in $l; do if [ "$i" = "$$" ]; then k=1; else w=$i; fi; done; '
+    'if [ -z "$k" ]; then w=; elif [ -n "$w" ]; then z=; '
     'elif [ -n "$z" ]; then exit 0; else z=1; fi; '
     "done"
 )

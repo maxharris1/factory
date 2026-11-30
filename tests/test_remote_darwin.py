@@ -9,8 +9,10 @@ time) plus `ps -o pgid=,pid=,uid=` and `ps -o lstart=`.
 These tests play a Mac on this Linux host: a fake `uname` that prints Darwin
 and a fake `sysctl` that prints a boot session id come first on PATH, and the
 real procps `ps` answers the same `-A`, `-p`, `-o pgid=,pid=,uid=,lstart=`
-options macOS's ps does. Every remote call goes through tests/fake_ssh.py
-(a new session per command, as sshd runs one); no test reaches a real host.
+options macOS's ps does. A fake `pgrep -a -g` lists a group as macOS's
+does: pids only, its own ancestors kept. Every remote call goes through
+tests/fake_ssh.py (a new session per command, as sshd runs one); no test
+reaches a real host.
 The Linux path keeps its own tests in tests/test_remote_start.py.
 """
 
@@ -50,6 +52,24 @@ BOOT = "174C3433-704E-4945-8B27-75E60FAA3D00"
 TAG = "0123456789abcdef0123456789abcdef"
 
 
+DARWIN_PGREP = """[ "$1 $2" = "-a -g" ] || exit 2
+{ps} -A -o pgid= -o pid= -o ppid= > {bin}/list.$$ || exit 3
+l=$(awk -v g="$3" -v s="$$" '$1 == g && $2 != s && $3 != s {{ print $2 }}' {bin}/list.$$)
+rm -f -- {bin}/list.$$
+n=$(cat {bin}/handoffs 2>/dev/null) || n=0
+if [ "$n" -gt 0 ]; then
+  : > {bin}/go
+  for i in $l; do
+    [ "$i" = "$PPID" ] && continue
+    t=0; while kill -0 "$i" 2>/dev/null && [ "$t" -lt 100 ]; do sleep 0.05; t=$((t + 1)); done
+  done
+  echo $((n - 1)) > {bin}/handoffs
+fi
+[ -n "$l" ] || exit 1
+printf '%s\n' $l
+"""
+
+
 class Mac:
     """Fake `uname`, `sysctl` (and, on request, `id` and `ps`) first on PATH."""
 
@@ -65,6 +85,7 @@ class Mac:
             f"[ -s {shlex.quote(str(self.boot))} ] || exit 1\n"
             f"exec cat {shlex.quote(str(self.boot))}\n",
         )
+        self._tool("pgrep", DARWIN_PGREP.format(bin=shlex.quote(str(self.bin)), ps=shlex.quote(shutil.which("ps"))))
 
     def _tool(self, name: str, body: str) -> None:
         path = self.bin / name
@@ -138,6 +159,9 @@ class Mac:
             f'case "$*" in *lstart*) exec {shlex.quote(str(real))} "$@";; esac\n'
             f"printf '%s\\n' {shlex.quote(line)}\n",
         )
+
+    def hand_off_during_listings(self, listings: int) -> None:
+        (self.bin / "handoffs").write_text(f"{listings}\n", encoding="utf-8")
 
     def path(self, rest: str) -> str:
         return f"{self.bin}{os.pathsep}{rest}"
@@ -368,6 +392,52 @@ def test_r3_darwin_keeper_is_not_a_child_the_harness_waits_for(
         kill_quietly(leader, group=True)
         if proc.poll() is None:
             proc.kill()
+
+
+# A member that, on each $1 > 0, waits for the fake pgrep's go, forks the next
+# member (born after the listing it was on) and exits; the last one records
+# its pid and lives a second.
+HANDING_MEMBER = """if [ "$1" -gt 0 ]; then
+  while [ ! -e "$MAC/go" ]; do sleep 0.05; done
+  rm -f -- "$MAC/go"
+  sh "$0" $(($1 - 1)) </dev/null >/dev/null 2>&1 &
+  exit 0
+fi
+echo "$$" > "$MAC/last"
+exec sleep 1
+"""
+
+
+def test_darwin_keeper_holds_its_group_through_handoffs_during_its_listings(tmp_path: Path) -> None:
+    """#2311 f-1: a pid on the keeper's listing is a member even when it has
+    handed off to a successor and been reaped before the listing is read.
+    Each of two listings is held back until that has happened; the keeper
+    must still stay until the last successor ends."""
+    mac = Mac(tmp_path)
+    mac.hand_off_during_listings(2)
+    member = tmp_path / "member.sh"
+    member.write_text(HANDING_MEMBER, encoding="utf-8")
+    keeper = subprocess.Popen(
+        ["sh", "-c", '(sh "$M" 2 </dev/null >/dev/null 2>&1 &); exec sh -c "$K" orch-keeper $$'],
+        env={**os.environ, "K": remote._DARWIN_KEEPER, "M": str(member), "MAC": str(mac.bin),
+             "PATH": mac.path(os.environ["PATH"])},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert keeper.stdout is not None
+        assert keeper.stdout.readline().strip() == str(keeper.pid)
+        keeper.wait(timeout=20)
+        assert (mac.bin / "handoffs").read_text(encoding="utf-8").strip() == "0", "both listings saw a handoff"
+        assert not pid_alive(int((mac.bin / "last").read_text(encoding="utf-8")), None), (
+            "the keeper stayed while the last successor was in its group"
+        )
+    finally:
+        kill_quietly(keeper.pid, group=True)
+        if keeper.poll() is None:
+            keeper.kill()
+        keeper.wait()
 
 
 # A leader whose SIGTERM handler forks a child that ignores SIGTERM, then exits.
