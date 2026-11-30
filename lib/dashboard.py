@@ -2907,7 +2907,6 @@ def _machines(
     host: str,
     held: dict[str, int],
 ) -> tuple[list[dict], int | None]:
-    """Device rows and the orch host's slot_max."""
     devices: list[dict] = []
     box_max = None
     for item in items:
