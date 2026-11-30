@@ -1369,6 +1369,8 @@ def expected_components(machines: MachinesConfig | None, orch: OrchConfig | None
                 slots.append(Slot(TUNNEL, (host,)))
         if orch.dashboard.push.transport != "none":
             slots.append(Slot(DASHBOARD, (host,)))
+        else:
+            covers.add(DASHBOARD_PUSH)
         if orch.dashboard.settings is not None and orch.dashboard.settings.relay is not None:
             slots.append(Slot(SIGNIN_BROKER, (host,)))
     return Expected(tuple(slots), frozenset(covers))

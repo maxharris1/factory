@@ -2079,6 +2079,42 @@ def test_a_restarted_pollers_failure_outranks_the_old_pollers_success(tmp_path: 
     assert (item.state, item.reason) == ("stale", "push failing, last pushed 20s ago")
 
 
+LEFTOVER_DASHBOARD = row(component="dashboard", bot="", interval_seconds=30.0, last_seen=NOW - 900)
+
+
+@pytest.mark.parametrize("push, state, reason", [
+    (push_row(last_seen=NOW - 40, checked_at=NOW - 5), "stale", "push failing, last pushed 40s ago"),
+    (push_row(last_seen=NOW - 300, checked_at=NOW - 5), "down", "push failing, last pushed 5m ago"),
+])
+def test_push_rows_are_not_configured_when_push_is_off(
+    push: health.Heartbeat, state: str, reason: str,
+) -> None:
+    """#2313: a box that stopped pushing keeps its old rows; none of them is broken."""
+    report = health.build_report((POLLER_UP, LEFTOVER_DASHBOARD, push), NOW,
+                                 expected=health.expected_components(None, orch(push=False)))
+    listed = {c.component: (c.state, c.reason, c.configured) for c in report.components}
+    assert listed["dashboard-push"] == (state, reason, False)
+    assert listed["dashboard"][2] is False
+    data = health.report_json(report, NOW)
+    assert (data["down"], data["stale"], data["attention"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("push, state, reason, counts", [
+    (push_row(last_seen=NOW - 40, checked_at=NOW - 5), "stale", "push failing, last pushed 40s ago",
+     (1, 1, 0)),
+    (push_row(last_seen=NOW - 300, checked_at=NOW - 5), "down", "push failing, last pushed 5m ago",
+     (2, 0, 0)),
+])
+def test_a_failing_ssh_push_is_reported_as_before(
+    push: health.Heartbeat, state: str, reason: str, counts: tuple[int, int, int],
+) -> None:
+    report = health.build_report((POLLER_UP, LEFTOVER_DASHBOARD, push), NOW,
+                                 expected=health.expected_components(None, orch(push=True)))
+    (item,) = pushes(report)
+    assert (item.state, item.reason, item.configured) == (state, reason, True)
+    data = health.report_json(report, NOW)
+    assert (data["down"], data["stale"], data["attention"]) == counts
+
 
 HEAD_SHA = "1a2b3c4d5e6f" + "0" * 28
 MAIN_SHA = "9f8e7d6c5b4a" + "1" * 28
