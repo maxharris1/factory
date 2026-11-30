@@ -55,6 +55,8 @@ MC_NAV = (
     ("machine", "Machine", "machine.html"),
 )
 
+MC_TABS = tuple(entry for entry in MC_NAV if entry[0] != "report")
+
 MC_PAGES = (
     McPage("floor.html", "floor", "Floor", "floor", pulse=False),
     McPage("inbox.html", "inbox", "Inbox", "inbox"),
@@ -105,28 +107,35 @@ def pulse_model(snapshot: dict) -> Pulse:
     )
 
 
-def _pulse(snapshot: dict) -> str:
-    pulse = pulse_model(snapshot)
-    links = [
-        ("working", "floor.html", f"<b>{pulse.working}</b> working"),
-        ("waiting", "floor.html", f"<b>{pulse.waiting}</b> waiting"),
-        ("shipped", "tickets.html", f"<b>{pulse.shipped}</b> shipped in 24h"),
+BLOCK = '<span class="mc-blk" aria-hidden="true"></span>'
+
+
+def _pulse_link(metric: str, href: str, text: str, cls: str = "") -> str:
+    cls = f' class="{cls}"' if cls else ""
+    return f'<a{cls} href="{href}" data-metric="{metric}">{text}</a>'
+
+
+def _pulse(pulse: Pulse) -> str:
+    lead = [
+        _pulse_link("working", "floor.html", f"<b>{pulse.working}</b> working"),
+        _pulse_link("waiting", "floor.html", f"<b>{pulse.waiting}</b> waiting"),
+        _pulse_link("shipped", "tickets.html", f"<b>{pulse.shipped}</b> shipped in 24h"),
     ]
     if pulse.slowest:
         stage = pulse.slowest
         runner = " for a runner" if stage.runner else ""
-        links.append(("slowest", "floor.html", f"slowest point: {_e(stage.stage)} · <b>{stage.waiting}</b> waiting "
-                                               f"<b>{_e(duration(stage.seconds))}</b>{runner}"))
-    links.append(("you", "inbox.html", f"you <b>{pulse.you}</b>"))
+        lead.append(_pulse_link("slowest", "floor.html", f"{BLOCK}slowest point: {_e(stage.stage)} · {stage.waiting} "
+                                                         f"waiting {_e(duration(stage.seconds))}{runner}"))
+    waits = [_pulse_link("you", "inbox.html", f"you <b>{pulse.you}</b>", "hot" if pulse.you else "")]
     if pulse.driver is not None:
-        links.append(("driver", "inbox.html", f"driver <b>{pulse.driver}</b>"))
-    machine = "unknown" if pulse.down is None else f"<b>{pulse.down}</b> down" if pulse.down else "ok"
-    links.append(("machine", "machine.html", f"machine {machine}"))
-    sep = '<span class="mc-sep" aria-hidden="true"> · </span>'
+        waits.append(_pulse_link("driver", "inbox.html", f"driver <b>{pulse.driver}</b>"))
+    if pulse.down:
+        waits.append(_pulse_link("machine", "machine.html", f"{BLOCK}machine <b>{pulse.down} down</b>", "down"))
+    else:
+        waits.append(_pulse_link("machine", "machine.html", f"machine {'unknown' if pulse.down is None else 'ok'}"))
     return (
-        '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">'
-        + sep.join(f'<a href="{href}" data-metric="{metric}">{text}</a>' for metric, href, text in links)
-        + "</nav>"
+        '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">' + "".join(lead)
+        + '<span class="mc-waits"><span class="mc-waits-on">waits on</span>' + "".join(waits) + "</span></nav>"
     )
 
 
@@ -139,35 +148,59 @@ def _inbox_link(count: int) -> str:
     )
 
 
-def _mc_topbar(snapshot: dict, page: McPage) -> str:
-    count = len(inbox_tickets(snapshot))
+def _count(ident: str, count: int, say: str) -> str:
+    hidden = "" if count else " hidden"
+    return (
+        f'<b id="mc-tab-{ident}-n"{hidden} aria-hidden="true">{count}</b>'
+        f'<span class="vh" id="mc-tab-{ident}-say">{say if count else ""}</span>'
+    )
+
+
+def _mc_tabs(pulse: Pulse, page: McPage) -> str:
+    down = pulse.down or 0
+    counts = {
+        "inbox": ("", _count("inbox", pulse.you, f", {pulse.you} waiting on you")),
+        "machine": (" down" if down else "", _count("down", down, f", {down} down")),
+    }
+    tabs = []
+    for key, label, href in MC_TABS:
+        cls, count = counts.get(key, ("", ""))
+        current = ' aria-current="page"' if key == page.nav else ""
+        tabs.append(f'<a class="mc-tab{cls}" id="mc-tab-{key}" href="{href}"{current}>{label}{count}</a>')
+    return '<nav class="mc-tabs" aria-label="Screens">' + "".join(tabs) + "</nav>"
+
+
+def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
     current = ' aria-current="page"'
     links = "".join(
         f'<a href="{href}"{current if key == page.nav else ""}>'
-        f'{_inbox_link(count) if key == "inbox" else label}</a>'
+        f'{_inbox_link(pulse.you) if key == "inbox" else label}</a>'
         for key, label, href in MC_NAV
     )
     return (
-        '<header class="topbar" id="topbar"><div class="top-row">'
+        '<header class="topbar" id="topbar"><div class="top-row mc-row">'
         '<a class="brand mc-brand" href="floor.html"><span>Factory <b>Mission Control</b></span>'
         f'<span class="caret" id="caret" aria-hidden="true">{px_strip("caret", state="link-boot", height=12)}'
         "</span></a>"
         f'<nav class="mc-nav" id="mc-nav" aria-label="Pages">{links}</nav>'
+        '<a class="mc-find" id="mc-find" href="tickets.html" aria-keyshortcuts="/">'
+        'Find a ticket<kbd aria-hidden="true">/</kbd></a>'
         '<div class="link boot" id="link" role="status" aria-live="polite">'
         '<span class="dot" aria-hidden="true"></span>'
         '<span id="link-text">STATIC SNAPSHOT</span></div>'
-        f'<div class="meta">snapshot <span id="age">{_e(snapshot["generated_at"])}</span>'
-        ' · <span id="clock"></span> · read-only, redacted</div>'
+        f'<div class="meta">snapshot <span id="age">{_e(snapshot["generated_at"])}</span></div>'
         "</div>"
         f'<div class="band" id="band">{_band(snapshot)}</div>'
         '<div class="fresh-bar" id="fresh-bar" hidden><span class="fresh-blk" aria-hidden="true"></span>'
         '<b id="fresh-head" aria-hidden="true"></b><span id="fresh-text" aria-hidden="true"></span>'
         '<span class="vh" id="fresh-say" role="alert"></span></div>'
-        f"{_pulse(snapshot) if page.pulse else ''}"
+        f"{_pulse(pulse) if page.pulse else ''}"
         "</header>"
     )
 
 
 def mc_page(snapshot: dict, page: McPage) -> str:
-    main = f'<h1 class="vh">{_e(page.label)}</h1><p class="empty">This screen is not built yet.</p>'
-    return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page), main)
+    pulse = pulse_model(snapshot)
+    main = f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
+    return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
+                    tail=_mc_tabs(pulse, page))

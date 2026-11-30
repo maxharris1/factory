@@ -1038,8 +1038,9 @@ def test_the_script_status_line_links_where_the_server_links_without_webhook_or_
 
 
 def test_the_status_line_stays_stuck_to_the_bottom_at_every_width() -> None:
-    positions = re.findall(r"\.statusline\{[^}]*?position:([a-z]+)", page.CSS)
-    assert positions == ["sticky"]
+    positions = [(scope.strip(), position) for scope, position
+                 in re.findall(r"([^{}]*?)\.statusline\{[^}]*?position:([a-z]+)", page.CSS)]
+    assert positions == [("", "sticky"), ("body:has(.mc-tabs)", "relative")]
 
 
 def test_the_no_script_band_reflects_load(base: dict) -> None:

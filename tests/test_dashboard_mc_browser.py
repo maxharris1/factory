@@ -1,0 +1,227 @@
+"""The Mission Control shell in headless Chrome: the phone tab bar, the artboard layout and motion (#2261)."""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import http.server
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from lib.dashboard import render_pages
+from lib.dashboard_pages import mc_shell
+from tests.test_dashboard_layout import _snapshot
+from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
+
+pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
+
+PAGES = [page.name for page in mc_shell.MC_PAGES]
+
+CLOCK = r"""
+window.__clock = 5000;
+const realNow = performance.now.bind(performance);
+performance.now = () => window.__clock === null ? realNow() : window.__clock;
+const realRaf = window.requestAnimationFrame.bind(window);
+window.requestAnimationFrame = fn => realRaf(t => fn(window.__clock === null ? t : window.__clock));
+"""
+
+FRAMES = r"""
+Object.fromEntries([...document.querySelectorAll('canvas.px')].map(c => {
+  const lit = c.width > 0 && c.height > 0 && c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    .some((v, i) => i % 4 === 3 && v > 0);
+  return [c.getAttribute('data-px-key'), {frame: c.toDataURL(), lit}];
+}))
+"""
+
+
+class _Site:
+    def __init__(self, root: Path, snapshot: dict) -> None:
+        self.root = root
+        self.snapshot = snapshot
+        root.mkdir()
+        for name, html in render_pages(snapshot).items():
+            (root / name).write_text(html, encoding="utf-8")
+        publish_assets(root, snapshot)
+        self.publish()
+        handler = functools.partial(QuietHandler, directory=str(root))
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def publish(self) -> None:
+        (self.root / "status.tmp").write_text(json.dumps(self.snapshot), encoding="utf-8")
+        os.replace(self.root / "status.tmp", self.root / "status.json")
+
+    def next_snapshot(self) -> None:
+        self.snapshot["generated_at_epoch"] += 1
+        self.publish()
+
+    def url(self, name: str) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/{name}"
+
+
+@contextlib.contextmanager
+def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False):
+    site = _Site(tmp_path / "site", _snapshot(tmp_path))
+    chrome = _Chrome(tmp_path / "profile")
+    try:
+        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=900,
+                    deviceScaleFactor=1, mobile=width < 600)
+        if reduced:
+            chrome.send("Emulation.setEmulatedMedia", chrome.session,
+                        features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
+        if clock:
+            chrome.send("Page.enable", chrome.session)
+            chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=CLOCK)
+        yield chrome, site
+    finally:
+        chrome.close()
+        site.server.shutdown()
+        site.server.server_close()
+
+
+def _open(chrome: _Chrome, site: _Site, name: str) -> None:
+    chrome.send("Page.navigate", chrome.session, url=site.url(name))
+    chrome.wait_for(f"location.pathname === '/{name}' && document.readyState === 'complete' && "
+                    "document.getElementById('link-text').textContent === 'LIVE'", f"{name} live")
+    chrome.run("document.fonts.ready.then(() => true)")
+
+
+def _rerendered(chrome: _Chrome, site: _Site) -> None:
+    chrome.run("window.__band = document.querySelector('#band canvas'); true")
+    site.next_snapshot()
+    chrome.wait_for("document.querySelector('#band canvas') !== window.__band", "the band re-rendered by a poll")
+
+
+TABS = r"""
+(() => {
+  const shown = node => !!node && node.checkVisibility();
+  const tabs = document.querySelector('nav.mc-tabs');
+  const box = tabs && tabs.getBoundingClientRect();
+  return {
+    tabs: shown(tabs) ? [...tabs.querySelectorAll('a')].filter(shown).map(a => a.firstChild.textContent.trim()) : null,
+    current: shown(tabs) ? [...tabs.querySelectorAll('a[aria-current=page]')].map(a => a.firstChild.textContent.trim()) : null,
+    atBottom: shown(tabs) ? Math.round(box.bottom) === innerHeight : null,
+    nav: shown(document.querySelector('nav.mc-nav')),
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_the_tab_bar_shows_four_tabs_at_390_and_none_at_1440(tmp_path: Path, width: int) -> None:
+    with _chrome(tmp_path, width=width) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        layout = chrome.run(TABS)
+    if width == 390:
+        assert layout == {"tabs": ["Floor", "Inbox", "Tickets", "Machine"], "current": ["Inbox"],
+                          "atBottom": True, "nav": False}
+    else:
+        assert layout == {"tabs": None, "current": None, "atBottom": None, "nav": True}
+
+
+SCROLL = r"""
+(() => ({
+  page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  wider: [...document.querySelectorAll('header *, main *, nav.mc-tabs *')]
+    .filter(n => n.checkVisibility() && n.getBoundingClientRect().right > innerWidth + 0.5)
+    .map(n => n.tagName + '.' + n.className),
+}))()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_no_horizontal_scroll_on_any_new_page(tmp_path: Path, width: int) -> None:
+    with _chrome(tmp_path, width=width) as (chrome, site):
+        seen = {}
+        for name in PAGES:
+            _open(chrome, site, name)
+            seen[name] = chrome.run(SCROLL)
+    assert seen == {name: {"page": 0, "wider": []} for name in PAGES}
+
+
+TOPBAR = r"""
+(() => {
+  const box = sel => { const n = document.querySelector(sel); if (!n || !n.checkVisibility()) return null;
+    const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+  return {
+    row: box('.top-row'), brand: box('.mc-brand'), nav: box('.mc-nav'), find: box('.mc-find'),
+    live: box('#link'), meta: box('.top-row .meta'), band: box('#band'), pulse: box('#mc-pulse'),
+    waits: box('.mc-waits'), tabs: box('nav.mc-tabs'), innerWidth,
+  };
+})()
+"""
+
+
+def test_the_top_bar_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _chrome(tmp_path) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        bar = chrome.run(TOPBAR)
+    assert (bar["row"][1], bar["row"][3]) == (0, 48), bar
+    one_row = [bar[k] for k in ("brand", "nav", "find", "live", "meta")]
+    assert all(box[1] >= 0 and box[3] <= 48 for box in one_row), bar
+    assert [box[0] for box in one_row] == sorted(box[0] for box in one_row), bar
+    assert bar["brand"][0] == 24 and bar["meta"][2] == bar["innerWidth"] - 24, bar
+    assert bar["find"][2] - bar["find"][0] >= 190, bar
+    assert bar["band"][3] - bar["band"][1] == 24 and bar["band"][1] == 48, bar
+    assert bar["pulse"][1] == 72 and bar["pulse"][3] - bar["pulse"][1] >= 36, bar
+    assert bar["waits"][2] == bar["innerWidth"] - 24, bar
+    assert bar["tabs"] is None
+
+
+def test_the_phone_top_bar_is_compact_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        bar = chrome.run(TOPBAR)
+        pulse = chrome.run("[...document.querySelectorAll('#mc-pulse a')].filter(a => a.checkVisibility())"
+                           ".map(a => a.getAttribute('data-metric'))")
+    assert (bar["nav"], bar["find"], bar["meta"]) == (None, None, None), bar
+    assert bar["brand"][0] == 12 and bar["live"][2] == 390 - 12, bar
+    assert pulse == ["working", "waiting", "you", "machine"]
+
+
+@pytest.mark.parametrize("name", ["floor.html", "inbox.html"])
+def test_strips_hold_a_still_frame_under_reduced_motion(tmp_path: Path, name: str) -> None:
+    with _chrome(tmp_path, reduced=True) as (chrome, site):
+        _open(chrome, site, name)
+        first = chrome.run(FRAMES)
+        time.sleep(1)
+        later = chrome.run(FRAMES)
+        _rerendered(chrome, site)
+        time.sleep(0.3)
+        after_poll = chrome.run(FRAMES)
+    assert set(first) == {"caret", "band"}
+    assert all(strip["lit"] for strip in first.values()), first
+    assert later == first
+    assert after_poll == first
+
+
+@pytest.mark.parametrize("name", ["floor.html", "inbox.html"])
+def test_strips_animate_with_motion_on(tmp_path: Path, name: str) -> None:
+    with _chrome(tmp_path) as (chrome, site):
+        _open(chrome, site, name)
+        first = chrome.run(FRAMES)
+        time.sleep(1)
+        later = chrome.run(FRAMES)
+    assert later["band"]["frame"] != first["band"]["frame"]
+
+
+@pytest.mark.parametrize("name", ["floor.html", "inbox.html"])
+def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name: str) -> None:
+    with _chrome(tmp_path, clock=True) as (chrome, site):
+        _open(chrome, site, name)
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _rerendered(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+        chrome.run("window.__clock = 9500; true")
+        time.sleep(0.3)
+        moved = chrome.run(FRAMES)
+    assert after == before
+    assert moved["band"]["frame"] != before["band"]["frame"]
