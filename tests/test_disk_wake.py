@@ -53,7 +53,7 @@ def test_over_the_line_raises_the_flag_and_queues_one_grok_wake(job_queue: SQLit
     [(repo, ticket, reason, detail, raised_at)] = flags(job_queue)
     assert (repo, ticket, reason, raised_at) == (*FLAG, MORNING)
     assert "312.0 GiB" in detail and "300 GiB" in detail and "box" in detail
-    assert wakes(job_queue) == [("disk-usage-high", "grok", "disk@box", "disk-usage-high:owner/factory:box:2026-11-30")]
+    assert wakes(job_queue) == [("disk-usage-high", "grok", "disk@box", "disk-usage-high:owner/factory:2026-11-30")]
     with contextlib.closing(job_queue.connect()) as connection:
         [(timeout, body)] = connection.execute("SELECT timeout_seconds, detail FROM jobs").fetchall()
     assert timeout == DAY
@@ -75,7 +75,7 @@ def test_still_over_the_next_utc_day_queues_a_second_wake(job_queue: SQLiteJobQu
     check(job_queue, MORNING, OVER)
     check(job_queue, NEXT_DAY, OVER)
     assert [row[3] for row in wakes(job_queue)] == [
-        "disk-usage-high:owner/factory:box:2026-11-30", "disk-usage-high:owner/factory:box:2026-12-01"]
+        "disk-usage-high:owner/factory:2026-11-30", "disk-usage-high:owner/factory:2026-12-01"]
     assert len(flags(job_queue)) == 1
 
 
@@ -97,6 +97,21 @@ def test_no_repo_raises_the_flag_but_queues_no_wake(job_queue: SQLiteJobQueue) -
     check(job_queue, MORNING, OVER, repo=None)
     assert [flag[:3] for flag in flags(job_queue)] == [FLAG]
     assert wakes(job_queue) == []
+
+
+def test_a_new_orch_host_under_the_line_clears_the_old_hosts_flag(job_queue: SQLiteJobQueue) -> None:
+    check(job_queue, MORNING, OVER)
+    disk_wake.check(job_queue, REPO, "pc", EVENING, used_bytes=120 * GIB, limit=LIMIT)
+    assert flags(job_queue) == []
+
+
+def test_a_renamed_orch_host_gets_one_wake_a_day_and_one_flag(job_queue: SQLiteJobQueue) -> None:
+    disk_wake.check(job_queue, REPO, "old-name", MORNING, used_bytes=400 * GIB, limit=LIMIT)
+    disk_wake.check(job_queue, REPO, "new-name", EVENING, used_bytes=400 * GIB, limit=LIMIT)
+    assert [row[2] for row in wakes(job_queue)] == ["disk@old-name"]
+    assert [flag[:3] for flag in flags(job_queue)] == [("orch", "disk@new-name", "disk-usage-high")]
+    disk_wake.check(job_queue, REPO, "new-name", NEXT_DAY, used_bytes=200 * GIB, limit=LIMIT)
+    assert flags(job_queue) == []
 
 
 @pytest.mark.parametrize("environ, expected", [

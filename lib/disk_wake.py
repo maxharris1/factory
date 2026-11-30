@@ -27,14 +27,13 @@ def check(queue: SQLiteJobQueue, repo: str | None, host: str, now: float, *,
     with contextlib.closing(queue.connect()) as connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            if used_bytes <= limit:
-                attention.clear_flag(connection, key)
-            else:
-                attention.raise_flag(connection, key, text, now)
-                if repo is not None:
-                    dedupe = f"{DISK_USAGE_HIGH}:{repo.lower()}:{host}:{time.strftime('%Y-%m-%d', time.gmtime(now))}"
-                    job = queue.enqueue_in_transaction(
-                        connection, _request(repo, host, dedupe, used_bytes, limit, text), dedupe_key=dedupe)
+            over = used_bytes > limit
+            attention.ensure_table(connection)
+            attention.sync(connection, (DISK_USAGE_HIGH,), ("orch",), {key: text} if over else {}, now)
+            if over and repo is not None:
+                dedupe = f"{DISK_USAGE_HIGH}:{repo.lower()}:{time.strftime('%Y-%m-%d', time.gmtime(now))}"
+                job = queue.enqueue_in_transaction(
+                    connection, _request(repo, host, dedupe, used_bytes, limit, text), dedupe_key=dedupe)
             connection.execute("COMMIT")
         except BaseException:
             connection.execute("ROLLBACK")
