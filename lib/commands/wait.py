@@ -10,8 +10,11 @@ import time
 from pathlib import Path
 
 from lib import waiter
+from lib.device_pool import DevicePool
+from lib.orch_yml import approvals, load_approvals, load_orch_yml
+from lib.queue import SQLiteJobQueue
 from lib.wait import WaitError
-from lib.commands.common import _Parser, _db_path, _exit_on_term, _quiet_stdout, _retired
+from lib.commands.common import ROOT, _Parser, _db_path, _exit_on_term, _quiet_stdout, _retired
 
 
 def _wait_orchestrator(argv: list[str]) -> int:
@@ -196,3 +199,64 @@ def _orchestrator(argv: list[str]) -> int:
         )
         return 1
     return 0
+
+
+def _wait_autostart(
+    args: argparse.Namespace,
+    queue: SQLiteJobQueue,
+    pool: DevicePool,
+    harness: waiter.HarnessCommand,
+) -> int:
+    """Claim, start the bot's harness under `orch job run`, wait again (#80)."""
+    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+    config, findings = load_orch_yml(orch_path, allow_placeholders=True)
+    errors = [item.message for item in findings if item.severity == "error"]
+    note = None
+    if config is None or errors:
+        config = None
+        note = f"{orch_path}: {errors[0] if errors else 'not loaded'}"
+
+    def log(message: str) -> None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        print(f"{stamp} orch wait {args.bot}: {message}", file=sys.stderr, flush=True)
+
+    if note is not None:
+        log(f"factory.md context is off: {note}")
+    if config is not None:
+        policy = approvals(config)
+    else:
+        policy, approval_findings = load_approvals(orch_path)
+        if policy is None:
+            print(
+                f"orch wait: {orch_path}: approval settings: {approval_findings[0].message}",
+                file=sys.stderr,
+            )
+            return 2
+    try:
+        run = waiter.Waiter(
+            bot=args.bot,
+            queue=queue,
+            pool=pool,
+            harness=harness,
+            context=waiter.GhContextSource(config, note=note),
+            state_dir=args.state_dir or waiter.default_state_dir(args.bot),
+            db=_db_path(args.db),
+            machines=args.machines if args.machines is not None else ROOT / "machines.yml",
+            log=log,
+            approvals=policy,
+            drain=waiter.drain_marker(args.bot),
+            orch_yml=orch_path,
+            home=Path.home(),
+            sweep_cleanup=True,
+        )
+    except (WaitError, waiter.WaiterError) as exc:
+        print(f"orch wait: {exc}", file=sys.stderr)
+        return 2
+    stop = waiter.StopFlag()
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop.set)
+    try:
+        return run.serve(stop)
+    except WaitError as exc:
+        log(str(exc))
+        return 1
