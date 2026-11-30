@@ -862,6 +862,10 @@ class SQLiteJobQueue:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_state_recipient ON jobs(state, recipient)"
                 )
+                connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at)")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_repo_ticket ON jobs(repo, ticket_id)"
+                )
                 ensure_priority_table(connection)
                 exposure.ensure_table(connection)
         except sqlite3.DatabaseError as exc:
