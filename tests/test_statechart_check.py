@@ -145,6 +145,7 @@ case $cfg in
   omit-tst.cfg) {omit_tst} ;;
   omit-stack-round.cfg) {omit_stack_round} ;;
   omit-stall.cfg) {omit_stall} ;;
+  Convergence.cfg) {convergence} ;;
 esac
 exit 0
 """
@@ -152,6 +153,8 @@ exit 0
 QA_GUARD_BREAKS = "breaks ShipNeedsCoveredQa '1. ship = merge, QA covers the head: merged'"
 TRB_BREAKS = "breaks RebaseDecided '1. ready, CI green: review'"
 STACK_RULES = "NoShipIntoParent, StackHeldStartsNoJob, StackDecided, StackSpendsNoRound"
+PROBE_RULES = ("EarlierRevises", "RebaseReviewGetsNoRound")
+PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(PROBE_RULES)}\\n' > \"$out/report.md\""
 BREAK_FIXTURES = {
     "omit-stack-guard": ("NoShipIntoParent", "ship = merge, QA covers the head", "merged"),
     "omit-hold-guard": (
@@ -178,6 +181,7 @@ def fixture_breaks(**override: str) -> dict[str, str]:
         name.replace("-", "_"): f"breaks {rule} '1. {label}: {end}'"
         for name, (rule, label, end) in BREAK_FIXTURES.items()
     }
+    cases["convergence"] = PROBE_HOLDS
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -374,3 +378,46 @@ def test_check_sh_fails_when_a_report_leaves_out_a_convergence_rule(
 
     assert result.returncode != 0
     assert f"{report} report did not check {rule}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("probe", "message"),
+    [
+        *(
+            (
+                f"printf '## Rules that hold\\n{other}\\n' > \"$out/report.md\"",
+                f"convergence probe did not check {rule}",
+            )
+            for rule, other in zip(PROBE_RULES, reversed(PROBE_RULES))
+        ),
+        (
+            "breaks EarlierRevises '1. approver''s go names Overrule the finding, review at the same round: review'",
+            "convergence probe exited 1, expected 0",
+        ),
+    ],
+    ids=["no-earlier-revises", "no-rebase-review-rule", "breaks"],
+)
+def test_check_sh_fails_when_the_convergence_probe_does_not_hold(
+    tmp_path: Path,
+    probe: str,
+    message: str,
+) -> None:
+    _bin_dir, env = sandbox(tmp_path)
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        FAKE_STATECHART.format(
+            chart=ROOT / "model" / "chart.mmd",
+            t1_steps="1. brief and acceptance criteria posted: questions",
+            qa_guard=QA_GUARD_BREAKS,
+            trb=TRB_BREAKS,
+            **fixture_breaks(convergence=probe),
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert message in result.stderr
