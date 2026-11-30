@@ -320,6 +320,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.expires_in = 900
         self.heads = {(REPO, 34): HEAD, (REPO, 35): HEAD}
         self.posts: list[tuple[str, int, str, str]] = []
+        self.comments: dict[tuple[str, str], dict] = {}
         self.calls: list[str] = []
         self.fail: int | None = None
         self.lock = threading.Lock()
@@ -343,7 +344,7 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
 
     def _fail(self, fake: FakeGitHub) -> bool:
         if fake.fail is None or not re.fullmatch(
-                r"/repos/[^/]+/[^/]+/(pulls/\d+|issues/\d+/comments)", self.path):
+                r"/repos/[^/]+/[^/]+/(pulls/\d+|issues/\d+/comments|issues/comments/\d+)", self.path):
             return False
         if fake.fail == 0:
             code, data = 200, CANARY.encode() + b" not json"
@@ -372,6 +373,10 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         found = re.fullmatch(r"/repos/([^/]+/[^/]+)/pulls/(\d+)", self.path)
         if found and self._token() in IDENTITIES:
             self._reply(200, {"head": {"sha": fake.heads[(found[1], int(found[2]))]}})
+            return
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/comments/(\d+)", self.path)
+        if found and self._token() in IDENTITIES and (found[1], found[2]) in fake.comments:
+            self._reply(200, fake.comments[(found[1], found[2])])
             return
         self._reply(404, {"message": "Not Found"})
 
@@ -1085,6 +1090,12 @@ def test_no_credential_reaches_a_response_page_or_log(
     assert act(client, "43", "answer", "canary run")[0] == 201
     assert act(client, "43", "answer", "canary run", expect_state="capped")[0] == 409
     assert act(client, "12", "ok", head=HEAD)[0] == 201
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("canary run")
+    assert ask(client)[0] == 200
+    assert ask(client, f"repo={REPO}&id=9004")[0] == 404
+    fake_github.fail = 403
+    assert ask(client)[0] == 502
+    fake_github.fail = None
     settings_from = len(client.seen)
     assert change(client)[0] == 202
     assert change(client, expect=5)[0] == 409
@@ -1132,6 +1143,8 @@ def test_no_credential_reaches_a_response_page_or_log(
     lines = log.splitlines()
     assert lines and all(LOG_LINE.fullmatch(line) for line in lines), lines
     assert "?" not in log
+    assert "GET /api/ask 200" in log
+    assert ASK_ID not in log and "9004" not in log and REPO not in log
 
 
 def _env(site: Path, **extra: str) -> dict[str, str]:
@@ -1391,6 +1404,164 @@ def test_github_401_on_head_clears_session_cookie_and_signs_out(
     fake_github.fail = 401
     status, data = client.post("/api/head", {"repo": REPO, "pr": 34})
     assert (status, data) == (502, {"error": "github", "github_status": 401})
+    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert any(
+        c.startswith("factory_session=;") and "Max-Age=0" in c and expected_path in c
+        for c in set_cookies
+    ), set_cookies
+    assert "factory_session" not in client.cookies
+    assert client.session() == {"signed_in": False, "account_signin": False}
+
+
+ASK_ID = "9003"
+ASK_QUERY = f"repo={REPO}&id={ASK_ID}"
+ASK_URL = f"https://github.com/{REPO}/issues/43#issuecomment-{ASK_ID}"
+
+
+def github_comment(text: str, **fields) -> dict:
+    return {"id": int(ASK_ID), "node_id": "IC_kwDOcanary", "body": text, "html_url": ASK_URL,
+            "user": {"login": "claude-bot", "id": 7, "type": "User"},
+            "created_at": "2026-01-15T20:04:00Z", "updated_at": "2026-01-15T20:05:00Z",
+            "author_association": "OWNER", "reactions": {"total_count": 0}, **fields}
+
+
+def ask(client: Client, query: str = ASK_QUERY) -> tuple[int, dict]:
+    headers = {"X-Factory-CSRF": client.csrf} if client.csrf else {}
+    status, data = client.raw("GET", f"/api/ask?{query}", headers=headers)
+    return status, json.loads(data)
+
+
+def comment_reads(fake: FakeGitHub) -> list[str]:
+    return [call for call in fake.calls if "issues/comments" in call]
+
+
+@pytest.fixture
+def ask_client(serve_actions, fake_github, actions_site: Path) -> Client:
+    (actions_site / "status.json").write_text(json.dumps(ACT_SNAPSHOT), encoding="utf-8")
+    client = serve_actions()
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    return client
+
+
+def test_the_approver_reads_a_comment_the_snapshot_names(ask_client: Client, fake_github) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour should the widget be?")
+    assert ask(ask_client) == (200, {
+        "id": ASK_ID, "author": "claude-bot", "created_at": "2026-01-15T20:04:00Z",
+        "url": ASK_URL, "text": "Which colour should the widget be?", "truncated": False,
+        "parsed": {},
+    })
+    assert comment_reads(fake_github) == [f"GET /repos/{REPO}/issues/comments/{ASK_ID}"]
+
+
+def test_a_long_comment_is_cut_to_8000_characters(ask_client: Client, fake_github) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("q" * 8001)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"], reply["truncated"]) == (200, "q" * 8000, True)
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("q" * 8000)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"], reply["truncated"]) == (200, "q" * 8000, False)
+
+
+@pytest.mark.parametrize("query", [f"repo={REPO}&id=9004", f"repo={LINEAR_REPO}&id={ASK_ID}"])
+def test_ask_refuses_an_id_the_snapshot_does_not_name(
+    ask_client: Client, fake_github, query: str
+) -> None:
+    fake_github.comments[(REPO, "9004")] = github_comment("not named")
+    fake_github.comments[(LINEAR_REPO, ASK_ID)] = github_comment("not named")
+    assert ask(ask_client, query) == (404, {"error": "not-in-snapshot"})
+    assert comment_reads(fake_github) == []
+
+
+def test_ask_matches_the_snapshot_repo_casefolded(ask_client: Client, fake_github) -> None:
+    fake_github.comments[(REPO.upper(), ASK_ID)] = github_comment("Which colour?")
+    assert ask(ask_client, f"repo={REPO.upper()}&id={ASK_ID}")[0] == 200
+
+
+def test_ask_needs_a_session(serve_actions, fake_github, actions_site: Path) -> None:
+    (actions_site / "status.json").write_text(json.dumps(ACT_SNAPSHOT), encoding="utf-8")
+    assert ask(serve_actions()) == (401, {"error": "no-session"})
+    assert comment_reads(fake_github) == []
+
+
+def test_ask_needs_the_csrf_header(ask_client: Client, fake_github) -> None:
+    ask_client.csrf = None
+    assert ask(ask_client) == (403, {"error": "csrf"})
+    assert comment_reads(fake_github) == []
+
+
+@pytest.mark.parametrize("approver,login", [("maxharris1", "someone-else"),
+                                            ("maxharris1", "maxharris1[bot]"),
+                                            ("claude-bot", "claude-bot")])
+def test_ask_refuses_a_session_that_is_not_the_approver(
+    serve_actions, fake_github, actions_site: Path, approver: str, login: str
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(ACT_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(approver=approver)
+    _forge(client, login)
+    assert ask(client) == (403, {"error": "not-approver"})
+    assert comment_reads(fake_github) == []
+
+
+@pytest.mark.parametrize("query,code", [
+    (f"repo=no-slash&id={ASK_ID}", "bad-repo"),
+    (f"id={ASK_ID}", "bad-repo"),
+    (f"repo={REPO}&repo={REPO}&id={ASK_ID}", "bad-repo"),
+    (f"repo={REPO}/x&id={ASK_ID}", "bad-repo"),
+    (f"repo={REPO}", "bad-id"),
+    (f"repo={REPO}&id=9a", "bad-id"),
+    (f"repo={REPO}&id=-1", "bad-id"),
+    (f"repo={REPO}&id={'9' * 21}", "bad-id"),
+    (f"repo={REPO}&id={ASK_ID}&id={ASK_ID}", "bad-id"),
+])
+def test_a_malformed_ask_is_400(ask_client: Client, fake_github, query: str, code: str) -> None:
+    assert ask(ask_client, query) == (400, {"error": code})
+    assert comment_reads(fake_github) == []
+
+
+@pytest.mark.parametrize("body", [
+    "I looked at the logs and I am not sure the retry is safe here.\n\nWhat do you think?",
+    "<!-- orch:v1 kind=verdict from=reviewer -->\n**Verdict:** APPROVE\n\nLooks good.",
+])
+def test_a_comment_in_neither_shape_comes_back_unparsed(
+    ask_client: Client, fake_github, body: str
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"], reply["parsed"]) == (200, body, {})
+
+
+@pytest.mark.parametrize("fields", [
+    {"user": None}, {"user": {"login": 7}}, {"created_at": None}, {"html_url": 5}, {"body": None},
+])
+def test_a_comment_missing_a_field_is_a_github_error(
+    ask_client: Client, fake_github, fields: dict
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?", **fields)
+    assert ask(ask_client) == (502, {"error": "github"})
+
+
+@pytest.mark.parametrize("status", [403, 404, 422, 429, 0], ids=str)
+def test_a_github_failure_reading_a_comment_shows_its_status_and_never_its_body(
+    ask_client: Client, fake_github, status: int
+) -> None:
+    fake_github.fail = status
+    hint = {"hint": HINT} if status in (403, 404) else {}
+    assert ask(ask_client) == (502, {"error": "github", "github_status": status, **hint})
+    for _, headers, body in ask_client.seen:
+        assert CANARY.encode() not in body
+        assert CANARY not in " ".join(value for _, value in headers)
+    assert ask_client.session()["signed_in"] is True
+
+
+@pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])
+def test_github_401_reading_a_comment_ends_the_session_and_clears_the_cookie(
+    serve_actions, fake_github, actions_site: Path, require_auth_reads: bool, expected_path: str
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(ACT_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(require_auth_reads=require_auth_reads)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    fake_github.fail = 401
+    assert ask(client) == (502, {"error": "github", "github_status": 401})
     set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
     assert any(
         c.startswith("factory_session=;") and "Max-Age=0" in c and expected_path in c
