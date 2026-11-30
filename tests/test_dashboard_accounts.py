@@ -15,6 +15,7 @@ from lib.device_pool import FLOOR
 from lib.usage_readings import UNREAD, Freshness, Reading, StoredRow, freshness_by_pair
 from tests.test_dashboard import add_job, make_db
 from tests.test_remote_start import config_of
+from tests.test_usage_readings import reply
 
 NOW = 1_800_000_000.0
 FIVE_HOUR_RESET = int(NOW) + 3600
@@ -187,6 +188,18 @@ def empty_reply_world(tmp_path: Path) -> tuple[Path, Path]:
     return db, machines
 
 
+def half_reset_world(tmp_path: Path) -> tuple[Path, Path]:
+    db, machines = world(tmp_path)
+    limits = {"five_hour": {"utilization": 10, "resets_at": "2027-01-15T09:00:00+00:00"},
+              "seven_day": {"utilization": 70}}
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device="pc", job_id="j",
+                             readings=[Reading("seven_day", 0.61, SEVEN_DAY_RESET, NOW - 120)])
+        usage_readings.store(connection, harness="claude", bot="claude-bot", device="box", job_id="j",
+                             readings=usage_readings.parse_get_usage(reply(limits), NOW - 30))
+    return db, machines
+
+
 def snapshot_accounts(tmp_path: Path, **kwargs: object) -> list[dict]:
     db, machines = world(tmp_path, **kwargs)
     return collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)["accounts"]
@@ -291,6 +304,15 @@ def test_a_pair_whose_reply_had_no_numbers_says_why_while_the_other_device_keeps
         ("box", "no reading", 30, "get_usage replied without usable rate limits"),
         ("pc", "ok", 120, None),
         ("mac", "no reading", None, None)]
+    assert default["seven_day_used"] == 0.61
+
+
+def test_a_pair_with_one_window_unusable_says_which_beside_its_ok(tmp_path: Path) -> None:
+    db, machines = half_reset_world(tmp_path)
+    default = by_id(collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)["accounts"])[
+        "claude-default"]
+    assert [(d["device"], d["reading"], d["reading_reason"]) for d in default["signed_in_on"]][0] == (
+        "box", "ok", "get_usage replied without a usable seven_day limit")
     assert default["seven_day_used"] == 0.61
 
 

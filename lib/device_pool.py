@@ -12,7 +12,7 @@ paused, usage-limited, at max_jobs across every device nor under FLOOR fresh
 headroom, the one with the highest score wins (then fewer running jobs, its
 best device, its id) and takes its best-ranked device. The score is fresh
 headroom (UNREAD_HEADROOM with none) less PENDING_CHARGE per job placed
-since the account's newest reading (#1316). A job of a project pinned
+since the account's newest numeric reading (#1316). A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
 Both writes happen
@@ -312,8 +312,8 @@ def account_loads(
     }
     running = Counter(account for account, _ in placed)
     newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [], now)
-    read_at = {account: max(r.observed_at for r in windows.values()) for account, windows in newest.items()}
-    pending = Counter(account for account, at in placed if at > read_at.get(account, -math.inf))
+    read_at = {account: usage_readings.measured_at(windows.values()) for account, windows in newest.items()}
+    pending = Counter(account for account, at in placed if at > (read_at.get(account) or -math.inf))
     fresh = {account: usage_readings.headroom(list(windows.values()), now) for account, windows in newest.items()}
     score = {
         account: round(

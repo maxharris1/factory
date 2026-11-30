@@ -16,15 +16,16 @@ readings name, with the devices its rows name. A row on the reserved device
 external account has none and a cursor account keeps its logins'. Each
 window holds the account's reading across its rows (lib/usage_readings.py
 `account_reading`: the newest, but a reply with no number never hides a
-fresh number) and is `ok`,
+fresh number unless it is a newer Codex omission) and is `ok`,
 `stale` (the window has reset or the reading is older than STALE_SECONDS,
 and `used` is then null), `not on plan` (Codex only: left out of
 NOT_ON_PLAN_READINGS fresh readings in a row that report other limits) or
 `no reading`. An account is `not tracked` (its harness is in NOT_TRACKED
 and it has no stored reading; `not_tracked` says why), `no reading` (no row
 yet), `no telemetry` (no table: an older database, or telemetry never on),
-`stale` or `ok`. Its `source` names the reading that gave its
-`observed_at`, else its harness's usual source. Its
+`stale` or `ok`. Its `observed_at` is its newest window with a number, else
+its newest window, and `source` names that reading, else its harness's
+usual source. Its
 limit is its own lane pause, else an older recipient-wide pause on its
 harness. No value is guessed: a missing utilization stays null. Each entry
 also carries what placement reads (lib/device_pool.py account_loads): its
@@ -121,7 +122,7 @@ def _rows(connection: sqlite3.Connection, now: float) -> dict[str, _Account] | N
     for account_id, windows in candidates.items():
         account = found[account_id]
         for window, readings in windows.items():
-            chosen = account_reading([reading for reading, _ in readings], now)
+            chosen = account_reading([reading for reading, _ in readings], now, account.harness)
             account.windows[window] = chosen
             account.sources[window] = next(source for reading, source in readings if reading is chosen)
     return found
@@ -153,7 +154,7 @@ def _entry(
     held = kept or _Account(harness)
     windows = held.windows
     not_tracked = None if windows else NOT_TRACKED.get(harness)
-    newest = max(windows.values(), key=lambda r: r.observed_at, default=None)
+    newest = max(windows.values(), key=lambda r: (r.used is not None, r.observed_at), default=None)
     observed = None if newest is None else newest.observed_at
     declared = None if machines is None else machines.account(account_id)
     entry = {

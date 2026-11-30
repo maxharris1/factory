@@ -1474,6 +1474,39 @@ def test_a_get_usage_reply_without_rate_limits_is_a_no_reading_that_never_wins(t
     assert claude["seven_day"]["used"] == 0.61 and claude["seven_day"]["state"] == "ok"
 
 
+def test_an_account_is_as_old_as_its_newest_number_not_a_later_empty_reply(tmp_path: Path) -> None:
+    connection = _claude_on(tmp_path, ("pc", [Reading("seven_day", 0.61, SEVEN_DAY_RESET, T1, 0, T1)]),
+                            ("box", parse_get_usage(reply({}, available=False), T2)))
+    _, claude = _seven_day(connection, CAPTURED)
+    assert (claude["observed_at"], claude["age_seconds"]) == (T1, int(CAPTURED - T1))
+
+
+def test_a_historical_claude_omission_row_never_hides_a_fresh_number(tmp_path: Path) -> None:
+    connection = _claude_on(tmp_path, ("pc", [Reading("seven_day", 0.61, SEVEN_DAY_RESET, T1)]))
+    connection.execute(
+        "INSERT INTO usage_account_readings (account, device, window, harness, bot, used, resets_at, observed_at,"
+        " job_id, absent) VALUES ('claude-default', 'box', 'seven_day', 'claude', 'claude-bot', NULL, NULL, ?, 'j', 3)",
+        (T2,))
+    reading, claude = _seven_day(connection, CAPTURED)
+    assert reading.used == 0.61
+    assert claude["seven_day"]["used"] == 0.61 and claude["seven_day"]["state"] == "ok"
+
+
+def test_a_simultaneous_codex_omission_never_hides_a_valid_window(tmp_path: Path) -> None:
+    db = tmp_path / "state" / "orch.db"
+    db.parent.mkdir()
+    assert _migrate(db, tmp_path / "manual") is True
+    weekly = {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": int(LIVE_NOW) + 7200}
+    five_hour = {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": int(LIVE_NOW) + 7200}
+    with sqlite3.connect(db) as connection:
+        for device, limits in (("a", {"primary": five_hour, "secondary": weekly}), ("z", {"primary": weekly})):
+            usage_readings.store(connection, harness="codex", bot="codex-bot", device=device, job_id="j",
+                                 readings=usage_readings.parse_codex_live({"rateLimits": limits}, LIVE_NOW))
+        codex = _accounts(read_usage(connection, LIVE_NOW, BOX))["codex"]
+    assert codex["five_hour"]["used"] == 0.99 and codex["five_hour"]["state"] == "ok"
+    assert codex["headroom"] == 0.01
+
+
 def test_a_database_without_the_table_reads_as_no_telemetry(tmp_path: Path) -> None:
     connection = sqlite3.connect(tmp_path / "orch.db")
     usage = read_usage(connection, CAPTURED, BOX)

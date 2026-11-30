@@ -11,8 +11,10 @@ from lib.device_pool import DevicePool, free_slots, placement_blocks, used_slots
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
+from lib.usage_readings import parse_get_usage
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 from tests.test_pair_placement import claims, local, remote
+from tests.test_usage_readings import reply
 
 NOW = 1_800_000_000.0
 
@@ -45,13 +47,20 @@ def build(
     return DevicePool(queue, config), queue, config
 
 
-def read(queue: SQLiteJobQueue, account: str, used: float, at: float) -> None:
+def read(
+    queue: SQLiteJobQueue, account: str, used: float, at: float, windows: tuple[str, ...] = usage_readings.WINDOWS
+) -> None:
+    store(queue, account, "box", [usage_readings.Reading(window, used, int(NOW) + 3600, at) for window in windows])
+
+
+def store(queue: SQLiteJobQueue, account: str, device: str, readings: list[usage_readings.Reading]) -> None:
     with queue.connect() as connection:
         connection.execute(usage_readings.ACCOUNT_READINGS_DDL)
-        for window in usage_readings.WINDOWS:
+        for r in readings:
             connection.execute(
                 usage_readings.ACCOUNT_READINGS_UPSERT,
-                (account, "box", window, "claude", "claude-bot", used, int(NOW) + 3600, at, "probe", 0, at, None, None),
+                (account, device, r.window, "claude", "claude-bot", r.used, r.resets_at, r.observed_at, "probe",
+                 r.absent, r.observed_at, None, None),
             )
 
 
@@ -81,6 +90,16 @@ def test_a_new_reading_clears_the_pending_charge(tmp_path: Path) -> None:
 
     read(queue, "claude-a", 0.40, NOW + 30)
     assert claims(pool, queue, 1) == [("box", "claude-a")], "its job started before the new reading"
+
+
+def test_a_probe_with_no_number_keeps_the_pending_charge(tmp_path: Path) -> None:
+    pool, queue, _ = build(tmp_path, [NOW])
+    read(queue, "claude-a", 0.40, NOW - 60, windows=("seven_day",))
+    read(queue, "claude-b", 0.41, NOW - 60, windows=("seven_day",))
+    assert claims(pool, queue, 1) == [("box", "claude-a")]
+
+    store(queue, "claude-a", "pc", parse_get_usage(reply({}, available=False), NOW + 30))
+    assert claims(pool, queue, 1) == [("box", "claude-b")], "the empty probe measured none of claude-a's jobs"
 
 
 def test_an_account_with_no_fresh_reading_ranks_at_half(tmp_path: Path) -> None:
