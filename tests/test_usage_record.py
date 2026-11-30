@@ -1,12 +1,20 @@
+import builtins
+import io
+import json
+import os
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from lib import cli, usage_record
+from lib import cli, usage_readings, usage_record, usage_refresh
 from lib.machines_yml import MachinesConfig
+from lib.queue import Job, SQLiteJobQueue
 from lib.usage_readings import (
     ACCOUNT_READINGS,
     ACCOUNT_READINGS_DDL,
@@ -14,6 +22,9 @@ from lib.usage_readings import (
     RESET_HORIZON_SECONDS,
     ensure_table,
 )
+from lib.usage_record import ExternalReading
+from tests import test_refresh_no_signin as no_signin
+from tests.test_remote_start import config_of
 
 MACHINES = """
 orch_host: box
@@ -366,3 +377,181 @@ def test_parse_refuses_an_implicit_default_account_with_no_declared_accounts(acc
             observed_at=None,
             now=float(NOW),
         )
+
+
+ET = ZoneInfo("America/New_York")
+
+
+def et(day: int, hour: int, minute: int = 0) -> float:
+    return datetime(2026, 11, day, hour, minute, tzinfo=ET).timestamp()
+
+
+FRI_RECORD = et(27, 17, 22)
+WEEK_RESET = int(et(30, 12) + 7 * 24 * 3600)
+
+
+@dataclass
+class Reminders:
+    queue: SQLiteJobQueue
+    config: MachinesConfig
+    db: Path
+    now: list[float]
+
+    def store(self, at: float, used: float = 0.4) -> None:
+        usage_record.store(self.db, ExternalReading("cursor-ultra", "cursor", "seven_day", used, WEEK_RESET, at))
+
+    def due(self, at: float) -> list[usage_record.Record]:
+        with closing(self.queue.connect()) as connection:
+            return usage_record.due(connection, self.config, at)
+
+    def remind(self, at: float, repo: str | None = "Owner/Factory") -> list[Job]:
+        self.now[0] = at
+        return usage_record.remind(self.queue, self.config, repo, at)
+
+    def jobs(self) -> list[tuple]:
+        with closing(self.queue.connect()) as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT action, recipient, ticket_id, detail FROM jobs WHERE action = 'usage-record' ORDER BY created_at")]
+
+
+@pytest.fixture
+def reminders(db: Path, cursor_machines: Path) -> Reminders:
+    now = [FRI_RECORD]
+    return Reminders(SQLiteJobQueue(db, clock=lambda: now[0]), config_of(cursor_machines), db, now)
+
+
+def test_a_stale_cursor_record_queues_one_grok_wake(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD)
+
+    jobs = reminders.remind(et(28, 18))
+
+    assert [(job.request.action, job.request.recipient, job.request.ticket_id) for job in jobs] == [
+        ("usage-record", "grok", "usage-record:cursor-ultra")
+    ]
+    detail = json.loads(jobs[0].request.detail)
+    assert "orch usage record" in detail["detail"]
+    assert "cursor-ultra" in detail["detail"]
+    assert (detail["account"], detail["harness"], detail["observed_at"], detail["used"]) == (
+        "cursor-ultra", "cursor", FRI_RECORD, 0.4)
+    assert len(reminders.jobs()) == 1
+
+
+def test_no_repo_queues_nothing(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD)
+
+    assert reminders.remind(et(28, 18), repo=None) == []
+    assert reminders.jobs() == []
+
+
+def test_a_second_pass_on_the_same_stale_record_queues_nothing(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD)
+    reminders.remind(et(28, 18))
+
+    assert reminders.remind(et(28, 18, 30)) == []
+    assert reminders.remind(et(29, 9)) == []
+    assert len(reminders.jobs()) == 1
+
+
+def test_a_newer_record_rearms_one_wake(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD)
+    reminders.remind(et(28, 18))
+    reminders.store(et(29, 10), used=0.5)
+
+    assert reminders.remind(et(29, 12)) == []
+    rearmed = reminders.remind(et(30, 10, 30))
+
+    assert [json.loads(job.request.detail)["observed_at"] for job in rearmed] == [et(29, 10)]
+    assert len(reminders.jobs()) == 2
+
+
+def test_a_newer_record_within_the_same_second_rearms_its_own_wake(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD + 0.25)
+    reminders.remind(et(28, 18))
+    first = reminders.queue.claim("grok")
+    assert first is not None
+    reminders.queue.finish(first.id, owner="grok", handoff_comment_id="handoff-1")
+    reminders.store(FRI_RECORD + 0.75)
+
+    rearmed = reminders.remind(et(29, 18))
+    claimed = reminders.queue.claim("grok")
+
+    assert [(job.state, json.loads(job.request.detail)["observed_at"]) for job in rearmed] == [
+        ("queued", FRI_RECORD + 0.75)]
+    assert claimed is not None and claimed.id == rearmed[0].id
+
+
+def test_the_hook_is_due_on_saturday_for_a_stale_friday_record(reminders: Reminders) -> None:
+    reminders.store(FRI_RECORD)
+
+    assert [record.account for record in reminders.due(et(28, 18))] == ["cursor-ultra"]
+    assert len(reminders.remind(et(28, 18))) == 1
+    assert reminders.due(et(28, 23, 30)) == []
+
+    assert [record.account for record in reminders.due(et(29, 0, 30))] == ["cursor-ultra"]
+    assert reminders.remind(et(29, 0, 30)) == []
+    assert reminders.due(et(29, 1)) == []
+    assert len(reminders.jobs()) == 1
+
+
+def test_a_record_from_yesterday_under_a_day_old_is_due_but_waits(reminders: Reminders) -> None:
+    reminders.store(et(27, 22))
+
+    assert [record.account for record in reminders.due(et(28, 8))] == ["cursor-ultra"]
+    assert reminders.remind(et(28, 8)) == []
+    assert [record.account for record in reminders.due(et(28, 9))] == ["cursor-ultra"]
+    assert len(reminders.remind(et(28, 22, 30))) == 1
+
+
+def test_a_fresh_record_from_today_is_not_due(reminders: Reminders) -> None:
+    reminders.store(et(28, 7))
+
+    assert reminders.due(et(28, 8)) == []
+    assert reminders.remind(et(28, 8)) == []
+
+
+def test_an_external_account_is_not_reminded(reminders: Reminders) -> None:
+    usage_record.store(
+        reminders.db, ExternalReading("cursor-grok-ultra", "external", "seven_day", 0.2, WEEK_RESET, FRI_RECORD))
+
+    assert reminders.due(et(28, 18)) == []
+    assert reminders.remind(et(28, 18)) == []
+
+
+def test_the_hook_opens_no_cursor_credential_file(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "machines.yml"
+    machines = no_signin.MACHINES.replace(
+        "signed_in_on: [far]}\n", "signed_in_on: [far]}\n  - {id: cursor-ultra, harness: cursor}\n", 1
+    ).replace("cursor: cursor-bot", "cursor: {bot: cursor-bot, account: cursor-ultra}", 1)
+    path.write_text(machines, encoding="utf-8")
+    config = config_of(path)
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "d.db", clock=lambda: no_signin.NOW)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+    stale = no_signin.NOW - 2 * 24 * 3600
+    usage_record.store(queue.path, ExternalReading("cursor-ultra", "cursor", "seven_day", 0.3, WEEK_RESET, stale))
+
+    opened: list[str] = []
+
+    def recording(real):
+        def opener(file, *args, **kwargs):
+            opened.append(str(file))
+            return real(file, *args, **kwargs)
+        return opener
+
+    def path_open(self, *args, **kwargs):
+        opened.append(str(self))
+        return real_path_open(self, *args, **kwargs)
+
+    real_path_open = Path.open
+    monkeypatch.setattr(builtins, "open", recording(builtins.open))
+    monkeypatch.setattr(io, "open", recording(io.open))
+    monkeypatch.setattr(os, "open", recording(os.open))
+    monkeypatch.setattr(Path, "open", path_open)
+
+    jobs = usage_refresh.poll_pass(queue, no_signin.Recording(), no_signin.REPO, config, no_signin.NOW, True)
+    monkeypatch.undo()
+
+    assert [job.request.ticket_id for job in jobs if job.request.action == "usage-record"] == [
+        "usage-record:cursor-ultra"]
+    banned = (".cursor", "cursor-agent", "cli-config.json", "auth.json", ".credentials")
+    assert not [name for name in opened if any(part in name for part in banned)], opened

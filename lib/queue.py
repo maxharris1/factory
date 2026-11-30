@@ -75,6 +75,7 @@ ACTIONS = (
     "ci-stale",
     "stack-parent-closed",
     "account-signin",
+    "usage-record",
 )
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
 QA_RECIPIENT = "qa"

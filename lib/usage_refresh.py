@@ -19,7 +19,8 @@ now)` is true when no pass has started or when `now` falls in a later
 SLOT_SECONDS slot of the wall clock than the stored start. `poll_pass` is
 the poller's sign-in entry. It runs `run` or `account_doctor.run`, as the
 device monitor decided, then `signin_wake.announce` even when the pass
-raised.
+raised, then `usage_record.remind`, which wakes Grok once per stale
+manually recorded Cursor reading.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, get_args
 
-from lib import account_doctor, codex_app_server, harnesses, signin_wake, usage_probe, usage_readings
+from lib import account_doctor, codex_app_server, harnesses, signin_wake, usage_probe, usage_readings, usage_record
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
 from lib.remote import ByteTransport
@@ -244,7 +245,7 @@ def poll_pass(
         with contextlib.closing(queue.connect()) as connection:
             (run if usage else account_doctor.run)(connection, config, transport, now, repo)
     finally:
-        wakes = signin_wake.announce(queue, config, repo)
+        wakes = signin_wake.announce(queue, config, repo) + usage_record.remind(queue, config, repo, now)
     return wakes
 
 

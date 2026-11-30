@@ -1012,7 +1012,7 @@ class JobsMixin:
         if job.request.recipient == QA_RECIPIENT:
             self.qa.job_failed(job)
             return
-        if job.request.action in ("stuck", "account-signin"):
+        if job.request.action in ("stuck", "account-signin", "usage-record"):
             self.queue.mark_failure_handled(job.id)
             return
         if job.request.recipient != "grok" and self._finished_identity(
