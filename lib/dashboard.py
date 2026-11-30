@@ -2132,6 +2132,13 @@ def _read_db(
                 str(row["device"]),
                 epoch.read(row["placed_at"]) if row["placed_at"] is not None else None,
             )
+    if jobs and "qa_device_slots" in tables:
+        for row in connection.execute(
+            "SELECT device, COUNT(*) AS n FROM qa_device_slots "
+            "JOIN jobs ON jobs.id = qa_device_slots.job_id "
+            "WHERE jobs.state = 'running' GROUP BY device"
+        ):
+            held[str(row["device"])] = held.get(str(row["device"]), 0) + int(row["n"])
 
     slots = read_placements(connection) if "device_slots" in tables else {}
     running: list[dict] = []
@@ -2162,16 +2169,17 @@ def _read_db(
             cause: str | None = None
             if row["state"] == "running":
                 age = _age(now, row["last_activity_at"]) or 0
-                # The lane: a device-pool placement, else a box slot (grok
-                # wakes hold none). jobs has no claim time, so an unplaced
-                # job's elapsed time counts from when it was queued.
+                # The lane: a device-pool placement, else a harness job's
+                # orch-host slot; grok wakes and QA jobs hold none. jobs has
+                # no claim time, so an unplaced job's elapsed time counts from
+                # when it was queued.
                 placement = placements.get(str(row["id"]))
                 if placement is not None:
                     device: str | None = _clean(placement[0], 40)
                     started = placement[1]
                     elapsed_from = "placed"
                 else:
-                    device = None if row["recipient"] == "grok" else _clean(host, 40)
+                    device = _clean(host, 40) if row["recipient"] in HARNESSES else None
                     started = None
                     elapsed_from = "queued"
                 if started is None:
@@ -2208,7 +2216,7 @@ def _read_db(
                 }
                 running.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
-                if row["recipient"] != "grok" and str(row["id"]) not in placed:
+                if row["recipient"] in HARNESSES and str(row["id"]) not in placed:
                     unplaced_running += 1
                 elif placement is not None:
                     running_on[placement[0]] = running_on.get(placement[0], 0) + 1

@@ -137,6 +137,8 @@ def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
     by_name = {device["name"]: device for device in devices}
     wakes: list[dict] = []
     for row in snapshot["running"]:
+        if row["recipient"] == "qa":
+            continue
         if row["device"] is None:
             wakes.append(row)
             continue

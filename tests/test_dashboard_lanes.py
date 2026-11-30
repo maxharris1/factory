@@ -16,11 +16,15 @@ from pathlib import Path
 
 import pytest
 
+from lib import device_pool
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages
 from lib.dashboard_page import CSS, TILE_STATE, intake_groups, queue_speed
 from lib.dashboard_pages.common import ticket_page_href
-from tests.test_dashboard import NOW, seeded
+from lib.dashboard_pages.lanes import lane_devices
+from lib.device_pool import DevicePool
+from lib.machines_yml import MachinesConfig, load_machines_yml
+from tests.test_dashboard import NOW, add_job, make_db, seeded
 from tests.test_dashboard_layout import BAR, HARNESS, NODE, _no_script, _run_page, _section, needs_node, run_harness
 from tests.merge_queue_support import sha
 from tests.test_ready_ci_gate import approved_then_pushed_pending
@@ -1346,3 +1350,99 @@ def test_device_heads_stay_clear_of_their_tiles_at_1440(tmp_path: Path, browser:
     for head in heads:
         assert not head["spill"], head
         assert head["next"] is None or head["right"] <= head["next"], head
+
+
+ORCH_ON_PC = """
+orch_host: pc
+devices:
+  - name: pc
+    local: true
+    slot_max: 6
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot}
+  - name: mac
+    tailscale_name: mac.example.ts.net
+    slot_max: 8
+    harnesses: {claude: claude-bot}
+    workdir_root: /Users/{bot}/factory-work
+    ssh_alias: mac-{bot}
+    factory_root: /Users/{bot}/factory
+"""
+
+
+def _pool_db(tmp_path: Path) -> tuple[Path, Path, MachinesConfig]:
+    machines = tmp_path / "machines.yml"
+    machines.write_text(ORCH_ON_PC, encoding="utf-8")
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    db = tmp_path / "orch.db"
+    DevicePool(make_db(db), config)
+    return db, machines, config
+
+
+def _place(connection: sqlite3.Connection, job: str, device: str, harness: str = "claude") -> None:
+    add_job(connection, job, recipient=harness, state="running")
+    connection.execute(
+        "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",
+        (job, device, harness, f"{harness}-bot", NOW - 30),
+    )
+
+
+def _cloud_qa(tmp_path: Path) -> tuple[dict, Path, Path, MachinesConfig]:
+    db, machines, config = _pool_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for n in range(3):
+            _place(connection, f"pc-{n}", "pc")
+        for n in range(11):
+            add_job(connection, f"qa-{n:02}", action="qa", recipient="qa", state="running", ticket_id=str(100 + n))
+    return collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=machines), db, machines, config
+
+
+def test_cloud_qa_jobs_stay_off_the_orch_host_row(tmp_path: Path) -> None:
+    snapshot, *_ = _cloud_qa(tmp_path)
+    qa = [row for row in snapshot["running"] if row["recipient"] == "qa"]
+    assert len(qa) == 11 and all(row["device"] is None for row in qa), qa
+    held = {row["name"]: row["held"] for row in snapshot["slots"]["devices"]}
+    assert held == {"pc": 3, "mac": 0}
+    assert snapshot["slots"]["box"]["running"] == 3
+    devices, wakes = lane_devices(snapshot)
+    pc = next(device for device in devices if device["name"] == "pc")
+    assert pc["used"] == 3
+    assert [row["job"] for row in pc["jobs"]] == ["pc-0", "pc-1", "pc-2"]
+    assert wakes == []
+
+
+@needs_node
+def test_the_page_script_keeps_cloud_qa_jobs_off_the_orch_host_row(tmp_path: Path) -> None:
+    snapshot, *_ = _cloud_qa(tmp_path)
+    lanes = _run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
+    pc = lanes.split('data-device="pc"')[1].split('data-device="')[0]
+    assert '<span class="sub">3 / 6 slots</span>' in pc, pc
+    assert "(job qa-" not in lanes
+
+
+def test_device_held_matches_the_dispatcher_used_rule(tmp_path: Path) -> None:
+    db, machines, config = _pool_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for n in range(2):
+            _place(connection, f"pc-{n}", "pc")
+        _place(connection, "mac-0", "mac")
+        add_job(connection, "codex-free", recipient="codex", state="running")
+        connection.execute(
+            "CREATE TABLE qa_device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, placed_at REAL NOT NULL)"
+        )
+        add_job(connection, "qa-pinned", action="qa", recipient="qa", state="running")
+        add_job(connection, "qa-done", action="qa", recipient="qa", state="done")
+        connection.executemany(
+            "INSERT INTO qa_device_slots VALUES (?, 'mac', ?)", [("qa-pinned", NOW), ("qa-done", NOW)]
+        )
+        for n in range(4):
+            add_job(connection, f"qa-{n}", action="qa", recipient="qa", state="running", ticket_id=str(100 + n))
+    snapshot = collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=machines)
+    held = {row["name"]: row["held"] for row in snapshot["slots"]["devices"]}
+    connection = sqlite3.connect(db)
+    try:
+        used = device_pool.slots_in_use(connection, config)
+    finally:
+        connection.close()
+    assert held == {"pc": 3, "mac": 2}
+    assert held == {name: used.get(name, 0) for name in held}, used
