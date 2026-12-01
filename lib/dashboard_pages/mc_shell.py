@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from lib.dashboard_pages import machine
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -199,9 +200,15 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
     )
 
 
+MAINS = {"inbox": inbox_main, "machine": machine.main}
+
+
+def _not_built(page: McPage) -> str:
+    return f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
+
+
 def mc_page(snapshot: dict, page: McPage) -> str:
     pulse = pulse_model(snapshot)
-    main = (inbox_main(snapshot) if page.key == "inbox"
-            else f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>')
+    main = MAINS[page.key](snapshot) if page.key in MAINS else _not_built(page)
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
                     tail=_mc_tabs(pulse, page))
