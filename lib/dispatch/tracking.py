@@ -60,7 +60,7 @@ class TrackingMixin:
                 continue
             if ticket is None:
                 continue
-            if ticket.merged or ticket.closed:
+            if ticket.merged or ticket.closed or ticket.linear_closed:
                 with self._connect() as connection:
                     close_fed(
                         connection, ref.repo, ref.ticket_id,

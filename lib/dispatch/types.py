@@ -469,6 +469,8 @@ class TrackedTicket:
     linear_reopen_state_id: str | None = None
     linear_ready_for_review: bool = False
     linear_state_phase: str | None = None
+    # The Linear issue's state type is completed or canceled.
+    linear_closed: bool = False
     ready_starts_review: bool = False
     # Issue #59: the PR had no orch:state/ label and was a candidate only
     # because it carries a parseable ready. Only a trusted builder ready
