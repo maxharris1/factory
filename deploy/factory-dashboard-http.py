@@ -1918,11 +1918,15 @@ def is_section_title(lines: list[str | None], index: int) -> bool:
                 or (underline is not None and SETEXT_UNDERLINE.fullmatch(underline)))
 
 
-def is_questions_heading(heading: re.Match, in_context: bool) -> bool:
+def is_restatement_title(line: str) -> bool:
+    return line.strip("#*:=- \t").lower() == "restatement"
+
+
+def is_questions_heading(heading: re.Match, in_restatement: bool) -> bool:
     line = heading.group(0)
     if line.startswith(("#", "**")) or not heading.group("rest"):
         return True
-    return not in_context and bool(heading.group("mark") or ASKS.search(line))
+    return not in_restatement and bool(heading.group("mark") or ASKS.search(line))
 
 
 def parse_questions(body: str) -> list[AskedQuestion] | None:
@@ -1932,14 +1936,14 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     lines = collapse_fences(rest)
     headings: list[tuple[int, re.Match]] = []
     cut = None
-    in_context = False
+    in_restatement = False
     for i, line in enumerate(lines):
         heading = None if line is None else QUESTIONS_HEADING.fullmatch(line.strip())
-        if heading and is_questions_heading(heading, in_context):
+        if heading and is_questions_heading(heading, in_restatement):
             headings.append((i, heading))
-            in_context = False
+            in_restatement = False
         elif is_section_title(lines, i):
-            in_context = True
+            in_restatement = is_restatement_title(line)
             if not headings and cut is None:
                 cut = i
     if not headings:

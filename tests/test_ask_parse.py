@@ -200,6 +200,9 @@ def test_parse_questions_reads_a_question_inline_on_its_questions_heading(body: 
      [asked("Which head?"), asked("Which cache size?")]),
     ("## Context\nWhy is the cache 60 seconds?\n\n## Questions\n- Which cache size?\n",
      [asked("Which cache size?")]),
+    ("## Context\nThe export needs a decision.\n\nQuestions: Which export format?\n- CSV\n- JSON\n\n"
+     "## Questions\n- [product] Which cache size?\n - Small\n - Large",
+     [asked("Which export format?", ["CSV", "JSON"]), asked("Which cache size?", ["Small", "Large"], tag="product")]),
 ])
 def test_parse_questions_keeps_a_question_asked_before_the_first_questions_heading(
         body: str, expected: list) -> None:

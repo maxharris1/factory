@@ -1617,6 +1617,10 @@ def test_a_written_question_handoff_leaves_its_restatement_out(
         {"text": "Questions about the rollout: which environment goes first?",
          "options": ["Staging", "Production"], "default": None, "tag": None}])
       for gap in ["", "\n"]],
+    ("## Context\nThe export needs a decision.\n\nQuestions: Which export format?\n- CSV\n- JSON\n\n"
+     "## Questions\n- [product] Which cache size?\n - Small\n - Large",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": "product"}]),
     ("## Questions\nThe ticket asks: Which export format should the report use?\n"
      "- [product] Should the export include headers?\n- Should the export include totals?",
      [{"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"},
