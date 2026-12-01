@@ -75,6 +75,7 @@ jobs:
           changed=$(git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA")
           if grep -qxF \
             -e .github/workflows/ci.yml \
+            -e lib/device_memory.py \
             -e lib/device_monitor.py \
             -e lib/job_run.py \
             -e lib/process_tree.py \
@@ -83,6 +84,7 @@ jobs:
             -e tests/child_reaper.py \
             -e tests/conftest.py \
             -e tests/procs.py \
+            -e tests/test_device_memory.py \
             -e tests/test_job_run.py \
             -e tests/test_process_discovery.py \
             -e tests/test_procs.py \
@@ -141,6 +143,7 @@ jobs:
       - run: pytest tests/test_job_run.py -k macos -p no:xdist -s -rs -v
       - run: pytest tests/test_qa_evidence_recycle.py -p no:xdist -rs
       - run: pytest tests/test_procs.py -p no:xdist -rs
+      - run: pytest tests/test_device_memory.py tests/test_remote_start.py -m device_memory -p no:xdist -s -rs -v
 
   macos-pickup:
     needs: changes
