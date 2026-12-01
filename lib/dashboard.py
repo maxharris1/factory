@@ -335,6 +335,7 @@ ATTENTION_REASONS = (
     attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH, maint_weekly.MAINT_WEEKLY_FAILED,
 )
 DRIVER_INBOX_LIMIT = 200
+REPO_LIMIT = 39 + 1 + 100
 PULL_STATES = ("queued", "claimed", "acked", "done")
 _WAKE_COLUMNS = {"pull_state", "payload", "claimed_by", "claimed_at", "finished_at", "result", "created_at"}
 
@@ -1336,7 +1337,7 @@ def _ci_labels(text: object) -> list[str]:
 def _ci_pool_reads(connection: sqlite3.Connection, now: float) -> list[dict]:
     return [
         {
-            "repo": _clean(row["repo"], 100),
+            "repo": _clean(row["repo"], REPO_LIMIT),
             "read_at": epoch.read(row["read_at"]),
             "age_seconds": _age(now, row["read_at"]),
             "ok": bool(row["ok"]),
@@ -1361,7 +1362,7 @@ def _ci_pool(connection: sqlite3.Connection, now: float, tables: set[str]) -> di
         "reads": reads,
         "runners": [
             {
-                "repo": _clean(row["repo"], 100),
+                "repo": _clean(row["repo"], REPO_LIMIT),
                 "name": _clean(row["name"], 64),
                 "os": _clean(row["os"], 32),
                 "status": _enum(row["status"], CI_RUNNER_STATUSES),
@@ -1517,7 +1518,7 @@ def _qa(
             run_id = str(row["run_id"])
             reported = state == "reported" and row["finished_at"] is not None
             runs.append({
-                "repo": _clean(row["repo"], 100),
+                "repo": _clean(row["repo"], REPO_LIMIT),
                 "ticket_id": _clean(row["ticket_id"], 64),
                 "runner": _enum(row["runner"], QA_RUNNERS),
                 "arm": _enum(row["arm"], QA_ARMS),
@@ -1535,7 +1536,7 @@ def _qa(
     ).fetchall()) if lanes else {}
     runners = [{"runner": name, "open": int(open_lanes.get(name, 0))} for name in QA_RUNNERS]
     queued = [
-        {"repo": _clean(repo, 100), "count": int(count)}
+        {"repo": _clean(repo, REPO_LIMIT), "count": int(count)}
         for repo, count in connection.execute(
             "SELECT repo, COUNT(*) FROM jobs WHERE action = 'qa' AND state = 'queued' GROUP BY repo ORDER BY repo"
         )
@@ -1706,11 +1707,10 @@ def _ticket_ref(
     sources: dict[tuple[str, str], tuple[str | None, str | None]],
     repo: object,
     ticket_id: object,
-    repo_limit: int = 100,
 ) -> dict:
     """Issue #115: a row's shown repo and ticket id, with its source issue and PR
     found by the stored identifiers before `_clean` can cut them short."""
-    ref = {"repo": _clean(repo, repo_limit), "ticket_id": _clean(ticket_id, 64)}
+    ref = {"repo": _clean(repo, REPO_LIMIT), "ticket_id": _clean(ticket_id, 64)}
     found = sources.get((str(repo).casefold(), str(ticket_id)))
     if found is not None:
         ref["source"] = found[0] if found[0] is not None and SOURCE.fullmatch(found[0]) else None
@@ -2548,7 +2548,7 @@ def _read_db(
             **feeder_counts(connection),
             "items": [
                 {
-                    "repo": _clean(item["repo"], 120),
+                    "repo": _clean(item["repo"], REPO_LIMIT),
                     "issue": _clean(item["issue"], 64),
                     "title": _clean(item["title"], 120),
                     "state": _enum(item["state"], FEEDER_STATES),
@@ -2588,7 +2588,7 @@ def _read_db(
             """
         ):
             flag = {
-                **_ticket_ref(sources, row["repo"], row["ticket_id"], 120),
+                **_ticket_ref(sources, row["repo"], row["ticket_id"]),
                 "reason": _enum(row["reason"], ATTENTION_REASONS),
                 "detail": _clean(row["detail"]) if row["detail"] is not None else "",
             }

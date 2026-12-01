@@ -388,5 +388,22 @@
    "reason": "idle-blocked-ready",
    "detail": ""
   }
- ]
+ ],
+ "attention": {
+  "count": 1,
+  "items": [
+   {
+    "kind": "needs-attention",
+    "repo": "maxharris1/cleffy",
+    "ticket_id": "51",
+    "source": "#51",
+    "pr": "51",
+    "detail": "idle-blocked-ready"
+   }
+  ],
+  "driver": {
+   "count": 1,
+   "more": 0
+  }
+ }
 }

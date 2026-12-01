@@ -155,7 +155,7 @@ def _blocking(snapshot: dict, reason: str) -> backlog.Who:
 )
 def test_the_first_matching_resolver_wins(pack: dict, reason: str, kind: str) -> None:
     pack["running"].append(dict(pack["running"][0], ticket_id="60", source="#50", recipient="claude"))
-    pack["driver_inbox"].append(dict(pack["driver_inbox"][0], ticket_id="60", source="#50"))
+    pack["attention"]["items"].append(dict(pack["attention"]["items"][0], ticket_id="60", source="#50"))
     assert _blocking(pack, reason).kind == kind
 
 
@@ -167,17 +167,43 @@ def test_the_first_matching_resolver_wins(pack: dict, reason: str, kind: str) ->
 def test_each_resolver_yields_to_the_one_above(pack: dict, drop: tuple[str, ...], kind: str) -> None:
     ticket = {"repo": C, "ticket_id": "77", "source": "#77", "pr": "77", "title": None, "tracker": "github"}
     pack["tickets"] = [] if "factory" in drop else [dict(ticket, state="review" if "you" in drop else "waiting-max")]
-    pack["driver_inbox"] = [] if "driver" in drop else [dict(ticket, reason="ci-stale", detail="")]
+    pack["attention"]["items"] = [] if "driver" in drop else [dict(ticket, kind="needs-attention", detail="ci-stale")]
     pack["running"] = [] if "bot" in drop else [dict(ticket, job="j", action="fix", recipient="claude")]
     assert _blocking(pack, "waiting on #77").kind == kind
 
 
-def test_a_ticket_row_is_matched_by_its_source_issue(pack: dict) -> None:
-    ticket = {"repo": C, "ticket_id": "88", "source": "#77", "pr": "88", "title": None, "tracker": "github",
-              "state": "waiting-max"}
-    pack["tickets"] = [ticket]
-    assert _blocking(pack, "waiting on #77").kind == "you"
-    assert _blocking(pack, "waiting on #88").kind == "nobody"
+@pytest.mark.parametrize("blocker", ["#77", "#88"])
+def test_a_ticket_row_is_matched_by_its_source_issue_and_its_pr(pack: dict, blocker: str) -> None:
+    ticket = {"repo": C, "ticket_id": "88", "source": "#77", "pr": "88", "title": None, "tracker": "github"}
+    pack["tickets"] = [dict(ticket, state="building")]
+    pack["running"] = [dict(ticket, job="j", action="fix", recipient="codex")]
+    assert tuple(_blocking(pack, f"waiting on {blocker}")) == ("bot", "codex working on it", None, None, "codex")
+    pack["running"] = []
+    pack["tickets"] = [dict(ticket, state="waiting-max")]
+    assert _blocking(pack, f"waiting on {blocker}").kind == "you"
+
+
+def test_a_ticket_named_twice_by_one_item_starts_once() -> None:
+    item = {"repo": C, "issue": "2", "state": "waiting-blocked",
+            "blocked_by": _blocked_by(f"waiting on #1, {C.upper()}#1", C)}
+    (gate,) = backlog.gates({"feeder": {"items": [item]}})
+    assert _issues(gate.starts) == ["2"]
+
+
+@pytest.mark.parametrize("first", ["20", "30"])
+def test_an_unreadable_blocker_is_unknown_whichever_item_comes_first(pack: dict, first: str) -> None:
+    reasons = {"20": "waiting on a blocker cycle: #20 -> #10 -> #20", "30": "waiting on #10 (status unreadable)"}
+    order = [first, *(issue for issue in reasons if issue != first)]
+    items = [{"repo": C, "issue": issue, "state": "waiting-blocked", "blocked_by": _blocked_by(reasons[issue], C)}
+             for issue in order]
+    (gate,) = backlog.gates({**pack, "feeder": {"items": items}})
+    assert gate.who.kind == "unknown"
+
+
+def test_the_driver_owns_every_flag_past_the_inbox_cap(pack: dict) -> None:
+    pack["driver_inbox"] = []
+    pack["attention"]["items"].append({"kind": "needs-attention", "repo": C, "ticket_id": "77", "detail": "ci-stale"})
+    assert _blocking(pack, "waiting on #77").kind == "driver"
 
 
 def test_a_snapshot_without_feeder_items_has_no_gates(pack: dict) -> None:

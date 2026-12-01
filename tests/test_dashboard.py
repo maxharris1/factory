@@ -23,6 +23,7 @@ from lib.dashboard import (
     render_html,
     write_snapshot,
 )
+from lib.dashboard_pages import backlog
 from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatcher import Dispatcher
@@ -856,6 +857,13 @@ def test_blocked_by_is_empty_for_any_other_reason(reason: object) -> None:
     assert dashboard._blocked_by(reason, "o/r") == []
 
 
+def test_the_config_doc_names_every_blocked_by_key() -> None:
+    doc = (Path(__file__).parents[1] / "docs" / "architecture" / "config.md").read_text()
+    (entry,) = dashboard._blocked_by("waiting on #2 (not found)", "o/r")
+    assert entry == {"kind": "ticket", "ref": "o/r#2", "path": None, "note": "not found"}
+    assert f"`{{{', '.join(entry)}}}`" in doc
+
+
 def test_feeder_waiting_states_are_feeder_states() -> None:
     assert set(dashboard.FEEDER_WAITING) <= set(feeder.STATES)
 
@@ -887,6 +895,35 @@ def test_waiting_feeder_items_carry_blocked_by(tmp_path: Path) -> None:
     assert items["205"]["reason"] == "waiting on #9"
     assert "blocked_by" not in items["205"]
     assert items["206"]["blocked_by"] == _tickets("maxharris1/cleffy#8", notes={"maxharris1/cleffy#8": "held by [redacted-token]"})
+
+
+def _gates(db: Path, log: Path) -> dict[str, backlog.Gate]:
+    return {gate.key: gate for gate in backlog.gates(collect_snapshot(db, log, now=NOW))}
+
+
+def test_a_full_length_repo_joins_its_gates_to_their_tickets(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    repo = "a" * 39 + "/" + "b" * 100
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, repo, "52", state="waiting-max")
+        for issue, reason in (("2", "waiting on #1"), ("3", "waiting on #2"), ("105", "waiting on #52")):
+            add_feeder_item(connection, repo, issue, "t", state="waiting-blocked", reason=reason)
+    gates = _gates(db, log)
+    first = gates[backlog.ticket_key(repo, "1")]
+    assert ([item["issue"] for item in first.starts], [item["issue"] for item in first.then]) == (["2"], ["3"])
+    assert gates[backlog.ticket_key(repo, "52")].who.kind == "you"
+
+
+def test_the_driver_owns_a_flag_past_the_driver_inbox_cap(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    flags = range(1000, 1001 + dashboard.DRIVER_INBOX_LIMIT)
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "INSERT INTO needs_attention (repo, ticket_id, reason, detail, raised_at) VALUES (?, ?, 'ci-stale', '', ?)",
+            [("o/r", str(n), NOW - 10_000 + n) for n in flags],
+        )
+        add_feeder_item(connection, "o/r", "124", "t", state="waiting-blocked", reason=f"waiting on #{flags[-1]}")
+    assert _gates(db, log)[f"o/r#{flags[-1]}"].who.kind == "driver"
 
 
 def test_ticket_rows_have_a_null_title_without_a_feeder_table(tmp_path: Path) -> None:

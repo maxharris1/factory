@@ -12,6 +12,7 @@ from lib.dashboard_pages.cockpit import inbox_tickets
 
 _LINEAR = re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*")
 _WAITING = ("waiting-blocked", "waiting-capacity")
+_UNREADABLE = ("status unreadable", "not found")
 
 
 class Who(NamedTuple):
@@ -45,13 +46,14 @@ def ticket_key(repo: str, ticket_id: str) -> str:
     return f"{repo.casefold()}#{ticket_id}"
 
 
-def _row_key(row: dict) -> str:
+def _row_keys(row: dict) -> set[str]:
     source = row.get("source")
-    return ticket_key(row["repo"], source.removeprefix("#") if source else row["ticket_id"])
+    ids = (row["ticket_id"], row.get("pr"), source.removeprefix("#") if source else None)
+    return {ticket_key(row["repo"], ticket_id) for ticket_id in ids if ticket_id}
 
 
-def _item_key(item: dict) -> str:
-    return ticket_key(item["repo"], item["issue"])
+def _item_keys(item: dict) -> set[str]:
+    return {ticket_key(item["repo"], ticket_id) for ticket_id in (item["issue"], item.get("pr")) if ticket_id}
 
 
 def _blocker_key(entry: dict) -> str:
@@ -64,12 +66,13 @@ def _blocker_key(entry: dict) -> str:
 
 def _context(snapshot: dict, items: list[dict]) -> _Context:
     tickets = snapshot.get("tickets") or []
+    flags = [row for row in (snapshot.get("attention") or {}).get("items") or [] if row["kind"] == "needs-attention"]
     return _Context(
-        you=frozenset(_row_key(row) for row in inbox_tickets(snapshot)),
-        driver=frozenset(_row_key(row) for row in snapshot.get("driver_inbox") or []),
-        running={_row_key(row): row.get("recipient") for row in snapshot.get("running") or []},
-        tickets={_row_key(row): row.get("state") for row in tickets},
-        waiting=frozenset(_item_key(item) for item in items if item.get("state") in _WAITING),
+        you=frozenset(key for row in inbox_tickets(snapshot) for key in _row_keys(row)),
+        driver=frozenset(key for row in flags for key in _row_keys(row)),
+        running={key: row.get("recipient") for row in snapshot.get("running") or [] for key in _row_keys(row)},
+        tickets={key: row.get("state") for row in tickets for key in _row_keys(row)},
+        waiting=frozenset(key for item in items if item.get("state") in _WAITING for key in _item_keys(item)),
         repos=frozenset(
             str(row.get("repo") or "").casefold()
             for row in [*(snapshot.get("projects") or []), *items, *tickets]
@@ -81,7 +84,7 @@ _UNKNOWN = Who("unknown", "unknown", None, None, None)
 
 
 def _unknown(ctx: _Context, key: str, blocker: dict | None) -> Who | None:
-    return _UNKNOWN if blocker is None or blocker.get("note") in ("status unreadable", "not found") else None
+    return _UNKNOWN if blocker is None or blocker.get("note") in _UNREADABLE else None
 
 
 def _holder(ctx: _Context, key: str, blocker: dict | None) -> Who | None:
@@ -124,15 +127,23 @@ def gates(snapshot: dict) -> list[Gate]:
     items = (snapshot.get("feeder") or {}).get("items") or []
     blocked = [item for item in items if item.get("state") == "waiting-blocked"]
     ctx = _context(snapshot, items)
-    rows: dict[tuple | None, tuple[str, dict | None, list[dict]]] = {}
+    rows: dict[tuple | None, tuple[str, list[dict | None], list[dict]]] = {}
     for item in blocked:
+        named: set[tuple | None] = set()
         for entry in item["blocked_by"] or [None]:
             key = _blocker_key(entry) if entry else ""
             identity = (entry["kind"], key, entry["path"]) if entry else None
-            rows.setdefault(identity, (key, entry, []))[2].append(item)
+            _, entries, starts = rows.setdefault(identity, (key, [], []))
+            entries.append(entry)
+            if identity not in named:
+                named.add(identity)
+                starts.append(item)
+
+    def blocker(entries: list[dict | None]) -> dict | None:
+        return next((entry for entry in entries if entry and entry["note"] in _UNREADABLE), entries[0])
 
     def then(starts: list[dict]) -> list[dict]:
-        released = {_item_key(item) for item in starts}
+        released = {key for item in starts for key in _item_keys(item)}
         return [
             item for item in blocked
             if item not in starts and any(_blocker_key(entry) in released for entry in item["blocked_by"])
@@ -141,6 +152,7 @@ def gates(snapshot: dict) -> list[Gate]:
     out = [
         Gate(key, entry, next(filter(None, (resolve(ctx, key, entry) for resolve in _WHO)), _UNKNOWN),
              starts, then(starts))
-        for key, entry, starts in rows.values()
+        for key, entries, starts in rows.values()
+        for entry in [blocker(entries)]
     ]
     return sorted(out, key=lambda gate: (-len(gate.starts), gate.key))
