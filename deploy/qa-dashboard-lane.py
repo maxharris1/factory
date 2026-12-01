@@ -10,9 +10,56 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from lib import dashboard_cli  # noqa: E402
+from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
+REPO = "maxharris1/factory"
 JOBS = (("1", "build", "claude"), ("2", "review", "codex"), ("3", "plan", "claude"))
+TICKETS = (
+    ("4", "fixing", 1, None, ("intake", "questions", "building", "review", "fixing")),
+    ("5", "merged", 1, None, ("intake", "questions", "building", "review", "ship", "merged")),
+    ("6", "stuck", 0, "the build never went green", ("intake", "questions", "building", "stuck")),
+)
+IN_FLIGHT = (("building", "build", "claude", "9000000003"),
+             ("review", "review", "codex", "9000000004"),
+             ("fixing", "fix", "claude", None))
+
+
+def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
+    return {state: now - 50 - 100 * (len(states) - 1 - index) for index, state in enumerate(states)}
+
+
+def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float) -> None:
+    StateSchema(state_path=queue.path, connect=queue.connect).initialize()
+    with queue.connect() as connection:
+        for ticket, state, review_round, stuck_reason, states in TICKETS:
+            at = walked(states, now)
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+                (REPO, ticket, at["intake"]),
+            )
+            connection.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round, "
+                "stuck_reason) VALUES (?, ?, 0, ?, ?, ?, ?)",
+                (REPO, ticket, int(stuck_reason is not None), state, review_round, stuck_reason),
+            )
+            connection.executemany(
+                "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                "VALUES (?, ?, ?, ?, ?, 'poller')",
+                [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
+            )
+    at = walked(TICKETS[0][4], now)
+    for state, action, recipient, handoff in IN_FLIGHT:
+        clock[0] = at[state] + 5
+        queue.enqueue(JobRequest(
+            repo=REPO, ticket_id="4", action=action, recipient=recipient,
+            source_comment_id=f"qa-4-{action}", timeout_seconds=600,
+        ), dedupe_key=f"qa-lane-4-{action}")
+        job = queue.claim(recipient)
+        if handoff is not None:
+            clock[0] = at[state] + 80
+            queue.finish(job.id, owner=recipient, handoff_comment_id=handoff)
+    clock[0] = now
 
 
 def main() -> int:
@@ -21,10 +68,13 @@ def main() -> int:
     shutil.rmtree(run, ignore_errors=True)
     db, site, evals = run / "orch.db", run / "site", run / "evals"
     evals.mkdir(parents=True)
-    queue = SQLiteJobQueue(db, clock=time.time)
+    now = time.time()
+    clock = [now]
+    queue = SQLiteJobQueue(db, clock=lambda: clock[0])
+    seed_tickets(queue, clock, now)
     for ticket, action, recipient in JOBS:
         request = JobRequest(
-            repo="maxharris1/factory", ticket_id=ticket, action=action,
+            repo=REPO, ticket_id=ticket, action=action,
             recipient=recipient, source_comment_id=f"qa-{ticket}", timeout_seconds=600,
         )
         queue.enqueue(request, dedupe_key=f"qa-lane-{ticket}")

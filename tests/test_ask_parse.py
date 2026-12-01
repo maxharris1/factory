@@ -9,8 +9,11 @@ from lib.dispatch.helpers import _comment_link
 from lib.dispatch.questions import _offers
 from lib.dispatch.types import Comment
 from lib.dispatch.verdict.repeat import STOP_OPTIONS, Stop, StopExchange, _quote, stop_question
+from lib.evidence.findings import blocking_ids
 from lib.handoff import parse_comment
+from lib.markdown_items import list_item_leads
 from lib.orchestrate import ClassifiedQuestion, questions_comment
+from tests.test_evidence_findings import R2, ROUND_1, ROUND_2
 
 SERVER_PATH = Path(__file__).resolve().parents[1] / "deploy" / "factory-dashboard-http.py"
 spec = importlib.util.spec_from_file_location("factory_dashboard_http_ask", SERVER_PATH)
@@ -239,6 +242,9 @@ BUTTON_LABEL = ("Which button label should we use?\n- Need help?\n- Contact supp
     "Restatement\n-----------\nThe ticket asks: Which export format should the report use?\n\n"
     + EXPORT_HEADERS,
     "Restatement\n===\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
+    "Restatement\n -----------\nThe ticket asks: Which export format should the report use?\n\n"
+    + EXPORT_HEADERS,
+    "Restatement\n   ===\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
     "See https://example.com/docs?view=all for the background.\n\n" + EXPORT_HEADERS,
 ])
 def test_parse_questions_leaves_context_before_the_questions_heading_out(body: str) -> None:
@@ -407,3 +413,41 @@ def test_a_question_without_a_stop_opening_stays_a_question(body: str) -> None:
 def test_stop_parse_reads_each_stop_opening(stop: Stop, disputed: frozenset) -> None:
     body = stop_question(stop, disputed, 12, EXCHANGES[:1])
     assert server.parse_ask(body)["kind"] == "stop"
+
+
+VERDICT_HEADER = "<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round=1/2 verdict=REVISE -->\n"
+VERDICT_BODIES = [
+    ROUND_1,
+    ROUND_2,
+    "+ [blocking] f-2. A list item\n",
+    "- [blocking] f-2. A list item\n\n    ```\n    - [blocking] f-9. In a repro\n    ```\n",
+    "- [blocking] f-2. A list item\n\n      - [blocking] f-9. Indented code\n",
+    "    - [blocking] f-9. Indented code\n",
+    "- [blocking] f-1. Wrapped\nlazily onto the next line.\n- [blocking] f-2. Next.\n",
+    "1. Findings\n   - [blocking] f-3. Nested\n     and wrapped.\n   - [closed] f-4. Gone.\n2) [blocking] f-5. Paren.\n",
+    "- - [blocking] f-6. Nested on one line.\n",
+    "> - [blocking] f-9. Quoted\n- [blocking] f-7. Kept\n",
+    "* [blocking] f-8. Star\n\n  ~~~\n  * [blocking] f-9. Tilde fence\n  ~~~\n\n  Second paragraph [blocking] f-9.\n",
+    "Prose [blocking] f-9. not an item\n\n-  [blocking] f-10. Two spaces\n",
+    "- \n  [blocking] f-11. Opens on the next line.\n",
+    "- [blocking] f-12. A setext heading\n  ---\n- [blocking] f-13. Kept\n",
+    "Para\n2. [blocking] f-9. cannot interrupt\n\n10. [blocking] f-14. Starts a list\n",
+]
+
+
+def dispatcher_findings(body: str) -> list[dict]:
+    found = [match for lead in list_item_leads(body) if (match := server.BLOCKING_FINDING.fullmatch(lead))]
+    assert {match.group(1) for match in found} == {i for i in blocking_ids(body) if i.startswith("f-")}
+    return [{"id": match.group(1), "text": match.group(2).strip()} for match in found]
+
+
+@pytest.mark.parametrize("body", VERDICT_BODIES)
+def test_verdict_findings_match_the_dispatchers_list_items(body: str) -> None:
+    expected = dispatcher_findings(body)
+    assert server.parse_ask(VERDICT_HEADER + body) == {"kind": "verdict", "verdict": "REVISE", "findings": expected}
+
+
+def test_a_wrapped_finding_keeps_its_rule() -> None:
+    findings = server.parse_ask(R2.body)["findings"]
+    assert findings == [{"id": "f-4", "text": "`lib/queue.py:176`. A retry skips the hold. "
+                                             "Rule: a restored job waits for reconciliation."}]

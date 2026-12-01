@@ -10,7 +10,16 @@ from pathlib import Path
 
 import pytest
 
-from lib.eval_report import CHART_TRANSITIONS, EvalError, build_report, render
+from lib.eval_report import (
+    CHART_TRANSITIONS,
+    NO_RATIO,
+    EvalError,
+    build_report,
+    percentile,
+    render,
+    shipped,
+)
+from lib.schema import AUT0_REPO
 from lib.factory_md import load_factory_md
 from lib.handoff import STATES, parse_comment
 from lib.orch_yml import load_orch_yml
@@ -939,3 +948,23 @@ def test_eval_report_imports_and_does_not_touch_network(
     monkeypatch.setattr(socket, "socket", boom)
     monkeypatch.setattr(socket, "create_connection", boom)
     assert render(build_report(WEEK).report) == EXPECTED
+
+
+@pytest.mark.parametrize(
+    ("repo", "to_state", "expected"),
+    [
+        ("maxharris1/factory", "merged", True),
+        ("maxharris1/factory", "done", True),
+        (AUT0_REPO, "handed-off", True),
+        ("maxharris1/factory", "handed-off", False),
+        ("maxharris1/factory", "waiting-max", False),
+    ],
+)
+def test_shipped_is_the_ship_rule(repo: str, to_state: str, expected: bool) -> None:
+    assert shipped(repo, to_state) is expected
+
+
+def test_percentile_interpolates_and_is_no_ratio_when_empty() -> None:
+    assert percentile([], 0.5) is NO_RATIO
+    assert percentile([10.0, 20.0], 0.5) == 15.0
+    assert percentile([20.0, 10.0], 0.9) == 19.0

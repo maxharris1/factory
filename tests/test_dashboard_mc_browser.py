@@ -41,6 +41,20 @@ Object.fromEntries([...document.querySelectorAll('canvas.px')].map(c => {
 """
 
 
+INBOX_ROWS = (("101", "waiting-max", "question", 600), ("102", "stuck", "stuck", 9000),
+              ("103", "awaiting-ok", "awaiting-ok", 120))
+
+
+def _with_inbox(snapshot: dict) -> dict:
+    template = snapshot["tickets"][0]
+    snapshot["tickets"] = snapshot["tickets"] + [
+        dict(template, repo="acme/app", ticket_id=ticket_id, state=state, title=f"ticket {ticket_id}",
+             state_age_seconds=age, wait={"why": why, "comment_id": None, "detail": None})
+        for ticket_id, state, why, age in INBOX_ROWS
+    ]
+    return snapshot
+
+
 class _Site:
     def __init__(self, root: Path, snapshot: dict) -> None:
         self.root = root
@@ -68,7 +82,7 @@ class _Site:
 
 @contextlib.contextmanager
 def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False):
-    site = _Site(tmp_path / "site", _snapshot(tmp_path))
+    site = _Site(tmp_path / "site", _with_inbox(_snapshot(tmp_path)))
     chrome = _Chrome(tmp_path / "profile")
     try:
         chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=900,
@@ -228,6 +242,45 @@ def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name
     assert set(before) == STRIPS[name]
     assert after == before
     assert moved["band"]["frame"] != before["band"]["frame"]
+
+
+ROW_UNDER = "!!document.querySelector('section.in-group[aria-label=\"{heading}\"] li[data-key=\"acme/app#{ticket}\"]')"
+ROW_SHOWN = "document.querySelector('li[data-key=\"acme/app#{ticket}\"]')"
+
+
+def _regrouped(chrome: _Chrome, site: _Site) -> None:
+    assert chrome.run(ROW_UNDER.format(heading="A question for you", ticket="101"))
+    assert chrome.run("!!" + ROW_SHOWN.format(ticket="103"))
+    rows = {row["ticket_id"]: row for row in site.snapshot["tickets"]}
+    rows["101"]["wait"] = {"why": "plan-size", "comment_id": None, "detail": None}
+    rows["103"]["wait"] = None
+    site.next_snapshot()
+    chrome.wait_for(ROW_UNDER.format(heading="A plan to approve", ticket="101") + " && !"
+                    + ROW_SHOWN.format(ticket="103"), "the inbox list regrouped by a poll")
+
+
+def test_redrawing_the_inbox_list_does_not_restart_a_strip(tmp_path: Path) -> None:
+    with _chrome(tmp_path, clock=True) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _regrouped(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert set(before) == {"caret", "band"}
+    assert after == before
+
+
+def test_redrawing_the_inbox_list_keeps_still_frames_under_reduced_motion(tmp_path: Path) -> None:
+    with _chrome(tmp_path, reduced=True) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        first = chrome.run(FRAMES)
+        _regrouped(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert all(strip["lit"] for strip in first.values()), first
+    assert after == first
 
 
 PAINT = r"""

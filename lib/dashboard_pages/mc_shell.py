@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dashboard_pages.common import _e, duration
+from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
 from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
@@ -101,7 +101,7 @@ def pulse_model(snapshot: dict) -> Pulse:
         shipped=sum(card["ago"] is not None and 0 <= card["ago"] <= SHIPPED_WINDOW_SECONDS
                     for card in tickets["shelf"]["tiles"]),
         slowest=_slowest(snapshot, columns),
-        you=len(inbox_tickets(snapshot)),
+        you=len(waiting_rows(snapshot)),
         driver=driver_waiting(snapshot),
         down=sum(row["state"] == "down" for row in rows) if health.get("known") else None,
     )
@@ -202,6 +202,7 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
 
 def mc_page(snapshot: dict, page: McPage, line: str = "") -> str:
     pulse = pulse_model(snapshot)
-    main = f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
+    main = (inbox_main(snapshot) if page.key == "inbox"
+            else f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>')
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse, line), main,
                     tail=_mc_tabs(pulse, page))
