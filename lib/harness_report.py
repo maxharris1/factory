@@ -56,6 +56,8 @@ class Row:
     tokens_cached: Measure
     tokens_out: Measure
     cost_usd: Measure
+    cost_estimated: bool
+    cost_unknown_jobs: int
     members: frozenset[Ticket] = field(default=frozenset(), compare=False, repr=False)
 
 
@@ -82,6 +84,7 @@ class _Telemetry:
     elapsed_minutes: float | None
     tokens: tuple[int, int, int] | None
     cost_usd: float | None
+    cost_estimated: bool
 
 
 def rows(db: Path, *, since: float | None = None, repo: str | None = None) -> list[Row]:
@@ -209,6 +212,7 @@ def rows(db: Path, *, since: float | None = None, repo: str | None = None) -> li
             counted = [v.verdict for t in tickets for v in verdicts.get(t, ())]
         everyone = len(role_tickets[role])
         runs = [telemetry[job.id] for job in members if job.id in telemetry]
+        costs = [run.cost_usd for run in runs if run.cost_usd is not None]
         measured = [run.tokens for run in runs if run.tokens is not None]
         report.append(
             Row(
@@ -227,7 +231,9 @@ def rows(db: Path, *, since: float | None = None, repo: str | None = None) -> li
                 tokens_in=_mean([tokens[0] for tokens in measured]),
                 tokens_cached=_mean([tokens[1] for tokens in measured]),
                 tokens_out=_mean([tokens[2] for tokens in measured]),
-                cost_usd=_mean([run.cost_usd for run in runs if run.cost_usd is not None]),
+                cost_usd=_mean(costs),
+                cost_estimated=any(run.cost_estimated for run in runs),
+                cost_unknown_jobs=len(members) - len(costs),
                 members=frozenset(tickets),
             )
         )
@@ -274,15 +280,17 @@ def _telemetry(
 ) -> _Telemetry:
     tokens_in, tokens_cached, tokens_out = (count or 0 for count in tokens)
     known = any((tokens_in, tokens_cached, tokens_out)) if unknown is None else unknown == 0
+    minutes = None if elapsed_seconds is None else elapsed_seconds / 60
     if not known:
-        tokens_in = tokens_cached = tokens_out = 0
+        return _Telemetry(minutes, None, None, False)
+    reported = pricing.reported_cost(cost_usd)
+    if reported is not None:
+        return _Telemetry(minutes, (tokens_in, tokens_cached, tokens_out), reported, False)
+    estimate = pricing.estimate_cost_usd(
+        harness, tokens_in=tokens_in, tokens_cached=tokens_cached, tokens_out=tokens_out
+    )
     return _Telemetry(
-        None if elapsed_seconds is None else elapsed_seconds / 60,
-        (tokens_in, tokens_cached, tokens_out) if known else None,
-        pricing.effective_cost_usd(
-            harness, cost_usd, tokens_in=tokens_in, tokens_cached=tokens_cached,
-            tokens_out=tokens_out,
-        ),
+        minutes, (tokens_in, tokens_cached, tokens_out), estimate, estimate is not None
     )
 
 
