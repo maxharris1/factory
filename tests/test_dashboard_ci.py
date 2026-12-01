@@ -17,7 +17,7 @@ from lib.dashboard_pages import lanes as lanes_page
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests import test_dashboard_activity as activity
-from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_lanes import CHROME, Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_layout import BAR, _no_script, _section, needs_node, run_harness
 
@@ -632,3 +632,87 @@ def test_the_script_draws_the_ci_attention_counts_as_the_server_does(tmp_path: P
     script = page_script(snapshot.get("statechart"))
     out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+
+
+STALE_CAUSE = "CI stale after a main workflow change; a new update is needed"
+
+
+def behind_base_workflow_fixture(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, "16", state="updating")
+    connection.execute(
+        "INSERT INTO ci_waits (repo, ticket_id, comment_id, head, reason, checks, since) "
+        "VALUES (?, '16', 'c-approve', ?, 'ci-behind-base-workflow', '[]', ?)",
+        (REPO, HEAD_D, NOW - 90),
+    )
+
+
+def test_an_update_behind_a_main_workflow_change_names_its_wait_on_the_ci_card(tmp_path: Path) -> None:
+    snapshot = snapshot_with(tmp_path, behind_base_workflow_fixture)
+
+    (ticket,) = [t for t in snapshot["tickets"] if t["repo"] == REPO and t["ticket_id"] == "16"]
+    assert ticket["ci_wait"] == {"reason": "ci-behind-base-workflow", "checks": [], "waiting_seconds": 90,
+                                 "head_short": HEAD_D[:7], "cause": STALE_CAUSE}
+    card = snapshot["ci_lane"]["cards"][f"{REPO}#16"]
+    assert (card["status"], card["head_short"], card["progress_text"]) == ("queued", HEAD_D[:7], STALE_CAUSE)
+    assert (card["wait"]["step"], card["wait"]["cause"]) == ("update", STALE_CAUSE)
+    lane = ci_lane_html(snapshot)
+    text = " ".join(_text(lane.split(f'data-ci="{REPO}#16"')[1].split('<div class="tile ci ')[0]).split())
+    assert STALE_CAUSE in text and "then update" in text and HEAD_D[:7] in text
+    assert "0/0 passed" not in text and "checks pending" not in text
+
+
+@needs_node
+def test_the_script_draws_a_ci_wait_cause_as_the_server_does(tmp_path: Path) -> None:
+    from lib.dashboard_page import page_script
+    snapshot = snapshot_with(tmp_path, behind_base_workflow_fixture)
+    assert STALE_CAUSE in _lane(snapshot)
+    script = page_script(snapshot.get("statechart"))
+    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+
+
+def behind_with_progress_fixture(connection: sqlite3.Connection) -> None:
+    behind_base_workflow_fixture(connection)
+    add_job(connection, "j-upd-16", action="update", repo=REPO, ticket_id="16", created_at=NOW - 30)
+    add_ci(connection, "16", HEAD_D, "pytest", "completed", "success", pr="116", run_id="9600", job_id="9601",
+           created_at=NOW - 300, started_at=NOW - 290, completed_at=NOW - 200, runner_kind="github-hosted")
+    add_ci(connection, "16", HEAD_D, "lint", "in_progress", pr="116", run_id="9600", job_id="9602",
+           created_at=NOW - 300, started_at=NOW - 280, runner_kind="github-hosted")
+
+
+def test_a_stale_ci_card_names_the_cause_alongside_its_progress(tmp_path: Path) -> None:
+    snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
+
+    card = snapshot["ci_lane"]["cards"][f"{REPO}#16"]
+    assert card["progress"]["total"] == 2
+    assert card["progress_text"] == f"{STALE_CAUSE} · 1/2 passed, 1 running, 0 failed"
+    lane = _lane(snapshot)
+    text = " ".join(_text(lane.split(f'data-ci="{REPO}#16"')[1].split('<div class="tile ci ')[0]).split())
+    assert STALE_CAUSE in text and "1/2 passed, 1 running, 0 failed" in text and "then update" in text
+
+
+def test_a_queued_update_names_its_stale_ci_in_the_queue_lane(tmp_path: Path) -> None:
+    snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
+
+    (row,) = [r for r in snapshot["queued"] if r["job"] == "j-upd-16"]
+    assert row["ci_cause"] == STALE_CAUSE
+    assert all("ci_cause" not in r for r in snapshot["queued"] if r["job"] != "j-upd-16")
+    html = _no_script(render_pages(snapshot)["index.html"])
+    queue = html[html.index('id="queue"'):]
+    assert STALE_CAUSE in queue
+    assert queue.index(STALE_CAUSE) > queue.index(f"{REPO.split('/')[1]}#16")
+
+
+@needs_node
+def test_the_script_draws_a_stale_ci_queue_row_and_card_as_the_server_does(tmp_path: Path) -> None:
+    from lib.dashboard_page import page_script
+    snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
+    script = page_script(snapshot.get("statechart"))
+    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    drawn = out["steps"][0]["snap"]["lanes"]
+    server = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
+    assert _ci_lane(drawn) == _ci_lane(server)
+    assert STALE_CAUSE in _ci_lane(drawn)
+    queue = drawn[drawn.index('id="queue"'):]
+    assert STALE_CAUSE in queue
+    assert queue[:queue.index("</ul>")] == server[server.index('id="queue"'):][:queue.index("</ul>")]

@@ -4,7 +4,7 @@
      slots: [{runner, os, state: lead|cont|idle|offline|busy, card, job}],
      groups: [{name: hosted|queued|failed, cards: [key]}],
      cards: {key: {repo, ticket_id, source, tracker, pr, head_short, status: running|queued|failed,
-                   age_seconds, wait: {step, round, waiting_seconds, checks} | None,
+                   age_seconds, wait: {step, round, waiting_seconds, checks, cause} | None,
                    progress: {passed, failed, running, queued, skipped, total}, progress_text}}}
 
 One slot per self-hosted runner: the pool's runners (factory-linux first, then by name), then any
@@ -16,6 +16,7 @@ failed in the last day with nothing running now.
 
 from __future__ import annotations
 
+from lib.dispatch.constants import CI_BEHIND_BASE_WORKFLOW
 from lib.dispatch.types import CHECK_FAILED
 
 SEGMENTS = ("passed", "failed", "running", "queued", "skipped")
@@ -26,7 +27,9 @@ STEP_AFTER_CI = {
     "ci-infra-wait": "review",
     "ci-base-red": "review",
     "local-gate-waiting": "review",
+    CI_BEHIND_BASE_WORKFLOW: "update",
 }
+CI_WAIT_CAUSE = {CI_BEHIND_BASE_WORKFLOW: "CI stale after a main workflow change; a new update is needed"}
 LOCAL_POOL = "factory-linux"
 _REF = ("repo", "ticket_id", "source", "tracker", "pr", "head_short")
 
@@ -71,12 +74,16 @@ def _wait(ticket: dict | None) -> dict | None:
         "round": ci.get("round") if step == "review" else None,
         "waiting_seconds": ci["waiting_seconds"],
         "checks": ci["checks"],
+        "cause": ci.get("cause"),
     }
 
 
 def _card(row: dict, status: str, age: object, wait: dict | None, p: dict) -> dict:
+    text = progress_text(p)
+    if wait and wait["cause"]:
+        text = f"{wait['cause']} · {text}" if p["total"] else wait["cause"]
     return {**{name: row.get(name) for name in _REF}, "status": status, "age_seconds": age, "wait": wait,
-            "progress": p, "progress_text": progress_text(p)}
+            "progress": p, "progress_text": text}
 
 
 def _runners(pool: dict, holding: dict[str, tuple[str, dict]]) -> list[dict]:
@@ -131,7 +138,8 @@ def ci_lane(snapshot: dict) -> dict:
     queued = [key for key in cards if key not in led and key not in hosted]
     waits = [t for t in tickets.values() if t.get("ci_wait") and card_key(t) not in cards]
     for ticket in waits:
-        cards[card_key(ticket)] = _card(ticket, "queued", None, _wait(ticket), progress([]))
+        row = {**ticket, "head_short": ticket["ci_wait"].get("head_short")}
+        cards[card_key(ticket)] = _card(row, "queued", None, _wait(ticket), progress([]))
         queued.append(card_key(ticket))
     failed = []
     for row in ci["failures"]:

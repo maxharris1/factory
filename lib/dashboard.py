@@ -238,7 +238,7 @@ from lib.dispatch.constants import (
     OK_OUTCOMES,
     OK_WITHOUT_APPROVE,
 )
-from lib.ci_lane import ci_lane
+from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
@@ -1183,17 +1183,20 @@ def _ci_waits(connection: sqlite3.Connection, now: float) -> dict[tuple[str, str
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ci_waits)")}
     next_round = "next_round" if "next_round" in columns else "NULL"
     for row in connection.execute(
-        f"SELECT repo, ticket_id, reason, checks, since, {next_round} AS next_round FROM ci_waits"
+        f"SELECT repo, ticket_id, head, reason, checks, since, {next_round} AS next_round FROM ci_waits"
     ):
         try:
             names = json.loads(row["checks"])
         except ValueError:
             names = []
+        reason, head = _enum(row["reason"], CI_WAIT_REASONS), str(row["head"])
         found[(str(row["repo"]).casefold(), str(row["ticket_id"]))] = {
-            "reason": _enum(row["reason"], CI_WAIT_REASONS),
+            "reason": reason,
             "checks": [_clean(name, 80) for name in names] if isinstance(names, list) else [],
             "waiting_seconds": _age(now, row["since"]),
+            "head_short": head[:7] if _CI_HEAD.fullmatch(head) else None,
             **({"round": int(row["next_round"])} if row["next_round"] is not None else {}),
+            **({"cause": CI_WAIT_CAUSE[reason]} if reason in CI_WAIT_CAUSE else {}),
         }
     return found
 
@@ -2283,10 +2286,10 @@ def _read_db(
     paused: list[dict] = []
     ticket_info: dict[tuple[str, str], TicketInfo] = {}
     waiting_on: dict[tuple[str, str], str] = {}
+    ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
     if "tracked_tickets" in tables and "ticket_state" in tables:
         approvers = _hold_approvers(connection)
         wait_facts = max_actions.wait_facts(connection)
-        ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
         no_ci_bases = _no_ci_bases(connection, tables) if "no_ci_bases" in tables else {}
         state_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
         stuck_at = ", ".join([
@@ -2436,6 +2439,8 @@ def _read_db(
         item["flow"] = flows[key]
         if key in retries:
             item["retries"] = retries[key]
+        if ci_cause := ci_waits.get(key, {}).get("cause"):
+            item["ci_cause"] = ci_cause
     spent = ticket_totals(connection)
     ticket_records = {
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart)
