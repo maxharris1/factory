@@ -17,6 +17,17 @@
 #   db-copies      unlabelled orch.db copies beside orch.db and the rolling
 #                  backup: the newest 5 per directory and anything under 48 h
 #                  stay, and nothing goes while the rolling backup is stale.
+#   qa-scratch     QA lane scratch in /tmp untouched 72 h, 24 h while its
+#                  root is over 20 GiB; .lock files, launches/ and entries
+#                  whose lock is held stay.
+#   npm            ~/.npm/_cacache while over 1 GiB; _npx/* untouched 7 d.
+#   playwright     ~/.cache/ms-playwright builds untouched 7 d, except each
+#                  browser's newest.
+#   deno           ~/.cache/deno deps, gen and npm while together over 1 GiB.
+#   docker         dangling images and build cache older than 168 h; never
+#                  volumes or containers.
+#   runner-work    GitHub runners' _work/* but _tool and _actions untouched
+#                  24 h; a runner with a Runner.Worker under it stays.
 #
 # A pass holds wsl-prune.lock beside orch.db; one that finds it held prints
 # so and ends with exit 75, which the service counts as success. Exit 1 when a

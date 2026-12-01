@@ -12,11 +12,28 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   (lib/state_backup.py `prune_unlabelled`). The newest 5 per directory and
   anything under 48 h stay, and nothing goes while the rolling backup is
   missing or older than 24 h.
+- qa-scratch: QA lane scratch in /tmp (factory-qa-claude checkouts, lanes and
+  sessions; factory-qa-repos; factory-qa-cursor lanes; factory-qa-lane; the
+  local Docker work root) untouched 72 h, 24 h while its root is over
+  20 GiB. `.lock` files and `launches/` stay; an entry whose `<name>.lock`
+  or `<stem>.lock` is held stays.
+- npm: `~/.npm/_cacache` while over 1 GiB; `_npx/*` untouched 7 d.
+- playwright: `~/.cache/ms-playwright/<browser>-<rev>` untouched 7 d, except
+  each browser's newest rev.
+- deno: `~/.cache/deno` `deps`, `gen` and `npm` while together over 1 GiB.
+- docker: dangling images and build cache older than 168 h
+  (`docker image prune`, `docker builder prune`); never volumes or
+  containers. No docker on PATH keeps the class quiet.
+- runner-work: `_work/*` but `_tool` and `_actions` of each GitHub runner
+  (`~/factory-ci-runners/*`, `~/actions-runner*`, `ORCH_RUNNER_HOMES`)
+  untouched 24 h. A runner with a `Runner.Worker` under it stays whole; a
+  worker that cannot be placed keeps every runner.
 
-Later classes delete through `_remove`, which refuses a symlinked root, a
+The host classes delete through `_remove`, which refuses a symlinked root, a
 root another user owns, an entry that escapes the root, is a symlink or
 reaches another filesystem, and an entry a process of this user holds open
-(`job_cleanup.jobs_held_open`); a failed hold scan keeps everything.
+(`job_cleanup.jobs_held_open` on the entry's parent); a failed hold scan
+keeps everything.
 
 The run holds `wsl-prune.lock` beside orch.db; when another prune holds it,
 the run ends at once with exit 75. It prints `/` used before and after and
@@ -30,13 +47,18 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import functools
+import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 import traceback
 from collections import Counter
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +68,21 @@ from lib.remote import CaptureTransport, SshTransport
 
 ALREADY_RUNNING = 75
 LOCK = "wsl-prune.lock"
+TMP = Path("/tmp")
+GIB = 2**30
+DAY = 86400
+QA_GLOBS = {
+    "factory-qa-claude": ("checkouts/*/*", "lanes/*", "sessions/*"),
+    "factory-qa-repos": ("*",),
+    "factory-qa-cursor": ("lanes/*",),
+    "factory-qa-lane": ("*",),
+}
+PLAYWRIGHT_BUILD = re.compile(r"(.+)-(\d+)")
+DOCKER_PRUNES = {"images": "image", "build-cache": "builder"}
+DOCKER_DF_TYPES = {"images": "Images", "build-cache": "Build Cache"}
+DOCKER_UNITS = {"B": 1, "kB": 10**3, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12,
+                "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40}
+RUNNER_WORKER = "Runner.Worker"
 
 
 @dataclass(frozen=True)
@@ -74,6 +111,14 @@ class ClassResult:
     @property
     def bytes_freed(self) -> int:
         return sum(self.removed.values())
+
+
+@dataclass(frozen=True)
+class Candidate:
+    root: Path
+    relative: str
+    keep: str | None
+    locks: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,9 +167,204 @@ def _db_copies(ctx: Context) -> ClassResult:
                           {str(path): reason for path, reason in kept.items()}, ctx.dry_run, [])
 
 
+def _young(entry: Path, now: float, seconds: float) -> str | None:
+    newest = entry.lstat().st_mtime
+    for here, directories, files in os.walk(entry):
+        for name in (*directories, *files):
+            newest = max(newest, os.lstat(os.path.join(here, name)).st_mtime)
+    return "young" if now - newest < seconds else None
+
+
+def _locked(stack: ExitStack, lock: Path) -> bool:
+    try:
+        descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    stack.callback(os.close, descriptor)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _settle(ctx: Context, candidates: list[Candidate]) -> ClassResult:
+    held_in = functools.cache(job_cleanup.jobs_held_open)
+    removed: dict[str, int] = {}
+    kept: dict[str, str] = {}
+    for candidate in candidates:
+        entry = candidate.root / candidate.relative
+        if candidate.keep:
+            kept[str(entry)] = candidate.keep
+            continue
+        with ExitStack() as stack:
+            if not all(_locked(stack, lock) for lock in dict.fromkeys(candidate.locks)):
+                kept[str(entry)] = "lock-held"
+                continue
+            try:
+                outcome = _remove(candidate.root, candidate.relative, dry_run=ctx.dry_run,
+                                  held=held_in(entry.parent))
+            except OSError as exc:
+                outcome = f"error: {exc}"
+        if isinstance(outcome, int):
+            removed[str(entry)] = outcome
+        else:
+            kept[str(entry)] = outcome
+    return ClassResult.of(removed, kept, ctx.dry_run, [])
+
+
+def _qa_scratch(ctx: Context) -> ClassResult:
+    docker_root = Path(os.environ.get("ORCH_QA_DOCKER_WORK_ROOT") or TMP / "factory-qa-lanes")
+    roots = {TMP / name: globs for name, globs in QA_GLOBS.items()} | {docker_root: ("*",)}
+    candidates = []
+    for root, globs in roots.items():
+        if not os.path.lexists(root):
+            continue
+        refused = ("root-symlink" if root.is_symlink()
+                   else "not-owner" if root.lstat().st_uid != os.getuid() else None)
+        if refused:
+            candidates.append(Candidate(root, "", refused))
+            continue
+        cap = DAY if job_cleanup.disk_bytes([root]) > 20 * GIB else 3 * DAY
+        candidates += [
+            Candidate(root, str(entry.relative_to(root)), _young(entry, ctx.now, cap),
+                      (entry.with_name(f"{entry.name}.lock"),
+                       entry.with_name(f"{entry.stem}.lock")))
+            for pattern in globs for entry in sorted(root.glob(pattern))
+            if not entry.name.endswith(".lock")]
+    return _settle(ctx, candidates)
+
+
+def _npm(ctx: Context) -> ClassResult:
+    root = Path.home() / ".npm"
+    cacache = root / "_cacache"
+    candidates = [Candidate(root, "_cacache", None if job_cleanup.disk_bytes([cacache]) > GIB
+                            else "under-cap")] if cacache.exists() else []
+    candidates += [Candidate(root, str(entry.relative_to(root)), _young(entry, ctx.now, 7 * DAY))
+                   for entry in sorted(root.glob("_npx/*"))]
+    return _settle(ctx, candidates)
+
+
+def _playwright(ctx: Context) -> ClassResult:
+    root = Path.home() / ".cache" / "ms-playwright"
+    builds = [(entry, found[1], int(found[2])) for entry in sorted(root.glob("*"))
+              if entry.is_dir() and (found := PLAYWRIGHT_BUILD.fullmatch(entry.name))]
+    newest: dict[str, int] = {}
+    for _, browser, rev in builds:
+        newest[browser] = max(rev, newest.get(browser, rev))
+    return _settle(ctx, [
+        Candidate(root, entry.name, "newest" if rev == newest[browser]
+                  else _young(entry, ctx.now, 7 * DAY))
+        for entry, browser, rev in builds])
+
+
+def _deno(ctx: Context) -> ClassResult:
+    root = Path.home() / ".cache" / "deno"
+    entries = [root / name for name in ("deps", "gen", "npm") if os.path.lexists(root / name)]
+    keep = None if job_cleanup.disk_bytes(entries) > GIB else "under-cap"
+    return _settle(ctx, [Candidate(root, entry.name, keep) for entry in entries])
+
+
+def _docker_run(*argv: str) -> str:
+    found = subprocess.run(["docker", *argv], capture_output=True, text=True, timeout=600,
+                           check=False)
+    if found.returncode:
+        first = (found.stderr.splitlines() or [f"exit {found.returncode}"])[0]
+        raise RuntimeError(f"docker {argv[0]} {argv[1]}: {first}")
+    return found.stdout
+
+
+def _docker_bytes(size: str) -> int:
+    number, unit = re.match(r"\s*([\d.]+)\s*([A-Za-z]+)", size).groups()
+    return round(float(number) * DOCKER_UNITS[unit])
+
+
+def _docker(ctx: Context) -> ClassResult:
+    try:
+        if ctx.dry_run:
+            rows = [json.loads(line) for line in
+                    _docker_run("system", "df", "--format", "{{json .}}").splitlines() if line]
+            reclaimable = {row["Type"]: row["Reclaimable"] for row in rows}
+            removed = {key: _docker_bytes(reclaimable.get(kind, "0B"))
+                       for key, kind in DOCKER_DF_TYPES.items()}
+        else:
+            removed = {}
+            for key, command in DOCKER_PRUNES.items():
+                out = _docker_run(command, "prune", "-f", "--filter", "until=168h")
+                total = re.search(r"Total(?: reclaimed space)?:\s*(\S+)", out)
+                removed[key] = _docker_bytes(total[1]) if total else 0
+    except FileNotFoundError:
+        return ClassResult({}, {"docker": "no-docker"}, ctx.dry_run)
+    return ClassResult(removed, {}, ctx.dry_run)
+
+
+def _runner_homes() -> list[Path]:
+    home = Path.home()
+    found = [path for path in (*sorted(home.glob("factory-ci-runners/*")),
+                               *sorted(home.glob("actions-runner*")))
+             if (path / "bin" / "Runner.Listener").exists() and (path / "_work").is_dir()]
+    found += [Path(path) for path in os.environ.get("ORCH_RUNNER_HOMES", "").split(os.pathsep)
+              if path and os.path.isdir(path)]
+    return list(dict.fromkeys(found))
+
+
+def _read(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
+def _runner_workers() -> list[list[str]]:
+    workers = []
+    for process in job_cleanup.PROC.iterdir():
+        if not process.name.isdigit():
+            continue
+        argv = [arg.decode(errors="replace") for arg in _read(process / "cmdline").split(b"\0")
+                if arg]
+        if (_read(process / "comm").strip() != RUNNER_WORKER.encode()
+                and not any(os.path.basename(arg).startswith(RUNNER_WORKER) for arg in argv)):
+            continue
+        places = [argv[0]] if argv and os.path.isabs(argv[0]) else []
+        for link in ("exe", "cwd"):
+            try:
+                places.append(os.readlink(process / link))
+            except OSError:
+                pass
+        workers.append([os.path.realpath(place) for place in places])
+    return workers
+
+
+def _runner_work(ctx: Context) -> ClassResult:
+    workers = _runner_workers()
+    candidates = []
+    for home in _runner_homes():
+        work = home / "_work"
+        if home.lstat().st_uid != os.getuid():
+            candidates.append(Candidate(home, "", "not-owner"))
+            continue
+        inside = os.path.realpath(home) + os.sep
+        if any(not places or any(place.startswith(inside) for place in places)
+               for places in workers):
+            candidates.append(Candidate(work, "", "worker-running"))
+            continue
+        candidates += [Candidate(work, entry.name, _young(entry, ctx.now, DAY))
+                       for entry in sorted(work.glob("*"))
+                       if entry.name not in ("_tool", "_actions")]
+    return _settle(ctx, candidates)
+
+
 CLASSES: tuple[PruneClass, ...] = (
     PruneClass("job-checkouts", _job_checkouts),
     PruneClass("db-copies", _db_copies),
+    PruneClass("qa-scratch", _qa_scratch),
+    PruneClass("npm", _npm),
+    PruneClass("playwright", _playwright),
+    PruneClass("deno", _deno),
+    PruneClass("docker", _docker),
+    PruneClass("runner-work", _runner_work),
 )
 
 
@@ -167,7 +407,7 @@ def _remove(root: Path, relative: str, *, dry_run: bool, held: set[str] | None) 
         return "other-filesystem"
     if held is None:
         return "held-scan-failed"
-    if Path(relative).parts[0] in held:
+    if Path(relative).name in held:
         return "held-open"
     size = job_cleanup.disk_bytes([entry])
     if dry_run:

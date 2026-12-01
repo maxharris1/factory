@@ -21,6 +21,7 @@ from tests.test_job_cleanup import (
     NOW,
     OLD,
     InProcessTransport,
+    add_process,
     database,
     fake_proc,
     job_folder,
@@ -34,13 +35,38 @@ SQLITE = b"SQLite format 3\x00"
 GIB = 2**30
 
 
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> LOG
+case "$1" in
+image) echo "Deleted Images:"; echo "Total reclaimed space: 1.5GB" ;;
+builder) printf 'ID\\tRECLAIMABLE\\tSIZE\\nab12\\ttrue\\t2MB\\nTotal:\\t2.5MiB\\n' ;;
+system)
+    echo '{"Reclaimable":"700MB (40%)","Size":"1.7GB","Type":"Images"}'
+    echo '{"Reclaimable":"0B","Size":"0B","Type":"Containers"}'
+    echo '{"Reclaimable":"3kB","Size":"3kB","Type":"Local Volumes"}'
+    echo '{"Reclaimable":"1.25GiB","Size":"1.25GiB","Type":"Build Cache"}' ;;
+esac
+"""
+
+
 @pytest.fixture(autouse=True)
-def sandbox(tmp_path: Path, monkeypatch) -> None:
+def sandbox(tmp_path: Path, tmp_path_factory, monkeypatch) -> Path:
     monkeypatch.delenv("ORCH_DB", raising=False)
+    monkeypatch.delenv("ORCH_QA_DOCKER_WORK_ROOT", raising=False)
+    monkeypatch.delenv("ORCH_RUNNER_HOMES", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wsl_prune, "TMP", tmp_path / "tmp")
     monkeypatch.setenv(state_backup.BACKUP_ENV, str(tmp_path / "backup" / "orch.db"))
     monkeypatch.setattr(job_cleanup, "PROC",
                         fake_proc(tmp_path / "fake", {"1": ("0", tmp_path / "fake")}))
     monkeypatch.setattr(wsl_prune.health, "load_machines", lambda _: machines(tmp_path, "pc"))
+    fakes = tmp_path_factory.mktemp("bin")
+    for name, script in (("docker", FAKE_DOCKER),
+                         ("systemctl", '#!/bin/sh\necho "$*" >> LOG\n')):
+        (fakes / name).write_text(script.replace("LOG", str(fakes / f"{name}.log")))
+        (fakes / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakes}{os.pathsep}{os.environ['PATH']}")
+    return fakes
 
 
 def statvfs(*used_gib: float, total_gib: float = 10):
@@ -85,17 +111,21 @@ def freed(out: str, name: str) -> int:
     return int(re.search(r"(?:would free|freed) (\d+) bytes", class_line(out, name)).group(1))
 
 
-def test_classes_are_job_checkouts_then_db_copies(tmp_path: Path, capsys) -> None:
+NAMES = ["job-checkouts", "db-copies", "qa-scratch", "npm", "playwright", "deno", "docker",
+         "runner-work"]
+
+
+def test_classes_run_in_order(tmp_path: Path, capsys) -> None:
     database(tmp_path, [])
-    assert [c.name for c in wsl_prune.CLASSES] == ["job-checkouts", "db-copies"]
+    assert [c.name for c in wsl_prune.CLASSES] == NAMES
     code, out = prune(tmp_path, capsys)
-    assert code == 0
-    assert [line.split()[1] for line in out.splitlines()[1:-1]] == ["job-checkouts", "db-copies"]
+    assert code == 0, out
+    assert [line.split()[1] for line in out.splitlines()[1:-1]] == NAMES
 
 
 def test_only_rejects_an_unknown_class(tmp_path: Path, capsys) -> None:
     database(tmp_path, [])
-    code, _ = prune(tmp_path, capsys, "--only", "docker")
+    code, _ = prune(tmp_path, capsys, "--only", "nope")
     assert code == 2
 
 
@@ -200,8 +230,8 @@ def test_report_prints_used_before_after_bytes_and_kept_reasons(tmp_path: Path, 
                         r"1 removed, 1 kept \(live 1\)", lines[1]), lines[1]
     assert re.fullmatch(r"wsl-prune: db-copies     freed \d+ bytes \(\d+\.\d\d GiB\): "
                         r"3 removed, \d+ kept \(.*newest 5.*\)", lines[2]), lines[2]
-    assert re.fullmatch(r"wsl-prune: / used after 2\.50 GiB; classes freed \d+\.\d\d GiB", lines[3])
-    assert len(lines) == 4
+    assert re.fullmatch(r"wsl-prune: / used after 2\.50 GiB; classes freed \d+\.\d\d GiB", lines[-1])
+    assert len(lines) == 2 + len(NAMES)
     assert re.fullmatch(r"wsl-prune: / used after 3\.00 GiB; classes would free \d+\.\d\d GiB",
                         dry.splitlines()[-1])
     for name in ("job-checkouts", "db-copies"):
@@ -548,3 +578,412 @@ def test_a_copy_whose_shm_will_not_unlink_still_counts_its_wal(tmp_path: Path, c
     assert freed(out, "db-copies") == size > 0
     line = class_line(out, "db-copies")
     assert "error 1" in line and "Permission denied" in line, line
+
+
+def entry(path: Path, hours: float, *, file: bool = False, size: int = 8192) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if file:
+        path.write_bytes(os.urandom(size))
+    else:
+        path.mkdir(exist_ok=True)
+        (path / "blob").write_bytes(os.urandom(size))
+    when = NOW - hours * HOUR
+    for here, directories, files in os.walk(path):
+        for name in (*directories, *files):
+            os.utime(os.path.join(here, name), (when, when))
+    os.utime(path, (when, when))
+    return path
+
+
+def removed_keys(out: str, name: str) -> set[str]:
+    return {line.split()[3] for line in out.splitlines()
+            if line.startswith(f"wsl-prune: {name} removed ")}
+
+
+def kept_lines(out: str, name: str) -> dict[str, str]:
+    return dict(line.split()[3:5] for line in out.splitlines()
+                if line.startswith(f"wsl-prune: {name} kept "))
+
+
+def measured_as(monkeypatch, size: int, *paths: Path) -> None:
+    real = job_cleanup.disk_bytes
+
+    def disk_bytes(found) -> int:
+        found = list(found)
+        return size if found == list(paths) else real(found)
+
+    monkeypatch.setattr(job_cleanup, "disk_bytes", disk_bytes)
+
+
+def holding(tmp_path: Path, monkeypatch, *, cwd: Path | None = None,
+            open_file: Path | None = None) -> None:
+    proc = fake_proc(tmp_path / "busy", {"1": ("0", tmp_path / "busy")})
+    process = add_process(proc, "2", "1", cwd or tmp_path)
+    if open_file:
+        (process / "fd" / "3").symlink_to(open_file)
+    monkeypatch.setattr(job_cleanup, "PROC", proc)
+
+
+def qa_tree(tmp_path: Path) -> tuple[list[Path], list[Path]]:
+    tmp = wsl_prune.TMP
+    claude = tmp / "factory-qa-claude"
+    old = [
+        entry(claude / "checkouts" / "o__n" / "main", 80),
+        entry(claude / "lanes" / "l1.json", 80, file=True),
+        entry(claude / "sessions" / "s1.json", 80, file=True),
+        entry(tmp / "factory-qa-repos" / "o__n.git", 80),
+        entry(tmp / "factory-qa-cursor" / "lanes" / "c1", 80),
+        entry(tmp / "factory-qa-lane" / "x", 80),
+        entry(tmp / "factory-qa-lanes" / "d1", 80),
+    ]
+    survivors = [
+        entry(claude / "checkouts" / "o__n" / "main.lock", 80, file=True, size=0),
+        entry(claude / "lanes" / "l1.lock", 80, file=True, size=0),
+        entry(tmp / "factory-qa-repos" / "o__n.lock", 80, file=True, size=0),
+        entry(claude / "launches" / "old", 80),
+        entry(tmp / "factory-qa-cursor" / "other", 80),
+        entry(claude / "checkouts" / "o__n" / "fresh", 10),
+    ]
+    return old, survivors
+
+
+def test_qa_scratch_removes_entries_untouched_72h_and_keeps_locks_launches_and_young(
+        tmp_path: Path, capsys) -> None:
+    database(tmp_path, [])
+    old, survivors = qa_tree(tmp_path)
+    size = job_cleanup.disk_bytes(old)
+
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert not any(path.exists() for path in old)
+    assert all(path.exists() for path in survivors)
+    assert removed_keys(out, "qa-scratch") == {str(path) for path in old}
+    assert kept_lines(out, "qa-scratch") == {str(survivors[-1]): "young"}
+    assert freed(out, "qa-scratch") == size > 0
+
+
+def test_qa_scratch_honours_the_docker_work_root_env(tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    monkeypatch.setenv("ORCH_QA_DOCKER_WORK_ROOT", str(tmp_path / "docker-work"))
+    moved = entry(tmp_path / "docker-work" / "d1", 80)
+    default = entry(wsl_prune.TMP / "factory-qa-lanes" / "d1", 80)
+
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch")
+
+    assert code == 0, out
+    assert not moved.exists() and default.exists()
+
+
+def test_qa_scratch_keeps_entries_whose_lock_is_held_or_a_process_works_in(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    tmp = wsl_prune.TMP
+    checkout = entry(tmp / "factory-qa-claude" / "checkouts" / "o__n" / "main", 80)
+    mirror = entry(tmp / "factory-qa-repos" / "o__n.git", 80)
+    busy = entry(tmp / "factory-qa-claude" / "sessions" / "busy", 80)
+    idle = entry(tmp / "factory-qa-claude" / "sessions" / "idle", 80)
+    holding(tmp_path, monkeypatch, cwd=busy)
+    locks = [checkout.with_name("main.lock"), mirror.with_name("o__n.lock")]
+    handles = [open(lock, "a") for lock in locks]
+    try:
+        for handle in handles:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+    finally:
+        for handle in handles:
+            handle.close()
+
+    assert code == 0, out
+    assert checkout.is_dir() and mirror.is_dir() and busy.is_dir() and not idle.exists()
+    assert kept_lines(out, "qa-scratch") == {str(checkout): "lock-held", str(mirror): "lock-held",
+                                             str(busy): "held-open"}
+
+
+@pytest.mark.parametrize("over", [True, False], ids=["over-20GiB", "under-20GiB"])
+def test_qa_scratch_cuts_to_24h_when_its_root_is_over_20_gib(tmp_path: Path, capsys, monkeypatch,
+                                                             over: bool) -> None:
+    database(tmp_path, [])
+    root = wsl_prune.TMP / "factory-qa-lane"
+    lane = entry(root / "x", 30)
+    measured_as(monkeypatch, (30 if over else 19) * GIB, root)
+
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert lane.exists() is not over
+
+
+def test_qa_scratch_reports_a_symlinked_or_foreign_root_once(tmp_path: Path, capsys,
+                                                             monkeypatch) -> None:
+    database(tmp_path, [])
+    target = entry(tmp_path / "elsewhere" / "x", 80).parent
+    wsl_prune.TMP.mkdir()
+    (wsl_prune.TMP / "factory-qa-lane").symlink_to(target)
+    foreign = entry(wsl_prune.TMP / "factory-qa-repos" / "o__n.git", 80)
+    uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert (target / "x").is_dir() and foreign.is_dir()
+    assert kept_lines(out, "qa-scratch") == {
+        str(wsl_prune.TMP / "factory-qa-lane"): "root-symlink",
+        str(foreign.parent): "not-owner"}
+
+
+def test_npm_drops_cacache_over_1_gib_and_npx_untouched_7_days(tmp_path: Path, capsys,
+                                                               monkeypatch) -> None:
+    database(tmp_path, [])
+    npm = tmp_path / "home" / ".npm"
+    cacache = entry(npm / "_cacache", 1)
+    old = entry(npm / "_npx" / "a", 8 * 24)
+    young = entry(npm / "_npx" / "b", 6 * 24)
+    old_size = job_cleanup.disk_bytes([old])
+
+    code, out = prune(tmp_path, capsys, "--only", "npm", "-v")
+    assert code == 0, out
+    assert cacache.is_dir() and not old.exists() and young.is_dir()
+    assert kept_lines(out, "npm") == {str(cacache): "under-cap", str(young): "young"}
+    assert freed(out, "npm") == old_size
+
+    measured_as(monkeypatch, 2 * GIB, cacache)
+    code, out = prune(tmp_path, capsys, "--only", "npm", "-v")
+    assert code == 0, out
+    assert not cacache.exists() and young.is_dir()
+    assert freed(out, "npm") == 2 * GIB
+
+
+def test_playwright_keeps_the_newest_build_per_browser_and_young_ones(tmp_path: Path,
+                                                                     capsys) -> None:
+    database(tmp_path, [])
+    root = tmp_path / "home" / ".cache" / "ms-playwright"
+    stale = entry(root / "chromium-1000", 30 * 24)
+    young = entry(root / "chromium-1050", 2 * 24)
+    newest = entry(root / "chromium-1100", 30 * 24)
+    only = entry(root / "firefox-900", 30 * 24)
+    unversioned = entry(root / "ffmpeg", 30 * 24)
+    size = job_cleanup.disk_bytes([stale])
+
+    code, out = prune(tmp_path, capsys, "--only", "playwright", "-v")
+
+    assert code == 0, out
+    assert not stale.exists()
+    assert all(path.is_dir() for path in (young, newest, only, unversioned))
+    assert kept_lines(out, "playwright") == {str(young): "young", str(newest): "newest",
+                                             str(only): "newest"}
+    assert freed(out, "playwright") == size
+
+
+@pytest.mark.parametrize("over", [True, False], ids=["over-1GiB", "under-1GiB"])
+def test_deno_drops_deps_gen_and_npm_together_over_1_gib(tmp_path: Path, capsys, monkeypatch,
+                                                         over: bool) -> None:
+    database(tmp_path, [])
+    root = tmp_path / "home" / ".cache" / "deno"
+    caches = [entry(root / name, 1) for name in ("deps", "gen", "npm")]
+    other = entry(root / "location_data", 30 * 24)
+    size = job_cleanup.disk_bytes(caches)
+    if over:
+        measured_as(monkeypatch, 2 * GIB, *caches)
+
+    code, out = prune(tmp_path, capsys, "--only", "deno", "-v")
+
+    assert code == 0, out
+    assert other.is_dir()
+    assert [path.exists() for path in caches] == [not over] * 3
+    assert freed(out, "deno") == (size if over else 0)
+    assert kept_lines(out, "deno") == ({} if over else
+                                       {str(path): "under-cap" for path in caches})
+
+
+@pytest.mark.parametrize("name", ["npm", "playwright", "deno"])
+def test_a_cache_a_process_holds_open_stays(tmp_path: Path, capsys, monkeypatch,
+                                            name: str) -> None:
+    database(tmp_path, [])
+    home = tmp_path / "home"
+    held = {"npm": home / ".npm" / "_npx" / "a",
+            "playwright": home / ".cache" / "ms-playwright" / "chromium-1000",
+            "deno": home / ".cache" / "deno" / "deps"}[name]
+    entry(held, 30 * 24)
+    entry(home / ".cache" / "ms-playwright" / "chromium-1100", 30 * 24)
+    measured_as(monkeypatch, 2 * GIB, held)
+    holding(tmp_path, monkeypatch, open_file=held / "blob")
+
+    code, out = prune(tmp_path, capsys, "--only", name, "-v")
+
+    assert code == 0, out
+    assert held.is_dir()
+    assert kept_lines(out, name)[str(held)] == "held-open"
+
+
+def docker_log(fakes: Path) -> list[str]:
+    log = fakes / "docker.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_docker_prunes_only_dangling_images_and_build_cache_older_than_a_week(
+        tmp_path: Path, capsys, sandbox: Path) -> None:
+    database(tmp_path, [])
+
+    code, out = prune(tmp_path, capsys, "--only", "docker", "-v")
+
+    assert code == 0, out
+    assert docker_log(sandbox) == ["image prune -f --filter until=168h",
+                                   "builder prune -f --filter until=168h"]
+    assert not any(word in call.split() for call in docker_log(sandbox)
+                   for word in ("volume", "container", "system", "-a", "--all"))
+    assert "wsl-prune: docker removed images 1500000000 bytes" in out
+    assert f"wsl-prune: docker removed build-cache {int(2.5 * 2**20)} bytes" in out
+    assert freed(out, "docker") == 1_500_000_000 + int(2.5 * 2**20)
+
+
+def test_docker_dry_run_reads_system_df_only(tmp_path: Path, capsys, sandbox: Path) -> None:
+    database(tmp_path, [])
+
+    code, out = prune(tmp_path, capsys, "--dry-run", "--only", "docker", "-v")
+
+    assert code == 0, out
+    assert docker_log(sandbox) == ["system df --format {{json .}}"]
+    assert "wsl-prune: docker would remove images 700000000 bytes" in out
+    assert freed(out, "docker") == 700_000_000 + int(1.25 * 2**30)
+
+
+def test_docker_missing_is_kept_not_failed(tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+
+    code, out = prune(tmp_path, capsys, "--only", "docker", "-v")
+
+    assert code == 0, out
+    assert kept_lines(out, "docker") == {"docker": "no-docker"}
+
+
+def test_a_failing_docker_fails_the_class_with_its_first_stderr_line(tmp_path: Path, capsys,
+                                                                    sandbox: Path) -> None:
+    database(tmp_path, [])
+    (sandbox / "docker").write_text("#!/bin/sh\necho 'Cannot connect to the daemon' >&2\n"
+                                    "echo 'second line' >&2\nexit 1\n")
+
+    code, out = prune(tmp_path, capsys, "--only", "docker")
+
+    assert code == 1, out
+    line = class_line(out, "docker")
+    assert "failed: " in line and "Cannot connect to the daemon" in line
+    assert "second line" not in out
+
+
+def runner_home(home: Path) -> Path:
+    (home / "bin").mkdir(parents=True)
+    (home / "bin" / "Runner.Listener").write_text("")
+    (home / ".runner").write_text("{}")
+    for name in ("_tool", "_actions", "repo"):
+        entry(home / "_work" / name, 48)
+    entry(home / "_work" / "fresh", 2)
+    return home
+
+
+def runner_worker(proc: Path, pid: str, *, comm: str, argv: list[str],
+                  exe: Path | None = None) -> None:
+    process = proc / pid
+    process.mkdir()
+    (process / "comm").write_text(f"{comm}\n")
+    (process / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
+    if exe:
+        (process / "exe").symlink_to(exe)
+
+
+def runners(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Path]:
+    homes = tmp_path / "home"
+    busy = runner_home(homes / "factory-ci-runners" / "a")
+    idle = runner_home(homes / "actions-runner")
+    listed = runner_home(tmp_path / "elsewhere" / "runner")
+    entry(homes / "actions-runner-unconfigured" / "_work" / "repo", 48)
+    monkeypatch.setenv("ORCH_RUNNER_HOMES", f"{listed}{os.pathsep}{tmp_path / 'missing'}")
+    return busy, idle, listed
+
+
+def test_runner_work_clears_idle_runners_and_keeps_tool_actions_and_young(
+        tmp_path: Path, capsys, monkeypatch, sandbox: Path) -> None:
+    database(tmp_path, [])
+    homes = runners(tmp_path, monkeypatch)
+    size = job_cleanup.disk_bytes([home / "_work" / "repo" for home in homes])
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    for home in homes:
+        assert not (home / "_work" / "repo").exists()
+        assert all((home / "_work" / name).is_dir() for name in ("_tool", "_actions", "fresh"))
+        assert (home / ".runner").is_file()
+    assert (tmp_path / "home" / "actions-runner-unconfigured" / "_work" / "repo").is_dir()
+    assert kept_lines(out, "runner-work") == {str(home / "_work" / "fresh"): "young"
+                                              for home in homes}
+    assert freed(out, "runner-work") == size
+    assert not (sandbox / "systemctl.log").exists()
+
+
+def test_runner_work_keeps_a_home_with_a_worker_running(tmp_path: Path, capsys, monkeypatch,
+                                                         sandbox: Path) -> None:
+    database(tmp_path, [])
+    busy, idle, listed = runners(tmp_path, monkeypatch)
+    runner_worker(job_cleanup.PROC, "7", comm="Runner.Worker", argv=["Runner.Worker"],
+                  exe=busy / "bin" / "Runner.Worker")
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert (busy / "_work" / "repo").is_dir()
+    assert not (idle / "_work" / "repo").exists() and not (listed / "_work" / "repo").exists()
+    assert kept_lines(out, "runner-work")[str(busy / "_work")] == "worker-running"
+    assert not (sandbox / "systemctl.log").exists()
+
+
+def test_an_unplaceable_worker_keeps_every_runner(tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    homes = runners(tmp_path, monkeypatch)
+    runner_worker(job_cleanup.PROC, "7", comm="dotnet",
+                  argv=["dotnet", "/opt/runner/bin/Runner.Worker.dll", "spawnclient"])
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert all((home / "_work" / "repo").is_dir() for home in homes)
+    assert kept_lines(out, "runner-work") == {str(home / "_work"): "worker-running"
+                                              for home in homes}
+
+
+def test_runner_work_reports_a_foreign_home_not_owner(tmp_path: Path, capsys,
+                                                      monkeypatch) -> None:
+    database(tmp_path, [])
+    homes = runners(tmp_path, monkeypatch)
+    uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert all((home / "_work" / "repo").is_dir() for home in homes)
+    assert kept_lines(out, "runner-work") == {str(home): "not-owner" for home in homes}
+
+
+def test_dry_run_deletes_nothing_in_the_host_classes(tmp_path: Path, capsys,
+                                                     monkeypatch) -> None:
+    database(tmp_path, [])
+    qa_tree(tmp_path)
+    home = tmp_path / "home"
+    entry(home / ".npm" / "_npx" / "a", 30 * 24)
+    entry(home / ".cache" / "ms-playwright" / "chromium-1000", 30 * 24)
+    entry(home / ".cache" / "ms-playwright" / "chromium-1100", 30 * 24)
+    deno = entry(home / ".cache" / "deno" / "deps", 30 * 24)
+    measured_as(monkeypatch, 2 * GIB, deno)
+    runners(tmp_path, monkeypatch)
+    (tmp_path / "wsl-prune.lock").touch()
+    before = snapshot(tmp_path)
+    names = NAMES[2:]
+
+    code, out = prune(tmp_path, capsys, "--dry-run", *(f"--only={name}" for name in names))
+
+    assert code == 0, out
+    assert snapshot(tmp_path) == before
+    assert all(freed(out, name) > 0 for name in names)
