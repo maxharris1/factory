@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import http.server
+import html
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -83,14 +85,15 @@ class _Site:
 
 
 @contextlib.contextmanager
-def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False, pack: bool = False):
+def _chrome(tmp_path: Path, *, width: int = 1440, height: int = 900, reduced: bool = False, clock: bool = False,
+            pack: bool = False):
     snapshot = _snapshot(tmp_path)
     if pack:
         snapshot |= json.loads(PACK.read_text())
     site = _Site(tmp_path / "site", _with_inbox(snapshot))
     chrome = _Chrome(tmp_path / "profile")
     try:
-        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=900,
+        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
                     deviceScaleFactor=1, mobile=width < 600)
         if reduced:
             chrome.send("Emulation.setEmulatedMedia", chrome.session,
@@ -112,10 +115,40 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
     chrome.run("document.fonts.ready.then(() => true)")
 
 
-def _rerendered(chrome: _Chrome, site: _Site) -> None:
-    chrome.run("window.__band = document.querySelector('#band canvas'); true")
+def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
+    panel = "#bl-gates-body canvas" if name == "backlog.html" else "#band canvas"
+    chrome.run(f"window.__band = document.querySelector('#band canvas');"
+               f" window.__panel = document.querySelector('{panel}'); true")
     site.next_snapshot()
     chrome.wait_for("document.querySelector('#band canvas') !== window.__band", "the band re-rendered by a poll")
+    chrome.wait_for(f"!!window.__panel && document.querySelector('{panel}') !== window.__panel",
+                    f"{panel} re-rendered by a poll")
+
+
+MOTION = ["floor.html", "inbox.html", "backlog.html"]
+
+
+BOT_GATE = "gate-maxharris1/cleffy#52"
+
+
+def _moving(name: str) -> list[str]:
+    return ["band", BOT_GATE] if name == "backlog.html" else ["band"]
+
+
+def _motion(tmp_path: Path, name: str, **opts: bool):
+    if name != "backlog.html":
+        return _chrome(tmp_path, **opts)
+    return _chrome(tmp_path, height=2400, pack=True, **opts)
+
+
+def _strip_keys(site: _Site, name: str) -> set[str]:
+    return set(map(html.unescape, re.findall(r'data-px-key="([^"]*)"', render_pages(site.snapshot)[name])))
+
+
+def _strips(site: _Site, name: str) -> set[str]:
+    keys = _strip_keys(site, name)
+    assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + 14, keys
+    return keys
 
 
 TABS = r"""
@@ -283,48 +316,52 @@ def test_the_phone_top_bar_is_compact_at_390(tmp_path: Path) -> None:
     assert pulse == ["working", "waiting", "you", "machine"]
 
 
-@pytest.mark.parametrize("name", ["floor.html", "inbox.html"])
+@pytest.mark.parametrize("name", MOTION)
 def test_strips_hold_a_still_frame_under_reduced_motion(tmp_path: Path, name: str) -> None:
-    with _chrome(tmp_path, reduced=True) as (chrome, site):
+    with _motion(tmp_path, name, reduced=True) as (chrome, site):
         _open(chrome, site, name)
         first = chrome.run(FRAMES)
         time.sleep(1)
         later = chrome.run(FRAMES)
-        _rerendered(chrome, site)
+        _rerendered(chrome, site, name)
         time.sleep(0.3)
         after_poll = chrome.run(FRAMES)
-    assert set(first) == STRIPS[name]
+        keys = _strips(site, name)
+    assert set(first) == keys
     assert all(strip["lit"] for strip in first.values()), first
     assert later == first
     assert after_poll == first
 
 
-@pytest.mark.parametrize("name", ["floor.html", "inbox.html"])
+@pytest.mark.parametrize("name", MOTION)
 def test_strips_animate_with_motion_on(tmp_path: Path, name: str) -> None:
-    with _chrome(tmp_path) as (chrome, site):
+    with _motion(tmp_path, name) as (chrome, site):
         _open(chrome, site, name)
         first = chrome.run(FRAMES)
         time.sleep(1)
         later = chrome.run(FRAMES)
-    assert later["band"]["frame"] != first["band"]["frame"]
+    for key in _moving(name):
+        assert later[key]["frame"] != first[key]["frame"], key
 
 
-@pytest.mark.parametrize("name", ["floor.html", "inbox.html"])
+@pytest.mark.parametrize("name", MOTION)
 def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name: str) -> None:
-    with _chrome(tmp_path, clock=True) as (chrome, site):
+    with _motion(tmp_path, name, clock=True) as (chrome, site):
         _open(chrome, site, name)
         chrome.run("window.__clock = 9000; true")
         time.sleep(0.3)
         before = chrome.run(FRAMES)
-        _rerendered(chrome, site)
+        _rerendered(chrome, site, name)
         time.sleep(0.3)
         after = chrome.run(FRAMES)
         chrome.run("window.__clock = 9500; true")
         time.sleep(0.3)
         moved = chrome.run(FRAMES)
-    assert set(before) == STRIPS[name]
+        keys = _strips(site, name)
+    assert set(before) == keys
     assert after == before
-    assert moved["band"]["frame"] != before["band"]["frame"]
+    for key in _moving(name):
+        assert moved[key]["frame"] != before[key]["frame"], key
 
 
 ROW_UNDER = "!!document.querySelector('section.in-group[aria-label=\"{heading}\"] li[data-key=\"acme/app#{ticket}\"]')"
