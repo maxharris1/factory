@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from typing import NamedTuple
 
-from lib.dashboard_pages import lanes, mc_shell, shell, tickets
+from lib.dashboard_pages import lanes, machine, mc_shell, shell, tickets
 from lib.dashboard_pages.common import _chip, _e, _panel, duration
 from lib.dashboard_static import read_asset
 
@@ -116,12 +116,16 @@ def _free(device: dict) -> int:
     return free or (0 if device["used"] else 1)
 
 
+def _out_of_reach(snapshot: dict, name: str) -> bool:
+    return lanes.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
+
+
 def _device_row(snapshot: dict, device: dict, index: int) -> str:
     name, cap = device["name"], device["slot_max"]
-    down = lanes.probe_down(snapshot, name)
+    down = _out_of_reach(snapshot, name)
     slots = max(1, device["used"]) if cap is None else max(1, cap)
     meter = shell.px_strip(f"meter-{name}", effect="meter", tint="#f7768e" if down else "#9ece6a",
-                           used=device["used"], slots=slots, seed=21 + index, height=8,
+                           used=device["used"], slots=slots, seed=21 + index, cell=2, height=8,
                            still=down or not device["enabled"])
     harness = f'<span>{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
     tiles = [lanes._slot(row, seed) for seed, row in enumerate(device["jobs"], 1)]
@@ -160,7 +164,8 @@ def working_now(snapshot: dict) -> str:
             f'<div class="fl-tgrid">{"".join(lanes._slot(row, i) for i, row in enumerate(wakes, 1))}</div></div>'
         )
     held = sum(device["used"] - len(device["jobs"]) for device in devices)
-    idle = sum(_free(device) for device in devices if device["enabled"])
+    idle = sum(_free(device) for device in devices
+               if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
     warn = ' class="warn"' if held else ""
     count = (
         f'<b class="ok">{len(snapshot["running"])}</b> running · <b{warn}>{held}</b> held · '

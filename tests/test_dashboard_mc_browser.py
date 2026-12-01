@@ -241,6 +241,7 @@ SLOTS = r"""
     tiles: [...row.querySelectorAll('.fl-tgrid > .tile')].filter(shown).length,
     idle: [...row.querySelectorAll('.fl-tgrid > .tile.empty.free')].filter(shown).length,
     head: row.querySelector('.fl-dhead').textContent,
+    columns: new Set([...row.querySelectorAll('.fl-tgrid > .tile')].map(n => n.getBoundingClientRect().left)).size,
   };
 })()
 """
@@ -253,6 +254,7 @@ def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
         slots = chrome.run(SLOTS)
     assert (slots["tiles"], slots["idle"]) == (14, 12), slots
     assert "2 / 14 slots" in slots["head"], slots
+    assert slots["columns"] >= 4, slots
 
 
 ERRORS = "window.__errors = []; console.error = (...args) => window.__errors.push(args.map(String).join(' '));"

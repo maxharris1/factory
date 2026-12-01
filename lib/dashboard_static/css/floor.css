@@ -16,6 +16,7 @@
 .fl-line a.down{display:flex;align-items:center;gap:7px;color:var(--bad)}
 .fl-line a.down .mc-blk{background:repeating-conic-gradient(#f7768e 0 25%,#5a2c3a 0 50%) 0 0/4px 4px}
 @media (max-width:600px){.fl-line{padding:0 12px}}
+#fl-work{grid-column:1/-1}
 .fl-work{display:flex;flex-direction:column;gap:8px}
 .fl-work h2{flex-wrap:wrap;gap:4px 12px;margin-bottom:4px}
 .fl-work h2 .count{font-variant-numeric:tabular-nums}

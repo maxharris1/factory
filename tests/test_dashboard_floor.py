@@ -10,13 +10,16 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
-from lib.dashboard_pages import floor, mc_shell, tickets
+from lib import health
+from lib.dashboard_pages import floor, lanes, machine, mc_shell, tickets
+from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_counts import feeder
 from tests.test_dashboard_lanes import _base, _row, _run_series, _shape, _tiles
 from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_mc_shell import _with
+from tests.test_dashboard_pixelstrip import _node as _pixel_node
 
 LABELS = ["Backlog", "Queue", "Plan", "Build", "CI", "Review", "Ship", "Shipped"]
 PHASES = {"queue": "Ask", "plan": "Plan", "build": "Build", "review": "Review", "ship": "Ship"}
@@ -329,3 +332,83 @@ def test_a_floor_tile_beats_only_on_a_real_heartbeat_drop(tmp_path: Path) -> Non
     assert seen[0]["job-t-build"]["beats"] == 0 and seen[1]["job-t-build"]["beats"] == 0
     assert seen[-1]["job-t-build"]["beats"] == 1
     assert seen[-1]["job-t-plan"]["beats"] == 0
+
+
+METER = re.compile(r'<span class="fl-meter" aria-hidden="true" style="width:(\d+)px"><canvas ([^>]*)>')
+METER_DRAW = r"""
+const s = new PX.Strip(canvas(opts.attrs, opts.width, 8));
+const row = [];
+const val = s._val;
+s._val = function (effect, f, c, r) { const v = val.call(this, effect, f, c, r); if (r === 0) row[c] = v; return v; };
+s._draw(0);
+out.row = row;
+"""
+
+
+def _meter_blocks(tmp_path: Path, work: str) -> tuple[int, int]:
+    width, attrs = METER.search(work).groups()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', attrs))
+    row = _pixel_node(tmp_path, METER_DRAW, width=int(width), attrs=attrs)["row"]
+    blocks = [run for run in "".join("." if not v else "u" if v > 0.5 else "i" for v in row).split(".") if run]
+    return sum(run[0] == "u" for run in blocks), sum(run[0] == "i" for run in blocks)
+
+
+def _held(tmp_path: Path, held: int) -> dict:
+    snapshot = _fourteen(tmp_path)
+    snapshot["slots"]["devices"][0]["held"] = held
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize(("held", "used"), [(0, 2), (11, 11), (14, 14)])
+def test_the_meter_draws_every_slot_and_agrees_with_the_count(tmp_path: Path, held: int, used: int) -> None:
+    snapshot = _held(tmp_path, held)
+    server = _work(render_pages(snapshot)["floor.html"])
+    script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    for work in (server, script):
+        assert f"<span>{used} / 14 slots</span>" in work
+        assert _meter_blocks(tmp_path / "px", work) == (used, 14 - used)
+
+
+def _unreached(tmp_path: Path) -> dict:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(TARGET_MACHINES_YML.replace("    enabled: false\n", ""), encoding="utf-8")
+    clock = [NOW - 30]
+    store = health.HealthStore(db, devices={"pc", "box", "mac"}, clock=lambda: clock[0], uptime=lambda: None)
+    for name in ("pc", "box", "mac"):
+        store.beat(health.DEVICE_PROBE, name, pid=7, interval=60)
+    clock[0] = NOW - 10
+    store.checked(health.DEVICE_PROBE, "mac", pid=7, interval=60)
+    return collect_snapshot(db, tmp_path / "unused.log", now=NOW, machines_path=machines)
+
+
+def _assert_mac_out_of_reach(snapshot: dict, work: str) -> None:
+    devices, _ = lanes.lane_devices(snapshot)
+    idle = sum(floor._free(device) for device in devices if device["enabled"] and device["name"] != "mac")
+    assert f"<b>{idle}</b> idle" in work.split("</h2>", 1)[0]
+    grid = _rows(work, "fl-dev", "fl-tgrid")["mac"]
+    assert 'class="tile empty' not in grid
+    assert 'class="fl-reach"' in grid and 'href="machine.html"' in grid
+    assert ">PROBE DOWN<" in work.split('data-device="mac"', 1)[1].split('class="fl-tgrid"', 1)[0]
+
+
+def test_a_device_whose_last_probe_failed_is_out_of_reach(tmp_path: Path) -> None:
+    snapshot = _unreached(tmp_path)
+    assert [device["name"] for device in machine._out_of_reach(snapshot)] == ["mac"]
+    _assert_mac_out_of_reach(snapshot, _work(render_pages(snapshot)["floor.html"]))
+
+
+@needs_node
+def test_the_script_shows_a_failed_probe_out_of_reach_too(tmp_path: Path) -> None:
+    snapshot = _unreached(tmp_path)
+    _assert_mac_out_of_reach(snapshot, _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"])
+
+
+def test_working_now_spans_the_page_on_desktop(tmp_path: Path) -> None:
+    snapshot = _fourteen(tmp_path)
+    assert 'class="panel fl-work" id="fl-work"' in render_pages(snapshot)["floor.html"]
+    css = render_static_assets(snapshot)["app.css"]
+    assert re.search(r"(?:^|[}\s,])#fl-work\{[^}]*grid-column:1/-1", css)
