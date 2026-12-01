@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from lib import dashboard_cli  # noqa: E402
+from lib.dashboard import write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
@@ -79,7 +81,15 @@ def main() -> int:
         )
         queue.enqueue(request, dedupe_key=f"qa-lane-{ticket}")
     argv = ["snapshot", "--db", str(db), "--out", str(site), "--evals-dir", str(evals)]
-    if dashboard_cli.main(argv) != 0:
+    pack = os.environ.get("QA_LANE_PACK")
+    if pack:
+        config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+        snapshot = dashboard_cli.collect(
+            db, now=time.time(), evals_dir=evals, refresh_seconds=config.refresh_seconds,
+            job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+        )
+        write_snapshot_pages(site, {**snapshot, **json.loads(Path(pack).read_text())})
+    elif dashboard_cli.main(argv) != 0:
         return 1
     spec = importlib.util.spec_from_file_location(
         "factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py"

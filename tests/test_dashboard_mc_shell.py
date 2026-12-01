@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
+from lib.dashboard_page import render_page
 from lib.dashboard_pages import inbox, mc_shell
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
@@ -391,11 +392,12 @@ def test_no_artboard_sample_or_placeholder_is_rendered(request, case: str) -> No
     pulse = mc_shell.pulse_model(snapshot)
     waiting = len(inbox.waiting_rows(snapshot))
     for page in mc_shell.MC_PAGES:
-        html = mc_shell.mc_page(snapshot, page)
+        html = render_page(snapshot, page.name)
         text = _visible(html)
         assert not re.search(r"\[[^\]]*\]", text), (page.name, re.search(r"\[[^\]]*\]", text))
         assert not re.search(r"\bNEW\b", text), page.name
-        for sample in ("maxharris1", "75m", "14s ago", "4d for a runner"):
+        for sample in ("maxharris1", "75m", "14s ago", "4d for a runner", "11 no runner", "in 75m", "Pause intake",
+                       "0 can start"):
             assert sample not in text, (page.name, sample)
         if page.pulse:
             numbers = _pulse_numbers(html)

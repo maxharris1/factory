@@ -2605,6 +2605,7 @@ class LivePollSource:
                 project.linear_handoff_states[0],
                 frozenset(project.linear_rework_states),
             ),
+            linear_closed=_linear_closed(issue),
             ready_starts_review=project.ready_starts_review,
             source_issue=identifier if pr_number is not None and SOURCE.fullmatch(identifier) else None,
             pr_title=pr_title,
