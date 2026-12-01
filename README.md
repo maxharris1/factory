@@ -1769,6 +1769,12 @@ replaces only the rows of the services its account owns. It never creates
 `orch.health.db`, and a failed write is one `decisions not recorded` log line
 that changes nothing else.
 
+The dashboard snapshot publishes each component's decision as
+`health.components[].heal` (#2331): the decision, its reason and how long ago
+it was made, `none` for a component self-heal never restarts, or `unknown`
+with the reason when the table is unreadable, has no row for it, holds a row
+that fails validation, or was last written more than 21 minutes ago.
+
 `deploy/install.sh` runs `deploy/self-heal.sh install-autostart`. Where a
 systemd user session exists (`systemctl --user show-environment` works), it
 installs and enables
