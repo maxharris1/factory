@@ -18,8 +18,10 @@ The clone lock is waited on for at most CLONE_LOCK_WAIT_SECONDS. When that
 wait runs out, or the clone is corrupt while other worktrees depend on it,
 `prepare` makes a standalone clone at `<root>/jobs/<job-id>` instead, with
 `"standalone": true` in its record. finish, gc, owns and keep_work handle it
-like a worktree, except that its local branches die with it, so they count
-as unpushed work, and keep_work saves it as a full `unpushed.bundle`.
+like a worktree, except that its local branches and tags die with it, so they
+count as unpushed work, and keep_work saves it as a full `unpushed.bundle`.
+The origin's tags are fetched as usual and mirrored under ORIGIN_TAGS, so
+they count as pushed.
 
 Nothing here is project-specific: the remote URL comes from a `{repo}`
 template (default GitHub HTTPS), and git authenticates the usual way. A
@@ -57,6 +59,7 @@ KEPT_REF = "refs/orch-kept/{job_id}"
 PATCH = "worktree.patch"
 INDEX_PATCH = "index.patch"
 BUNDLE = "unpushed.bundle"
+ORIGIN_TAGS = "refs/remotes/origin-tags/"
 _SET_ASIDE = (".cleanup", ".gone")
 _OPERATION_STATE = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 
@@ -283,7 +286,8 @@ def _prepare_standalone(
         log(f"standalone checkout {path}: {reason}")
     _write_record(standalone, pid, pending=True)
     try:
-        _git(path.parent, "clone", "--no-checkout", "--no-tags", "--quiet", url, str(path),
+        _git(path.parent, "clone", "--no-checkout", "--quiet",
+             "--config", f"remote.origin.fetch=+refs/tags/*:{ORIGIN_TAGS}*", url, str(path),
              network=True)
         target = _target(path, head)
         start = _git(path, "rev-parse", "--verify", f"{target}^{{commit}}").strip()

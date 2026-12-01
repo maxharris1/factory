@@ -1100,6 +1100,56 @@ def test_finish_keeps_a_standalone_whose_commits_are_only_on_a_local_branch(
     assert (checkout.path / ".git").is_dir()
 
 
+def _tag_origin(origin: dict) -> None:
+    bare = str(origin["bare"])
+    git("-C", bare, "tag", "-a", "-m", "v1.0", "v1.0", origin["main"])
+    git("-C", bare, "tag", "pr-only", origin["pr"])
+    commit = git("-C", bare, "commit-tree", "-p", origin["main"], "-m", "unbranched",
+                 f"{origin['main']}^{{tree}}")
+    git("-C", bare, "tag", "unbranched", commit)
+
+
+def _describe(path: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "describe", "--tags", "--exact-match", "HEAD"], cwd=path,
+                          capture_output=True, text=True, check=False)
+
+
+def test_standalone_and_worktree_checkouts_both_see_the_origins_tags(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    _tag_origin(origin)
+    shared = prepare(root, origin, 1, origin["main"])
+    standalone = _standalone(root, origin, 2, monkeypatch)
+
+    for checkout in (shared, standalone):
+        described = _describe(checkout.path)
+        assert (described.returncode, described.stdout.strip()) == (0, "v1.0"), described.stderr
+
+    git("-C", str(origin["bare"]), "tag", "v1.1", origin["main"])
+    git("fetch", "-q", "origin", cwd=standalone.path)
+    assert git("tag", "--points-at", "HEAD", cwd=standalone.path).split() == ["v1.0", "v1.1"]
+
+    messages: list[str] = []
+    assert worktrees.finish(standalone, messages.append) is True, messages
+
+
+def test_a_standalones_own_tag_on_an_unpushed_commit_keeps_it(
+    tmp_path: Path, origin: dict, monkeypatch
+) -> None:
+    root = tmp_path / "work"
+    _tag_origin(origin)
+    checkout = _standalone(root, origin, 1, monkeypatch)
+    (checkout.path / "README").write_text("tagged\n", encoding="utf-8")
+    git("commit", "-q", "-am", "tagged", cwd=checkout.path)
+    git("tag", "v2.0-rc", cwd=checkout.path)
+    git("checkout", "-q", "--detach", origin["main"], cwd=checkout.path)
+    messages: list[str] = []
+
+    assert worktrees.finish(checkout, messages.append) is False
+    assert messages == [f"kept job worktree {checkout.path}: unpushed commits"]
+
+
 def test_a_bundle_of_a_standalone_does_not_need_a_pr_head_the_origin_dropped(
     tmp_path: Path, origin: dict, monkeypatch
 ) -> None:
