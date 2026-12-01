@@ -206,6 +206,7 @@ from lib.commands.ops import (
     _eval_report,
     _linear_webhook,
     _log_message,
+    _maint_weekly,
     _usage,
     _usage_line,
     _usage_migrate,
@@ -254,6 +255,7 @@ commands:
   harness-report   read-only per-role, per-harness, per-model outcome report
   usage            per-account usage readings: migrate orch.db, record an external reading, refresh every pair (#772)
   accounts         prepare account folders, check sign-ins, run the dashboard sign-in broker
+  maint-weekly     record one Sunday WSL VHDX shrink run (deploy/wsl-weekly)
 
 check-config [--orch PATH] [--machines PATH] [--factory [owner/name=]PATH ...]
              [--allow-placeholders] [--digest]
@@ -396,6 +398,18 @@ db-backup <label> [--db PATH] [--dir PATH]
   labelled backups plus any under 48 hours old and deletes the rest with
   their -wal and -shm files; `orch poll` prunes the same way once a day.
   label: letters, digits, '.', '_' and '-', at most 64. Exit 1 on failure.
+
+maint-weekly record --db PATH
+  Record one Sunday WSL VHDX shrink run (deploy/wsl-weekly/weekly.ps1 sends
+  it through wsl-steps.sh). Reads a JSON object on stdin: run_id, outcome
+  (shrunk, skipped or failed), reason, and vhdx_before, vhdx_after,
+  used_before, used_after in bytes or null. Writes the one-line summary to
+  maint-weekly-last.txt beside PATH. A failed run raises maint-weekly-failed
+  in needs-attention and queues one grok wake per run_id; a shrunk run
+  clears the flag. Never creates PATH; the summary is written first. Exit 1
+  on a bad payload, a failed write, a missing PATH on a failed run, an
+  unreadable PATH, or a failed run when no wake could be queued (this
+  checkout's origin names no repo).
 
 db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
   Move bulky job detail out of the database (#653, #1777). --dry-run opens
@@ -833,6 +847,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_usage, argv[1:])
     if argv[0] == "accounts":
         return _call(_accounts, argv[1:])
+    if argv[0] == "maint-weekly":
+        return _call(_maint_weekly, argv[1:])
     if argv[0] == "orchestrator":
         return _call(_orchestrator, argv[1:])
     print(f"unknown command: {argv[0]}", file=sys.stderr)

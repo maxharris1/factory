@@ -454,6 +454,9 @@ def test_orchestrator_skill_pinned_and_matches_full_wake_table() -> None:
     disk = next(line for line in text.splitlines() if line.startswith("| `disk-usage-high` |"))
     for phrase in ("`disk@<host>`", "`ORCH_DISK_ALERT_GIB`", "one wake a day", "Tell Max once", "Never delete files"):
         assert phrase in disk
+    maint = next(line for line in text.splitlines() if line.startswith("| `maint-weekly-failed` |"))
+    for phrase in ("`maint-weekly`", "db-backup", "One wake per run", "Tell Max once", "`wsl --shutdown`"):
+        assert phrase in maint
 
     unit = ROOT / "deploy" / "orch-orchestrator.service"
     assert unit.is_file()
