@@ -700,6 +700,25 @@ def test_qa_scratch_keeps_entries_whose_lock_is_held_or_a_process_works_in(
                                              str(busy): "held-open"}
 
 
+def test_qa_scratch_keeps_an_entry_whose_files_vanish_while_it_is_aged(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    lane = entry(wsl_prune.TMP / "factory-qa-lane" / "x", 80)
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if Path(path).parent == lane:
+            raise FileNotFoundError(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert lane.is_dir()
+    assert kept_lines(out, "qa-scratch") == {str(lane): "young"}
+
+
 @pytest.mark.parametrize("over", [True, False], ids=["over-20GiB", "under-20GiB"])
 def test_qa_scratch_cuts_to_24h_when_its_root_is_over_20_gib(tmp_path: Path, capsys, monkeypatch,
                                                              over: bool) -> None:

@@ -168,10 +168,13 @@ def _db_copies(ctx: Context) -> ClassResult:
 
 
 def _young(entry: Path, now: float, seconds: float) -> str | None:
-    newest = entry.lstat().st_mtime
-    for here, directories, files in os.walk(entry):
-        for name in (*directories, *files):
-            newest = max(newest, os.lstat(os.path.join(here, name)).st_mtime)
+    try:
+        newest = entry.lstat().st_mtime
+        for here, directories, files in os.walk(entry):
+            for name in (*directories, *files):
+                newest = max(newest, os.lstat(os.path.join(here, name)).st_mtime)
+    except FileNotFoundError:
+        return "young"
     return "young" if now - newest < seconds else None
 
 
