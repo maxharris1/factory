@@ -1671,6 +1671,67 @@ def test_a_stop_ask_comes_back_parsed(ask_client: Client, fake_github) -> None:
     }
 
 
+def ticket_records(*records: dict) -> str:
+    return json.dumps({"schema": 1, "generated_at_epoch": 0, "tickets": {
+        f"{record['repo']}#{record['ticket_id']}": record for record in records}})
+
+
+def reviewed(repo: str, ticket_id: str, verdict: str | None) -> dict:
+    return {"repo": repo, "ticket_id": ticket_id, "visits": [
+        {"state": "building", "jobs": [{"job": "b1", "action": "build", "recipient": "claude", "verdict": None}]},
+        {"state": "review", "jobs": [{"job": "r1", "action": "review", "recipient": "codex", "verdict": verdict}]},
+    ]}
+
+
+def test_ask_reads_a_verdict_named_by_a_review_visit(
+    ask_client: Client, fake_github, actions_site: Path
+) -> None:
+    (actions_site / "tickets.json").write_text(ticket_records(reviewed(REPO, "43", "9100")), "utf-8")
+    fake_github.comments[(REPO, "9100")] = github_comment("Looks good.")
+    status, reply = ask(ask_client, f"repo={REPO}&id=9100")
+    assert (status, reply["text"]) == (200, "Looks good.")
+    assert comment_reads(fake_github) == [f"GET /repos/{REPO}/issues/comments/9100"]
+
+
+def test_ask_refuses_a_comment_no_visit_or_wait_names(
+    ask_client: Client, fake_github, actions_site: Path
+) -> None:
+    (actions_site / "tickets.json").write_text(
+        ticket_records(reviewed(REPO, "43", "9100"), reviewed(LINEAR_REPO, "7", "9200")), "utf-8")
+    for repo, comment_id in ((REPO, "9101"), (REPO, "9200"), (LINEAR_REPO, "9100")):
+        fake_github.comments[(repo, comment_id)] = github_comment("not named")
+        assert ask(ask_client, f"repo={repo}&id={comment_id}") == (404, {"error": "not-in-snapshot"})
+    assert comment_reads(fake_github) == []
+
+
+def test_parse_ask_lists_the_blocking_findings_of_a_verdict(ask_client: Client, fake_github) -> None:
+    body = "\n".join([
+        "<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round=1/2 "
+        f"head={'a1' * 20} ac=unmet verdict=REVISE -->",
+        "## Verdict",
+        "",
+        "REVISE",
+        "",
+        "## Findings",
+        "",
+        "- [blocking] f-1: The cache key drops the repo.",
+        "- [blocking] **f-2** - Retries never back off.",
+        "- [closed] f-3: Fixed in this round.",
+        "- [follow-up] f-4: Rename the helper.",
+        "",
+        "```",
+        "- [blocking] f-9: in code",
+        "```",
+    ])
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert status == 200
+    assert reply["parsed"] == {"kind": "verdict", "verdict": "REVISE", "findings": [
+        {"id": "f-1", "text": "The cache key drops the repo."},
+        {"id": "f-2", "text": "Retries never back off."},
+    ]}
+
+
 def test_a_long_stop_ask_keeps_its_options(ask_client: Client, fake_github) -> None:
     body = stop_ask(rounds=12, finding="The key still drops the repo. " * 40)
     fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
@@ -1681,7 +1742,7 @@ def test_a_long_stop_ask_keeps_its_options(ask_client: Client, fake_github) -> N
 
 @pytest.mark.parametrize("body", [
     "I looked at the logs and I am not sure the retry is safe here.\n\nWhat do you think?",
-    "<!-- orch:v1 kind=verdict from=reviewer -->\n**Verdict:** APPROVE\n\nLooks good.",
+    "<!-- orch:v1 kind=ready from=builder -->\n- [blocking] f-1: Ready for review.",
 ])
 def test_a_comment_in_neither_shape_comes_back_unparsed(
     ask_client: Client, fake_github, body: str

@@ -2252,4 +2252,35 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
             "factory_revision": ["d" * 16, "d" * 16, "d" * 8],
         },
         "suite_wait_seconds": None,
+        "verdict": None,
     }]]
+
+
+def test_review_visit_names_its_verdict_comment(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    repo = "maxharris1/factory"
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, repo, "2446", state="fixing", review_round=1)
+        add_ticket(connection, repo, "2447", state="fixing", review_round=1)
+        for job_id, action, recipient, ticket_id, handoff, created_at in (
+            ("build-1", "build", "claude", "2446", "9000000003", NOW - 900),
+            ("review-1", "review", "codex", "2446", "9000000004", NOW - 600),
+            ("build-2", "build", "claude", "2447", "9000000005", NOW - 900),
+            ("review-2", "review", "codex", "2447", "h1", NOW - 600),
+        ):
+            add_job(connection, job_id, action=action, recipient=recipient, state="done", repo=repo,
+                    ticket_id=ticket_id, created_at=created_at, handoff_comment_id=handoff)
+
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    dashboard.write_snapshot_pages(tmp_path / "out", snapshot)
+    records = json.loads((tmp_path / "out" / "tickets.json").read_text(encoding="utf-8"))["tickets"]
+
+    def verdicts(ticket_id: str) -> dict[str, str | None]:
+        return {
+            job["action"]: job["verdict"]
+            for visit in records[f"{repo}#{ticket_id}"]["visits"]
+            for job in visit["jobs"]
+        }
+    assert verdicts("2446") == {"build": None, "review": "9000000004"}
+    assert verdicts("2447") == {"build": None, "review": None}
