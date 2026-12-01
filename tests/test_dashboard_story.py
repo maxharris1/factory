@@ -176,6 +176,17 @@ def test_what_can_happen_next_lists_the_successors_of_the_current_state(tmp_path
 
 
 @needs_node
+def test_what_can_happen_next_lists_the_successors_of_a_shipped_ticket_s_state(tmp_path: Path) -> None:
+    snapshot = _fixture(tmp_path)
+    state = snapshot[RECORDS][SHIPPED]["state"]
+    successors = _successors(snapshot, state)
+    assert successors, state
+    panel = _panel(_story(tmp_path, snapshot, _query(SHIPPED)), "next")
+    assert panel and "no way out" not in panel, panel
+    assert set(re.findall(r'<span class="to">([^<]*)</span>', panel)) == successors
+
+
+@needs_node
 @pytest.mark.parametrize("kind", list(TRACKED))
 def test_live_run_shows_for_a_running_or_queued_ticket_only(tmp_path: Path, kind: str) -> None:
     panel = _panel(_story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind])), "liverun")
@@ -185,17 +196,17 @@ def test_live_run_shows_for_a_running_or_queued_ticket_only(tmp_path: Path, kind
         assert panel is None
 
 
-def _with_ci(snapshot: dict, pr: str) -> dict:
+def _with_ci(snapshot: dict, pr: str, ci_pr: str | None = None, job_name: str = "statechart") -> dict:
     from lib.ci_lane import ci_lane
     row = next(r for r in snapshot["running"] if f"{r['repo']}#{r['ticket_id']}" == RUNNING)
     row["pr"] = pr
     job = {"run_id": 7, "job_id": 70, "runner_kind": "github-hosted", "runner_name": None, "queue_seconds": 4,
            "started_at": "2026-12-01T00:00:00Z", "elapsed_seconds": 50}
     snapshot["ci_runs"] = {"failures": [], "runs": [{
-        "repo": row["repo"], "ticket_id": row["ticket_id"], "source": None, "tracker": "github", "pr": pr,
+        "repo": row["repo"], "ticket_id": row["ticket_id"], "source": None, "tracker": "github", "pr": ci_pr or pr,
         "head_short": "abc1234", "status": "in_progress", "age_seconds": 60,
         "jobs": [{**job, "name": "pytest", "status": "completed", "conclusion": "success"},
-                 {**job, "name": "statechart", "status": "in_progress", "conclusion": None, "job_id": 71}]}]}
+                 {**job, "name": job_name, "status": "in_progress", "conclusion": None, "job_id": 71}]}]}
     snapshot["ci_lane"] = ci_lane(snapshot)
     return snapshot
 
@@ -212,12 +223,23 @@ def test_checks_show_the_live_ci_summary_of_the_ticket_s_pr(tmp_path: Path) -> N
 
 
 @needs_node
+def test_checks_leave_out_ci_of_a_pr_the_ticket_no_longer_names(tmp_path: Path) -> None:
+    snapshot = _with_ci(_fixture(tmp_path), "1462", ci_pr="1338", job_name="old-pr-only")
+    panel = _panel(_story(tmp_path, snapshot, _query(RUNNING)), "checks")
+    assert panel and "Checks on PR #1462" in panel
+    text = _text(panel)
+    assert "old-pr-only" not in text and "pytest" not in text and "passed" not in text, text
+    assert "no CI queued, running or failed in the last day" in text
+
+
+@needs_node
 def test_checks_say_so_when_the_ticket_has_no_ci(tmp_path: Path) -> None:
     panel = _panel(_story(tmp_path, _fixture(tmp_path), _query(RECORD["idle"])), "checks")
     assert panel and "no CI queued, running or failed in the last day" in _text(panel)
 
 
-COMMENT_HARNESS = STORY_HARNESS.replace("global.fetch = (url, opts) => {", r"""
+def _with_comment_api(harness: str) -> str:
+    return harness.replace("global.fetch = (url, opts) => {", r"""
 const posts = [];
 global.fetch = (url, opts) => {
   if (url === '/api/session') return Promise.resolve({status: 200, ok: true,
@@ -229,10 +251,26 @@ global.fetch = (url, opts) => {
   }
   return pageFetch(url, opts);
 };
-const pageFetch = (url, opts) => {""").replace(
+const pageFetch = (url, opts) => {""")
+
+
+COMMENT_HARNESS = _with_comment_api(STORY_HARNESS).replace(
     "act(JSON.parse(actionsText));",
     "find(body, n => n.tagName === 'textarea').value = 'looks good';\n  act(JSON.parse(actionsText));",
 ).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({posts, fetches,")
+
+
+def _draft_harness(harness: str) -> str:
+    return _with_comment_api(harness).replace("setTimeout(() => {\n  act(JSON.parse(actionsText));", r"""setTimeout(async () => {
+  act(JSON.parse(actionsText));
+  const text = find(body, n => n.tagName === 'textarea');
+  const target = find(body, n => n.tagName === 'select');
+  if (target) target.value = target.children[target.children.length - 1].value;
+  text.value = 'looks good';
+  fire(find(body, n => n.tagName === 'button' && n.textContent === 'Post'), 'click');
+  text.value = 'unsent follow-up';
+  await new Promise(resolve => setTimeout(resolve, 50));
+  steps.push({posts, draft: text.value});""")
 
 
 @needs_node
@@ -244,3 +282,20 @@ def test_the_comment_button_posts_through_api_comment(tmp_path: Path) -> None:
     assert "Comment on PR #601" in out["html"]["storyview"]
     assert out["posts"] == [{"headers": {"Content-Type": "application/json", "X-Factory-CSRF": "tok"},
                              "body": {"repo": "maxharris1/cleffy", "kind": "pull", "number": 601, "body": "looks good"}}]
+
+
+@needs_node
+@pytest.mark.parametrize(("page", "harness", "query"), [
+    ("story", STORY_HARNESS, _query(RUNNING)),
+    ("ticket", HARNESS, "#t=" + urllib.parse.quote(RUNNING, safe="")),
+])
+def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(
+    tmp_path: Path, page: str, harness: str, query: str,
+) -> None:
+    snapshot = _with_ci(_fixture(tmp_path), "601")
+    script = render_static_assets(snapshot)["app.js"]
+    out = run_harness(tmp_path, _draft_harness(harness), script, snapshot, page, STORY_IDS + ["ticketview"], [],
+                      query, tickets_json(snapshot))
+    sent = out["steps"][-1]
+    assert [post["body"]["body"] for post in sent["posts"]] == ["looks good"]
+    assert sent["draft"] == "unsent follow-up"
