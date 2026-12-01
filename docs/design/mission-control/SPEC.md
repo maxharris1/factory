@@ -75,10 +75,11 @@ Phase membership: Ask = intake, questions, waiting-max · Plan = planning, plan-
 ### 3.6 System (`System.dc.html`) — replaces `_components, _no_waiter, _health, _log`
 1. **Components**: a matrix, component kind by device, each cell a status block with state and age. Then the legend sentence, then "process details" (today's full table, same row ids so attention links still land).
 2. **Version drift**: one row per running version with a block per component; anything not on the newest version is orange; unknown is red.
-3. **Poll and Linear budget**: unchanged content, moved here.
-4. **poller.log**: lines coloured by kind (start, lock contention orange, non-zero exit red).
-5. **Rules and limits** (read-only): the thresholds the chart and health checks enforce, and per-project ship mode and round cap (placeholder until exposed).
-6. **Queued jobs with no waiter**.
+3. **Disk** (#2276): each disk reading (the WSL image, the Windows volume, each device's disk) with its figure in GB, its age and its line; a reading past its line is orange and a needs-attention item.
+4. **Poll and Linear budget**: unchanged content, moved here.
+5. **poller.log**: lines coloured by kind (start, lock contention orange, non-zero exit red).
+6. **Rules and limits** (read-only): the thresholds the chart and health checks enforce, and per-project ship mode and round cap (placeholder until exposed).
+7. **Queued jobs with no waiter**.
 
 ## 4. Global shell
 
