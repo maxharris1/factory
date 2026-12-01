@@ -555,6 +555,7 @@ def test_parse_api_read_takes_the_servable_flags() -> None:
         ["api", "-H", "NoColon", "repos/o/r"],
         ["api", "-H", "Bad Name: x", "repos/o/r"],
         ["api", "-H", "Accept-Encoding: br", "repos/o/r"],
+        ["api", "graphql", "-H", "Content-Length: 3", "-f", "query={ a }"],
         ["api", "--cache", "1.5h", "repos/o/r"],
         ["api", "repos/o/r", "--cache"],
     ],

@@ -108,7 +108,7 @@ def parse_api_read(args: Sequence[str]) -> ApiRead | None:
             name, colon, text = value.partition(":")
             name = name.strip()
             servable = _HEADER_NAME.fullmatch(name) and _HEADER.fullmatch(value)
-            if not colon or not servable or name.lower() == "accept-encoding":
+            if not colon or not servable or name.lower() in ("accept-encoding", "content-length"):
                 return None
             headers.append((name, text.strip()))
     if len(endpoints) != 1:
