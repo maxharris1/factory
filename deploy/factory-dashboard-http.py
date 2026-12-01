@@ -1857,9 +1857,15 @@ SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
 BLOCKING_FINDING = re.compile(
-    r"\[blocking\]\s+[*_`]*(f-[1-9][0-9]*)[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])\s*(?:[:\u2013\u2014-]\s*)?(.*)",
+    r"\[blocking\]\s+[*_`]*(f-[1-9][0-9]*)[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])\s*(?:[:,.\u2013\u2014-]\s*)?(.*)",
     re.IGNORECASE,
 )
+BLOCK_MARKER = re.compile(r"(?P<bullet>[-+*])(?P<gap>[ \t]+|$)|(?P<number>[0-9]{1,9})[.)](?P<ordered_gap>[ \t]+|$)")
+THEMATIC_BREAK = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})")
+SETEXT_UNDERLINE = re.compile(r"(?:=+|-+)[ \t]*")
+ATX_HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
+FENCE_OPENING = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
+QUOTE_MARKERS = re.compile(r"^(?: {0,3}(?:> ?|(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=\S)))+")
 
 
 def header_fields(first_line: str) -> list[str] | None:
@@ -2021,6 +2027,116 @@ def parse_stop(body: str) -> StopAsk | None:
     return StopAsk(parts[0][0], tuple(quotes), tuple(AskOption(*option.groups()) for option in options))
 
 
+class ListItem(NamedTuple):
+    content: int
+    fresh: bool
+
+
+def list_item_leads(lines: list[str]) -> list[str]:
+    """The leading paragraph of each CommonMark list item, outside blockquotes and code."""
+    leads: list[str] = []
+    items: list[ListItem] = []
+    lead: list[str] | None = None
+    paragraph: str | None = None
+    fence: tuple[str, int, int] | None = None
+
+    def close_paragraph() -> None:
+        nonlocal lead, paragraph
+        if lead is not None:
+            leads.append(" ".join(" ".join(lead).split()))
+        lead, paragraph = None, None
+
+    for raw in lines:
+        line = raw.expandtabs(4)
+        text = line.lstrip(" ")
+        indent = len(line) - len(text)
+        if fence is not None:
+            mark, width, column = fence
+            if text and indent < column:
+                fence = None
+            else:
+                if indent - column <= 3 and re.fullmatch(rf"{re.escape(mark)}{{{width},}}[ \t]*", text):
+                    fence = None
+                continue
+        if not text.strip():
+            close_paragraph()
+            if items and items[-1].fresh:
+                items.pop()
+            continue
+        depth = len(items)
+        while depth and indent < items[depth - 1].content:
+            depth -= 1
+        while True:
+            base = items[depth - 1].content if depth else 0
+            relative = indent - base
+            marker = BLOCK_MARKER.match(text)
+            if paragraph:
+                inner = items[-1].content if items else 0
+                outer = items[-2].content if len(items) > 1 else 0
+                if indent - inner >= 4 or (marker and items and indent - outer >= 4 and indent < inner):
+                    break
+                if paragraph == "text" and SETEXT_UNDERLINE.fullmatch(text) and depth == len(items):
+                    lead, paragraph = None, None
+                    text = ""
+                    break
+                interrupts = (
+                    text.startswith(">") or FENCE_OPENING.match(text)
+                    or ATX_HEADING.match(text) or THEMATIC_BREAK.fullmatch(text)
+                    or (marker and (paragraph == "quote" or indent < inner or (
+                        marker.group("number") in (None, "1") and text[marker.end():].strip())))
+                )
+                if not interrupts:
+                    break
+                close_paragraph()
+            del items[depth:]
+            fresh = bool(items) and items[-1].fresh
+            if fresh:
+                items[-1] = ListItem(items[-1].content, False)
+            if relative >= 4:
+                text = ""
+                break
+            if text.startswith(">"):
+                quoted = QUOTE_MARKERS.sub("", text)
+                inside = quoted.lstrip(" ")
+                starts_block = (len(quoted) - len(inside) >= 4 or BLOCK_MARKER.match(inside) or FENCE_OPENING.match(inside)
+                                or ATX_HEADING.match(inside) or THEMATIC_BREAK.fullmatch(inside))
+                paragraph = "quote" if inside.strip() and not starts_block else None
+                text = ""
+                break
+            opening = FENCE_OPENING.match(text)
+            if opening:
+                fence = (opening.group(0)[0], len(opening.group(0)), base)
+                text = ""
+                break
+            if ATX_HEADING.match(text) or THEMATIC_BREAK.fullmatch(text):
+                text = ""
+                break
+            if marker:
+                gap = len(marker.group("gap") or marker.group("ordered_gap") or "")
+                rest = text[marker.end():]
+                width = indent + marker.end() - gap
+                if not rest.strip():
+                    items.append(ListItem(width + 1, True))
+                    text = ""
+                    break
+                if gap > 4:
+                    items.append(ListItem(width + 1, False))
+                    text = ""
+                    break
+                items.append(ListItem(width + gap, True))
+                depth = len(items)
+                indent = width + gap
+                text = rest
+                continue
+            paragraph = "text"
+            lead = [] if fresh else None
+            break
+        if text and lead is not None:
+            lead.append(text.strip())
+    close_paragraph()
+    return leads
+
+
 def parse_verdict(body: str) -> dict | None:
     first, *rest = body.splitlines() or [""]
     fields = header_fields(first) or []
@@ -2029,9 +2145,8 @@ def parse_verdict(body: str) -> dict | None:
     verdict = next((field.removeprefix("verdict=") for field in fields if field.startswith("verdict=")), None)
     findings = [
         {"id": found.group(1), "text": found.group(2).strip()}
-        for line in collapse_fences(rest)
-        if line is not None and (item := LIST_ITEM.match(line))
-        and (found := BLOCKING_FINDING.fullmatch(item.group(2)))
+        for lead in list_item_leads(rest)
+        if (found := BLOCKING_FINDING.fullmatch(lead))
     ]
     return {"kind": "verdict", "verdict": verdict, "findings": findings}
 
