@@ -450,7 +450,7 @@
    "recipient": "codex",
    "job_state": "running",
    "stale_cause": null,
-   "round": 0,
+   "round": null,
    "heartbeat_age_seconds": 30,
    "heartbeat_at": 1799999970.0,
    "timeout_seconds": 5400,
@@ -458,10 +458,79 @@
    "device": "box",
    "elapsed_seconds": 600,
    "elapsed_from": "queued",
-   "exposure": null,
+   "exposure": {
+    "round": "unknown",
+    "model": "unknown",
+    "effort": "unknown",
+    "harness": "unknown",
+    "cli_version": "unknown",
+    "brief_sha256": "unknown",
+    "skill_paths": "unknown",
+    "host": "unknown",
+    "factory_revision": "unknown"
+   },
    "tracker": "github",
    "stuck": false,
-   "flow": null,
+   "flow": {
+    "state": "building",
+    "path": [
+     "intake",
+     "building"
+    ],
+    "state_age_seconds": 600,
+    "next": [
+     "waiting-max",
+     "review",
+     "stuck",
+     "building"
+    ],
+    "terminal": false,
+    "visits": [
+     {
+      "state": "intake",
+      "who": "script",
+      "started_at": null,
+      "duration_seconds": null,
+      "time_known": false,
+      "off_chart": false,
+      "reason": null,
+      "current": false,
+      "jobs": []
+     },
+     {
+      "state": "building",
+      "who": "codex",
+      "started_at": 1799999400.0,
+      "duration_seconds": 600,
+      "time_known": true,
+      "off_chart": false,
+      "reason": null,
+      "current": true,
+      "jobs": [
+       {
+        "job": "r-52",
+        "action": "build",
+        "recipient": "codex",
+        "exposure": {
+         "round": "unknown",
+         "model": "unknown",
+         "effort": "unknown",
+         "harness": "unknown",
+         "cli_version": "unknown",
+         "brief_sha256": "unknown",
+         "skill_paths": "unknown",
+         "host": "unknown",
+         "factory_revision": "unknown"
+        },
+        "suite_wait_seconds": null,
+        "verdict": null
+       }
+      ]
+     }
+    ],
+    "hops_to_shipped": 3,
+    "all_durations_known": false
+   },
    "telemetry": null
   }
  ],

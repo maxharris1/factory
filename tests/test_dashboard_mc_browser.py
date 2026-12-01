@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -215,6 +216,29 @@ def test_backlog_loads_only_same_origin_resources(tmp_path: Path) -> None:
         )
     assert seen["urls"], seen
     assert all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
+
+
+ERRORS = "window.__errors = []; console.error = (...args) => window.__errors.push(args.map(String).join(' '));"
+
+
+def test_the_pack_opens_the_ticket_page_for_every_ticket(tmp_path: Path) -> None:
+    addresses = sorted({f"{row['repo']}#{row['ticket_id']}" for row in json.loads(PACK.read_text())["tickets"]})
+    with _chrome(tmp_path, pack=True) as (chrome, site):
+        chrome.send("Page.enable", chrome.session)
+        chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=ERRORS)
+        seen = {}
+        for address in addresses:
+            chrome.send("Page.navigate", chrome.session, url="about:blank")
+            chrome.wait_for("location.href === 'about:blank'", "a blank page")
+            chrome.send("Page.navigate", chrome.session,
+                        url=site.url("ticket.html#t=" + urllib.parse.quote(address, safe="")))
+            chrome.wait_for("location.pathname === '/ticket.html' && document.readyState === 'complete' && "
+                            "document.getElementById('link-text').textContent === 'LIVE'", f"{address} live")
+            seen[address] = chrome.run(
+                "({chosen: !document.getElementById('ticketview').textContent.includes('No ticket chosen'),"
+                " errors: window.__errors})"
+            )
+    assert seen == {address: {"chosen": True, "errors": []} for address in addresses}, seen
 
 
 TOPBAR = r"""
