@@ -602,8 +602,8 @@ def test_components_count_and_version_drift_follow_the_snapshot(tmp_path: Path, 
     _assert_state(state, _section(html, "components"), inner, _section(html, "rules"), html)
     drift = ["drift"] if drawn else []
     waiters = ["no-waiter"] if snapshot["health"]["no_waiter"] else []
-    assert _main_order(html) == ["broken", "components", "versions", *drift, "health", "log", "settings", "accounts",
-                                 "routing", "routing-editor", "rules", "waiters", *waiters]
+    assert _main_order(html) == ["broken", "components", "versions", *drift, "disk", "health", "log", "settings",
+                                 "accounts", "routing", "routing-editor", "rules", "waiters", *waiters]
     assert re.search(r'<div class="sys-row"><section class="panel" id="health"', html)
     assert _section(html, "health") + _section(html, "log") in html
 
@@ -757,8 +757,8 @@ def test_moved_panels_left_their_old_pages(tmp_path: Path) -> None:
     assert "renderHealth, renderLog" in script
     assert re.search(r"efficiency: \[renderHeadroom, renderBalance, renderEvals, renderTokens, renderRounds, "
                      r"renderSavings, renderJobsLifetime\]", script)
-    assert re.search(r"health: \[renderBroken, renderComponents, renderDrift, renderHealth, renderLog, renderSettings, "
-                     r"renderAccounts, renderRouting, renderRoutingEditor, renderRules, renderNoWaiter\]", script)
+    assert re.search(r"health: \[renderBroken, renderComponents, renderDrift, renderDisk, renderHealth, renderLog, "
+                     r"renderSettings, renderAccounts, renderRouting, renderRoutingEditor, renderRules, renderNoWaiter\]", script)
     assert re.search(r"evals: \[renderEvals\],\n", script)
     assert re.search(r"settings: \[renderSettings, renderAccounts\]\n", script)
     assert [name for name, html in pages.items() if 'id="routing"' in html] == ["health.html"]
@@ -1042,3 +1042,117 @@ def test_a_phone_shows_device_blocks_and_stacked_broken_rows(tmp_path: Path, scr
     assert (layout.pop("live") == "LIVE") == script, layout
     assert layout == {"matrix": False, "devices": True, "blocks": 3, "head": False,
                       "rows": ["block"] * 3, "width": 375, "scroll": 375, "names": 0, "log": 0}
+
+
+GIB = 2**30
+DISK_ROWS = (
+    component_health.DiskReading("box", component_health.DiskKind.VHDX, 400 * GIB, None, None, NOW - 60),
+    component_health.DiskReading("box", component_health.DiskKind.WINDOWS, None, 346 * GIB, 81, NOW - 60),
+    component_health.DiskReading("box", component_health.DiskKind.DEVICE, None, 200 * GIB, 52, NOW - 60),
+    component_health.DiskReading("mac", component_health.DiskKind.DEVICE, None, None, None, None, "not probed"),
+)
+DISK_SHOWN = {
+    "disk-box-vhdx": ("warn", ["box", "Ubuntu-24.04 VHDX", "400 GB", "past line at or over 400 GB"]),
+    "disk-box-windows": ("", ["box", "B: (Windows volume)", "81% used, 346 GB free", "ok"]),
+    "disk-box-device": ("", ["box", "disk", "52% used, 200 GB free", "ok"]),
+    "disk-mac-device": ("muted", ["mac", "disk", "no reading (not probed)", "—"]),
+}
+DISK_LEGEND = ("Lines: VHDX at or over 400 GB · Windows volume under 200 GB free · "
+               "device disk at or over 85% used or under 20 GB free")
+
+
+def _with_disk(snapshot: dict, rows=DISK_ROWS) -> dict:
+    data = component_health.report_json(component_health.HealthReport(known=True, disk=rows), NOW)
+    snapshot["health"]["disk"] = data["disk"]
+    snapshot["health"]["thresholds"] = {**snapshot["health"]["thresholds"], **data["thresholds"]}
+    return snapshot
+
+
+def _disk_rows(markup: str) -> dict[str, tuple[str, list[str]]]:
+    rows = {}
+    for attrs, body in re.findall(r"<tr( [^>]*)>(.*?)</tr>", markup, flags=re.S):
+        found = _attrs(f"<tr{attrs}>")
+        cells = [_text(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", body, flags=re.S)]
+        rows[found["id"]] = (found.get("class", ""), cells[:3] + cells[4:])
+    return rows
+
+
+def _disk_ages(markup: str) -> list[str]:
+    return [_text(cells[3]) for cells in (re.findall(r"<td[^>]*>(.*?)</td>", body, flags=re.S)
+                                          for body in re.findall(r"<tr [^>]*>(.*?)</tr>", markup, flags=re.S))]
+
+
+def test_disk_panel_marks_the_reading_past_its_line(tmp_path: Path) -> None:
+    html = _no_script(render_pages(_with_disk(_snapshot(tmp_path)))["health.html"])
+    panel = _section(html, "disk")
+    assert _disk_rows(panel) == DISK_SHOWN
+    assert _disk_ages(panel) == ["1m 00s ago"] * 3 + ["—"]
+    assert '<span class="count warn">1 past line</span>' in panel
+    assert DISK_LEGEND in _text(panel)
+    order = _main_order(html)
+    assert order.index("versions") < order.index("disk") == order.index("health") - 1
+
+
+def test_disk_panel_without_an_alert_counts_its_readings(tmp_path: Path) -> None:
+    panel = _section(render_pages(_with_disk(_snapshot(tmp_path), DISK_ROWS[1:]))["health.html"], "disk")
+    assert '<span class="count">2 readings</span>' in panel
+    assert "past line" not in panel
+
+
+@pytest.mark.parametrize("disk", [None, []])
+def test_disk_panel_without_readings_says_so(tmp_path: Path, disk) -> None:
+    snapshot = _snapshot(tmp_path)
+    if disk is not None:
+        snapshot["health"]["disk"] = disk
+    panel = _section(render_pages(snapshot)["health.html"], "disk")
+    assert '<p class="empty">no disk readings</p>' in panel and "<table" not in panel
+
+
+@needs_node
+def test_script_disk_panel_draws_the_same_rows(tmp_path: Path) -> None:
+    out = _run_page(tmp_path, _with_disk(_snapshot(tmp_path)), "health", BAR + ["hud", "disk"])
+    panel = out["html"]["disk"]
+    assert _disk_rows(panel) == DISK_SHOWN
+    assert [age.endswith(" ago") for age in _disk_ages(panel)] == [True] * 3 + [False]
+    assert '<span class="count warn">1 past line</span>' in panel
+    assert DISK_LEGEND in _text(panel)
+
+
+@needs_node
+@pytest.mark.parametrize("disk", [None, []])
+def test_script_disk_panel_without_readings_says_so(tmp_path: Path, disk) -> None:
+    snapshot = _snapshot(tmp_path)
+    if disk is not None:
+        snapshot["health"]["disk"] = disk
+    panel = _run_page(tmp_path, snapshot, "health", BAR + ["hud", "disk"])["html"]["disk"]
+    assert '<p class="empty">no disk readings</p>' in panel and "<table" not in panel
+
+
+def _disk_snapshot(tmp_path: Path, vhdx_bytes: int) -> dict:
+    from tests import test_health
+
+    db, _ = test_health.make_db(tmp_path)
+    test_health.store(db).record_disk([
+        test_health.disk("box", "vhdx", size=vhdx_bytes, at=NOW - 60),
+        test_health.disk("box", "windows", free=346 * GIB, used=81, at=NOW - 60),
+        test_health.disk("box", "device", free=200 * GIB, used=52, at=NOW - 60)])
+    return test_health.snapshot(tmp_path, db, NOW)
+
+
+def test_a_disk_alert_is_an_attention_item_that_lands_on_its_row(tmp_path: Path) -> None:
+    snapshot = _disk_snapshot(tmp_path, 410 * GIB)
+    assert [item for item in snapshot["attention"]["items"] if item["kind"] == "disk"] == [
+        {"kind": "disk", "repo": "", "ticket_id": "", "component": "disk box Ubuntu-24.04 VHDX",
+         "link": "health.html#disk-box-vhdx", "detail": "410 GB (at or over 400 GB)"}]
+    pages = render_pages(snapshot)
+    html = pages["health.html"]
+    links = set(_strip_fragments(_section(_no_script(html), "attention-strip")))
+    links |= set(_strip_fragments(_section(pages["activity.html"], "attention")))
+    assert "disk-box-vhdx" in links
+    assert '<tr id="disk-box-vhdx" class="warn">' in html
+
+
+def test_a_disk_reading_below_its_line_is_no_attention_item(tmp_path: Path) -> None:
+    snapshot = _disk_snapshot(tmp_path, 400 * GIB - 1)
+    assert [item for item in snapshot["attention"]["items"] if item["kind"] == "disk"] == []
+    assert "disk-box-vhdx" not in _strip_fragments(render_pages(snapshot)["health.html"])
