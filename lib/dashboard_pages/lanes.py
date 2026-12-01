@@ -307,6 +307,7 @@ def _queue_lane(snapshot: dict) -> str:
                 f'<li><a href="{_e(ticket_page_href(row))}">{_bot(row["recipient"])}'
                 f'{_span("ticket", _job_label(row))}{_tier_chip(row)}</a>'
                 f'{_span("what", row["action"])}'
+                f'{_chip(row["ci_cause"], "warn") if row.get("ci_cause") else ""}'
                 f'{_when(row["age_seconds"], "waiting ")}{chip}'
                 f'<span class="belt" aria-hidden="true">{strip}</span></li>'
             )

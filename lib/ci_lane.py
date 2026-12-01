@@ -79,7 +79,9 @@ def _wait(ticket: dict | None) -> dict | None:
 
 
 def _card(row: dict, status: str, age: object, wait: dict | None, p: dict) -> dict:
-    text = wait["cause"] if wait and wait["cause"] and not p["total"] else progress_text(p)
+    text = progress_text(p)
+    if wait and wait["cause"]:
+        text = f"{wait['cause']} · {text}" if p["total"] else wait["cause"]
     return {**{name: row.get(name) for name in _REF}, "status": status, "age_seconds": age, "wait": wait,
             "progress": p, "progress_text": text}
 

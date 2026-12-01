@@ -2286,10 +2286,10 @@ def _read_db(
     paused: list[dict] = []
     ticket_info: dict[tuple[str, str], TicketInfo] = {}
     waiting_on: dict[tuple[str, str], str] = {}
+    ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
     if "tracked_tickets" in tables and "ticket_state" in tables:
         approvers = _hold_approvers(connection)
         wait_facts = max_actions.wait_facts(connection)
-        ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
         no_ci_bases = _no_ci_bases(connection, tables) if "no_ci_bases" in tables else {}
         state_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
         stuck_at = ", ".join([
@@ -2439,6 +2439,8 @@ def _read_db(
         item["flow"] = flows[key]
         if key in retries:
             item["retries"] = retries[key]
+        if ci_cause := ci_waits.get(key, {}).get("cause"):
+            item["ci_cause"] = ci_cause
     spent = ticket_totals(connection)
     ticket_records = {
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart)
