@@ -190,6 +190,8 @@ def test_question_parse_agrees_with_the_dispatcher(body: str) -> None:
     ("**Restatement**\nKeep the export flow.\n\n**Questions for the maintainer**\n- [product] Which format?\n\n"
      "## Questions\n- [product] Which color?",
      [asked("Which format?", tag="product"), asked("Which color?", tag="product")]),
+    ("**Restatement**\nKeep the export flow.\n\n**Questions for the maintainer**\nWhich format should we use?\n",
+     [asked("Which format should we use?")]),
     ("Restatement:\nKeep the export flow.\nScope:\nQuestions: [product] Which format?\n",
      [asked("Which format?", tag="product")]),
     ("## Questions: None.\n\n## Questions\n- Which cache size?\n",
@@ -232,6 +234,11 @@ def test_parse_questions_keeps_a_question_asked_before_the_first_questions_headi
     "**Questions:** which export format should the report use?",
     "The request says:\n**Questions** about old exports came up last week.",
     "The request says:\n**Questions:** which export format should the report use?",
+    "**Questions remain out of scope.**",
+    "**Questions remain out of scope**",
+    "**Questions about export formats?**",
+    "**Questions remain out of scope!**\nThe export keeps its columns.",
+    "The request says:\n\n**Questions about old exports**",
 ])
 def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restatement: str) -> None:
     body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])

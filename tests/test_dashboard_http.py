@@ -1676,6 +1676,9 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
     "**Questions** about export formats came up last week.",
     "**Questions:** which export format should the report use?",
     "The request says:\n**Questions** about old exports came up last week.",
+    "**Questions remain out of scope.**",
+    "**Questions remain out of scope**",
+    "**Questions remain out of scope!**\nThe export keeps its columns.",
 ])
 def test_a_written_question_handoff_leaves_its_restatement_out(
         ask_client: Client, fake_github, restatement: str) -> None:

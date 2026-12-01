@@ -1992,7 +1992,8 @@ STOP_OPENING = re.compile(
 )
 SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
 OPTION_LINE = re.compile(r"- (.+?): (.*)")
-STRUCTURAL_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?")
+BOLD_TITLE = re.compile(r"\*\*[^*]*[^*\s.!?]\*\*:?")
+STRUCTURAL_HEADING = re.compile(rf"#{{1,6}}\s+\S.*|{BOLD_TITLE.pattern}")
 LABEL_HEADING = re.compile(r"[^\W\d_][^:?]*:")
 SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
@@ -2092,14 +2093,14 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     if not is_question_handoff(first):
         return None
     lines = collapse_fences(rest)
-    headings: list[tuple[int, re.Match]] = []
+    headings: list[tuple[int, list[str]]] = []
     cut = None
     restatement = 0
     for i, line in enumerate(lines):
         heading = None if line is None else QUESTIONS_HEADING.fullmatch(line.strip())
         rank = title_rank(lines, i)
         if heading and (rank == 2 or is_questions_heading(heading, restatement > 0)):
-            headings.append((i, heading))
+            headings.append((i, [] if BOLD_TITLE.fullmatch(line.strip()) else inline_question(heading)))
             restatement = 0
         elif rank >= max(restatement, 1):
             restatement = rank if is_restatement_title(line) else 0
@@ -2110,8 +2111,8 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     preamble = lines[:min(headings[0][0], len(lines) if cut is None else cut)]
     asked = [q for q in section_questions(preamble) if q.tag or ASKS.search(q.text)]
     ends = [i for i, _ in headings[1:]] + [len(lines)]
-    return asked + [question for (start, heading), end in zip(headings, ends)
-                    for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
+    return asked + [question for (start, inline), end in zip(headings, ends)
+                    for question in section_questions([*inline, *lines[start + 1:end]])]
 
 
 def inline_question(heading: re.Match) -> list[str]:
