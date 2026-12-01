@@ -2017,7 +2017,7 @@ def _tool_metrics(
     ]
 
 
-def _percentile(values: list[float], pct: float) -> float | NoRatio:
+def percentile(values: list[float], pct: float) -> float | NoRatio:
     if not values:
         return NO_RATIO
     ordered = sorted(values)
@@ -2026,6 +2026,10 @@ def _percentile(values: list[float], pct: float) -> float | NoRatio:
     high = min(low + 1, len(ordered) - 1)
     weight = index - low
     return ordered[low] * (1.0 - weight) + ordered[high] * weight
+
+
+def shipped(repo: str, to_state: str) -> bool:
+    return to_state in ("merged", "done") or (repo == AUT0_REPO and to_state == "handed-off")
 
 
 def _cycle_times(
@@ -2042,15 +2046,14 @@ def _cycle_times(
         key = (str(repo), str(ticket_id))
         ts = float(at)
         first_at.setdefault(key, ts)
-        if to_state in ("merged", "done") or (key[0] == AUT0_REPO and to_state == "handed-off"):
-            if key not in finished_at:
-                finished_at[key] = ts
+        if shipped(key[0], to_state) and key not in finished_at:
+            finished_at[key] = ts
     hours = [
         max(0.0, (end - first_at[key]) / 3600.0)
         for key, end in finished_at.items()
         if window.contains(end) and key in first_at
     ]
-    return _percentile(hours, 0.50), _percentile(hours, 0.90)
+    return percentile(hours, 0.50), percentile(hours, 0.90)
 
 
 def _wasted_wakes(
