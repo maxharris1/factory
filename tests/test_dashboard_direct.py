@@ -370,6 +370,21 @@ def test_a_failed_warm_logs_one_line_and_the_next_attempt_waits_a_ttl(
     source.close()
 
 
+def test_after_a_failed_warm_and_close_a_reader_past_the_ttl_starts_no_build(tmp_path: Path) -> None:
+    clock = Clock()
+    lines: list[str] = []
+    source = DirectSnapshot(tmp_path / "absent.db", evals_dir=tmp_path / "evals",
+                            clock=clock, report=lines.append)
+    source.warm()
+    source._refresher.join(10)
+    assert len(lines) == 1
+    source.close()
+    clock.now += TTL_SECONDS
+    with pytest.raises(SnapshotUnavailable, match="database does not exist"):
+        source.read("status.json")
+    assert len(lines) == 1
+
+
 def test_close_joins_an_in_flight_refresh_and_no_refresh_starts_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

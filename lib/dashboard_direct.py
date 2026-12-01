@@ -16,7 +16,8 @@ no good build yet, `read` raises `SnapshotUnavailable`.
 
 `warm` starts the first build in a background thread, so readers that arrive
 during it wait on the lock and reuse it instead of paying for their own.
-`close` waits for a running build and stops any refresh from starting after.
+`close` waits for a running build and stops any build, first or refresh, from
+starting after.
 """
 
 from __future__ import annotations
@@ -205,7 +206,7 @@ class DirectSnapshot:
 
     def _first_build(self) -> dict[str, bytes]:
         with self._lock:
-            if self._bodies is None and self._clock() >= self._due:
+            if self._bodies is None and not self._closed and self._clock() >= self._due:
                 self._rebuild()
             if self._bodies is None:
                 raise SnapshotUnavailable(f"dashboard snapshot unavailable: {self._error}")
