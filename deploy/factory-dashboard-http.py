@@ -132,12 +132,15 @@ taken is removed after 120 seconds.
 
 GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 (session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
-in wait.comment_id, read with his token: id, author, created_at, url, text
+in wait.comment_id, or a tickets.json record of the same repo names as a
+visit job's verdict, read with his token: id, author, created_at, url, text
 (the body cut to 8000 characters), truncated and parsed. parsed holds the
 questions (text, options, default, tag) of the whole body when the comment is
 a kind=questions handoff. For a stop ask it holds the opening, the quotes
-(speaker, link, text) and the options (name, consequence). Otherwise it is
-{}. An unnamed id is 404 before GitHub is called. A comment is cached 60
+(speaker, link, text) and the options (name, consequence). For a kind=verdict
+handoff it holds the header's verdict word and the findings (id, text), the
+list items tagged `[blocking] f-<n>` outside fenced code, in body order.
+Otherwise it is {}. An unnamed id is 404 before GitHub is called. A comment is cached 60
 seconds, and a session past 30 GitHub reads in a minute gets 429
 rate-limited with retry_after.
 """
@@ -1853,11 +1856,19 @@ SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
 SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
+BLOCKING_FINDING = re.compile(
+    r"\[blocking\]\s+[*_`]*(f-[1-9][0-9]*)[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])\s*(?:[:\u2013\u2014-]\s*)?(.*)",
+    re.IGNORECASE,
+)
+
+
+def header_fields(first_line: str) -> list[str] | None:
+    header = ORCH_HEADER.fullmatch(first_line.strip())
+    return None if header is None else (header.group(1) or header.group(2) or "").split()
 
 
 def is_question_handoff(first_line: str) -> bool:
-    header = ORCH_HEADER.fullmatch(first_line.strip())
-    return header is not None and "kind=questions" in (header.group(1) or header.group(2) or "").split()
+    return "kind=questions" in (header_fields(first_line) or [])
 
 
 def collapse_fences(lines: list[str]) -> list[str | None]:
@@ -2010,6 +2021,21 @@ def parse_stop(body: str) -> StopAsk | None:
     return StopAsk(parts[0][0], tuple(quotes), tuple(AskOption(*option.groups()) for option in options))
 
 
+def parse_verdict(body: str) -> dict | None:
+    first, *rest = body.splitlines() or [""]
+    fields = header_fields(first) or []
+    if "kind=verdict" not in fields:
+        return None
+    verdict = next((field.removeprefix("verdict=") for field in fields if field.startswith("verdict=")), None)
+    findings = [
+        {"id": found.group(1), "text": found.group(2).strip()}
+        for line in collapse_fences(rest)
+        if line is not None and (item := LIST_ITEM.match(line))
+        and (found := BLOCKING_FINDING.fullmatch(item.group(2)))
+    ]
+    return {"kind": "verdict", "verdict": verdict, "findings": findings}
+
+
 def parse_ask(body: str) -> dict:
     stop = parse_stop(body)
     if stop is not None:
@@ -2018,7 +2044,7 @@ def parse_ask(body: str) -> dict:
     questions = parse_questions(body)
     if questions is not None:
         return {"kind": "questions", "questions": [question._asdict() for question in questions]}
-    return {}
+    return parse_verdict(body) or {}
 
 
 def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
@@ -2031,6 +2057,32 @@ def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
         and row["wait"].get("comment_id") == comment_id
         for row in (tickets if isinstance(tickets, list) else [])
     )
+
+
+def records_name_verdict(records: dict, repo: str, comment_id: str) -> bool:
+    return any(
+        isinstance(record, dict)
+        and isinstance(record.get("repo"), str)
+        and record["repo"].casefold() == repo.casefold()
+        and any(
+            isinstance(job, dict) and job.get("verdict") == comment_id
+            for visit in record.get("visits") or []
+            if isinstance(visit, dict)
+            for job in (visit.get("jobs") if isinstance(visit.get("jobs"), list) else [])
+        )
+        for record in records.values()
+    )
+
+
+def read_ticket_records(source: DirSource | DirectSource) -> dict:
+    try:
+        snapshot = json.loads(source.read("tickets.json") or b"null")
+    except SnapshotUnavailable:
+        raise ApiError(503, "snapshot-unavailable") from None
+    except ValueError:
+        return {}
+    records = snapshot.get("tickets") if isinstance(snapshot, dict) else None
+    return records if isinstance(records, dict) else {}
 
 
 def read_ask(comment_id: str, comment: dict) -> Ask:
@@ -2429,8 +2481,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             repo, comment_id = repos[0], ids[0]
             session = self._session(actions)
             require_approver(actions, session)
-            status = read_status(self.server.source)  # type: ignore[attr-defined]
-            if not snapshot_names_comment(status, repo, comment_id):
+            source = self.server.source  # type: ignore[attr-defined]
+            if not (snapshot_names_comment(read_status(source), repo, comment_id)
+                    or records_name_verdict(read_ticket_records(source), repo, comment_id)):
                 raise ApiError(404, "not-in-snapshot")
             ask = actions.asks.read(
                 session.session_id, repo, comment_id,
