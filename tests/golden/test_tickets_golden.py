@@ -12,7 +12,7 @@ GOLDEN = {
     "tickets.CSS": "381084a5f2be20182876d9794216aaa9cbc407e662e2db03d5ce202d9cb8d821",
     "tickets.SCRIPT_TICKETS": "2e95164e77f2bd8f01f577e8a081500688365797ae2dbb9c51574f8dcca383ea",
     "ticket_detail.CSS": "2d92ffacf1b6e95a557bc5db6ff603f9abac0ebbec6d91e5d11db227e14368fb",
-    "ticket_detail.SCRIPT": "2cbe906620d12df29a2751883bb4fc04a59d583a08e2ec95d493466d18568067",
+    "ticket_detail.SCRIPT": "532d4351702280a1387660ac0a85addd2cbdf36dbfbcf4d6986bf5d71b19bdd4",
     "__BOARD__": "611cc9d340cdc999b2086c8a76dad3a3170502fa3d7cfa41d439fa1f9eddf1b3",
     "__FLOWMAP__": "f1f5b59f415bb1819a43cc224e482179550367747cdb2569fcca9c2036264ba9",
     "seeded/__FLOWMAP__": "f1f5b59f415bb1819a43cc224e482179550367747cdb2569fcca9c2036264ba9",
