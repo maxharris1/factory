@@ -1,4 +1,4 @@
-"""The Backlog gate model (#2442): one row per blocker, what it starts, and who can clear it.
+"""The Backlog gate model (#2442) and page (#2494): one row per blocker, what it starts, and who can clear it.
 
 Who can clear a gate follows SPEC section 7, one resolver per row of its table.
 """
@@ -9,6 +9,8 @@ import re
 from typing import Callable, NamedTuple
 
 from lib.dashboard_pages.cockpit import inbox_tickets
+from lib.dashboard_pages.common import _e, _panel, ticket_page_href
+from lib.dashboard_pages.shell import px_strip
 
 _LINEAR = re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*")
 _WAITING = ("waiting-blocked", "waiting-capacity")
@@ -29,6 +31,7 @@ class Gate(NamedTuple):
     who: Who
     starts: list[dict]
     then: list[dict]
+    ticket: dict | None
 
 
 class _Context(NamedTuple):
@@ -38,9 +41,11 @@ class _Context(NamedTuple):
     tickets: dict[str, str | None]
     waiting: frozenset[str]
     repos: frozenset[str]
+    tracked: dict[str, dict]
 
 
-def ticket_key(repo: str, ticket_id: str) -> str:
+def ticket_key(repo: str, ticket_id: object) -> str:
+    ticket_id = str(ticket_id)
     if _LINEAR.fullmatch(ticket_id):
         return ticket_id
     return f"{repo.casefold()}#{ticket_id}"
@@ -77,6 +82,7 @@ def _context(snapshot: dict, items: list[dict]) -> _Context:
             str(row.get("repo") or "").casefold()
             for row in [*(snapshot.get("projects") or []), *items, *tickets]
         ),
+        tracked={key: row for row in [*tickets, *(snapshot.get("running") or [])] for key in _row_keys(row)},
     )
 
 
@@ -113,6 +119,8 @@ def _factory(ctx: _Context, key: str, blocker: dict | None) -> Who | None:
 
 
 def _nobody(ctx: _Context, key: str, blocker: dict | None) -> Who | None:
+    if blocker["note"]:
+        return None
     if _LINEAR.fullmatch(key) or key.rpartition("#")[0] in ctx.repos:
         return Who("nobody", "nobody yet", None, None, None)
     return None
@@ -123,8 +131,13 @@ _WHO: tuple[Callable[[_Context, str, dict | None], Who | None], ...] = (
 )
 
 
+def _feeder_item(item: dict) -> dict:
+    blocked_by = [{"path": None, "note": None, **entry} for entry in item.get("blocked_by") or []]
+    return {**item, "issue": str(item["issue"]), "blocked_by": blocked_by}
+
+
 def gates(snapshot: dict) -> list[Gate]:
-    items = (snapshot.get("feeder") or {}).get("items") or []
+    items = [_feeder_item(item) for item in (snapshot.get("feeder") or {}).get("items") or []]
     blocked = [item for item in items if item.get("state") == "waiting-blocked"]
     ctx = _context(snapshot, items)
     rows: dict[tuple | None, tuple[str, list[dict | None], list[dict]]] = {}
@@ -140,7 +153,7 @@ def gates(snapshot: dict) -> list[Gate]:
                 starts.append(item)
 
     def blocker(entries: list[dict | None]) -> dict | None:
-        return next((entry for entry in entries if entry and entry["note"] in _UNREADABLE), entries[0])
+        return min(entries, key=lambda entry: (entry["note"] not in _UNREADABLE, not entry["note"]) if entry else ())
 
     def then(starts: list[dict]) -> list[dict]:
         released = {key for item in starts for key in _item_keys(item)}
@@ -151,8 +164,116 @@ def gates(snapshot: dict) -> list[Gate]:
 
     out = [
         Gate(key, entry, next(filter(None, (resolve(ctx, key, entry) for resolve in _WHO)), _UNKNOWN),
-             starts, then(starts))
+             starts, then(starts), ctx.tracked.get(key))
         for key, entries, starts in rows.values()
         for entry in [blocker(entries)]
     ]
     return sorted(out, key=lambda gate: (-len(gate.starts), gate.key))
+
+
+TONE = {"you": "you", "bot": "bot", "nobody": "nobody"}
+TINT = {"you": "#ff9e64", "nobody": "#f7768e", "muted": "#8b93b8"}
+LEGEND = (("you", "you"), ("bot", "a bot working on it (the strip moves, in its colour)"), ("nobody", "nobody yet"))
+HEADINGS = ("In the way", "Who can clear it", "Starts when it clears", "Then")
+INTRO = (
+    "Tickets labelled ready in GitHub or Linear that have not entered the factory. "
+    "Each row is one thing in the way, who can clear it, and what starts when it clears."
+)
+
+
+def _short(repo: str, number: str) -> str:
+    return f"{repo.rpartition('/')[2]}#{number}"
+
+
+def _ref_label(ref: str) -> str:
+    return ref if _LINEAR.fullmatch(ref) else _short(*ref.rsplit("#", 1))
+
+
+_WHO_TEXT: dict[str, Callable[[str], str]] = {"holder": _ref_label}
+
+
+def _labels(items: list[dict]) -> list[str]:
+    seen: set[str] = set()
+    labels = []
+    for item in items:
+        repo, issue = item["repo"], item["issue"]
+        if _LINEAR.fullmatch(issue):
+            labels.append(issue)
+        elif repo.casefold() in seen:
+            labels.append(f"#{issue}")
+        else:
+            seen.add(repo.casefold())
+            labels.append(_short(repo, issue))
+    return labels
+
+
+def _strip(key: str, tone: str, bot: str | None = None) -> str:
+    if tone == "bot":
+        return px_strip(key, effect="field", tint="bot", bot=bot, height=8)
+    return px_strip(key, effect="static", tint=TINT[tone], height=8)
+
+
+def gate_id(gate: Gate) -> str:
+    if gate.blocker is None:
+        return "none"
+    return f"{gate.key} {gate.blocker['path']}" if gate.blocker["kind"] == "file" else gate.key
+
+
+def _way(gate: Gate) -> str:
+    blocker = gate.blocker
+    if blocker is None:
+        return "no blocker named"
+    ref = blocker["ref"]
+    if blocker["kind"] == "file":
+        head = f'<b class="m">{_e(blocker["path"])}</b><span>a file another ticket is changing</span>'
+    elif _LINEAR.fullmatch(ref):
+        head = f'<b class="m">{_e(ref)}</b>'
+    else:
+        repo, number = ref.rsplit("#", 1)
+        href = ticket_page_href(gate.ticket or {"repo": repo, "ticket_id": number})
+        head = f'<a class="m" href="{_e(href)}">{_e(_ref_label(ref))}</a>'
+    note = f'<span class="gate-note">{_e(blocker["note"])}</span>' if blocker["note"] else ""
+    return head + note
+
+
+def _who(gate: Gate) -> str:
+    who = gate.who
+    tone = TONE.get(who.kind, "muted")
+    text = _e(_WHO_TEXT.get(who.kind, str)(who.text))
+    detail = f" · {_e(who.detail)}" if who.detail else ""
+    link = f'<a href="{_e(who.href)}">Decide it →</a>' if who.href else ""
+    strip = _strip(f"gate-{gate_id(gate)}", tone, who.bot)
+    return f'{strip}<span class="who-{tone}">{text}{detail}</span>{link}'
+
+
+def _row(gate: Gate) -> str:
+    chips = "".join(f'<span class="tk">{_e(label)}</span>' for label in _labels(gate.starts))
+    then = " ".join(_e(label) for label in _labels(gate.then))
+    return (
+        f'<li class="gate" data-gate="{_e(gate_id(gate))}">'
+        f'<div class="gate-way">{_way(gate)}</div>'
+        f'<div class="gate-who">{_who(gate)}</div>'
+        f'<div class="gate-starts"><b class="gate-n">{len(gate.starts)}</b>{chips}</div>'
+        f'<div class="gate-then">{then}</div></li>'
+    )
+
+
+def _legend() -> str:
+    tones = "".join(f'<span class="legend-{tone}">{_strip(f"legend-{tone}", tone)}{_e(label)}</span>'
+                    for tone, label in LEGEND)
+    return f'<p class="gate-legend"><span class="lab">who can clear it</span>{tones}</p>'
+
+
+def _gates(rows: list[Gate]) -> str:
+    if not rows:
+        return '<p class="empty">Nothing is waiting behind a gate.</p>'
+    heads = "".join(f'<span class="lab">{_e(head)}</span>' for head in HEADINGS)
+    return f'<div class="gate-head">{heads}</div><ul class="gates">{"".join(map(_row, rows))}</ul>'
+
+
+def backlog_main(snapshot: dict) -> str:
+    inner = '<p class="sub">most tickets released first</p>' + _legend() + _gates(gates(snapshot))
+    return (
+        '<div id="backlog"><nav aria-label="Breadcrumb"><a href="tickets.html">Tickets</a> / Backlog</nav>'
+        f'<h1>Backlog</h1><p class="intro">{INTRO}</p>{_panel("bl-gates", "Gates", inner)}</div>'
+    )
