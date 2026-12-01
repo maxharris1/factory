@@ -11,13 +11,15 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import _blocked_by, render_pages
-from lib.dashboard_page import PAGES
+from lib.dashboard import _blocked_by, render_pages, render_static_assets, write_snapshot_pages
+from lib.dashboard_page import PAGES, render_page
 from lib.dashboard_pages import backlog
 from lib.dashboard_pages.ticket_detail import resolve_ticket, ticket_view
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
-from tests.test_dashboard_layout import _snapshot
+from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
+from tests.test_dashboard_layout import _snapshot, run_harness
 from tests.test_dashboard_pixelstrip import _node, needs_node
+from tests.test_dashboard_static import _serve
 from tests.test_dashboard_tickets2 import _css_selectors
 
 PACK = Path(__file__).parent / "fixtures" / "dashboard_backlog" / "status.json"
@@ -483,3 +485,105 @@ def test_the_pack_renders_the_ticket_page_for_every_row(pack: dict, tmp_path: Pa
     addresses = {f'{row["repo"]}#{row["ticket_id"]}' for row in pack["tickets"]}
     for address in sorted(addresses):
         assert "No ticket chosen" not in ticket_view(snapshot, address), address
+
+
+def _gates_body(page: str) -> str:
+    match = re.search(r'<div id="bl-gates-body">(.*)</div></section></div>', page, flags=re.S)
+    assert match, "backlog.html wraps the gate rows in #bl-gates-body"
+    return match.group(1)
+
+
+def _item(issue: str, reason: str | None) -> dict:
+    blocked_by = {} if reason is None else {"blocked_by": _blocked_by(reason, C)}
+    return {"repo": C, "issue": issue, "state": "waiting-blocked", **blocked_by}
+
+
+def _variant(pack: dict, case: str) -> dict:
+    snapshot = copy.deepcopy(pack)
+    items = snapshot["feeder"]["items"]
+    if case == "holder-and-bot":
+        _holder_and_bot(snapshot)
+    elif case == "no-feeder":
+        snapshot["feeder"] = None
+    elif case == "no-blocked-by":
+        snapshot["feeder"]["items"] = [_item("8", None)]
+    elif case == "named-twice":
+        snapshot["feeder"]["items"] = [_item("2", f"waiting on #1, {C.upper()}#1")]
+    elif case.startswith("unreadable-"):
+        reasons = {"20": "waiting on a blocker cycle: #20 -> #10 -> #20", "30": "waiting on #10 (status unreadable)"}
+        first = case.removeprefix("unreadable-")
+        snapshot["feeder"]["items"] = [_item(issue, reasons[issue]) for issue in sorted(reasons, key=lambda i: i != first)]
+    elif case.startswith("closed-"):
+        reasons = {"20": "waiting on #70", "30": "waiting on #70 (closed as not planned)"}
+        first = case.removeprefix("closed-")
+        snapshot["feeder"]["items"] = [_item(issue, reasons[issue]) for issue in sorted(reasons, key=lambda i: i != first)]
+    elif case == "then-skips-starts":
+        second = next(item for item in items if item["issue"] == "102")
+        second["blocked_by"] = _blocked_by("waiting on #50, #101", C)
+    elif case.startswith("drop-"):
+        drop = case.removeprefix("drop-").split("-")
+        ticket = {"repo": C, "ticket_id": "77", "source": "#77", "pr": "77"}
+        tickets, running = pack["tickets"][0], pack["running"][0]
+        state = "review" if "you" in drop else "waiting-max"
+        snapshot["tickets"] = [] if "factory" in drop else [dict(tickets, **ticket, state=state, wait=None)]
+        snapshot["attention"]["items"] = [] if "driver" in drop else [dict(ticket, kind="needs-attention", detail="ci-stale")]
+        snapshot["running"] = [] if "bot" in drop else [dict(running, **ticket, recipient="claude")]
+        snapshot["feeder"]["items"] = [_item("199", "waiting on #77")]
+    elif case == "awaiting-ok":
+        snapshot["tickets"] = [dict(pack["tickets"][0], repo=C, ticket_id="77", source="#77", pr="77",
+                                    state="merge-queue", wait={"why": "awaiting-ok", "comment_id": None, "detail": None})]
+        snapshot["feeder"]["items"] = [_item("199", "waiting on #77")]
+    elif case == "tracked-by-source":
+        snapshot["feeder"]["items"] = [_item("199", "waiting on #50"), _item("198", "waiting on AUT-9")]
+    return snapshot
+
+
+PARITY = (
+    "pack", "holder-and-bot", "no-feeder", "no-blocked-by", "named-twice", "unreadable-20", "unreadable-30",
+    "closed-20", "closed-30", "then-skips-starts", "drop-", "drop-you", "drop-you-driver", "drop-you-driver-bot",
+    "drop-you-driver-bot-factory", "awaiting-ok", "tracked-by-source",
+)
+
+
+@needs_node
+@pytest.mark.parametrize("case", PARITY)
+def test_the_script_draws_the_gates_the_server_draws(pack: dict, tmp_path: Path, case: str) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **_variant(pack, case)}
+    out = run_harness(tmp_path / "run", POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "backlog",
+                      ["bl-gates-body"], [])
+    assert out["html"]["bl-gates-body"] == _gates_body(render_page(snapshot, "backlog.html"))
+
+
+@needs_node
+def test_a_poll_redraws_the_gates_and_keeps_each_strip_key(pack: dict, tmp_path: Path) -> None:
+    first = {**_snapshot(tmp_path / "seed"), **pack}
+    later = {**first, **_variant(pack, "holder-and-bot"), "generated_at_epoch": first["generated_at_epoch"] + 5}
+    out = run_harness(tmp_path / "run", POLL_HARNESS, render_static_assets(first)["app.js"], first, "backlog",
+                      ["bl-gates-body"], [["poll", later]])
+    drawn = out["html"]["bl-gates-body"]
+    assert drawn == _gates_body(render_page(later, "backlog.html"))
+    assert set(_px_keys(_gates_body(render_page(first, "backlog.html")))) < set(_px_keys(drawn))
+
+
+def test_the_backlog_page_is_served_under_the_strict_csp(pack: dict, tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    write_snapshot_pages(site, {**_snapshot(tmp_path / "seed"), **pack})
+    mod, server, thread, request = _serve(site)
+    try:
+        status, headers, body = request("/backlog.html")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert status == 200
+    assert headers["content-security-policy"] == mod.SECURITY_HEADERS["Content-Security-Policy"]
+    page = body.decode("utf-8")
+    assert '<script src="/app.js" defer></script>' in page
+    assert "<script>" not in page and "<style>" not in page
+    assert not re.search(r"\son[a-z]+\s*=", page, flags=re.I)
+    for forbidden in ("http://", "https://", "url(", "data:", "@import", "//cdn"):
+        assert forbidden not in page, forbidden
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch(",
+                 "requestAnimationFrame(", "http", "//"):
+        assert sink not in backlog.SCRIPT, sink
