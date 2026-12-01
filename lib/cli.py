@@ -24,7 +24,6 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import FrameType
-from typing import Any
 
 from lib import (
     codex_rollout,
@@ -58,7 +57,7 @@ from lib.factory_md import EXAMPLE_PATHS, QA_RUNNERS, FactoryConfig, load_factor
 from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
-from lib.harness_env import CPU_CAP, account_environ, harness_env
+from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
 from lib.harnesses import all_drivers
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
@@ -114,7 +113,6 @@ from lib.pre_ready import (
 )
 from lib.queue import (
     MAX_INVALID_HANDOFFS,
-    SLOTS_TABLE,
     SUBMITTED_INVALID,
     ClaimProofError,
     Proof,
@@ -213,6 +211,7 @@ from lib.commands.ops import (
     _usage_migrate,
     _usage_refresh,
 )
+from lib.commands.job_run import _has_slots, _proof_refusal, _slot_value
 
 # `orch job run` could not start a remote job (preflight or checkout failed,
 # #94) and requeued it: EX_TEMPFAIL, nothing ran, try again.
@@ -243,6 +242,7 @@ commands:
   job              run, heartbeat, finish or cancel a job
   gc               remove stale job worktrees with no changes
   cleanup          delete finished job checkouts on every device, or one bot's with --bot (#928)
+  prune            free disk on the orch host: job checkouts, orch.db copies, caches, bot homes (#2284)
   dashboard        write (and optionally push) the read-only status snapshot
   linear-webhook   serve the Linear webhook listener that marks issues dirty
   health           component heartbeats: report or forget (issue #92)
@@ -813,6 +813,10 @@ def main(argv: list[str] | None = None) -> int:
         from lib import job_cleanup
 
         return job_cleanup.main(argv[1:])
+    if argv[0] == "prune":
+        from lib import wsl_prune
+
+        return wsl_prune.main(argv[1:])
     if argv[0] == "settings":
         from lib import settings_apply
 
@@ -1356,83 +1360,6 @@ def _done_settled(
     return None
 
 
-def _proof_refusal(queue: SQLiteJobQueue, job_id: str) -> str | None:
-    """Why this process may not write to a running job, or None when it may (#127).
-
-    A running job takes heartbeat, done and job run only from a process
-    whose ORCH_JOB_PROOF (lib/job_token.py) matches the claim's token
-    (jobs.claim_token_hash) or its autostart run's token (the slot's
-    run_token_hash, #96). Only hashes are compared. There is no
-    process-tree check: a sandbox in its own PID namespace (Codex) cannot
-    see the run, but it inherits the token.
-    """
-    with queue.connect() as connection:
-        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        slot = (
-            connection.execute(
-                f"SELECT * FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if _has_slots(connection)
-            else None
-        )
-    if row is None:
-        raise QueueError(f"unknown job {job_id!r}")
-    if row["state"] != "running":
-        return None
-    # Codex PR #82 r2 F2.4: this path never opens a DevicePool or an
-    # initializing queue, so a column may predate this code; it reads as NULL.
-    claim_hash = _slot_value(row, "claim_token_hash")
-    run_hash = _slot_value(slot, "run_token_hash")
-    token = job_token.presented(os.environ)
-    if job_token.matches(token, claim_hash) or job_token.matches(token, run_hash):
-        return None
-    autostart = _slot_value(slot, "autostart_pid")
-    if autostart is not None:
-        if run_hash is None:
-            why = (
-                "its claim has no run token (claimed before run tokens, #96, or its "
-                "orch job run has not started), so no ORCH_JOB_PROOF can finish it"
-            )
-        elif token is None:
-            why = "this process has no ORCH_JOB_PROOF from that run"
-        else:
-            why = "the ORCH_JOB_PROOF this process holds is not that run's"
-        return (
-            f"job {job_id} was claimed by its autostart waiter (pid {autostart}), "
-            "whose harness run finishes it; only that run may call orch job done, so a "
-            f"bot turn must not run or post for it; {why}. Nothing changed"
-        )
-    if claim_hash is None and run_hash is None:
-        why = (
-            "its claim has no token (claimed before claim tokens, #127), "
-            "so no ORCH_JOB_PROOF can prove it; T6 ends it"
-        )
-    elif token is None:
-        why = "this process has no ORCH_JOB_PROOF"
-    else:
-        why = "the ORCH_JOB_PROOF this process holds is not this claim's"
-    return (
-        f"job {job_id} is running under a claim this process cannot prove; run it "
-        f"with ORCH_JOB_PROOF set to the proof orch wait printed; {why}. Nothing changed"
-    )
-
-
-def _slot_value(slot: sqlite3.Row | None, name: str) -> Any:
-    """A slot column, or None when there is no slot or the column predates it."""
-    if slot is None or name not in slot.keys():
-        return None
-    return slot[name]
-
-
-def _has_slots(connection: sqlite3.Connection) -> bool:
-    return (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (SLOTS_TABLE,)
-        ).fetchone()
-        is not None
-    )
-
-
 def _job_run(argv: list[str]) -> int:
     """`orch job run`; with --status-file, its exit status is left there (#87 F1.4).
 
@@ -1588,6 +1515,8 @@ def _job_run_command(argv: list[str]) -> int:
     inherited = {name: value for name, value in os.environ.items() if name != job_token.PROOF_ENV}
     inherited.update({**job_env, DB_ENV: str(database), **harness_env(owner)})
     environment = account_environ(inherited, owner, placed.account_home)
+    if not placed.remote:
+        environment.update(shared_cache_env(environment))
     if proof is not None and not placed.remote:
         # Not sent to a remote device: it would be on the ssh command line.
         environment[job_token.PROOF_ENV] = proof
@@ -1690,6 +1619,7 @@ def _job_run_command(argv: list[str]) -> int:
             )
         made = None
         if args.worktree and not placed.remote:
+            never_index(worktrees.work_root(args.work_root))
             made = worktrees.prepare(
                 worktrees.work_root(args.work_root),
                 args.job_id,

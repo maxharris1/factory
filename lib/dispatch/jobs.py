@@ -1130,6 +1130,7 @@ class JobsMixin:
                 back_to=_queue_state(polled.factory.ship if polled else "handoff"),
                 job_id=job.id,
                 why=f"job {job.id} failed",
+                ticket=polled,
             )
             self.queue.mark_failure_handled(job.id)
             if counted == "update-failed-1" and polled is not None:

@@ -28,10 +28,11 @@ strict form; otherwise the brief says it is missing and points at the data.
 The brief is passed to the harness on stdin and as a file, never in an argv.
 
 A job placed on a remote device (issue #85) gets the same brief with two
-differences: its working directory is the job directory on that device
-(`$ORCH_JOB_WORKDIR`), and since the device has no orch.db, the harness does
-not run `orch job done`. It ends its output with `ORCH-HANDOFF: <comment-id>`
-(or `ORCH-HANDOFF: failed`) and the waiter runs `orch job done` on the box.
+differences: its working directory is the job's checkout in the job
+directory on that device (`$ORCH_JOB_WORKTREE`), and since the device has no
+orch.db, the harness does not run `orch job done`. It ends its output with
+`ORCH-HANDOFF: <comment-id>` (or `ORCH-HANDOFF: failed`) and the waiter runs
+`orch job done` on the box.
 
 The package splits the renderer by part: `common` (job facts and the shared
 sections), `context` (factory.md), `rules`, `skills`, and one module per job

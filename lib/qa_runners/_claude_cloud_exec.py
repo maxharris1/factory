@@ -495,6 +495,25 @@ def _branch_slug(base_ref: str) -> str:
     return f"{cleaned[:48]}-{digest}"
 
 
+def checkout_lock_path(checkout: Path) -> Path:
+    return checkout.parent / f"{checkout.name}.lock"
+
+
+def checkout_staging_path(checkout: Path) -> Path:
+    return checkout.parent / f".{checkout.name}.init"
+
+
+def checkout_entry_locks(entry: Path) -> tuple[Path, ...]:
+    staged = re.fullmatch(r"\.(.+)\.init", entry.name)
+    if staged and staged[1] not in (".", ".."):
+        return checkout_lock_path(entry), checkout_lock_path(entry.with_name(staged[1]))
+    return (checkout_lock_path(entry),)
+
+
+def cache_lock_path(repo_cache: Path) -> Path:
+    return repo_cache.with_suffix(".lock")
+
+
 def _lane_stem(lane_id: str) -> str:
     return hashlib.sha256(lane_id.encode("utf-8")).hexdigest()[:24]
 
@@ -1035,7 +1054,7 @@ def _prepare_checkout(
             ):
                 _remove_path(checkout)
                 checkout.parent.mkdir(parents=True, exist_ok=True)
-                staging = checkout.parent / f".{checkout.name}.init"
+                staging = checkout_staging_path(checkout)
                 assert_safe_host_path(staging, home=home)
                 _remove_path(staging)
                 git_ok("init", "--quiet", str(staging))
@@ -1311,11 +1330,11 @@ def _launch_session(
     owner, name = req.repo.split("/", 1)
     repo_cache = cache_root / f"{owner}__{name}.git"
     assert_safe_host_path(repo_cache, home=home)
-    cache_lock = assert_safe_host_path(cache_root / f"{owner}__{name}.lock", home=home)
+    cache_lock = assert_safe_host_path(cache_lock_path(repo_cache), home=home)
 
     raw_checkout = work_root / "checkouts" / f"{owner}__{name}" / _branch_slug(req.base_ref)
     assert_safe_host_path(raw_checkout, home=home)
-    checkout_lock = assert_safe_host_path(raw_checkout.parent / f"{raw_checkout.name}.lock", home=home)
+    checkout_lock = assert_safe_host_path(checkout_lock_path(raw_checkout), home=home)
 
     with _file_lock(checkout_lock):
         checkout = _prepare_checkout(

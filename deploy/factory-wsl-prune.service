@@ -1,0 +1,10 @@
+[Unit]
+Description=Factory WSL prune: finished job checkouts and old orch.db copies
+
+[Service]
+Type=oneshot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/factory/deploy/wsl-prune.sh run
+SuccessExitStatus=75
+Nice=10
+IOSchedulingClass=idle

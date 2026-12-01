@@ -24,10 +24,18 @@ from pathlib import Path
 import pytest
 
 from lib import device_monitor, device_pool, exposure, job_run, live_settings, process_tree, remote, telemetry
+from lib.device_memory import MemoryReading, linux_reading
 from lib.device_monitor import DeviceMonitor, remote_target, stranded
 from lib.device_pool import DevicePool, hold_memory
 from lib.dispatcher import Dispatcher
-from lib.harness_env import CPU_CAP, account_tokens, cpu_cap_env, cpu_window, harness_env
+from lib.harness_env import (
+    CPU_CAP,
+    SHARED_CACHES,
+    account_tokens,
+    cpu_cap_env,
+    cpu_window,
+    harness_env,
+)
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.suite_slot import LIMIT_ENV
@@ -3262,6 +3270,40 @@ def test_remote_harness_never_sees_a_profile_token_however_declared(
     assert PROFILE_SENTINEL not in seen.values()
 
 
+@pytest.mark.parametrize("profile", [{}, {"DENO_DIR": "/mine"}], ids=["shared", "profile-deno-dir"])
+def test_remote_harness_finds_the_shared_caches_its_profile_leaves_unset(
+    tmp_path: Path, profile: dict[str, str]
+) -> None:
+    ssh = Ssh(tmp_path)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    home = tmp_path / "bot-home"
+    home.mkdir()
+    exports = {"FACTORY_SHARED_CACHE": str(cache), **profile}
+    (home / ".bash_profile").write_text(
+        "".join(f"export {name}={value}\n" for name, value in exports.items()), encoding="utf-8"
+    )
+    target = remote.RemoteTarget(
+        device="pc",
+        alias="fakepc-codex-bot",
+        user="codex-bot",
+        workdir_root=str(tmp_path / "work"),
+        job_id="abc123",
+        tag=uuid.uuid4().hex,
+    )
+    report = tmp_path / "report.json"
+    dump = f"import json, os\njson.dump(dict(os.environ), open({str(report)!r}, 'w'))\n"
+    script = remote.start_script(target, [sys.executable, "-c", dump], {})
+    result = subprocess.run(
+        remote.ssh_argv(target, script), capture_output=True, text=True, timeout=30,
+        env={**ssh.env(), "FAKE_SSH_HOME": str(home)},
+    )
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(report.read_text(encoding="utf-8"))
+    shared = {name: str(cache / sub) for name, sub in SHARED_CACHES.items()}
+    assert {name: seen.get(name) for name in SHARED_CACHES} == {**shared, **profile}
+
+
 @pytest.mark.parametrize("name", SCRUBBED)
 def test_remote_start_refuses_when_a_profile_token_cannot_be_dropped(tmp_path: Path, name: str) -> None:
     ssh = Ssh(tmp_path)
@@ -3560,7 +3602,7 @@ def memory_setup(tmp_path: Path, readings: dict, *, config: MachinesConfig | Non
         reading = readings[device.name]
         if isinstance(reading, Exception):
             raise reading
-        return reading
+        return linux_reading(*reading)
 
     monitor = DeviceMonitor(pool, config, FakeTransport(), memory=reader)
     return queue, pool, monitor, read, now
@@ -3576,9 +3618,9 @@ def test_an_over_limit_device_is_held_180s_renewed_each_poll_and_a_good_reading_
     held = monitor.check_memory(lines.append)
 
     assert read == ["box", "pc"]
-    assert held == (("box", "memory-wait: MemAvailable 6.0 GiB < 8 GiB"),)
-    assert memory_rows(queue) == {"box": (1180.0, "memory-wait: MemAvailable 6.0 GiB < 8 GiB")}
-    assert lines == ["memory-wait on box: memory-wait: MemAvailable 6.0 GiB < 8 GiB"]
+    assert held == (("box", "memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB"),)
+    assert memory_rows(queue) == {"box": (1180.0, "memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB")}
+    assert lines == ["memory-wait on box: memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB"]
 
     readings["box"] = (AMPLE, PRESSED)
     now[0] = 1060.0
@@ -3624,7 +3666,7 @@ def test_memory_is_read_outside_any_database_transaction(tmp_path: Path) -> None
             free.append(device.name)
         finally:
             other.close()
-        return (AMPLE, CALM)
+        return linux_reading(AMPLE, CALM)
 
     DeviceMonitor(pool, config, FakeTransport(), memory=reader).check_memory(lambda _l: None)
     assert free == ["box", "pc"]
@@ -3641,12 +3683,23 @@ def test_a_disabled_or_draining_device_is_never_read(tmp_path: Path) -> None:
     assert read == []
 
 
-class MemoryTransport(FakeTransport):
-    """Runs each SSH script locally with /proc swapped for a fake device's dir."""
+def fake_tools(root: Path, **outputs: str | None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for name, text in outputs.items():
+        path = root / name
+        body = "exit 1\n" if text is None else f"cat <<'END'\n{text}END\n"
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(0o755)
+    return root
 
-    def __init__(self, proc: Path):
+
+class MemoryTransport(FakeTransport):
+    """Runs SSH scripts locally with /proc swapped for a fake device's dir, other argv as given, `bin` first on PATH."""
+
+    def __init__(self, proc: Path, bin: Path | None = None):
         super().__init__()
         self.proc = proc
+        self.bin = bin or fake_tools(proc.with_name(f"{proc.name}-bin"), uname="Linux\n")
         self.code: int | None = None
         self.captured: list[tuple[list[str], float]] = []
 
@@ -3655,8 +3708,9 @@ class MemoryTransport(FakeTransport):
         if self.code is not None:
             return remote.Called(self.code, "", "ssh: connect to host fakepc: timed out")
         result = subprocess.run(
-            ["sh", "-c", argv[-1].replace("/proc/", f"{self.proc}/")],
+            ["sh", "-c", argv[-1].replace("/proc/", f"{self.proc}/")] if argv[0] == "ssh" else list(argv),
             capture_output=True, text=True, timeout=timeout, check=False,
+            env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"},
         )
         return remote.Called(result.returncode, result.stdout, result.stderr)
 
@@ -3684,11 +3738,12 @@ def real_reader_setup(tmp_path: Path):
         DevicePool(queue, config),
         config,
         transport,
-        memory=functools.partial(device_monitor.read_memory, transport, proc=box),
+        memory=functools.partial(device_monitor.read_memory, transport, proc=box, darwin=False),
     )
     return queue, monitor, transport, box, pc, now
 
 
+@pytest.mark.device_memory
 def test_a_remote_device_is_read_in_one_ssh_call_with_a_10_second_timeout(tmp_path: Path) -> None:
     queue, monitor, transport, box, pc, now = real_reader_setup(tmp_path)
     fake_proc(pc, LOW, CALM)
@@ -3696,12 +3751,12 @@ def test_a_remote_device_is_read_in_one_ssh_call_with_a_10_second_timeout(tmp_pa
 
     held = monitor.check_memory(lines.append)
 
-    assert held == (("pc", "memory-wait: MemAvailable 6.0 GiB < 8 GiB"),)
+    assert held == (("pc", "memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB"),)
     [(argv, timeout)] = transport.captured
     assert timeout == 10.0
     assert argv[0] == "ssh" and argv[-2].startswith("fakepc-")
     assert "/proc/meminfo" in argv[-1] and "/proc/pressure/memory" in argv[-1]
-    assert lines == ["memory-wait on pc: memory-wait: MemAvailable 6.0 GiB < 8 GiB"]
+    assert lines == ["memory-wait on pc: memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB"]
 
     fake_proc(pc, AMPLE, PRESSED)
     fake_proc(box, AMPLE, PRESSED)
@@ -3714,6 +3769,7 @@ def test_a_remote_device_is_read_in_one_ssh_call_with_a_10_second_timeout(tmp_pa
     assert len(transport.captured) == 2
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize("code", [255, 124])
 def test_a_failed_or_timed_out_ssh_read_is_logged_and_clears_the_hold(
     tmp_path: Path, code: int
@@ -3750,10 +3806,11 @@ def test_a_reader_that_raises_fails_open_for_that_device_alone(tmp_path: Path) -
     assert "memory-wait off box" in [line.split(" (")[0] for line in lines]
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize(
     ("meminfo", "pressure", "reason"),
     [
-        (LOW, None, "memory-wait: MemAvailable 6.0 GiB < 8 GiB"),
+        (LOW, None, "memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB"),
         (None, PRESSED, "memory-wait: PSI some avg10 42 > 10"),
         ("MemAvailable: garbage kB\n", PRESSED, "memory-wait: PSI some avg10 42 > 10"),
         (AMPLE, None, None),
@@ -3776,6 +3833,7 @@ def test_a_missing_file_is_logged_and_a_good_reading_of_the_other_still_judges(
         assert any(line.startswith("memory read box") and missing in line for line in lines)
 
 
+@pytest.mark.device_memory
 def test_a_device_with_no_proc_is_never_held(tmp_path: Path) -> None:
     queue, monitor, transport, box, pc, now = real_reader_setup(tmp_path)
     fake_proc(pc, LOW, PRESSED)
@@ -3792,6 +3850,92 @@ def test_a_device_with_no_proc_is_never_held(tmp_path: Path) -> None:
     assert len(transport.captured) == 4
 
 
+MEMSIZE_16G = "17179869184\n"
+VM_STAT_LOW = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               21012.
+Pages active:                            401554.
+Pages inactive:                          389727.
+Pages speculative:                         9261.
+Pages wired down:                        150000.
+"""
+VM_STAT_AMPLE = VM_STAT_LOW.replace("389727.", "689727.")
+
+
+def mac_reader_setup(tmp_path: Path, vm_stat: str | None):
+    queue, monitor, transport, _, pc, now = real_reader_setup(tmp_path)
+    shutil.rmtree(pc)
+    fake_tools(transport.bin, uname="Darwin\n", sysctl=MEMSIZE_16G, vm_stat=vm_stat)
+    return queue, monitor, transport, now
+
+
+def test_a_mac_device_is_read_from_sysctl_and_vm_stat_in_one_ssh_call(tmp_path: Path) -> None:
+    queue, monitor, transport, now = mac_reader_setup(tmp_path, VM_STAT_LOW)
+    lines: list[str] = []
+
+    held = monitor.check_memory(lines.append)
+
+    reason = "memory-wait: available 6.4 GiB of 16.0 GiB < 8 GiB"
+    assert held == (("pc", reason),)
+    [(argv, timeout)] = transport.captured
+    assert timeout == 10.0
+    assert "sysctl -n hw.memsize" in argv[-1] and "vm_stat" in argv[-1]
+    assert lines == [f"memory-wait on pc: {reason}"]
+
+    fake_tools(transport.bin, vm_stat=VM_STAT_AMPLE)
+    now[0] = 1060.0
+    assert monitor.check_memory(lines.append) == ()
+    assert memory_rows(queue) == {}
+    assert lines[1:] == ["memory-wait off pc"]
+
+
+def test_a_mac_whose_vm_stat_fails_is_logged_by_name_and_never_held(tmp_path: Path) -> None:
+    queue, monitor, _, _ = mac_reader_setup(tmp_path, None)
+    lines: list[str] = []
+
+    assert monitor.check_memory(lines.append) == ()
+
+    assert memory_rows(queue) == {}
+    assert lines == ["memory read pc: vm_stat missing"]
+
+
+@pytest.mark.device_memory
+@pytest.mark.parametrize(
+    ("memsize", "vm_stat", "reading"),
+    [
+        (MEMSIZE_16G, VM_STAT_LOW, MemoryReading(available=420000 * 16384, total=17179869184)),
+        (None, VM_STAT_LOW, MemoryReading(available=420000 * 16384, missing=("sysctl -n hw.memsize",))),
+    ],
+)
+def test_a_mac_orch_host_runs_sysctl_and_vm_stat_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memsize, vm_stat, reading
+) -> None:
+    tools = fake_tools(tmp_path / "bin", sysctl=memsize, vm_stat=vm_stat)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    transport = MemoryTransport(tmp_path / "proc")
+    device = config_of(machines_file(tmp_path)).devices[0]
+
+    assert device_monitor.read_memory(transport, device, True, darwin=True) == reading
+    assert [argv for argv, _ in transport.captured] == [["sysctl", "-n", "hw.memsize"], ["vm_stat"]]
+
+
+@pytest.mark.device_memory
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the real Mac's sysctl and vm_stat")
+def test_real_mac_memory_reads_on_the_host_and_over_ssh(tmp_path: Path) -> None:
+    memsize = int(
+        subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=True).stdout
+    )
+    [pc] = [d for d in config_of(machines_file(tmp_path)).devices if d.name == "pc"]
+    over_ssh = MemoryTransport(tmp_path / "proc", bin=fake_tools(tmp_path / "bin"))
+
+    for on_host in (True, False):
+        reading = device_monitor.read_memory(over_ssh, pc, on_host)
+        print(f"on_host={on_host} {reading} hw.memsize={memsize}")
+        assert reading.total == memsize
+        assert reading.available is not None and 0 < reading.available <= memsize
+        assert reading.missing == () and reading.psi_avg10 is None
+    assert [argv[0] for argv, _ in over_ssh.captured] == ["sysctl", "vm_stat", "ssh"]
+
+
 def test_the_poll_checks_memory_and_logs_each_enter_and_leave(tmp_path: Path) -> None:
     readings = {"box": (AMPLE, CALM), "pc": (LOW, CALM)}
     now = [1000.0]
@@ -3806,18 +3950,18 @@ def test_the_poll_checks_memory_and_logs_each_enter_and_leave(tmp_path: Path) ->
         review_actions=FakeReviewActions(),
         grok_delivery=FakeGrokDelivery(),
         devices=DeviceMonitor(
-            DevicePool(queue, config), config, FakeTransport(), memory=lambda d, _on_host: readings[d.name]
+            DevicePool(queue, config), config, FakeTransport(), memory=lambda d, _on_host: linux_reading(*readings[d.name])
         ),
         log=lines.append,
     )
     dispatcher.reconcile_jobs()
-    assert memory_rows(queue) == {"pc": (1180.0, "memory-wait: MemAvailable 6.0 GiB < 8 GiB")}
+    assert memory_rows(queue) == {"pc": (1180.0, "memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB")}
     readings["pc"] = (AMPLE, CALM)
     poll_at(now, dispatcher, 1060.0)
     assert memory_rows(queue) == {}
     memory_lines = [line for line in lines if line.startswith("memory")]
     assert memory_lines == [
-        "memory-wait on pc: memory-wait: MemAvailable 6.0 GiB < 8 GiB",
+        "memory-wait on pc: memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB",
         "memory-wait off pc",
     ]
 
@@ -3870,6 +4014,7 @@ def blocked_devices(dispatcher: Dispatcher) -> set[str]:
     return set(device_pool.placement_blocks(dispatcher.queue, dispatcher.devices.config, None).devices)
 
 
+@pytest.mark.device_memory
 @pytest.mark.parametrize(
     "recovered", [(AMPLE, CALM), (None, None), TimeoutError("ssh timed out")]
 )
@@ -3882,7 +4027,7 @@ def test_clearing_a_memory_hold_neither_prolongs_nor_erases_an_unreachable_backo
         reading = readings[device.name]
         if isinstance(reading, Exception):
             raise reading
-        return reading
+        return linux_reading(*reading)
 
     now = [1000.0]
     dispatcher = memory_poller(tmp_path, now, config_of(machines_file(tmp_path)), reader)
@@ -3899,6 +4044,7 @@ def test_clearing_a_memory_hold_neither_prolongs_nor_erases_an_unreachable_backo
     assert "box" not in blocked_devices(dispatcher), "the memory renewals never extended it"
 
 
+@pytest.mark.device_memory
 def test_the_orch_host_is_read_directly_even_when_it_is_not_the_local_device(
     tmp_path: Path,
 ) -> None:
@@ -3923,7 +4069,7 @@ devices:
     transport = MemoryTransport(fake_proc(tmp_path / "ssh-proc", AMPLE, CALM))
     now = [1000.0]
     dispatcher = memory_poller(
-        tmp_path, now, config, functools.partial(device_monitor.read_memory, transport, proc=host_proc)
+        tmp_path, now, config, functools.partial(device_monitor.read_memory, transport, proc=host_proc, darwin=False)
     )
 
     dispatcher.reconcile_jobs()
@@ -3932,12 +4078,13 @@ devices:
     assert blocked_devices(dispatcher) == {"pc"}
 
 
+@pytest.mark.device_memory
 def test_a_hold_runs_180s_from_when_the_slow_reads_finish(tmp_path: Path) -> None:
     now = [1000.0]
 
     def slow_reader(device, *_):
         now[0] += 200.0
-        return (LOW, CALM)
+        return linux_reading(LOW, CALM)
 
     dispatcher = memory_poller(tmp_path, now, config_of(machines_file(tmp_path)), slow_reader)
 

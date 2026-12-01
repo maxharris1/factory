@@ -310,7 +310,7 @@ class GitHubHttp:
         self._clock = clock
         self._pool_size = pool_size
         self._idle: list[http.client.HTTPConnection] = []
-        self._cache: dict[tuple[object, ...], tuple[float, Response]] = {}
+        self._cache: dict[tuple[object, ...], tuple[float, float, Response]] = {}
         self._lock = threading.Lock()
 
     def run(self, args: Sequence[str], account: str | None, timeout: float) -> GhResult | None:
@@ -349,7 +349,7 @@ class GitHubHttp:
             if 300 <= response.status < 400 and response.status != 304:
                 return None
             if read.cache_ttl is not None and response.status < 500 and response.status != 403:
-                self._store(key, response)
+                self._store(key, read.cache_ttl, response)
             return render(response, read.include)
         except TimeoutError:
             raise
@@ -367,12 +367,15 @@ class GitHubHttp:
     def _cached(self, key: tuple[object, ...], ttl: float) -> Response | None:
         with self._lock:
             entry = self._cache.get(key)
-        return entry[1] if entry is not None and self._clock() - entry[0] < ttl else None
+        return entry[2] if entry is not None and self._clock() - entry[0] < ttl else None
 
-    def _store(self, key: tuple[object, ...], response: Response) -> None:
+    def _store(self, key: tuple[object, ...], ttl: float, response: Response) -> None:
         now = self._clock()
         with self._lock:
-            self._cache[key] = (now, response)
+            self._cache = {
+                kept: entry for kept, entry in self._cache.items() if now - entry[0] < entry[1]
+            }
+            self._cache[key] = (now, ttl, response)
 
     def _exchange(self, read: ApiRead, token: str, deadline: _Deadline) -> Response:
         with self._lock:

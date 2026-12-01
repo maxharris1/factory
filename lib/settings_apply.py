@@ -94,7 +94,7 @@ from lib import (
     routing_settings,
     self_deploy,
 )
-from lib.config_overlay import overlay_path, read_overlay
+from lib.config_overlay import entry_keys, overlay_path
 from lib.dashboard_config import SettingsConfig, is_approver
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
@@ -593,15 +593,6 @@ def _changes(old: MachinesConfig, new: MachinesConfig) -> list[tuple[str, str, o
     ]
 
 
-def _overlay_sets(machines: Path, section: str, id_key: str, ident: str, key: str) -> bool:
-    data, _ = read_overlay(machines)
-    entries = (data or {}).get(section) or ()
-    return any(
-        isinstance(entry, dict) and entry.get(id_key) == ident and key in entry
-        for entry in entries
-    )
-
-
 def _write(path: Path, data: bytes, mode: int, *, exclusive: bool = False) -> None:
     flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
     fd = os.open(path, flags, mode)
@@ -987,7 +978,7 @@ class Applier:
         previous = getattr(device, request.field)
         if not check(request.value) or not check(request.expect):
             raise Refused("bad-value", previous)
-        if _overlay_sets(self.machines, "devices", "name", request.device, request.field):
+        if request.field in entry_keys(self.machines, "devices").get(request.device, ()):
             raise Refused(f"{request.field} is set in machines.local.yml", previous)
         if request.expect != previous:
             raise Refused("changed", previous)
