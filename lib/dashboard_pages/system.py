@@ -1,6 +1,6 @@
 """health.html (System, #92, #141, #537): Broken now, the components matrix (a device list on a
-phone) and process details, version drift when a component is behind, the poll and Linear budget
-beside poller.log, rules and limits, and harnesses with no live waiter."""
+phone) and process details, version drift when a component is behind, disk readings, the
+poll and Linear budget beside poller.log, rules and limits, and harnesses with no live waiter."""
 
 from __future__ import annotations
 
@@ -528,6 +528,52 @@ def _versions(snapshot: dict) -> str:
     if not _drift_shown(health):
         return '<div id="versions" hidden></div>'
     return f'<div id="versions">{_drift(health)}</div>'
+
+
+_DISK_LINE_KEYS = ("disk_vhdx_alert_gb", "disk_windows_free_alert_gb", "disk_device_used_alert_percent",
+                   "disk_device_free_alert_gb")
+
+
+def _disk_legend(thresholds: dict) -> str:
+    vhdx, windows, used, free = (thresholds.get(key) for key in _DISK_LINE_KEYS)
+    if None in (vhdx, windows, used, free):
+        return ""
+    text = (f"Lines: VHDX at or over {vhdx} GB · Windows volume under {windows} GB free · "
+            f"device disk at or over {used}% used or under {free} GB free")
+    return f'<p class="sys-note sys-legend">{_e(text)}</p>'
+
+
+def _disk_row(row: dict) -> str:
+    alert, age = row.get("alert"), row.get("measured_age_seconds")
+    if alert:
+        cls, line = ' class="warn"', _chip("past line", "warn") + " " + _e(alert)
+    elif row.get("reading"):
+        cls, line = "", _chip("ok", "ok")
+    else:
+        cls, line = ' class="muted"', _e(None)
+    return (
+        f'<tr{_anchor_attr(row.get("anchor"))}{cls}>'
+        + _td(row["device"]) + _td(row["label"]) + _td(row["figure"], "sys-fig")
+        + (_td(None, "muted") if age is None else _td(duration(age) + " ago", "sys-seen"))
+        + f'<td class="sys-line">{line}</td></tr>'
+    )
+
+
+def _disk(snapshot: dict) -> str:
+    health = snapshot.get("health") or {}
+    rows = health.get("disk") or []
+    if not rows:
+        return _panel("disk", "Disk", '<p class="empty">no disk readings</p>')
+    alerts = sum(bool(row.get("alert")) for row in rows)
+    readings = sum(bool(row.get("reading")) for row in rows)
+    table = (
+        '<div class="sys-scroll"><table class="sys-table sys-disk"><thead><tr>'
+        + "".join(f"<th>{text}</th>" for text in ("device", "what", "figure", "measured", "line"))
+        + "</tr></thead><tbody>" + "".join(_disk_row(row) for row in rows) + "</tbody></table></div>"
+    )
+    count = f"{alerts} past line" if alerts else f"{readings} reading" + ("" if readings == 1 else "s")
+    return _panel("disk", "Disk", table + _disk_legend(health.get("thresholds") or {}),
+                  count=count, count_cls="count warn" if alerts else "count")
 
 
 def _log_row(snapshot: dict) -> str:
