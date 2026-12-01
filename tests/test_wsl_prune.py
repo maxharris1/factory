@@ -1536,3 +1536,90 @@ def test_device_refuses_a_symlinked_qa_claude_tree_without_listing_it(tmp_path: 
     assert said["qa-claude"]["removed"] == {}
     assert said["qa-claude"]["kept"] == {str(root / link) if link else str(root): "root-symlink"}
     assert target.is_dir()
+
+
+def test_device_keeps_interrupted_checkout_staging_while_the_producer_holds_its_lock(
+        tmp_path: Path) -> None:
+    root = qa_claude(tmp_path / "home")
+    main = root / "checkouts" / "o__a" / "main"
+    staging = entry(main.with_name(".main.init"), 4 * 24)
+
+    with _claude_cloud_exec._file_lock(_claude_cloud_exec.checkout_lock_path(main)):
+        code, said = device_run(tmp_path / "home")
+
+    assert code == 0
+    assert said["qa-claude"]["kept"] == {str(staging): "lock-held"}
+    assert staging.is_dir()
+
+
+def test_qa_scratch_keeps_interrupted_checkout_staging_while_the_producer_holds_its_lock(
+        tmp_path: Path, capsys) -> None:
+    database(tmp_path, [])
+    main = wsl_prune.TMP / "factory-qa-claude" / "checkouts" / "o__a" / "main"
+    staging = entry(main.with_name(".main.init"), 4 * 24)
+
+    with _claude_cloud_exec._file_lock(_claude_cloud_exec.checkout_lock_path(main)):
+        code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert kept_lines(out, "qa-scratch") == {str(staging): "lock-held"}
+    assert staging.is_dir()
+
+
+def test_device_reclaims_checkouts_and_mirrors_whose_names_end_in_lock(tmp_path: Path) -> None:
+    root = qa_claude(tmp_path / "home")
+    checkout = entry(root / "checkouts" / "acme__demo.lock" / "main", 16 * 24)
+    mirror = entry(root / "repos" / "acme__demo.lock.git", 16 * 24)
+    branch = entry(root / "checkouts" / "o__a" / "release.lock", 80)
+
+    code, said = device_run(tmp_path / "home", "--dry-run")
+
+    assert code == 0
+    assert set(said["qa-claude"]["removed"]) == {str(checkout), str(mirror), str(branch)}
+    assert said["qa-claude"]["kept"] == {}
+
+
+def test_qa_scratch_reclaims_a_checkout_whose_branch_ends_in_lock(tmp_path: Path,
+                                                                 capsys) -> None:
+    database(tmp_path, [])
+    branch = entry(wsl_prune.TMP / "factory-qa-claude" / "checkouts" / "o__a" / "release.lock", 80)
+
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert removed_keys(out, "qa-scratch") == {str(branch)}
+    assert not branch.exists()
+
+
+@pytest.mark.parametrize("link", [".npm", ".npm/_npx", ".cache", ".cache/ms-playwright",
+                                  ".cache/deno", "factory-work"])
+def test_device_refuses_a_relocated_cache_root_before_listing_it(tmp_path: Path, monkeypatch,
+                                                                 link: str) -> None:
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "elsewhere"
+    for path in (".npm/_npx/old", ".cache/ms-playwright/chromium-1000",
+                 ".cache/ms-playwright/chromium-1001", ".cache/deno/deps",
+                 "factory-work/qa-claude/checkouts/o__a/main"):
+        entry(elsewhere / path, 30 * 24)
+    entry(elsewhere / ".npm" / "_cacache", 1)
+    (home / link).parent.mkdir(parents=True, exist_ok=True)
+    (home / link).symlink_to(elsewhere / link)
+    listed: list[str] = []
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        if not isinstance(path, int):
+            listed.append(os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    code, said = device_run(home, "--dry-run")
+
+    assert code == 0
+    kept = {key: reason for result in said.values() for key, reason in result["kept"].items()}
+    assert kept[str(home / link)] == "root-symlink"
+    assert all(str(home / link) not in key for result in said.values()
+               for key in result["removed"])
+    assert [path for path in listed if Path(path).is_relative_to(home / link)
+            or Path(path).is_relative_to(elsewhere)] == []

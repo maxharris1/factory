@@ -15,10 +15,12 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
 - qa-scratch: QA lane scratch in /tmp (factory-qa-claude checkouts, lanes and
   sessions; factory-qa-repos; factory-qa-cursor lanes; factory-qa-lane; the
   local Docker work root) untouched 72 h, 24 h while its root is over
-  20 GiB. `.lock` files and `launches/` stay. An entry its producer locks
-  (`<name>.lock` for a claude checkout, `<stem>.lock` for lanes, sessions and
-  repos) is aged and removed under that lock, which the prune creates when
-  missing as the producer does; an entry whose lock is held stays.
+  20 GiB. Lock files (regular files named `*.lock`) and `launches/` stay. An
+  entry its producer locks (`<name>.lock` for a claude checkout, and also the
+  checkout's `<name>.lock` for its `.<name>.init` staging; `<stem>.lock` for
+  lanes, sessions and repos) is aged and removed under that lock, which the
+  prune creates when missing as the producer does; an entry whose lock is
+  held stays.
 - npm: `~/.npm/_cacache` while over 1 GiB; `_npx/*` untouched 7 d.
 - playwright: `~/.cache/ms-playwright/<browser>-<rev>` untouched 7 d, except
   each browser's newest rev.
@@ -43,9 +45,13 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
     its checkout lock, then `qa-claude/repos/*.git` untouched 14 d under its
     cache lock while none of that repo's checkouts is left (lock paths from
     lib/qa_runners/_claude_cloud_exec.py). `launches/` is never a candidate.
-    A symlinked or foreign `qa-claude`, `checkouts` or `repos` is reported
-    and not listed.
+    An interrupted `.<name>.init` staging is aged under its checkout's lock
+    too. A directory named `*.lock` is a repo or checkout, not a lock file.
   - npm, playwright, deno: the bot's caches under the caps above.
+  Before a class lists anything, each fixed directory from `$HOME` down to
+  its root (`factory-work`, `qa-claude`, `checkouts`, `repos`; `.npm`,
+  `_npx`; `.cache`, `ms-playwright`, `deno`) is checked: a symlinked or
+  foreign one is reported `root-symlink` or `not-owner` and not listed.
   The device step takes no path from the host and lists only those trees,
   never `$HOME` or a credential dir. A failed login is reported in the
   class's error; the other logins and classes still run.
@@ -104,12 +110,22 @@ QA_CLAUDE = Path("factory-work") / "qa-claude"
 TMP = Path("/tmp")
 GIB = 2**30
 DAY = 86400
-QA_LOCKS: dict[str, dict[str, str | None]] = {
-    "factory-qa-claude": {"checkouts/*/*": "{name}.lock", "lanes/*": "{stem}.lock",
-                          "sessions/*": "{stem}.lock"},
-    "factory-qa-repos": {"*": "{stem}.lock"},
-    "factory-qa-cursor": {"lanes/*": "{stem}.lock"},
-    "factory-qa-lane": {"*": None},
+
+
+def _stem_lock(entry: Path) -> tuple[Path, ...]:
+    return (entry.with_name(f"{entry.stem}.lock"),)
+
+
+def _no_lock(entry: Path) -> tuple[Path, ...]:
+    return ()
+
+
+QA_LOCKS: dict[str, dict[str, Callable[[Path], tuple[Path, ...]]]] = {
+    "factory-qa-claude": {"checkouts/*/*": claude_exec.checkout_entry_locks,
+                          "lanes/*": _stem_lock, "sessions/*": _stem_lock},
+    "factory-qa-repos": {"*": _stem_lock},
+    "factory-qa-cursor": {"lanes/*": _stem_lock},
+    "factory-qa-lane": {"*": _no_lock},
 }
 PLAYWRIGHT_BUILD = re.compile(r"(.+)-(\d+)")
 DOCKER_PRUNES = {"images": "image", "build-cache": "builder"}
@@ -280,9 +296,28 @@ def _refused(root: Path) -> str | None:
             else "not-owner" if root.lstat().st_uid != os.getuid() else None)
 
 
+def _home_tree(relative: Path | str) -> list[Path]:
+    parts = Path(relative).parts
+    return [Path.home().joinpath(*parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+def _guard(tops: list[Path]) -> Candidate | None:
+    for top in tops:
+        if os.path.lexists(top) and (refused := _refused(top)):
+            return Candidate(top, "", refused)
+    return None
+
+
+def _is_lock(entry: Path) -> bool:
+    try:
+        return entry.name.endswith(".lock") and stat.S_ISREG(os.lstat(entry).st_mode)
+    except OSError:
+        return False
+
+
 def _qa_scratch(ctx: Context) -> ClassResult:
     docker_root = Path(os.environ.get("ORCH_QA_DOCKER_WORK_ROOT") or TMP / "factory-qa-lanes")
-    roots = {TMP / name: locks for name, locks in QA_LOCKS.items()} | {docker_root: {"*": None}}
+    roots = {TMP / name: locks for name, locks in QA_LOCKS.items()} | {docker_root: {"*": _no_lock}}
     candidates = []
     for root, locks in roots.items():
         if not os.path.lexists(root):
@@ -292,20 +327,22 @@ def _qa_scratch(ctx: Context) -> ClassResult:
             continue
         cap = DAY if job_cleanup.disk_bytes([root]) > 20 * GIB else 3 * DAY
         candidates += [
-            Candidate(root, str(entry.relative_to(root)),
-                      locks=(entry.with_name(lock.format(name=entry.name, stem=entry.stem)),)
-                      if lock else (),
+            Candidate(root, str(entry.relative_to(root)), locks=locks_of(entry),
                       under_lock=(functools.partial(_young, entry, ctx.now, cap),))
-            for pattern, lock in locks.items() for entry in sorted(root.glob(pattern))
-            if not entry.name.endswith(".lock")]
+            for pattern, locks_of in locks.items() for entry in sorted(root.glob(pattern))
+            if not _is_lock(entry)]
     return _settle(ctx, candidates)
 
 
 def _npm(ctx: Context) -> ClassResult:
     root = Path.home() / ".npm"
+    if refused := _guard(_home_tree(".npm")):
+        return _settle(ctx, [refused])
     cacache = root / "_cacache"
     candidates = [Candidate(root, "_cacache", None if job_cleanup.disk_bytes([cacache]) > GIB
                             else "under-cap")] if cacache.exists() else []
+    if refused := _guard([root / "_npx"]):
+        return _settle(ctx, [*candidates, refused])
     candidates += [Candidate(root, str(entry.relative_to(root)),
                              under_lock=(functools.partial(_young, entry, ctx.now, 7 * DAY),))
                    for entry in sorted(root.glob("_npx/*"))]
@@ -314,6 +351,8 @@ def _npm(ctx: Context) -> ClassResult:
 
 def _playwright(ctx: Context) -> ClassResult:
     root = Path.home() / ".cache" / "ms-playwright"
+    if refused := _guard(_home_tree(".cache/ms-playwright")):
+        return _settle(ctx, [refused])
     builds = [(entry, found[1], int(found[2])) for entry in sorted(root.glob("*"))
               if entry.is_dir() and (found := PLAYWRIGHT_BUILD.fullmatch(entry.name))]
     newest: dict[str, int] = {}
@@ -327,6 +366,8 @@ def _playwright(ctx: Context) -> ClassResult:
 
 def _deno(ctx: Context) -> ClassResult:
     root = Path.home() / ".cache" / "deno"
+    if refused := _guard(_home_tree(".cache/deno")):
+        return _settle(ctx, [refused])
     entries = [root / name for name in ("deps", "gen", "npm") if os.path.lexists(root / name)]
     keep = None if job_cleanup.disk_bytes(entries) > GIB else "under-cap"
     return _settle(ctx, [Candidate(root, entry.name, keep) for entry in entries])
@@ -462,9 +503,10 @@ def _runner_work(ctx: Context) -> ClassResult:
 def _children(directory: Path) -> list[Path]:
     try:
         with os.scandir(directory) as found:
-            return sorted(Path(entry.path) for entry in found if not entry.name.endswith(".lock"))
+            paths = [Path(entry.path) for entry in found]
     except (FileNotFoundError, NotADirectoryError):
         return []
+    return sorted(path for path in paths if not _is_lock(path))
 
 
 def _checkouts_left(repo: Path, gone: set[str]) -> str | None:
@@ -474,9 +516,8 @@ def _checkouts_left(repo: Path, gone: set[str]) -> str | None:
 def _qa_claude(ctx: Context) -> ClassResult:
     root = Path.home() / QA_CLAUDE
     checkouts, mirrors = root / "checkouts", root / "repos"
-    for top in (root, checkouts, mirrors):
-        if os.path.lexists(top) and (refused := _refused(top)):
-            return _settle(ctx, [Candidate(top, "", refused)])
+    if refused := _guard([*_home_tree(QA_CLAUDE), checkouts, mirrors]):
+        return _settle(ctx, [refused])
     candidates = []
     for repo in _children(checkouts):
         if repo.is_symlink() or not repo.is_dir():
@@ -484,7 +525,7 @@ def _qa_claude(ctx: Context) -> ClassResult:
             continue
         candidates += [
             Candidate(root, str(entry.relative_to(root)),
-                      locks=(claude_exec.checkout_lock_path(entry),),
+                      locks=claude_exec.checkout_entry_locks(entry),
                       under_lock=(functools.partial(_young, entry, ctx.now, 3 * DAY),))
             for entry in _children(repo)]
     swept = _settle(ctx, candidates)
