@@ -671,6 +671,28 @@ def test_snapshot_publishes_wait_on_approver(tmp_path: Path) -> None:
         assert set(wait[name]) == {"since", "tickets", "p50_seconds", "p90_seconds", "excluded"}
 
 
+def test_snapshot_publishes_flow(tmp_path: Path) -> None:
+    flow = snapshot_for(tmp_path)["measures"]["flow"]
+    assert set(flow) == {"last_7_days", "last_28_days"}
+    for name, days in (("last_7_days", 7), ("last_28_days", 28)):
+        assert flow[name]["since"] == NOW - days * 86400
+        assert set(flow[name]) == {"since", "tickets", "working_share_p50", "excluded", "unmeasured"}
+
+
+def test_snapshot_tolerates_legacy_ticket_state_without_workflow_state(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, stuck INTEGER)")
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    flow = snapshot["measures"]["flow"]
+    for name in ("last_7_days", "last_28_days"):
+        assert flow[name]["tickets"] == 0
+        assert flow[name]["working_share_p50"] == "unknown"
+        assert flow[name]["excluded"] == 0
+        assert flow[name]["unmeasured"] == 0
+
+
 def test_snapshot_publishes_ci(tmp_path: Path) -> None:
     ci = snapshot_for(tmp_path)["measures"]["ci"]
     assert set(ci) == {"last_7_days", "last_28_days"}
