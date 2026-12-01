@@ -80,8 +80,10 @@ def _heal_text(heal: dict | None, now: float) -> str:
 
 def _old_code(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
     health = snapshot.get("health") or {}
+    away = {device["name"] for device in _out_of_reach(snapshot)}
     rows = [row for row in health.get("components") or []
-            if row.get("stale_code") and row.get("configured") is not False]
+            if row.get("stale_code") and row.get("configured") is not False
+            and row["state"] != "down" and row["device"] not in away]
     if not rows:
         return ()
     now = snapshot["generated_at_epoch"]

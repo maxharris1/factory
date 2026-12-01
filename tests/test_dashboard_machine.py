@@ -261,6 +261,29 @@ def test_old_code_shows_each_self_heal_reason_or_unknown(base: dict) -> None:
     assert "spare" not in inner and "poller" not in inner
 
 
+def _old_code_out_of_service(base: dict) -> dict:
+    now = base["generated_at_epoch"]
+    stale = {"stale_code": True, "version": "old1111"}
+    snapshot = _with_devices(base, [_device("box", _failed_probe(now), slot_max=1)], [
+        _probe_row("box", "down", reason="exited 124: timed out"),
+        _row("waiter", "down", device="box", reason="device exited 124: timed out", **stale),
+        _row("relay", "up", device="box", **stale),
+        _row("poller", "down", reason="no heartbeat for 10m", last_seen_age_seconds=600, **stale),
+        _row("dashboard", "up", bot=None, **stale),
+    ])
+    snapshot["health"]["code_version"] = "abc1234"
+    return snapshot
+
+
+def test_a_down_or_unreachable_component_is_not_on_old_code(base: dict) -> None:
+    inner = _page_fix(_old_code_out_of_service(base))
+    assert re.search(r'<span class="count bad">3</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
+    assert [fault[0] for fault in _faults(inner)] == [
+        "box cannot be reached", "1 component down", "1 component on old code"]
+    assert _faults(inner)[2] == ["1 component on old code", "Checkout", "abc1234",
+                                 "dashboard on mac runs old1111", "unknown"]
+
+
 def _ci_pool(base: dict, queued: int, error: str | None) -> dict:
     snapshot = _with_health(base, CASES["healthy"])
     now = snapshot["generated_at_epoch"]
@@ -325,9 +348,10 @@ def test_the_script_needs_fixing_is_the_server_needs_fixing(tmp_path: Path, base
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["old-code", "ci-pool", "every"])
+@pytest.mark.parametrize("case", ["old-code", "out-of-service", "ci-pool", "every"])
 def test_the_script_draws_old_code_and_ci_pool_as_the_server_does(tmp_path: Path, base: dict, case: str) -> None:
-    build = {"old-code": _old_code, "ci-pool": lambda b: _ci_pool(b, 2, "HTTP 502"), "every": _every_fault}[case]
+    build = {"old-code": _old_code, "out-of-service": _old_code_out_of_service,
+             "ci-pool": lambda b: _ci_pool(b, 2, "HTTP 502"), "every": _every_fault}[case]
     snapshot = build(base)
     assert _script_fix(tmp_path, snapshot) == _page_fix(snapshot)
 
