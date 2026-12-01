@@ -23,7 +23,7 @@ from typing import Protocol, TextIO
 from lib import health as component_health
 from lib import lane_limit
 from lib.device_pool import SLOTS_TABLE, Placement, placed_account
-from lib.feeder import feeder_counts, feeder_items, last_feeder_poll
+from lib.feeder import fed_untracked, feeder_counts, feeder_items, last_feeder_poll
 from lib.feeder_gates import ATTENTION_CRITICAL_PATH, ATTENTION_IDLE_BLOCKED
 from lib.job_state import Alive, JobStateConfig, derive, liveness, read_placements
 from lib.linear_webhook import WebhookHealth, read_health
@@ -43,6 +43,7 @@ from lib.worktrees import pid_alive
 ROOT = Path(__file__).resolve().parent.parent
 
 MERGE_QUEUE_STATES = ("merge-queue", "updating")
+FED_UNTRACKED_SECONDS = 15 * 60
 ATTENTION_GROUPS = {
     ATTENTION_CRITICAL_PATH: "Critical-path blockers",
     ATTENTION_IDLE_BLOCKED: "Idle-blocked-ready",
@@ -316,6 +317,25 @@ class SQLiteStatusReader:
             for row in rows
         )
 
+    def fed_untracked(self, now: float) -> tuple[AttentionRow, ...]:
+        """Tickets fed more than FED_UNTRACKED_SECONDS ago that no poll has tracked."""
+        connection = self._connect()
+        try:
+            rows = fed_untracked(connection, fed_before=now - FED_UNTRACKED_SECONDS)
+            sources = read_sources(connection)
+        finally:
+            connection.close()
+        return tuple(
+            AttentionRow(
+                repo=repo,
+                ticket_id=ticket_id,
+                reason="fed-untracked",
+                detail=f"fed {_age(now, fed_at)} ago, not tracked yet",
+                **_source(sources, {"repo": repo, "ticket_id": ticket_id}),
+            )
+            for repo, ticket_id, _, fed_at in rows
+        )
+
     def qa_runs(self) -> tuple[QaRunRow, ...]:
         connection = self._connect()
         try:
@@ -494,7 +514,8 @@ class SQLiteStatusReader:
 
 
 def _source(
-    sources: Mapping[tuple[str, str], tuple[str, str | None]], row: sqlite3.Row
+    sources: Mapping[tuple[str, str], tuple[str, str | None]],
+    row: sqlite3.Row | Mapping[str, str],
 ) -> dict[str, str | None]:
     found = sources.get((str(row["repo"]).casefold(), str(row["ticket_id"])))
     return {"source": found[0], "pr_number": found[1]} if found else {}
@@ -939,7 +960,7 @@ def main(
                 job_states=job_states,
                 alive=pid_alive,
                 feeder=reader.feeder(),
-                attention=reader.attention(),
+                attention=(*reader.attention(), *reader.fed_untracked(clock())),
                 qa_runs=reader.qa_runs(),
                 lane_limits=reader.lane_limits,
                 host=orch_host(machines),
