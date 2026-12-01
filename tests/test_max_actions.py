@@ -3,6 +3,7 @@ for those actions (#822). The server is one standard-library file and keeps
 its own copy of the action table; these tests hold the two together and
 replay the server's bodies through the real dispatcher as maxharris1."""
 
+import ast
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
@@ -114,9 +115,21 @@ def test_each_body_parses_to_its_header(action: str, fields: dict) -> None:
     assert parse_comment(body(action, head=HEAD, plan_comment_id="9")).as_dict() == fields
 
 
-def test_the_server_never_reads_the_dispatcher_database() -> None:
-    text = SERVER_PATH.read_text(encoding="utf-8")
-    assert "import sqlite3" not in text and "orch.db" not in text
+def test_the_server_reaches_the_dispatcher_database_only_through_direct_mode() -> None:
+    tree = ast.parse(SERVER_PATH.read_text(encoding="utf-8"))
+    owners = {id(node): owner.name for owner in ast.walk(tree) if isinstance(owner, ast.ClassDef)
+              for node in ast.walk(owner)}
+    imports = [
+        (owners.get(id(node)), module)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for module in ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                       else [f"{node.module}.{alias.name}" for alias in node.names])
+    ]
+    assert not [module for _, module in imports if module.split(".")[0] == "sqlite3"]
+    assert [(owner, module) for owner, module in imports if module.split(".")[0] == "lib"] == [
+        ("DirectSource", "lib.dashboard_direct"),
+    ]
 
 
 MAX_TRUST = {
