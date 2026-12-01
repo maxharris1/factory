@@ -6,18 +6,23 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import time
+from contextlib import redirect_stdout
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 from lib import job_cleanup, job_leftovers, scratch, state_backup, wsl_prune
 from lib.job_cleanup import Plan
-from lib.qa_runners import cursor_cloud
+from lib.qa_runners import _claude_cloud_exec, cursor_cloud
 from lib.remote import SSH_UNREACHABLE, Called
+from tests.test_job_cleanup import ROOT as FACTORY_ROOT
 from tests.test_job_cleanup import (
     HOUR,
     NOW,
@@ -114,7 +119,7 @@ def freed(out: str, name: str) -> int:
 
 
 NAMES = ["job-checkouts", "db-copies", "qa-scratch", "npm", "playwright", "deno", "docker",
-         "runner-work"]
+         "runner-work", "bot-homes"]
 
 
 def test_classes_run_in_order(tmp_path: Path, capsys) -> None:
@@ -1043,7 +1048,7 @@ def test_dry_run_deletes_nothing_in_the_host_classes(tmp_path: Path, capsys,
     runners(tmp_path, monkeypatch)
     (tmp_path / "wsl-prune.lock").touch()
     before = snapshot(tmp_path)
-    names = NAMES[2:]
+    names = NAMES[2:-1]
 
     code, out = prune(tmp_path, capsys, "--dry-run", *(f"--only={name}" for name in names))
 
@@ -1294,3 +1299,240 @@ def test_an_entry_whose_tree_cannot_be_read_is_not_proven_old(tmp_path: Path, ca
     assert code == 0, out
     assert (hidden / "new").is_file()
     assert kept_lines(out, name)[str(old)] == "unreadable"
+
+
+BOTS = {"claude": "claude-bot", "codex": "codex-bot"}
+
+
+def orch_host_machines(tmp_path: Path):
+    config = machines(tmp_path, "pc", "box")
+    return replace(config, orch_host="pc", devices=tuple(
+        replace(device, harnesses=MappingProxyType(BOTS)) for device in config.devices))
+
+
+def bot_home(tmp_path: Path, login: str) -> Path:
+    return tmp_path / "homes" / login
+
+
+def device_run(home: Path, *args: str) -> tuple[int, dict]:
+    held = os.environ["HOME"]
+    os.environ["HOME"] = str(home)
+    out = StringIO()
+    try:
+        with redirect_stdout(out):
+            code = wsl_prune.main(["device", *args], clock=lambda: NOW)
+    finally:
+        os.environ["HOME"] = held
+    said = wsl_prune._marked(out.getvalue(), wsl_prune.DEVICE_MARK)
+    return code, json.loads(said) if said is not None else {}
+
+
+class BotLogins:
+    def __init__(self, tmp_path: Path, unreachable: frozenset[str] = frozenset()):
+        self.tmp_path = tmp_path
+        self.unreachable = unreachable
+        self.cleanup = InProcessTransport(work_root(tmp_path))
+        self.calls: list[list[str]] = []
+
+    def call(self, argv, *, timeout: float, input: bytes | None = None) -> Called:
+        if "orch prune device" not in argv[-1]:
+            return self.cleanup.call(argv, timeout=timeout, input=input)
+        self.calls.append(argv)
+        login = argv[argv.index("-l") + 1]
+        if login in self.unreachable:
+            return Called(SSH_UNREACHABLE, "", "ssh: connect to host: Connection refused")
+        flags = ["--dry-run"] if "--dry-run" in argv[-1] else []
+        out = StringIO()
+        held = os.environ["HOME"]
+        os.environ["HOME"] = str(bot_home(self.tmp_path, login))
+        try:
+            with redirect_stdout(out):
+                code = wsl_prune.main(["device", *flags], clock=lambda: NOW)
+        finally:
+            os.environ["HOME"] = held
+        return Called(code, out.getvalue(), "")
+
+
+def run_bot_homes(tmp_path: Path, capsys, monkeypatch, *args: str,
+                  logins: BotLogins | None = None) -> tuple[int, str, BotLogins]:
+    monkeypatch.setattr(wsl_prune.health, "load_machines", lambda _: orch_host_machines(tmp_path))
+    logins = logins or BotLogins(tmp_path)
+    code = wsl_prune.main(
+        ["run", *args, "--db", str(tmp_path / "orch.db"), "--machines", str(tmp_path / "m.yml")],
+        clock=lambda: NOW, transport=logins, statvfs=statvfs(3, 3))
+    return code, capsys.readouterr().out, logins
+
+
+def qa_claude(home: Path) -> Path:
+    return home / "factory-work" / "qa-claude"
+
+
+def test_bot_homes_reach_each_orch_host_login_over_ssh_and_name_no_path(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    checkout = entry(qa_claude(bot_home(tmp_path, "codex-bot")) / "checkouts" / "o__a" / "main", 80)
+
+    code, out, logins = run_bot_homes(tmp_path, capsys, monkeypatch, "--only", "bot-homes",
+                                      "--dry-run")
+
+    assert code == 0, out
+    assert [(argv[argv.index("-l") + 1], argv[argv.index("--") + 1]) for argv in logins.calls] == [
+        ("claude-bot", "pc-claude-bot"), ("codex-bot", "pc-codex-bot")]
+    for argv in logins.calls:
+        assert argv[-1].endswith(" orch-prune " + shlex.quote(str(FACTORY_ROOT)))
+        assert "./bin/orch prune device --dry-run'" in argv[-1]
+    assert checkout.is_dir()
+    assert freed(out, "bot-homes") == job_cleanup.disk_bytes([checkout]) > 0
+
+
+def test_device_prunes_old_qa_claude_checkouts_then_mirrors_with_no_checkout_left(
+        tmp_path: Path) -> None:
+    root = qa_claude(tmp_path / "home")
+    old = entry(root / "checkouts" / "o__a" / "main", 80)
+    young = entry(root / "checkouts" / "o__b" / "main", 10)
+    gone_mirror = entry(root / "repos" / "o__a.git", 15 * 24)
+    used_mirror = entry(root / "repos" / "o__b.git", 15 * 24)
+    young_mirror = entry(root / "repos" / "o__c.git", 13 * 24)
+    receipt = entry(root / "launches" / "l1.json", 30 * 24, file=True)
+
+    code, said = device_run(tmp_path / "home")
+
+    assert code == 0
+    qa = said["qa-claude"]
+    assert qa["error"] is None
+    assert set(qa["removed"]) == {str(old), str(gone_mirror)}
+    assert qa["kept"] == {str(young): "young", str(used_mirror): "checkouts-left",
+                          str(young_mirror): "young"}
+    assert not old.exists() and not gone_mirror.exists()
+    assert young.is_dir() and used_mirror.is_dir() and young_mirror.is_dir() and receipt.is_file()
+    assert (root / "checkouts" / "o__a" / "main.lock").is_file()
+
+
+def test_device_dry_run_counts_a_mirror_whose_checkouts_it_would_remove(tmp_path: Path) -> None:
+    root = qa_claude(tmp_path / "home")
+    checkout = entry(root / "checkouts" / "o__a" / "main", 80)
+    mirror = entry(root / "repos" / "o__a.git", 15 * 24)
+
+    code, said = device_run(tmp_path / "home", "--dry-run")
+
+    assert code == 0
+    assert set(said["qa-claude"]["removed"]) == {str(checkout), str(mirror)}
+    assert checkout.is_dir() and mirror.is_dir()
+    assert not (root / "checkouts" / "o__a" / "main.lock").exists()
+
+
+def test_device_keeps_qa_claude_entries_whose_exec_lock_is_held(tmp_path: Path) -> None:
+    root = qa_claude(tmp_path / "home")
+    checkout = entry(root / "checkouts" / "o__a" / "main", 80)
+    mirror = entry(root / "repos" / "o__b.git", 15 * 24)
+    locks = [_claude_cloud_exec.checkout_lock_path(checkout),
+             _claude_cloud_exec.cache_lock_path(mirror)]
+    assert locks == [checkout.with_name("main.lock"), mirror.with_name("o__b.lock")]
+    handles = [open(lock, "a") for lock in locks]
+    try:
+        for handle in handles:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, said = device_run(tmp_path / "home")
+    finally:
+        for handle in handles:
+            handle.close()
+
+    assert code == 0
+    assert said["qa-claude"]["kept"] == {str(checkout): "lock-held", str(mirror): "lock-held"}
+    assert checkout.is_dir() and mirror.is_dir()
+
+
+def test_device_prunes_the_bot_caches_under_the_host_caps(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    npx = entry(home / ".npm" / "_npx" / "old", 8 * 24)
+    fresh_npx = entry(home / ".npm" / "_npx" / "new", 24)
+    stale = entry(home / ".cache" / "ms-playwright" / "chromium-1000", 8 * 24)
+    newest = entry(home / ".cache" / "ms-playwright" / "chromium-1001", 8 * 24)
+    deno = entry(home / ".cache" / "deno" / "deps", 1)
+    measured_as(monkeypatch, 2 * GIB, deno)
+
+    code, said = device_run(home)
+
+    assert code == 0
+    assert list(said) == ["qa-claude", "npm", "playwright", "deno"]
+    assert set(said["npm"]["removed"]) == {str(npx)}
+    assert set(said["playwright"]["removed"]) == {str(stale)}
+    assert set(said["deno"]["removed"]) == {str(deno)}
+    assert fresh_npx.is_dir() and newest.is_dir()
+
+
+def test_device_lists_only_its_own_trees_never_home_or_a_credential_dir(
+        tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    for secret in (".ssh", ".claude", ".config/gh", ".codex"):
+        entry(home / secret / "keys", 80)
+    entry(qa_claude(home) / "checkouts" / "o__a" / "main", 80)
+    entry(qa_claude(home) / "repos" / "o__a.git", 15 * 24)
+    entry(qa_claude(home) / "launches" / "l1.json", 80, file=True)
+    entry(home / ".npm" / "_npx" / "old", 8 * 24)
+    entry(home / ".cache" / "ms-playwright" / "chromium-1000", 8 * 24)
+    entry(home / ".cache" / "deno" / "deps", 1)
+    allowed = [qa_claude(home) / "checkouts", qa_claude(home) / "repos", home / ".npm",
+               home / ".cache" / "ms-playwright", home / ".cache" / "deno", job_cleanup.PROC]
+    listed: list[str] = []
+    real_scandir, real_listdir = os.scandir, os.listdir
+
+    def scandir(path="."):
+        if not isinstance(path, int):
+            listed.append(os.fspath(path))
+        return real_scandir(path)
+
+    def listdir(path="."):
+        if not isinstance(path, int):
+            listed.append(os.fspath(path))
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os, "listdir", listdir)
+
+    code, said = device_run(home)
+
+    assert code == 0 and said["qa-claude"]["removed"]
+    assert listed
+    strays = [path for path in listed
+              if not any(Path(path) == top or Path(path).is_relative_to(top) for top in allowed)]
+    assert strays == []
+
+
+def test_a_failed_bot_login_is_reported_and_the_other_logins_and_classes_go_on(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    checkout = entry(qa_claude(bot_home(tmp_path, "claude-bot")) / "checkouts" / "o__a" / "main", 80)
+    logins = BotLogins(tmp_path, unreachable=frozenset({"codex-bot"}))
+
+    code, out, _ = run_bot_homes(tmp_path, capsys, monkeypatch, "-v", logins=logins)
+
+    assert code == 1, out
+    assert [line.split()[1] for line in out.splitlines()
+            if re.match(r"wsl-prune: \S+ +freed ", line)] == NAMES
+    line = class_line(out, "bot-homes")
+    assert "1 removed" in line and "failed: codex-bot@pc: ssh failed" in line
+    assert not checkout.exists()
+    assert f"wsl-prune: bot-homes removed claude-bot@pc qa-claude: {checkout} " in out
+
+
+@pytest.mark.parametrize("link", ["", "checkouts", "repos"])
+def test_device_refuses_a_symlinked_qa_claude_tree_without_listing_it(tmp_path: Path,
+                                                                      link: str) -> None:
+    root = qa_claude(tmp_path / "home")
+    elsewhere = tmp_path / "elsewhere"
+    target = entry(elsewhere / "checkouts" / "o__a" / "main", 80)
+    entry(elsewhere / "repos" / "o__a.git", 15 * 24)
+    if link:
+        root.mkdir(parents=True)
+        (root / link).symlink_to(elsewhere / link)
+    else:
+        root.parent.mkdir(parents=True)
+        root.symlink_to(elsewhere)
+
+    code, said = device_run(tmp_path / "home")
+
+    assert code == 0
+    assert said["qa-claude"]["removed"] == {}
+    assert said["qa-claude"]["kept"] == {str(root / link) if link else str(root): "root-symlink"}
+    assert target.is_dir()

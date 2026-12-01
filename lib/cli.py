@@ -243,7 +243,7 @@ commands:
   job              run, heartbeat, finish or cancel a job
   gc               remove stale job worktrees with no changes
   cleanup          delete finished job checkouts on every device, or one bot's with --bot (#928)
-  prune            free disk on the orch host: job checkouts and old orch.db copies (#2284)
+  prune            free disk on the orch host: job checkouts, orch.db copies, caches, bot homes (#2284)
   dashboard        write (and optionally push) the read-only status snapshot
   linear-webhook   serve the Linear webhook listener that marks issues dirty
   health           component heartbeats: report or forget (issue #92)
