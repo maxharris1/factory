@@ -82,7 +82,8 @@ from lib.github_actions import (
     rate_limited,
     run_gh,
 )
-from lib.github_app_token import BrokerError, owner_from_args, reads_prefix
+from lib.github_app_token import BrokerError, owner_from_args, plain_bot, reads_prefix, token_root_of
+from lib.github_http import GitHubHttp, Tokens
 from lib.handoff import HandoffError, parse_comment
 from lib.hold import FACTORY_MD, glob_matches
 from lib.intake_risk import INTAKE_RISK_SCHEMA, INTAKE_RISK_TABLE, stored_risk
@@ -734,6 +735,13 @@ def reusable(last: LastRead | None, probed: str | None, now: float) -> bool:
     )
 
 
+def poller_http(config: OrchConfig, environ: Mapping[str, str]) -> GitHubHttp:
+    gh = GitHubReviewActions(cleared_variables=config.secret_env_names).gh
+    bot = config.poller_reads_app
+    app_dir = None if bot is None else token_root_of(environ) / plain_bot(bot)
+    return GitHubHttp(Tokens(gh, app_dir), environ)
+
+
 class LivePollSource:
     def __init__(
         self,
@@ -756,8 +764,10 @@ class LivePollSource:
         fed_pulls: FedPulls | None = None,
         gh_cache: GhCacheExpiries | None = None,
         required_globs: RequiredGlobs | None = None,
+        github_http: GitHubHttp | None = None,
     ):
         self.config = config
+        self.github_http = github_http
         self.risks = IntakeRisks() if risks is None else risks
         self.fed_pulls = FedPulls() if fed_pulls is None else fed_pulls
         self.gh_cache = GhCacheExpiries() if gh_cache is None else gh_cache
@@ -863,6 +873,8 @@ class LivePollSource:
                 raise PollSourceError(f"poller_reads_app {bot}: {exc}") from None
 
     def close(self) -> None:
+        if self.github_http is not None:
+            self.github_http.close()
         for store in (self.risks, self.fed_pulls, self.gh_cache, self.required_globs):
             close = getattr(store, "close", None)
             if callable(close):
@@ -2954,7 +2966,7 @@ class LivePollSource:
                 timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
                 started_wall = self.wall()
                 try:
-                    result = self.gh_runner(self._for_reads(argv, account), timeout)
+                    result = self._read(argv, self._for_reads(argv, account), account, timeout)
                 except subprocess.TimeoutExpired:
                     self._require_budget()
                     pause = GH_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
@@ -2973,6 +2985,18 @@ class LivePollSource:
                     return result
                 self.sleep(pause)
                 attempt += 1
+
+    def _read(self, read: list[str], forked: list[str], account: Account, timeout: float) -> GhResult:
+        if self.github_http is None:
+            return self.gh_runner(forked, timeout)
+        ends = self.clock() + timeout
+        result = self.github_http.run(read[read.index("gh") + 1 :], account, timeout)
+        if result is not None:
+            return result
+        left = ends - self.clock()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(forked, timeout)
+        return self.gh_runner(forked, left)
 
     def _for_reads(self, argv: list[str], account: Account) -> list[str]:
         if account is LOGIN:
@@ -2993,13 +3017,18 @@ class LivePollSource:
         cacheable = result.returncode == 0 or (
             status is not None and status < 500 and status != 403
         )
-        replayed = self._refetch_from_gh_cache(argv, cacheable, started_wall)
+        if result.replayed is None:
+            replayed = _dated_replay(
+                headers, started_wall, self._refetch_from_gh_cache(argv, cacheable, started_wall)
+            )
+        else:
+            replayed = result.replayed
         own = _rate_window(
             headers.get("x-ratelimit-limit"),
             headers.get("x-ratelimit-remaining"),
             headers.get("x-ratelimit-reset"),
         )
-        kind = _call_kind(route, headers, status, started_wall, replayed)
+        kind = _call_kind(route, status, replayed)
         requests = _request_count(argv, result)
         if own is not None:
             self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
@@ -3111,12 +3140,13 @@ class LivePollSource:
         return window if window is not None and window.reset_epoch > self.wall() else None
 
     def _probe_rate_window(self, account: Account) -> None:
-        argv = self._for_reads([*self.gh, "api", "rate_limit"], account)
+        read = [*self.gh, "api", "rate_limit"]
+        forked = self._for_reads(read, account)
         if account is not LOGIN:
             # rate_limit names no owner, so the helper takes it from GH_REPO.
-            argv.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
+            forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
         try:
-            result = self.gh_runner(argv, self.gh_call_timeout_seconds)
+            result = self._read(read, forked, account, self.gh_call_timeout_seconds)
         except (subprocess.TimeoutExpired, OSError):
             return
         if result.returncode != 0:
@@ -3249,20 +3279,17 @@ def _call_route(argv: Sequence[str]) -> str:
     return " ".join(["gh", *argv[at + 1 : at + 3]])
 
 
-def _call_kind(
-    route: str,
-    headers: Mapping[str, str],
-    status: int | None,
-    started_wall: float,
-    replayed: bool,
-) -> CallKind:
-    if route.endswith(" graphql"):
-        return "graphql"
+def _dated_replay(headers: Mapping[str, str], started_wall: float, replayed: bool) -> bool:
     try:
         sent = parsedate_to_datetime(headers["date"]).timestamp()
-        replayed = sent < started_wall - CACHE_REPLAY_SLACK_SECONDS
     except (KeyError, TypeError, ValueError):
-        pass
+        return replayed
+    return sent < started_wall - CACHE_REPLAY_SLACK_SECONDS
+
+
+def _call_kind(route: str, status: int | None, replayed: bool) -> CallKind:
+    if route.endswith(" graphql"):
+        return "graphql"
     if replayed:
         return "cached"
     return "304" if status == 304 else "billed"

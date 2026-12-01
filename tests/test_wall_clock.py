@@ -442,10 +442,11 @@ def test_an_expired_remote_job_whose_harness_exits_0_on_sigterm_fails(tmp_path: 
     from lib.queue import SQLiteJobQueue
     from lib.waiter import HarnessCommand, Waiter
     from tests.test_waiter import FakeContext, enqueue
+    from tests.test_remote_checkout import Device
     from tests.test_waiter_remote import ORCH, remote_machines
 
     machines = remote_machines(tmp_path, box_enabled=False)
-    ssh = Ssh(tmp_path)
+    device = Device(tmp_path)
     db = Poller(tmp_path / "schema").path
     queue = SQLiteJobQueue(db, clock=time.time)
     config, _ = load_machines_yml(machines)
@@ -461,9 +462,9 @@ def test_an_expired_remote_job_whose_harness_exits_0_on_sigterm_fails(tmp_path: 
         harness=HarnessCommand(bot="claude-bot", command=(sys.executable, "-c", script, str(pid_file))),
         context=FakeContext(), state_dir=tmp_path / "state", db=db, machines=machines,
         orch=(sys.executable, str(ORCH)), spawn=subprocess.Popen,
-        environ={"HOME": str(tmp_path), **ssh.env()},
+        environ={"HOME": str(tmp_path), **device.env(), "ORCH_GIT_URL_TEMPLATE": device.template},
     )
-    job_id = enqueue(queue, "timeout", timeout_seconds=3)
+    job_id = enqueue(queue, "timeout", timeout_seconds=3, head=device.main)
     try:
         assert waiter.step() == job_id
         deadline = time.monotonic() + 60
@@ -471,6 +472,7 @@ def test_an_expired_remote_job_whose_harness_exits_0_on_sigterm_fails(tmp_path: 
             time.sleep(0.1)
             waiter.step()
         assert not waiter.running()
+        assert pid_file.exists(), "the harness started in the job's checkout"
         with queue.connect() as connection:
             row = connection.execute(
                 "SELECT state, handoff_comment_id FROM jobs WHERE id = ?", (job_id,)

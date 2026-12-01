@@ -204,7 +204,7 @@ def test_require_auth_reads_allows_auth_js_only_before_signin(tmp_path: Path) ->
     cfg = mod.ActionsConfig("synthetic", "human", frozenset(), require_auth_reads=True)
     handler.server = SimpleNamespace(
         actions=SimpleNamespace(config=cfg, current_with_renewal=lambda *_: (None, False)),
-        root_fd=mod.open_root(site),
+        source=mod.DirSource(mod.open_root(site)),
     )
     handler.client_address = ("127.0.0.1", 0)
     handler._action_client = lambda: "127.0.0.1"
@@ -222,7 +222,7 @@ def test_require_auth_reads_allows_auth_js_only_before_signin(tmp_path: Path) ->
         assert out[5][2] == mod._AUTH_JS
         assert out[6][2] == mod._AUTH_JS
     finally:
-        os.close(handler.server.root_fd)
+        os.close(handler.server.source.root_fd)
 
 
 def test_read_asset_blocks_path_traversal() -> None:

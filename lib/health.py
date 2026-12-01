@@ -1213,6 +1213,7 @@ class Component:
     last_cycle_seconds: float | None = None
     cycle_seconds: float | None = None
     down_since: float | None = None
+    checked_at: float | None = None
 
     @property
     def label(self) -> str:
@@ -1369,6 +1370,8 @@ def expected_components(machines: MachinesConfig | None, orch: OrchConfig | None
                 slots.append(Slot(TUNNEL, (host,)))
         if orch.dashboard.push.transport != "none":
             slots.append(Slot(DASHBOARD, (host,)))
+        else:
+            covers.add(DASHBOARD_PUSH)
         if orch.dashboard.settings is not None and orch.dashboard.settings.relay is not None:
             slots.append(Slot(SIGNIN_BROKER, (host,)))
     return Expected(tuple(slots), frozenset(covers))
@@ -1467,6 +1470,7 @@ def build_report(
             last_seen=row.last_seen,
             started_at=row.started_at,
             down_since=row.down_since,
+            checked_at=row.checked_at,
             version=row.version,
             interval=row.interval_seconds,
             configured=registry.wants(row.component, row.device, row.bot),

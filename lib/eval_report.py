@@ -1180,6 +1180,13 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
     if not db.is_file():
         raise EvalError(f"database not found: {db}")
     try:
+        with open(db, "rb") as handle:
+            magic = handle.read(2)
+    except OSError as exc:
+        raise EvalError(f"{db}: {exc}") from exc
+    if magic == b"\x1f\x8b":
+        raise EvalError(f"{db} is gzip-compressed; decompress it first: gunzip -k {db}")
+    try:
         connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
         directory = db.resolve().parent
         connection.create_function(

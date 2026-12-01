@@ -390,7 +390,7 @@ def test_require_auth_reads_protects_html_and_qa_routes_without_exposing_snapsho
     cfg = server.ActionsConfig("synthetic", "human", frozenset(), require_auth_reads=True)
     handler.server = SimpleNamespace(
         actions=SimpleNamespace(config=cfg, current_with_renewal=lambda *_: (None, False)),
-        root_fd=server.open_root(tmp_path / "site"),
+        source=server.DirSource(server.open_root(tmp_path / "site")),
     )
     handler.client_address = ("127.0.0.1", 0)
     handler._action_client = lambda: "127.0.0.1"
@@ -406,7 +406,7 @@ def test_require_auth_reads_protects_html_and_qa_routes_without_exposing_snapsho
         assert b"cycle line 79" not in out[1][1]
         assert b"Sign in with GitHub" in out[1][1]
     finally:
-        os.close(handler.server.root_fd)
+        os.close(handler.server.source.root_fd)
 
 
 def test_dashboard_page_script_bootstraps_session_on_401(tmp_path: Path) -> None:
