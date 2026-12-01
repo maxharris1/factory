@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import html as html_lib
 import json
 import re
 from pathlib import Path
@@ -15,6 +16,7 @@ from lib.dashboard_page import render_page
 from lib.dashboard_pages import mc_shell, report
 from lib.dashboard_pages.shell import LIVE_PAGES
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
+from tests.test_dashboard_evals_view import POLLING
 from tests.test_dashboard_layout import needs_node, run_harness
 from tests.test_dashboard_mc_shell import empty as mc_empty
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
@@ -171,6 +173,54 @@ def test_a_poll_redraws_the_tiles(tmp_path: Path, full: dict) -> None:
         f'<div class="mc-rp-tiles" id="mc-rp-tiles">{out["html"]["mc-rp-tiles"]}</div></div>')
     assert "$3,111.35" not in out["html"]["mc-rp-tiles"]
     assert out["html"]["mc-rp-tiles"] == _tiles_html(render_page(later, "report.html"))
+
+
+def _server_drawn(server_html: str) -> str:
+    seed = (
+        f"ids['mc-rp-week'].textContent = {json.dumps(html_lib.unescape(_week_line(server_html)))};\n"
+        f"for (const values of {json.dumps([[html_lib.unescape(v) for v in t] for t in _tiles(server_html)])}) {{\n"
+        "  const tile = new Node('div'); tile.className = 'mc-rp-tile';\n"
+        "  ['mc-rp-lab', 'mc-rp-big', 'mc-rp-cap'].forEach((cls, i) => {\n"
+        "    const span = new Node('span'); span.className = cls; span.textContent = values[i]; tile.appendChild(span); });\n"
+        "  ids['mc-rp-tiles'].appendChild(tile);\n"
+        "}\n"
+    )
+    anchor = "if (ids['flow-template'] && status.statechart) {"
+    assert anchor in POLLING
+    return POLLING.replace(anchor, seed + anchor, 1)
+
+
+@needs_node
+@pytest.mark.parametrize("answer, end", [
+    ("hold", None), ("hold", "drop"), ({"status": 503, "body": None}, None),
+], ids=["held", "dropped", "503"])
+def test_weekly_tiles_keep_the_server_values_until_a_valid_bundle_arrives(
+    tmp_path: Path, full: dict, answer, end: str | None,
+) -> None:
+    server_html = render_page(full, "report.html")
+    status = _with(full, None, TELEMETRY)
+    cheaper = copy.deepcopy(TELEMETRY)
+    cheaper["totals"]["cost_usd"] = 12.5
+    evals = {**_served(full[EVALS], full["generated_at_epoch"]), "hold": True} if answer == "hold" else answer
+    actions = ([[end, None]] if end else []) + [
+        ["poll", {"generated_at_epoch": full["generated_at_epoch"] + 5, "telemetry": cheaper}], ["poll", {}]]
+    out = run_harness(tmp_path, _server_drawn(server_html), render_static_assets(full)["app.js"], status, "report",
+                      ["mc-rp-week", "mc-rp-tiles"], actions, evals=evals)
+    expected = _tiles(server_html)
+    expected[3] = ("What did it cost?", "$12.50", "last 7 days · 2,210 jobs · claude reports cost")
+    assert out["text"]["mc-rp-week"] == "week of 2026-11-23"
+    assert _tiles(f'<div class="mc-rp-tiles" id="mc-rp-tiles">{out["html"]["mc-rp-tiles"]}</div></div>') == expected
+
+
+@needs_node
+def test_a_released_bundle_replaces_the_server_values(tmp_path: Path, full: dict, seeded: dict) -> None:
+    bare_html = render_page(_with(seeded, None, TELEMETRY), "report.html")
+    status = _with(full, None, TELEMETRY)
+    out = run_harness(tmp_path, _server_drawn(bare_html), render_static_assets(full)["app.js"], status, "report",
+                      ["mc-rp-week", "mc-rp-tiles"], [["release", None]],
+                      evals={**_served(full[EVALS], full["generated_at_epoch"]), "hold": True})
+    assert out["text"]["mc-rp-week"] == "week of 2026-11-23"
+    assert out["html"]["mc-rp-tiles"] == _tiles_html(render_page(full, "report.html"))
 
 
 def test_ac9_report_page_and_assets_comply_with_strict_csp(tmp_path: Path, full: dict) -> None:
