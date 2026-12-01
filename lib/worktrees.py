@@ -498,8 +498,8 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
             index = {"GIT_INDEX_FILE": str(Path(staging) / "index")}
             _git(folder, "read-tree", "HEAD", env=index)
             tracked = _git_bytes(folder, "ls-files", "-z")
-            _git_bytes(folder, "update-index", "--add", "--remove", "-z", "--stdin",
-                       env=index, stdin=tracked)
+            _git_bytes(folder, "update-index", "--add", "--remove", "--replace", "-z",
+                       "--stdin", env=index, stdin=tracked)
             _git(folder, "add", "-A", "--", ".", *_ARTIFACTS_EXCLUDED, env=index)
             _git(folder, "add", "-u", env=index)
             raw = _git(folder, "diff", "--cached", "--raw", "HEAD", env=index)

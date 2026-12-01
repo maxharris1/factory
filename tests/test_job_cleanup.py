@@ -3098,6 +3098,29 @@ def test_a_new_build_tree_source_staged_then_edited_keeps_its_latest_contents(
     assert (fresh / "build" / "gen.py").read_text() == "newer working source\n"
 
 
+@pytest.mark.parametrize("child", ["tracked.txt/part.py", "tracked.txt/build/gen.py"])
+def test_a_tracked_file_staged_as_a_directory_then_edited_is_retired_with_its_latest_contents(
+    tmp_path: Path, child: str
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    start = json.loads((root / "jobs" / "j.json").read_text())["start"]
+    git_out(folder, "rm", "-q", "tracked.txt")
+    (folder / child).parent.mkdir(parents=True)
+    (folder / child).write_text("staged source\n")
+    git_out(folder, "add", child)
+    (folder / child).write_text("newer working source\n")
+    write_random(folder / "node_modules" / "pkg" / "blob")
+
+    report = collect_stale(tmp_path, root)
+
+    assert_retired(root, report)
+    patch = root / "jobs-kept" / "j" / "worktree.patch"
+    assert b"node_modules" not in patch.read_bytes()
+    fresh = apply_to_a_fresh_worktree(tmp_path, root, start, patch)
+    assert (fresh / child).read_text() == "newer working source\n"
+
+
 def test_a_refused_save_puts_the_folder_back_with_every_file(tmp_path: Path) -> None:
     root = work_root(tmp_path)
     folder = stale_worktree(tmp_path, root)
