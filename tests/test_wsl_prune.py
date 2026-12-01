@@ -13,7 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import job_cleanup, state_backup, wsl_prune
+from lib import job_cleanup, job_leftovers, scratch, state_backup, wsl_prune
+from lib.job_cleanup import Plan
+from lib.remote import SSH_UNREACHABLE, Called
 from tests.test_job_cleanup import (
     HOUR,
     NOW,
@@ -393,3 +395,143 @@ def test_a_db_copies_failure_still_reports_what_it_removed(tmp_path: Path, capsy
     assert "3 removed, " in line and "error 3" in line and "newest 10" in line
     assert "; failed: " in line and "Permission denied" in line
     assert f"wsl-prune: db-copies removed {backup_copies[-1]} " in out
+
+
+class FinishUnreachable(InProcessTransport):
+    def call(self, argv, *, timeout: float, input: bytes | None = None) -> Called:
+        if Plan.parse(input.decode()).step == job_cleanup.FINISH:
+            return Called(SSH_UNREACHABLE, "", "")
+        return super().call(argv, timeout=timeout, input=input)
+
+
+def finished_checkout_and_old_archive(tmp_path: Path) -> tuple[Path, Path, int]:
+    root = work_root(tmp_path)
+    job_folder(root, "done1")
+    archive = kept_archive(root, "old", 15)
+    database(tmp_path, [("done1", "t1", "done", OLD)])
+    return root, archive, job_cleanup.disk_bytes([archive])
+
+
+def test_a_failed_finish_step_still_reports_the_archives_hold_pruned(tmp_path: Path,
+                                                                     capsys) -> None:
+    root, archive, size = finished_checkout_and_old_archive(tmp_path)
+
+    code = wsl_prune.main(
+        ["run", "--only", "job-checkouts", "-v", "--db", str(tmp_path / "orch.db"),
+         "--machines", str(tmp_path / "m.yml")],
+        clock=lambda: NOW, transport=FinishUnreachable(root), statvfs=statvfs(3, 3))
+    out = capsys.readouterr().out
+
+    assert code == 1, out
+    assert not archive.exists()
+    assert (root / "jobs" / f"done1{job_cleanup.SET_ASIDE}").is_dir()
+    assert freed(out, "job-checkouts") == size > 2**20
+    line = class_line(out, "job-checkouts")
+    assert "1 removed, 1 kept (error 1); failed: " in line, line
+    assert "set aside 1 checkouts, then ssh failed" in line
+    assert f"pc claude-bot {root}: done1 error: " in line
+
+    code = job_cleanup.main(
+        ["run", "--backlog", "--db", str(tmp_path / "orch.db"),
+         "--machines", str(tmp_path / "m.yml")],
+        clock=lambda: NOW, transport=FinishUnreachable(root))
+    out = capsys.readouterr().out
+    assert code == 1, out
+    assert "set aside 1 checkouts, then ssh failed" in out
+
+
+def test_a_failed_reread_between_hold_and_finish_keeps_the_hold_accounting(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    root, archive, size = finished_checkout_and_old_archive(tmp_path)
+    real = job_cleanup.read_jobs
+    calls = []
+
+    def read_jobs(db: Path):
+        calls.append(db)
+        if len(calls) > 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(db)
+
+    monkeypatch.setattr(job_cleanup, "read_jobs", read_jobs)
+    code, out = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+
+    assert code == 1, out
+    assert not archive.exists()
+    assert (root / "jobs" / f"done1{job_cleanup.SET_ASIDE}").is_dir()
+    assert freed(out, "job-checkouts") == size > 2**20
+    line = class_line(out, "job-checkouts")
+    assert "database is locked" in line and "set aside 1 checkouts" in line, line
+
+
+def test_a_partly_removed_archive_counts_the_bytes_it_freed(tmp_path: Path, capsys,
+                                                            monkeypatch) -> None:
+    root = work_root(tmp_path)
+    (root / "jobs").mkdir(parents=True)
+    archive = kept_archive(root, "old", 15)
+    log = archive / "old.run" / "log"
+    size = job_cleanup.disk_bytes([log])
+    database(tmp_path, [])
+
+    def remove(path: Path) -> str | None:
+        log.unlink()
+        return f"could not remove {path}: Permission denied"
+
+    monkeypatch.setattr(scratch, "remove", remove)
+    code, out = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+
+    assert code == 1, out
+    assert not log.exists() and archive.is_dir()
+    assert freed(out, "job-checkouts") == size >= 2**20
+    line = class_line(out, "job-checkouts")
+    assert "1 removed, 1 kept (error 1); failed: " in line and "Permission denied" in line
+
+
+def test_a_failed_record_after_the_checkout_is_gone_counts_its_bytes(tmp_path: Path, capsys,
+                                                                     monkeypatch) -> None:
+    root = work_root(tmp_path)
+    folder = job_folder(root, "done1")
+    database(tmp_path, [("done1", "t1", "done", OLD)])
+    size = (job_cleanup.disk_bytes([folder])
+            - job_cleanup.disk_bytes(job_leftovers.kept_entries(folder)))
+
+    def commit_record(root: Path, job_id: str) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(job_leftovers, "commit_record", commit_record)
+    code, out = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+
+    assert code == 1, out
+    assert not any((root / "jobs").glob("done1*/repo"))
+    assert freed(out, "job-checkouts") == size > 64 * 1024
+    line = class_line(out, "job-checkouts")
+    assert "1 removed, 1 kept (error 1); failed: " in line and "disk full" in line, line
+
+
+def test_a_copy_whose_shm_will_not_unlink_still_counts_its_wal(tmp_path: Path, capsys,
+                                                               monkeypatch) -> None:
+    database(tmp_path, [])
+    copies = copies_beside(tmp_path)
+    oldest = copies[-1]
+    sidecars = {}
+    for suffix in ("-wal", "-shm"):
+        sidecar = oldest.with_name(oldest.name + suffix)
+        sidecar.write_bytes(os.urandom(12000))
+        os.utime(sidecar, (oldest.stat().st_atime, oldest.stat().st_mtime))
+        sidecars[suffix] = sidecar
+    size = job_cleanup.disk_bytes([*copies[5:7], sidecars["-wal"]])
+    real = Path.unlink
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == sidecars["-shm"]:
+            raise PermissionError(13, "Permission denied", str(path))
+        real(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    code, out = prune(tmp_path, capsys, "--only", "db-copies", "-v")
+
+    assert code == 1, out
+    assert not sidecars["-wal"].exists() and sidecars["-shm"].exists() and oldest.exists()
+    assert [path.exists() for path in copies[:7]] == [True] * 5 + [False] * 2
+    assert freed(out, "db-copies") == size > 0
+    line = class_line(out, "db-copies")
+    assert "error 1" in line and "Permission denied" in line, line

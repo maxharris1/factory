@@ -657,14 +657,18 @@ def prune_unlabelled(
             elif held & {path.name + suffix for suffix in _DB_FILES}:
                 kept[path] = "held-open"
             else:
+                freed = 0
                 try:
-                    if not dry_run:
-                        for file in copies[path]:
+                    for file in copies[path]:
+                        if not dry_run:
                             file.unlink(missing_ok=True)
+                        freed += entries[file].st_blocks * 512
                 except OSError as exc:
                     kept[path] = f"error: {exc}"
+                    if freed:
+                        removed[path] = freed
                     continue
-                removed[path] = sum(entries[file].st_blocks * 512 for file in copies[path])
+                removed[path] = freed
     return removed, kept
 
 

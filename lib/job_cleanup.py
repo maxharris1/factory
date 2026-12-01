@@ -258,6 +258,7 @@ class Report:
     dry_run: bool
     held: tuple[str, ...] = ()
     pruned: dict[str, int] = field(default_factory=dict)
+    failed: str | None = None
 
     @property
     def bytes_freed(self) -> int:
@@ -670,9 +671,10 @@ def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None],
     for archive in job_leftovers.expired_kept(root, now=time.time()) if prune else ():
         size = disk_bytes([archive])
         failed = None if plan.dry_run else scratch.remove(archive)
-        if failed is None:
-            pruned[archive.name] = size
-        else:
+        gone = size if failed is None else size - disk_bytes([archive])
+        if gone > 0:
+            pruned[archive.name] = gone
+        if failed is not None:
             kept[f"{job_leftovers.KEPT_ROOT}/{archive.name}"] = f"error: {failed}"
     return Report(removed, kept, plan.dry_run, tuple(sorted(held)), pruned)
 
@@ -716,8 +718,16 @@ def _finish(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> 
                     continue
                 size = _deleted_bytes(aside)
                 aside.rename(gone)
-                job_leftovers.retire(root, job_id, gone, siblings=True,
-                                     finished_at=plan.own_finish(job_id), removed_bytes=size)
+                try:
+                    job_leftovers.retire(root, job_id, gone, siblings=True,
+                                         finished_at=plan.own_finish(job_id),
+                                         removed_bytes=size)
+                except (OSError, worktrees.WorktreeError) as exc:
+                    left = _deleted_bytes(gone) if os.path.lexists(gone) else 0
+                    if size > left:
+                        removed[job_id] = size - left
+                    kept[job_id] = f"error: {exc}".splitlines()[0]
+                    continue
                 removed[job_id] = size
                 _unlink_held_lock(jobs, job_id, plan, locked)
         except (OSError, worktrees.WorktreeError) as exc:
@@ -787,6 +797,7 @@ def summary(target: Target, outcome: Report | str) -> str:
     if isinstance(outcome, str):
         return f"{label}: failed: {outcome}"
     report = outcome
+    failed = f"; failed: {report.failed}" if report.failed else ""
     verb = "would remove" if report.dry_run else "removed"
     counts = Counter(reason.split(":", 1)[0] for reason in report.kept.values())
     kept = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
@@ -794,6 +805,7 @@ def summary(target: Target, outcome: Report | str) -> str:
     return (
         f"{label}: {verb} {len(report.removed)} checkouts{archives} "
         f"({_gib(report.bytes_freed)}), kept {len(report.kept)}" + (f" ({kept})" if kept else "")
+        + failed
     )
 
 
@@ -841,6 +853,13 @@ def _device_call(transport: CaptureTransport, target: Target, plan: Plan,
         return "device step printed an unreadable report"
 
 
+def _set_aside_only(hold: Report, held: Report, cause: str) -> Report:
+    stuck = {i: f"error: set aside as {i}{SET_ASIDE}, {FINISH} step did not finish"
+             for i in hold.held}
+    return Report(hold.removed, {**held.kept, **stuck}, False, pruned=hold.pruned,
+                  failed=f"set aside {len(hold.held)} checkouts, then {cause}")
+
+
 def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Plan,
                  reasons: Mapping[str, str | None], owner_guard: bool = False) -> Report | str:
     hold = _device_call(transport, target, plan, owner_guard)
@@ -849,14 +868,17 @@ def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Pl
     held = label_unnamed(hold, reasons)
     if plan.dry_run or not hold.held:
         return held
-    reread = keep_reasons(read_jobs(db), plan.cutoff)
+    try:
+        reread = keep_reasons(read_jobs(db), plan.cutoff)
+    except (sqlite3.Error, OSError) as exc:
+        return _set_aside_only(hold, held, f"could not reread {db}: {exc}")
     confirmed = frozenset(i for i in hold.held if i in reread and reread[i] is None)
     finish = _device_call(transport, target, Plan(
         confirmed, plan.cutoff, False, FINISH,
         {i: at for i, at in plan.finished_at.items() if i in confirmed}, plan.unlink_lock,
         plan.owned), owner_guard)
     if isinstance(finish, str):
-        return f"set aside {len(hold.held)} checkouts, then {finish}"
+        return _set_aside_only(hold, held, finish)
     taken_back = {i: reread.get(i) or RECENT for i in hold.held if i not in finish.removed}
     removed = {i: hold.removed.get(i, 0) + finish.removed.get(i, 0)
                for i in hold.removed | finish.removed}
@@ -1022,8 +1044,9 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         print(f"orch cleanup run: failed: {type(exc).__name__}: {' '.join(str(exc).split())}",
               file=sys.stderr, flush=True)
         return 1
-    failed = next((f"{_label(target)}: {outcome}" for target, outcome in outcomes
-                   if isinstance(outcome, str)), None)
+    failed = next((f"{_label(target)}: {outcome if isinstance(outcome, str) else outcome.failed}"
+                   for target, outcome in outcomes
+                   if isinstance(outcome, str) or outcome.failed), None)
     if failed is None:
         return 0
     print(f"orch cleanup run: failed: {failed}", flush=True)

@@ -103,6 +103,8 @@ def _job_checkouts(ctx: Context) -> ClassResult:
         if isinstance(outcome, str):
             errors.append(f"{label}: {outcome}")
             continue
+        if outcome.failed:
+            errors.append(f"{label}: {outcome.failed}")
         removed.update({f"{label}: {job_id}": size for job_id, size in outcome.removed.items()})
         removed.update({f"{label}: {job_leftovers.KEPT_ROOT}/{job_id}": size
                         for job_id, size in outcome.pruned.items()})
