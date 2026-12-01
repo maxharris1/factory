@@ -94,12 +94,13 @@ and raises or clears its `disk-usage-high` flag, queueing at most one Grok
 wake a day while it stays over the alert line (lib/disk_wake.py).
 
 Memory. After reconcile and before `check_sign_ins`, `check_memory` reads
-/proc/meminfo and /proc/pressure/memory on each enabled device not
-draining (#1226): on the orch host directly, on any other device in one SSH
-call, all before it opens the database. A device over lib/device_memory.py's
-limits is held `memory-wait` for `HOLD_SECONDS` from when the reads finish,
-renewed each poll; any other reading clears the hold. A read that fails, or
-a device with no /proc (macOS), fails open.
+memory on each enabled device not draining (#1226): on the orch host
+directly, on any other device in one SSH call, all before it opens the
+database. Linux gives /proc/meminfo and /proc/pressure/memory; macOS gives
+`sysctl -n hw.memsize` and `vm_stat`, with no pressure reading (#2310). A
+device over lib/device_memory.py's limits is held `memory-wait` for
+`HOLD_SECONDS` from when the reads finish, renewed each poll; any other
+reading clears the hold. A read that fails, or a missing source, fails open.
 """
 
 from __future__ import annotations
@@ -113,7 +114,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lib import account_doctor, live_settings, usage_refresh
-from lib.device_memory import HOLD_SECONDS, READ_TIMEOUT_SECONDS, over_limit
+from lib.device_memory import (
+    HOLD_SECONDS,
+    READ_TIMEOUT_SECONDS,
+    MemoryReading,
+    darwin_reading,
+    linux_reading,
+    over_limit,
+)
 from lib.device_pool import (
     DevicePool,
     HeldSlot,
@@ -154,12 +162,12 @@ Log = Callable[[str], None]
 OnLost = Callable[[str, str, str], None]  # job_id, device, reason
 Alive = Callable[[int | None, str | None], bool]
 SignIns = Callable[[MachinesConfig, float, bool], object]
-Reading = tuple[str | None, str | None]
-MemoryRead = Callable[[Device, bool], Reading]
+MemoryRead = Callable[[Device, bool], MemoryReading]
 
 DISK_CHECK_SECONDS = 60 * 60
-_MEMORY_FILES = ("meminfo", "pressure/memory")
 _MEMORY_MARK = "#orch-memory"
+_LINUX_MEMORY = {"meminfo": "cat /proc/meminfo", "pressure/memory": "cat /proc/pressure/memory"}
+_DARWIN_MEMORY = {"memsize": "sysctl -n hw.memsize", "vm_stat": "vm_stat"}
 
 
 @dataclass(frozen=True)
@@ -197,21 +205,26 @@ def remote_target(
 
 
 def read_memory(
-    transport: CaptureTransport, device: Device, on_host: bool, proc: Path = Path("/proc")
-) -> Reading:
-    """Device's /proc/meminfo and /proc/pressure/memory, each None when missing."""
+    transport: CaptureTransport,
+    device: Device,
+    on_host: bool,
+    proc: Path = Path("/proc"),
+    darwin: bool = sys.platform == "darwin",
+) -> MemoryReading:
+    """Device's memory from /proc on Linux, or from sysctl and vm_stat on macOS."""
+    if on_host and darwin:
+        return darwin_reading(*(_run_text(transport, command) for command in _DARWIN_MEMORY.values()))
     if on_host:
-        return _read_text(proc / "meminfo"), _read_text(proc / "pressure/memory")
+        return linux_reading(_read_text(proc / "meminfo"), _read_text(proc / "pressure/memory"))
     target = next(
         filter(None, (remote_target(device, harness, "memory") for harness in device.harnesses)),
         None,
     )
     if target is None:
         raise RemoteError(f"no ssh target names {device.name}")
-    script = "; ".join(
-        f'echo "{_MEMORY_MARK} {name}"; cat /proc/{name} 2>/dev/null'
-        f' || echo "{_MEMORY_MARK} missing"'
-        for name in _MEMORY_FILES
+    script = (
+        f'if [ "$(uname -s)" = Darwin ]; then {_marked(_DARWIN_MEMORY)};'
+        f" else {_marked(_LINUX_MEMORY)}; fi"
     )
     result = transport.call(ssh_argv(target, _sh(script)), timeout=READ_TIMEOUT_SECONDS)
     if result.code != 0:
@@ -221,14 +234,28 @@ def read_memory(
     current = ""
     for line in result.stdout.splitlines(keepends=True):
         word = line[len(_MEMORY_MARK):].strip() if line.startswith(_MEMORY_MARK) else None
-        if word in _MEMORY_FILES:
+        if word in _LINUX_MEMORY or word in _DARWIN_MEMORY:
             current = word
             texts[current] = ""
         elif word == "missing":
             texts[current] = None
         elif (text := texts.get(current)) is not None:
             texts[current] = text + line
-    return texts.get("meminfo"), texts.get("pressure/memory")
+    if current in _DARWIN_MEMORY:
+        return darwin_reading(*(texts.get(name) for name in _DARWIN_MEMORY))
+    return linux_reading(*(texts.get(name) for name in _LINUX_MEMORY))
+
+
+def _marked(commands: Mapping[str, str]) -> str:
+    return "; ".join(
+        f'echo "{_MEMORY_MARK} {name}"; {command} 2>/dev/null || echo "{_MEMORY_MARK} missing"'
+        for name, command in commands.items()
+    )
+
+
+def _run_text(transport: CaptureTransport, command: str) -> str | None:
+    result = transport.call(command.split(), timeout=READ_TIMEOUT_SECONDS)
+    return result.stdout if result.code == 0 else None
 
 
 def _read_text(path: Path) -> str | None:
@@ -342,19 +369,14 @@ class DeviceMonitor:
             if not device.enabled or device.drain:
                 continue
             try:
-                meminfo, pressure = self.memory(device, device.name == self.config.orch_host)
+                reading = self.memory(device, device.name == self.config.orch_host)
             except Exception as exc:
                 self._memory_note(device.name, f"{type(exc).__name__}: {exc}", log)
                 judged.append((device.name, None))
                 continue
-            missing = [
-                f"/proc/{name}"
-                for name, text in zip(_MEMORY_FILES, (meminfo, pressure))
-                if text is None
-            ]
-            problem = " and ".join(missing) + " missing" if missing else None
-            self._memory_note(device.name, problem, log)
-            judged.append((device.name, over_limit(meminfo, pressure)))
+            missing = " and ".join(reading.missing)
+            self._memory_note(device.name, f"{missing} missing" if missing else None, log)
+            judged.append((device.name, over_limit(reading)))
         if not judged:
             return ()
         now = self.pool.queue.now()

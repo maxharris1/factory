@@ -14,18 +14,121 @@ attempt, one TTL later; with no good build yet, `read` raises
 
 from __future__ import annotations
 
+import os
+import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
-from lib.dashboard import SNAPSHOT_FILES, DashboardError, snapshot_text
-from lib.dashboard_cli import collect, load_config
+from lib.dashboard import RAW_LINE_LIMIT, SNAPSHOT_FILES, DashboardError, snapshot_text
+from lib.dashboard_cli import collect, load_config, poll_log
+from lib.health import et
 
 TTL_SECONDS = 3.0
 PROG = "dashboard direct"
+CYCLE_END = re.compile(
+    r"orch poll: cycle end ((\w{3}) (\d{1,2}) (\d{1,2}):(\d\d):(\d\d) ([AP]M) ET)"
+)
+SCAN_CHUNK = 64 * 1024
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def last_cycle_end(lines: Sequence[str], now: float) -> float | None:
+    for line in reversed(lines):
+        match = CYCLE_END.search(line)
+        if match is not None:
+            return _eastern(match, now)
+    return None
+
+
+def _eastern(match: re.Match[str], now: float) -> float | None:
+    text, month, day, hour, minute, second, half = match.groups()
+    if month not in MONTHS:
+        return None
+    hour24 = int(hour) % 12 + (12 if half == "PM" else 0)
+    year = datetime.fromtimestamp(now, tz=timezone.utc).year
+    readings = []
+    for candidate_year in (year, year - 1):
+        try:
+            wall = datetime(candidate_year, MONTHS.index(month) + 1, int(day), hour24,
+                            int(minute), int(second), tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        readings += [wall + hours * 3600 for hours in (4, 5)]
+    fits = [when for when in readings if when <= now and et(when) == text]
+    return max(fits, default=None)
+
+
+class NewestCycleEnd:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._identity: tuple[int, int] | None = None
+        self._scanned = 0
+        self._line: str | None = None
+
+    def find(self) -> str | None:
+        try:
+            handle = self.path.open("rb")
+        except OSError:
+            self._reset(None)
+            return None
+        with handle:
+            info = os.fstat(handle.fileno())
+            if (info.st_dev, info.st_ino) != self._identity or info.st_size < self._scanned:
+                self._reset((info.st_dev, info.st_ino))
+            end = _end_of_last_full_line(handle, self._scanned, info.st_size)
+            line = _newest_marker(handle, self._scanned, end)
+            if line is not None:
+                self._line = line
+            self._scanned = end
+        return self._line
+
+    def _reset(self, identity: tuple[int, int] | None) -> None:
+        self._identity, self._scanned, self._line = identity, 0, None
+
+
+def _end_of_last_full_line(handle: BinaryIO, start: int, size: int) -> int:
+    pos = size
+    while pos > start:
+        step = min(SCAN_CHUNK, pos - start)
+        pos -= step
+        handle.seek(pos)
+        cut = handle.read(step).rfind(b"\n")
+        if cut >= 0:
+            return pos + cut + 1
+    return start
+
+
+def _newest_marker(handle: BinaryIO, start: int, end: int) -> str | None:
+    pos, carry, overlong = end, b"", False
+    while pos > start:
+        step = min(SCAN_CHUNK, pos - start)
+        pos -= step
+        handle.seek(pos)
+        pieces = (handle.read(step) + carry).split(b"\n")
+        carry = pieces.pop(0) if pos > start else b""
+        for index, piece in enumerate(reversed(pieces)):
+            if index == 0 and overlong:
+                overlong = False
+                continue
+            line = _marker(piece)
+            if line is not None:
+                return line
+        if len(carry) > RAW_LINE_LIMIT:
+            carry, overlong = b"", True
+    return None if overlong else _marker(carry)
+
+
+def _marker(raw: bytes) -> str | None:
+    if len(raw) > RAW_LINE_LIMIT:
+        return None
+    line = raw.decode("utf-8", errors="replace")
+    return line if CYCLE_END.search(line) else None
 
 
 class SnapshotUnavailable(DashboardError):
@@ -69,6 +172,7 @@ class DirectSnapshot:
         self._build: _Build | None = None
         self._error = "no build yet"
         self._due = float("-inf")
+        self._marker: NewestCycleEnd | None = None
 
     def read(self, name: str) -> bytes | None:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
@@ -98,10 +202,16 @@ class DirectSnapshot:
         if loaded is None:
             raise DashboardError("orch.yml did not load")
         config, job_states, poll_seconds, orch = loaded
+        now = self._wall()
+        log = poll_log(self._db, self._log)
+        if self._marker is None or self._marker.path != log:
+            self._marker = NewestCycleEnd(log)
+        marker = self._marker.find()
         return collect(
             self._db,
-            now=self._wall(),
-            log=self._log,
+            now=now,
+            log=log,
+            last_cycle_at=None if marker is None else last_cycle_end([marker], now),
             machines=self._machines,
             evals_dir=self._evals_dir,
             refresh_seconds=config.refresh_seconds,

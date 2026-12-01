@@ -227,7 +227,7 @@ The ready names the pushed head and each criterion's test or command with its ou
 - attempt: 1
 - wall-clock budget: 60 minutes from the start of this run. Near it, push what you have and post `questions`. Past it, `orch job run` stops you and the job fails `wall-clock`.
 - repo skills: `.claude/skills/verify-cleffy/SKILL.md`
-- working directory: this job's own directory on device mac (`$ORCH_JOB_WORKDIR`). It is not empty: the run's `.orch-worker*.pid` record is there, so clone into a subfolder with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh repo clone owner/repo repo`, then `cd repo` and check out the branch the task names. This brief is on your stdin only.
+- working directory: this job's checkout on device mac (`$ORCH_JOB_WORKTREE`). `orch job run` makes a fresh one at the job's head: on the job's branch when that branch's tip is the head, else detached. One this job already has there is reused as it is, so after a requeue it may hold other commits or uncommitted work; never reset or discard it. Its `.orch-worker*` records are git-excluded. Check out the branch the task names there; never clone. This brief is also at `$ORCH_JOB_BRIEF`.
 
 ## Skills
 Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (`skills/pstack/docs/harness/claude-code.md`, Tools).

@@ -58,7 +58,7 @@ from lib.factory_md import EXAMPLE_PATHS, QA_RUNNERS, FactoryConfig, load_factor
 from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
-from lib.harness_env import CPU_CAP, account_environ, harness_env
+from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
 from lib.harnesses import all_drivers
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
@@ -243,6 +243,7 @@ commands:
   job              run, heartbeat, finish or cancel a job
   gc               remove stale job worktrees with no changes
   cleanup          delete finished job checkouts on every device, or one bot's with --bot (#928)
+  prune            free disk on the orch host: job checkouts and old orch.db copies (#2284)
   dashboard        write (and optionally push) the read-only status snapshot
   linear-webhook   serve the Linear webhook listener that marks issues dirty
   health           component heartbeats: report or forget (issue #92)
@@ -298,7 +299,8 @@ eval-report --db PATH --baseline PATH
   the --input report as JSON.
   --db prints the #209 metrics of a backed-up orch.db, opened read-only,
   beside those of the --baseline snapshot (O4's), then the --db
-  snapshot's QA section, split by runner.
+  snapshot's QA section, split by runner. Both must be plain SQLite
+  files; gunzip -k a .db.gz snapshot first.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -350,12 +352,12 @@ init-db [--db PATH] [--orch PATH]
 
 backup-db [--db PATH] [--backup PATH]
 restore-db [--db PATH] [--backup PATH]
-  `orch poll` backs the database up after every cycle (#66) with SQLite's
+  `orch poll` backs the database up after its cycles (#66) with SQLite's
   online backup API, swapped into place atomically. --backup defaults to
   $ORCH_DB_BACKUP, else ~/.local/share/factory/backup/orch.db; a path in the
   database's own directory is refused. A failed cycle backup is one
   poll_errors row and polling goes on. $ORCH_DB_BACKUP_EVERY (seconds,
-  default 0: every cycle) spaces the rolling backups out; a failed one is
+  default 21600; 0: every cycle) spaces the rolling backups out; a failed one is
   retried the next cycle, and orch poll exits 1 on a value that is not a
   whole number. backup-db takes one by hand.
   restore-db restores a missing database from the backup after an
@@ -812,6 +814,10 @@ def main(argv: list[str] | None = None) -> int:
         from lib import job_cleanup
 
         return job_cleanup.main(argv[1:])
+    if argv[0] == "prune":
+        from lib import wsl_prune
+
+        return wsl_prune.main(argv[1:])
     if argv[0] == "settings":
         from lib import settings_apply
 
@@ -1587,6 +1593,8 @@ def _job_run_command(argv: list[str]) -> int:
     inherited = {name: value for name, value in os.environ.items() if name != job_token.PROOF_ENV}
     inherited.update({**job_env, DB_ENV: str(database), **harness_env(owner)})
     environment = account_environ(inherited, owner, placed.account_home)
+    if not placed.remote:
+        environment.update(shared_cache_env(environment))
     if proof is not None and not placed.remote:
         # Not sent to a remote device: it would be on the ssh command line.
         environment[job_token.PROOF_ENV] = proof
@@ -1689,6 +1697,7 @@ def _job_run_command(argv: list[str]) -> int:
             )
         made = None
         if args.worktree and not placed.remote:
+            never_index(worktrees.work_root(args.work_root))
             made = worktrees.prepare(
                 worktrees.work_root(args.work_root),
                 args.job_id,

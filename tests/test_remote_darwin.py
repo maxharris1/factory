@@ -593,6 +593,38 @@ def test_darwin_hostile_workdir_and_environment_values_reach_the_command_verbati
     assert not any(tmp_path.rglob("pwn*"))
 
 
+def test_darwin_start_keeps_spotlight_out_of_the_work_root(tmp_path: Path, mac_ssh) -> None:
+    t = target(tmp_path)
+    proc = start(t, ["true"])
+    assert proc.wait(timeout=30) == 0, proc.stderr.read()
+    assert (Path(t.workdir_root) / ".metadata_never_index").is_file()
+
+
+def test_a_remote_job_gets_a_private_temp_dir_beside_its_folder(tmp_path: Path) -> None:
+    mac = Mac(tmp_path)
+    t = remote.RemoteTarget(
+        device="mac", alias="fakepc-codex-bot", user="codex-bot",
+        workdir_root=str(tmp_path / "w o'r $(touch pwn1) k"), job_id="abc123", tag=TAG,
+    )
+    report = tmp_path / "report.json"
+    dump = (
+        "import json, os\n"
+        "json.dump({k: os.environ.get(k) for k in ('TMPDIR', 'TMP', 'TEMP')},"
+        f" open({str(report)!r}, 'w'))\n"
+    )
+    script = remote.start_script(t, [sys.executable, "-c", dump], {"TMPDIR": "/elsewhere"})
+    result = subprocess.run(
+        ["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={"PATH": mac.path(os.environ["PATH"]), "TMPDIR": "/tmp"}, start_new_session=True,
+    )
+    assert result.returncode == 0, result.stderr
+    temp = f"{t.job_dir}{remote.JOB_TMP}/{TAG}"
+    assert json.loads(report.read_text(encoding="utf-8")) == dict.fromkeys(("TMPDIR", "TMP", "TEMP"), temp)
+    assert os.stat(temp).st_mode & 0o777 == 0o700
+    assert os.stat(os.path.dirname(temp)).st_mode & 0o777 == 0o700
+    assert not any(tmp_path.rglob("pwn*"))
+
+
 # --- orch job run and the poller on a Mac -----------------------------------
 
 
