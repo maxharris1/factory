@@ -8,8 +8,10 @@ usage chip: the Inbox count replaces the strip.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import NamedTuple
 
+from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -18,9 +20,6 @@ from lib.dashboard_static import read_asset
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
 
-CSS = read_asset("css/mc_shell.css")
-SCRIPT = read_asset("js/mc_shell.js").replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
-
 
 class McPage(NamedTuple):
     name: str
@@ -28,6 +27,9 @@ class McPage(NamedTuple):
     label: str
     nav: str
     pulse: bool = True
+    main: Callable[[dict], str] | None = None
+    css: str = ""
+    script: str = ""
 
 
 class Slowest(NamedTuple):
@@ -61,11 +63,19 @@ MC_PAGES = (
     McPage("floor.html", "floor", "Floor", "floor", pulse=False),
     McPage("inbox.html", "inbox", "Inbox", "inbox"),
     McPage("backlog.html", "backlog", "Backlog", "tickets"),
-    McPage("tickets.html", "tickets", "Tickets", "tickets"),
+    McPage("tickets.html", "tickets", "Tickets", "tickets",
+           main=tickets2.render_main, css=tickets2.CSS, script=tickets2.SCRIPT),
     McPage("story.html", "story", "Story", "tickets"),
     McPage("report.html", "report", "Report", "report"),
     McPage("machine.html", "machine", "Machine", "machine"),
     McPage("accounts.html", "accounts", "Accounts", "machine"),
+)
+
+BUILT_SCREENS = frozenset(p.name for p in MC_PAGES if p.main is not None)
+CSS = read_asset("css/mc_shell.css") + "".join(p.css for p in MC_PAGES)
+SCRIPT = (
+    read_asset("js/mc_shell.js").replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
+    + "".join(p.script for p in MC_PAGES)
 )
 
 
@@ -201,6 +211,7 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
 
 def mc_page(snapshot: dict, page: McPage) -> str:
     pulse = pulse_model(snapshot)
-    main = f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
+    body = page.main(snapshot) if page.main is not None else '<p class="empty mc-todo">This screen is not built yet.</p>'
+    main = f'<h1 class="vh">{_e(page.label)}</h1>{body}'
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
                     tail=_mc_tabs(pulse, page))

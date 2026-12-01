@@ -1,0 +1,30 @@
+
+.mc-tk-panel{grid-column:1/-1}
+.mc-tk-body{min-width:0}
+.mc-tk-board{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;align-items:start;font-family:var(--mono)}
+.mc-tk-col{display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;background:var(--dim);border:1px solid var(--line)}
+.mc-tk-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.mc-tk-name{font-size:12px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
+.mc-tk-count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.mc-tk-count.mc-tk-stopped{font-weight:600;color:var(--bad)}
+.mc-tk-empty{padding:10px;border:1px dashed var(--line-hi);font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.mc-tk-card{display:flex;flex-direction:column;gap:4px;min-width:0;padding:8px 10px;background:var(--panel-hi);border:1px solid var(--line);border-left:3px solid var(--line-hi);text-decoration:none}
+.mc-tk-card:hover{border-color:var(--line-hi);background:var(--panel)}
+.mc-tk-card:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.mc-tk-card[data-tone=live]{border-left-color:var(--ok)}
+.mc-tk-card[data-tone=warn]{border-left-color:var(--warn)}
+.mc-tk-card[data-tone=bad]{border-left-color:var(--bad)}
+.mc-tk-id{font-size:12px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
+.mc-tk-card:hover .mc-tk-id{color:var(--ok)}
+.mc-tk-meta{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 8px;min-width:0;font-size:11px;color:var(--text-2)}
+.mc-tk-status{min-width:0;overflow-wrap:anywhere}
+.mc-tk-card[data-tone=live] .mc-tk-status{color:var(--ok)}
+.mc-tk-card[data-tone=warn] .mc-tk-status{color:var(--warn)}
+.mc-tk-card[data-tone=bad] .mc-tk-status{color:var(--bad)}
+.mc-tk-age{color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.mc-tk-more{min-width:0}
+.mc-tk-more>summary{padding:6px 8px;border:1px dashed var(--line-hi);font-size:12px;color:var(--text-2);cursor:pointer;overflow-wrap:anywhere}
+.mc-tk-more-list{display:flex;flex-direction:column;gap:8px;margin-top:8px;min-width:0}
+@media (max-width:1100px){.mc-tk-board{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:760px){.mc-tk-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:600px){.mc-tk-board{grid-template-columns:minmax(0,1fr)}}
