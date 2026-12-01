@@ -140,9 +140,9 @@ a kind=questions handoff. For a stop ask it holds the opening, the quotes
 (speaker, link, text) and the options (name, consequence). For a kind=verdict
 handoff it holds the header's verdict word and the findings (id, text), the
 list items tagged `[blocking] f-<n>` outside fenced code, in body order.
-Otherwise it is {}. An unnamed id is 404 before GitHub is called. A comment is cached 60
-seconds, and a session past 30 GitHub reads in a minute gets 429
-rate-limited with retry_after.
+Otherwise it is {}. An unnamed id is 404 before GitHub is called. A comment
+is cached 60 seconds, and a session past 30 GitHub reads in a minute gets
+429 rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -2059,6 +2059,11 @@ def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
     )
 
 
+def _listed(container: dict, key: str) -> list:
+    value = container.get(key)
+    return value if isinstance(value, list) else []
+
+
 def records_name_verdict(records: dict, repo: str, comment_id: str) -> bool:
     return any(
         isinstance(record, dict)
@@ -2066,9 +2071,9 @@ def records_name_verdict(records: dict, repo: str, comment_id: str) -> bool:
         and record["repo"].casefold() == repo.casefold()
         and any(
             isinstance(job, dict) and job.get("verdict") == comment_id
-            for visit in record.get("visits") or []
+            for visit in _listed(record, "visits")
             if isinstance(visit, dict)
-            for job in (visit.get("jobs") if isinstance(visit.get("jobs"), list) else [])
+            for job in _listed(visit, "jobs")
         )
         for record in records.values()
     )
