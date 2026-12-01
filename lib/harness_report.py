@@ -148,13 +148,13 @@ def windowed(
         )
     verdicts: dict[Ticket, list[_Verdict]] = defaultdict(list)
     if "verdict_heads" in tables:
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(verdict_heads)")}
-        verdict = "verdict" if "verdict" in columns else "NULL"
-        lines = "changed_lines" if "changed_lines" in columns else "NULL"
+        verdict, lines, posted = _columns(
+            connection, "verdict_heads", "verdict", "changed_lines", "posted_at"
+        )
         for head_repo, ticket_id, comment, value, changed in connection.execute(
             f"SELECT repo, ticket_id, comment_id, {verdict}, {lines} "
             f"FROM verdict_heads {on_repo} "
-            f"ORDER BY {epoch.sql('posted_at')} IS NULL, {epoch.sql('posted_at')}, rowid",
+            f"ORDER BY {epoch.sql(posted)} IS NULL, {epoch.sql(posted)}, rowid",
             params,
         ):
             verdicts[(head_repo.lower(), ticket_id)].append(
@@ -168,12 +168,14 @@ def windowed(
             first_ci.setdefault((ci_repo.lower(), ticket_id), status == "success")
     telemetry: dict[str, _Telemetry] = {}
     if "job_telemetry" in tables:
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
-        flag = "tokens_unknown" if "tokens_unknown" in columns else "NULL"
+        names = _columns(
+            connection, "job_telemetry", "job_id", "harness", "elapsed_seconds",
+            "tokens_in", "tokens_cached", "tokens_out", "cost_usd", "tokens_unknown",
+        )
         recipients = {job.id: job.recipient for job in jobs}
         for job_id, harness, elapsed, *tokens, cost, unknown in connection.execute(
-            "SELECT job_id, harness, elapsed_seconds, tokens_in, tokens_cached, tokens_out, "
-            f"cost_usd, {flag} FROM job_telemetry WHERE job_id IN (SELECT id FROM jobs {ran})",
+            f"SELECT {', '.join(names)} FROM job_telemetry "
+            f"WHERE {names[0]} IN (SELECT id FROM jobs {ran})",
             params,
         ):
             telemetry[job_id] = _telemetry(
@@ -310,6 +312,11 @@ def _risk(job: _Job) -> str | None:
 def _mark(job: _Job, role: Role, sample: Sample | None) -> Mark:
     draw = None if sample is None else sample.review if role == "review" else sample.build
     return "sampled" if draw is not None and draw.picked and job.recipient == draw.harness else "default"
+
+
+def _columns(connection: sqlite3.Connection, table: str, *names: str) -> list[str]:
+    present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    return [name if name in present else "NULL" for name in names]
 
 
 def _telemetry(

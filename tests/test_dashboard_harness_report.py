@@ -85,3 +85,36 @@ def test_a_token_in_a_model_name_is_redacted_in_the_published_rows(tmp_path: Pat
     assert gemini["model"] is not None and gemini["model"].startswith("gemini-")
     dumped = json.dumps(snapshot)
     assert TOKEN not in dumped and TOKEN[4:] not in dumped
+
+
+def test_a_verdict_heads_table_from_before_posted_at_still_publishes_the_report(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DROP TABLE IF EXISTS verdict_heads")
+        connection.execute(
+            "CREATE TABLE verdict_heads (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL,"
+            " head TEXT NOT NULL, review_round INTEGER, PRIMARY KEY (repo, ticket_id, comment_id))"
+        )
+        connection.execute("INSERT INTO verdict_heads VALUES ('maxharris1/cleffy', '40', '9001', 'abc', 1)")
+        add_job(connection, "old-review", action="review", recipient="cursor", state="done",
+                ticket_id="40", created_at=NOW - DAY, detail=_detail("review", "cursor", 2))
+    connection.close()
+
+    report = collect_snapshot(db, log, now=NOW)["harness_report"]
+
+    assert _jobs(report["last_7_days"])[("review", "cursor")] == 1
+
+
+def test_an_odd_telemetry_table_still_publishes_the_report(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DROP TABLE IF EXISTS job_telemetry")
+        connection.execute("CREATE TABLE job_telemetry (job_id TEXT, updated_at REAL)")
+        add_job(connection, "odd-build", recipient="gemini", state="done", ticket_id="40",
+                created_at=NOW - DAY, detail=_detail("build", "gemini", 2))
+        connection.execute("INSERT INTO job_telemetry VALUES ('odd-build', ?)", (NOW,))
+    connection.close()
+
+    report = collect_snapshot(db, log, now=NOW)["harness_report"]
+
+    assert _jobs(report["last_7_days"])[("build", "gemini")] == 1
