@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from lib import telemetry
-from lib.dashboard import collect_snapshot, redact, write_snapshot_pages
+from lib.dashboard import REPO_LIMIT, _clean, collect_snapshot, redact, write_snapshot_pages
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages.ticket_detail import _detail_model
 from lib.dashboard_push import SshTransport
@@ -215,7 +215,8 @@ def test_tickets_whose_shown_identifiers_cut_to_the_same_text_keep_separate_reco
 ) -> None:
     db = tmp_path / "orch.db"
     make_db(db)
-    repos = ["owner/" + "a" * 94 + suffix for suffix in ("x", "y")]
+    repos = ["owner/" + "a" * REPO_LIMIT + suffix for suffix in ("x", "y")]
+    assert _clean(repos[0], REPO_LIMIT) == _clean(repos[1], REPO_LIMIT)
     tickets = ["T-" + "ab-" * 25 + suffix for suffix in ("x", "y")]
     with sqlite3.connect(db) as connection:
         add_ticket(connection, repos[0], "1", state="building")

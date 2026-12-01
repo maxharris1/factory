@@ -73,6 +73,7 @@ ACTIONS = (
     "qa-head-moved",
     "ci-rerun-refused",
     "ci-stale",
+    "update-ci-wait",
     "stack-parent-closed",
     "account-signin",
     "usage-record",

@@ -10,15 +10,15 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dashboard_pages.common import _e, duration
+from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
 from lib.dashboard_pages.story import story_main
 from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
-MAINS = {"story": story_main}
+MAINS = {"inbox": inbox_main, "story": story_main}
 
 CSS = read_asset("css/mc_shell.css")
 SCRIPT = read_asset("js/mc_shell.js").replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
@@ -103,7 +103,7 @@ def pulse_model(snapshot: dict) -> Pulse:
         shipped=sum(card["ago"] is not None and 0 <= card["ago"] <= SHIPPED_WINDOW_SECONDS
                     for card in tickets["shelf"]["tiles"]),
         slowest=_slowest(snapshot, columns),
-        you=len(inbox_tickets(snapshot)),
+        you=len(waiting_rows(snapshot)),
         driver=driver_waiting(snapshot),
         down=sum(row["state"] == "down" for row in rows) if health.get("known") else None,
     )

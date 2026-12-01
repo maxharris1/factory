@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
-from lib.dashboard_pages import cockpit, mc_shell
+from lib.dashboard_pages import inbox, mc_shell
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _snapshot, needs_node, run_harness
@@ -101,7 +101,9 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert [text for _, text in links] == NAV_TEXTS
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    assert ('<p class="empty mc-todo">This screen is not built yet.</p>' in html) == (name != "story.html")
+    placeholder = '<p class="empty mc-todo">This screen is not built yet.</p>' in html
+    assert placeholder == (name not in ("inbox.html", "story.html"))
+    assert ('id="in-list"' in html) == (name == "inbox.html")
 
 
 @pytest.mark.parametrize("name", list(CURRENT))
@@ -113,7 +115,7 @@ def test_each_new_page_is_served_under_the_csp(served, name: str) -> None:
 
 
 def test_inbox_count_is_the_rows_waiting_on_max(three: dict) -> None:
-    assert len(cockpit.inbox_tickets(three)) == 3
+    assert len(inbox.waiting_rows(three)) == 3
     pages = render_pages(three)
     for name in CURRENT:
         badge = _badge(pages[name])
@@ -123,7 +125,7 @@ def test_inbox_count_is_the_rows_waiting_on_max(three: dict) -> None:
 
 
 def test_inbox_count_is_hidden_at_zero(empty: dict) -> None:
-    assert cockpit.inbox_tickets(empty) == []
+    assert inbox.waiting_rows(empty) == []
     pages = render_pages(empty)
     for name in CURRENT:
         assert _badge(pages[name]).group(1) == " hidden", name
@@ -207,6 +209,8 @@ def busy(seeded: dict) -> dict:
         ("5", "stuck", 9000), ("6", "merged", None, now - 3600), ("7", "done", None, now - 2 * 86400),
         ("8", "merged"),
     ], running=("1", "99"))
+    snapshot["tickets"][3]["wait"] = {"why": "question", "comment_id": None, "detail": None}
+    snapshot["tickets"][4]["wait"] = {"why": "stuck", "comment_id": None, "detail": "job-timeout"}
     snapshot["health"] = {"known": True, "components": [
         {"component": "poller", "state": "up", "configured": True},
         {"component": "relay", "state": "down", "configured": True},
@@ -219,11 +223,11 @@ def busy(seeded: dict) -> dict:
 
 def test_pulse_values_come_from_the_snapshot(busy: dict) -> None:
     assert mc_shell.pulse_model(busy) == mc_shell.Pulse(
-        working=2, waiting=3, shipped=1, slowest=mc_shell.Slowest("Build", 1, 100, False), you=1, driver=5, down=1,
+        working=2, waiting=3, shipped=1, slowest=mc_shell.Slowest("Build", 1, 100, False), you=2, driver=5, down=1,
     )
     assert _pulse_text(busy) == (
         "2 working · 3 waiting · 1 shipped in 24h · slowest point: Build · 1 waiting 1m 40s"
-        " · you 1 · driver 5 · machine 1 down"
+        " · you 2 · driver 5 · machine 1 down"
     )
     hrefs = re.findall(r'href="([^"]+)"', _pulse_html(_mc_html(busy)))
     assert hrefs == ["floor.html", "floor.html", "tickets.html", "floor.html", "inbox.html", "inbox.html",
@@ -381,7 +385,7 @@ def _server_counts(html: str) -> dict:
 def test_no_artboard_sample_or_placeholder_is_rendered(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     pulse = mc_shell.pulse_model(snapshot)
-    waiting = len(cockpit.inbox_tickets(snapshot))
+    waiting = len(inbox.waiting_rows(snapshot))
     for page in mc_shell.MC_PAGES:
         html = mc_shell.mc_page(snapshot, page)
         text = _visible(html)
@@ -417,7 +421,7 @@ def test_tab_counts_follow_the_snapshot(empty: dict, busy: dict) -> None:
         calm = _server_counts(mc_shell.mc_page(empty, page))
         assert calm == {"inbox": ("0", True, ""), "down": ("0", True, ""), "machine-down": False}, page.name
         loud = _server_counts(mc_shell.mc_page(busy, page))
-        assert loud == {"inbox": ("1", False, ", 1 waiting on you"), "down": ("1", False, ", 1 down"),
+        assert loud == {"inbox": ("2", False, ", 2 waiting on you"), "down": ("1", False, ", 1 down"),
                         "machine-down": True}, page.name
 
 

@@ -132,14 +132,17 @@ taken is removed after 120 seconds.
 
 GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 (session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
-in wait.comment_id, read with his token: id, author, created_at, url, text
+in wait.comment_id, or a tickets.json record of the same repo names as a
+visit job's verdict, read with his token: id, author, created_at, url, text
 (the body cut to 8000 characters), truncated and parsed. parsed holds the
 questions (text, options, default, tag) of the whole body when the comment is
 a kind=questions handoff. For a stop ask it holds the opening, the quotes
-(speaker, link, text) and the options (name, consequence). Otherwise it is
-{}. An unnamed id is 404 before GitHub is called. A comment is cached 60
-seconds, and a session past 30 GitHub reads in a minute gets 429
-rate-limited with retry_after.
+(speaker, link, text) and the options (name, consequence). For a kind=verdict
+handoff it holds the header's verdict word and the findings (id, text), the
+list items tagged `[blocking] f-<n>` outside fenced code, in body order.
+Otherwise it is {}. An unnamed id is 404 before GitHub is called. A comment
+is cached 60 seconds, and a session past 30 GitHub reads in a minute gets
+429 rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -1853,11 +1856,24 @@ SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
 SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
+BLOCKING_FINDING = re.compile(
+    r"\[blocking\]\s+[*_`]*(f-[1-9][0-9]*)[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])\s*(?:[:,.\u2013\u2014-]\s*)?(.*)",
+    re.IGNORECASE,
+)
+BLOCK_MARKER = re.compile(r"(?P<bullet>[-+*])(?P<gap>[ \t]+|$)|(?P<number>[0-9]{1,9})[.)](?P<ordered_gap>[ \t]+|$)")
+THEMATIC_BREAK = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})")
+ATX_HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
+FENCE_OPENING = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
+QUOTE_MARKERS = re.compile(r"^(?: {0,3}(?:> ?|(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=\S)))+")
+
+
+def header_fields(first_line: str) -> list[str] | None:
+    header = ORCH_HEADER.fullmatch(first_line.strip())
+    return None if header is None else (header.group(1) or header.group(2) or "").split()
 
 
 def is_question_handoff(first_line: str) -> bool:
-    header = ORCH_HEADER.fullmatch(first_line.strip())
-    return header is not None and "kind=questions" in (header.group(1) or header.group(2) or "").split()
+    return "kind=questions" in (header_fields(first_line) or [])
 
 
 def collapse_fences(lines: list[str]) -> list[str | None]:
@@ -2010,6 +2026,130 @@ def parse_stop(body: str) -> StopAsk | None:
     return StopAsk(parts[0][0], tuple(quotes), tuple(AskOption(*option.groups()) for option in options))
 
 
+class ListItem(NamedTuple):
+    content: int
+    fresh: bool
+
+
+def list_item_leads(lines: list[str]) -> list[str]:
+    """The leading paragraph of each CommonMark list item, outside blockquotes and code."""
+    leads: list[str] = []
+    items: list[ListItem] = []
+    lead: list[str] | None = None
+    paragraph: str | None = None
+    fence: tuple[str, int, int] | None = None
+
+    def close_paragraph() -> None:
+        nonlocal lead, paragraph
+        if lead is not None:
+            leads.append(" ".join(" ".join(lead).split()))
+        lead, paragraph = None, None
+
+    for raw in lines:
+        line = raw.expandtabs(4)
+        text = line.lstrip(" ")
+        indent = len(line) - len(text)
+        if fence is not None:
+            mark, width, column = fence
+            if text and indent < column:
+                fence = None
+            else:
+                if indent - column <= 3 and re.fullmatch(rf"{re.escape(mark)}{{{width},}}[ \t]*", text):
+                    fence = None
+                continue
+        if not text.strip():
+            close_paragraph()
+            if items and items[-1].fresh:
+                items.pop()
+            continue
+        depth = len(items)
+        while depth and indent < items[depth - 1].content:
+            depth -= 1
+        while True:
+            base = items[depth - 1].content if depth else 0
+            relative = indent - base
+            marker = BLOCK_MARKER.match(text)
+            if paragraph:
+                inner = items[-1].content if items else 0
+                outer = items[-2].content if len(items) > 1 else 0
+                if indent - inner >= 4 or (marker and items and indent - outer >= 4 and indent < inner):
+                    break
+                if paragraph == "text" and SETEXT_UNDERLINE.fullmatch(text) and depth == len(items):
+                    lead, paragraph = None, None
+                    text = ""
+                    break
+                interrupts = (
+                    text.startswith(">") or FENCE_OPENING.match(text)
+                    or ATX_HEADING.match(text) or THEMATIC_BREAK.fullmatch(text)
+                    or (marker and (paragraph == "quote" or indent < inner or (
+                        marker.group("number") in (None, "1") and text[marker.end():].strip())))
+                )
+                if not interrupts:
+                    break
+                close_paragraph()
+            del items[depth:]
+            fresh = bool(items) and items[-1].fresh
+            if fresh:
+                items[-1] = ListItem(items[-1].content, False)
+            if relative >= 4:
+                text = ""
+                break
+            if text.startswith(">"):
+                quoted = QUOTE_MARKERS.sub("", text)
+                inside = quoted.lstrip(" ")
+                starts_block = (len(quoted) - len(inside) >= 4 or BLOCK_MARKER.match(inside) or FENCE_OPENING.match(inside)
+                                or ATX_HEADING.match(inside) or THEMATIC_BREAK.fullmatch(inside))
+                paragraph = "quote" if inside.strip() and not starts_block else None
+                text = ""
+                break
+            opening = FENCE_OPENING.match(text)
+            if opening:
+                fence = (opening.group(0)[0], len(opening.group(0)), base)
+                text = ""
+                break
+            if ATX_HEADING.match(text) or THEMATIC_BREAK.fullmatch(text):
+                text = ""
+                break
+            if marker:
+                gap = len(marker.group("gap") or marker.group("ordered_gap") or "")
+                rest = text[marker.end():]
+                width = indent + marker.end() - gap
+                if not rest.strip():
+                    items.append(ListItem(width + 1, True))
+                    text = ""
+                    break
+                if gap > 4:
+                    items.append(ListItem(width + 1, False))
+                    text = ""
+                    break
+                items.append(ListItem(width + gap, True))
+                depth = len(items)
+                indent = width + gap
+                text = rest
+                continue
+            paragraph = "text"
+            lead = [] if fresh else None
+            break
+        if text and lead is not None:
+            lead.append(text.strip())
+    close_paragraph()
+    return leads
+
+
+def parse_verdict(body: str) -> dict | None:
+    first, *rest = body.splitlines() or [""]
+    fields = header_fields(first) or []
+    if "kind=verdict" not in fields:
+        return None
+    verdict = next((field.removeprefix("verdict=") for field in fields if field.startswith("verdict=")), None)
+    findings = [
+        {"id": found.group(1), "text": found.group(2).strip()}
+        for lead in list_item_leads(rest)
+        if (found := BLOCKING_FINDING.fullmatch(lead))
+    ]
+    return {"kind": "verdict", "verdict": verdict, "findings": findings}
+
+
 def parse_ask(body: str) -> dict:
     stop = parse_stop(body)
     if stop is not None:
@@ -2018,7 +2158,7 @@ def parse_ask(body: str) -> dict:
     questions = parse_questions(body)
     if questions is not None:
         return {"kind": "questions", "questions": [question._asdict() for question in questions]}
-    return {}
+    return parse_verdict(body) or {}
 
 
 def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
@@ -2031,6 +2171,37 @@ def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
         and row["wait"].get("comment_id") == comment_id
         for row in (tickets if isinstance(tickets, list) else [])
     )
+
+
+def _listed(container: dict, key: str) -> list:
+    value = container.get(key)
+    return value if isinstance(value, list) else []
+
+
+def records_name_verdict(records: dict, repo: str, comment_id: str) -> bool:
+    return any(
+        isinstance(record, dict)
+        and isinstance(record.get("repo"), str)
+        and record["repo"].casefold() == repo.casefold()
+        and any(
+            isinstance(job, dict) and job.get("verdict") == comment_id
+            for visit in _listed(record, "visits")
+            if isinstance(visit, dict)
+            for job in _listed(visit, "jobs")
+        )
+        for record in records.values()
+    )
+
+
+def read_ticket_records(source: DirSource | DirectSource) -> dict:
+    try:
+        snapshot = json.loads(source.read("tickets.json") or b"null")
+    except SnapshotUnavailable:
+        raise ApiError(503, "snapshot-unavailable") from None
+    except ValueError:
+        return {}
+    records = snapshot.get("tickets") if isinstance(snapshot, dict) else None
+    return records if isinstance(records, dict) else {}
 
 
 def read_ask(comment_id: str, comment: dict) -> Ask:
@@ -2429,8 +2600,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             repo, comment_id = repos[0], ids[0]
             session = self._session(actions)
             require_approver(actions, session)
-            status = read_status(self.server.source)  # type: ignore[attr-defined]
-            if not snapshot_names_comment(status, repo, comment_id):
+            source = self.server.source  # type: ignore[attr-defined]
+            if not (snapshot_names_comment(read_status(source), repo, comment_id)
+                    or records_name_verdict(read_ticket_records(source), repo, comment_id)):
                 raise ApiError(404, "not-in-snapshot")
             ask = actions.asks.read(
                 session.session_id, repo, comment_id,

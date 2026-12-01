@@ -9,8 +9,8 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, lanes, mc_shell, routing, routing_editor, settings, shell,
-    story, system, ticket_detail, tickets, usage_chip,
+    activity, ci, cockpit, common, counts, efficiency, evals, inbox, lanes, mc_shell, routing, routing_editor, settings,
+    shell, story, system, ticket_detail, tickets, usage_chip,
 )
 from tests.golden.pages import (
     PAGE_FILES, record, render, sha, snapshots, split, substitutions,
@@ -24,7 +24,7 @@ CSS_ORDER = (
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
-    (shell, "CSS_PX"), (mc_shell, "CSS"), (story, "CSS"),
+    (shell, "CSS_PX"), (inbox, "CSS"), (mc_shell, "CSS"), (story, "CSS"),
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
@@ -32,8 +32,8 @@ SCRIPT_ORDER = (
     (tickets, "SCRIPT_TICKETS"), (counts, "SCRIPT"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (common, "SCRIPT_GITHUB"), (cockpit, "SCRIPT"), (ticket_detail, "SCRIPT"),
-    (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (mc_shell, "SCRIPT"),
-    (story, "SCRIPT"),
+    (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
+    (mc_shell, "SCRIPT"), (story, "SCRIPT"),
     (common, "SCRIPT_TAIL"),
 )
 SHELL_SUBSTITUTIONS = ("__PIXELSTRIP__", "__SHELL__", "__POLL_MS__", "__FONTS__")
@@ -48,16 +48,18 @@ GOLDEN = {
     "shell.CSS_PX": "66e50adc3d7ac0f6d3d17fe47305b9b533ebb810d1b8e535fd8c89ff9cd095e0",
     "common.CSS_TAIL": "2294685d9fc46b3e2f656db366bfe1d3e26684e291ceb97d6d04e31a58c42609",
     "usage_chip.CSS": "a2f6910d7943d3e793ed472eb224b59e51237e9a5dc5eb0370fe04557cabf7c9",
+    "inbox.CSS": "d9998ebb8faad18612e63aa3c023a17cc5f36eb4068a3201984cdf0cd8be87aa",
     "mc_shell.CSS": "907b1c2e1bd5196a8cafd168ce2f5e1a5fcbe2f4e970016a08809026be6c06f0",
     "story.CSS": "e93b23fdf98455083e31cd4be678c0c51b8473b38a6d3f3eb724c5b25e7d9f86",
     "common.SCRIPT_HEAD": "0d5f06b8a9377b0a8969b5f61b51b085a11b201f3ac381fceb7e9b328f5f91a1",
     "shell.SCRIPT": "57b1ba0452e63699465364da98284e7359acfe37e5845988e67092918bc410f5",
     "usage_chip.SCRIPT": "df931713c1df576a4f065e65488c25bfb98fa2b3e7a43b7ef5030f6cbc1d9aa6",
-    "mc_shell.SCRIPT": "43e6d73a8fe232552d908f32f8366dcdbaf0ef5771642a4d73071c4ff209515f",
+    "inbox.SCRIPT": "9cefb3676376ba2865f1cd6ced37992c51be71cc07fb6f1de3641b7fac80b6a2",
+    "mc_shell.SCRIPT": "cb1c486c1fa6aa76dd7c0b8e052e2a765ebc1192ab62eb4a78b5d5eaf59aac6c",
     "story.SCRIPT": "f141162070202f969e23839257e33b28daf638b5c2a1b821bdc762c5a0bec64f",
     "common.SCRIPT_GITHUB": "0eb01bf0faff4f8dbcd44a4ff9dcb1d1b89284e89d16edf3a3ae85603b1726ae",
     "common.SCRIPT_TELEMETRY": "7d2a9166e208474d94a535dbbd9fbe8f2d78ad33591f287685a38bb0814bd34f",
-    "common.SCRIPT_TAIL": "4ebef31984bca7a547782bcb51882ba5d314bad801c17ab87a1715155365f414",
+    "common.SCRIPT_TAIL": "e6f9d66e38e59a7422fe8e622369fe792703b076abcfa92eb5b0deeab8e7590d",
     "PX_SCRIPT": "777ae1a8b65aa0d735a696c3e6ba885f3e5e086f61c26784d9e5efcb5bc5bef5",
     "__PIXELSTRIP__": "5eec0f40428daccb97fb1763e5316bd900c435f1f6535d3f7cf0b814847cd065",
     "__SHELL__": "c7afcd2bb9b13281221e4788582e90bc3447a057669a44fc7ae27b64d1289e84",
@@ -90,7 +92,7 @@ def key(module: ModuleType, attr: str) -> str:
 def digests(root: Path) -> dict[str, str]:
     found = {
         key(module, attr): sha(getattr(module, attr))
-        for module, attr in CSS_ORDER + SCRIPT_ORDER if module in (common, shell, usage_chip, mc_shell, story)
+        for module, attr in CSS_ORDER + SCRIPT_ORDER if module in (common, shell, usage_chip, inbox, mc_shell, story)
     }
     found["PX_SCRIPT"] = sha(page.PX_SCRIPT)
     values = substitutions(None)
