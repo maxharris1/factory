@@ -105,6 +105,7 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
         assert "mc-todo" not in html
     else:
         assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
+    assert ('<div id="backlog">' in html) == (name == "backlog.html")
     assert ('id="in-list"' in html) == (name == "inbox.html")
     assert ('<section class="panel" id="mc-fix" aria-label="Needs fixing">' in html) == (name == "machine.html")
 

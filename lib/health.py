@@ -125,7 +125,12 @@ space on the Windows volume holding it (both only while that volume is
 mounted), and free space and use of the orch host's checkout filesystem and
 each probed device's workdir_root. A failed, stale (3 * DISK_SECONDS),
 never-made or unprobed measurement is `no reading` with its reason, never a
-number. Disk rows change no exit status and raise no attention item.
+number. A reading past its kind's line (_DISK_LINES, in GiB, the unit Windows
+Explorer labels GB) is an alert: the image at DISK_VHDX_ALERT_GB or more, the
+Windows volume under DISK_WINDOWS_FREE_ALERT_GB free, a device's disk at
+DISK_DEVICE_USED_ALERT_PERCENT used or more or under DISK_DEVICE_FREE_ALERT_GB
+free. `orch health` names it and the dashboard lists it as a needs-attention
+item, but it changes no exit status; a row with no reading never alerts.
 
 Self-heal decisions (#2330): each self-heal pass (lib/heal.py) writes one row
 per component it owns on its device into the `self_heal` table
@@ -1308,6 +1313,10 @@ class HealthReport:
     def storage_alerts(self) -> tuple[Storage, ...]:
         return tuple(s for s in self.storage if s.alert)
 
+    @property
+    def disk_alerts(self) -> tuple[DiskReading, ...]:
+        return tuple(d for d in self.disk if d.alert)
+
     def no_waiter_for(self, harness: str) -> NoWaiter | None:
         return next((n for n in self.no_waiter if n.harness == harness), None)
 
@@ -1778,6 +1787,11 @@ CREATE TABLE IF NOT EXISTS {HEAL_TABLE} (
 """
 _DISK_COLUMNS = "device, kind, size_bytes, free_bytes, used_percent, measured_at, error"
 _DISK_ERROR = re.compile(r"[A-Za-z0-9 ._-]{1,40}")
+GIB = 1024**3
+DISK_VHDX_ALERT_GB = 400
+DISK_WINDOWS_FREE_ALERT_GB = 200
+DISK_DEVICE_USED_ALERT_PERCENT = 85
+DISK_DEVICE_FREE_ALERT_GB = 20
 
 
 class DiskKind(StrEnum):
@@ -1799,6 +1813,63 @@ class DiskReading:
     @property
     def reading(self) -> bool:
         return any(value is not None for value in (self.size_bytes, self.free_bytes, self.used_percent))
+
+    @property
+    def alert(self) -> str | None:
+        return ", ".join(text for crossed, text in _DISK_LINES[self.kind] if crossed(self)) or None
+
+    @property
+    def figure(self) -> str:
+        parts = []
+        if self.size_bytes is not None:
+            parts.append(f"{_whole_gb_floor(self.size_bytes)} GB")
+        if self.used_percent is not None:
+            parts.append(f"{self.used_percent}% used")
+        if self.free_bytes is not None:
+            parts.append(f"{_whole_gb_floor(self.free_bytes)} GB free")
+        if parts:
+            return ", ".join(parts)
+        return f"no reading ({self.error})" if self.error else "no reading"
+
+    @property
+    def label(self) -> str:
+        return _DISK_KIND_LABEL[self.kind]
+
+    @property
+    def anchor(self) -> str:
+        return f"disk-{_slug(self.device)}-{self.kind}"
+
+
+def _whole_gb_floor(n: int) -> int:
+    return n // GIB
+
+
+def _at_or_over(field: str, line: int) -> Callable[[DiskReading], bool]:
+    return lambda d: getattr(d, field) is not None and getattr(d, field) >= line
+
+
+def _under(field: str, line: int) -> Callable[[DiskReading], bool]:
+    return lambda d: getattr(d, field) is not None and getattr(d, field) < line
+
+
+_DISK_LINES: dict[DiskKind, tuple[tuple[Callable[[DiskReading], bool], str], ...]] = {
+    DiskKind.VHDX: (
+        (_at_or_over("size_bytes", DISK_VHDX_ALERT_GB * GIB), f"at or over {DISK_VHDX_ALERT_GB} GB"),),
+    DiskKind.WINDOWS: (
+        (_under("free_bytes", DISK_WINDOWS_FREE_ALERT_GB * GIB), f"under {DISK_WINDOWS_FREE_ALERT_GB} GB free"),),
+    DiskKind.DEVICE: (
+        (_at_or_over("used_percent", DISK_DEVICE_USED_ALERT_PERCENT),
+         f"at or over {DISK_DEVICE_USED_ALERT_PERCENT}% used"),
+        (_under("free_bytes", DISK_DEVICE_FREE_ALERT_GB * GIB), f"under {DISK_DEVICE_FREE_ALERT_GB} GB free"),
+    ),
+}
+
+
+_DISK_KIND_LABEL = {
+    DiskKind.VHDX: f"{PureWindowsPath(VHDX_PATH).parent.name} VHDX",
+    DiskKind.WINDOWS: f"{PureWindowsPath(VHDX_PATH).drive} (Windows volume)",
+    DiskKind.DEVICE: "disk",
+}
 
 
 def _no_reading(device: str, kind: DiskKind, measured_at: float | None, error: str) -> DiskReading:
@@ -2070,6 +2141,8 @@ def _disk_line(d: DiskReading) -> str:
     if d.used_percent is not None:
         shown.append(f"{d.used_percent}% used")
     line = f"  disk {d.device} {_DISK_LABEL[d.kind]}: {', '.join(shown) or 'no reading'}"
+    if d.alert:
+        line += f" (alert: {d.alert})"
     return line + (f" ({d.error})" if d.error else "")
 
 
@@ -2149,9 +2222,11 @@ def report_json(report: HealthReport, now: float) -> dict:
             {"device": d.device, "kind": str(d.kind), "size_bytes": d.size_bytes,
              "free_bytes": d.free_bytes, "used_percent": d.used_percent, "measured_at": d.measured_at,
              "measured_age_seconds": None if d.measured_at is None else int(max(0.0, now - d.measured_at)),
-             "reading": d.reading, "error": d.error}
+             "reading": d.reading, "error": d.error, "label": d.label, "figure": d.figure,
+             "alert": d.alert, "anchor": d.anchor}
             for d in report.disk
         ],
+        "disk_alerts": len(report.disk_alerts),
         "storage_alerts": len(report.storage_alerts),
         "down": len(report.down),
         "stale_code": len(report.stale_code),
@@ -2163,6 +2238,10 @@ def report_json(report: HealthReport, now: float) -> dict:
             "down_beats": DOWN_BEATS,
             "inode_alert_percent": INODE_ALERT_PERCENT,
             "disk_seconds": DISK_SECONDS,
+            "disk_vhdx_alert_gb": DISK_VHDX_ALERT_GB,
+            "disk_windows_free_alert_gb": DISK_WINDOWS_FREE_ALERT_GB,
+            "disk_device_used_alert_percent": DISK_DEVICE_USED_ALERT_PERCENT,
+            "disk_device_free_alert_gb": DISK_DEVICE_FREE_ALERT_GB,
         },
     }
 

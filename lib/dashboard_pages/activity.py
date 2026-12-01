@@ -23,6 +23,7 @@ _SCRIPT = read_asset("js/activity.js")
 _ATTENTION = {
     "stuck": "bad", "overdue": "bad", "dead": "bad", "needs-attention": "bad",
     "stale": "warn", "paused": "warn", "down": "bad", "no-waiter": "bad", "health": "bad",
+    "disk": "warn",
 }
 
 
