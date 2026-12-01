@@ -161,11 +161,13 @@ def test_reads_past_the_ttl_serve_the_last_build_while_one_refresh_runs(
     writer.commit()
     writer.close()
     calls: list[int] = []
+    entered = threading.Event()
     gate = threading.Event()
     real = dashboard_direct.collect
 
     def blocked(*args, **kwargs):
         calls.append(1)
+        entered.set()
         assert gate.wait(10)
         return real(*args, **kwargs)
 
@@ -186,6 +188,7 @@ def test_reads_past_the_ttl_serve_the_last_build_while_one_refresh_runs(
     refresher = source._refresher
     assert refresher is not None and refresher.is_alive()
     assert len(bodies) == 400 and all(body is old for body in bodies)
+    assert entered.wait(10)
     assert calls == [1]
     assert [t.name for t in threading.enumerate()].count("dashboard-direct-refresh") == 1
     gate.set()

@@ -102,8 +102,9 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
     placeholder = '<p class="empty mc-todo">This screen is not built yet.</p>' in html
-    assert placeholder == (name != "inbox.html")
+    assert placeholder == (name not in ("inbox.html", "machine.html"))
     assert ('id="in-list"' in html) == (name == "inbox.html")
+    assert ('<section class="panel" id="mc-fix" aria-label="Needs fixing">' in html) == (name == "machine.html")
 
 
 @pytest.mark.parametrize("name", list(CURRENT))
@@ -212,9 +213,9 @@ def busy(seeded: dict) -> dict:
     snapshot["tickets"][3]["wait"] = {"why": "question", "comment_id": None, "detail": None}
     snapshot["tickets"][4]["wait"] = {"why": "stuck", "comment_id": None, "detail": "job-timeout"}
     snapshot["health"] = {"known": True, "components": [
-        {"component": "poller", "state": "up", "configured": True},
-        {"component": "relay", "state": "down", "configured": True},
-        {"component": "spare", "state": "down", "configured": False},
+        {"component": "poller", "device": "box", "state": "up", "configured": True},
+        {"component": "relay", "device": "box", "state": "down", "configured": True},
+        {"component": "spare", "device": "box", "state": "down", "configured": False},
     ]}
     snapshot["driver_inbox"] = [{"id": 1}, {"id": 2}]
     snapshot["attention"]["driver"] = {"count": 2, "more": 3}
