@@ -1,15 +1,18 @@
 """The dashboard snapshot built in process from a read-only orch.db.
 
 A build is `orch dashboard snapshot`'s own `collect` at the wall clock, and
-each file is `snapshot_text`, so every body is byte-equal to that command's
-file for the same inputs and `now`. orch.db is opened
+it renders every file with `snapshot_text` before it is served, so a read
+never renders and every body is byte-equal to that command's file for the
+same inputs and `now`. orch.db is opened
 `mode=ro` with `query_only` (`open_readonly`), and a build writes no file.
 
-A build is kept for `ttl` seconds after it ends. The first reader past that
-rebuilds while the others wait on the lock and reuse the result. A failed
-rebuild logs one line and keeps serving the last good build until the next
-attempt, one TTL later; with no good build yet, `read` raises
-`SnapshotUnavailable`.
+The first build runs in the reader's thread, and concurrent first readers
+wait on the lock and reuse it. After that a build is kept for `ttl` seconds
+after it ends, and a read never waits on a rebuild: the first reader past the
+TTL starts one background refresh, and every reader keeps serving the last
+build until the refresh swaps in the new one. A failed build logs one line and
+keeps serving the last good build until the next attempt, one TTL later; with
+no good build yet, `read` raises `SnapshotUnavailable`.
 """
 
 from __future__ import annotations
@@ -20,7 +23,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
@@ -135,12 +137,6 @@ class SnapshotUnavailable(DashboardError):
     pass
 
 
-@dataclass
-class _Build:
-    snapshot: dict
-    bodies: dict[str, bytes] = field(default_factory=dict)
-
-
 def _stderr(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
@@ -169,31 +165,48 @@ class DirectSnapshot:
         self._wall = wall
         self._report = report
         self._lock = threading.Lock()
-        self._build: _Build | None = None
+        self._bodies: dict[str, bytes] | None = None
         self._error = "no build yet"
         self._due = float("-inf")
         self._marker: NewestCycleEnd | None = None
+        self._refresher: threading.Thread | None = None
 
     def read(self, name: str) -> bytes | None:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
         if name not in SNAPSHOT_FILES:
             return None
+        bodies = self._bodies or self._first_build()
+        if self._clock() >= self._due:
+            self._refresh()
+        return bodies[name]
+
+    def _first_build(self) -> dict[str, bytes]:
         with self._lock:
-            if self._clock() >= self._due:
+            if self._bodies is None and self._clock() >= self._due:
                 self._rebuild()
-            if self._build is None:
+            if self._bodies is None:
                 raise SnapshotUnavailable(f"dashboard snapshot unavailable: {self._error}")
-            bodies = self._build.bodies
-            if name not in bodies:
-                bodies[name] = snapshot_text(self._build.snapshot, name).encode("utf-8")
-            return bodies[name]
+            return self._bodies
+
+    def _refresh(self) -> None:
+        with self._lock:
+            if self._clock() < self._due:
+                return
+            self._due = float("inf")
+            self._refresher = threading.Thread(
+                target=self._rebuild, name="dashboard-direct-refresh", daemon=True
+            )
+            self._refresher.start()
 
     def _rebuild(self) -> None:
         try:
-            self._build = _Build(self._collect())
+            snapshot = self._collect()
+            self._bodies = {
+                name: snapshot_text(snapshot, name).encode("utf-8") for name in SNAPSHOT_FILES
+            }
         except Exception as exc:
             self._error = " ".join(f"{type(exc).__name__}: {exc}".split())
-            kept = "the last good snapshot" if self._build is not None else "nothing"
+            kept = "the last good snapshot" if self._bodies is not None else "nothing"
             self._report(f"{PROG}: build failed, serving {kept}: {self._error}")
         self._due = self._clock() + self._ttl
 

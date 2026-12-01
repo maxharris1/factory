@@ -7,8 +7,6 @@ import os
 import sqlite3
 import threading
 import time
-from collections import deque
-from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,6 +108,8 @@ def test_a_build_reads_a_wal_db_in_a_read_only_dir_while_a_writer_commits(
             writer.commit()
             assert queued(source) == 3
             clock.now += TTL_SECONDS
+            assert queued(source) == 3
+            source._refresher.join(10)
             assert queued(source) == 4
         finally:
             where.root.chmod(0o755)
@@ -140,84 +140,124 @@ def test_builds_are_cached_for_the_ttl(tmp_path: Path, monkeypatch: pytest.Monke
     source.read("tickets.json")
     assert builds == [100.0]
     clock.now += 0.1
-    source.read("status.json")
+    assert source.read("status.json") is first
+    source._refresher.join(10)
+    assert builds == [100.0, 103.0]
+    assert source.read("status.json") is not first
     assert builds == [100.0, 103.0]
 
 
-class HandoffLock:
-    def __init__(self) -> None:
-        self._cond = threading.Condition()
-        self._owner: int | None = None
-        self._queue: deque[int] = deque()
-
-    @property
-    def blocked(self) -> int:
-        with self._cond:
-            return len(self._queue)
-
-    def __enter__(self) -> HandoffLock:
-        me = threading.get_ident()
-        with self._cond:
-            if self._owner is None:
-                self._owner = me
-            else:
-                self._queue.append(me)
-                self._cond.wait_for(lambda: self._owner == me)
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        with self._cond:
-            self._owner = self._queue.popleft() if self._queue else None
-            self._cond.notify_all()
-
-
-def until(done: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 10
-    while not done():
-        assert time.monotonic() < deadline, "schedule did not settle"
-        time.sleep(0.001)
-
-
-def test_concurrent_reads_past_the_ttl_build_once(
+def test_reads_past_the_ttl_serve_the_last_build_while_one_refresh_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     where = state(tmp_path)
-    builds: list[int] = []
-    renders: list[int] = []
-    gate = threading.Event()
-    real_collect = dashboard_direct.collect
-    real_render = dashboard_direct.snapshot_text
-
-    def counting(*args, **kwargs):
-        builds.append(1)
-        return real_collect(*args, **kwargs)
-
-    def held(*args, **kwargs):
-        renders.append(1)
-        if len(renders) == 1:
-            assert gate.wait(10)
-        return real_render(*args, **kwargs)
-
-    monkeypatch.setattr(dashboard_direct, "collect", counting)
-    monkeypatch.setattr(dashboard_direct, "snapshot_text", held)
     clock = Clock()
     source = direct(where, clock=clock)
-    lock = source._lock = HandoffLock()
-    for expected in (1, 2):
-        bodies: list[bytes] = []
-        threads = [threading.Thread(target=lambda: bodies.append(source.read("status.json")))
-                   for _ in range(8)]
-        for thread in threads:
-            thread.start()
-        until(lambda: len(renders) > 1 or (len(renders) == 1 and lock.blocked == 7))
+    old = source.read("status.json")
+    assert queued(source) == 2
+    writer = sqlite3.connect(where.db)
+    add_job(writer, "q-during-refresh", created_at=NOW - 30)
+    writer.commit()
+    writer.close()
+    calls: list[int] = []
+    gate = threading.Event()
+    real = dashboard_direct.collect
+
+    def blocked(*args, **kwargs):
+        calls.append(1)
+        assert gate.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "collect", blocked)
+    clock.now += TTL_SECONDS
+    bodies: list[bytes] = []
+
+    def reader() -> None:
+        for _ in range(50):
+            bodies.append(source.read("status.json"))
+
+    threads = [threading.Thread(target=reader) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not any(thread.is_alive() for thread in threads)
+    refresher = source._refresher
+    assert refresher is not None and refresher.is_alive()
+    assert len(bodies) == 400 and all(body is old for body in bodies)
+    assert calls == [1]
+    assert [t.name for t in threading.enumerate()].count("dashboard-direct-refresh") == 1
+    gate.set()
+    refresher.join(10)
+    assert source._refresher is refresher
+    assert queued(source) == 3
+    assert calls == [1]
+
+
+def test_reads_of_a_built_snapshot_never_render_on_the_reader_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where = state(tmp_path)
+    clock = Clock()
+    source = direct(where, clock=clock)
+    source.read("index.html")
+    clock.now += TTL_SECONDS
+    source.read("index.html")
+    source._refresher.join(10)
+    renders: list[str] = []
+    gate = threading.Event()
+    real = dashboard_direct.snapshot_text
+
+    def held(*args, **kwargs):
+        renders.append(threading.current_thread().name)
+        assert gate.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "snapshot_text", held)
+    try:
+        for name in SNAPSHOT_FILES:
+            bodies: list[bytes] = []
+            threads = [threading.Thread(target=lambda: bodies.append(source.read(name)))
+                       for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+            assert renders == [], name
+            assert len(bodies) == 8 and len({id(body) for body in bodies}) == 1, name
+    finally:
         gate.set()
-        for thread in threads:
-            thread.join(10)
-        assert (len(builds), len(renders)) == (expected, 1)
-        assert len(bodies) == 8 and len({id(body) for body in bodies}) == 1
-        renders.clear()
-        gate.clear()
-        clock.now += TTL_SECONDS
+
+
+def test_concurrent_first_reads_build_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    where = state(tmp_path)
+    calls: list[int] = []
+    gate = threading.Event()
+    real = dashboard_direct.collect
+
+    def blocked(*args, **kwargs):
+        calls.append(1)
+        assert gate.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "collect", blocked)
+    source = direct(where, clock=Clock())
+    bodies: list[bytes] = []
+    threads = [threading.Thread(target=lambda: bodies.append(source.read("status.json")))
+               for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 10
+    while not calls:
+        assert time.monotonic() < deadline, "no build started"
+        time.sleep(0.001)
+    assert not bodies
+    gate.set()
+    for thread in threads:
+        thread.join(10)
+    assert calls == [1]
+    assert source._refresher is None
+    assert len(bodies) == 8 and len({id(body) for body in bodies}) == 1
 
 
 def test_a_failed_rebuild_serves_the_last_good_snapshot(
@@ -237,9 +277,17 @@ def test_a_failed_rebuild_serves_the_last_good_snapshot(
     monkeypatch.setattr(dashboard_direct, "collect", broken)
     clock.now += TTL_SECONDS
     assert source.read("status.json") is good
+    source._refresher.join(10)
+    assert source.read("status.json") is good
+    clock.now += TTL_SECONDS - 0.1
     assert source.read("status.json") is good
     assert attempts == [1]
-    assert lines == [
+    clock.now += 0.1
+    assert source.read("status.json") is good
+    source._refresher.join(10)
+    assert source.read("status.json") is good
+    assert attempts == [1, 1]
+    assert lines == 2 * [
         "dashboard direct: build failed, serving the last good snapshot:"
         " OperationalError: disk I/O error"
     ]
@@ -306,6 +354,8 @@ def test_a_build_writes_no_file_and_attempts_no_sqlite_write(
         for name in SNAPSHOT_FILES:
             assert source.read(name)
         clock.now += TTL_SECONDS
+        source.read("status.json")
+        source._refresher.join(10)
     after = _files(tmp_path)
     writer.close()
 
@@ -391,9 +441,13 @@ def test_poll_health_follows_the_log_across_builds_and_rotation(tmp_path: Path) 
         handle.write(f"orch poll: cycle end {health.et(NOW - 20)} (1.0s): poll 1.0s\n")
         handle.write("orch poll: queued r-partial")
     clock.now += TTL_SECONDS
+    source.read("status.json")
+    source._refresher.join(10)
     assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] == 20
     where.log.write_text("orch poll: queued after rotation\n", encoding="utf-8")
     clock.now += TTL_SECONDS
+    source.read("status.json")
+    source._refresher.join(10)
     assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] is None
 
 
