@@ -654,10 +654,20 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "routing_editor",
         "mix",
         "harness_report",
+        "measures",
         "ticket_records",
     }
     assert snapshot["feeder"] is None  # no backlog feeder has run on this database
     json.dumps(snapshot)
+
+
+def test_snapshot_publishes_wait_on_approver(tmp_path: Path) -> None:
+    wait = snapshot_for(tmp_path)["measures"]["wait_on_approver"]
+    assert set(wait) == {"waiting_now", "last_7_days", "last_28_days"}
+    assert set(wait["waiting_now"]) == {"count", "oldest_seconds", "excluded"}
+    for name, days in (("last_7_days", 7), ("last_28_days", 28)):
+        assert wait[name]["since"] == NOW - days * 86400
+        assert set(wait[name]) == {"since", "tickets", "p50_seconds", "p90_seconds", "excluded"}
 
 
 def test_queue_counts_by_recipient_and_action(tmp_path: Path) -> None:

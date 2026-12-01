@@ -212,7 +212,7 @@ import yaml
 
 from lib import account_doctor, attention, disk_wake, epoch, exposure, maint_weekly
 from lib import health as component_health
-from lib import harness_report, live_settings, routing_settings
+from lib import harness_report, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -984,6 +984,7 @@ def collect_snapshot(
                 harness_report.Window(since=mix["saved_at"], mix=version),
             ],
         )
+        measures = report_measures.measures(connection, now)
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -1128,6 +1129,7 @@ def collect_snapshot(
                 "rows": [harness_report.as_json(row) for row in current],
             },
         },
+        "measures": measures,
         RECORDS: records,
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
