@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from lib.dashboard_pages.common import _e, _panel, _span, _ticket, duration, ticket_page_href
-from lib.dashboard_pages.tickets import WAITING, _EMPTY, _key, board
+from lib.dashboard_pages.tickets import JOB_CHIPS, WAITING, _EMPTY, _key, board
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/tickets2.css")
@@ -35,20 +35,31 @@ class TicketsView(NamedTuple):
     columns: tuple[TicketsColumn, ...]
 
 
+def _live_status(ticket: dict, live: dict) -> tuple[str, str]:
+    state = live.get("stale_cause") or live.get("job_state")
+    chip = JOB_CHIPS.get(state) if isinstance(state, str) else None
+    if chip is not None:
+        text, tone = chip[0], chip[1]
+        if live.get("overdue") and tone != "bad":
+            return (f"{live['recipient']} · {text} · overdue", "bad")
+        return (f"{live['recipient']} · {text}", tone)
+    if live.get("overdue"):
+        return (f"{live['recipient']} · overdue", "bad")
+    if live.get("job_state") == "running":
+        return (f"{live['recipient']} · {ticket['state']}", "live")
+    label = str(state) if state else ticket["state"]
+    return (f"{live['recipient']} · {label}", "muted")
+
+
 def _card_model(card: dict) -> TicketsCard:
     ticket, live, queued, kind = card["ticket"], card["live"], card["queued"], card["kind"]
     if card["phase"] == "Stop":
         status, tone, age_prefix, age_seconds = (
             "stuck" if ticket["stuck"] else ticket["state"], "bad", "", ticket.get("state_age_seconds"),
         )
-    elif kind == "stale":
-        status, tone, age_prefix, age_seconds = (
-            f"{live['recipient']} · stale", "warn", "T+ ", live.get("elapsed_seconds"),
-        )
-    elif kind == "live":
-        status, tone, age_prefix, age_seconds = (
-            f"{live['recipient']} · {ticket['state']}", "live", "T+ ", live.get("elapsed_seconds"),
-        )
+    elif live:
+        status, tone = _live_status(ticket, live)
+        age_prefix, age_seconds = "T+ ", live.get("elapsed_seconds")
     elif kind == "queued":
         status, tone, age_prefix, age_seconds = (
             f"queued · {queued['recipient']}", "muted", "waiting ", queued.get("age_seconds"),
@@ -92,9 +103,10 @@ def _card_html(card: TicketsCard) -> str:
         if card.age_seconds is not None else ""
     )
     return (
-        f'<a class="mc-tk-card" href="{_e(card.href)}" data-ticket="{_e(card.key)}" data-tone="{_e(card.tone)}">'
+        f'<div class="mc-tk-item" data-card="{_e(card.key)}">'
+        f'<a class="mc-tk-card mc-tk-{_e(card.tone)}" href="{_e(card.href)}" data-ticket="{_e(card.key)}">'
         f'<span class="mc-tk-id">{_e(card.label)}</span>'
-        f'<span class="mc-tk-meta"><span class="mc-tk-status">{_e(card.status)}</span>{age_html}</span></a>'
+        f'<span class="mc-tk-meta"><span class="mc-tk-status">{_e(card.status)}</span>{age_html}</span></a></div>'
     )
 
 

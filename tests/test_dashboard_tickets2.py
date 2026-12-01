@@ -23,6 +23,20 @@ empty = mc_empty
 busy = mc_busy
 
 EXPECTED_COLUMNS = ("Ask", "Plan", "Build", "Review", "Ship", "Stopped")
+README = Path(__file__).resolve().parents[1] / "lib" / "dashboard_pages" / "README.md"
+
+FOCUS_HARNESS = POLL_HARNESS.replace(
+    "    } else if (kind === 'focused') {",
+    "    } else if (kind === 'focus-more') {\n"
+    "      const more = find(body, n => n.attrs['data-more'] === arg);\n"
+    "      if (!more || !more.children.length) throw new Error('no more drawer: ' + arg);\n"
+    "      more.children[0].focus();\n"
+    "    } else if (kind === 'focused-more') {\n"
+    "      const node = document.activeElement;\n"
+    "      steps.push({focusedMore: node && node.isConnected ? "
+    "[node.tagName, node.parentNode && node.parentNode.attrs['data-more'], node.textContent] : 'BODY'});\n"
+    "    } else if (kind === 'focused') {",
+)
 
 
 def _overflow_snapshot(base: dict) -> dict:
@@ -236,3 +250,206 @@ def test_ac10_tickets2_renderer_does_not_run_on_live_pages(tmp_path: Path, seede
     out = run_harness(tmp_path, POLL_HARNESS, script, seeded, "job", ["mc-tk-count", "mc-tk-body"], [])
     assert out["text"]["mc-tk-count"] == ""
     assert out["html"]["mc-tk-body"] == ""
+
+
+@needs_node
+def test_poll_preserves_focus_when_ticket_tone_changes(tmp_path: Path, seeded: dict) -> None:
+    snap1 = _overflow_snapshot(seeded)
+    job = next(row for row in seeded["running"] if row["job_state"] == "running")
+
+    snap2 = copy.deepcopy(snap1)
+    snap2["generated_at_epoch"] = snap1["generated_at_epoch"] + 5
+    snap2["queued"] = []
+    snap2["running"].append(
+        dict(job, repo="maxharris1/cleffy", ticket_id="3", job_state="running",
+             recipient="claude", elapsed_seconds=30, overdue=False, stale_cause=None)
+    )
+
+    snap3 = copy.deepcopy(snap2)
+    snap3["generated_at_epoch"] = snap1["generated_at_epoch"] + 10
+    for row in snap3["running"]:
+        if row["ticket_id"] == "3":
+            row["job_state"] = "dead"
+
+    script = render_static_assets(snap1)["app.js"]
+    out = run_harness(
+        tmp_path,
+        POLL_HARNESS,
+        script,
+        snap1,
+        "tickets",
+        ["mc-tk-count", "mc-tk-body"],
+        [
+            ["focus", ["data-ticket", "maxharris1/cleffy#3"]],
+            ["poll", snap2],
+            ["focused", "data-ticket"],
+            ["poll", snap3],
+            ["focused", "data-ticket"],
+        ],
+    )
+    focused = [step["focused"] for step in out["steps"] if "focused" in step]
+    assert focused == [["a", "maxharris1/cleffy#3"], ["a", "maxharris1/cleffy#3"]]
+
+
+@needs_node
+def test_poll_preserves_focus_when_ticket_moves_across_columns_and_overflow(tmp_path: Path, seeded: dict) -> None:
+    snap1 = _overflow_snapshot(seeded)
+    template = next(row for row in seeded["tickets"] if row["state"] == "building")
+    for row in snap1["tickets"]:
+        if row["ticket_id"] == "7":
+            row["state_age_seconds"] = 50
+    for i in range(201, 207):
+        snap1["tickets"].append(
+            dict(template, repo="maxharris1/cleffy", ticket_id=str(i), state="review",
+                 stuck=False, wait=None, state_age_seconds=50 * (i - 200), ci_wait=None)
+        )
+
+    before_cols = {col.phase: col for col in tickets2.view_model(snap1).columns}
+    assert "maxharris1/cleffy#7" in {card.key for card in before_cols["Build"].more}
+    assert len(before_cols["Build"].more) == 2
+    assert len(before_cols["Review"].more) == 1
+
+    snap_move = copy.deepcopy(snap1)
+    snap_move["generated_at_epoch"] = snap1["generated_at_epoch"] + 5
+    snap_move["queued"] = []
+    for row in snap_move["tickets"]:
+        if row["ticket_id"] == "3":
+            row["state"] = "review"
+            row["ci_wait"] = {"reason": "ci-pending", "checks": ["pytest"], "waiting_seconds": 60}
+
+    snap_promote = copy.deepcopy(snap_move)
+    snap_promote["generated_at_epoch"] = snap1["generated_at_epoch"] + 10
+    for row in snap_promote["tickets"]:
+        if row["ticket_id"] == "8":
+            row["state"] = "merged"
+    promoted_cols = {col.phase: col for col in tickets2.view_model(snap_promote).columns}
+    assert "maxharris1/cleffy#7" in {card.key for card in promoted_cols["Build"].shown}
+
+    snap_removed = copy.deepcopy(snap_promote)
+    snap_removed["generated_at_epoch"] = snap1["generated_at_epoch"] + 15
+    for row in snap_removed["tickets"]:
+        if row["ticket_id"] == "3":
+            row["state"] = "merged"
+            row["ci_wait"] = None
+
+    snap_more_shrink = copy.deepcopy(snap1)
+    snap_more_shrink["generated_at_epoch"] = snap1["generated_at_epoch"] + 20
+    for row in snap_more_shrink["tickets"]:
+        if row["ticket_id"] == "8":
+            row["state"] = "merged"
+
+    script = render_static_assets(snap1)["app.js"]
+    out_cards = run_harness(
+        tmp_path,
+        FOCUS_HARNESS,
+        script,
+        snap1,
+        "tickets",
+        ["mc-tk-count", "mc-tk-body"],
+        [
+            ["focus", ["data-ticket", "maxharris1/cleffy#3"]],
+            ["poll", snap_move],
+            ["focused", "data-ticket"],
+            ["focus", ["data-ticket", "maxharris1/cleffy#7"]],
+            ["poll", snap_promote],
+            ["focused", "data-ticket"],
+            ["focus", ["data-ticket", "maxharris1/cleffy#3"]],
+            ["poll", snap_removed],
+            ["focused", "data-ticket"],
+            ["focused", "id"],
+        ],
+    )
+    focused = [step["focused"] for step in out_cards["steps"] if "focused" in step]
+    assert focused == [
+        ["a", "maxharris1/cleffy#3"],
+        ["a", "maxharris1/cleffy#7"],
+        ["div", None],
+        ["div", "mc-tk-body"],
+    ]
+
+    out_more = run_harness(
+        tmp_path,
+        FOCUS_HARNESS,
+        script,
+        snap1,
+        "tickets",
+        ["mc-tk-count", "mc-tk-body"],
+        [
+            ["focus-more", "Build"],
+            ["poll", snap_more_shrink],
+            ["focused-more", None],
+        ],
+    )
+    focused_more = [step["focusedMore"] for step in out_more["steps"] if "focusedMore" in step]
+    assert focused_more == [["summary", "Build", "+1 more"]]
+
+
+@needs_node
+def test_status_distinguishes_running_from_dead_claimed_stale_overdue_and_unknown(
+    tmp_path: Path, seeded: dict, empty: dict
+) -> None:
+    cases = (
+        ("1", "claude", "running", None, False, "claude · building", "live"),
+        ("2", "codex", "dead", None, False, "codex · dead", "bad"),
+        ("3", "grok", "claimed", None, False, "grok · claimed", "warn"),
+        ("4", "codex", "stale", None, False, "codex · stale", "warn"),
+        ("5", "claude", "stale", "runner-gone", False, "claude · runner gone, worker alive", "warn"),
+        ("6", "claude", "running", None, True, "claude · overdue", "bad"),
+        ("7", "codex", "stale", None, True, "codex · stale · overdue", "bad"),
+        ("8", "grok", "claimed", None, True, "grok · claimed · overdue", "bad"),
+        ("9", "gemini", None, None, False, "gemini · building", "muted"),
+    )
+    snap = copy.deepcopy(seeded)
+    snap["generated_at_epoch"] = empty["generated_at_epoch"] + 5
+    template = next(row for row in seeded["tickets"] if row["state"] == "building")
+    job = next(row for row in seeded["running"] if row["job_state"] == "running")
+    snap["tickets"] = [
+        dict(template, repo="maxharris1/cleffy", ticket_id=tid, state="building",
+             stuck=False, wait=None, state_age_seconds=100 * idx, ci_wait=None)
+        for idx, (tid, *_rest) in enumerate(cases, start=1)
+    ]
+    snap["running"] = [
+        dict(job, repo="maxharris1/cleffy", ticket_id=tid, recipient=recipient,
+             job_state=job_state, stale_cause=stale_cause, overdue=overdue, elapsed_seconds=60 * idx)
+        for idx, (tid, recipient, job_state, stale_cause, overdue, _status, _tone) in enumerate(cases, start=1)
+    ]
+    snap["queued"] = []
+
+    view = tickets2.view_model(snap)
+    build = next(col for col in view.columns if col.phase == "Build")
+    cards = {card.key: card for card in (*build.shown, *build.more)}
+    for tid, _recipient, _js, _sc, _ov, expected_status, expected_tone in cases:
+        card = cards[f"maxharris1/cleffy#{tid}"]
+        assert (card.status, card.tone) == (expected_status, expected_tone), tid
+
+    rendered = tickets2.render_main(snap)
+    assert "data-tone=" not in rendered
+    for tid, _recipient, _js, _sc, _ov, expected_status, expected_tone in cases:
+        key = f"maxharris1/cleffy#{tid}"
+        assert f'data-card="{key}"><a class="mc-tk-card mc-tk-{expected_tone}"' in rendered, tid
+        assert f'<span class="mc-tk-status">{expected_status}</span>' in rendered, tid
+
+    assert "[data-tone" not in tickets2.CSS
+    for tone in ("live", "warn", "bad"):
+        assert f".mc-tk-card.mc-tk-{tone}" in tickets2.CSS
+
+    server_body = _panel_body(render_page(snap, "tickets.html"))
+    script = render_static_assets(snap)["app.js"]
+    initial = run_harness(tmp_path, POLL_HARNESS, script, snap, "tickets", ["mc-tk-count", "mc-tk-body"], [])
+    assert initial["html"]["mc-tk-body"] == server_body
+
+    polled = run_harness(
+        tmp_path, POLL_HARNESS, script, empty, "tickets", ["mc-tk-count", "mc-tk-body"], [["poll", snap]]
+    )
+    assert polled["html"]["mc-tk-body"] == server_body
+
+
+def test_dashboard_pages_readme_maps_every_built_mc_screen_to_its_owner() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert '(each page says only "This screen is not built yet.")' not in text
+    table_rows = [line for line in text.splitlines() if line.startswith("|")]
+    built_pages = [page for page in mc_shell.MC_PAGES if page.main is not None]
+    assert built_pages
+    for page in built_pages:
+        owner = f"{page.main.__module__.rsplit('.', 1)[-1]}.py"
+        assert any(f"`{page.name}`" in row and f"`{owner}`" in row for row in table_rows), (page.name, owner)
