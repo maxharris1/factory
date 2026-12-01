@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Callable, NamedTuple
 
-from lib.dashboard_pages.common import _e, _panel, _span
+from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
 from lib.dashboard_pages.system import broken_items
 from lib.dashboard_static import read_asset
 
@@ -16,6 +16,8 @@ class Fault(NamedTuple):
     kind: str
     title: str
     facts: tuple[tuple[str, str], ...]
+    chips: tuple[str, ...]
+    count: int
 
 
 class Needs(NamedTuple):
@@ -28,12 +30,44 @@ def _plural(n: int, noun: str) -> str:
     return f"{n} {noun}{'' if n == 1 else 's'}"
 
 
-def _down(items: list[dict]) -> Fault | None:
-    facts = tuple((f"{item['what']} on {item['device']}", item["reason"]) for item in items if item["kind"] == "down")
-    return Fault("down", f"{_plural(len(facts), 'component')} down", facts) if facts else None
+def _out_of_reach(snapshot: dict) -> list[dict]:
+    devices = (snapshot.get("slots") or {}).get("devices") or []
+    return [device for device in devices if device.get("probe") and device["probe"]["answered"] is False]
 
 
-FAULTS: dict[str, Callable[[list[dict]], Fault | None]] = {"down": _down}
+def _unreachable(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
+    now = snapshot["generated_at_epoch"]
+    intervals = {row["device"]: row.get("interval_seconds")
+                 for row in (snapshot.get("health") or {}).get("components") or []
+                 if row["component"] == "device-probe"}
+    faults = []
+    for device in _out_of_reach(snapshot):
+        name, probe, slot_max = device["name"], device["probe"], device.get("slot_max")
+        down = sum(item["kind"] == "down" and item["device"] == name and item["what"] != "device-probe"
+                   for item in items)
+        chips = ((f"{_plural(down, 'component')} down",) if down else ()) + (
+            (f"{_plural(slot_max, 'slot')} out of the pool",)
+            if device.get("enabled") and isinstance(slot_max, int) else ())
+        interval = intervals.get(name)
+        answered_at = probe.get("answered_at")
+        facts = (
+            (f"Last try {duration(probe.get('tried_age_seconds'))} ago",
+             "interval unknown" if interval is None else f"tried every {duration(interval)}"),
+            ("Answered", probe.get("error") or "no answer recorded"),
+            ("Last answered", "never" if answered_at is None else f"{duration(now - answered_at)} ago"),
+        )
+        faults.append(Fault("unreachable", f"{name} cannot be reached", facts, chips, 1))
+    return tuple(faults)
+
+
+def _down(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
+    away = {device["name"] for device in _out_of_reach(snapshot)}
+    facts = tuple((f"{item['what']} on {item['device']}", item["reason"])
+                  for item in items if item["kind"] == "down" and item["device"] not in away)
+    return (Fault("down", f"{_plural(len(facts), 'component')} down", facts, (), len(facts)),) if facts else ()
+
+
+FAULTS: dict[str, Callable[[dict, list[dict]], tuple[Fault, ...]]] = {"unreachable": _unreachable, "down": _down}
 
 SUB_NAV = (
     ("Health and devices", "machine.html"),
@@ -46,13 +80,14 @@ SUB_NAV = (
 def needs_model(snapshot: dict) -> Needs:
     health = snapshot.get("health") or {}
     items = broken_items(health)
-    faults = tuple(fault for build in FAULTS.values() if (fault := build(items)))
+    faults = tuple(fault for build in FAULTS.values() for fault in build(snapshot, items))
     return Needs(bool(health.get("known")), health.get("error") or None, faults)
 
 
 def _fault(fault: Fault) -> str:
     facts = "".join(f"<li>{_span('mc-m-what', what)}{_span('mc-m-why', why)}</li>" for what, why in fault.facts)
-    return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3><ul class="mc-m-facts">{facts}</ul></div>'
+    chips = f'<p class="mc-m-chips">{"".join(_chip(text, "bad") for text in fault.chips)}</p>' if fault.chips else ""
+    return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3>{chips}<ul class="mc-m-facts">{facts}</ul></div>'
 
 
 def needs_fixing(needs: Needs) -> str:
@@ -61,7 +96,7 @@ def needs_fixing(needs: Needs) -> str:
         return _panel("mc-fix", "Needs fixing", f'<p class="empty">{line}</p>')
     if not needs.faults:
         return _panel("mc-fix", "Needs fixing", '<p class="empty">Nothing needs fixing.</p>')
-    count = sum(len(fault.facts) for fault in needs.faults)
+    count = sum(fault.count for fault in needs.faults)
     return _panel("mc-fix", "Needs fixing", "".join(map(_fault, needs.faults)), count=count, count_cls="count bad")
 
 

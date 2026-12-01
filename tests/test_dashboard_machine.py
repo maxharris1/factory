@@ -52,6 +52,43 @@ CASES = {
 }
 
 
+def _device(name: str, probe: dict | None, slot_max: int | None = 2, enabled: bool = True) -> dict:
+    return {"name": name, "slot_max": slot_max, "held": 0, "enabled": enabled, "drain": False, "local": False,
+            "placeholder": False, "harnesses": [], "probe": probe, "local_overrides": []}
+
+
+def _failed_probe(now: float, error: str | None = "exited 124: timed out", answered_ago: float | None = 7200) -> dict:
+    return {"tried_at": now - 40, "tried_age_seconds": 40, "answered": False,
+            "answered_at": None if answered_ago is None else now - answered_ago, "error": error}
+
+
+def _probe_row(device: str, state: str, **extra) -> dict:
+    return _row("device-probe", state, device=device, bot=None, interval_seconds=60.0, **extra)
+
+
+def _with_devices(base: dict, devices: list[dict], components: list[dict]) -> dict:
+    snapshot = _with_health(base, {"known": True, "error": None, "components": components})
+    snapshot["slots"] = {**snapshot["slots"], "devices": devices}
+    return snapshot
+
+
+def _unreachable(base: dict) -> dict:
+    now = base["generated_at_epoch"]
+    return _with_devices(
+        base,
+        [_device("box", _failed_probe(now)), _device("mac", {"tried_at": now - 5, "tried_age_seconds": 5,
+                                                             "answered": True, "answered_at": now - 5,
+                                                             "error": None})],
+        [_probe_row("box", "down", reason="exited 124: timed out"), _probe_row("mac", "up"),
+         _row("waiter", "down", reason="no heartbeat for 12m", last_seen_age_seconds=720)],
+    )
+
+
+def _faults(inner: str) -> list[list[str]]:
+    return [re.findall(r">([^<]+)<", fault)
+            for fault in re.findall(r'<div class="mc-m-fault">(.*?)</div>', _body(inner), flags=re.S)]
+
+
 def _fix(html: str) -> str:
     match = re.search(r'<section class="panel" id="mc-fix" aria-label="Needs fixing">(.*?)</section>', html,
                       flags=re.S)
@@ -143,6 +180,51 @@ def test_the_count_matches_the_pulse(base: dict, case: str) -> None:
     assert (int(count.group(1)) if count else 0) == (mc_shell.pulse_model(snapshot).down or 0)
 
 
+def test_an_unreachable_device_heads_the_list(base: dict) -> None:
+    inner = _page_fix(_unreachable(base))
+    assert re.search(r'<span class="count bad">2</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
+    assert _faults(inner) == [
+        ["box cannot be reached", "2 slots out of the pool",
+         "Last try 40s ago", "tried every 1m 00s",
+         "Answered", "exited 124: timed out",
+         "Last answered", "2h 00m ago"],
+        ["1 component down", "waiter · claude-bot on mac", "no heartbeat for 12m"],
+    ]
+    assert '<p class="mc-m-chips"><span class="chip bad">2 slots out of the pool</span></p>' in inner
+
+
+def test_an_unprobed_device_is_not_out_of_reach(base: dict) -> None:
+    inner = _page_fix(_with_devices(base, [_device("box", None)], UP))
+    assert _text(_body(inner)) == "Nothing needs fixing."
+
+
+def test_a_down_component_on_an_unreachable_device_is_counted_once(base: dict) -> None:
+    now = base["generated_at_epoch"]
+    snapshot = _with_devices(base, [_device("box", _failed_probe(now), slot_max=1)], [
+        _probe_row("box", "down", reason="exited 124: timed out"),
+        _row("waiter", "down", device="box", reason="no heartbeat for 12m", last_seen_age_seconds=720),
+        _row("relay", "down", device="box"),
+    ])
+    inner = _page_fix(snapshot)
+    assert re.search(r'<span class="count bad">1</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
+    assert [fault[:3] for fault in _faults(inner)] == [["box cannot be reached", "2 components down",
+                                                        "1 slot out of the pool"]]
+    assert "waiter" not in inner and "relay" not in inner
+
+
+def test_a_device_that_never_answered_says_so(base: dict) -> None:
+    now = base["generated_at_epoch"]
+    snapshot = _with_devices(base, [_device("box", _failed_probe(now, error=None, answered_ago=None),
+                                            enabled=False)], [])
+    assert _faults(_page_fix(snapshot)) == [[
+        "box cannot be reached",
+        "Last try 40s ago", "interval unknown",
+        "Answered", "no answer recorded",
+        "Last answered", "never",
+    ]]
+    assert "mc-m-chips" not in _page_fix(snapshot)
+
+
 def test_machine_frame_has_its_heading_and_sub_nav(base: dict) -> None:
     html = render_pages(base)["machine.html"]
     assert '<h1 class="mc-m-title">Machine</h1>' in html
@@ -163,9 +245,9 @@ def _script_fix(tmp_path: Path, snapshot: dict, actions: list | None = None) -> 
 
 
 @needs_node
-@pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("case", [*CASES, "unreachable"])
 def test_the_script_needs_fixing_is_the_server_needs_fixing(tmp_path: Path, base: dict, case: str) -> None:
-    snapshot = _with_health(base, CASES[case])
+    snapshot = _unreachable(base) if case == "unreachable" else _with_health(base, CASES[case])
     server = _page_fix(snapshot)
     poll = copy.deepcopy(snapshot)
     poll["generated_at_epoch"] += 2
@@ -182,6 +264,18 @@ def test_the_panel_clears_on_the_next_poll(tmp_path: Path, base: dict) -> None:
     assert _tree(inner).top == ["h2", "p"]
     assert _text(_body(inner)) == "Nothing needs fixing."
     assert "bad" not in _tree(inner).classes
+
+
+@needs_node
+def test_an_unreachable_device_clears_on_the_next_poll(tmp_path: Path, base: dict) -> None:
+    out = _unreachable(base)
+    back = copy.deepcopy(out)
+    back["slots"]["devices"][0]["probe"] = {**out["slots"]["devices"][1]["probe"]}
+    back["health"]["components"] = UP
+    back["generated_at_epoch"] += 2
+    assert "box cannot be reached" in _text(_script_fix(tmp_path / "before", out))
+    inner = _script_fix(tmp_path / "after", out, [["poll", back]])
+    assert _text(_body(inner)) == "Nothing needs fixing."
 
 
 EXTERNAL = [r"https?:", r"(?<![:\w])//[A-Za-z0-9.-]+\.[A-Za-z]", r"data:", r"@import", r"<style", r"\son\w+=",
