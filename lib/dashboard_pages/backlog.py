@@ -1,8 +1,6 @@
 """The Backlog gate model (#2442) and page (#2494): one row per blocker, what it starts, and who can clear it.
 
 Who can clear a gate follows SPEC section 7, one resolver per row of its table.
-`backlog_main` draws `backlog.html` from `gates`: one row per gate, its blocker,
-who can clear it in a tone from `TONE`, what starts and what follows. It writes nothing.
 """
 
 from __future__ import annotations
