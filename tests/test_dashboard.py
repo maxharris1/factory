@@ -671,6 +671,14 @@ def test_snapshot_publishes_wait_on_approver(tmp_path: Path) -> None:
         assert set(wait[name]) == {"since", "tickets", "p50_seconds", "p90_seconds", "excluded"}
 
 
+def test_snapshot_publishes_flow(tmp_path: Path) -> None:
+    flow = snapshot_for(tmp_path)["measures"]["flow"]
+    assert set(flow) == {"last_7_days", "last_28_days"}
+    for name, days in (("last_7_days", 7), ("last_28_days", 28)):
+        assert flow[name]["since"] == NOW - days * 86400
+        assert set(flow[name]) == {"since", "tickets", "working_share_p50", "excluded", "unmeasured"}
+
+
 def test_queue_counts_by_recipient_and_action(tmp_path: Path) -> None:
     queue = snapshot_for(tmp_path)["queue"]
     assert queue["totals"] == {"queued": 2, "running": 2, "done": 3, "failed": 1, "cancelled": 0}

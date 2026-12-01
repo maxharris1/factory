@@ -1,7 +1,7 @@
 import sqlite3
 
 from lib import epoch
-from lib.eval_report import NoRatio, percentile
+from lib.eval_report import NoRatio, percentile, shipped
 
 APPROVER_STATES = frozenset({"waiting-max", "awaiting-ok", "capped", "blocked"})
 WINDOWS = (("last_7_days", 7 * 86400), ("last_28_days", 28 * 86400))
@@ -22,7 +22,14 @@ def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
         name: _window(ended, handled, now - span, now) for name, span in WINDOWS
     }
     wait["waiting_now"] = _waiting_now(_waiting(connection, tables), moves, open_since, now)
-    return {"wait_on_approver": wait}
+    shipped_spans = _shipped_spans(moves)
+    working = _working(connection, tables)
+    shipped_states = _shipped_states(connection, tables)
+    flow: dict[str, object] = {
+        name: _flow_window(shipped_spans, working, moves, shipped_states, handled, now - span, now)
+        for name, span in WINDOWS
+    }
+    return {"wait_on_approver": wait, "flow": flow}
 
 
 def _moves(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, list[tuple[str, float]]]:
@@ -112,3 +119,76 @@ def _waiting_now(
 
 def _seconds(value: float | NoRatio) -> int | str:
     return UNKNOWN if isinstance(value, NoRatio) else round(value)
+
+
+def _share(value: float | NoRatio) -> float | str:
+    return UNKNOWN if isinstance(value, NoRatio) else round(value, 4)
+
+
+def _shipped_spans(moves: dict[Key, list[tuple[str, float]]]) -> dict[Key, tuple[float, float]]:
+    spans: dict[Key, tuple[float, float]] = {}
+    for key, rows in moves.items():
+        ship_at = next((at for state, at in rows if shipped(key[0], state)), None)
+        if ship_at is not None:
+            spans[key] = (ship_at, ship_at - rows[0][1])
+    return spans
+
+
+def _working(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, float]:
+    if not {"jobs", "job_telemetry"} <= tables:
+        return {}
+    return {
+        (repo, str(ticket_id)): float(seconds)
+        for repo, ticket_id, seconds in connection.execute(
+            """
+            SELECT lower(j.repo), j.ticket_id, SUM(t.elapsed_seconds)
+            FROM jobs AS j
+            JOIN job_telemetry AS t ON t.job_id = j.id
+            WHERE t.elapsed_seconds IS NOT NULL
+            GROUP BY lower(j.repo), j.ticket_id
+            """
+        )
+    }
+
+
+def _shipped_states(connection: sqlite3.Connection, tables: set[str]) -> set[Key]:
+    if "ticket_state" not in tables:
+        return set()
+    return {
+        (repo, str(ticket_id))
+        for repo, ticket_id, state in connection.execute(
+            "SELECT lower(repo), ticket_id, workflow_state FROM ticket_state "
+            "WHERE workflow_state IS NOT NULL"
+        )
+        if shipped(repo, state)
+    }
+
+
+def _flow_window(
+    shipped_spans: dict[Key, tuple[float, float]],
+    working: dict[Key, float],
+    moves: dict[Key, list[tuple[str, float]]],
+    shipped_states: set[Key],
+    handled: list[tuple[Key, float]],
+    since: float,
+    now: float,
+) -> dict[str, object]:
+    shares: list[float] = []
+    unmeasured = 0
+    for key, (ship_at, total) in shipped_spans.items():
+        if not (since <= ship_at <= now):
+            continue
+        if key not in working or total <= 0:
+            unmeasured += 1
+        else:
+            shares.append(working[key] / total)
+    untimed = {
+        key for key, at in handled if key not in moves and key in shipped_states and since <= at <= now
+    }
+    return {
+        "since": since,
+        "tickets": len(shares),
+        "working_share_p50": _share(percentile(shares, 0.5)),
+        "excluded": len(untimed),
+        "unmeasured": unmeasured,
+    }
