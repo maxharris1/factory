@@ -253,12 +253,22 @@ def _qa_line(run: dict) -> str:
     )
 
 
+def _ci_line(ticket: dict, ci: dict) -> str:
+    head = _span("tk-dev", ci["head_short"]) if ci.get("head_short") else ""
+    return (
+        f'<div class="tk-ci">{_chip("waiting on CI", "warn")}{_span("tk-out", checks_named(ci))}{head}'
+        f'{checks_link(ticket)}{_span("tk-t", "waiting " + duration(ci["waiting_seconds"]))}</div>'
+    )
+
+
 def _card(card: dict) -> str:
     ticket, live, kind = card["ticket"], card["live"], card["kind"]
     job = live or card["queued"]
     stop = card["phase"] == "Stop"
     waiting = ticket["state"] in WAITING
-    ci = None if stop or job else ticket.get("ci_wait")
+    wait = None if stop else ticket.get("ci_wait")
+    ci = None if job else wait
+    stale = wait if job and wait and wait.get("cause") else None
     key = f"ticket-{_key(ticket)}"
     px = _px()
     if stop:
@@ -296,10 +306,7 @@ def _card(card: dict) -> str:
                 lines += f'<div class="tk-hb">{_e("no heartbeat for " + hb)}</div>'
         else:
             if ci:
-                lines += (
-                    f'<div class="tk-ci">{_chip("waiting on CI", "warn")}{_span("tk-out", checks_named(ci))}'
-                    f'{checks_link(ticket)}{_span("tk-t", "waiting " + duration(ci["waiting_seconds"]))}</div>'
-                )
+                lines += _ci_line(ticket, ci)
             if no_ci := ticket.get("no_ci"):
                 gate = (
                     f'{_chip("local gate passed", "ok")}{_span("tk-dev", no_ci["gate_head"])}'
@@ -316,6 +323,8 @@ def _card(card: dict) -> str:
                     f'<div class="tk-run">{_chip(verdict["kind"], _VERDICT.get(verdict["kind"], "muted"))}'
                     f'{_span("tk-out", verdict["outcome"])}</div>'
                 )
+    if stale:
+        lines += _ci_line(ticket, stale)
     lines += "".join(_qa_line(run) for run in card["qa"])
     cls = "tk-card tk-stop" if stop else "tk-card tk-stale" if kind == "stale" else "tk-card"
     return (

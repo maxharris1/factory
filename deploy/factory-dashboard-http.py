@@ -55,9 +55,11 @@ built in process from the database opened read-only instead of read from
 DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
-those routes answer 503 {"error": "snapshot-unavailable"}. `--check` also does
-one build. Without DASHBOARD_DB_PATH the other two are ignored and nothing
-outside the standard library is imported.
+those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
+the first build at startup, before any request, and on SIGTERM or SIGINT
+waits for a running refresh and exits 0. `--check` also does one build.
+Without DASHBOARD_DB_PATH the other two are ignored and nothing outside the
+standard library is imported.
 
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
@@ -131,9 +133,13 @@ taken is removed after 120 seconds.
 GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 (session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
 in wait.comment_id, read with his token: id, author, created_at, url, text
-(the body cut to 8000 characters) and truncated. An unnamed id is 404 before
-GitHub is called. A comment is cached 60 seconds, and a session past 30
-GitHub reads in a minute gets 429 rate-limited with retry_after.
+(the body cut to 8000 characters), truncated and parsed. parsed holds the
+questions (text, options, default, tag) of the whole body when the comment is
+a kind=questions handoff. For a stop ask it holds the opening, the quotes
+(speaker, link, text) and the options (name, consequence). Otherwise it is
+{}. An unnamed id is 404 before GitHub is called. A comment is cached 60
+seconds, and a session past 30 GitHub reads in a minute gets 429
+rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -143,12 +149,14 @@ import contextlib
 import hashlib
 import hmac
 import ipaddress
+import itertools
 import json
 import math
 import os
 import pwd
 import re
 import secrets
+import signal
 import stat
 import sys
 import threading
@@ -672,6 +680,12 @@ class DirectSource:
             return self._snapshot.read(name)
         except self._unavailable as exc:
             raise SnapshotUnavailable(str(exc)) from None
+
+    def warm(self) -> None:
+        self._snapshot.warm()
+
+    def close(self) -> None:
+        self._snapshot.close()
 
 
 SESSION_SECONDS = 12 * 3600
@@ -1793,6 +1807,220 @@ class Ask(NamedTuple):
     parsed: dict
 
 
+class AskedQuestion(NamedTuple):
+    text: str
+    options: tuple[str, ...]
+    default: str | None
+    tag: str | None
+
+
+class StopQuote(NamedTuple):
+    speaker: str
+    link: str
+    text: str
+
+
+class AskOption(NamedTuple):
+    name: str
+    consequence: str
+
+
+class StopAsk(NamedTuple):
+    opening: str
+    quotes: tuple[StopQuote, ...]
+    options: tuple[AskOption, ...]
+
+
+ORCH_HEADER = re.compile(r"<!--\s*orch:v1\b\s*(.*?)\s*-->|`orch:v1\b\s*(.*?)\s*`")
+LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
+TAGGED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
+DEFAULT_LINE = re.compile(r"^(\s*)(?:(?:[-*]|[0-9]+[.)])\s+)?Default:\s*(\S.*?)\s*$")
+FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+QUESTIONS_HEADING = re.compile(
+    r"(?:#{1,6}\s*)?(?:\*\*)?(?P<asked>questions(?P<mark>:\*\*|\*\*:?|:)?(?:\s+(?P<rest>.*))?)",
+    re.IGNORECASE,
+)
+STOP_OPENING = re.compile(
+    r"(?:The reviewer blocked .+ again in round \d+\."
+    r"|Round \d+ reached the review cap with .+ still blocking\."
+    r"|Blocking findings did not shrink in rounds \d+ and \d+: .+ still block\."
+    r"|The reviewer called .+ unsatisfiable in round \d+\.)"
+    r" Which option settles it\?"
+)
+SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
+OPTION_LINE = re.compile(r"- (.+?): (.*)")
+SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
+SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
+ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
+NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
+
+
+def is_question_handoff(first_line: str) -> bool:
+    header = ORCH_HEADER.fullmatch(first_line.strip())
+    return header is not None and "kind=questions" in (header.group(1) or header.group(2) or "").split()
+
+
+def collapse_fences(lines: list[str]) -> list[str | None]:
+    collapsed: list[str | None] = []
+    index = 0
+    while index < len(lines):
+        opening = FENCE_OPEN.match(lines[index])
+        if opening:
+            fence = opening.group(1)
+            closing = re.compile(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+            end = next((j for j in range(index + 1, len(lines)) if closing.fullmatch(lines[j])), None)
+            if end is not None:
+                collapsed.append(None)
+                index = end + 1
+                continue
+        collapsed.append(lines[index])
+        index += 1
+    return collapsed
+
+
+def choices(indent: int, following: list[str | None]) -> list[tuple[int, re.Match]]:
+    found_choices: list[tuple[int, re.Match]] = []
+    for offset, line in enumerate(following):
+        if line is None:
+            break
+        default_match = DEFAULT_LINE.match(line)
+        item_match = None if default_match else LIST_ITEM.match(line)
+        found = default_match or item_match
+        if found is None:
+            if line.strip():
+                break
+            continue
+        if len(found.group(1)) <= indent or (item_match and TAGGED.fullmatch(item_match.group(2))):
+            break
+        found_choices.append((offset, found))
+    return found_choices
+
+
+def asked_question(item: str, indent: int, following: list[str | None]) -> AskedQuestion:
+    tagged = TAGGED.fullmatch(item)
+    tag, text = tagged.groups() if tagged else (None, item)
+    found = [match for _, match in choices(indent, following)]
+    options = tuple(match.group(2) for match in found if match.re is LIST_ITEM)
+    defaults = [match.group(2) for match in found if match.re is DEFAULT_LINE]
+    return AskedQuestion(text, options, defaults[-1] if defaults else None, tag)
+
+
+def is_none_marker(text: str) -> bool:
+    return text.strip("*: \t").rstrip(".").lower() in NO_QUESTIONS
+
+
+def is_section_title(lines: list[str | None], index: int) -> bool:
+    line = lines[index]
+    if not line or not line.strip():
+        return False
+    underline = lines[index + 1] if index + 1 < len(lines) else None
+    return bool(SECTION_HEADING.fullmatch(line.strip())
+                or (underline is not None and SETEXT_UNDERLINE.fullmatch(underline)))
+
+
+def is_restatement_title(line: str) -> bool:
+    return line.strip("#*:=- \t").lower() == "restatement"
+
+
+def is_questions_heading(heading: re.Match, in_restatement: bool) -> bool:
+    line = heading.group(0)
+    if line.startswith(("#", "**")) or not heading.group("rest"):
+        return True
+    return not in_restatement and bool(heading.group("mark") or ASKS.search(line))
+
+
+def parse_questions(body: str) -> list[AskedQuestion] | None:
+    first, *rest = body.splitlines() or [""]
+    if not is_question_handoff(first):
+        return None
+    lines = collapse_fences(rest)
+    headings: list[tuple[int, re.Match]] = []
+    cut = None
+    in_restatement = False
+    for i, line in enumerate(lines):
+        heading = None if line is None else QUESTIONS_HEADING.fullmatch(line.strip())
+        if heading and is_questions_heading(heading, in_restatement):
+            headings.append((i, heading))
+            in_restatement = False
+        elif is_section_title(lines, i):
+            in_restatement = is_restatement_title(line)
+            if not headings and cut is None:
+                cut = i
+    if not headings:
+        return section_questions(lines)
+    preamble = lines[:min(headings[0][0], len(lines) if cut is None else cut)]
+    asked = [q for q in section_questions(preamble) if q.tag or ASKS.search(q.text)]
+    ends = [i for i, _ in headings[1:]] + [len(lines)]
+    return asked + [question for (start, heading), end in zip(headings, ends)
+                    for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
+
+
+def inline_question(heading: re.Match) -> list[str]:
+    if not heading.group("rest"):
+        return []
+    return [heading.group("rest") if heading.group("mark") else heading.group("asked")]
+
+
+def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
+    prose = [i for i, line in enumerate(lines)
+             if line and line.strip() and not LIST_ITEM.match(line) and not DEFAULT_LINE.match(line)]
+    owners: list[int] = []
+    owned: set[int] = set()
+    for i in prose:
+        found = choices(-1, lines[i + 1:]) if ASKS.search(lines[i]) else []
+        if found:
+            owners.append(i)
+            owned.update(i + 1 + offset for offset, _ in found)
+    items = [(i, match) for i, line in enumerate(lines)
+             if i not in owned and line is not None and not DEFAULT_LINE.match(line)
+             and (match := LIST_ITEM.match(line))]
+    asked: list[tuple[int, AskedQuestion]] = []
+    if items:
+        top = min(len(match.group(1)) for _, match in items)
+        asked = [(i, asked_question(match.group(2), top, lines[i + 1:]))
+                 for i, match in items if len(match.group(1)) == top]
+    if any(q.tag or ASKS.search(q.text) or q.options or q.default for _, q in asked):
+        questions = [question for _, question in sorted(
+            asked + [(i, asked_question(lines[i].strip(), -1, lines[i + 1:])) for i in owners])]
+    else:
+        asking = [i for i in prose if ASKS.search(lines[i])] or prose[:1]
+        questions = ([asked_question(lines[i].strip(), -1, lines[i + 1:]) for i in asking]
+                     or [question for _, question in asked])
+    return [q for q in questions if not is_none_marker(q.text)]
+
+
+def parse_stop(body: str) -> StopAsk | None:
+    lines = body.splitlines()
+    if lines and ORCH_HEADER.fullmatch(lines[0].strip()):
+        lines = lines[1:]
+    parts = [list(group) for filled, group in itertools.groupby(lines, key=bool) if filled]
+    if len(parts) < 2 or len(parts[0]) != 1 or not STOP_OPENING.fullmatch(parts[0][0]):
+        return None
+    quotes = []
+    for speaker, *quoted in parts[1:-1]:
+        match = SPEAKER_LINE.fullmatch(speaker)
+        if match is None or not all(line.startswith(">") for line in quoted):
+            return None
+        text = "\n".join(line[1:].removeprefix(" ") for line in quoted)
+        quotes.append(StopQuote(match.group(1), match.group(2), text))
+    heading, *listed = parts[-1]
+    options = [OPTION_LINE.fullmatch(line) for line in listed]
+    if heading != "Options:" or not options or None in options:
+        return None
+    return StopAsk(parts[0][0], tuple(quotes), tuple(AskOption(*option.groups()) for option in options))
+
+
+def parse_ask(body: str) -> dict:
+    stop = parse_stop(body)
+    if stop is not None:
+        return {"kind": "stop", "opening": stop.opening, "quotes": [quote._asdict() for quote in stop.quotes],
+                "options": [option._asdict() for option in stop.options]}
+    questions = parse_questions(body)
+    if questions is not None:
+        return {"kind": "questions", "questions": [question._asdict() for question in questions]}
+    return {}
+
+
 def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
     tickets = status.get("tickets")
     return any(
@@ -1813,7 +2041,7 @@ def read_ask(comment_id: str, comment: dict) -> Ask:
             and isinstance(url, str) and isinstance(body, str)):
         raise ApiError(502, "github")
     return Ask(comment_id, author, created_at, url, body[:MAX_ASK_TEXT],
-               len(body) > MAX_ASK_TEXT, {})
+               len(body) > MAX_ASK_TEXT, parse_ask(body))
 
 
 class AskReads:
@@ -2708,6 +2936,8 @@ class SnapshotServer(ThreadingHTTPServer):
         if self.relay is not None:
             self.sweeper = threading.Thread(target=self._sweep, args=(self.relay,), daemon=True)
             self.sweeper.start()
+        if isinstance(self.source, DirectSource):
+            self.source.warm()
 
     def _sweep(self, relay: RelayDir) -> None:
         while not self.sweep_stop.wait(SWEEP_SECONDS):
@@ -2716,6 +2946,8 @@ class SnapshotServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         super().server_close()
+        if isinstance(self.source, DirectSource):
+            self.source.close()
         self.sweep_stop.set()
         if self.sweeper is not None:
             self.sweeper.join()
@@ -2770,10 +3002,12 @@ def main(argv: list[str]) -> int:
     except ConfigError as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     source = f" and the snapshot from {direct.db}" if direct else ""
     print(f"factory-dashboard-http: serving {root}{source} on {host}:{port}", file=sys.stderr)
     try:
-        server.serve_forever()
+        with contextlib.suppress(KeyboardInterrupt):
+            server.serve_forever()
     finally:
         server.server_close()
     return 0

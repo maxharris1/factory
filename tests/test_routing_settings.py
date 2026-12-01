@@ -38,6 +38,7 @@ from lib.routing_settings import (
     ensure_table,
     label,
     live_table,
+    mix,
     observed,
     parse_override,
     recorded_outcome,
@@ -515,6 +516,31 @@ def test_live_table_returns_defaults_when_table_has_no_applied_row(db):
     assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
     _insert(db, request_id="req-1", result="refused", error="bad-shape")
     assert live_table(db, SHIPPED) == defaults_table(SHIPPED)
+
+
+def test_mix_is_the_defaults_never_saved_without_the_table(db):
+    assert mix(db) == {"version": None, "saved_at": None}
+
+
+def test_a_refused_change_does_not_start_a_mix(db):
+    ensure_table(db)
+    _insert(db, request_id="req-1", result="refused", error="bad-shape")
+    assert mix(db) == {"version": None, "saved_at": None}
+
+
+def test_mix_is_the_newest_applied_save_and_when_it_was_saved(db):
+    ensure_table(db)
+    _insert(db, at=100.0, request_id="req-1")
+    live_id = _insert(db, at=200.0, request_id="req-2")
+    _insert(db, at=300.0, request_id="req-3", result="refused", error="bad-shape")
+    assert mix(db) == {"version": live_id, "saved_at": 200.0}
+
+
+def test_after_a_reset_the_defaults_mix_starts_at_the_reset(db):
+    ensure_table(db)
+    _insert(db, at=100.0, request_id="req-1")
+    _insert(db, at=200.0, request_id="req-2", action="reset", previous=json.dumps(SPLIT), new="defaults")
+    assert mix(db) == {"version": None, "saved_at": 200.0}
 
 
 def test_live_table_returns_defaults_without_creating_tables_when_table_is_missing(db):

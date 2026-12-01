@@ -1361,6 +1361,7 @@ _FLOCK_ON_START_OR_LOGIN_PATH = (
 # rolls back to may be on no branch. They land in a scratch bare repo,
 # `.git/orch-refetch`, because git can neither fetch past a HEAD it cannot
 # read nor index a pack that repeats an object its alternate holds corrupt.
+# Its auto maintenance is off, so no detached repack deletes a pack mid-move.
 # Their packs move into `.git`, the alternates file moves aside to
 # `.git/orch-alternates`, and the objects of every ref, reflog and the index
 # are verified, as `fsck` reads them. Any failure puts the alternates back, so
@@ -1390,6 +1391,7 @@ _CHECKOUT = (
     'repair() { a=.git/objects/info/alternates; s=.git/orch-alternates; r=.git/orch-refetch; '
     '[ ! -e "$s" ] || mv -f -- "$s" "$a" || return 1; [ -e "$a" ] || return 0; '
     'rm -rf -- "$r" && git init -q --bare "$r" >/dev/null '
+    '&& git --git-dir="$r" config maintenance.auto false '
     "&& git --git-dir=\"$r\" -c fetch.unpackLimit=1 fetch -q \"$u\" '+refs/heads/*:refs/heads/*' "
     '&& for x in "$@" $(kept); do git --git-dir="$r" cat-file -e "$x" 2>/dev/null '
     '|| git --git-dir="$r" -c fetch.unpackLimit=1 fetch -q "$u" "+$x:refs/orch/$x" 2>/dev/null || :; done '

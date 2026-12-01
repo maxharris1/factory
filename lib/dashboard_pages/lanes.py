@@ -135,30 +135,36 @@ def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
         for row in slots["devices"]
     ]
     by_name = {device["name"]: device for device in devices}
-    wakes: list[dict] = []
-    for row in snapshot["running"]:
-        if row["device"] is None:
-            wakes.append(row)
-            continue
-        if row["device"] not in by_name:
-            device = {
-                "name": row["device"],
-                "slot_max": slots["box"]["slot_max"] if row["device"] == host else None,
-                "held": 0,
+    held = slots.get("held") or {}
+    listed = bool(devices)
+
+    def lane(name: str) -> dict:
+        if name not in by_name:
+            by_name[name] = {
+                "name": name,
+                "slot_max": slots["box"]["slot_max"] if name == host else None,
+                "held": held.get(name, 0),
                 "enabled": True,
                 "placeholder": False,
                 "harnesses": [],
-                "listed": row["device"] == host and not devices,
+                "listed": name == host and not listed,
                 "jobs": [],
             }
-            devices.append(device)
-            by_name[row["device"]] = device
-        by_name[row["device"]]["jobs"].append(row)
+            devices.append(by_name[name])
+        return by_name[name]
+
+    wakes: list[dict] = []
+    for row in snapshot["running"]:
+        if row["recipient"] == "qa":
+            continue
+        if row["device"] is None:
+            wakes.append(row)
+        else:
+            lane(row["device"])["jobs"].append(row)
+    for name in held:
+        lane(name)
     if not devices:
-        devices.append(
-            {"name": host, "slot_max": slots["box"]["slot_max"], "held": 0, "enabled": True,
-             "placeholder": False, "harnesses": [], "listed": True, "jobs": []}
-        )
+        lane(host)
     for device in devices:
         # #63 FU-1: a slot held in device_slots is in use even when its job
         # is not (or no longer) running, so a lane counts max(held, running).
@@ -301,6 +307,7 @@ def _queue_lane(snapshot: dict) -> str:
                 f'<li><a href="{_e(ticket_page_href(row))}">{_bot(row["recipient"])}'
                 f'{_span("ticket", _job_label(row))}{_tier_chip(row)}</a>'
                 f'{_span("what", row["action"])}'
+                f'{_chip(row["ci_cause"], "warn") if row.get("ci_cause") else ""}'
                 f'{_when(row["age_seconds"], "waiting ")}{chip}'
                 f'<span class="belt" aria-hidden="true">{strip}</span></li>'
             )
@@ -315,9 +322,14 @@ def _queue_lane(snapshot: dict) -> str:
 def _qa_lane(snapshot: dict) -> str:
     qa = snapshot.get("qa", {})
     runners, queued, cap = qa.get("runners", []), qa.get("queued", []), qa.get("cap")
-    if not any(row["open"] for row in runners) and not queued:
+    jobs = [row for row in snapshot["running"] if row["recipient"] == "qa"]
+    if not any(row["open"] for row in runners) and not queued and not jobs:
         return ""
-    items = []
+    items = [
+        f'<li><a href="{_e(ticket_page_href(row))}">{_span("ticket", _job_label(row))}</a>'
+        f'{_span("what", row["action"])}{_when(row["elapsed_seconds"], "T+ ")}</li>'
+        for row in jobs
+    ]
     for row in runners:
         lanes = f"{row['open']} / {'?' if cap is None else cap} lanes"
         full = _chip("at cap", "warn") if cap is not None and row["open"] >= cap else ""

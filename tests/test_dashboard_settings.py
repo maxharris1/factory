@@ -10,11 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from lib import live_settings
+from lib import health, live_settings
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
 from lib.dashboard_page import LIVE_PAGES
-from lib.settings_apply import Applier, SettingsRequest, append_audit, claim_lock
+from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, claim_lock
 from tests import test_dashboard_layout as layout
+from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
 from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _section, _text, needs_node
 
@@ -42,14 +43,14 @@ IDS = BAR + ["hud", "settings"]
 
 
 def _snapshot(tmp_path: Path, audit: list | None = AUDIT, live: str | None = None,
-              seen: dict[str, int] | None = None, pc_slots: int = 2) -> dict:
+              seen: dict[str, int] | None = None, pc_slots: int = 2, machines_yml: str = MACHINES) -> dict:
     db = tmp_path / "orch.db"
     make_db(db)
     with sqlite3.connect(db) as connection:
         connection.execute("CREATE TABLE IF NOT EXISTS device_slots (job_id TEXT PRIMARY KEY, device TEXT)")
         connection.executemany("INSERT INTO device_slots VALUES (?, 'box')", [("j1",), ("j2",), ("j3",)])
     machines = tmp_path / "machines.yml"
-    machines.write_text(MACHINES, encoding="utf-8")
+    machines.write_text(machines_yml, encoding="utf-8")
     if live is not None:
         _settings_row(db, tmp_path / "live" / "machines.yml", adopt=live == "adopted", seen=seen or {},
                       pc_slots=pc_slots)
@@ -72,6 +73,66 @@ def test_device_rows_carry_local_and_drain(tmp_path: Path) -> None:
     rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
     assert {name: (row["local"], row["drain"], row["held"]) for name, row in rows.items()} == {
         "box": (True, True, 3), "pc": (False, False, 0), "mac": (False, False, 0)}
+
+
+LOCAL_PC = (TARGET_MACHINES_YML.replace("orch_host: pc\n", "")
+            .replace("  - name: pc\n    tailscale_name: pc-wsl-bots.tail68624b.ts.net\n", "  - name: pc\n    local: true\n")
+            .replace("    ssh_alias: pc-wsl-{bot}\n", ""))
+
+
+def _probed(tmp_path: Path, *results: tuple[str, float], device: str = "box",
+            machines_yml: str = TARGET_MACHINES_YML) -> dict[str, dict]:
+    clock = [NOW]
+    store = health.HealthStore(tmp_path / "orch.db", devices={"box", "pc", "mac"},
+                               clock=lambda: clock[0], uptime=lambda: None)
+    for result, at in results:
+        clock[0] = at
+        record = store.beat if result == "answered" else store.checked
+        record(health.DEVICE_PROBE, device, pid=7, interval=health.PROBE_SECONDS)
+    return {row["name"]: row for row in _snapshot(tmp_path, machines_yml=machines_yml)["slots"]["devices"]}
+
+
+def test_a_device_that_failed_its_last_probe_carries_the_failure_text(tmp_path: Path) -> None:
+    rows = _probed(tmp_path, ("answered", NOW - 240), ("failed", NOW - 60))
+    assert rows["box"]["probe"] == {"tried_at": NOW - 60, "tried_age_seconds": 60, "answered": False,
+                                   "answered_at": NOW - 240, "error": "unreachable, last reached 4m ago"}
+
+
+def test_a_device_that_answered_carries_the_time_it_answered(tmp_path: Path) -> None:
+    rows = _probed(tmp_path, ("failed", NOW - 90), ("answered", NOW - 30))
+    assert rows["box"]["probe"] == {"tried_at": NOW - 30, "tried_age_seconds": 30, "answered": True,
+                                   "answered_at": NOW - 30, "error": None}
+
+
+def test_a_probed_orch_host_carries_its_probe(tmp_path: Path) -> None:
+    rows = _probed(tmp_path, ("answered", NOW - 240), ("failed", NOW - 60), device="pc")
+    assert rows["pc"]["local"] is True
+    assert rows["pc"]["probe"] == {"tried_at": NOW - 60, "tried_age_seconds": 60, "answered": False,
+                                   "answered_at": NOW - 240, "error": "unreachable, last reached 4m ago"}
+
+
+@pytest.mark.parametrize(("device", "machines_yml"), [("pc", LOCAL_PC), ("mac", TARGET_MACHINES_YML)])
+def test_a_device_the_poller_does_not_probe_carries_no_probe(tmp_path: Path, device: str, machines_yml: str) -> None:
+    rows = _probed(tmp_path, ("answered", NOW - 30), device=device, machines_yml=machines_yml)
+    assert rows[device]["probe"] is None
+
+
+def test_a_device_with_slot_max_in_machines_local_yml_lists_it(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    (tmp_path / "machines.local.yml").write_text(
+        "devices:\n  - name: pc\n    slot_max: 4\n    ssh_alias: pc-local\n", encoding="utf-8")
+    rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
+    assert {name: row["local_overrides"] for name, row in rows.items()} == {
+        "box": [], "pc": ["slot_max"], "mac": []}
+    assert rows["pc"]["slot_max"] == 4
+
+
+def test_local_overrides_name_every_field_settings_apply_refuses(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    (tmp_path / "machines.local.yml").write_text(
+        "devices:\n  - {name: pc, enabled: true, drain: false, slot_max: 4}\n", encoding="utf-8")
+    rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
+    assert rows["pc"]["local_overrides"] == sorted(FIELDS)
 
 
 def test_settings_results_keep_only_audit_keys_oldest_first(tmp_path: Path) -> None:

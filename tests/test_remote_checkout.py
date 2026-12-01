@@ -932,7 +932,12 @@ def test_a_rerun_that_cannot_reach_origin_keeps_borrowing_until_a_later_rerun_re
     assert not (m.job("job1") / ".git" / "orch-refetch").exists()
 
 
-def test_a_rerun_refetches_its_head_when_only_a_pull_ref_still_holds_it(tmp_path: Path) -> None:
+def test_a_rerun_refetches_its_head_when_only_a_pull_ref_still_holds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "gc.autoPackLimit")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "1")
     m = Mirrored(tmp_path)
     git("checkout", "-q", "-b", "feature", cwd=m.origin)
     feature = m.commit("feature-file", "feature\n")

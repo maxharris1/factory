@@ -10,7 +10,7 @@ NAME = page_name(__file__)
 
 GOLDEN = {
     "tickets.CSS": "381084a5f2be20182876d9794216aaa9cbc407e662e2db03d5ce202d9cb8d821",
-    "tickets.SCRIPT_TICKETS": "0eef082ad3f056652424d9669dd99c2fe165fd175dfb3258c47df4cbe5bea5c7",
+    "tickets.SCRIPT_TICKETS": "2e95164e77f2bd8f01f577e8a081500688365797ae2dbb9c51574f8dcca383ea",
     "ticket_detail.CSS": "2d92ffacf1b6e95a557bc5db6ff603f9abac0ebbec6d91e5d11db227e14368fb",
     "ticket_detail.SCRIPT": "60feb8846872be5f932813dde0034b2a1940a5f4103c41c35b1cce8012de2c21",
     "__BOARD__": "611cc9d340cdc999b2086c8a76dad3a3170502fa3d7cfa41d439fa1f9eddf1b3",

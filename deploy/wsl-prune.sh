@@ -28,6 +28,12 @@
 #                  volumes or containers.
 #   runner-work    GitHub runners' _work/* but _tool and _actions untouched
 #                  24 h; a runner with a Runner.Worker under it stays.
+#   bot-homes      over each bot's ssh login on the orch host, `orch prune
+#                  device`: ~/factory-work/qa-claude/checkouts/*/* untouched
+#                  72 h, repos/*.git untouched 14 d with no checkout of that
+#                  repo left, each under the QA lock; never launches/; and
+#                  the bot's npm, playwright and deno caches as above. A
+#                  failed login fails the class; the other logins still run.
 #
 # A pass holds wsl-prune.lock beside orch.db; one that finds it held prints
 # so and ends with exit 75, which the service counts as success. Exit 1 when a

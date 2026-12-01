@@ -16,11 +16,16 @@ from pathlib import Path
 
 import pytest
 
+from lib import device_pool
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages
 from lib.dashboard_page import CSS, TILE_STATE, intake_groups, queue_speed
 from lib.dashboard_pages.common import ticket_page_href
-from tests.test_dashboard import NOW, seeded
+from lib.dashboard_pages.lanes import _lanes, lane_devices
+from lib.device_pool import DevicePool
+from lib.machines_yml import MachinesConfig, load_machines_yml
+from tests.test_dashboard import NOW, add_job, make_db, seeded
+from tests.test_qa_cloud import Lab, _ready_thread
 from tests.test_dashboard_layout import BAR, HARNESS, NODE, _no_script, _run_page, _section, needs_node, run_harness
 from tests.merge_queue_support import sha
 from tests.test_ready_ci_gate import approved_then_pushed_pending
@@ -1346,3 +1351,167 @@ def test_device_heads_stay_clear_of_their_tiles_at_1440(tmp_path: Path, browser:
     for head in heads:
         assert not head["spill"], head
         assert head["next"] is None or head["right"] <= head["next"], head
+
+
+ORCH_ON_PC = """
+orch_host: pc
+devices:
+  - name: pc
+    local: true
+    slot_max: 6
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot}
+  - name: mac
+    tailscale_name: mac.example.ts.net
+    slot_max: 8
+    harnesses: {claude: claude-bot}
+    workdir_root: /Users/{bot}/factory-work
+    ssh_alias: mac-{bot}
+    factory_root: /Users/{bot}/factory
+"""
+
+
+def _pool_db(tmp_path: Path) -> tuple[Path, Path, MachinesConfig]:
+    machines = tmp_path / "machines.yml"
+    machines.write_text(ORCH_ON_PC, encoding="utf-8")
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    db = tmp_path / "orch.db"
+    DevicePool(make_db(db), config)
+    return db, machines, config
+
+
+def _place(connection: sqlite3.Connection, job: str, device: str, harness: str = "claude") -> None:
+    add_job(connection, job, recipient=harness, state="running")
+    connection.execute(
+        "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",
+        (job, device, harness, f"{harness}-bot", NOW - 30),
+    )
+
+
+def _cloud_qa(tmp_path: Path) -> dict:
+    db, machines, _ = _pool_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for n in range(3):
+            _place(connection, f"pc-{n}", "pc")
+        for n in range(11):
+            add_job(connection, f"qa-{n:02}", action="qa", recipient="qa", state="running", ticket_id=str(100 + n))
+    return collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=machines)
+
+
+def test_cloud_qa_jobs_stay_off_the_orch_host_row(tmp_path: Path) -> None:
+    snapshot = _cloud_qa(tmp_path)
+    qa = [row for row in snapshot["running"] if row["recipient"] == "qa"]
+    assert len(qa) == 11 and all(row["device"] is None for row in qa), qa
+    held = {row["name"]: row["held"] for row in snapshot["slots"]["devices"]}
+    assert held == {"pc": 3, "mac": 0}
+    assert snapshot["slots"]["box"]["running"] == 3
+    devices, wakes = lane_devices(snapshot)
+    pc = next(device for device in devices if device["name"] == "pc")
+    assert pc["used"] == 3
+    assert [row["job"] for row in pc["jobs"]] == ["pc-0", "pc-1", "pc-2"]
+    assert wakes == []
+
+
+@needs_node
+def test_the_page_script_keeps_cloud_qa_jobs_off_the_orch_host_row(tmp_path: Path) -> None:
+    snapshot = _cloud_qa(tmp_path)
+    lanes = _run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
+    pc = lanes.split('data-device="pc"')[1].split('data-device="')[0]
+    assert '<span class="sub">3 / 6 slots</span>' in pc, pc
+    assert "(job qa-" not in lanes
+
+
+def test_device_held_matches_the_dispatcher_used_rule(tmp_path: Path) -> None:
+    db, machines, config = _pool_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for n in range(2):
+            _place(connection, f"pc-{n}", "pc")
+        _place(connection, "mac-0", "mac")
+        add_job(connection, "codex-free", recipient="codex", state="running")
+        connection.execute(
+            "CREATE TABLE qa_device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, placed_at REAL NOT NULL)"
+        )
+        add_job(connection, "qa-pinned", action="qa", recipient="qa", state="running")
+        add_job(connection, "qa-done", action="qa", recipient="qa", state="done")
+        connection.executemany(
+            "INSERT INTO qa_device_slots VALUES (?, 'mac', ?)", [("qa-pinned", NOW), ("qa-done", NOW)]
+        )
+        for n in range(4):
+            add_job(connection, f"qa-{n}", action="qa", recipient="qa", state="running", ticket_id=str(100 + n))
+    snapshot = collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=machines)
+    held = {row["name"]: row["held"] for row in snapshot["slots"]["devices"]}
+    connection = sqlite3.connect(db)
+    try:
+        used = device_pool.slots_in_use(connection, config)
+    finally:
+        connection.close()
+    assert held == {"pc": 3, "mac": 2}
+    assert held == {name: used.get(name, 0) for name in held}, used
+
+
+def _qa_lane_of(html: str) -> str:
+    assert 'data-device="qa"' in html
+    return html.split('data-device="qa"')[1].split('data-device="')[0]
+
+
+def test_running_qa_with_no_open_lanes_stays_on_the_qa_lane(tmp_path: Path) -> None:
+    snapshot = _cloud_qa(tmp_path)
+    assert not any(row["open"] for row in snapshot["qa"]["runners"]) and not snapshot["qa"]["queued"]
+    qa = _qa_lane_of(_lanes(snapshot))
+    for row in snapshot["running"]:
+        if row["recipient"] == "qa":
+            assert ticket_page_href(row) in qa, row["job"]
+
+
+@needs_node
+def test_the_page_script_keeps_running_qa_with_no_open_lanes_on_the_qa_lane(tmp_path: Path) -> None:
+    snapshot = _cloud_qa(tmp_path)
+    qa = _qa_lane_of(_run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+    for row in snapshot["running"]:
+        if row["recipient"] == "qa":
+            assert ticket_page_href(row) in qa, row["job"]
+
+
+@needs_node
+def test_a_qa_job_between_slices_stays_on_the_qa_lane(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2, cap=1)
+    _ready_thread(lab)
+    lab.tick()
+    snapshot = collect_snapshot(tmp_path / "orch.db", tmp_path / "orch.log", now=lab.run.now[0])
+    assert [row["recipient"] for row in snapshot["running"]] == ["qa"]
+    assert not any(row["open"] for row in snapshot["qa"]["runners"])
+    _qa_lane_of(_lanes(snapshot))
+    _qa_lane_of(_run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+
+
+def _pinned_qa_without_inventory(tmp_path: Path) -> dict:
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        "devices:\n  - name: box\n    local: true\n    slot_max: 6\n    harnesses: {claude: claude-bot}\n",
+        encoding="utf-8",
+    )
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    db = tmp_path / "orch.db"
+    pool = DevicePool(make_db(db), config, pins=lambda: {"owner/repo": frozenset({"box"})})
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "qa-local", action="qa", recipient="qa", state="running", repo="owner/repo")
+        pool.place_qa(connection, "qa-local", "owner/repo")
+        assert device_pool.slots_in_use(connection, None) == {"box": 1}
+    return collect_snapshot(db, tmp_path / "orch.log", now=NOW, machines_path=tmp_path / "absent.yml")
+
+
+def test_pinned_qa_counts_on_its_device_without_machines_yml(tmp_path: Path) -> None:
+    snapshot = _pinned_qa_without_inventory(tmp_path)
+    assert snapshot["slots"]["machines_yml"] == "absent"
+    devices, wakes = lane_devices(snapshot)
+    assert {device["name"]: device["used"] for device in devices} == {"box": 1}
+    assert devices[0]["jobs"] == [] and wakes == []
+
+
+@needs_node
+def test_the_page_script_counts_pinned_qa_without_machines_yml(tmp_path: Path) -> None:
+    snapshot = _pinned_qa_without_inventory(tmp_path)
+    lanes = _run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
+    box = lanes.split('data-device="box"')[1].split('data-device="')[0]
+    assert '<span class="sub">1 / ? slots</span>' in box, box

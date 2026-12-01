@@ -4,13 +4,14 @@ import os
 import re
 import sqlite3
 import subprocess
-from dataclasses import asdict
+from contextlib import closing
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
-from lib import cli, exposure, harness_report, telemetry
-from lib.harness_report import Measure, Row, VerdictMix
+from lib import cli, exposure, harness_report, job_detail, telemetry
+from lib.harness_report import Measure, Row, VerdictMix, Window
 from lib.pricing import estimate_cost_usd
 from lib.role_router import Draw, Hardness, Sample, sample_json
 
@@ -261,19 +262,19 @@ def test_rows_group_claude_codex_and_gemini_jobs(db: Db) -> None:
     assert harness_report.rows(db.path) == [
         Row("plan", "claude", "claude-opus", "low", True, "default", 2, 2,
             Measure(1.0, 2), Measure(2.0, 1), VerdictMix(1, 1, 1, 3), Measure(0.5, 2),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=2),
         Row("build", "codex", "gpt-5", "low", True, "default", 2, 3,
             Measure(2 / 3, 3), Measure(2.0, 1), VerdictMix(1, 1, 1, 3), Measure(0.5, 2),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=3),
         Row("build", "gemini", "gemini-3", "high", False, "sampled", 1, 1,
             Measure(1 / 3, 3), Measure(1.0, 1), VerdictMix(1, 0, 0, 1), Measure(0.0, 1),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=1),
         Row("review", "claude", "claude-opus", "low", True, "default", 2, 3,
             Measure(2 / 3, 3), Measure(2.0, 1), VerdictMix(1, 1, 1, 3), Measure(0.5, 2),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=3),
         Row("review", "codex", "gpt-5", "high", False, "default", 1, 1,
             Measure(1 / 3, 3), Measure(1.0, 1), VerdictMix(1, 0, 0, 1), Measure(0.0, 1),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -306,7 +307,8 @@ def test_unknown_values_are_none_not_zero(db: Db) -> None:
 
     assert harness_report.rows(db.path) == [
         Row("build", "claude", None, None, False, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -335,7 +337,8 @@ def test_since_counts_later_jobs_but_keeps_ticket_facts(db: Db) -> None:
 
     assert harness_report.rows(db.path, since=150) == [
         Row("build", "claude", None, None, True, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(1.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(1.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -471,7 +474,8 @@ def test_only_jobs_that_ran_count(db: Db, state: str) -> None:
 
     assert harness_report.rows(db.path) == [
         Row("build", "claude", None, None, False, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -571,7 +575,8 @@ def test_a_db_with_only_jobs_still_reports(tmp_path: Path) -> None:
 
     assert harness_report.rows(db.path) == [
         Row("build", "claude", "opus", None, False, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -608,9 +613,10 @@ def test_every_row_carries_ci_size_time_tokens_and_cost_with_their_counts(db: Db
             first_push_ci=Measure(0.5, 2), changed_lines=Measure(70.0, 2),
             elapsed_minutes=Measure(15.0, 2), tokens_in=Measure(2000.0, 2),
             tokens_cached=Measure(500.0, 2), tokens_out=Measure(300.0, 2),
-            cost_usd=Measure(1.0, 2)),
+            cost_usd=Measure(1.0, 2), cost_estimated=False, cost_unknown_jobs=0),
         Row("build", "codex", None, None, False, "default", 1, 1,
-            Measure(1 / 3, 3), UNKNOWN, None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1 / 3, 3), UNKNOWN, None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -634,11 +640,52 @@ def test_changed_lines_takes_the_first_head_by_post_time_that_has_a_count(db: Db
     assert _only(harness_report.rows(db.path), "build").changed_lines == Measure(30.0, 1)
 
 
-def test_a_reported_cost_beats_the_token_estimate(db: Db) -> None:
+def test_a_reported_cost_is_not_estimated(db: Db) -> None:
     db.job("build", "1", "build", "claude")
     db.telemetry("build", "claude", tokens_in=1_000_000, cost_usd=0.25)
 
-    assert _only(harness_report.rows(db.path), "build").cost_usd == Measure(0.25, 1)
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == Measure(0.25, 1)
+    assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 0
+
+
+def test_a_harness_with_no_reported_cost_is_estimated(db: Db) -> None:
+    db.job("build", "1", "build", "codex")
+    db.telemetry("build", "codex", tokens_in=1_000_000, tokens_out=1_000)
+    estimate = estimate_cost_usd("codex", tokens_in=1_000_000, tokens_cached=0, tokens_out=1_000)
+
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == Measure(estimate, 1)
+    assert row.cost_estimated is True
+    assert row.cost_unknown_jobs == 0
+
+
+def test_a_job_with_no_tokens_is_cost_unknown_and_adds_nothing(db: Db) -> None:
+    db.job("priced", "1", "build", "claude")
+    db.job("silent", "2", "build", "claude")
+    db.job("untracked", "3", "build", "claude")
+    db.telemetry("priced", "claude", tokens_in=1_000, cost_usd=1.0)
+    db.telemetry("silent", "claude", tokens_in=1_000_000, cost_usd=2.0, tokens_unknown=1)
+
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == Measure(1.0, 1)
+    assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 2
+
+
+def test_an_unpriced_harness_with_no_reported_cost_is_cost_unknown(db: Db) -> None:
+    db.job("build", "1", "build", "grok")
+    db.telemetry("build", "grok", tokens_in=1_000_000)
+
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == UNKNOWN
+    assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 1
 
 
 def test_the_token_estimate_stands_in_when_no_cost_was_reported(db: Db) -> None:
@@ -660,7 +707,7 @@ def test_the_estimate_prices_by_the_job_recipient_when_telemetry_names_no_harnes
     assert _only(harness_report.rows(db.path), "build").cost_usd == Measure(estimate, 1)
 
 
-def test_unknown_tokens_are_not_counted_and_cost_only_when_reported(db: Db) -> None:
+def test_unknown_tokens_are_not_counted_and_cost_is_unknown_even_when_reported(db: Db) -> None:
     db.job("silent", "1", "build", "claude")
     db.job("billed", "2", "build", "claude")
     db.telemetry("silent", "claude", tokens_in=1_000_000, tokens_unknown=1)
@@ -669,7 +716,8 @@ def test_unknown_tokens_are_not_counted_and_cost_only_when_reported(db: Db) -> N
     row = _only(harness_report.rows(db.path), "build")
 
     assert (row.tokens_in, row.tokens_cached, row.tokens_out) == (UNKNOWN, UNKNOWN, UNKNOWN)
-    assert row.cost_usd == Measure(2.0, 1)
+    assert row.cost_usd == UNKNOWN
+    assert row.cost_unknown_jobs == 2
 
 
 def test_a_null_unknown_flag_means_unknown_only_when_every_token_count_is_zero(db: Db) -> None:
@@ -847,3 +895,109 @@ def test_usage_documents_harness_report() -> None:
     section = cli.USAGE.split("\nharness-report [", 1)[1]
     for text in ("--since", "YYYY-MM-DDTHH:MM:SSZ", "--json"):
         assert text in section
+
+
+def _drawn(role: str, harness: str, version: int | str) -> Draw:
+    return replace(_draw(role, harness, True), shares_version=version)  # type: ignore[arg-type]
+
+
+def _windowed(db: Db, *windows: Window, row_factory: object = None) -> list[list[Row]]:
+    with closing(sqlite3.connect(db.path)) as connection:
+        connection.row_factory = row_factory  # type: ignore[assignment]
+        return harness_report.windowed(connection, windows)
+
+
+def _jobs(report: list[Row]) -> list[tuple[str, str, int]]:
+    return [(row.role, row.harness, row.jobs) for row in report]
+
+
+def test_a_mix_window_counts_only_jobs_drawn_under_that_version(db: Db) -> None:
+    db.job("v3", "1", "build", "gemini", routing=_routing(build=_drawn("build", "gemini", 3)))
+    db.job("v2", "2", "build", "gemini", routing=_routing(build=_drawn("build", "gemini", 2)))
+    db.job("undrawn", "3", "build", "gemini")
+
+    (report,) = _windowed(db, Window(mix=3))
+
+    assert _jobs(report) == [("build", "gemini", 1)]
+    assert report[0].share == Measure(1.0, 1)
+
+
+def test_a_draw_recorded_before_shares_version_existed_is_not_the_defaults_mix(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", "defaults"))
+    db.job("defaults", "1", "build", "gemini", routing=routing)
+    old = _routing(build=_drawn("build", "gemini", "defaults"))
+    del old["sample"]["build"]["shares_version"]
+    db.job("unversioned", "2", "build", "gemini", routing=old)
+
+    (report,) = _windowed(db, Window(mix="defaults"))
+
+    assert _jobs(report) == [("build", "gemini", 1)]
+
+
+def test_a_version_of_true_is_not_version_one(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", 1))
+    routing["sample"]["build"]["shares_version"] = True
+    db.job("bool", "1", "build", "gemini", routing=routing)
+
+    assert _windowed(db, Window(mix=1)) == [[]]
+
+
+def test_a_review_job_is_judged_by_its_review_draw(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", 2), review=_drawn("review", "codex", 3))
+    db.job("build", "1", "build", "gemini", routing=routing)
+    db.job("review", "1", "review", "codex", routing=routing)
+
+    (report,) = _windowed(db, Window(mix=3))
+
+    assert _jobs(report) == [("review", "codex", 1)]
+
+
+def test_a_mix_window_also_applies_its_since_floor(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", "defaults"))
+    db.job("before", "1", "build", "gemini", at=100, routing=routing)
+    db.job("after", "2", "build", "gemini", at=200, routing=routing)
+
+    (report,) = _windowed(db, Window(since=150, mix="defaults"))
+
+    assert _jobs(report) == [("build", "gemini", 1)]
+
+
+def test_two_windows_in_one_call_equal_two_separate_calls(db: Db) -> None:
+    _seed_claude_codex_and_gemini(db)
+    db.job("v3", "4", "build", "gemini", at=400, routing=_routing(build=_drawn("build", "gemini", 3)))
+    windows = (Window(since=150), Window(mix=3))
+
+    together = _windowed(db, *windows)
+
+    assert together == [_windowed(db, window)[0] for window in windows]
+    assert together[0] == harness_report.rows(db.path, since=150)
+    assert _jobs(together[1]) == [("build", "gemini", 1)]
+
+
+def test_windowed_reads_a_connection_that_returns_sqlite_rows(db: Db) -> None:
+    _seed_claude_codex_and_gemini(db)
+    db.telemetry("t1-build", "codex", tokens_in=100, cost_usd=0.5)
+    db.ci("1", "h1", "success")
+
+    assert _windowed(db, Window(), row_factory=sqlite3.Row) == [harness_report.rows(db.path)]
+
+
+def test_as_json_drops_the_ticket_members(db: Db) -> None:
+    _seed_claude_codex_and_gemini(db)
+
+    assert [harness_report.as_json(row) for row in harness_report.rows(db.path)] == [
+        _json(row) for row in harness_report.rows(db.path)
+    ]
+
+
+def test_a_spilled_routing_is_read_from_its_file(db: Db) -> None:
+    db.job("build", "1", "build", "gemini", risk="high")
+    spilled = {"risk": "high", job_detail.MARKER: ["routing", "brief_text"]}
+    with closing(sqlite3.connect(db.path)) as connection, connection:
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = 'build'", (json.dumps(spilled),))
+    routing = _routing(build=_draw("build", "gemini", True), builder_model="gemini-3")
+    job_detail.write(db.path.parent, "build", {"routing": routing, "brief_text": "x"})
+
+    (row,) = harness_report.rows(db.path)
+
+    assert (row.model, row.risk, row.mark) == ("gemini-3", "high", "sampled")

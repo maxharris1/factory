@@ -328,6 +328,7 @@ def test_feeder_gh_children_never_see_a_delivery_secret(
         return GhResult(0, "[]", "")
 
     source.gh_runner = gh
+    source.github_http = None
 
     assert dispatcher.feeder.github.github_intake("acme/widgets", "factory:ready") == []
     assert children

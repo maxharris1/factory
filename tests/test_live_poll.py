@@ -3792,6 +3792,7 @@ def test_a_restarted_poller_counts_a_read_gh_still_caches_as_cached(tmp_path: Pa
     def restarted_cycle() -> str:
         _, source = cli._runtime(database, orch, create=False)
         source.gh_runner = gh
+        source.github_http = None
         source.wall = lambda: now[0]
         source.cycle_clock = clock = CycleClock(wall=lambda: now[0])
         clock.start()

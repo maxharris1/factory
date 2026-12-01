@@ -11,6 +11,7 @@ import http.client
 import importlib.util
 import os
 import socket
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -1249,6 +1250,9 @@ from types import SimpleNamespace  # noqa: E402
 
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
+from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
+from lib.dispatch.types import Comment  # noqa: E402
+from lib.dispatch.verdict.repeat import STOP_OPTIONS, StopExchange, stop_question  # noqa: E402
 
 LINEAR_REPO = "maxharris1/aut0"
 
@@ -1539,6 +1543,140 @@ def test_ask_refuses_a_session_that_is_not_the_approver(
 def test_a_malformed_ask_is_400(ask_client: Client, fake_github, query: str, code: str) -> None:
     assert ask(ask_client, query) == (400, {"error": code})
     assert comment_reads(fake_github) == []
+
+
+def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -> None:
+    body = ("<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+            "**Restatement**\nAdd a read cap.\n\n**Questions**\n"
+            "- [product] Cap per session or per approver?\n"
+            "  - Per session\n  - Per approver\n  Default: Per session\n"
+            "- [observable] Does the log keep the query?\n"
+            "- Is 60 seconds long enough?\n")
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"]) == (200, body)
+    assert reply["parsed"] == {"kind": "questions", "questions": [
+        {"text": "Cap per session or per approver?", "options": ["Per session", "Per approver"],
+         "default": "Per session", "tag": "product"},
+        {"text": "Does the log keep the query?", "options": [], "default": None, "tag": "observable"},
+        {"text": "Is 60 seconds long enough?", "options": [], "default": None, "tag": None},
+    ]}
+
+
+@pytest.mark.parametrize("restatement", [
+    "The ticket asks: Which export format should the report use?",
+    "Questions about export formats came up last week.",
+])
+def test_a_written_question_handoff_leaves_its_restatement_out(
+        ask_client: Client, fake_github, restatement: str) -> None:
+    body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
+    assert parse_comment(body).as_dict()["kind"] == "questions"
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["parsed"]) == (200, {"kind": "questions", "questions": [
+        {"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"}]})
+
+
+@pytest.mark.parametrize(("asked_body", "questions"), [
+    ("Which head should I review?",
+     [{"text": "Which head should I review?", "options": [], "default": None, "tag": None}]),
+    ("Should Cursor run as a build harness?\n- Yes, allow Cursor\n- No, review only\n",
+     [{"text": "Should Cursor run as a build harness?",
+       "options": ["Yes, allow Cursor", "No, review only"], "default": None, "tag": None}]),
+    ("- [default-able] Retry backoff seconds?\n  - Default: 5s\n",
+     [{"text": "Retry backoff seconds?", "options": [], "default": "5s", "tag": "default-able"}]),
+    ("**Restatement**\nPrevious example:\n~~~\n**Questions**\n- Obsolete question?\n~~~\n\n"
+     "**Questions**\n- [product] Which format?\n",
+     [{"text": "Which format?", "options": [], "default": None, "tag": "product"}]),
+    ("## Questions\n- Which export format?\n  - CSV\n  - JSON\n\n"
+     "## Questions\n- Which cache size?\n  - Small\n  - Large\n",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": None}]),
+    ("Questions: Should the brief keep the old pricing table?\n- Keep it\n- Drop it\n\n"
+     "## Questions\n- [default-able] Which cache size?\n - Small\n - Large\n Default: Small",
+     [{"text": "Should the brief keep the old pricing table?", "options": ["Keep it", "Drop it"],
+       "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": "Small",
+       "tag": "default-able"}]),
+    ("Which export format?\n- CSV\n- JSON\n\n"
+     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Questions about the rollout: which environment goes first?",
+       "options": ["Staging", "Production"], "default": None, "tag": None}]),
+    *[(context + "\n\n## Questions\n- [product] Should the export include headers?",
+       [{"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"}])
+      for context in [
+          "Restatement:\nThe ticket asks: Which export format should the report use?",
+          "Restatement\n-----------\nThe ticket asks: Which export format should the report use?",
+          "See https://example.com/docs?view=all for the background.",
+      ]],
+    *[(f"Which button label should we use?\n{gap}- Need help?\n- Contact support\nDefault: Contact support\n\n"
+       "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+       [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support"],
+         "default": "Contact support", "tag": None},
+        {"text": "Questions about the rollout: which environment goes first?",
+         "options": ["Staging", "Production"], "default": None, "tag": None}])
+      for gap in ["", "\n"]],
+    ("## Context\nThe export needs a decision.\n\nQuestions: Which export format?\n- CSV\n- JSON\n\n"
+     "## Questions\n- [product] Which cache size?\n - Small\n - Large",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": "product"}]),
+    ("## Questions\nThe ticket asks: Which export format should the report use?\n"
+     "- [product] Should the export include headers?\n- Should the export include totals?",
+     [{"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"},
+      {"text": "Should the export include totals?", "options": [], "default": None, "tag": None}]),
+])
+def test_every_accepted_question_handoff_comes_back_whole(
+        ask_client: Client, fake_github, asked_body: str, questions: list) -> None:
+    body = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n" + asked_body
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["parsed"]) == (200, {"kind": "questions", "questions": questions})
+
+
+def test_a_long_question_handoff_keeps_its_last_question(ask_client: Client, fake_github) -> None:
+    body = ("<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+            + "x" * 9000 + "\n\n- [product] Which colour?\n")
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["truncated"]) == (200, True)
+    assert reply["parsed"]["questions"] == [
+        {"text": "Which colour?", "options": [], "default": None, "tag": "product"}]
+
+
+def stop_ask(rounds: int = 1, finding: str = "The cache key drops the repo.") -> str:
+    exchanges = [
+        StopExchange(number, Comment(
+            str(100 + number), "codex-bot",
+            f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer verdict=REVISE round={number} -->\n"
+            f"**Verdict:** REVISE\n\n- f-1 (blocking): {finding}\n",
+            float(number), ASK_URL), None, frozenset({"f-1"}))
+        for number in range(1, rounds + 1)
+    ]
+    return stop_question("repeat", frozenset({"f-1"}), rounds, exchanges)
+
+
+def test_a_stop_ask_comes_back_parsed(ask_client: Client, fake_github) -> None:
+    body = stop_ask()
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"]) == (200, body)
+    assert reply["parsed"] == {
+        "kind": "stop",
+        "opening": "The reviewer blocked f-1 again in round 1. Which option settles it?",
+        "quotes": [{"speaker": "Round 1 verdict", "link": ASK_URL,
+                    "text": "- f-1 (blocking): The cache key drops the repo."}],
+        "options": [{"name": option.name, "consequence": option.consequence}
+                    for option in STOP_OPTIONS["repeat"]],
+    }
+
+
+def test_a_long_stop_ask_keeps_its_options(ask_client: Client, fake_github) -> None:
+    body = stop_ask(rounds=12, finding="The key still drops the repo. " * 40)
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["truncated"], len(reply["parsed"]["quotes"])) == (200, True, 12)
+    assert reply["parsed"]["options"][-1] == {"name": "Split", "consequence": STOP_OPTIONS["repeat"][-1].consequence}
 
 
 @pytest.mark.parametrize("body", [
@@ -3459,6 +3597,29 @@ def _queued(port: int) -> int:
     return json.loads(body)["queue"]["totals"]["queued"]
 
 
+def test_direct_mode_builds_at_startup_and_stops_building_on_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib import dashboard_direct
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    calls: list[int] = []
+    real = dashboard_direct.collect
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "collect", counting)
+    with _serving(site, _direct_env(site, where.db)):
+        deadline = time.monotonic() + 10
+        while not calls:
+            assert time.monotonic() < deadline, "no build started before a request"
+            time.sleep(0.001)
+    alive = {thread.name for thread in threading.enumerate()}
+    assert not alive & {"dashboard-direct-warm", "dashboard-direct-refresh"}
+
+
 def test_direct_mode_serves_every_snapshot_route_from_the_db_with_an_empty_dashboard_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3496,7 +3657,10 @@ def test_direct_mode_sees_a_new_commit_after_the_ttl(
         if time.monotonic() - built < 0.9:
             assert _queued(port) == 2
         time.sleep(1.1)
-        assert _queued(port) == 3
+        deadline = time.monotonic() + 10
+        while _queued(port) != 3:
+            assert time.monotonic() < deadline, "the refresh never landed"
+            time.sleep(0.05)
 
 
 def test_direct_mode_answers_503_before_any_good_build(
@@ -3629,3 +3793,40 @@ def test_direct_mode_ttl(tmp_path: Path, ttl: str | None, seconds: int) -> None:
 def test_without_a_db_path_direct_mode_is_off(site: Path) -> None:
     env = _env(site, DASHBOARD_FACTORY_DIR="relative", DASHBOARD_DB_TTL_SECONDS="0")
     assert server_module.load_config(env, process_user="x")[3] is None
+
+
+def test_direct_mode_server_closes_the_snapshot_and_exits_zero_on_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    probe = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('server', sys.argv[1])\n"
+        "server = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(server)\n"
+        "made = server.make_server\n"
+        "server.make_server = lambda host, port, *rest: made('127.0.0.1', 0, *rest)\n"
+        "sys.path.insert(0, sys.argv[2])\n"
+        "from lib import dashboard_direct\n"
+        "close = dashboard_direct.DirectSnapshot.close\n"
+        "def closing(self):\n"
+        "    close(self)\n"
+        "    print('snapshot closed', flush=True)\n"
+        "dashboard_direct.DirectSnapshot.close = closing\n"
+        "sys.exit(server.main([]))\n"
+    )
+    env = _direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-c", probe, str(SERVER_PATH), str(ROOT)],
+        env={**env, "PATH": os.environ.get("PATH", "")},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert "serving" in process.stderr.readline()
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=30)
+    finally:
+        process.kill()
+    assert process.returncode == 0, stderr
+    assert stdout == "snapshot closed\n"
+    assert "Traceback" not in stderr
