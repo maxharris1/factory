@@ -207,7 +207,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from lib import account_doctor, attention, epoch, exposure
+from lib import account_doctor, attention, disk_wake, epoch, exposure
 from lib import health as component_health
 from lib import live_settings, routing_settings
 from lib.config_overlay import apply_overlay
@@ -238,7 +238,7 @@ from lib.dispatch.constants import (
 )
 from lib.ci_lane import ci_lane
 from lib.dispatch.types import CHECK_FAILED
-from lib.dashboard_page import PAGES, STATIC_ASSETS, render_pages, render_static_assets
+from lib.dashboard_page import PAGES, STATIC_ASSETS, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
 from lib.dashboard_pages import qa_evidence
 from lib.dispatch.questions import extract_open_questions
@@ -327,7 +327,7 @@ ATTENTION_REASONS = (
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
-    attention.DRIVER_WAKE_UNANSWERED,
+    attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH,
 )
 DRIVER_INBOX_LIMIT = 200
 PULL_STATES = ("queued", "claimed", "acked", "done")
@@ -3065,13 +3065,7 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
     order, then tickets.json and evals.json.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    paged = {key: value for key, value in snapshot.items() if key != RECORDS}
-    status = {key: value for key, value in paged.items() if key != EVALS}
-    texts = {"status.json": json.dumps(status, indent=2, sort_keys=True, allow_nan=False) + "\n"}
-    texts.update(render_static_assets(status))
-    texts.update(render_pages(paged))
-    texts["tickets.json"] = tickets_json(snapshot)
-    texts["evals.json"] = evals_json(snapshot.get(EVALS), snapshot.get("generated_at_epoch"))
+    texts = {name: snapshot_text(snapshot, name) for name in SNAPSHOT_FILES}
     targets = [out_dir / name for name in texts]
     temps: list[str] = []
     try:
@@ -3099,6 +3093,25 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
             except FileNotFoundError:
                 pass
     return tuple(targets)
+
+
+SNAPSHOT_FILES = ("status.json", *STATIC_ASSETS, *PAGES, "tickets.json", "evals.json")
+
+
+def snapshot_text(snapshot: dict, name: str) -> str:
+    paged = {key: value for key, value in snapshot.items() if key != RECORDS}
+    status = {key: value for key, value in paged.items() if key != EVALS}
+    if name == "status.json":
+        return json.dumps(status, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    if name in STATIC_ASSETS:
+        return render_static_assets(status)[name]
+    if name in PAGES:
+        return render_page(paged, name)
+    if name == "tickets.json":
+        return tickets_json(snapshot)
+    if name == "evals.json":
+        return evals_json(snapshot.get(EVALS), snapshot.get("generated_at_epoch"))
+    raise KeyError(name)
 
 
 def tickets_json(snapshot: dict) -> str:
@@ -3144,6 +3157,7 @@ def render_html(snapshot: dict) -> str:
 
 __all__ = [
     "PAGES",
+    "SNAPSHOT_FILES",
     "STATIC_ASSETS",
     "DashboardError",
     "collect_snapshot",
@@ -3151,6 +3165,7 @@ __all__ = [
     "render_html",
     "render_pages",
     "render_static_assets",
+    "snapshot_text",
     "write_snapshot",
     "write_snapshot_pages",
 ]

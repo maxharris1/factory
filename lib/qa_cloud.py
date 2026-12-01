@@ -27,6 +27,7 @@ from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import FactoryConfig, QaConfig
+from lib.job_state import record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
@@ -664,15 +665,22 @@ class QaWorker:
                 self._restart_wait(job)
                 continue
             with self.queue.connect() as connection:
-                if connection.execute(
+                backed_off = connection.execute(
                     "SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?", (runner, now)
-                ).fetchone() is not None:
-                    _restart_wait(connection, job.id, now)
+                ).fetchone() is not None
+            if backed_off:
+                try:
+                    self._storage(job)
+                except ValueError as exc:
+                    self._unplanned(job, exc, now)
                     continue
+                with self.queue.connect() as connection:
+                    _restart_wait(connection, job.id, now)
+                continue
             try:
                 plan = self._plan(job)
             except Exception as exc:
-                self.log(f"qa job {job.id}: no plan: {type(exc).__name__}: {exc}")
+                self._unplanned(job, exc, now)
                 continue
             with self.queue.connect() as connection:
                 reason = self._yields(connection, job.id, runner, plan.qa, now)
@@ -1135,9 +1143,7 @@ class QaWorker:
         factory = self.factory(job.request.repo)
         if factory.qa is None:
             raise ValueError("factory.md has no qa block")
-        entry = self.evidence.get(job.request.repo.lower())
-        if entry is None:
-            raise ValueError("orch.yml has no projects[].qa_storage for this repo")
+        entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = rows[0].base_commit if rows else self.base_commit(job.request.repo, factory.base_branch, detail.head)
         plan = RunPlan(
@@ -1152,6 +1158,18 @@ class QaWorker:
         )
         self._plans[detail.run_id] = plan
         return plan
+
+    def _storage(self, job: Job) -> QaStorage:
+        entry = self.evidence.get(job.request.repo.lower())
+        if entry is None:
+            raise ValueError("orch.yml has no projects[].qa_storage for this repo")
+        return entry
+
+    def _unplanned(self, job: Job, exc: Exception, now: float) -> None:
+        reason = f"no plan for {job.request.repo}: {type(exc).__name__}: {exc}"
+        with self.queue.connect() as connection:
+            _fail_unplanned(connection, job.id, reason, now)
+        self.log(f"qa job {job.id}: failed, {reason}")
 
     def _close(self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None) -> None:
         with self.queue.connect() as connection:
@@ -1233,6 +1251,19 @@ def _restart_wait(connection: sqlite3.Connection, job_id: str, now: float) -> No
     connection.execute(
         "UPDATE jobs SET last_activity_at = ? WHERE id = ? AND state = 'queued'", (now, job_id)
     )
+
+
+def _fail_unplanned(connection: sqlite3.Connection, job_id: str, reason: str, now: float) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    if connection.execute(
+        """
+        UPDATE jobs SET state = 'failed', finished_at = ?, last_activity_at = ?, failure_handled = 0
+        WHERE id = ? AND state = 'queued'
+        """,
+        (now, now, job_id),
+    ).rowcount == 1:
+        record_job_event(connection, job_id, "qa-no-plan", reason, now)
+    connection.commit()
 
 
 def _note_yield(connection: sqlite3.Connection, job: Job, reason: str, now: float) -> bool:

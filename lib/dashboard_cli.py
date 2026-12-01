@@ -107,7 +107,7 @@ def main(argv: list[str]) -> int:
     ):
         print(f"{prog}: --refresh must be 15 to 30 seconds", file=sys.stderr)
         return 2
-    loaded = _config(args.orch, prog)
+    loaded = load_config(args.orch, prog)
     if loaded is None:
         return 1
     config, job_states, poll_seconds, orch = loaded
@@ -214,7 +214,7 @@ def _paths_ok(args: argparse.Namespace, prog: str) -> bool:
     return True
 
 
-def _config(
+def load_config(
     path: Path | None, prog: str
 ) -> tuple[DashboardConfig, JobStateConfig, int, OrchConfig | None] | None:
     orch_path = path if path is not None else ROOT / "orch.yml"
@@ -240,17 +240,45 @@ def _snapshot(
     orch: OrchConfig | None = None,
     publish_seconds: float | None = None,
 ) -> tuple[Path, ...]:
-    """status.json first, then every page."""
-    db = _db(args)
-    log = args.log or _env_path("ORCH_POLL_LOG") or db.parent / "poller.log"
-    machines = args.machines if args.machines is not None else ROOT / "machines.yml"
+    """Every SNAPSHOT_FILES path, status.json first."""
+    snapshot = collect(
+        _db(args),
+        now=time.time(),
+        log=args.log,
+        machines=args.machines,
+        evals_dir=args.evals_dir,
+        refresh_seconds=refresh if refresh is not None else config.refresh_seconds,
+        last_cycle_at=last_cycle_at,
+        job_states=job_states,
+        poll_seconds=poll_seconds,
+        orch=orch,
+        publish_seconds=publish_seconds,
+    )
+    return write_snapshot_pages(_out(args), snapshot)
+
+
+def collect(
+    db: Path,
+    *,
+    now: float,
+    log: Path | None = None,
+    machines: Path | None = None,
+    evals_dir: Path | None = None,
+    refresh_seconds: int,
+    last_cycle_at: float | None = None,
+    job_states: JobStateConfig | None = None,
+    poll_seconds: int = POLL_SECONDS,
+    orch: OrchConfig | None = None,
+    publish_seconds: float | None = None,
+) -> dict:
+    """A None path takes the default the module docstring names."""
     snapshot = collect_snapshot(
         db,
-        log,
-        now=time.time(),
+        poll_log(db, log),
+        now=now,
         uptime=health.read_uptime(),
-        machines_path=machines,
-        refresh_seconds=refresh if refresh is not None else config.refresh_seconds,
+        machines_path=machines if machines is not None else ROOT / "machines.yml",
+        refresh_seconds=refresh_seconds,
         last_cycle_at=last_cycle_at,
         job_states=job_states,
         poll_seconds=poll_seconds,
@@ -258,8 +286,13 @@ def _snapshot(
         publish_seconds=publish_seconds,
         waiters=waiter_argv(),
     )
-    snapshot[EVALS] = collect_weekly(_evals_dir(args))
-    return write_snapshot_pages(_out(args), snapshot)
+    state = _env_path("ORCH_STATE_DIR") or Path.home() / ".local/state/factory"
+    snapshot[EVALS] = collect_weekly(evals_dir if evals_dir is not None else state / "evals")
+    return snapshot
+
+
+def poll_log(db: Path, log: Path | None) -> Path:
+    return log or _env_path("ORCH_POLL_LOG") or db.parent / "poller.log"
 
 
 def _db(args: argparse.Namespace) -> Path:
@@ -268,12 +301,6 @@ def _db(args: argparse.Namespace) -> Path:
 
 def _out(args: argparse.Namespace) -> Path:
     return args.out or _env_path("ORCH_DASHBOARD_DIR") or _db(args).parent / "dashboard"
-
-
-def _evals_dir(args: argparse.Namespace) -> Path:
-    if args.evals_dir is not None:
-        return args.evals_dir
-    return (_env_path("ORCH_STATE_DIR") or Path.home() / ".local/state/factory") / "evals"
 
 
 def _env_path(name: str) -> Path | None:

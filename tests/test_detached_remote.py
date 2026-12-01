@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import remote
+from lib import remote, skill_probe
 from lib.remote_follow import (
     EXITED,
     GONE,
@@ -164,6 +164,45 @@ def test_the_harness_runs_detached_and_writes_its_files_in_the_run_dir(box: Box)
     assert (box.run_dir() / "stdin").stat().st_mode & 0o077 == 0
     current = Path(remote.run_dir(box.target)) / "current"
     assert current.read_text().strip() == box.target.tag
+
+
+TEMP_WRITER = (
+    "import os, pathlib, sys\n"
+    "marker = pathlib.Path(os.environ['TMPDIR'], 'marker')\n"
+    "marker.write_text('scratch')\n"
+    "pathlib.Path(sys.argv[1]).write_text(str(marker))\n"
+    "sys.exit(int(sys.argv[2]))\n"
+)
+
+
+def job_temp(target: remote.RemoteTarget) -> Path:
+    return Path(target.job_dir + remote.JOB_TMP)
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_a_runs_temp_dir_is_gone_once_it_exits(box: Box, code: int) -> None:
+    where = box.tmp / "where"
+    command = [sys.executable, "-c", TEMP_WRITER, str(where), str(code)]
+    assert word(box.send(box.launch(command=command))) == "started"
+
+    assert box.wait_exit() == str(code)
+    assert Path(where.read_text()).parent == job_temp(box.target) / box.target.tag
+    assert not job_temp(box.target).exists()
+
+
+def test_a_canary_launchs_temp_dir_is_gone_once_it_exits(box: Box) -> None:
+    where = box.tmp / "where"
+    launch = skill_probe.Launch(
+        "pc", "codex", skill_probe.CanaryStyle.CANARY,
+        (sys.executable, "-c", TEMP_WRITER, str(where), "0"), {}, box.target.job_dir,
+        "SKILL.md", box.target)
+
+    code = skill_probe.start_launch(launch, "the brief", timeout=60,
+                                    log_path=box.tmp / "canary.log")
+
+    assert code == 0
+    assert Path(where.read_text()).parent == job_temp(box.target) / box.target.tag
+    assert not job_temp(box.target).exists()
 
 
 def test_a_relaunch_of_the_same_tag_starts_nothing(box: Box) -> None:

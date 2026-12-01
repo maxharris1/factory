@@ -24,6 +24,7 @@ from lib.dispatcher import (
     ship_mode,
 )
 from lib.dashboard import collect_snapshot
+from lib.device_memory import linux_reading
 from lib.brief import render_brief
 from lib.dispatch.helpers import _scope
 from lib.device_pool import DevicePool
@@ -6656,9 +6657,9 @@ def test_a_queued_job_times_out_a_full_wait_after_its_device_backoff_ends(
     assert state() == "failed"
 
 
-LOW_MEMORY = ("MemTotal: 33554432 kB\nMemAvailable: 2097152 kB\n", "some avg10=0.00 total=0\n")
-AMPLE_MEMORY = ("MemTotal: 33554432 kB\nMemAvailable: 33554432 kB\n", "some avg10=0.00 total=0\n")
-LOW_REASON = "memory-wait: MemAvailable 2.0 GiB < 8 GiB"
+LOW_MEMORY = linux_reading("MemTotal: 33554432 kB\nMemAvailable: 2097152 kB\n", "some avg10=0.00 total=0\n")
+AMPLE_MEMORY = linux_reading("MemTotal: 33554432 kB\nMemAvailable: 33554432 kB\n", "some avg10=0.00 total=0\n")
+LOW_REASON = "memory-wait: available 2.0 GiB of 32.0 GiB < 8 GiB"
 
 
 def _memory_dispatcher(

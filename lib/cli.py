@@ -6,7 +6,6 @@ import argparse
 import contextlib
 import fcntl
 import functools
-import getpass
 import json
 import os
 import re
@@ -28,8 +27,6 @@ from types import FrameType
 from typing import Any
 
 from lib import (
-    account_doctor,
-    account_home,
     codex_rollout,
     codex_sandbox,
     containers,
@@ -61,7 +58,7 @@ from lib.factory_md import EXAMPLE_PATHS, QA_RUNNERS, FactoryConfig, load_factor
 from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
-from lib.harness_env import CPU_CAP, account_environ, harness_env
+from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
 from lib.harnesses import all_drivers
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
@@ -96,7 +93,7 @@ from lib.linear_upload import HttpLinear
 from lib.qa_cloud import QaWorker
 from lib.qa_storage import S3Storage, StorageError, sweep
 from lib.pstack_models import rules_text
-from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
+from lib.pstack_pin import Mode, install_skills, remove_claude_extras, unstable_checkout
 from lib.handoff_check import (
     Expected,
     Read,
@@ -205,6 +202,9 @@ from lib.commands.wait import (
     _wait_orchestrator,
 )
 from lib.commands.ops import (
+    _accounts,
+    _accounts_doctor,
+    _accounts_prepare,
     _eval_report,
     _linear_webhook,
     _log_message,
@@ -243,6 +243,7 @@ commands:
   job              run, heartbeat, finish or cancel a job
   gc               remove stale job worktrees with no changes
   cleanup          delete finished job checkouts on every device, or one bot's with --bot (#928)
+  prune            free disk on the orch host: job checkouts and old orch.db copies (#2284)
   dashboard        write (and optionally push) the read-only status snapshot
   linear-webhook   serve the Linear webhook listener that marks issues dirty
   health           component heartbeats: report or forget (issue #92)
@@ -298,7 +299,8 @@ eval-report --db PATH --baseline PATH
   the --input report as JSON.
   --db prints the #209 metrics of a backed-up orch.db, opened read-only,
   beside those of the --baseline snapshot (O4's), then the --db
-  snapshot's QA section, split by runner.
+  snapshot's QA section, split by runner. Both must be plain SQLite
+  files; gunzip -k a .db.gz snapshot first.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -350,12 +352,12 @@ init-db [--db PATH] [--orch PATH]
 
 backup-db [--db PATH] [--backup PATH]
 restore-db [--db PATH] [--backup PATH]
-  `orch poll` backs the database up after every cycle (#66) with SQLite's
+  `orch poll` backs the database up after its cycles (#66) with SQLite's
   online backup API, swapped into place atomically. --backup defaults to
   $ORCH_DB_BACKUP, else ~/.local/share/factory/backup/orch.db; a path in the
   database's own directory is refused. A failed cycle backup is one
   poll_errors row and polling goes on. $ORCH_DB_BACKUP_EVERY (seconds,
-  default 0: every cycle) spaces the rolling backups out; a failed one is
+  default 21600; 0: every cycle) spaces the rolling backups out; a failed one is
   retried the next cycle, and orch poll exits 1 on a value that is not a
   whole number. backup-db takes one by hand.
   restore-db restores a missing database from the backup after an
@@ -812,6 +814,10 @@ def main(argv: list[str] | None = None) -> int:
         from lib import job_cleanup
 
         return job_cleanup.main(argv[1:])
+    if argv[0] == "prune":
+        from lib import wsl_prune
+
+        return wsl_prune.main(argv[1:])
     if argv[0] == "settings":
         from lib import settings_apply
 
@@ -1587,6 +1593,8 @@ def _job_run_command(argv: list[str]) -> int:
     inherited = {name: value for name, value in os.environ.items() if name != job_token.PROOF_ENV}
     inherited.update({**job_env, DB_ENV: str(database), **harness_env(owner)})
     environment = account_environ(inherited, owner, placed.account_home)
+    if not placed.remote:
+        environment.update(shared_cache_env(environment))
     if proof is not None and not placed.remote:
         # Not sent to a remote device: it would be on the ssh command line.
         environment[job_token.PROOF_ENV] = proof
@@ -1689,6 +1697,7 @@ def _job_run_command(argv: list[str]) -> int:
             )
         made = None
         if args.worktree and not placed.remote:
+            never_index(worktrees.work_root(args.work_root))
             made = worktrees.prepare(
                 worktrees.work_root(args.work_root),
                 args.job_id,
@@ -1996,71 +2005,3 @@ def _read_brief(path: str | None) -> bytes | None:
     if len(data) > MAX_BRIEF_BYTES:
         raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
     return data
-
-
-def _accounts(argv: list[str]) -> int:
-    if argv[:1] == ["signin-broker"]:
-        from lib import signin_broker
-
-        return signin_broker.main(argv[1:])
-    parser = _Parser(prog="orch accounts", add_help=True, allow_abbrev=False)
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    prepare = commands.add_parser("prepare", allow_abbrev=False)
-    prepare.add_argument("--device", required=True)
-    prepare.add_argument("--account")
-    prepare.add_argument("--machines", type=Path)
-    prepare.set_defaults(run=_accounts_prepare)
-    doctor = commands.add_parser("doctor", allow_abbrev=False)
-    doctor.add_argument("--db", type=Path)
-    doctor.add_argument("--machines", type=Path)
-    doctor.add_argument("--json", action="store_true")
-    doctor.set_defaults(run=_accounts_doctor)
-    args = parser.parse_args(argv)
-    return args.run(args, f"orch accounts {args.command}")
-
-
-def _accounts_prepare(args: argparse.Namespace, prog: str) -> int:
-    try:
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        changes = account_home.prepare(
-            machines, args.device, getpass.getuser(), Path.home(), args.account
-        )
-    except ValueError as exc:
-        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 2
-    except OSError as exc:
-        print(f"{prog}: {exc}", file=sys.stderr)
-        return 1
-    for change in changes:
-        print(f"{change.action} {change.path}" + (f" ({change.detail})" if change.detail else ""))
-    if not changes:
-        print("ok: nothing to change")
-    return 1 if any(change.action == "conflict" for change in changes) else 0
-
-
-def _accounts_doctor(args: argparse.Namespace, prog: str) -> int:
-    from lib import self_deploy
-
-    try:
-        path = _db_path(args.db)
-        machines = _machines_config(args.machines, required=True)
-        assert machines is not None
-        with contextlib.closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as connection:
-            rows = account_doctor.run(
-                connection, machines, SshTransport(), time.time(), self_deploy.own_repo(ROOT)
-            )
-    except (ValueError, WaitError) as exc:
-        print(f"{prog}: refused: {' '.join(str(exc).split())}", file=sys.stderr)
-        return 2
-    except (sqlite3.Error, OSError) as exc:
-        print(f"{prog}: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps([asdict(row) for row in rows]))
-        return 0
-    for row in rows:
-        print(f"{row.account}@{row.device} {row.status} {row.auth_method or '-'} {row.detail}".rstrip())
-    return 0
-
-

@@ -2,7 +2,7 @@
 
 The waiter now claims through the whole device pool. A job placed on a
 remote device starts over the bot's own SSH alias through `orch job run`
-(lib/remote.py, as F2-02 built it), with no `--worktree`. The harness there
+(lib/remote.py, as F2-02 built it), with `--worktree`. The harness there
 cannot reach orch.db, so it ends its output with `ORCH-HANDOFF: <comment-id>`
 (or `failed`) and the waiter runs `orch job done` on the box when the run
 ends. Every SSH call here goes to tests/fake_ssh.py; nothing reaches a host.
@@ -30,6 +30,7 @@ from lib.waiter import HarnessCommand, Waiter, handoff_marker
 from lib.worktrees import pid_alive
 from tests.handoff_store import serve_job
 from tests.test_brief import FACTORY_ROOT, detail
+from tests.test_remote_checkout import Device
 from tests.test_remote_start import Ssh
 from tests.test_waiter import FakeContext, FakeSpawn, enqueue, slots, state
 
@@ -81,7 +82,7 @@ def make_waiter(tmp_path: Path, machines: Path, spawn, *, environ=None, log=None
     return waiter, queue, db
 
 
-def test_autostart_places_on_a_remote_device_and_runs_without_worktree(tmp_path: Path) -> None:
+def test_autostart_places_on_a_remote_device_and_runs_with_worktree(tmp_path: Path) -> None:
     machines = remote_machines(tmp_path, box_slots=1)
     spawn = FakeSpawn()
     waiter, queue, db = make_waiter(tmp_path, machines, spawn)
@@ -92,11 +93,12 @@ def test_autostart_places_on_a_remote_device_and_runs_without_worktree(tmp_path:
     assert slots(db) == {first: "pc"}
     for argv, _ in spawn.calls:
         assert argv[:6] == ["python3", "/factory/bin/orch", "job", "run", "claude-bot", argv[5]]
-        assert "--worktree" not in argv
+        assert "--worktree" in argv
         assert argv[-3:] == ["--", "fake-harness", "-p"]
     brief = spawn.stdin[0].decode("utf-8")
     assert "ORCH-HANDOFF: <comment-id>" in brief
-    assert "$ORCH_JOB_WORKDIR" in brief
+    assert "$ORCH_JOB_WORKTREE" in brief
+    assert "repo clone" not in brief
     assert "orch job done claude-bot" not in brief  # there is no orch.db on the device
 
 
@@ -201,7 +203,8 @@ def test_handoff_marker_accepts_only_comment_ids() -> None:
 def test_the_remote_brief_names_the_workdir_and_the_marker() -> None:
     queue_job = _job("build")
     text = render_brief(queue_job, bot="claude-bot", factory_root=FACTORY_ROOT, context=None, remote_device="pc")
-    assert "pc" in text and "$ORCH_JOB_WORKDIR" in text
+    assert "pc" in text and "$ORCH_JOB_WORKTREE" in text
+    assert "repo clone" not in text
     assert "ORCH-HANDOFF: <comment-id>" in text
     assert "ORCH-HANDOFF: failed" in text
     local = render_brief(queue_job, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
@@ -222,13 +225,15 @@ def _job(action: str):
 def test_remote_autostart_end_to_end_over_fake_ssh(tmp_path: Path) -> None:
     """Claim -> orch job run -> ssh (fake) -> harness -> marker -> orch job done on the box."""
     machines = remote_machines(tmp_path, box_enabled=False)
-    ssh = Ssh(tmp_path)
-    env = {"HOME": str(tmp_path), **ssh.env()}
+    device = Device(tmp_path)
+    ssh = device.ssh
+    env = {"HOME": str(tmp_path), **device.env(), "ORCH_GIT_URL_TEMPLATE": device.template}
     harness = tmp_path / "harness.py"
     harness.write_text(
         "import os, sys\n"
         "sys.stdin.read()\n"
-        "print('worked in', os.environ.get('ORCH_JOB_WORKDIR'))\n"
+        "print('worked in', os.environ.get('ORCH_JOB_WORKTREE'), os.getcwd())\n"
+        "print('checkout has README:', os.path.isfile('README'))\n"
         "print('ORCH-HANDOFF: 5150')\n",
         encoding="utf-8",
     )
@@ -250,7 +255,7 @@ def test_remote_autostart_end_to_end_over_fake_ssh(tmp_path: Path) -> None:
         log=log.append,
         environ=env,
     )
-    job_id = enqueue(queue, "a")
+    job_id = enqueue(queue, "a", head=device.main)
     serve_job(db, job_id, "5150")
     assert waiter.step() == job_id
     deadline = time.monotonic() + 30
@@ -265,7 +270,9 @@ def test_remote_autostart_end_to_end_over_fake_ssh(tmp_path: Path) -> None:
     run_log = (tmp_path / "state" / "jobs" / job_id / "run.log").read_text(encoding="utf-8")
     assert row == ("done", "5150"), run_log
     assert (tmp_path / "state" / "jobs" / job_id / "exit").read_text(encoding="utf-8") == "0\n"
-    assert f"{tmp_path}/remote/claude-bot/work/jobs/{job_id}" in run_log
+    checkout = device.job_dir("claude-bot", job_id)
+    assert f"worked in {checkout} {checkout}" in run_log
+    assert "checkout has README: True" in run_log
     assert slots(db) == {}  # orch job run released the pc slot once the worker was gone
     calls = ssh.calls()
     assert calls and all(call["user"] == "claude-bot" for call in calls)
@@ -490,8 +497,9 @@ def test_a_remote_run_whose_runner_is_killed_never_runs_two_workers(
     from tests.test_wait import dispatcher_for
 
     machines = remote_machines(tmp_path, box_enabled=False)
-    ssh = Ssh(tmp_path)
-    env = {"HOME": str(tmp_path), **ssh.env()}
+    device = Device(tmp_path)
+    ssh = device.ssh
+    env = {"HOME": str(tmp_path), **device.env(), "ORCH_GIT_URL_TEMPLATE": device.template}
     pids = tmp_path / "workers"
     harness = tmp_path / "harness.py"
     harness.write_text(
@@ -524,7 +532,7 @@ def test_a_remote_run_whose_runner_is_killed_never_runs_two_workers(
     for name, value in ssh.env().items():
         monkeypatch.setenv(name, value)
     dispatcher.devices = DeviceMonitor(pool, config, SshTransport())
-    job_id = enqueue(queue, "a", timeout_seconds=3600)
+    job_id = enqueue(queue, "a", timeout_seconds=3600, head=device.main)
 
     def workers() -> list[int]:
         return [int(pid) for pid in pids.read_text().split()] if pids.exists() else []
