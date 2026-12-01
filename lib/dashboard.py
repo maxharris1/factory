@@ -148,13 +148,14 @@ looked up in the whole feeder_items table by repo (casefolded) and issue
 match or no table.
 
 Blockers (#1757): each feeder item in FEEDER_WAITING carries `blocked_by`,
-a list of {kind, ref, path} read from its raw stored waiting_reason. `kind`
-is `ticket` or `file`, and `path` is the held file or null. A `#N` label
-takes the item's repo, and `ref` and `path` go through `_clean`. Three
-whole reasons are read: `waiting on <labels>` drops each bracket note,
-`waiting on file <path> held by <labels>` gives `file` entries, and
-`waiting on a blocker cycle: A -> B -> A` drops the item itself at both
-ends of the loop. Anything else gives [], and other items have no key.
+a list of {kind, ref, path, note} read from its raw stored waiting_reason.
+`kind` is `ticket` or `file`, `path` is the held file or null, and `note`
+is the label's bracket note (such as `status unreadable`) or null. A `#N`
+label takes the item's repo, and `ref`, `path` and `note` go through
+`_clean`. Three whole reasons are read: `waiting on <labels>` keeps each
+bracket note, `waiting on file <path> held by <labels>` gives `file`
+entries, and `waiting on a blocker cycle: A -> B -> A` drops the item
+itself at both ends of the loop. Anything else gives [], and other items have no key.
 
 Ticket records (#530): tickets.json holds one record per tracked ticket
 (the tickets in status.json's `tickets`), built from the database whether
@@ -744,6 +745,7 @@ _WAIT_REPO = r"[\w.-]{1,39}/[\w.-]{1,100}"
 _WAIT_LABEL = rf"(?:(?:{_WAIT_REPO})?#[1-9][0-9]{{0,9}}|[A-Z][A-Z0-9]{{0,9}}-[1-9][0-9]{{0,9}})"
 _WAIT_NOTE = r" \([^()]*\)"
 _WAIT_PART = rf"{_WAIT_LABEL}(?:{_WAIT_NOTE})?"
+_WAIT_NOTED = rf"({_WAIT_LABEL})(?: \(([^()]*)\))?"
 _WAIT_REASON = re.compile(
     "waiting on (?:"
     rf"a blocker cycle: (?P<cycle>{_WAIT_LABEL}(?: -> {_WAIT_LABEL})+)"
@@ -763,18 +765,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     path = match["path"]
     if match["cycle"]:
         loop = match["cycle"].split(" -> ")
-        labels = [label for label in loop[1:-1] if label != loop[0]] if loop[0] == loop[-1] else []
+        labels = [(label, None) for label in loop[1:-1] if label != loop[0]] if loop[0] == loop[-1] else []
     elif path:
-        labels = match["holders"].split(", ")
+        labels = [(label, None) for label in match["holders"].split(", ")]
     else:
-        labels = re.sub(_WAIT_NOTE, "", match["labels"]).split(", ")
+        labels = re.findall(_WAIT_NOTED, match["labels"], re.ASCII)
     return [
         {
             "kind": "file" if path else "ticket",
             "ref": _clean(repo + label if label.startswith("#") else label, 160),
             "path": _clean(path) if path else None,
+            "note": _clean(note) if note else None,
         }
-        for label in labels
+        for label, note in labels
     ]
 
 

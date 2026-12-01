@@ -1,0 +1,392 @@
+{
+ "projects": [
+  {
+   "repo": "maxharris1/cleffy",
+   "tracker": "github"
+  },
+  {
+   "repo": "aut0-code/aut0",
+   "tracker": "linear"
+  }
+ ],
+ "feeder": {
+  "items": [
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "101",
+    "title": "Ticket 101",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #50, #52",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#50",
+      "path": null,
+      "note": null
+     },
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#52",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "102",
+    "title": "Ticket 102",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #50",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#50",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "103",
+    "title": "Ticket 103",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on file lib/x.py held by #54",
+    "blocked_by": [
+     {
+      "kind": "file",
+      "ref": "maxharris1/cleffy#54",
+      "path": "lib/x.py",
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "104",
+    "title": "Ticket 104",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #101",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#101",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "105",
+    "title": "Ticket 105",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #70",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#70",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "106",
+    "title": "Ticket 106",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #71 (status unreadable)",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#71",
+      "path": null,
+      "note": "status unreadable"
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "107",
+    "title": "Ticket 107",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on other/untracked#5",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "other/untracked#5",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "108",
+    "title": "Ticket 108",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "main CI unreadable for main",
+    "blocked_by": [],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "109",
+    "title": "Ticket 109",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #51",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#51",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "110",
+    "title": "Ticket 110",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #53",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#53",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "111",
+    "title": "Ticket 111",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on #102",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "maxharris1/cleffy#102",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "aut0-code/aut0",
+    "issue": "AUT-20",
+    "title": "Ticket AUT-20",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on AUT-9",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "AUT-9",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "aut0-code/aut0",
+    "issue": "AUT-21",
+    "title": "Ticket AUT-21",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on AUT-11 (not found)",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "AUT-11",
+      "path": null,
+      "note": "not found"
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "aut0-code/aut0",
+    "issue": "AUT-22",
+    "title": "Ticket AUT-22",
+    "state": "waiting-blocked",
+    "pr": null,
+    "reason": "waiting on AUT-20",
+    "blocked_by": [
+     {
+      "kind": "ticket",
+      "ref": "AUT-20",
+      "path": null,
+      "note": null
+     }
+    ],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "120",
+    "title": "Ticket 120",
+    "state": "waiting-capacity",
+    "pr": null,
+    "reason": "waiting on a free lane",
+    "blocked_by": [],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "130",
+    "title": "Ticket 130",
+    "state": "fed",
+    "pr": "131",
+    "reason": null,
+    "fed_age_seconds": 3600,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "maxharris1/cleffy",
+    "issue": "50",
+    "title": "Ticket 50",
+    "state": "fed",
+    "pr": "60",
+    "reason": null,
+    "fed_age_seconds": 7200,
+    "tier": null,
+    "own_tier": null
+   }
+  ]
+ },
+ "tickets": [
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "60",
+   "source": "#50",
+   "pr": "60",
+   "title": null,
+   "tracker": "github",
+   "state": "waiting-max"
+  },
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "51",
+   "source": "#51",
+   "pr": "51",
+   "title": null,
+   "tracker": "github",
+   "state": "review"
+  },
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "52",
+   "source": "#52",
+   "pr": "52",
+   "title": null,
+   "tracker": "github",
+   "state": "building"
+  },
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "53",
+   "source": "#53",
+   "pr": "53",
+   "title": null,
+   "tracker": "github",
+   "state": "review"
+  },
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "54",
+   "source": "#54",
+   "pr": "54",
+   "title": null,
+   "tracker": "github",
+   "state": "building"
+  },
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "131",
+   "source": "#130",
+   "pr": "131",
+   "title": null,
+   "tracker": "github",
+   "state": "building"
+  }
+ ],
+ "running": [
+  {
+   "job": "r-52",
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "52",
+   "source": "#52",
+   "pr": "52",
+   "action": "build",
+   "recipient": "codex"
+  }
+ ],
+ "driver_inbox": [
+  {
+   "repo": "maxharris1/cleffy",
+   "ticket_id": "51",
+   "source": "#51",
+   "pr": "51",
+   "reason": "idle-blocked-ready",
+   "detail": ""
+  }
+ ]
+}
