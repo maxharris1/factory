@@ -46,7 +46,10 @@ worker. The remote POSIX shell scripts sent as the SSH command:
 * checkout (#94): under `bash -lc`, clone (git init + fetch, so a job
   directory already holding a worker record still takes it) or reuse the
   job's checkout in `<workdir>/jobs/<job-id>` at the job's head, and copy
-  the brief from stdin to `<workdir>/jobs/<job-id>.brief.md`. Job values
+  the brief from stdin to `<workdir>/jobs/<job-id>.brief.md`. A new
+  checkout borrows the objects of the repo's bare mirror
+  `<workdir>/clones/<owner>/<name>.git` (#2323), kept fresh under `flock`,
+  and falls back to the plain clone when it cannot. Job values
   are passed as quoted positional arguments, never spliced into the script.
   The checkout and the start first claim the job for `orch cleanup`
   (#953, `_CLAIM`);
@@ -166,7 +169,7 @@ from typing import NamedTuple, Protocol, runtime_checkable
 
 from lib.github_app_token import TOKEN_VARIABLES
 from lib.handoff_marker import MARKER_LINE_LIMIT, MARKER_PREFIX, MARKER_SEARCH_LINES, RUNNER_LOG_PREFIX
-from lib.harness_env import CPU_CAP
+from lib.harness_env import CPU_CAP, NEVER_INDEX, shared_cache_sh
 from lib.oom import raise_sh
 from lib.ssh_mux import Multiplexer
 
@@ -183,7 +186,14 @@ SSH_OPTIONS = (
 )
 PROBE_TIMEOUT_SECONDS = 60.0
 CHECKOUT_TIMEOUT_SECONDS = 900.0
+MIRROR_LOCK_SECONDS = 300
 PID_FILE = ".orch-worker.pid"
+# #2297: a job's TMPDIR sits beside its folder, not in it, because with
+# --worktree the folder is the checkout and `git add -A` would take it in.
+# Each start gets `<job_dir>.tmp/<tag>`, so one start's exit never deletes
+# the next start's.
+JOB_TMP = ".tmp"
+TEMP_VARIABLES = ("TMPDIR", "TMP", "TEMP")
 # #94: every command orch runs for a job on a device (the preflight, the
 # checkout and the harness) runs under the bot's login shell.
 LOGIN_SHELL = "bash"
@@ -258,6 +268,7 @@ UNREACHABLE = "unreachable"
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+_REPO_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _TAG = re.compile(r"^[0-9a-f]{32}$")
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -685,9 +696,11 @@ def start_script(
     With report_env, the start first prints the WORKER_ENV_MARK line, or
     writes it to env_file (mode 600) when one is given. Each name in unset
     is dropped after the profile, as TOKEN_VARIABLES are; one the profile
-    cannot drop refuses the start. On Linux (#1222) the start pins itself to
-    cpu_cap CPUs before it execs, so the harness and its descendants inherit
-    the pin; where it cannot, one line on stderr says so.
+    cannot drop refuses the start. TMPDIR, TMP and TEMP name this start's
+    own mode 700 temp_dir, made before the harness runs, whatever env says.
+    On Linux (#1222) the start pins itself to cpu_cap CPUs before it execs,
+    so the harness and its descendants inherit the pin; where it cannot, one
+    line on stderr says so.
     """
     tag = target.require_tag()
     if not command:
@@ -698,11 +711,13 @@ def start_script(
         if not _ENV_NAME.fullmatch(name) or name == TAG_ENV:
             raise RemoteError(f"environment name {name!r} is not plain")
     for name in unset:
-        if not _ENV_NAME.fullmatch(name) or name in {*env, "ORCH_JOB_WORKDIR", TAG_ENV}:
+        if not _ENV_NAME.fullmatch(name) or name in {
+                *env, "ORCH_JOB_WORKDIR", TAG_ENV, *TEMP_VARIABLES}:
             raise RemoteError(f"cannot drop environment name {name!r}")
     dropped = (*TOKEN_VARIABLES, *unset)
     assignments = [f"{name}={shlex.quote(value)}" for name, value in sorted(env.items())]
     assignments += ['ORCH_JOB_WORKDIR="$d"', f"{TAG_ENV}={tag}"]
+    assignments += [f'{name}="$d{JOB_TMP}/{tag}"' for name in TEMP_VARIABLES]
     count = len(assignments)
     argv = " ".join(shlex.quote(part) for part in command)
     # #94: the harness runs under the bot's login shell, so its own PATH (gh,
@@ -724,6 +739,8 @@ def start_script(
         + f'{_UNTRACE}cd -- "$1" || exit {START_REFUSED}; shift; '
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
+        + shared_cache_sh()
+        + f'mkdir -m 700 -p -- "${{TMPDIR%/*}}" "$TMPDIR" || exit {START_REFUSED}; '
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")
         + 'command -v "$1" >/dev/null 2>&1 '
@@ -742,12 +759,14 @@ def start_script(
     directory = shlex.quote(target.job_dir)
     pid_file = shlex.quote(PID_FILE)
     record_file = shlex.quote(start_record(tag))
+    never_index = shlex.quote(posixpath.join(target.workdir_root, NEVER_INDEX))
     darwin = (
         f"{_DARWIN_BOOT} || exit {START_REFUSED}; "
         "set -- $(ps -o pgid= -p $$ 2>/dev/null); "
         f'[ "$1" = "$$" ] || exit {START_REFUSED}; '
         f'p=$$; {_LSTART}; s="$*"; [ -n "$s" ] || exit {START_REFUSED}; '
         f'mkdir -p -- "$d" && cd -- "$d" || exit {START_REFUSED}; '
+        f"[ -e {never_index} ] || (: > {never_index}) 2>/dev/null; "
         f"k=$(sh -c {shlex.quote(_DARWIN_KEEPER)} orch-keeper $$ "
         f"{shlex.quote(f'.orch-worker-{tag}.keeper.pid')} "
         "< /dev/null 2> /dev/null &); "
@@ -777,6 +796,16 @@ def start_script(
         f'exec "$@" {login}'
     )
     return f"exec env {TAG_ENV}={tag} sh -c {shlex.quote(inner)}"
+
+
+def temp_dir(target: RemoteTarget) -> str:
+    """The start's TMPDIR on the device."""
+    return f"{target.job_dir}{JOB_TMP}/{target.require_tag()}"
+
+
+def drop_temp_script(target: RemoteTarget) -> str:
+    """Delete the start's temp_dir, then the job's `.tmp` once no other start's is in it."""
+    return f"p={shlex.quote(temp_dir(target))}; {_DROP_TEMP}"
 
 
 def check_script(target: RemoteTarget) -> str:
@@ -1019,6 +1048,11 @@ _DEADLINE = (
     'while live; do sh -c "$5"; sleep 1; done'
 )
 
+# #2297: $p a start's temp_dir.
+_DROP_TEMP = (
+    'chmod -R u+rwx -- "$p" 2>/dev/null; rm -rf -- "$p"; rmdir -- "${p%/*}" 2>/dev/null || :; '
+)
+
 # #1210: the wrapper's last step. $1 the run's directory, $2 the start's
 # status, $3 and $4 the kill and check scripts, $5 the launch call's pid.
 # The launch call carries the tag, so the kill would end it: it waits for
@@ -1030,7 +1064,8 @@ _FINISH = (
     'while :; do sh -c "$K" > /dev/null 2>&1; sh -c "$C" > /dev/null 2>&1; '
     f'[ $? -ne 0 ] && [ "$k" -lt {WRAPPER_KILL_ROUNDS} ] || break; '
     "k=$((k + 1)); sleep 1; done; "
-    f"awk {shlex.quote(HANDOFF_AWK)} "
+    'p=${T%/*}; p=${p%.run}' + JOB_TMP + '/${T##*/}; ' + _DROP_TEMP
+    + f"awk {shlex.quote(HANDOFF_AWK)} "
     '"$T/log" > "$T/handoff.tmp" 2>/dev/null; mv -f -- "$T/handoff.tmp" "$T/handoff"; '
     'printf "%s\\n" "$r" > "$T/exit.tmp" && mv -f -- "$T/exit.tmp" "$T/exit"'
 )
@@ -1303,10 +1338,35 @@ _FLOCK_ON_START_OR_LOGIN_PATH = (
 # it at the head (on the job's branch when that branch's tip is exactly the
 # head, else detached; with no head, the base branch or origin's default),
 # keeps orch's own files out of `git status`, and writes the brief (stdin)
-# beside the checkout. Prints `orch-checkout: ok <sha> <new|reused>` on
-# success, `orch-checkout: <reason>` on stderr and exit 3 on failure.
+# beside the checkout. Prints `orch-checkout: ok <sha> <new|reused> [mirror|clone]`
+# on success, `orch-checkout: <reason>` on stderr and exit 3 on failure.
+#
+# #2323: $7 names the repo's bare mirror (or is empty), $8 the seconds to wait
+# for its lock. A job dir with no `.git` first brings the mirror up to date
+# (`fetch --prune`, under `flock` on `<mirror>.lock`, made whole in
+# `<mirror>.new` and moved in) and borrows its objects through
+# `.git/objects/info/alternates`, as `clone --reference-if-able` does, so the
+# job's fetch copies only what the mirror lacks. The mirror keeps
+# lib/worktrees.py's `origin` layout, so either may find the other's clone,
+# and never collects garbage, so no borrower loses an object. No flock, a lock
+# timeout, a mirror that cannot be made or fetched, or a borrowed object that
+# is missing, unreadable or fails its hash (`rev-list --verify-objects` over
+# every ref, before any file is written) falls back to the plain clone. Only a
+# `.git` this run made is removed first, with the head's files a failed
+# borrowed checkout wrote, and only when none of them existed before it.
+# A `.git` a rerun finds is never removed: it is reused or fetched into, and
+# when its borrowed objects no longer verify it refetches them from origin:
+# the branches, then by sha the job's head and every commit its refs, HEAD,
+# ORIG_HEAD and reflogs name, since a pull head or a commit a reflog still
+# rolls back to may be on no branch. They land in a scratch bare repo,
+# `.git/orch-refetch`, because git can neither fetch past a HEAD it cannot
+# read nor index a pack that repeats an object its alternate holds corrupt.
+# Their packs move into `.git`, the alternates file moves aside to
+# `.git/orch-alternates`, and the objects of every ref, reflog and the index
+# are verified, as `fsck` reads them. Any failure puts the alternates back, so
+# a later run, seeing either file, repairs again.
 _CHECKOUT = (
-    'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; '
+    'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; '
     f"fail() {{ printf '{_CHECKOUT_MARK} %s\\n' \"$*\" >&2; exit 3; }}; "
     "export GIT_TERMINAL_PROMPT=0; "
     'lk=$(command -v flock 2>/dev/null); '
@@ -1321,34 +1381,71 @@ _CHECKOUT = (
     )
     + '; do grep -qxF -- "$p" .git/info/exclude 2>/dev/null '
     '|| printf \'%s\\n\' "$p" >> .git/info/exclude || return 1; done; }; '
+    'whole() { e=$(LC_ALL=C git rev-list --objects --verify-objects "$@" 2>&1 >/dev/null) '
+    '&& case $e in *error:*) return 1;; esac; }; '
+    'held() { whole --all --reflog --indexed-objects; }; '
+    'kept() { { git for-each-ref --format="%(objectname)"; git rev-parse -q --verify HEAD; '
+    'git rev-parse -q --verify ORIG_HEAD; find .git/logs -type f -exec cat -- {} + 2>/dev/null '
+    '| cut -d" " -f1,2 | tr " " "\\n"; } | grep -xE "[0-9a-f]{40}([0-9a-f]{24})?" | grep -vx "0*" | sort -u; }; '
+    'repair() { a=.git/objects/info/alternates; s=.git/orch-alternates; r=.git/orch-refetch; '
+    '[ ! -e "$s" ] || mv -f -- "$s" "$a" || return 1; [ -e "$a" ] || return 0; '
+    'rm -rf -- "$r" && git init -q --bare "$r" >/dev/null '
+    "&& git --git-dir=\"$r\" -c fetch.unpackLimit=1 fetch -q \"$u\" '+refs/heads/*:refs/heads/*' "
+    '&& for x in "$@" $(kept); do git --git-dir="$r" cat-file -e "$x" 2>/dev/null '
+    '|| git --git-dir="$r" -c fetch.unpackLimit=1 fetch -q "$u" "+$x:refs/orch/$x" 2>/dev/null || :; done '
+    '&& mv -f -- "$r"/objects/pack/* .git/objects/pack/ && mv -f -- "$a" "$s" '
+    '&& git fetch -q --prune origin && held && rm -f -- "$s" && rm -rf -- "$r" && return 0; '
+    'rm -rf -- "$r"; [ ! -e "$s" ] || mv -f -- "$s" "$a"; return 1; }; '
     "if [ -d .git ] && t=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null); then "
+    'if [ -e .git/orch-alternates ] || { [ -e .git/objects/info/alternates ] && ! held; }; then '
+    'repair "$t" ${h:+"$h"} || fail "cannot read $t without the mirror"; fi; '
     'exclude || fail "cannot write .git/info/exclude"; '
     f"printf '{_CHECKOUT_MARK} ok %s reused\\n' \"$t\"; exit 0; fi; "
-    'git init -q . >/dev/null || fail "git init failed"; '
+    'keep() { git --git-dir="$1" config gc.auto 0 && git --git-dir="$1" config gc.pruneExpire never '
+    '&& git --git-dir="$1" fetch -q --prune origin; }; '
+    'refresh() { if [ -e "$c" ] || [ -L "$c" ]; then '
+    '[ "$(git --git-dir="$c" rev-parse --is-bare-repository 2>/dev/null)" = true ] '
+    '&& git --git-dir="$c" remote set-url origin "$u" && keep "$c"; '
+    'else rm -rf -- "$c.new" && git init -q --bare "$c.new" >/dev/null '
+    '&& git --git-dir="$c.new" remote add origin "$u" && keep "$c.new" && mv -- "$c.new" "$c"; fi; }; '
+    'mirror() { [ -n "$lk" ] && mkdir -p -- "${c%/*}" '
+    '&& { "$lk" -w "$w" 8 && refresh; } 8>>"$c.lock"; }; '
+    'place() { fresh=; why="git init failed"; git init -q . >/dev/null || return 1; '
+    'if [ -n "$1" ]; then why="cannot borrow $1"; '
+    "printf '%s/objects\\n' \"$1\" > .git/objects/info/alternates || return 1; fi; "
     "git remote remove origin >/dev/null 2>&1; "
-    'git remote add origin "$u" || fail "git remote add failed"; '
-    'git fetch -q --prune origin || fail "git fetch failed"; '
-    'if [ -n "$h" ]; then '
+    'why="git remote add failed"; git remote add origin "$u" || return 1; '
+    'if [ -z "$1" ]; then why="cannot drop the borrowed objects"; repair ${h:+"$h"} || return 1; fi; '
+    'why="git fetch failed"; git fetch -q --prune origin || return 1; '
+    'if [ -n "$h" ]; then why="cannot fetch $h"; '
     'if ! git cat-file -e "$h^{commit}" 2>/dev/null; then '
-    'git fetch -q origin "$h" || fail "cannot fetch $h"; '
-    'git cat-file -e "$h^{commit}" 2>/dev/null || fail "cannot fetch $h"; '
+    'git fetch -q origin "$h" || return 1; '
+    'git cat-file -e "$h^{commit}" 2>/dev/null || return 1; '
     "fi; "
-    't=$(git rev-parse "$h^{commit}") || fail "cannot resolve $h"; '
+    'why="cannot resolve $h"; t=$(git rev-parse "$h^{commit}") || return 1; '
     'elif [ -n "$m" ] && t=$(git rev-parse -q --verify "refs/remotes/origin/$m^{commit}"); then :; '
-    "else "
-    'git remote set-head origin --auto >/dev/null 2>&1 || fail "cannot find the default branch"; '
-    "t=$(git rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}') "
-    '|| fail "cannot find the default branch"; '
+    'else why="cannot find the default branch"; '
+    'git remote set-head origin --auto >/dev/null 2>&1 || return 1; '
+    "t=$(git rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}') || return 1; "
     "fi; "
+    'if [ -n "$1" ]; then why="cannot read $t from $1"; whole --all "$t" || return 1; '
+    'git ls-tree -r -z --name-only "$t" > .git/orch-paths || return 1; '
+    "xargs -0 sh -c 'for p do [ -e \"$p\" ] || [ -L \"$p\" ] && exit 1; done; exit 0' sh "
+    '< .git/orch-paths && fresh=1; fi; '
+    'why="git checkout failed"; '
     'if [ -n "$n" ] && [ -n "$h" ] '
     '&& [ "$(git rev-parse -q --verify "refs/remotes/origin/$n^{commit}")" = "$t" ]; then '
-    'git checkout -q -B "$n" "$t" && git branch -q --set-upstream-to="origin/$n" "$n" '
-    '|| fail "git checkout failed"; '
+    'git checkout -q -B "$n" "$t" && git branch -q --set-upstream-to="origin/$n" "$n" || return 1; '
     "else "
-    'git checkout -q --detach "$t" || fail "git checkout failed"; '
-    "fi; "
+    'git checkout -q --detach "$t" || return 1; '
+    "fi; }; "
+    'via=clone; '
+    'if [ -n "$c" ] && [ ! -e .git ] && [ ! -L .git ] && mirror; then '
+    'if place "$c"; then via=mirror; rm -f .git/orch-paths; else '
+    '[ -z "$fresh" ] || xargs -0 rm -f -- < .git/orch-paths; rm -rf -- "$d/.git"; fi; fi; '
+    '[ "$via" = mirror ] || place "" || fail "$why"; '
     'exclude || fail "cannot write .git/info/exclude"; '
-    f"printf '{_CHECKOUT_MARK} ok %s new\\n' \"$t\""
+    f"printf '{_CHECKOUT_MARK} ok %s new %s\\n' \"$t\" \"$via\""
 )
 
 
@@ -1387,6 +1484,14 @@ def plain_branch(name: str | None, what: str = "branch") -> str:
     return name
 
 
+def mirror_dir(target: RemoteTarget, repo: str | None) -> str:
+    """`<workdir_root>/clones/<owner>/<name>.git`, or "" when repo is not a plain owner/name."""
+    parts = (repo or "").split("/")
+    if len(parts) != 2 or not all(_REPO_PART.fullmatch(part) and ".." not in part for part in parts):
+        return ""
+    return f"{target.workdir_root.rstrip('/')}/clones/{parts[0]}/{parts[1]}.git"
+
+
 def checkout_script(
     target: RemoteTarget,
     *,
@@ -1395,6 +1500,8 @@ def checkout_script(
     base_branch: str | None,
     branch: str | None,
     brief: bool,
+    repo: str | None = None,
+    mirror_wait: int = MIRROR_LOCK_SECONDS,
 ) -> str:
     """The remote script that makes (or reuses) the job's checkout at head."""
     if head is not None and not _SHA.fullmatch(head):
@@ -1408,6 +1515,8 @@ def checkout_script(
         plain_branch(base_branch, "base branch"),
         plain_branch(branch, "branch"),
         brief_path(target) if brief else "",
+        mirror_dir(target, repo),
+        str(max(int(mirror_wait), 1)),
     )
     return _login(_CHECKOUT, "orch-checkout", args)
 
@@ -1462,11 +1571,12 @@ def checkout(
     base_branch: str | None,
     branch: str | None,
     brief: bytes | None,
+    repo: str | None = None,
 ) -> tuple[str, bool]:
     """Make the job's checkout on the device. Returns (HEAD sha, reused)."""
     script = checkout_script(
         target, url=url, head=head, base_branch=base_branch, branch=branch,
-        brief=brief is not None,
+        brief=brief is not None, repo=repo,
     )
     result = transport.call(
         ssh_argv(target, script), timeout=CHECKOUT_TIMEOUT_SECONDS, input=brief
@@ -1474,7 +1584,7 @@ def checkout(
     done = _marked(result.stdout, _CHECKOUT_MARK) if result.code == 0 else None
     if done is not None:
         parts = done.split()
-        if len(parts) == 3 and parts[0] == "ok" and _SHA.fullmatch(parts[1]):
+        if len(parts) in (3, 4) and parts[0] == "ok" and _SHA.fullmatch(parts[1]):
             return parts[1], parts[2] == "reused"
     if result.code == SSH_UNREACHABLE:
         raise CheckoutError(f"{target.device} is unreachable over ssh ({target.alias})")

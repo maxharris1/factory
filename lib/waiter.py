@@ -8,7 +8,7 @@ runs as the owning bot's own user and login, starts the job itself:
 * it claims through the whole device pool (issue #85), so the least-loaded
   device takes the job: the box, or a remote device such as the PC or the
   Mac. A remote job runs over the bot's own SSH alias through `orch job
-  run` (lib/placed_run.py, lib/remote.py), without `--worktree`;
+  run` (lib/placed_run.py, lib/remote.py), with `--worktree` as on the box;
 * before anything starts it checks every pinned skill file on the placed
   device against skills/skills.lock (lib/skill_preflight.py), and a missing
   or changed file fails the job. A remote factory checkout that is not on
@@ -31,7 +31,7 @@ runs as the owning bot's own user and login, starts the job itself:
   trusted `factory_ref` in orch.yml (never a PR head) with `gh api` and every
   GitHub token variable unset;
 * it writes the brief to `<state>/jobs/<job-id>/brief.md` (mode 600) and
-  runs `orch job run <bot> <job-id> --db ... --machines ... [--worktree] --
+  runs `orch job run <bot> <job-id> --db ... --machines ... --worktree --
   <command>` with the brief on stdin and its path in ORCH_JOB_BRIEF, in a new
   session (so a waiter restart never kills a job), output to run.log there;
 * it goes straight back to waiting, and reaps each `orch job run` it started;
@@ -389,7 +389,6 @@ def job_run_argv(
     db: Path,
     machines: Path,
     command: Sequence[str],
-    worktree: bool = True,
     status_file: Path | None = None,
 ) -> list[str]:
     """`orch job run` for one job: fixed flags, the job id, then the bot's command."""
@@ -397,9 +396,10 @@ def job_run_argv(
         raise WaiterError(f"{bot!r} is not a harness bot")
     if not _JOB_ID.fullmatch(job_id):
         raise WaiterError(f"job id {job_id!r} is not a plain token")
-    argv = [*orch, "job", "run", bot, job_id, "--db", str(db), "--machines", str(machines)]
-    if worktree:
-        argv.append("--worktree")
+    argv = [
+        *orch, "job", "run", bot, job_id,
+        "--db", str(db), "--machines", str(machines), "--worktree",
+    ]
     if status_file is not None:
         argv += ["--status-file", str(status_file)]
     return [*argv, "--", *command]
@@ -1047,7 +1047,6 @@ class Waiter:
                 db=self.db,
                 machines=self.machines,
                 command=self.harness.command,
-                worktree=not remote,  # worktrees are box-only
                 status_file=job_dir / STATUS_FILE if marker_finish else None,
             )
             brief = self._brief(

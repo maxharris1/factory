@@ -65,6 +65,7 @@ from lib.machines_yml import BOT_USERS, Device, MachinesConfig, load_machines_ym
 from lib.remote import (
     GONE,
     LOGIN_SHELL,
+    PROBE_TIMEOUT_SECONDS,
     RUNNING,
     RemoteError,
     RemoteTarget,
@@ -72,6 +73,7 @@ from lib.remote import (
     SshTransport,
     Transport,
     check_worker,
+    drop_temp_script,
     new_tag,
     ssh_argv,
     start_script,
@@ -582,14 +584,14 @@ def launch_argv(launch: Launch) -> list[str]:
         cd=launch.cd,
         unset=account_tokens(launch.harness, launch.account_home),
     )
-    return ssh_argv(launch.remote, from_brief(launch.brief, start))
+    return ssh_argv(launch.remote, from_brief(launch.brief, start, drop_temp_script(launch.remote)))
 
 
-def from_brief(brief: str, start: str) -> str:
-    """Under POSIX sh, write stdin to brief (mode 600), then exec start with brief as its stdin."""
+def from_brief(brief: str, start: str, after: str) -> str:
+    """Under POSIX sh, write stdin to brief (mode 600), run start on it as stdin, then after."""
     script = (
         'b=$1; { mkdir -p -- "${b%/*}" && (umask 077 && cat > "$b"); } '
-        f'|| exit {START_REFUSED}; {start} < "$b"'
+        f'|| exit {START_REFUSED}; ({start}) < "$b"; r=$?; {after}exit $r'
     )
     return f"exec sh -c {shlex.quote(script)} orch-brief {shlex.quote(brief)}"
 
@@ -767,12 +769,15 @@ def start_launch(
         if brief is not None:
             brief.unlink(missing_ok=True)
     if code is None and launch.remote is not None:
-        status = stop_remote(launch.remote, transport or SshTransport())
+        transport = transport or SshTransport()
+        status = stop_remote(launch.remote, transport)
         if status != GONE:
             raise RemoteError(
                 f"timed out after {timeout:g}s; the harness on {launch.device} "
                 f"was not confirmed stopped ({status})"
             )
+        transport.run(ssh_argv(launch.remote, drop_temp_script(launch.remote)),
+                      timeout=PROBE_TIMEOUT_SECONDS)
     return code
 
 

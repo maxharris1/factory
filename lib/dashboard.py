@@ -44,7 +44,8 @@ Health tab, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; they flag nothing.
+with null numbers; they flag nothing. `health.components[].heal` is the
+self-heal decision for each component (#2331, heal.published).
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
@@ -191,6 +192,7 @@ job whose ticket is not tracked has no record.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -247,7 +249,7 @@ from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
 from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
 from lib.handoff import STATES as WORKFLOW_STATES
-from lib.heal import POLLER_SERVICE
+from lib import heal
 from lib.job_state import (
     DEAD,
     JOB_STATES,
@@ -398,9 +400,11 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # JSON string escapes that can hide a URL or a quoted key: \/ \" \' and
 # \u00XX (ASCII only, so no lone surrogate can reach the UTF-8 writer).
 _JSON_ESCAPE = re.compile(r"\\(?:u00([0-7][0-9A-Fa-f])|([/\"']))")
+_DECODE_TRIGGERS = ("%", "\\")
 DECODE_ROUNDS = 8
 REDACT_PASSES = 4
 ENCODED_MARK = "[redacted-encoded]"
+REDACT_CACHE_SIZE = 1 << 16
 # PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
 _KEY_MARKER = r"-----\s*{0} [A-Z0-9 ]{{1,60}}-----"
 _KEY_BEGIN = re.compile(_KEY_MARKER.format("BEGIN"))
@@ -625,6 +629,12 @@ def _drop(text: str, origin: list[int], hidden: set[int]) -> str:
 
 
 def _redact_pass(text: str) -> str:
+    if not any(char in text for char in _DECODE_TRIGGERS):
+        return _apply_rules(text)[0]
+    return _decoded_pass(text)
+
+
+def _decoded_pass(text: str) -> str:
     decoded, spans, settled = _decode_map(text)
     if not settled:
         # Still changing after DECODE_ROUNDS rounds: too deep to inspect.
@@ -634,6 +644,7 @@ def _redact_pass(text: str) -> str:
     return _drop(redacted, origin, hidden) if hidden else redacted
 
 
+@functools.lru_cache(maxsize=REDACT_CACHE_SIZE)
 def redact(text: str) -> str:
     """Remove anything shaped like a credential, key, URL or email address.
 
@@ -764,13 +775,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
+_SCRUB_KEEPS = frozenset({int, bool, type(None)})
+
+
 def _scrub(value: object) -> object:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {key: _scrub(item) for key, item in value.items()}
+        return {
+            key: item if type(item) in _SCRUB_KEEPS else _scrub(item)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_scrub(item) for item in value]
+        return [item if type(item) in _SCRUB_KEEPS else _scrub(item) for item in value]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
@@ -1066,7 +1083,8 @@ def collect_snapshot(
             },
         },
         "driver_inbox": db["driver_inbox"],
-        "health": {**_without_checkout_paths(component_health.report_json(report, now)),
+        "health": {**_with_heal(_without_checkout_paths(component_health.report_json(report, now)),
+                                db_path, now),
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
         "feeder": db["feeder"],
@@ -1093,6 +1111,17 @@ def waiter_argv() -> dict[str, tuple[str, ...] | None]:
         except WaiterError:
             found[bot] = None
     return found
+
+
+def _with_heal(health: dict, db_path: Path, now: float) -> dict:
+    try:
+        rows, error = heal.read_decisions(db_path), None
+    except (sqlite3.Error, OSError) as exc:
+        rows, error = {}, type(exc).__name__
+    for component in health["components"]:
+        key = (component["component"], component["device"], component["bot"])
+        component["heal"] = heal.published(component, rows.get(key), error, now)
+    return health
 
 
 def _without_checkout_paths(health: dict) -> dict:
@@ -2954,7 +2983,7 @@ def _every_service_uses(pending: object, version: int, live: live_settings.Live 
     if live is None or not live.is_applied(version) or not isinstance(pending, list):
         return False
     return all(
-        name == POLLER_SERVICE
+        name == heal.POLLER_SERVICE
         or (name in _WAITER_HARNESS and live.seen.get(_WAITER_HARNESS[name], 0) >= version)
         for name in pending
     )

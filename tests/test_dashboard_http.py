@@ -6,11 +6,15 @@ tests/test_deploy.py) and checks that only the snapshot files (status.json, the 
 are served, never anything outside the directory, never a listing.
 """
 
+import contextlib
 import http.client
 import importlib.util
 import os
 import socket
+import sqlite3
+import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
@@ -3478,3 +3482,222 @@ def test_load_config_refuses_invalid_session_days(site: Path, bad_days: str) -> 
     env = _env(site, **ACTIONS_ENV, USER="factory-dash", DASHBOARD_SESSION_DAYS=bad_days)
     with pytest.raises(server_module.ConfigError, match="DASHBOARD_SESSION_DAYS"):
         server_module.load_config(env, process_user="factory-dash")
+
+
+def _direct_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from tests.test_dashboard_direct import state
+
+    where = state(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))
+    site = tmp_path / "site"
+    site.mkdir()
+    return where, site
+
+
+def _direct_env(site: Path, db: Path, **extra: str) -> dict[str, str]:
+    return _env(site, DASHBOARD_DB_PATH=str(db), DASHBOARD_FACTORY_DIR=str(ROOT), **extra)
+
+
+@contextlib.contextmanager
+def _serving(site: Path, env: dict[str, str]):
+    host, port, root, direct, actions = server_module.load_config(env, process_user="factory-dash")
+    server = server_module.make_server("127.0.0.1", 0, root, actions, direct)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _direct_fetch(port: int, path: str, method: str = "GET") -> tuple[int, str, bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        connection.request(method, path)
+        response = connection.getresponse()
+        return response.status, response.getheader("Content-Type", ""), response.read()
+    finally:
+        connection.close()
+
+
+def _queued(port: int) -> int:
+    code, _, body = _direct_fetch(port, "/status.json")
+    assert code == 200, body
+    return json.loads(body)["queue"]["totals"]["queued"]
+
+
+def test_direct_mode_serves_every_snapshot_route_from_the_db_with_an_empty_dashboard_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    with _serving(site, _direct_env(site, where.db)) as port:
+        for path, name in [*server_module.ROUTES.items(), *server_module.STATIC_ROUTES.items()]:
+            code, content_type, body = _direct_fetch(port, path)
+            assert code == 200, (path, body[:200])
+            assert content_type == {
+                **server_module.CONTENT_TYPES, **server_module.STATIC_CONTENT_TYPES}[name]
+            assert body, path
+        status = json.loads(_direct_fetch(port, "/status.json")[2])
+        assert status["queue"]["totals"]["queued"] == 2
+        assert {row["record"] for row in status["tickets"]} >= {
+            "maxharris1/cleffy#12", "maxharris1/cleffy#13"}
+        assert json.loads(_direct_fetch(port, "/tickets.json")[2])
+        assert json.loads(_direct_fetch(port, "/evals.json")[2])
+        assert _direct_fetch(port, "/status.json", "HEAD")[0] == 200
+        assert _direct_fetch(port, "/weekly-2026-01.json")[0] == 404
+    assert list(site.iterdir()) == []
+
+
+def test_direct_mode_sees_a_new_commit_after_the_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_dashboard import add_job
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    with _serving(site, _direct_env(site, where.db, DASHBOARD_DB_TTL_SECONDS="1")) as port:
+        built = time.monotonic()
+        assert _queued(port) == 2
+        with contextlib.closing(sqlite3.connect(where.db)) as writer:
+            add_job(writer, "q-after-the-first-build", state="queued")
+            writer.commit()
+        if time.monotonic() - built < 0.9:
+            assert _queued(port) == 2
+        time.sleep(1.1)
+        deadline = time.monotonic() + 10
+        while _queued(port) != 3:
+            assert time.monotonic() < deadline, "the refresh never landed"
+            time.sleep(0.05)
+
+
+def test_direct_mode_answers_503_before_any_good_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database")
+    with _serving(site, _direct_env(site, broken, DASHBOARD_DB_TTL_SECONDS="1")) as port:
+        for path in ("/status.json", "/tickets.json", "/evals.json", "/", "/ticket.html", "/app.js"):
+            code, content_type, body = _direct_fetch(port, path)
+            assert (code, content_type) == (503, "application/json"), path
+            assert json.loads(body) == {"error": "snapshot-unavailable"}
+        assert _direct_fetch(port, "/status.json", "HEAD")[::2] == (503, b"")
+        assert _direct_fetch(port, "/nope.html")[0] == 404
+
+
+def test_direct_mode_leaves_every_state_file_byte_identical_across_many_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_dashboard_direct import _files
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    before = _files(tmp_path)
+    with _serving(site, _direct_env(site, where.db, DASHBOARD_DB_TTL_SECONDS="1")) as port:
+        for _ in range(3):
+            for path in [*server_module.ROUTES, *server_module.STATIC_ROUTES] * 3:
+                assert _direct_fetch(port, path)[0] == 200, path
+            time.sleep(1.1)
+    assert _files(tmp_path) == before
+
+
+def test_direct_mode_actions_allowlist_reads_the_db_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    *_, direct, _ = server_module.load_config(_direct_env(site, where.db), process_user="x")
+    source = server_module.DirectSource(direct)
+    row = server_module.snapshot_row(source, server_module.Target("maxharris1/cleffy", 12, "pull"))
+    assert row["record"] == "maxharris1/cleffy#12"
+    assert server_module.read_status(source)["queue"]["totals"]["queued"] == 2
+    with pytest.raises(server_module.ApiError) as refused:
+        server_module.snapshot_row(source, server_module.Target("maxharris1/cleffy", 99, "pull"))
+    assert refused.value.status == 404
+
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database")
+    *_, unbuilt, _ = server_module.load_config(_direct_env(site, broken), process_user="x")
+    with pytest.raises(server_module.ApiError) as unavailable:
+        server_module.read_status(server_module.DirectSource(unbuilt))
+    assert (unavailable.value.status, unavailable.value.body) == (
+        503, {"error": "snapshot-unavailable"})
+
+
+def _check(env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", str(SERVER_PATH), "--check"],
+        env={**env, "PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=120,
+    )
+
+
+def test_direct_check_does_one_build_under_isolated_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    ok = _check(_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root)))
+    assert ok.returncode == 0, ok.stderr
+    assert f"and the snapshot built from {where.db} (TTL 3s)" in ok.stdout
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database")
+    failed = _check(_direct_env(site, broken))
+    assert failed.returncode == 1
+    assert failed.stdout == ""
+    assert failed.stderr.startswith("factory-dashboard-http: dashboard snapshot unavailable: ")
+    assert failed.stderr.count("\n") == 1
+
+
+def test_without_a_db_path_the_server_imports_only_the_standard_library(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    probe = (
+        "import importlib.util, sys, sysconfig\n"
+        "before = set(sys.modules)\n"
+        "spec = importlib.util.spec_from_file_location('server', sys.argv[1])\n"
+        "server = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(server)\n"
+        "assert server.main(['--check']) == 0\n"
+        "roots = tuple({sysconfig.get_path('stdlib'), sysconfig.get_path('platstdlib')})\n"
+        "print(sorted(name for name, module in list(sys.modules.items())\n"
+        "             if name not in before and name != 'server'\n"
+        "             and getattr(module, '__file__', None)\n"
+        "             and not module.__file__.startswith(roots)))\n"
+    )
+    env = _env(site, DASHBOARD_FACTORY_DIR=str(ROOT), DASHBOARD_DB_TTL_SECONDS="5")
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(SERVER_PATH)],
+        env={**env, "PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"ok: would serve {site} on 100.101.102.103:8787", "[]"]
+
+
+@pytest.mark.parametrize("extra,needle", [
+    ({"DASHBOARD_DB_PATH": "orch.db"}, "DASHBOARD_DB_PATH must be an absolute path"),
+    ({"DASHBOARD_DB_PATH": "/nonexistent/orch.db"}, "DASHBOARD_DB_PATH is not a file"),
+    ({"DASHBOARD_FACTORY_DIR": ""}, "needs DASHBOARD_FACTORY_DIR"),
+    ({"DASHBOARD_FACTORY_DIR": "factory"}, "DASHBOARD_FACTORY_DIR must be an absolute path"),
+    ({"DASHBOARD_FACTORY_DIR": "/nonexistent"}, "lib/dashboard_direct.py"),
+    *(({"DASHBOARD_DB_TTL_SECONDS": bad}, "DASHBOARD_DB_TTL_SECONDS must be an integer from 1 to 60")
+      for bad in ("0", "61", "-1", "1.5", "three", "007")),
+])
+def test_direct_mode_refuses_bad_settings(tmp_path: Path, extra: dict, needle: str) -> None:
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"")
+    site = tmp_path / "site"
+    site.mkdir()
+    with pytest.raises(server_module.ConfigError, match=re.escape(needle)):
+        server_module.load_config({**_direct_env(site, db), **extra}, process_user="x")
+
+
+@pytest.mark.parametrize("ttl,seconds", [(None, 3), ("1", 1), ("60", 60)])
+def test_direct_mode_ttl(tmp_path: Path, ttl: str | None, seconds: int) -> None:
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"")
+    extra = {} if ttl is None else {"DASHBOARD_DB_TTL_SECONDS": ttl}
+    *_, direct, _ = server_module.load_config(_direct_env(tmp_path, db, **extra), process_user="x")
+    assert direct == server_module.DirectConfig(db, ROOT, seconds)
+
+
+def test_without_a_db_path_direct_mode_is_off(site: Path) -> None:
+    env = _env(site, DASHBOARD_FACTORY_DIR="relative", DASHBOARD_DB_TTL_SECONDS="0")
+    assert server_module.load_config(env, process_user="x")[3] is None

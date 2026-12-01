@@ -572,7 +572,7 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
     config = server_module.ActionsConfig("synthetic", "human", frozenset(), require_auth_reads=True)
     handler.server = SimpleNamespace(
         actions=SimpleNamespace(config=config, current_with_renewal=lambda *_: (session, False)),
-        root_fd=server_module.open_root(site),
+        source=server_module.DirSource(server_module.open_root(site)),
     )
     handler.client_address = ("127.0.0.1", 0)
     handler._action_client = lambda: "127.0.0.1"
@@ -585,7 +585,7 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
             handler.path = path
             handler._serve(body=True)
     finally:
-        os.close(handler.server.root_fd)
+        os.close(handler.server.source.root_fd)
     if session is None:
         assert [(code, content_type) for code, content_type, _ in out] == [
             (401, "application/json")] * 3 + [(401, "text/html; charset=utf-8")]
