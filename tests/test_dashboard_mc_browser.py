@@ -15,6 +15,7 @@ import pytest
 
 from lib.dashboard import render_pages
 from lib.dashboard_pages import mc_shell
+from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
@@ -79,8 +80,11 @@ class _Site:
 
 
 @contextlib.contextmanager
-def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False):
-    site = _Site(tmp_path / "site", _with_inbox(_snapshot(tmp_path)))
+def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False, pack: bool = False):
+    snapshot = _snapshot(tmp_path)
+    if pack:
+        snapshot |= json.loads(PACK.read_text())
+    site = _Site(tmp_path / "site", _with_inbox(snapshot))
     chrome = _Chrome(tmp_path / "profile")
     try:
         chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=900,
@@ -150,12 +154,67 @@ SCROLL = r"""
 
 @pytest.mark.parametrize("width", [390, 1440])
 def test_no_horizontal_scroll_on_any_new_page(tmp_path: Path, width: int) -> None:
-    with _chrome(tmp_path, width=width) as (chrome, site):
+    with _chrome(tmp_path, width=width, pack=True) as (chrome, site):
         seen = {}
         for name in PAGES:
             _open(chrome, site, name)
             seen[name] = chrome.run(SCROLL)
     assert seen == {name: {"page": 0, "wider": []} for name in PAGES}
+
+
+GATES = r"""
+(() => {
+  const left = n => Math.round(n.getBoundingClientRect().left);
+  const panel = document.getElementById('bl-gates').getBoundingClientRect();
+  const head = document.querySelector('#backlog .gate-head');
+  return {
+    head: head.checkVisibility() ? [...head.children].map(left) : null,
+    rows: [...document.querySelectorAll('#backlog li.gate')].map(row => [...row.children].map(cell => {
+      const r = cell.getBoundingClientRect();
+      return [Math.round(r.left), Math.round(r.top), Math.round(r.bottom)];
+    })),
+    content: [Math.round(panel.left) + 16, Math.round(panel.right) - 16],
+  };
+})()
+"""
+
+
+def _near(seen: list[int], want: tuple[int, ...]) -> bool:
+    return len(seen) == len(want) and all(abs(a - b) <= 1 for a, b in zip(seen, want))
+
+
+def test_the_backlog_gates_lay_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _chrome(tmp_path, pack=True) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "backlog.html")
+        gates = chrome.run(GATES)
+    columns = (40, 399, 702, 1174)
+    assert gates["content"] == [40, 1400], gates
+    assert _near(gates["head"], columns), gates
+    assert len(gates["rows"]) == 14
+    assert all(_near([cell[0] for cell in row], columns) for row in gates["rows"]), gates
+
+
+def test_backlog_gates_stack_in_reading_order_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, pack=True) as (chrome, site):
+        _open(chrome, site, "backlog.html")
+        gates = chrome.run(GATES)
+    assert gates["head"] is None
+    assert len(gates["rows"]) == 14
+    for row in gates["rows"]:
+        assert len({cell[0] for cell in row}) == 1, row
+        assert all(above[2] <= below[1] for above, below in zip(row, row[1:])), row
+
+
+def test_backlog_loads_only_same_origin_resources(tmp_path: Path) -> None:
+    with _chrome(tmp_path, pack=True) as (chrome, site):
+        _open(chrome, site, "backlog.html")
+        seen = chrome.run(
+            "({origin: location.origin, urls: [...performance.getEntriesByType('resource').map(e => e.name),"
+            " ...[...document.querySelectorAll('link[href], script[src], img[src]')].map(n => n.href || n.src)]})"
+        )
+    assert seen["urls"], seen
+    assert all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
 
 
 TOPBAR = r"""

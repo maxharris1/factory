@@ -11,11 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import _blocked_by
+from lib.dashboard import _blocked_by, render_pages
+from lib.dashboard_page import PAGES
 from lib.dashboard_pages import backlog
 from lib.dashboard_pages.ticket_detail import resolve_ticket
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
+from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_pixelstrip import _node, needs_node
+from tests.test_dashboard_tickets2 import _css_selectors
 
 PACK = Path(__file__).parent / "fixtures" / "dashboard_backlog" / "status.json"
 C = "maxharris1/cleffy"
@@ -429,3 +432,29 @@ def test_a_tracked_blocker_links_its_ticket(pack: dict, blocker: str, address: s
     records = {row["repo"] + "#" + row["ticket_id"]: dict(row) for row in pack["tickets"]}
     snapshot = {**pack, "queued": []}
     assert resolve_ticket(snapshot, address, records)["address"] == address
+
+
+def test_every_backlog_css_selector_is_scoped_under_backlog() -> None:
+    selectors = _css_selectors(backlog.CSS)
+    assert selectors
+    assert all(re.match(r"#backlog\b", selector) for selector in selectors), selectors
+
+
+def test_backlog_css_loads_nothing() -> None:
+    assert not [token for token in ("url(", "@import", "http", "data:", "//") if token in backlog.CSS]
+
+
+def test_the_pack_renders_every_page(pack: dict, tmp_path: Path) -> None:
+    pages = render_pages({**_snapshot(tmp_path), **pack})
+    assert set(pages) >= set(PAGES)
+    assert pages["backlog.html"].count('<li class="gate"') == 14
+
+
+def test_the_pack_rows_carry_every_collected_key(pack: dict, tmp_path: Path) -> None:
+    seeded = _snapshot(tmp_path)
+    for table in ("tickets", "running"):
+        always = set.intersection(*(set(row) for row in seeded[table]))
+        sometimes = set.union(*(set(row) for row in seeded[table]))
+        for row in pack[table]:
+            assert always <= set(row) <= sometimes, (table, always - set(row), set(row) - sometimes)
+    assert set(pack["feeder"]) == {"eligible", "fed", "waiting_capacity", "waiting_blocked", "items"}
