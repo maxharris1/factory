@@ -1862,7 +1862,6 @@ BLOCKING_FINDING = re.compile(
 )
 BLOCK_MARKER = re.compile(r"(?P<bullet>[-+*])(?P<gap>[ \t]+|$)|(?P<number>[0-9]{1,9})[.)](?P<ordered_gap>[ \t]+|$)")
 THEMATIC_BREAK = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})")
-SETEXT_UNDERLINE = re.compile(r"(?:=+|-+)[ \t]*")
 ATX_HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
 FENCE_OPENING = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
 QUOTE_MARKERS = re.compile(r"^(?: {0,3}(?:> ?|(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=\S)))+")

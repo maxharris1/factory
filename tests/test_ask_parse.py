@@ -242,6 +242,9 @@ BUTTON_LABEL = ("Which button label should we use?\n- Need help?\n- Contact supp
     "Restatement\n-----------\nThe ticket asks: Which export format should the report use?\n\n"
     + EXPORT_HEADERS,
     "Restatement\n===\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
+    "Restatement\n -----------\nThe ticket asks: Which export format should the report use?\n\n"
+    + EXPORT_HEADERS,
+    "Restatement\n   ===\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
     "See https://example.com/docs?view=all for the background.\n\n" + EXPORT_HEADERS,
 ])
 def test_parse_questions_leaves_context_before_the_questions_heading_out(body: str) -> None:
