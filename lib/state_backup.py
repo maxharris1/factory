@@ -586,8 +586,7 @@ def prune_unlabelled(
 ) -> tuple[dict[Path, int], dict[Path, str]]:
     """Prune the hand-made copies in directories by the policy above, deleting
     nothing when dry_run; return the copies removed with the bytes freed, and
-    every other file kept with its reason, `error: ...` where it could not be
-    read or deleted."""
+    every other file kept with its reason."""
     from lib.job_cleanup import jobs_held_open
 
     rolling_stat = _stat(rolling)

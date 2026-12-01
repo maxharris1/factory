@@ -147,7 +147,6 @@ KEPT_RETENTION_DAYS = 14.0
 def expired_kept(
     root: Path, *, now: float, retention_days: float = KEPT_RETENTION_DAYS
 ) -> list[Path]:
-    """The committed jobs-kept/<id>/ archives older than retention_days."""
     kept_root = root / KEPT_ROOT
     if not kept_root.is_dir():
         return []
