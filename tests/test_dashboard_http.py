@@ -1599,6 +1599,19 @@ def test_a_written_question_handoff_leaves_its_restatement_out(ask_client: Clien
      [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
       {"text": "Questions about the rollout: which environment goes first?",
        "options": ["Staging", "Production"], "default": None, "tag": None}]),
+    *[(context + "\n\n## Questions\n- [product] Should the export include headers?",
+       [{"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"}])
+      for context in [
+          "Restatement:\nThe ticket asks: Which export format should the report use?",
+          "Restatement\n-----------\nThe ticket asks: Which export format should the report use?",
+          "See https://example.com/docs?view=all for the background.",
+      ]],
+    ("Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support\n\n"
+     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support"],
+       "default": "Contact support", "tag": None},
+      {"text": "Questions about the rollout: which environment goes first?",
+       "options": ["Staging", "Production"], "default": None, "tag": None}]),
 ])
 def test_every_accepted_question_handoff_comes_back_whole(
         ask_client: Client, fake_github, asked_body: str, questions: list) -> None:

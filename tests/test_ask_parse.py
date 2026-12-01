@@ -212,6 +212,42 @@ def test_parse_questions_leaves_a_question_in_the_written_restatement_out() -> N
     assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
 
 
+EXPORT_HEADERS = "## Questions\n- [product] Should the export include headers?"
+BUTTON_LABEL = ("Which button label should we use?\n- Need help?\n- Contact support\n"
+                "Default: Contact support\n")
+
+
+@pytest.mark.parametrize("body", [
+    "Restatement:\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
+    "Restatement\n-----------\nThe ticket asks: Which export format should the report use?\n\n"
+    + EXPORT_HEADERS,
+    "Restatement\n===\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
+    "See https://example.com/docs?view=all for the background.\n\n" + EXPORT_HEADERS,
+])
+def test_parse_questions_leaves_context_before_the_questions_heading_out(body: str) -> None:
+    assert server.parse_questions(HEADER + body) == [
+        asked("Should the export include headers?", tag="product")]
+
+
+def test_parse_questions_does_not_count_a_question_mark_inside_a_link() -> None:
+    body = "See https://example.com/docs?view=all for the background.\nWhich format should we use?\n"
+    assert server.parse_questions(HEADER + body) == [asked("Which format should we use?")]
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    (BUTTON_LABEL, []),
+    (BUTTON_LABEL + "\nQuestions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
+    ("## Questions\n" + BUTTON_LABEL + "- [product] Should it ship today?\n",
+     [asked("Should it ship today?", tag="product")]),
+])
+def test_parse_questions_keeps_question_marked_choices_under_their_question(
+        body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == [
+        asked("Which button label should we use?", ["Need help?", "Contact support"], "Contact support"),
+        *expected]
+
+
 @pytest.mark.parametrize("line", [
     "Questions", "questions:", "## Questions", "### Questions:", "**Questions**", "**Questions:**",
     "**Questions**:", "Questions: Which tier?", "**Questions:** Which tier?", "## Questions about X?",

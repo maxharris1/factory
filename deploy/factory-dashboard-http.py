@@ -1850,6 +1850,9 @@ STOP_OPENING = re.compile(
 SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
 OPTION_LINE = re.compile(r"- (.+?): (.*)")
 SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?")
+SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
+SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
+ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
 
 
@@ -1914,9 +1917,13 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     if not headings:
         return section_questions(lines)
     preamble = lines[:headings[0][0]]
-    cut = next((i for i, line in enumerate(preamble)
-                if line is not None and SECTION_HEADING.fullmatch(line.strip())), len(preamble))
-    asked = [q for q in section_questions(preamble[:cut]) if q.tag or "?" in q.text]
+    cut = min([i for i, line in enumerate(preamble)
+               if line is not None and SECTION_HEADING.fullmatch(line.strip())]
+              + [i - 1 for i, line in enumerate(preamble)
+                 if i and line is not None and SETEXT_UNDERLINE.fullmatch(line) and preamble[i - 1]
+                 and preamble[i - 1].strip()]
+              + [len(preamble)])
+    asked = [q for q in section_questions(preamble[:cut]) if q.tag or ASKS.search(q.text)]
     ends = [i for i, _ in headings[1:]] + [len(lines)]
     return asked + [question for (start, heading), end in zip(headings, ends)
                     for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
@@ -1929,17 +1936,31 @@ def inline_question(heading: re.Match) -> list[str]:
 
 
 def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
+    listed = [line is not None and bool(DEFAULT_LINE.match(line) or LIST_ITEM.match(line)) for line in lines]
+    owners: list[int] = []
+    owned: set[int] = set()
+    for i in range(1, len(lines)):
+        if not listed[i]:
+            continue
+        if listed[i - 1]:
+            if i - 1 in owned:
+                owned.add(i)
+        elif lines[i - 1] and lines[i - 1].strip() and ASKS.search(lines[i - 1]):
+            owners.append(i - 1)
+            owned.add(i)
     items = [(i, match) for i, line in enumerate(lines)
              if line is not None and not DEFAULT_LINE.match(line) and (match := LIST_ITEM.match(line))]
-    questions: list[AskedQuestion] = []
+    asked: list[tuple[int, AskedQuestion]] = []
     if items:
         top = min(len(match.group(1)) for _, match in items)
-        questions = [asked_question(match.group(2), top, lines[i + 1:])
-                     for i, match in items if len(match.group(1)) == top]
-    if not any(q.tag or "?" in q.text or q.options or q.default for q in questions):
+        asked = [(i, asked_question(match.group(2), top, lines[i + 1:])) for i, match in items
+                 if len(match.group(1)) == top and (i not in owned or TAGGED.fullmatch(match.group(2)))]
+    questions = [question for _, question in sorted(
+        asked + [(i, asked_question(lines[i].strip(), -1, lines[i + 1:])) for i in owners])]
+    if not any(q.tag or ASKS.search(q.text) or q.options or q.default for _, q in asked):
         prose = [i for i, line in enumerate(lines)
                  if line and line.strip() and not LIST_ITEM.match(line) and not DEFAULT_LINE.match(line)]
-        asking = [i for i in prose if "?" in lines[i]] or prose[:1]
+        asking = [i for i in prose if ASKS.search(lines[i])] or prose[:1]
         if asking:
             questions = [asked_question(lines[i].strip(), -1, lines[i + 1:]) for i in asking]
     return [q for q in questions if not is_none_marker(q.text)]
