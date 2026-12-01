@@ -985,7 +985,9 @@ def collect_snapshot(
         uptime=uptime,
     )
     probes = {
-        c.device: c for c in report.components if c.component == component_health.DEVICE_PROBE
+        c.device: c
+        for c in report.components
+        if c.component == component_health.DEVICE_PROBE and c.configured
     }
     overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
     devices, box_max = _machines(
@@ -2928,7 +2930,6 @@ def _machines(
         )
         enabled = item.get("enabled", True)
         probe = probes.get(item["name"])
-        placeholder = _has_placeholder(item)
         devices.append(
             {
                 "name": _clean(item["name"], 40),
@@ -2938,13 +2939,11 @@ def _machines(
                 "enabled": enabled is True,
                 "drain": item.get("drain") is True,
                 "local": item["name"] == host,
-                "placeholder": placeholder,
+                "placeholder": _has_placeholder(item),
                 "harnesses": sorted(
                     {str(name) for name in names if str(name) in HARNESSES}
                 ),
-                "probe": None
-                if probe is None or item["name"] == host or enabled is not True or placeholder
-                else _probe(probe, now),
+                "probe": None if probe is None else _probe(probe, now),
                 "local_overrides": sorted(_LIVE_FIELDS & overrides.get(item["name"], frozenset())),
             }
         )
