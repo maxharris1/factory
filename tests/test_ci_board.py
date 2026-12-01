@@ -186,6 +186,13 @@ class Board:
                 )
             ]
 
+    def history(self) -> list[dict[str, object]]:
+        with self.queue.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute("SELECT * FROM ci_job_history ORDER BY job_id")
+            ]
+
     def dashboard(self) -> dict:
         with self.queue.connect() as connection:
             return _ci_runs(connection, self.now[0], {}, {})
@@ -704,6 +711,148 @@ def test_a_rerun_at_the_same_head_replaces_the_row_and_its_lookups(tmp_path: Pat
         70.0,
     )
     assert (row["runner_name"], row["failing_tests"]) == ("GitHub Actions 2", None)
+
+
+def test_a_seen_job_keeps_a_history_row_with_its_queue_and_run_times(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.github.jobs["900"] = (hosted("1"),)
+
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "success", job="1")))
+
+    assert board.history() == [
+        {
+            "repo": "owner/repo",
+            "job_id": "1",
+            "ticket_id": "1",
+            "head": HEAD,
+            "run_id": "900",
+            "queued_at": 40.0,
+            "started_at": 50.0,
+            "completed_at": 60.0,
+            "conclusion": "success",
+            "seen_at": 1000.0,
+        }
+    ]
+
+
+def test_a_job_whose_run_was_never_read_has_no_queue_time(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    ids = [str(n) for n in range(1, 5)]
+    board.track(*ids)
+    for n in ids:
+        board.github.jobs[f"90{n}"] = (hosted(f"1{n}"),)
+
+    board.cycle(
+        *[
+            pr(n, HEAD, check("pytest", "completed", run=f"90{n}", job=f"1{n}", started=50 + int(n)))
+            for n in ids
+        ]
+    )
+
+    assert board.github.job_reads == ["904", "903", "902"]
+    assert {row["run_id"]: row["queued_at"] for row in board.history()} == {
+        "901": None,
+        "902": 40.0,
+        "903": 40.0,
+        "904": 40.0,
+    }
+
+
+def test_a_job_seen_before_history_existed_keeps_the_queue_time_already_read(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.github.jobs["900"] = (hosted("1"),)
+    board.cycle(pr("1", HEAD, check("pytest", "in_progress", job="1")))
+    with board.queue.connect() as connection:
+        connection.execute("DELETE FROM ci_job_history")
+    board.github.job_reads.clear()
+
+    board.now[0] += 60
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "success", job="1", completed=1050.0)))
+
+    assert board.github.job_reads == []
+    (row,) = board.history()
+    assert (row["queued_at"], row["completed_at"]) == (40.0, 1050.0)
+
+
+def test_a_rerun_never_takes_the_queue_time_of_the_attempt_it_replaced(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.github.jobs["900"] = (hosted("1"),)
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "failure", job="1")))
+
+    board.now[0] += 60
+    board.cycle(pr("1", HEAD, check("pytest", "queued", job="2")))
+
+    assert {row["job_id"]: row["queued_at"] for row in board.history()} == {"1": 40.0, "2": None}
+
+
+def test_a_rerun_at_the_same_head_adds_a_history_row_and_keeps_the_first_attempt(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "failure", job="1")))
+    first = board.history()
+
+    board.now[0] += 60
+    board.cycle(pr("1", HEAD, check("pytest", "queued", job="2")))
+    board.now[0] += 60
+    board.cycle(
+        pr("1", HEAD, check("pytest", "completed", "success", job="2", started=70.0, completed=80.0))
+    )
+
+    assert board.history()[0] == first[0]
+    assert [
+        (row["job_id"], row["head"], row["started_at"], row["completed_at"], row["conclusion"])
+        for row in board.history()
+    ] == [
+        ("1", HEAD, 50.0, 60.0, "failure"),
+        ("2", HEAD, 70.0, 80.0, "success"),
+    ]
+
+
+def test_history_outlives_a_new_head_a_merge_and_the_day_long_board(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "failure", job="1")))
+    board.now[0] += 60
+    green = pr("1", NEW_HEAD, check("pytest", "completed", "success", run="901", job="2"))
+    board.cycle(green)
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, '1', 'merged')",
+            (REPO.lower(),),
+        )
+    board.now[0] += 60
+    board.cycle(green)
+    board.now[0] += DAY + 1
+    board.cycle()
+
+    assert board.rows() == []
+    assert [(row["job_id"], row["head"], row["conclusion"]) for row in board.history()] == [
+        ("1", HEAD, "failure"),
+        ("2", NEW_HEAD, "success"),
+    ]
+
+
+def test_a_history_row_is_dropped_once_it_is_more_than_29_days_old(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1", "2")
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "failure", job="1")))
+    board.now[0] += 60
+    board.cycle(pr("2", HEAD, check("pytest", "completed", "success", run="901", job="2")))
+
+    board.now[0] = 1000.0 + 29 * DAY
+    board.cycle()
+    assert [row["job_id"] for row in board.history()] == ["1", "2"]
+
+    board.now[0] += 1
+    board.cycle()
+    assert [row["job_id"] for row in board.history()] == ["2"]
 
 
 def test_two_workflows_sharing_a_check_name_keep_both_jobs(tmp_path: Path) -> None:

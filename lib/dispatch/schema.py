@@ -631,6 +631,26 @@ class StateSchema:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS ci_job_history (
+                    repo TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    head TEXT NOT NULL,
+                    run_id TEXT,
+                    queued_at REAL,
+                    started_at REAL,
+                    completed_at REAL,
+                    conclusion TEXT,
+                    seen_at REAL NOT NULL,
+                    PRIMARY KEY (repo, job_id)
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS ci_job_history_seen_at ON ci_job_history (seen_at)"
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS ci_runners (
                     repo TEXT NOT NULL,
                     name TEXT NOT NULL,
