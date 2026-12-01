@@ -501,14 +501,16 @@ has a null `title`. No page shows it yet.
 
 Each `feeder.items` item in a waiting state (`waiting-blocked` or
 `waiting-capacity`) also carries `blocked_by` (issue #1757). It is a list of
-`{kind, ref, path}`, read from the item's stored waiting reason before the
+`{kind, ref, path, note}`, read from the item's stored waiting reason before the
 reason is cut. `kind` is `ticket` or `file`. `ref` is a full ref. A `#N`
 label takes the item's repo, so `#12` reads as `owner/repo#12`. `path` is the
-held file for a `file` entry and null for a `ticket` entry. Three reason
-forms are read:
+held file for a `file` entry and null for a `ticket` entry. `note` is the
+label's bracket note, redacted and cut like `path`, or null (issue #2442).
+The Backlog reads a `status unreadable` or `not found` note as a blocker it
+cannot resolve. Three reason forms are read:
 
 - `waiting on <labels>` gives one `ticket` entry per label. A bracket note
-  after a label, such as `(not found)`, is dropped.
+  after a label, such as `(not found)`, is kept as that entry's `note`.
 - `waiting on file <path> held by <labels>` gives one `file` entry per
   holder, each with `path` set.
 - `waiting on a blocker cycle: A -> B -> A` gives one `ticket` entry per

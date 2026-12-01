@@ -102,6 +102,8 @@ class ReadyMixin:
             return False, "ready-route-rejected"
         self._record_ci_wait(ticket, comment, fields["head"], outcome)
         key = (ticket.repo.lower(), ticket.ticket_id)
+        if outcome == "ci-pending":
+            self._watch_update_ci_wait(self._polled.get(key, ticket), comment)
         with self._connect() as connection:
             connection.execute(
                 """
