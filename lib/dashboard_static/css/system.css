@@ -1,6 +1,9 @@
 .sys-row{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:16px;min-width:0}
 .panel h2 .count.warn{color:var(--warn)}
-#health{flex:2 1 520px}#log{flex:3 1 560px}#versions,#rules{grid-column:1/-1}
+#health{flex:2 1 520px}#log{flex:3 1 560px}#versions,#disk,#rules{grid-column:1/-1}
+.sys-disk td.sys-fig{font-variant-numeric:tabular-nums;white-space:nowrap}
+.sys-disk td.sys-seen{white-space:nowrap;color:var(--text-2)}
+.sys-disk tr.warn td{color:var(--warn)}.sys-disk tr.muted td{color:var(--muted)}
 .sys-scroll{overflow-x:auto}
 .sys-table{min-width:560px;margin:0;font:12px/1.5 var(--mono);color:var(--text)}
 .sys-table.wide{min-width:860px}
