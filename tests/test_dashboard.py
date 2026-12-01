@@ -652,6 +652,8 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "accounts",
         "routing",
         "routing_editor",
+        "mix",
+        "harness_report",
         "ticket_records",
     }
     assert snapshot["feeder"] is None  # no backlog feeder has run on this database
@@ -1216,9 +1218,10 @@ def test_collect_snapshot_reads_job_rounds_inside_sqlite(tmp_path: Path, monkeyp
     snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW)
 
     assert spy.longest_text <= TEXT_CAP
-    bounded, live = sorted(spy.reading("jobs", "detail"), key=lambda sql: "json_each" not in sql)
-    assert "json_each(" in bounded
-    assert "state IN ('queued', 'running')" in live
+    readers = spy.reading("jobs", "detail")
+    (bounded,) = [sql for sql in readers if "json_each(" in sql]
+    (live,) = [sql for sql in readers if "state IN ('queued', 'running')" in sql]
+    assert bounded != live
     rounds = {
         key: {job["job"]: job["exposure"]["round"] for visit in record["visits"] for job in visit["jobs"]}
         for key, record in snapshot["ticket_records"].items()

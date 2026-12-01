@@ -4,13 +4,14 @@ import os
 import re
 import sqlite3
 import subprocess
-from dataclasses import asdict
+from contextlib import closing
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
-from lib import cli, exposure, harness_report, telemetry
-from lib.harness_report import Measure, Row, VerdictMix
+from lib import cli, exposure, harness_report, job_detail, telemetry
+from lib.harness_report import Measure, Row, VerdictMix, Window
 from lib.pricing import estimate_cost_usd
 from lib.role_router import Draw, Hardness, Sample, sample_json
 
@@ -894,3 +895,109 @@ def test_usage_documents_harness_report() -> None:
     section = cli.USAGE.split("\nharness-report [", 1)[1]
     for text in ("--since", "YYYY-MM-DDTHH:MM:SSZ", "--json"):
         assert text in section
+
+
+def _drawn(role: str, harness: str, version: int | str) -> Draw:
+    return replace(_draw(role, harness, True), shares_version=version)  # type: ignore[arg-type]
+
+
+def _windowed(db: Db, *windows: Window, row_factory: object = None) -> list[list[Row]]:
+    with closing(sqlite3.connect(db.path)) as connection:
+        connection.row_factory = row_factory  # type: ignore[assignment]
+        return harness_report.windowed(connection, windows)
+
+
+def _jobs(report: list[Row]) -> list[tuple[str, str, int]]:
+    return [(row.role, row.harness, row.jobs) for row in report]
+
+
+def test_a_mix_window_counts_only_jobs_drawn_under_that_version(db: Db) -> None:
+    db.job("v3", "1", "build", "gemini", routing=_routing(build=_drawn("build", "gemini", 3)))
+    db.job("v2", "2", "build", "gemini", routing=_routing(build=_drawn("build", "gemini", 2)))
+    db.job("undrawn", "3", "build", "gemini")
+
+    (report,) = _windowed(db, Window(mix=3))
+
+    assert _jobs(report) == [("build", "gemini", 1)]
+    assert report[0].share == Measure(1.0, 1)
+
+
+def test_a_draw_recorded_before_shares_version_existed_is_not_the_defaults_mix(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", "defaults"))
+    db.job("defaults", "1", "build", "gemini", routing=routing)
+    old = _routing(build=_drawn("build", "gemini", "defaults"))
+    del old["sample"]["build"]["shares_version"]
+    db.job("unversioned", "2", "build", "gemini", routing=old)
+
+    (report,) = _windowed(db, Window(mix="defaults"))
+
+    assert _jobs(report) == [("build", "gemini", 1)]
+
+
+def test_a_version_of_true_is_not_version_one(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", 1))
+    routing["sample"]["build"]["shares_version"] = True
+    db.job("bool", "1", "build", "gemini", routing=routing)
+
+    assert _windowed(db, Window(mix=1)) == [[]]
+
+
+def test_a_review_job_is_judged_by_its_review_draw(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", 2), review=_drawn("review", "codex", 3))
+    db.job("build", "1", "build", "gemini", routing=routing)
+    db.job("review", "1", "review", "codex", routing=routing)
+
+    (report,) = _windowed(db, Window(mix=3))
+
+    assert _jobs(report) == [("review", "codex", 1)]
+
+
+def test_a_mix_window_also_applies_its_since_floor(db: Db) -> None:
+    routing = _routing(build=_drawn("build", "gemini", "defaults"))
+    db.job("before", "1", "build", "gemini", at=100, routing=routing)
+    db.job("after", "2", "build", "gemini", at=200, routing=routing)
+
+    (report,) = _windowed(db, Window(since=150, mix="defaults"))
+
+    assert _jobs(report) == [("build", "gemini", 1)]
+
+
+def test_two_windows_in_one_call_equal_two_separate_calls(db: Db) -> None:
+    _seed_claude_codex_and_gemini(db)
+    db.job("v3", "4", "build", "gemini", at=400, routing=_routing(build=_drawn("build", "gemini", 3)))
+    windows = (Window(since=150), Window(mix=3))
+
+    together = _windowed(db, *windows)
+
+    assert together == [_windowed(db, window)[0] for window in windows]
+    assert together[0] == harness_report.rows(db.path, since=150)
+    assert _jobs(together[1]) == [("build", "gemini", 1)]
+
+
+def test_windowed_reads_a_connection_that_returns_sqlite_rows(db: Db) -> None:
+    _seed_claude_codex_and_gemini(db)
+    db.telemetry("t1-build", "codex", tokens_in=100, cost_usd=0.5)
+    db.ci("1", "h1", "success")
+
+    assert _windowed(db, Window(), row_factory=sqlite3.Row) == [harness_report.rows(db.path)]
+
+
+def test_as_json_drops_the_ticket_members(db: Db) -> None:
+    _seed_claude_codex_and_gemini(db)
+
+    assert [harness_report.as_json(row) for row in harness_report.rows(db.path)] == [
+        _json(row) for row in harness_report.rows(db.path)
+    ]
+
+
+def test_a_spilled_routing_is_read_from_its_file(db: Db) -> None:
+    db.job("build", "1", "build", "gemini", risk="high")
+    spilled = {"risk": "high", job_detail.MARKER: ["routing", "brief_text"]}
+    with closing(sqlite3.connect(db.path)) as connection, connection:
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = 'build'", (json.dumps(spilled),))
+    routing = _routing(build=_draw("build", "gemini", True), builder_model="gemini-3")
+    job_detail.write(db.path.parent, "build", {"routing": routing, "brief_text": "x"})
+
+    (row,) = harness_report.rows(db.path)
+
+    assert (row.model, row.risk, row.mark) == ("gemini-3", "high", "sampled")
