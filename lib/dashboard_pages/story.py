@@ -13,8 +13,21 @@ STORY_TILES = {
     "stopped": ("stopped_for", "hops_before", "stop_round", "jobs"),
 }
 
+STORY_UNREAD = {
+    "no-id": "no verdict comment is recorded for this round",
+    "no-session": "you are not signed in to GitHub",
+    "csrf": "you are not signed in to GitHub",
+    "not-approver": "your GitHub account is not an approver",
+    "not-in-snapshot": "the factory no longer lists this comment",
+    "not-found": "the comment is gone",
+    "rate-limited": "too many reads, try again shortly",
+    "github": "GitHub did not answer",
+    "github-status": "GitHub answered {n}",
+    "network": "the dashboard server did not answer",
+}
+
 CSS = read_asset("css/story.css")
-SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({"tiles": STORY_TILES}))
+SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({"tiles": STORY_TILES, "unread": STORY_UNREAD}))
 
 
 def story_main(snapshot: dict) -> str:

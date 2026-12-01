@@ -12,7 +12,54 @@ from lib.dashboard_pages import story, ticket_detail
 from tests.test_dashboard_layout import BAR, HARNESS, _snapshot, needs_node, run_harness
 from tests.test_dashboard_ticket_detail import RECORD, SHIPPED, _with_shipped
 
-STORY_HARNESS = HARNESS.replace("global.location = {hash, ", "global.location = {search: hash, hash: '', ")
+
+def _patched(text: str, edits: list[tuple[str, str]]) -> str:
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text
+
+
+STORY_HARNESS = _patched(HARNESS, [
+    ("global.location = {hash, ", "global.location = {search: hash, hash: '', "),
+    ("  focus() { global.document.activeElement = this; }",
+     "  get open() { return 'open' in this.attrs; }\n"
+     "  set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }\n"
+     "  focus() { global.document.activeElement = this; }"),
+    ("function act(actions) {", "async function act(actions) {"),
+    ("    } else if (kind === 'record') {",
+     "    } else if (kind === 'open') {\n"
+     "      const node = pick(arg);\n"
+     "      if (!node) throw new Error('nothing to open: ' + JSON.stringify(arg));\n"
+     "      node.open = true;\n"
+     "      fire(node, 'toggle');\n"
+     "    } else if (kind === 'settle') {\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "    } else if (kind === 'poll') {\n"
+     "      held.splice(0).forEach(t => t.fn());\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "    } else if (kind === 'record') {"),
+    ("  fetches += 1;\n",
+     "  if (String(url).startsWith('/api/')) {\n"
+     "    const path = String(url).split('?')[0];\n"
+     "    if (path !== '/api/session') asks.push(url);\n"
+     "    const answer = (evalsAnswer || {})[path] ||\n"
+     "      (path === '/api/session' ? {status: 200, body: {signed_in: true, login: 'max', csrf: 'x'}} : {status: 404, body: {error: 'not-found'}});\n"
+     "    return Promise.resolve({ok: answer.status === 200, status: answer.status, json: () => Promise.resolve(answer.body)});\n"
+     "  }\n"
+     "  fetches += 1;\n"),
+    ("const intervals = [];\n",
+     "const intervals = [];\n"
+     "const asks = [];\n"
+     "const held = [];\n"
+     "const realSetTimeout = setTimeout, realClearTimeout = clearTimeout;\n"
+     "global.setTimeout = (fn, ms) => { if (!(ms >= 1000)) return realSetTimeout(fn, ms);\n"
+     "  const t = {fn}; held.push(t); return t; };\n"
+     "global.clearTimeout = (t) => { const i = held.indexOf(t); if (i >= 0) held.splice(i, 1); else realClearTimeout(t); };\n"),
+    ("  act(JSON.parse(actionsText));\n  process.stdout.write(JSON.stringify({fetches, ",
+     "  act(JSON.parse(actionsText)).then(() => process.stdout.write(JSON.stringify({asks, fetches, "),
+    (", () => process.exit(0));\n}, 200);", ", () => process.exit(0)));\n}, 200);"),
+])
 STORY_IDS = BAR + ["hud", "storyview"]
 RUNNING = "maxharris1/cleffy#40"
 QUEUED = "maxharris1/cleffy#12"
@@ -28,12 +75,17 @@ def _query(address: str) -> str:
     return "?ticket=" + urllib.parse.quote(address, safe="/")
 
 
-def _story(tmp_path: Path, snapshot: dict, query: str) -> str:
+def _run(tmp_path: Path, snapshot: dict, query: str, actions: list | None = None, api: dict | None = None) -> dict:
     assert 'data-page="story"' in render_pages(snapshot)["story.html"]
     script = render_static_assets(snapshot)["app.js"]
-    out = run_harness(tmp_path, STORY_HARNESS, script, snapshot, "story", STORY_IDS, [], query, tickets_json(snapshot))
+    out = run_harness(tmp_path, STORY_HARNESS, script, snapshot, "story", STORY_IDS, actions or [], query,
+                      tickets_json(snapshot), api)
     assert out["tickets"] >= 1
-    return out["html"]["storyview"]
+    return out
+
+
+def _story(tmp_path: Path, snapshot: dict, query: str) -> str:
+    return _run(tmp_path, snapshot, query)["html"]["storyview"]
 
 
 def _text(markup: str) -> str:
@@ -154,3 +206,159 @@ def test_the_address_may_encode_the_slash_too(tmp_path: Path) -> None:
 def test_every_ticket_kind_has_four_story_tiles() -> None:
     assert story.STORY_TILES.keys() == ticket_detail.TICKET_KINDS.keys()
     assert all(len(tiles) == 4 for tiles in story.STORY_TILES.values())
+
+
+def _rows(markup: str) -> list[dict]:
+    section = re.search(r'<section class="jd-panel st-story" data-sec="story">(.*?)</section>', markup, re.S)
+    assert section, "the story section follows the Journey"
+    rows = re.findall(r'<li class="st-row([^"]*)" data-visit="(\d+)">(.*?)(?=<li class="st-row|$)',
+                      section.group(1), re.S)
+    return [{"cls": set(cls.split()), "visit": int(visit), "markup": body,
+             "state": _text(re.search(r'<span class="st-state">(.*?)</span>', body, re.S).group(1))}
+            for cls, visit, body in rows]
+
+
+def _running(snapshot: dict) -> dict:
+    return next(row for row in snapshot["running"] if row["ticket_id"] == "40")
+
+
+REVISE = {"id": "9002", "author": "codex", "created_at": "2027-01-15T08:00:00Z",
+          "url": "https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002",
+          "text": "VERDICT: REVISE\n<b>not markup</b>", "truncated": False,
+          "parsed": {"kind": "verdict", "verdict": "REVISE",
+                     "findings": [{"id": "f-1", "text": "the guard is missing"}, {"id": "f-2", "text": "no test"}]}}
+REVIEW_KEY = {"attr": {"data-key": "st-verdict:" + QUEUED + ":2"}}
+
+
+@needs_node
+def test_the_story_has_one_row_per_visit_in_time_order_and_marks_the_last_now(tmp_path: Path) -> None:
+    markup = _story(tmp_path, _fixture(tmp_path), _query(RUNNING))
+    rows = _rows(markup)
+    assert [row["state"] for row in rows] == ["intake", "building", "review", "fixing", "review · now"]
+    assert [row["visit"] for row in rows] == [0, 1, 2, 3, 4]
+    assert ["now" in row["cls"] for row in rows] == [False] * 4 + [True]
+    assert [_text(re.search(r'<span class="st-num">(.*?)</span>', row["markup"]).group(1)) for row in rows] == \
+        ["01", "02", "03", "04", "05"]
+    assert {row["visit"] for row in rows if "review" in row["cls"]} == {2, 4}
+    assert "5 visits · oldest first" in _text(markup)
+
+
+@needs_node
+def test_rows_follow_time_not_the_recorded_order(tmp_path: Path) -> None:
+    snapshot = _fixture(tmp_path)
+    visits = _running(snapshot)["flow"]["visits"]
+    visits[1]["started_at"], visits[3]["started_at"] = visits[3]["started_at"], visits[1]["started_at"]
+    rows = _rows(_story(tmp_path, snapshot, _query(RUNNING)))
+    assert [row["visit"] for row in rows] == [0, 3, 2, 1, 4]
+    assert [row["state"] for row in rows] == ["intake", "fixing", "review", "building", "review · now"]
+
+
+@needs_node
+@pytest.mark.parametrize(("kind", "now"), [("shipped", False), ("stopped", False), ("idle", True)])
+def test_only_a_ticket_in_flight_has_a_now_row(tmp_path: Path, kind: str, now: bool) -> None:
+    rows = _rows(_story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind])))
+    assert rows
+    assert ["now" in row["cls"] for row in rows] == [False] * (len(rows) - 1) + [now]
+    assert "st-facts" not in "".join(row["markup"] for row in rows)
+
+
+def _facts(row: dict) -> dict[str, str]:
+    block = re.search(r'<dl class="st-facts">(.*?)</dl>', row["markup"], re.S)
+    assert block, row["markup"]
+    pairs = re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", block.group(1), re.S)
+    return {_text(k): _text(v) for k, v in pairs}
+
+
+@needs_node
+def test_the_now_row_shows_the_live_jobs_model_effort_host_tokens_and_revision(tmp_path: Path) -> None:
+    snapshot = _fixture(tmp_path)
+    row = _running(snapshot)
+    row["exposure"].update(model="gpt-5.5", effort="high", host="box", factory_revision="abc1234")
+    row["telemetry"] = {"tokens_in": 12345, "tokens_out": 678, "tokens_known": True}
+    rows = _rows(_story(tmp_path, snapshot, _query(RUNNING)))
+    assert _facts(rows[-1]) == {"job": "h-review", "model": "gpt-5.5", "effort": "high", "host": "box",
+                                "tokens": "12k in · 678 out", "factory revision": "abc1234"}
+    assert all("st-facts" not in r["markup"] for r in rows[:-1])
+
+
+@needs_node
+def test_the_now_row_says_unknown_for_each_missing_fact(tmp_path: Path) -> None:
+    rows = _rows(_story(tmp_path, _fixture(tmp_path), _query(RUNNING)))
+    assert _facts(rows[-1]) == {"job": "h-review", "model": "unknown", "effort": "unknown", "host": "unknown",
+                                "tokens": "unknown", "factory revision": "unknown"}
+
+
+def _review(out: dict, visit: int) -> dict:
+    return next(row for row in _rows(out["html"]["storyview"]) if row["visit"] == visit)
+
+
+@needs_node
+def test_opening_a_review_row_reads_its_verdict_once_and_shows_each_blocking_finding(tmp_path: Path) -> None:
+    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["open", REVIEW_KEY], ["settle", None]],
+               {"/api/ask": {"status": 200, "body": REVISE}})
+    row = _review(out, 2)
+    assert "review" in row["cls"]
+    assert re.search(r'<details class="st-verdict"[^>]* open="">', row["markup"])
+    text = _text(row["markup"])
+    assert "Verdict: REVISE" in text
+    assert '<pre class="st-text">VERDICT: REVISE\n&lt;b&gt;not markup&lt;/b&gt;</pre>' in row["markup"]
+    findings = re.search(r'<ol class="st-findings">(.*?)</ol>', row["markup"], re.S)
+    assert findings and re.findall(r"<li><b>(.*?)</b>(.*?)</li>", findings.group(1)) == \
+        [("f-1", " the guard is missing"), ("f-2", " no test")]
+    assert re.search(r'<a href="https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002"'
+                     r' rel="noopener noreferrer" target="_blank">', row["markup"])
+    assert out["asks"] == ["/api/ask?repo=maxharris1%2Fcleffy&id=9002"]
+
+
+@needs_node
+def test_a_closed_review_row_is_not_read(tmp_path: Path) -> None:
+    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["settle", None]],
+               {"/api/ask": {"status": 200, "body": REVISE}})
+    row = _review(out, 2)
+    assert re.search(r'<details class="st-verdict"[^>]*>', row["markup"])
+    assert 'open=""' not in row["markup"]
+    assert out["asks"] == []
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "body", "reason"), [
+    (401, {"error": "no-session"}, "you are not signed in to GitHub"),
+    (403, {"error": "not-approver"}, "your GitHub account is not an approver"),
+    (404, {"error": "not-in-snapshot"}, "the factory no longer lists this comment"),
+    (429, {"error": "rate-limited"}, "too many reads, try again shortly"),
+    (502, {"error": "github", "github_status": 503}, "GitHub answered 503"),
+    (400, {"error": "bad-id"}, "bad-id"),
+])
+def test_an_unreadable_verdict_says_why_and_still_links_the_comment(
+        tmp_path: Path, status: int, body: dict, reason: str) -> None:
+    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["open", REVIEW_KEY], ["settle", None]],
+               {"/api/ask": {"status": status, "body": body}})
+    row = _review(out, 2)
+    assert f"The verdict could not be read: {reason}." in _text(row["markup"])
+    assert '<a href="https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002"' in row["markup"]
+    assert len(out["asks"]) == 1
+
+
+@needs_node
+def test_an_open_review_row_stays_open_across_polls_and_is_read_once(tmp_path: Path) -> None:
+    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED),
+               [["open", REVIEW_KEY], ["settle", None], ["poll", None], ["poll", None], ["poll", None]],
+               {"/api/ask": {"status": 200, "body": REVISE}})
+    assert out["fetches"] >= 4, "each poll fetched status.json again"
+    row = _review(out, 2)
+    assert re.search(r'<details class="st-verdict"[^>]* open="">', row["markup"])
+    assert "Verdict: REVISE" in _text(row["markup"])
+    assert out["asks"] == ["/api/ask?repo=maxharris1%2Fcleffy&id=9002"]
+
+
+@needs_node
+def test_a_review_round_with_no_verdict_comment_says_so_and_links_the_pr(tmp_path: Path) -> None:
+    out = _run(tmp_path, _fixture(tmp_path), _query(RUNNING),
+               [["open", {"attr": {"data-key": "st-verdict:" + RUNNING + ":2"}}], ["settle", None]])
+    row = _review(out, 2)
+    text = _text(row["markup"])
+    assert "The verdict could not be read: no verdict comment is recorded for this round." in text
+    assert "ready, CI green, round 1" in text
+    assert '<a href="https://github.com/maxharris1/cleffy/pull/40" rel="noopener noreferrer" target="_blank">' in \
+        row["markup"]
+    assert out["asks"] == []
