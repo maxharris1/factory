@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import math
 import os
@@ -16,13 +17,13 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol, TypeVar, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import (
     HTTPHandler,
@@ -195,6 +196,7 @@ LINEAR_CUTOFF_MARGIN_SECONDS = 1.0
 LINEAR_REQUESTS_PER_HOUR = 2_500
 LINEAR_COMPLEXITY_PER_HOUR = 3_000_000
 LINEAR_SHARE = 0.5
+LINEAR_DISCOVERY_SHARE = 0.25
 LINEAR_SEARCH_COMPLEXITY = 116
 LINEAR_ISSUE_COMPLEXITY = 779
 LINEAR_COMMENTS_COMPLEXITY = 505
@@ -215,6 +217,21 @@ LINEAR_TRACKED_RESERVE = 7
 LINEAR_SEARCH_DEFERRAL = "Linear poll budget deferred discovery (search)"
 LINEAR_DIRTY_DEFERRAL = "Linear poll budget deferred discovery (dirty)"
 _HTTP_STATUS = re.compile(r"(?:\(|\b)HTTP\s+([0-9]{3})\)?")
+
+LinearLane = Literal["discovery", "tracked", "other"]
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
+
+def _in_linear_lane(lane: LinearLane) -> Callable[[_Method], _Method]:
+    def wrap(method: _Method) -> _Method:
+        @functools.wraps(method)
+        def run(self: LivePollSource, *args: Any, **kwargs: Any) -> Any:
+            with self._lane(lane):
+                return method(self, *args, **kwargs)
+
+        return cast(_Method, run)
+
+    return wrap
 
 
 class PollSourceError(RuntimeError):
@@ -818,6 +835,8 @@ class LivePollSource:
         self._linear_backoff_until = 0.0
         self._linear_requests = 0
         self._linear_complexity = 0
+        self._linear_discovery_spent = 0
+        self._linear_lane: LinearLane = "other"
         self._linear_candidate_cursor: tuple[str, str] | None = None
         self._linear_tracked_cursor: tuple[str, str] | None = None
         self._linear_states_cursor: tuple[str, int] | None = None
@@ -935,6 +954,7 @@ class LivePollSource:
             self._cycles_until_linear = self._linear_every
             self._linear_requests = 0
             self._linear_complexity = 0
+            self._linear_discovery_spent = 0
         self._cycles_until_linear -= 1
         self._cycle_errors = []
         self._cycle_deferrals = {}
@@ -1135,6 +1155,18 @@ class LivePollSource:
             self._candidate_comments[key] = (*stamp, comments)
         return comments
 
+    @contextmanager
+    def _lane(self, lane: LinearLane) -> Iterator[None]:
+        previous, self._linear_lane = self._linear_lane, lane
+        try:
+            yield
+        finally:
+            self._linear_lane = previous
+
+    def discovery(self) -> AbstractContextManager[None]:
+        return self._lane("discovery")
+
+    @_in_linear_lane("discovery")
     def linear_candidates(
         self,
         query: str,
@@ -1317,6 +1349,7 @@ class LivePollSource:
                 self._record(project.repo, ticket_id, exc)
         return _Search(tuple(tickets), listed)
 
+    @_in_linear_lane("tracked")
     def tracked_tickets(
         self,
         tickets: tuple[TicketRef, ...],
@@ -1495,6 +1528,7 @@ class LivePollSource:
             self._closed_reads.discard((repo.lower(), identifier))
         return pull is not None and pull.get("state") != "open"
 
+    @_in_linear_lane("tracked")
     def linear_states(self, refs: tuple[TicketRef, ...]) -> LinearStateRead | None:
         if not self._linear_due:
             return None
@@ -1877,6 +1911,8 @@ class LivePollSource:
         deadline = min(self.timeout_seconds, self.read_deadline_seconds, self._require_budget())
         self._linear_requests += 1
         self._linear_complexity += complexity
+        if self._linear_lane == "discovery":
+            self._linear_discovery_spent += 1
         payload = json.dumps(document, separators=(",", ":")).encode("utf-8")
         headers = {
             "Authorization": self._linear_key(),
@@ -1936,6 +1972,15 @@ class LivePollSource:
             LINEAR_COMPLEXITY_PER_HOUR * LINEAR_SHARE
         ) * interval // 3600
         complexity = _linear_request_complexity(query)
+        floor_left = max(
+            0,
+            max(1, int(request_limit * LINEAR_DISCOVERY_SHARE))
+            - self._linear_discovery_spent,
+        )
+        if self._linear_lane == "tracked":
+            reserve += floor_left
+        elif self._linear_lane == "discovery" and floor_left:
+            reserve = 0
         return (
             self._linear_requests + 1 + reserve <= request_limit
             and self._linear_complexity

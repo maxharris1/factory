@@ -1,0 +1,145 @@
+import json
+from dataclasses import replace
+
+import pytest
+
+from lib.dispatcher import LINEAR_HANDOFF_QUERY, TicketRef
+from lib.orch_yml import LINEAR_POLL_SECONDS
+from lib.poll_source import (
+    LINEAR_COMPLEXITY_PER_HOUR,
+    LINEAR_REQUESTS_PER_HOUR,
+    LINEAR_SHARE,
+    HTTPResult,
+    PollSourceError,
+    _linear_request_complexity,
+)
+from tests.test_live_poll import linear_search_page, linear_states_page
+from tests.test_live_poll_no_webhook import REPO, Clock, issue, source_for
+from tests.test_live_poll_webhook import FakeDirty, webhook_config
+
+TRACKED = tuple(f"AUT-{number:04d}" for number in range(1, 41))
+FED = "AUT-9001"
+DIRTY = tuple(f"AUT-{number}" for number in range(5000, 5100))
+REQUEST_LIMIT = (
+    int(LINEAR_REQUESTS_PER_HOUR * LINEAR_SHARE) * LINEAR_POLL_SECONDS // 3600
+)
+COMPLEXITY_LIMIT = (
+    int(LINEAR_COMPLEXITY_PER_HOUR * LINEAR_SHARE) * LINEAR_POLL_SECONDS // 3600
+)
+
+
+class Linear:
+    def __init__(self) -> None:
+        self.by_key = {}
+        for identifier in (*TRACKED, FED, *DIRTY):
+            value = issue(identifier)
+            self.by_key[value["id"]] = value
+            self.by_key[identifier] = value
+        self.requests: list[dict] = []
+
+    def __call__(self, url, headers, body, timeout):
+        del url, headers, timeout
+        request = json.loads(body)
+        self.requests.append(request)
+        if request["query"].startswith("query FactoryStates"):
+            return linear_states_page(request["variables"])
+        if request["query"].startswith("query FactoryPoll"):
+            return linear_search_page([])
+        found = self.by_key.get(request["variables"]["id"])
+        return HTTPResult(200, json.dumps({"data": {"issue": found}}))
+
+    def take(self) -> list[dict]:
+        taken, self.requests = self.requests, []
+        return taken
+
+
+def tracked_read(request: dict) -> bool:
+    return request["query"].startswith("query FactoryStates") or (
+        request["variables"].get("id") in TRACKED
+    )
+
+
+def run(seconds: int, order: str, cycles: int) -> list[tuple[bool, list[dict]]]:
+    linear = Linear()
+    clock = Clock()
+    source, _gh = source_for(
+        replace(webhook_config(), poll_seconds=seconds), linear, clock=clock
+    )
+    dirty = FakeDirty()
+    for index, identifier in enumerate(DIRTY):
+        dirty.add(f"id-{identifier}", identifier, float(index))
+    source.linear_dirty = dirty
+    source.active_tickets = lambda: frozenset((REPO, ticket) for ticket in TRACKED)
+    refs = tuple(TicketRef(REPO, ticket, "linear") for ticket in TRACKED)
+
+    def feed() -> None:
+        with source.discovery():
+            try:
+                source.fresh_ticket(TicketRef(REPO, FED, "linear"))
+            except PollSourceError:
+                pass
+
+    def candidates() -> None:
+        source.linear_candidates(
+            LINEAR_HANDOFF_QUERY, exclude=frozenset(TRACKED), reserve=len(refs)
+        )
+
+    def tracked() -> None:
+        source.tracked_tickets(refs)
+
+    steps = {
+        "poll-order": (feed, candidates, tracked),
+        "tracked-first": (tracked, candidates),
+    }[order]
+    observed = []
+    for _ in range(cycles):
+        source.begin_cycle()
+        due = source._linear_due
+        source.linear_states(refs)
+        for step in steps:
+            step()
+        source.end_cycle()
+        observed.append((due, linear.take()))
+        clock.now += seconds
+    return observed
+
+
+def windows(observed: list[tuple[bool, list[dict]]]) -> list[list[dict]]:
+    grouped: list[list[dict]] = []
+    for due, requests in observed:
+        if due:
+            grouped.append([])
+        grouped[-1].extend(requests)
+    return grouped
+
+
+@pytest.mark.parametrize("order", ["poll-order", "tracked-first"])
+@pytest.mark.parametrize("seconds", [30, 60])
+def test_discovery_reads_every_linear_cycle_under_tracked_overload(
+    seconds: int, order: str
+) -> None:
+    observed = run(seconds, order, 6)
+    due_cycles = [requests for due, requests in observed if due]
+
+    assert len(due_cycles) == 6 * seconds // LINEAR_POLL_SECONDS
+    for index, requests in enumerate(due_cycles):
+        tracked = [request for request in requests if tracked_read(request)]
+        discovery = [request for request in requests if not tracked_read(request)]
+        assert len(tracked) >= 1, f"Linear cycle {index} read no tracked ticket"
+        assert len(discovery) >= 1, f"Linear cycle {index} made no discovery read"
+    assert sum(tracked_read(r) for r in due_cycles[0]) < len(TRACKED) + 1
+
+
+@pytest.mark.parametrize("order", ["poll-order", "tracked-first"])
+@pytest.mark.parametrize("seconds", [30, 60])
+def test_window_total_never_exceeds_share(seconds: int, order: str) -> None:
+    grouped = windows(run(seconds, order, 10))
+
+    assert len(grouped) == 10 * seconds // LINEAR_POLL_SECONDS
+    for requests in grouped:
+        assert len(requests) <= REQUEST_LIMIT
+        assert (
+            sum(_linear_request_complexity(request["query"]) for request in requests)
+            <= COMPLEXITY_LIMIT
+        )
+    assert max(len(requests) for requests in grouped) >= REQUEST_LIMIT - 2
