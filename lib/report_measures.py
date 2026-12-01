@@ -1,5 +1,6 @@
 import sqlite3
 
+from lib import epoch
 from lib.eval_report import NoRatio, percentile
 
 APPROVER_STATES = frozenset({"waiting-max", "awaiting-ok", "capped", "blocked"})
@@ -11,6 +12,7 @@ _APPROVER_SQL = ", ".join(f"'{state}'" for state in sorted(APPROVER_STATES))
 
 
 def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
+    epoch.register(connection)
     tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     moves = _moves(connection, tables)
     ended = {key: _ended(rows) for key, rows in moves.items()}
@@ -28,9 +30,10 @@ def _moves(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, list[t
     if "ticket_transitions" not in tables:
         return moves
     for repo, ticket_id, to_state, at in connection.execute(
-        "SELECT lower(repo), ticket_id, to_state, at FROM ticket_transitions ORDER BY at, id"
+        "SELECT lower(repo), ticket_id, to_state, epoch(at) AS instant FROM ticket_transitions "
+        "WHERE instant IS NOT NULL ORDER BY instant, id"
     ):
-        moves.setdefault((repo, str(ticket_id)), []).append((to_state, float(at)))
+        moves.setdefault((repo, str(ticket_id)), []).append((to_state, at))
     return moves
 
 
@@ -46,9 +49,10 @@ def _handled(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[Key
     if "handled_times" not in tables:
         return []
     return [
-        ((repo, str(ticket_id)), float(at))
+        ((repo, str(ticket_id)), at)
         for repo, ticket_id, at in connection.execute(
-            "SELECT lower(repo), ticket_id, handled_at FROM handled_times"
+            "SELECT lower(repo), ticket_id, epoch(handled_at) AS instant FROM handled_times "
+            "WHERE instant IS NOT NULL"
         )
     ]
 

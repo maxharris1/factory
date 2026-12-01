@@ -1,6 +1,7 @@
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ def db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
         yield connection
 
 
-def _moves(db: sqlite3.Connection, ticket: str, *moves: tuple[str, float], repo: str = REPO) -> None:
+def _moves(db: sqlite3.Connection, ticket: str, *moves: tuple[str, float | str], repo: str = REPO) -> None:
     for to_state, at in moves:
         db.execute(
             "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
@@ -135,3 +136,39 @@ def test_an_old_database_without_the_tables_reads_unknown() -> None:
         wait = report_measures.measures(connection, NOW)["wait_on_approver"]
     assert wait["waiting_now"] == {"count": 0, "oldest_seconds": "unknown", "excluded": 0}
     assert wait["last_28_days"]["p50_seconds"] == "unknown"
+
+
+def _stamp(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def test_datetime_stamps_read_as_the_same_instants(db: sqlite3.Connection) -> None:
+    _seed_data(db)
+    _handled(db, "9", NOW - 3 * DAY)
+    expected = _wait(db)
+    db.execute("UPDATE ticket_transitions SET at = datetime(at, 'unixepoch')")
+    db.execute("UPDATE handled_times SET handled_at = datetime(handled_at, 'unixepoch')")
+    assert _wait(db) == expected
+
+
+def test_mixed_stamps_order_transitions_by_instant(db: sqlite3.Connection) -> None:
+    start = NOW - DAY
+    _moves(db, "1", ("waiting-max", _stamp(start)), ("building", start + 600))
+    wait = _wait(db)
+    assert wait["last_7_days"]["tickets"] == 1
+    assert wait["last_7_days"]["p50_seconds"] == 600
+    assert wait["waiting_now"]["count"] == 0
+
+
+def test_a_datetime_handled_stamp_counts_as_excluded(db: sqlite3.Connection) -> None:
+    db.execute(
+        "INSERT INTO handled_times VALUES (?, '42', 'comment-42', datetime(?, 'unixepoch'))",
+        (REPO, int(NOW) - 1),
+    )
+    assert _wait(db)["last_7_days"] == {
+        "since": NOW - 7 * DAY,
+        "tickets": 0,
+        "p50_seconds": "unknown",
+        "p90_seconds": "unknown",
+        "excluded": 1,
+    }
