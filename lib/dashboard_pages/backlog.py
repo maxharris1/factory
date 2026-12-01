@@ -11,7 +11,9 @@ from typing import Callable, NamedTuple
 from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dashboard_pages.common import _e, _panel, ticket_page_href
 from lib.dashboard_pages.shell import px_strip
+from lib.dashboard_static import read_asset
 
+CSS = read_asset("css/backlog.css")
 _LINEAR = re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*")
 _WAITING = ("waiting-blocked", "waiting-capacity")
 _UNREADABLE = ("status unreadable", "not found")

@@ -28,9 +28,12 @@ def ready_url(process: subprocess.Popen[str], timeout: float = 30) -> str:
     raise AssertionError("lane never printed ready:")
 
 
-def boot(tmp_path: Path, port: int) -> subprocess.Popen[str]:
+def boot(tmp_path: Path, port: int, pack: Path | None = None) -> subprocess.Popen[str]:
     env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port)}
     env.pop("ORCH_DB", None)
+    env.pop("QA_LANE_PACK", None)
+    if pack is not None:
+        env["QA_LANE_PACK"] = str(pack)
     return subprocess.Popen(
         [sys.executable, str(SCRIPT)],
         cwd=tmp_path,
@@ -72,3 +75,18 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
         finally:
             process.kill()
             process.wait(timeout=10)
+
+
+def test_the_lane_serves_a_pack_when_asked(tmp_path: Path) -> None:
+    pack = ROOT / "tests" / "fixtures" / "dashboard_backlog" / "status.json"
+    process = boot(tmp_path, free_port(), pack)
+    try:
+        url = ready_url(process)
+        with urllib.request.urlopen(url + "backlog.html", timeout=5) as response:
+            assert response.status == 200
+            assert response.read().decode().count('<li class="gate"') == 14
+        with urllib.request.urlopen(url + "status.json", timeout=5) as response:
+            assert json.load(response)["feeder"]["waiting_blocked"] == 14
+    finally:
+        process.kill()
+        process.wait(timeout=10)

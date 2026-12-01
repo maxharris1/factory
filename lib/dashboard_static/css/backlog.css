@@ -1,0 +1,36 @@
+#backlog{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;min-width:0}
+#backlog a{color:var(--text);text-decoration:none}
+#backlog a:hover{color:var(--ok)}
+#backlog nav{font:12px/1.5 var(--mono);color:var(--muted)}
+#backlog nav a{color:inherit;text-decoration:underline}
+#backlog h1{margin:0;font:600 20px/1.5 var(--mono);letter-spacing:-.02em}
+#backlog .intro{margin:0;font-size:14px;color:var(--text-2)}
+#backlog .panel{margin-top:10px}
+#backlog .sub{position:absolute;top:14px;right:16px;margin:0;font:12px/1.3 var(--mono);color:var(--muted)}
+#backlog .m{font-family:var(--mono);font-variant-numeric:tabular-nums}
+#backlog .lab{font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+#backlog .gate-legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin:0 0 4px;font:12px/1.5 var(--mono);color:var(--text-2)}
+#backlog .gate-legend>span{display:inline-flex;align-items:center}
+#backlog .gate-legend .px{display:inline-block;width:8px;height:8px;margin-right:6px}
+#backlog .gates{margin:0;padding:0;list-style:none}
+#backlog .gate-head,#backlog .gate{display:grid;grid-template-columns:minmax(220px,1.2fr) minmax(200px,1fr) minmax(260px,1.6fr) minmax(140px,.8fr);gap:8px 20px;align-items:center}
+#backlog .gate-head{padding:6px 0}
+#backlog .gate{padding:12px 0;border-top:1px solid var(--line)}
+#backlog .gate>div{min-width:0}
+#backlog .gate-way{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--text-2);overflow-wrap:anywhere}
+#backlog .gate-way .m{font-size:14px;font-weight:700;color:var(--text)}
+#backlog .gate-who{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+#backlog .gate-who .px{width:100%}
+#backlog .gate-who span{font:12px/1.5 var(--mono);overflow-wrap:anywhere}
+#backlog .who-you{color:var(--warn)}
+#backlog .who-bot{color:var(--codex)}
+#backlog .who-nobody{color:var(--bad)}
+#backlog .who-muted{color:var(--muted)}
+#backlog .gate-who a{display:inline-block;padding:6px 12px;border:1px solid var(--warn);background:var(--dim);color:var(--warn);font:500 12px/1.4 var(--mono)}
+#backlog .gate-starts{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px}
+#backlog .gate-n{margin-right:6px;font:700 20px/1.5 var(--mono);letter-spacing:-.02em}
+#backlog .tk{display:inline-block;max-width:100%;padding:1px 7px;background:var(--bg);box-shadow:0 0 0 1px rgba(255,255,255,.12);font:12px/1.6 var(--mono);color:var(--text);overflow-wrap:anywhere}
+#backlog .gate-then{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+@media (max-width:959px){#backlog .sub{position:static;margin:0 0 8px}
+#backlog .gate-head{display:none}
+#backlog .gate{grid-template-columns:minmax(0,1fr)}}
