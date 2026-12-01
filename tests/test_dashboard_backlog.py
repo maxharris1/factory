@@ -11,11 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import _blocked_by
+from lib.dashboard import _blocked_by, render_pages
+from lib.dashboard_page import PAGES
 from lib.dashboard_pages import backlog
-from lib.dashboard_pages.ticket_detail import resolve_ticket
+from lib.dashboard_pages.ticket_detail import resolve_ticket, ticket_view
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
+from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_pixelstrip import _node, needs_node
+from tests.test_dashboard_tickets2 import _css_selectors
 
 PACK = Path(__file__).parent / "fixtures" / "dashboard_backlog" / "status.json"
 C = "maxharris1/cleffy"
@@ -429,3 +432,54 @@ def test_a_tracked_blocker_links_its_ticket(pack: dict, blocker: str, address: s
     records = {row["repo"] + "#" + row["ticket_id"]: dict(row) for row in pack["tickets"]}
     snapshot = {**pack, "queued": []}
     assert resolve_ticket(snapshot, address, records)["address"] == address
+
+
+def test_every_backlog_css_selector_is_scoped_under_backlog() -> None:
+    selectors = _css_selectors(backlog.CSS)
+    assert selectors
+    assert all(re.match(r"#backlog\b", selector) for selector in selectors), selectors
+
+
+def test_backlog_css_loads_nothing() -> None:
+    assert not [token for token in ("url(", "@import", "http", "data:", "//") if token in backlog.CSS]
+
+
+def test_the_pack_renders_every_page(pack: dict, tmp_path: Path) -> None:
+    pages = render_pages({**_snapshot(tmp_path), **pack})
+    assert set(pages) >= set(PAGES)
+    assert pages["backlog.html"].count('<li class="gate"') == 14
+
+
+def test_the_pack_rows_carry_every_collected_key(pack: dict, tmp_path: Path) -> None:
+    seeded = _snapshot(tmp_path)
+    for table in ("tickets", "running"):
+        always = set.intersection(*(set(row) for row in seeded[table]))
+        sometimes = set.union(*(set(row) for row in seeded[table]))
+        for row in pack[table]:
+            assert always <= set(row) <= sometimes, (table, always - set(row), set(row) - sometimes)
+    assert set(pack["feeder"]) == {"eligible", "fed", "waiting_capacity", "waiting_blocked", "items"}
+
+
+def _json_type(value: object) -> str:
+    if isinstance(value, dict):
+        return "dict:" + ",".join(sorted(value))
+    return "number" if type(value) in (int, float) else type(value).__name__
+
+
+def test_the_pack_rows_carry_collected_value_shapes(pack: dict, tmp_path: Path) -> None:
+    seeded = _snapshot(tmp_path)
+    wrong = []
+    for table in ("tickets", "running"):
+        for row in pack[table]:
+            for key, value in row.items():
+                shapes = {_json_type(seen[key]) for seen in seeded[table] if key in seen}
+                if shapes - {"NoneType"} and _json_type(value) not in shapes:
+                    wrong.append((table, row.get("record") or row.get("source"), key, _json_type(value), shapes))
+    assert not wrong, wrong
+
+
+def test_the_pack_renders_the_ticket_page_for_every_row(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path), **pack}
+    addresses = {f'{row["repo"]}#{row["ticket_id"]}' for row in pack["tickets"]}
+    for address in sorted(addresses):
+        assert "No ticket chosen" not in ticket_view(snapshot, address), address
