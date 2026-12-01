@@ -187,6 +187,89 @@ def test_parse_questions_reads_a_question_inline_on_its_questions_heading(body: 
     assert server.parse_questions(HEADER + body) == expected
 
 
+@pytest.mark.parametrize(("body", "expected"), [
+    ("Which export format?\n- CSV\n- JSON\n\n"
+     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [asked("Which export format?", ["CSV", "JSON"]),
+      asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
+    ("- [product] Which tier ships first?\n\n## Questions\n- Which cache size?\n",
+     [asked("Which tier ships first?", tag="product"), asked("Which cache size?")]),
+    ("The plan is open.\nThe cache stays.\n**Questions**\n- Which cache size?\n",
+     [asked("Which cache size?")]),
+    ("Which head?\n\n**Restatement**\nThe ticket asks: Which format?\n\n**Questions**\n- Which cache size?\n",
+     [asked("Which head?"), asked("Which cache size?")]),
+    ("## Context\nWhy is the cache 60 seconds?\n\n## Questions\n- Which cache size?\n",
+     [asked("Which cache size?")]),
+    ("## Context\nThe export needs a decision.\n\nQuestions: Which export format?\n- CSV\n- JSON\n\n"
+     "## Questions\n- [product] Which cache size?\n - Small\n - Large",
+     [asked("Which export format?", ["CSV", "JSON"]), asked("Which cache size?", ["Small", "Large"], tag="product")]),
+])
+def test_parse_questions_keeps_a_question_asked_before_the_first_questions_heading(
+        body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == expected
+
+
+@pytest.mark.parametrize("restatement", [
+    "The ticket asks: Which export format should the report use?",
+    "Questions about export formats came up last week.",
+    "Questions about export formats: which one did the report use?",
+    "Questions: which export format should the report use?",
+])
+def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restatement: str) -> None:
+    body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
+    assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
+
+
+@pytest.mark.parametrize("heading", ["## Questions\n", ""])
+def test_parse_questions_leaves_context_prose_above_a_question_list_out(heading: str) -> None:
+    body = (heading + "The ticket asks: Which export format should the report use?\n"
+            "- [product] Should the export include headers?\n- Should the export include totals?")
+    assert server.parse_questions(HEADER + body) == [
+        asked("Should the export include headers?", tag="product"),
+        asked("Should the export include totals?")]
+
+
+EXPORT_HEADERS = "## Questions\n- [product] Should the export include headers?"
+BUTTON_LABEL = ("Which button label should we use?\n- Need help?\n- Contact support\n"
+                "Default: Contact support\n")
+
+
+@pytest.mark.parametrize("body", [
+    "Restatement:\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
+    "Restatement\n-----------\nThe ticket asks: Which export format should the report use?\n\n"
+    + EXPORT_HEADERS,
+    "Restatement\n===\nThe ticket asks: Which export format should the report use?\n\n" + EXPORT_HEADERS,
+    "See https://example.com/docs?view=all for the background.\n\n" + EXPORT_HEADERS,
+])
+def test_parse_questions_leaves_context_before_the_questions_heading_out(body: str) -> None:
+    assert server.parse_questions(HEADER + body) == [
+        asked("Should the export include headers?", tag="product")]
+
+
+def test_parse_questions_does_not_count_a_question_mark_inside_a_link() -> None:
+    body = "See https://example.com/docs?view=all for the background.\nWhich format should we use?\n"
+    assert server.parse_questions(HEADER + body) == [asked("Which format should we use?")]
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    (BUTTON_LABEL, []),
+    (BUTTON_LABEL.replace("?\n", "?\n\n", 1), []),
+    (BUTTON_LABEL.replace("?\n", "?\n\n", 1)
+     + "\nQuestions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
+    ("## Questions\n" + BUTTON_LABEL.replace("?\n", "?\n\n", 1), []),
+    (BUTTON_LABEL + "\nQuestions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
+    ("## Questions\n" + BUTTON_LABEL + "- [product] Should it ship today?\n",
+     [asked("Should it ship today?", tag="product")]),
+])
+def test_parse_questions_keeps_question_marked_choices_under_their_question(
+        body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == [
+        asked("Which button label should we use?", ["Need help?", "Contact support"], "Contact support"),
+        *expected]
+
+
 @pytest.mark.parametrize("line", [
     "Questions", "questions:", "## Questions", "### Questions:", "**Questions**", "**Questions:**",
     "**Questions**:", "Questions: Which tier?", "**Questions:** Which tier?", "## Questions about X?",

@@ -1563,9 +1563,13 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
     ]}
 
 
-def test_a_written_question_handoff_leaves_its_restatement_out(ask_client: Client, fake_github) -> None:
-    body = questions_comment("The ticket asks: Which export format should the report use?",
-                             [ClassifiedQuestion("Should the export include headers?", "product")])
+@pytest.mark.parametrize("restatement", [
+    "The ticket asks: Which export format should the report use?",
+    "Questions about export formats came up last week.",
+])
+def test_a_written_question_handoff_leaves_its_restatement_out(
+        ask_client: Client, fake_github, restatement: str) -> None:
+    body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
     assert parse_comment(body).as_dict()["kind"] == "questions"
     fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
     status, reply = ask(ask_client)
@@ -1594,6 +1598,33 @@ def test_a_written_question_handoff_leaves_its_restatement_out(ask_client: Clien
        "default": None, "tag": None},
       {"text": "Which cache size?", "options": ["Small", "Large"], "default": "Small",
        "tag": "default-able"}]),
+    ("Which export format?\n- CSV\n- JSON\n\n"
+     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Questions about the rollout: which environment goes first?",
+       "options": ["Staging", "Production"], "default": None, "tag": None}]),
+    *[(context + "\n\n## Questions\n- [product] Should the export include headers?",
+       [{"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"}])
+      for context in [
+          "Restatement:\nThe ticket asks: Which export format should the report use?",
+          "Restatement\n-----------\nThe ticket asks: Which export format should the report use?",
+          "See https://example.com/docs?view=all for the background.",
+      ]],
+    *[(f"Which button label should we use?\n{gap}- Need help?\n- Contact support\nDefault: Contact support\n\n"
+       "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+       [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support"],
+         "default": "Contact support", "tag": None},
+        {"text": "Questions about the rollout: which environment goes first?",
+         "options": ["Staging", "Production"], "default": None, "tag": None}])
+      for gap in ["", "\n"]],
+    ("## Context\nThe export needs a decision.\n\nQuestions: Which export format?\n- CSV\n- JSON\n\n"
+     "## Questions\n- [product] Which cache size?\n - Small\n - Large",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": "product"}]),
+    ("## Questions\nThe ticket asks: Which export format should the report use?\n"
+     "- [product] Should the export include headers?\n- Should the export include totals?",
+     [{"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"},
+      {"text": "Should the export include totals?", "options": [], "default": None, "tag": None}]),
 ])
 def test_every_accepted_question_handoff_comes_back_whole(
         ask_client: Client, fake_github, asked_body: str, questions: list) -> None:
