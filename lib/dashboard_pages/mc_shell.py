@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import NamedTuple
 
-from lib.dashboard_pages import tickets2
+from lib.dashboard_pages import machine, tickets2
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -209,12 +209,20 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
     )
 
 
+MAINS = {"inbox": inbox_main, "machine": machine.main}
+
+
+def _not_built(page: McPage) -> str:
+    return f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
+
+
 def mc_page(snapshot: dict, page: McPage) -> str:
     pulse = pulse_model(snapshot)
-    if page.key == "inbox":
-        main = inbox_main(snapshot)
+    if page.key in MAINS:
+        main = MAINS[page.key](snapshot)
+    elif page.main is not None:
+        main = f'<h1 class="vh">{_e(page.label)}</h1>{page.main(snapshot)}'
     else:
-        body = page.main(snapshot) if page.main is not None else '<p class="empty mc-todo">This screen is not built yet.</p>'
-        main = f'<h1 class="vh">{_e(page.label)}</h1>{body}'
+        main = _not_built(page)
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
                     tail=_mc_tabs(pulse, page))

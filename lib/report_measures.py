@@ -1,6 +1,8 @@
 import sqlite3
+from typing import NamedTuple
 
 from lib import epoch
+from lib.dispatch.types import CHECK_FAILED
 from lib.eval_report import NoRatio, percentile
 
 APPROVER_STATES = frozenset({"waiting-max", "awaiting-ok", "capped", "blocked"})
@@ -8,6 +10,18 @@ WINDOWS = (("last_7_days", 7 * 86400), ("last_28_days", 28 * 86400))
 UNKNOWN = "unknown"
 
 Key = tuple[str, str]
+
+
+class CiJob(NamedTuple):
+    key: Key
+    run_id: str | None
+    queued: float | None
+    started: float | None
+    completed: float | None
+    failed: bool
+    placed: tuple[float | None, ...]
+
+
 _APPROVER_SQL = ", ".join(f"'{state}'" for state in sorted(APPROVER_STATES))
 
 
@@ -22,7 +36,9 @@ def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
         name: _window(ended, handled, now - span, now) for name, span in WINDOWS
     }
     wait["waiting_now"] = _waiting_now(_waiting(connection, tables), moves, open_since, now)
-    return {"wait_on_approver": wait}
+    jobs = _ci_jobs(connection, tables)
+    ci = {name: _ci_window(jobs, set(moves), now - span, now) for name, span in WINDOWS}
+    return {"wait_on_approver": wait, "ci": ci}
 
 
 def _moves(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, list[tuple[str, float]]]:
@@ -93,6 +109,42 @@ def _window(
         "p50_seconds": _seconds(percentile(values, 0.5)),
         "p90_seconds": _seconds(percentile(values, 0.9)),
         "excluded": len(untimed),
+    }
+
+
+def _ci_jobs(connection: sqlite3.Connection, tables: set[str]) -> list[CiJob]:
+    if "ci_job_history" not in tables:
+        return []
+    jobs = []
+    for repo, ticket_id, run_id, queued, started, completed, conclusion, seen in connection.execute(
+        "SELECT lower(repo), ticket_id, run_id, epoch(queued_at), epoch(started_at), "
+        "epoch(completed_at), conclusion, epoch(seen_at) FROM ci_job_history"
+    ):
+        placed = tuple(at for at in (queued, started, completed) if at is not None) or (seen,)
+        failed = conclusion in CHECK_FAILED
+        jobs.append(CiJob((repo, str(ticket_id)), run_id, queued, started, completed, failed, placed))
+    return jobs
+
+
+def _ci_window(jobs: list[CiJob], timed: set[Key], since: float, now: float) -> dict[str, object]:
+    def within(at: float | None) -> bool:
+        return at is not None and since <= at <= now
+
+    seen = [job for job in jobs if any(within(at) for at in job.placed)]
+    counted = [job for job in seen if job.key in timed]
+    waits = [job.started - job.queued for job in counted if job.queued is not None and within(job.started)]
+    red = {
+        (job.key[0], job.run_id)
+        for job in counted
+        if job.failed and job.run_id is not None and within(job.completed)
+    }
+    return {
+        "since": since,
+        "runner_waits": len(waits) if seen else UNKNOWN,
+        "runner_wait_p50_seconds": _seconds(percentile(waits, 0.5)),
+        "runner_wait_p90_seconds": _seconds(percentile(waits, 0.9)),
+        "red_runs": len(red) if seen else UNKNOWN,
+        "excluded": len({job.key for job in seen if job.key not in timed}),
     }
 
 
