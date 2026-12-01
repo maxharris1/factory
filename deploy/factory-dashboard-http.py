@@ -1840,6 +1840,13 @@ QUESTIONS_HEADING = re.compile(
     r"(?:#{1,6}\s*)?(?:\*\*)?(?P<asked>questions(?P<mark>:\*\*|\*\*:?|:)?(?:\s+(?P<rest>.*))?)",
     re.IGNORECASE,
 )
+STOP_OPENING = re.compile(
+    r"(?:The reviewer blocked .+ again in round \d+\."
+    r"|Round \d+ reached the review cap with .+ still blocking\."
+    r"|Blocking findings did not shrink in rounds \d+ and \d+: .+ still block\."
+    r"|The reviewer called .+ unsatisfiable in round \d+\.)"
+    r" Which option settles it\?"
+)
 SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
 OPTION_LINE = re.compile(r"- (.+?): (.*)")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
@@ -1938,7 +1945,7 @@ def parse_stop(body: str) -> StopAsk | None:
     if lines and ORCH_HEADER.fullmatch(lines[0].strip()):
         lines = lines[1:]
     parts = [list(group) for filled, group in itertools.groupby(lines, key=bool) if filled]
-    if len(parts) < 2 or len(parts[0]) != 1 or not parts[0][0].endswith(" Which option settles it?"):
+    if len(parts) < 2 or len(parts[0]) != 1 or not STOP_OPENING.fullmatch(parts[0][0]):
         return None
     quotes = []
     for speaker, *quoted in parts[1:-1]:

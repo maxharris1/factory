@@ -300,3 +300,27 @@ STOP_BODY = stop_question("repeat", frozenset({"f-1"}), 3, EXCHANGES)
 ])
 def test_stop_parse_refuses_a_body_stop_question_did_not_write(body: str) -> None:
     assert server.parse_stop(body) is None
+
+
+QUESTIONS_HEADER = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+ORDINARY_QUESTION = (QUESTIONS_HEADER +
+                     "We still need an export format. Which option settles it?\n\n"
+                     "Options:\n- CSV: Preserves rows.\n- JSON: Preserves nesting.")
+
+
+@pytest.mark.parametrize("body", [
+    ORDINARY_QUESTION,
+    ORDINARY_QUESTION.replace("\n\nOptions:", "\n\nRound 1 verdict (https://example.com/1):\n> a quote\n\nOptions:"),
+    QUESTIONS_HEADER + STOP_BODY.replace("The reviewer blocked f-1 again", "The reviewer blocked f-1 once more"),
+    QUESTIONS_HEADER + STOP_BODY.replace("in round 3.", "in round three."),
+])
+def test_a_question_without_a_stop_opening_stays_a_question(body: str) -> None:
+    assert server.parse_stop(body) is None
+    assert server.parse_ask(body)["kind"] == "questions"
+
+
+@pytest.mark.parametrize("stop", get_args(Stop))
+@pytest.mark.parametrize("disputed", [frozenset(), frozenset({"f-1", "f-12", "qa-3"})])
+def test_stop_parse_reads_each_stop_opening(stop: Stop, disputed: frozenset) -> None:
+    body = stop_question(stop, disputed, 12, EXCHANGES[:1])
+    assert server.parse_ask(body)["kind"] == "stop"
