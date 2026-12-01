@@ -1,0 +1,274 @@
+"""The Machine page frame and its Needs fixing panel (#2458)."""
+
+from __future__ import annotations
+
+import copy
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+from lib.dashboard import render_pages, render_static_assets
+from lib.dashboard_pages import machine, mc_shell
+from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
+from tests.test_dashboard_layout import _no_script, _snapshot, needs_node, run_harness
+
+
+def _row(component: str, state: str, device: str = "mac", **extra) -> dict:
+    age = extra.get("last_seen_age_seconds")
+    return {"component": component, "device": device, "bot": "claude-bot", "state": state, "configured": True,
+            "reason": None, "last_seen_age_seconds": None, "last_seen_et": None if age is None else "09:00",
+            "interval_seconds": 15.0, "pid": 10, "started_at": None, "started_at_et": None, "version": "unknown",
+            "stale_code": False, "label": f"{component} @ {device}", "anchor": f"health-{component}-{device}",
+            **extra}
+
+
+UP = [_row("poller", "up", last_seen_age_seconds=5)]
+DOWN = [
+    _row("waiter", "down", reason="no heartbeat for 12m", last_seen_age_seconds=720),
+    _row("relay", "down", device="mini"),
+    _row("spare", "down", configured=False, reason="retired"),
+    _row("poller", "stale", reason="no heartbeat for 2m", last_seen_age_seconds=120),
+    _row("dashboard", "up", last_seen_age_seconds=5),
+]
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    return _snapshot(tmp_path_factory.mktemp("machine"))
+
+
+def _with_health(base: dict, health: dict) -> dict:
+    snapshot = copy.deepcopy(base)
+    snapshot["health"] = {**snapshot["health"], **health}
+    return snapshot
+
+
+CASES = {
+    "healthy": {"known": True, "error": None, "components": UP},
+    "down": {"known": True, "error": None, "components": DOWN},
+    "unknown": {"known": False, "error": "status.db unreadable", "components": []},
+}
+
+
+def _fix(html: str) -> str:
+    match = re.search(r'<section class="panel" id="mc-fix" aria-label="Needs fixing">(.*?)</section>', html,
+                      flags=re.S)
+    assert match, "machine.html draws the Needs fixing panel"
+    return match.group(1)
+
+
+def _page_fix(snapshot: dict) -> str:
+    return _fix(render_pages(snapshot)["machine.html"])
+
+
+class _Tree(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.top: list[str] = []
+        self.classes: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if self.depth == 0:
+            self.top.append(tag)
+        self.classes += (dict(attrs).get("class") or "").split()
+        self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        self.depth -= 1
+
+
+def _tree(inner: str) -> _Tree:
+    tree = _Tree()
+    tree.feed(inner)
+    return tree
+
+
+def _text(html: str) -> str:
+    return re.sub(r"<[^>]+>", "", html)
+
+
+def _body(inner: str) -> str:
+    return re.sub(r"^<h2>.*?</h2>", "", inner, flags=re.S)
+
+
+def test_nothing_wrong_is_one_line(base: dict) -> None:
+    inner = _page_fix(_with_health(base, CASES["healthy"]))
+    tree = _tree(inner)
+    assert tree.top == ["h2", "p"]
+    assert _text(_body(inner)) == "Nothing needs fixing."
+    assert _text(re.match(r"<h2>.*?</h2>", inner).group(0)) == "Needs fixing"
+    assert "bad" not in tree.classes
+
+
+@pytest.mark.parametrize(("error", "line"), [
+    ("status.db unreadable", "Health is unknown: status.db unreadable."),
+    (None, "Health is unknown."),
+])
+def test_unknown_health_is_not_nothing_wrong(base: dict, error: str | None, line: str) -> None:
+    inner = _page_fix(_with_health(base, {"known": False, "error": error, "components": UP}))
+    assert _tree(inner).top == ["h2", "p"]
+    assert _text(_body(inner)) == line
+    assert "Nothing needs fixing." not in inner
+
+
+def test_down_components_are_listed_with_their_reasons(base: dict) -> None:
+    inner = _page_fix(_with_health(base, CASES["down"]))
+    heading = re.match(r"<h2>(.*?)</h2>", inner).group(1)
+    assert _text(heading) == "Needs fixing2"
+    assert re.search(r'<span class="count bad">2</span>', heading)
+    body = _body(inner)
+    assert "2 components down" in _text(body)
+    facts = re.findall(r"<li>(.*?)</li>", body, flags=re.S)
+    assert [re.findall(r">([^<]+)<", fact) for fact in facts] == [
+        ["waiter · claude-bot on mac", "no heartbeat for 12m"],
+        ["relay · claude-bot on mini", "never seen"],
+    ]
+    assert "spare" not in inner and "poller" not in inner and "retired" not in inner
+
+
+def test_one_down_component_reads_singular(base: dict) -> None:
+    inner = _page_fix(_with_health(base, {"known": True, "components": DOWN[:1]}))
+    assert "1 component down" in _text(inner)
+    assert "1 components" not in _text(inner)
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_the_count_matches_the_pulse(base: dict, case: str) -> None:
+    snapshot = _with_health(base, CASES[case])
+    heading = re.match(r"<h2>(.*?)</h2>", _page_fix(snapshot)).group(1)
+    count = re.search(r'<span class="count bad">(\d+)</span>', heading)
+    assert (int(count.group(1)) if count else 0) == (mc_shell.pulse_model(snapshot).down or 0)
+
+
+def test_machine_frame_has_its_heading_and_sub_nav(base: dict) -> None:
+    html = render_pages(base)["machine.html"]
+    assert '<h1 class="mc-m-title">Machine</h1>' in html
+    nav = re.search(r'<nav class="mc-m-sub" aria-label="Machine">(.*?)</nav>', html, flags=re.S).group(1)
+    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav) == [
+        ("machine.html", ' aria-current="page"', "Health and devices"),
+        ("accounts.html", "", "Accounts"),
+        ("accounts.html#routing", "", "Routing"),
+        ("accounts.html#rules", "", "Rules"),
+    ]
+    assert "This screen is not built yet." not in html
+
+
+def _script_fix(tmp_path: Path, snapshot: dict, actions: list | None = None) -> str:
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-fix"], actions or [])
+    return out["html"]["mc-fix"]
+
+
+@needs_node
+@pytest.mark.parametrize("case", list(CASES))
+def test_the_script_needs_fixing_is_the_server_needs_fixing(tmp_path: Path, base: dict, case: str) -> None:
+    snapshot = _with_health(base, CASES[case])
+    server = _page_fix(snapshot)
+    poll = copy.deepcopy(snapshot)
+    poll["generated_at_epoch"] += 2
+    assert _script_fix(tmp_path, snapshot, [["poll", poll]]) == server
+
+
+@needs_node
+def test_the_panel_clears_on_the_next_poll(tmp_path: Path, base: dict) -> None:
+    down = _with_health(base, CASES["down"])
+    healthy = _with_health(base, CASES["healthy"])
+    healthy["generated_at_epoch"] += 2
+    assert "2 components down" in _text(_script_fix(tmp_path / "before", down))
+    inner = _script_fix(tmp_path / "after", down, [["poll", healthy]])
+    assert _tree(inner).top == ["h2", "p"]
+    assert _text(_body(inner)) == "Nothing needs fixing."
+    assert "bad" not in _tree(inner).classes
+
+
+EXTERNAL = [r"https?:", r"(?<![:\w])//[A-Za-z0-9.-]+\.[A-Za-z]", r"data:", r"@import", r"<style", r"\son\w+=",
+            r"innerHTML"]
+
+
+def test_machine_loads_no_external_asset(base: dict) -> None:
+    snapshot = _with_health(base, CASES["down"])
+    for name, text in (("machine.html", render_pages(snapshot)["machine.html"]), ("CSS", machine.CSS),
+                       ("SCRIPT", machine.SCRIPT)):
+        for pattern in EXTERNAL:
+            assert not re.search(pattern, text), (name, pattern)
+
+
+def _top_level_rules(css: str) -> list[tuple[str, str]]:
+    rules, at = [], 0
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    while (open_at := css.find("{", at)) != -1:
+        prelude = css[at:open_at].strip()
+        depth, end = 1, open_at + 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(css[end], 0)
+            end += 1
+        if not prelude.startswith("@"):
+            rules.append((prelude, css[open_at + 1:end - 1]))
+        at = end
+    return rules
+
+
+def _matches(selector: str, tag: str, ident: str | None, classes: set[str]) -> tuple[int, int, int] | None:
+    *ancestors, last = selector.split()
+    if any(part not in ("#hud", "main", "main#hud") for part in ancestors):
+        return None
+    parts = re.fullmatch(r"([a-z][a-z0-9]*)?((?:[#.][\w-]+)*)", last)
+    if not parts:
+        return None
+    ids = re.findall(r"#([\w-]+)", parts.group(2))
+    cls = re.findall(r"\.([\w-]+)", parts.group(2))
+    if parts.group(1) not in (None, tag) or any(i != ident for i in ids) or not set(cls) <= classes:
+        return None
+    return (len(ids) + ancestors.count("#hud") + ancestors.count("main#hud"), len(cls),
+            bool(parts.group(1)) + ancestors.count("main") + ancestors.count("main#hud"))
+
+
+def _grid_column(css: str, tag: str, ident: str | None, classes: set[str]) -> str | None:
+    best: tuple | None = None
+    for order, (selectors, body) in enumerate(_top_level_rules(css)):
+        value = re.search(r"(?:^|;)\s*grid-column\s*:\s*([^;]+)", body)
+        for selector in selectors.split(","):
+            spec = value and _matches(selector.strip(), tag, ident, classes)
+            if spec and (best is None or (spec, order) >= best[:2]):
+                best = (spec, order, value.group(1).strip().replace(" ", ""))
+    return best[2] if best else None
+
+
+class _HudChildren(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth: int | None = None
+        self.children: list[tuple[str, str | None, set[str]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        attrs = dict(attrs)
+        if self.depth is None:
+            if tag == "main" and attrs.get("id") == "hud":
+                self.depth = 0
+            return
+        if self.depth == 0:
+            self.children.append((tag, attrs.get("id"), set((attrs.get("class") or "").split())))
+        if tag not in ("br", "img", "input", "meta", "link", "hr", "wbr"):
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.depth is None:
+            return
+        if self.depth == 0:
+            self.depth = None
+            return
+        self.depth -= 1
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_every_machine_page_row_spans_the_full_grid(base: dict, case: str) -> None:
+    snapshot = _with_health(base, CASES[case])
+    parser = _HudChildren()
+    parser.feed(_no_script(render_pages(snapshot)["machine.html"]))
+    css = render_static_assets(snapshot)["app.css"]
+    assert [tag for tag, _, _ in parser.children] == ["h1", "nav", "section"]
+    for tag, ident, classes in parser.children:
+        assert _grid_column(css, tag, ident, classes) == "1/-1", (tag, ident, sorted(classes))
