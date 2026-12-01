@@ -80,7 +80,7 @@ def line_model(snapshot: dict) -> tuple[Cell, ...]:
                 left[col["phase"]].append(card)
     queued = [card for card in ci if card["status"] == "queued"]
     waits = [card["wait"]["waiting_seconds"] for card in queued
-             if card.get("wait") and card["wait"].get("waiting_seconds") is not None]
+             if card["wait"] and card["wait"]["waiting_seconds"] is not None]
     slow = f"{len(queued)} no runner" + (f" · {duration(max(waits))}" if waits else "") if queued else ""
     fixing = sum(card["ticket"]["state"] == "fixing" for card in left.get("Build", ()))
     shipped = mc_shell.pulse_model(snapshot).shipped
