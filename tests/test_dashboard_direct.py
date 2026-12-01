@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -301,6 +302,114 @@ def test_no_good_build_yet_is_unavailable(tmp_path: Path) -> None:
         source.read("status.json")
     assert not (tmp_path / "absent.db").exists()
     assert len(lines) == 1 and "serving nothing" in lines[0]
+
+
+def _gated(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], threading.Event]:
+    calls: list[int] = []
+    gate = threading.Event()
+    real = dashboard_direct.collect
+
+    def blocked(*args, **kwargs):
+        calls.append(1)
+        assert gate.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "collect", blocked)
+    return calls, gate
+
+
+def _until(done: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.001)
+
+
+def test_warm_builds_once_in_the_background_and_a_reader_reuses_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where = state(tmp_path)
+    calls, gate = _gated(monkeypatch)
+    source = direct(where, clock=Clock())
+    source.warm()
+    _until(lambda: calls, "no warm build started")
+    bodies: list[bytes] = []
+    reader = threading.Thread(target=lambda: bodies.append(source.read("status.json")))
+    reader.start()
+    reader.join(0.05)
+    assert reader.is_alive() and not bodies
+    gate.set()
+    reader.join(10)
+    source.close()
+    assert calls == [1]
+    assert len(bodies) == 1 and source.read("status.json") is bodies[0]
+
+
+def test_a_failed_warm_logs_one_line_and_the_next_attempt_waits_a_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where = state(tmp_path)
+    clock = Clock()
+    lines: list[str] = []
+    real = dashboard_direct.collect
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(dashboard_direct, "collect", broken)
+    source = direct(where, clock=clock, report=lines.append)
+    source.warm()
+    source._refresher.join(10)
+    assert lines == ["dashboard direct: build failed, serving nothing: OperationalError: disk I/O error"]
+    with pytest.raises(SnapshotUnavailable, match="disk I/O error"):
+        source.read("status.json")
+    assert len(lines) == 1
+    monkeypatch.setattr(dashboard_direct, "collect", real)
+    clock.now += TTL_SECONDS
+    assert queued(source) == 2
+    source.close()
+
+
+def test_after_a_failed_warm_and_close_a_reader_past_the_ttl_starts_no_build(tmp_path: Path) -> None:
+    clock = Clock()
+    lines: list[str] = []
+    source = DirectSnapshot(tmp_path / "absent.db", evals_dir=tmp_path / "evals",
+                            clock=clock, report=lines.append)
+    source.warm()
+    source._refresher.join(10)
+    assert len(lines) == 1
+    source.close()
+    clock.now += TTL_SECONDS
+    with pytest.raises(SnapshotUnavailable, match="database does not exist"):
+        source.read("status.json")
+    assert len(lines) == 1
+
+
+def test_close_joins_an_in_flight_refresh_and_no_refresh_starts_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where = state(tmp_path)
+    clock = Clock()
+    source = direct(where, clock=clock)
+    first = source.read("status.json")
+    calls, gate = _gated(monkeypatch)
+    clock.now += TTL_SECONDS
+    assert source.read("status.json") is first
+    refresher = source._refresher
+    _until(lambda: calls, "no refresh started")
+    closer = threading.Thread(target=source.close)
+    closer.start()
+    closer.join(0.05)
+    assert closer.is_alive()
+    gate.set()
+    closer.join(10)
+    assert not closer.is_alive() and not refresher.is_alive()
+    built = source.read("status.json")
+    assert built is not first
+    clock.now += 2 * TTL_SECONDS
+    assert source.read("status.json") is built
+    assert calls == [1] and source._refresher is refresher and not refresher.is_alive()
+    source.close()
 
 
 def _files(root: Path) -> dict[str, tuple]:
