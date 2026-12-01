@@ -23,6 +23,7 @@ from lib.dashboard import (
     render_html,
     write_snapshot,
 )
+from lib.dashboard_pages import backlog
 from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatcher import Dispatcher
@@ -749,8 +750,8 @@ def test_ticket_rows_carry_their_feeder_title(tmp_path: Path) -> None:
     assert [item["issue"] for item in snapshot["feeder"]["items"]] == ["107"]
 
 
-def _tickets(*refs: str) -> list[dict]:
-    return [{"kind": "ticket", "ref": ref, "path": None} for ref in refs]
+def _tickets(*refs: str, notes: dict[str, str] | None = None) -> list[dict]:
+    return [{"kind": "ticket", "ref": ref, "path": None, "note": (notes or {}).get(ref)} for ref in refs]
 
 
 def test_blocked_by_reads_what_the_feeder_writes() -> None:
@@ -782,15 +783,23 @@ def test_blocked_by_reads_what_the_feeder_writes() -> None:
     conflicts.take(ref(4), (), GateLines())
     conflict_wait = conflicts.collision(ref(12), GateLines(conflicts_with=frozenset({ref(4)})))
     assert file_wait is not None and conflict_wait is not None
-    held = [{"kind": "file", "ref": f"o/r#{n}", "path": "lib/dashboard.py"} for n in (2, 3)]
+    held = [{"kind": "file", "ref": f"o/r#{n}", "path": "lib/dashboard.py", "note": None} for n in (2, 3)]
+    closed = {"o/r#3": "closed as not planned"}
     cases = [
-        (waits[ref(10)], _tickets("o/r#2", "o/r#3", "AUT-7", "acme/widgets#9")),
+        (
+            waits[ref(10)],
+            _tickets("o/r#2", "o/r#3", "AUT-7", "acme/widgets#9",
+                     notes={**closed, "AUT-7": "not found", "acme/widgets#9": "status unreadable"}),
+        ),
         (waits[ref(1)], _tickets("o/r#2", "o/r#3")),
         (waits[ref(4)], []),
         (file_wait, held),
-        (conflict_wait, _tickets("o/r#4")),
-        (stack_wait("o/r", "branch factory/issue-7", [5, 6]), _tickets("o/r#5", "o/r#6")),
-        (stack_wait("o/r", "head abc1234", [8]), _tickets("o/r#8")),
+        (conflict_wait, _tickets("o/r#4", notes={"o/r#4": "conflicts with it"})),
+        (
+            stack_wait("o/r", "branch factory/issue-7", [5, 6]),
+            _tickets("o/r#5", "o/r#6", notes={"o/r#6": "branch factory/issue-7 carries their commits"}),
+        ),
+        (stack_wait("o/r", "head abc1234", [8]), _tickets("o/r#8", notes={"o/r#8": "head abc1234 carries its commits"})),
     ]
     for wait, expected in cases:
         assert dashboard._blocked_by(wait.reason, "o/r") == expected, wait.reason
@@ -802,14 +811,20 @@ def test_blocked_by_reads_what_the_feeder_writes() -> None:
         ("waiting on #2", _tickets("o/r#2")),
         (
             "waiting on #2, #3 (closed as not planned), AUT-7 (not found), acme/widgets#9 (status unreadable)",
-            _tickets("o/r#2", "o/r#3", "AUT-7", "acme/widgets#9"),
+            _tickets("o/r#2", "o/r#3", "AUT-7", "acme/widgets#9", notes={
+                "o/r#3": "closed as not planned", "AUT-7": "not found", "acme/widgets#9": "status unreadable",
+            }),
         ),
-        ("waiting on #5 (branch factory/issue-7 carries its commits)", _tickets("o/r#5")),
+        (
+            "waiting on #5 (branch factory/issue-7 carries its commits)",
+            _tickets("o/r#5", notes={"o/r#5": "branch factory/issue-7 carries its commits"}),
+        ),
+        ("waiting on #5 (see #6, AUT-1)", _tickets("o/r#5", notes={"o/r#5": "see #6, AUT-1"})),
         (
             "waiting on file lib/dashboard.py held by #2, acme/widgets#3",
             [
-                {"kind": "file", "ref": "o/r#2", "path": "lib/dashboard.py"},
-                {"kind": "file", "ref": "acme/widgets#3", "path": "lib/dashboard.py"},
+                {"kind": "file", "ref": "o/r#2", "path": "lib/dashboard.py", "note": None},
+                {"kind": "file", "ref": "acme/widgets#3", "path": "lib/dashboard.py", "note": None},
             ],
         ),
         ("waiting on a blocker cycle: #1 -> #3 -> #2 -> #1", _tickets("o/r#3", "o/r#2")),
@@ -842,6 +857,13 @@ def test_blocked_by_is_empty_for_any_other_reason(reason: object) -> None:
     assert dashboard._blocked_by(reason, "o/r") == []
 
 
+def test_the_config_doc_names_every_blocked_by_key() -> None:
+    doc = (Path(__file__).parents[1] / "docs" / "architecture" / "config.md").read_text()
+    (entry,) = dashboard._blocked_by("waiting on #2 (not found)", "o/r")
+    assert entry == {"kind": "ticket", "ref": "o/r#2", "path": None, "note": "not found"}
+    assert f"`{{{', '.join(entry)}}}`" in doc
+
+
 def test_feeder_waiting_states_are_feeder_states() -> None:
     assert set(dashboard.FEEDER_WAITING) <= set(feeder.STATES)
 
@@ -856,20 +878,52 @@ def test_waiting_feeder_items_carry_blocked_by(tmp_path: Path) -> None:
         ("203", "waiting-capacity", "waiting on a free lane"),
         ("204", "waiting-blocked", "main CI unreadable for main"),
         ("205", "fed", "waiting on #9"),
+        ("206", "waiting-blocked", f"waiting on #8 (held by {GH_CLASSIC})"),
     ]
     with sqlite3.connect(db) as connection:
         for issue, state, reason in rows:
             add_feeder_item(connection, "maxharris1/cleffy", issue, "t", state=state, reason=reason)
     items = {item["issue"]: item for item in collect_snapshot(db, log, now=NOW)["feeder"]["items"]}
     assert items["201"]["reason"].endswith("…")
-    assert items["201"]["blocked_by"] == _tickets(*(f"maxharris1/cleffy#{n}" for n in range(100, 120)))
+    refs = [f"maxharris1/cleffy#{n}" for n in range(100, 120)]
+    assert items["201"]["blocked_by"] == _tickets(*refs, notes=dict.fromkeys(refs, "status unreadable"))
     assert items["202"]["blocked_by"] == [
-        {"kind": "file", "ref": "maxharris1/cleffy#7", "path": "lib/[redacted-token].py"}
+        {"kind": "file", "ref": "maxharris1/cleffy#7", "path": "lib/[redacted-token].py", "note": None}
     ]
     assert items["203"]["blocked_by"] == []
     assert items["204"]["blocked_by"] == []
     assert items["205"]["reason"] == "waiting on #9"
     assert "blocked_by" not in items["205"]
+    assert items["206"]["blocked_by"] == _tickets("maxharris1/cleffy#8", notes={"maxharris1/cleffy#8": "held by [redacted-token]"})
+
+
+def _gates(db: Path, log: Path) -> dict[str, backlog.Gate]:
+    return {gate.key: gate for gate in backlog.gates(collect_snapshot(db, log, now=NOW))}
+
+
+def test_a_full_length_repo_joins_its_gates_to_their_tickets(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    repo = "a" * 39 + "/" + "b" * 100
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, repo, "52", state="waiting-max")
+        for issue, reason in (("2", "waiting on #1"), ("3", "waiting on #2"), ("105", "waiting on #52")):
+            add_feeder_item(connection, repo, issue, "t", state="waiting-blocked", reason=reason)
+    gates = _gates(db, log)
+    first = gates[backlog.ticket_key(repo, "1")]
+    assert ([item["issue"] for item in first.starts], [item["issue"] for item in first.then]) == (["2"], ["3"])
+    assert gates[backlog.ticket_key(repo, "52")].who.kind == "you"
+
+
+def test_the_driver_owns_a_flag_past_the_driver_inbox_cap(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    flags = range(1000, 1001 + dashboard.DRIVER_INBOX_LIMIT)
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "INSERT INTO needs_attention (repo, ticket_id, reason, detail, raised_at) VALUES (?, ?, 'ci-stale', '', ?)",
+            [("o/r", str(n), NOW - 10_000 + n) for n in flags],
+        )
+        add_feeder_item(connection, "o/r", "124", "t", state="waiting-blocked", reason=f"waiting on #{flags[-1]}")
+    assert _gates(db, log)[f"o/r#{flags[-1]}"].who.kind == "driver"
 
 
 def test_ticket_rows_have_a_null_title_without_a_feeder_table(tmp_path: Path) -> None:

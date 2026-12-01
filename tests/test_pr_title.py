@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import _ticket_ref, collect_snapshot, render_pages
+from lib.dashboard import REPO_LIMIT, _clean, _ticket_ref, collect_snapshot, render_pages
 from lib.dashboard_page import _ticket
 from lib.github_actions import GhResult, GitHubAdapterError, LinearReviewActions
 from lib.pr_title import SOURCES_TABLE, github_source, label, prefixed
@@ -298,7 +298,7 @@ def test_the_live_page_script_shows_the_issue_first_too(tmp_path: Path) -> None:
     assert "owner/repo#115 (PR #116)" in tickets
 
 
-@pytest.mark.parametrize("repo", ["owner/" + "r" * 100, "owner/" + "r" * 130])
+@pytest.mark.parametrize("repo", ["owner/" + "r" * REPO_LIMIT, "owner/" + "r" * (REPO_LIMIT + 30)])
 def test_the_dashboard_finds_the_source_of_a_repo_too_long_to_show_whole(
     tmp_path: Path, repo: str
 ) -> None:
@@ -329,7 +329,8 @@ def test_the_dashboard_finds_the_source_of_a_ticket_id_too_long_to_show_whole() 
 def test_each_long_repo_keeps_its_own_source_when_the_shown_names_match(tmp_path: Path) -> None:
     dispatcher, _ = setup(tmp_path, now=[1_800_000_000.0])
     go = comment("c1", GO.format(state="building"), author="grok-login")
-    repos = ["owner/" + "r" * 94 + suffix for suffix in "ab"]
+    repos = ["owner/" + "r" * REPO_LIMIT + suffix for suffix in "ab"]
+    assert _clean(repos[0], REPO_LIMIT) == _clean(repos[1], REPO_LIMIT)
     tracked = tuple(
         titled_ticket(comments=(go,), repo=repo, source=source)
         for repo, source in zip(repos, ("#115", "#114"))
@@ -349,7 +350,7 @@ def test_each_long_repo_keeps_its_own_source_when_the_shown_names_match(tmp_path
     page = render_pages(snapshot)["index.html"]
     assert "#115 (PR #116)" in page
     assert "#114 (PR #116)" in page
-    assert "r" * 93 + "…#116" not in page
+    assert _clean(repos[0], REPO_LIMIT).split("/")[1] + "#116" not in page
 
 
 def test_a_github_pr_with_no_source_issue_still_links_its_pr(tmp_path: Path) -> None:

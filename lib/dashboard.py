@@ -148,13 +148,14 @@ looked up in the whole feeder_items table by repo (casefolded) and issue
 match or no table.
 
 Blockers (#1757): each feeder item in FEEDER_WAITING carries `blocked_by`,
-a list of {kind, ref, path} read from its raw stored waiting_reason. `kind`
-is `ticket` or `file`, and `path` is the held file or null. A `#N` label
-takes the item's repo, and `ref` and `path` go through `_clean`. Three
-whole reasons are read: `waiting on <labels>` drops each bracket note,
-`waiting on file <path> held by <labels>` gives `file` entries, and
-`waiting on a blocker cycle: A -> B -> A` drops the item itself at both
-ends of the loop. Anything else gives [], and other items have no key.
+a list of {kind, ref, path, note} read from its raw stored waiting_reason.
+`kind` is `ticket` or `file`, `path` is the held file or null, and `note`
+is the label's bracket note (such as `status unreadable`) or null. A `#N`
+label takes the item's repo, and `ref`, `path` and `note` go through
+`_clean`. Three whole reasons are read: `waiting on <labels>` keeps each
+bracket note, `waiting on file <path> held by <labels>` gives `file`
+entries, and `waiting on a blocker cycle: A -> B -> A` drops the item
+itself at both ends of the loop. Anything else gives [], and other items have no key.
 
 Ticket records (#530): tickets.json holds one record per tracked ticket
 (the tickets in status.json's `tickets`), built from the database whether
@@ -336,6 +337,7 @@ ATTENTION_REASONS = (
     attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH, maint_weekly.MAINT_WEEKLY_FAILED,
 )
 DRIVER_INBOX_LIMIT = 200
+REPO_LIMIT = 39 + 1 + 100
 PULL_STATES = ("queued", "claimed", "acked", "done")
 _WAKE_COLUMNS = {"pull_state", "payload", "claimed_by", "claimed_at", "finished_at", "result", "created_at"}
 
@@ -746,6 +748,7 @@ _WAIT_REPO = r"[\w.-]{1,39}/[\w.-]{1,100}"
 _WAIT_LABEL = rf"(?:(?:{_WAIT_REPO})?#[1-9][0-9]{{0,9}}|[A-Z][A-Z0-9]{{0,9}}-[1-9][0-9]{{0,9}})"
 _WAIT_NOTE = r" \([^()]*\)"
 _WAIT_PART = rf"{_WAIT_LABEL}(?:{_WAIT_NOTE})?"
+_WAIT_NOTED = rf"({_WAIT_LABEL})(?: \(([^()]*)\))?"
 _WAIT_REASON = re.compile(
     "waiting on (?:"
     rf"a blocker cycle: (?P<cycle>{_WAIT_LABEL}(?: -> {_WAIT_LABEL})+)"
@@ -765,18 +768,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     path = match["path"]
     if match["cycle"]:
         loop = match["cycle"].split(" -> ")
-        labels = [label for label in loop[1:-1] if label != loop[0]] if loop[0] == loop[-1] else []
+        labels = [(label, None) for label in loop[1:-1] if label != loop[0]] if loop[0] == loop[-1] else []
     elif path:
-        labels = match["holders"].split(", ")
+        labels = [(label, None) for label in match["holders"].split(", ")]
     else:
-        labels = re.sub(_WAIT_NOTE, "", match["labels"]).split(", ")
+        labels = re.findall(_WAIT_NOTED, match["labels"], re.ASCII)
     return [
         {
             "kind": "file" if path else "ticket",
             "ref": _clean(repo + label if label.startswith("#") else label, 160),
             "path": _clean(path) if path else None,
+            "note": _clean(note) if note else None,
         }
-        for label in labels
+        for label, note in labels
     ]
 
 
@@ -1335,7 +1339,7 @@ def _ci_labels(text: object) -> list[str]:
 def _ci_pool_reads(connection: sqlite3.Connection, now: float) -> list[dict]:
     return [
         {
-            "repo": _clean(row["repo"], 100),
+            "repo": _clean(row["repo"], REPO_LIMIT),
             "read_at": epoch.read(row["read_at"]),
             "age_seconds": _age(now, row["read_at"]),
             "ok": bool(row["ok"]),
@@ -1360,7 +1364,7 @@ def _ci_pool(connection: sqlite3.Connection, now: float, tables: set[str]) -> di
         "reads": reads,
         "runners": [
             {
-                "repo": _clean(row["repo"], 100),
+                "repo": _clean(row["repo"], REPO_LIMIT),
                 "name": _clean(row["name"], 64),
                 "os": _clean(row["os"], 32),
                 "status": _enum(row["status"], CI_RUNNER_STATUSES),
@@ -1516,7 +1520,7 @@ def _qa(
             run_id = str(row["run_id"])
             reported = state == "reported" and row["finished_at"] is not None
             runs.append({
-                "repo": _clean(row["repo"], 100),
+                "repo": _clean(row["repo"], REPO_LIMIT),
                 "ticket_id": _clean(row["ticket_id"], 64),
                 "runner": _enum(row["runner"], QA_RUNNERS),
                 "arm": _enum(row["arm"], QA_ARMS),
@@ -1534,7 +1538,7 @@ def _qa(
     ).fetchall()) if lanes else {}
     runners = [{"runner": name, "open": int(open_lanes.get(name, 0))} for name in QA_RUNNERS]
     queued = [
-        {"repo": _clean(repo, 100), "count": int(count)}
+        {"repo": _clean(repo, REPO_LIMIT), "count": int(count)}
         for repo, count in connection.execute(
             "SELECT repo, COUNT(*) FROM jobs WHERE action = 'qa' AND state = 'queued' GROUP BY repo ORDER BY repo"
         )
@@ -1705,11 +1709,10 @@ def _ticket_ref(
     sources: dict[tuple[str, str], tuple[str | None, str | None]],
     repo: object,
     ticket_id: object,
-    repo_limit: int = 100,
 ) -> dict:
     """Issue #115: a row's shown repo and ticket id, with its source issue and PR
     found by the stored identifiers before `_clean` can cut them short."""
-    ref = {"repo": _clean(repo, repo_limit), "ticket_id": _clean(ticket_id, 64)}
+    ref = {"repo": _clean(repo, REPO_LIMIT), "ticket_id": _clean(ticket_id, 64)}
     found = sources.get((str(repo).casefold(), str(ticket_id)))
     if found is not None:
         ref["source"] = found[0] if found[0] is not None and SOURCE.fullmatch(found[0]) else None
@@ -2547,7 +2550,7 @@ def _read_db(
             **feeder_counts(connection),
             "items": [
                 {
-                    "repo": _clean(item["repo"], 120),
+                    "repo": _clean(item["repo"], REPO_LIMIT),
                     "issue": _clean(item["issue"], 64),
                     "title": _clean(item["title"], 120),
                     "state": _enum(item["state"], FEEDER_STATES),
@@ -2587,7 +2590,7 @@ def _read_db(
             """
         ):
             flag = {
-                **_ticket_ref(sources, row["repo"], row["ticket_id"], 120),
+                **_ticket_ref(sources, row["repo"], row["ticket_id"]),
                 "reason": _enum(row["reason"], ATTENTION_REASONS),
                 "detail": _clean(row["detail"]) if row["detail"] is not None else "",
             }
