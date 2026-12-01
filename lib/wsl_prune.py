@@ -15,10 +15,12 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
 - qa-scratch: QA lane scratch in /tmp (factory-qa-claude checkouts, lanes and
   sessions; factory-qa-repos; factory-qa-cursor lanes; factory-qa-lane; the
   local Docker work root) untouched 72 h, 24 h while its root is over
-  20 GiB. `.lock` files and `launches/` stay. An entry its producer locks
-  (`<name>.lock` for a claude checkout, `<stem>.lock` for lanes, sessions and
-  repos) is aged and removed under that lock, which the prune creates when
-  missing as the producer does; an entry whose lock is held stays.
+  20 GiB. Lock files (regular files named `*.lock`) and `launches/` stay. An
+  entry its producer locks (`<name>.lock` for a claude checkout, and also the
+  checkout's `<name>.lock` for its `.<name>.init` staging; `<stem>.lock` for
+  lanes, sessions and repos) is aged and removed under that lock, which the
+  prune creates when missing as the producer does; an entry whose lock is
+  held stays.
 - npm: `~/.npm/_cacache` while over 1 GiB; `_npx/*` untouched 7 d.
 - playwright: `~/.cache/ms-playwright/<browser>-<rev>` untouched 7 d, except
   each browser's newest rev.
@@ -34,6 +36,25 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   stays whole; a worker that cannot be placed in a runner home keeps every
   runner. Another user's runner is reported `not-owner`, an unreadable one
   `unreadable`; both leave the other homes swept.
+- bot-homes (#2286): each bot login on the orch host (`device_deploy.targets`
+  on machines.yml's `orch_host`), reached over its ssh login as
+  `orch cleanup` does. There `orch prune device [--dry-run]`, from the bot's
+  own checkout, sweeps the bot's own trees and prints one `orch-prune:` JSON
+  line with each device class's result:
+  - qa-claude: `~/factory-work/qa-claude/checkouts/*/*` untouched 72 h under
+    its checkout lock, then `qa-claude/repos/*.git` untouched 14 d under its
+    cache lock while none of that repo's checkouts is left (lock paths from
+    lib/qa_runners/_claude_cloud_exec.py). `launches/` is never a candidate.
+    An interrupted `.<name>.init` staging is aged under its checkout's lock
+    too. A directory named `*.lock` is a repo or checkout, not a lock file.
+  - npm, playwright, deno: the bot's caches under the caps above.
+  Before a class lists anything, each fixed directory from `$HOME` down to
+  its root (`factory-work`, `qa-claude`, `checkouts`, `repos`; `.npm`,
+  `_npx`; `.cache`, `ms-playwright`, `deno`) is checked: a symlinked or
+  foreign one is reported `root-symlink` or `not-owner` and not listed.
+  The device step takes no path from the host and lists only those trees,
+  never `$HOME` or a credential dir. A failed login is reported in the
+  class's error; the other logins and classes still run.
 
 An entry is aged after its locks are taken, and kept `unreadable` when any
 part of its tree cannot be read.
@@ -77,19 +98,34 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from lib import health, job_cleanup, job_leftovers, state_backup
-from lib.remote import CaptureTransport, SshTransport
+from lib.device_deploy import PICK_PYTHON, Target, targets
+from lib.machines_yml import orch_host
+from lib.qa_runners import _claude_cloud_exec as claude_exec
+from lib.remote import SSH_UNREACHABLE, CaptureTransport, SshTransport, _login, _marked, ssh_argv
 
 ALREADY_RUNNING = 75
 LOCK = "wsl-prune.lock"
+DEVICE_MARK = "orch-prune:"
+QA_CLAUDE = Path("factory-work") / "qa-claude"
 TMP = Path("/tmp")
 GIB = 2**30
 DAY = 86400
-QA_LOCKS: dict[str, dict[str, str | None]] = {
-    "factory-qa-claude": {"checkouts/*/*": "{name}.lock", "lanes/*": "{stem}.lock",
-                          "sessions/*": "{stem}.lock"},
-    "factory-qa-repos": {"*": "{stem}.lock"},
-    "factory-qa-cursor": {"lanes/*": "{stem}.lock"},
-    "factory-qa-lane": {"*": None},
+
+
+def _stem_lock(entry: Path) -> tuple[Path, ...]:
+    return (entry.with_name(f"{entry.stem}.lock"),)
+
+
+def _no_lock(entry: Path) -> tuple[Path, ...]:
+    return ()
+
+
+QA_LOCKS: dict[str, dict[str, Callable[[Path], tuple[Path, ...]]]] = {
+    "factory-qa-claude": {"checkouts/*/*": claude_exec.checkout_entry_locks,
+                          "lanes/*": _stem_lock, "sessions/*": _stem_lock},
+    "factory-qa-repos": {"*": _stem_lock},
+    "factory-qa-cursor": {"lanes/*": _stem_lock},
+    "factory-qa-lane": {"*": _no_lock},
 }
 PLAYWRIGHT_BUILD = re.compile(r"(.+)-(\d+)")
 DOCKER_PRUNES = {"images": "image", "build-cache": "builder"}
@@ -101,10 +137,14 @@ RUNNER_WORKER = "Runner.Worker"
 
 @dataclass(frozen=True)
 class Context:
-    db: Path
-    machines: Path | None
     now: float
     dry_run: bool
+
+
+@dataclass(frozen=True)
+class HostContext(Context):
+    db: Path
+    machines: Path | None
     transport: CaptureTransport
 
 
@@ -140,6 +180,12 @@ class Candidate:
 @dataclass(frozen=True)
 class PruneClass:
     name: str
+    sweep: Callable[[HostContext], ClassResult]
+
+
+@dataclass(frozen=True)
+class DeviceClass:
+    name: str
     sweep: Callable[[Context], ClassResult]
 
 
@@ -152,7 +198,7 @@ class RunReport:
     classes: dict[str, ClassResult]
 
 
-def _job_checkouts(ctx: Context) -> ClassResult:
+def _job_checkouts(ctx: HostContext) -> ClassResult:
     outcomes = job_cleanup.run(ctx.db, health.load_machines(ctx.machines), ctx.transport,
                                now=ctx.now, grace_hours=job_cleanup.DEFAULT_GRACE_HOURS,
                                dry_run=ctx.dry_run)
@@ -173,7 +219,7 @@ def _job_checkouts(ctx: Context) -> ClassResult:
     return ClassResult.of(removed, kept, ctx.dry_run, errors)
 
 
-def _db_copies(ctx: Context) -> ClassResult:
+def _db_copies(ctx: HostContext) -> ClassResult:
     rolling = state_backup.default_backup_path()
     directories = {path.resolve(): path for path in (rolling.parent, ctx.db.parent)}
     removed, kept = state_backup.prune_unlabelled(
@@ -245,34 +291,58 @@ def _settle(ctx: Context, candidates: list[Candidate]) -> ClassResult:
     return ClassResult.of(removed, kept, ctx.dry_run, [])
 
 
+def _refused(root: Path) -> str | None:
+    return ("root-symlink" if root.is_symlink()
+            else "not-owner" if root.lstat().st_uid != os.getuid() else None)
+
+
+def _home_tree(relative: Path | str) -> list[Path]:
+    parts = Path(relative).parts
+    return [Path.home().joinpath(*parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+def _guard(tops: list[Path]) -> Candidate | None:
+    for top in tops:
+        if os.path.lexists(top) and (refused := _refused(top)):
+            return Candidate(top, "", refused)
+    return None
+
+
+def _is_lock(entry: Path) -> bool:
+    try:
+        return entry.name.endswith(".lock") and stat.S_ISREG(os.lstat(entry).st_mode)
+    except OSError:
+        return False
+
+
 def _qa_scratch(ctx: Context) -> ClassResult:
     docker_root = Path(os.environ.get("ORCH_QA_DOCKER_WORK_ROOT") or TMP / "factory-qa-lanes")
-    roots = {TMP / name: locks for name, locks in QA_LOCKS.items()} | {docker_root: {"*": None}}
+    roots = {TMP / name: locks for name, locks in QA_LOCKS.items()} | {docker_root: {"*": _no_lock}}
     candidates = []
     for root, locks in roots.items():
         if not os.path.lexists(root):
             continue
-        refused = ("root-symlink" if root.is_symlink()
-                   else "not-owner" if root.lstat().st_uid != os.getuid() else None)
-        if refused:
+        if refused := _refused(root):
             candidates.append(Candidate(root, "", refused))
             continue
         cap = DAY if job_cleanup.disk_bytes([root]) > 20 * GIB else 3 * DAY
         candidates += [
-            Candidate(root, str(entry.relative_to(root)),
-                      locks=(entry.with_name(lock.format(name=entry.name, stem=entry.stem)),)
-                      if lock else (),
+            Candidate(root, str(entry.relative_to(root)), locks=locks_of(entry),
                       under_lock=(functools.partial(_young, entry, ctx.now, cap),))
-            for pattern, lock in locks.items() for entry in sorted(root.glob(pattern))
-            if not entry.name.endswith(".lock")]
+            for pattern, locks_of in locks.items() for entry in sorted(root.glob(pattern))
+            if not _is_lock(entry)]
     return _settle(ctx, candidates)
 
 
 def _npm(ctx: Context) -> ClassResult:
     root = Path.home() / ".npm"
+    if refused := _guard(_home_tree(".npm")):
+        return _settle(ctx, [refused])
     cacache = root / "_cacache"
     candidates = [Candidate(root, "_cacache", None if job_cleanup.disk_bytes([cacache]) > GIB
                             else "under-cap")] if cacache.exists() else []
+    if refused := _guard([root / "_npx"]):
+        return _settle(ctx, [*candidates, refused])
     candidates += [Candidate(root, str(entry.relative_to(root)),
                              under_lock=(functools.partial(_young, entry, ctx.now, 7 * DAY),))
                    for entry in sorted(root.glob("_npx/*"))]
@@ -281,6 +351,8 @@ def _npm(ctx: Context) -> ClassResult:
 
 def _playwright(ctx: Context) -> ClassResult:
     root = Path.home() / ".cache" / "ms-playwright"
+    if refused := _guard(_home_tree(".cache/ms-playwright")):
+        return _settle(ctx, [refused])
     builds = [(entry, found[1], int(found[2])) for entry in sorted(root.glob("*"))
               if entry.is_dir() and (found := PLAYWRIGHT_BUILD.fullmatch(entry.name))]
     newest: dict[str, int] = {}
@@ -294,6 +366,8 @@ def _playwright(ctx: Context) -> ClassResult:
 
 def _deno(ctx: Context) -> ClassResult:
     root = Path.home() / ".cache" / "deno"
+    if refused := _guard(_home_tree(".cache/deno")):
+        return _settle(ctx, [refused])
     entries = [root / name for name in ("deps", "gen", "npm") if os.path.lexists(root / name)]
     keep = None if job_cleanup.disk_bytes(entries) > GIB else "under-cap"
     return _settle(ctx, [Candidate(root, entry.name, keep) for entry in entries])
@@ -426,6 +500,103 @@ def _runner_work(ctx: Context) -> ClassResult:
     return _settle(ctx, candidates)
 
 
+def _children(directory: Path) -> list[Path]:
+    try:
+        with os.scandir(directory) as found:
+            paths = [Path(entry.path) for entry in found]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return sorted(path for path in paths if not _is_lock(path))
+
+
+def _checkouts_left(repo: Path, gone: set[str]) -> str | None:
+    return "checkouts-left" if any(str(entry) not in gone for entry in _children(repo)) else None
+
+
+def _qa_claude(ctx: Context) -> ClassResult:
+    root = Path.home() / QA_CLAUDE
+    checkouts, mirrors = root / "checkouts", root / "repos"
+    if refused := _guard([*_home_tree(QA_CLAUDE), checkouts, mirrors]):
+        return _settle(ctx, [refused])
+    candidates = []
+    for repo in _children(checkouts):
+        if repo.is_symlink() or not repo.is_dir():
+            candidates.append(Candidate(root, str(repo.relative_to(root)), "not-a-repo"))
+            continue
+        candidates += [
+            Candidate(root, str(entry.relative_to(root)),
+                      locks=claude_exec.checkout_entry_locks(entry),
+                      under_lock=(functools.partial(_young, entry, ctx.now, 3 * DAY),))
+            for entry in _children(repo)]
+    swept = _settle(ctx, candidates)
+    gone = set(swept.removed)
+    left = _settle(ctx, [
+        Candidate(root, str(mirror.relative_to(root)),
+                  locks=(claude_exec.cache_lock_path(mirror),),
+                  under_lock=(functools.partial(_checkouts_left, checkouts / mirror.stem, gone),
+                              functools.partial(_young, mirror, ctx.now, 14 * DAY)))
+        for mirror in _children(mirrors) if mirror.suffix == ".git"])
+    return ClassResult.of(swept.removed | left.removed, swept.kept | left.kept, ctx.dry_run, [])
+
+
+DEVICE_CLASSES: tuple[DeviceClass, ...] = (
+    DeviceClass("qa-claude", _qa_claude),
+    DeviceClass("npm", _npm),
+    DeviceClass("playwright", _playwright),
+    DeviceClass("deno", _deno),
+)
+
+
+def device_script(checkout: str, *, dry_run: bool) -> str:
+    body = PICK_PYTHON + 'cd -- "$1" || exit 3; exec "$py" ./bin/orch prune device'
+    return _login(body + (" --dry-run" if dry_run else ""), "orch-prune", (checkout,))
+
+
+def _login_result(transport: CaptureTransport, target: Target,
+                  dry_run: bool) -> dict[str, ClassResult] | str:
+    try:
+        result = transport.call(ssh_argv(target.remote, device_script(target.checkout,
+                                                                      dry_run=dry_run)),
+                                timeout=job_cleanup.TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"ssh did not finish ({type(exc).__name__})"
+    if result.code == SSH_UNREACHABLE:
+        return "ssh failed"
+    said = _marked(result.stdout, DEVICE_MARK)
+    if result.code != 0 or said is None:
+        detail = (result.stderr.strip().splitlines() or [""])[-1]
+        return f"device step exited {result.code}" + (f": {detail}" if detail else "")
+    try:
+        return {name: ClassResult({key: int(size) for key, size in found["removed"].items()},
+                                  {key: str(reason) for key, reason in found["kept"].items()},
+                                  dry_run, found["error"] and str(found["error"]))
+                for name, found in json.loads(said).items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "device step printed an unreadable report"
+
+
+def _bot_homes(ctx: HostContext) -> ClassResult:
+    config = health.load_machines(ctx.machines)
+    host = orch_host(config)
+    removed: dict[str, int] = {}
+    kept: dict[str, str] = {}
+    errors = []
+    for target in targets(config):
+        if target.device != host:
+            continue
+        label = f"{target.remote.user}@{target.device}"
+        outcome = _login_result(ctx.transport, target, ctx.dry_run)
+        if isinstance(outcome, str):
+            errors.append(f"{label}: {outcome}")
+            continue
+        for name, result in outcome.items():
+            removed.update({f"{label} {name}: {key}": size for key, size in result.removed.items()})
+            kept.update({f"{label} {name}: {key}": reason for key, reason in result.kept.items()})
+            if result.error:
+                errors.append(f"{label} {name}: {result.error}")
+    return ClassResult(removed, kept, ctx.dry_run, "; ".join(errors) or None)
+
+
 CLASSES: tuple[PruneClass, ...] = (
     PruneClass("job-checkouts", _job_checkouts),
     PruneClass("db-copies", _db_copies),
@@ -435,6 +606,7 @@ CLASSES: tuple[PruneClass, ...] = (
     PruneClass("deno", _deno),
     PruneClass("docker", _docker),
     PruneClass("runner-work", _runner_work),
+    PruneClass("bot-homes", _bot_homes),
 )
 
 
@@ -512,11 +684,10 @@ def _used(statvfs: Callable[[str], os.statvfs_result]) -> tuple[int, int]:
     return (found.f_blocks - found.f_bfree) * found.f_frsize, found.f_blocks * found.f_frsize
 
 
-def run(ctx: Context, names: list[str], *,
-        statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> RunReport:
-    used_before, total = _used(statvfs)
+def _sweep(ctx: Context, classes: tuple[PruneClass | DeviceClass, ...],
+           names: list[str]) -> dict[str, ClassResult]:
     results = {}
-    for prune_class in CLASSES:
+    for prune_class in classes:
         if prune_class.name not in names:
             continue
         try:
@@ -525,8 +696,22 @@ def run(ctx: Context, names: list[str], *,
             traceback.print_exc()
             results[prune_class.name] = ClassResult({}, {}, ctx.dry_run,
                                                     error=f"{type(exc).__name__}: {exc}")
+    return results
+
+
+def run(ctx: HostContext, names: list[str], *,
+        statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> RunReport:
+    used_before, total = _used(statvfs)
+    results = _sweep(ctx, CLASSES, names)
     used_after, _ = _used(statvfs)
     return RunReport(used_before, used_after, total, ctx.dry_run, results)
+
+
+def device_step(ctx: Context) -> str:
+    return json.dumps({name: {"removed": result.removed, "kept": result.kept,
+                              "error": result.error}
+                       for name, result in _sweep(ctx, DEVICE_CLASSES,
+                                                  [c.name for c in DEVICE_CLASSES]).items()})
 
 
 def _gib(size: int) -> str:
@@ -557,7 +742,10 @@ def report_lines(report: RunReport, *, verbose: bool) -> list[str]:
     return lines
 
 
-USAGE = "orch prune run [--dry-run] [--only CLASS]... [-v] [--db PATH] [--machines PATH]"
+USAGE = """\
+orch prune run [--dry-run] [--only CLASS]... [-v] [--db PATH] [--machines PATH]
+orch prune device [--dry-run]  (run over a bot's ssh login by the bot-homes class)
+"""
 
 
 def main(argv: list[str], *, clock: Callable[[], float] = time.time,
@@ -571,10 +759,15 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
     host.add_argument("-v", "--verbose", action="store_true")
     host.add_argument("--db", type=Path)
     host.add_argument("--machines", type=Path)
+    device = commands.add_parser("device", prog="orch prune device")
+    device.add_argument("--dry-run", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
+    if args.command == "device":
+        print(DEVICE_MARK, device_step(Context(clock(), args.dry_run)), flush=True)
+        return 0
     db = args.db or Path(os.environ.get("ORCH_DB")
                          or Path.home() / ".local/state/factory/orch.db")
     if not db.is_file():
@@ -587,8 +780,8 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         except BlockingIOError:
             print(f"wsl-prune: another prune holds {lock_path}", flush=True)
             return ALREADY_RUNNING
-        ctx = Context(db, args.machines, clock(), args.dry_run,
-                      transport if transport is not None else SshTransport())
+        ctx = HostContext(clock(), args.dry_run, db, args.machines,
+                          transport if transport is not None else SshTransport())
         report = run(ctx, args.only or [c.name for c in CLASSES], statvfs=statvfs)
     for line in report_lines(report, verbose=args.verbose):
         print(line, flush=True)
