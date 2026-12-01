@@ -31,6 +31,7 @@ class Gate(NamedTuple):
     who: Who
     starts: list[dict]
     then: list[dict]
+    ticket: dict | None
 
 
 class _Context(NamedTuple):
@@ -40,6 +41,7 @@ class _Context(NamedTuple):
     tickets: dict[str, str | None]
     waiting: frozenset[str]
     repos: frozenset[str]
+    tracked: dict[str, dict]
 
 
 def ticket_key(repo: str, ticket_id: object) -> str:
@@ -80,6 +82,7 @@ def _context(snapshot: dict, items: list[dict]) -> _Context:
             str(row.get("repo") or "").casefold()
             for row in [*(snapshot.get("projects") or []), *items, *tickets]
         ),
+        tracked={key: row for row in [*tickets, *(snapshot.get("running") or [])] for key in _row_keys(row)},
     )
 
 
@@ -116,6 +119,8 @@ def _factory(ctx: _Context, key: str, blocker: dict | None) -> Who | None:
 
 
 def _nobody(ctx: _Context, key: str, blocker: dict | None) -> Who | None:
+    if blocker["note"]:
+        return None
     if _LINEAR.fullmatch(key) or key.rpartition("#")[0] in ctx.repos:
         return Who("nobody", "nobody yet", None, None, None)
     return None
@@ -148,7 +153,7 @@ def gates(snapshot: dict) -> list[Gate]:
                 starts.append(item)
 
     def blocker(entries: list[dict | None]) -> dict | None:
-        return next((entry for entry in entries if entry and entry["note"] in _UNREADABLE), entries[0])
+        return min(entries, key=lambda entry: (entry["note"] not in _UNREADABLE, not entry["note"]) if entry else ())
 
     def then(starts: list[dict]) -> list[dict]:
         released = {key for item in starts for key in _item_keys(item)}
@@ -159,7 +164,7 @@ def gates(snapshot: dict) -> list[Gate]:
 
     out = [
         Gate(key, entry, next(filter(None, (resolve(ctx, key, entry) for resolve in _WHO)), _UNKNOWN),
-             starts, then(starts))
+             starts, then(starts), ctx.tracked.get(key))
         for key, entries, starts in rows.values()
         for entry in [blocker(entries)]
     ]
@@ -208,7 +213,14 @@ def _strip(key: str, tone: str, bot: str | None = None) -> str:
     return px_strip(key, effect="static", tint=TINT[tone], height=8)
 
 
-def _way(blocker: dict | None) -> str:
+def gate_id(gate: Gate) -> str:
+    if gate.blocker is None:
+        return "none"
+    return f"{gate.key} {gate.blocker['path']}" if gate.blocker["kind"] == "file" else gate.key
+
+
+def _way(gate: Gate) -> str:
+    blocker = gate.blocker
     if blocker is None:
         return "no blocker named"
     ref = blocker["ref"]
@@ -218,7 +230,7 @@ def _way(blocker: dict | None) -> str:
         head = f'<b class="m">{_e(ref)}</b>'
     else:
         repo, number = ref.rsplit("#", 1)
-        href = ticket_page_href({"repo": repo, "ticket_id": number})
+        href = ticket_page_href(gate.ticket or {"repo": repo, "ticket_id": number})
         head = f'<a class="m" href="{_e(href)}">{_e(_ref_label(ref))}</a>'
     note = f'<span class="gate-note">{_e(blocker["note"])}</span>' if blocker["note"] else ""
     return head + note
@@ -230,7 +242,7 @@ def _who(gate: Gate) -> str:
     text = _e(_WHO_TEXT.get(who.kind, str)(who.text))
     detail = f" · {_e(who.detail)}" if who.detail else ""
     link = f'<a href="{_e(who.href)}">Decide it →</a>' if who.href else ""
-    strip = _strip(f"gate-{gate.key or 'none'}", tone, who.bot)
+    strip = _strip(f"gate-{gate_id(gate)}", tone, who.bot)
     return f'{strip}<span class="who-{tone}">{text}{detail}</span>{link}'
 
 
@@ -238,8 +250,8 @@ def _row(gate: Gate) -> str:
     chips = "".join(f'<span class="tk">{_e(label)}</span>' for label in _labels(gate.starts))
     then = " ".join(_e(label) for label in _labels(gate.then))
     return (
-        f'<li class="gate" data-gate="{_e(gate.key or "none")}">'
-        f'<div class="gate-way">{_way(gate.blocker)}</div>'
+        f'<li class="gate" data-gate="{_e(gate_id(gate))}">'
+        f'<div class="gate-way">{_way(gate)}</div>'
         f'<div class="gate-who">{_who(gate)}</div>'
         f'<div class="gate-starts"><b class="gate-n">{len(gate.starts)}</b>{chips}</div>'
         f'<div class="gate-then">{then}</div></li>'

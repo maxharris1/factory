@@ -6,12 +6,16 @@ import copy
 import html
 import json
 import re
+import urllib.parse
 from pathlib import Path
 
 import pytest
 
 from lib.dashboard import _blocked_by
 from lib.dashboard_pages import backlog
+from lib.dashboard_pages.ticket_detail import resolve_ticket
+from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
+from tests.test_dashboard_pixelstrip import _node, needs_node
 
 PACK = Path(__file__).parent / "fixtures" / "dashboard_backlog" / "status.json"
 C = "maxharris1/cleffy"
@@ -235,7 +239,7 @@ WHO_CELL = {
     f"{C}#51": ("the driver", "muted", "static", "#8b93b8", None),
     f"{C}#52": ("codex working on it", "bot", "field", "codex", None),
     f"{C}#53": ("the factory · review", "muted", "static", "#8b93b8", None),
-    f"{C}#54": ("cleffy#54 · lib/x.py", "muted", "static", "#8b93b8", None),
+    f"{C}#54 lib/x.py": ("cleffy#54 · lib/x.py", "muted", "static", "#8b93b8", None),
     f"{C}#101": ("the factory · its own gate", "muted", "static", "#8b93b8", None),
     f"{C}#102": ("the factory · its own gate", "muted", "static", "#8b93b8", None),
     "AUT-20": ("the factory · its own gate", "muted", "static", "#8b93b8", None),
@@ -263,8 +267,8 @@ def test_the_who_cell_follows_spec_section_7(pack: dict) -> None:
 
 
 WAY = {
-    f"{C}#50": ("cleffy#50", "ticket.html#t=maxharris1%2Fcleffy%2350"),
-    f"{C}#54": ("lib/x.py a file another ticket is changing", None),
+    f"{C}#50": ("cleffy#50", "ticket.html#t=maxharris1%2Fcleffy%2360"),
+    f"{C}#54 lib/x.py": ("lib/x.py a file another ticket is changing", None),
     f"{C}#71": ("cleffy#71 status unreadable", "ticket.html#t=maxharris1%2Fcleffy%2371"),
     "AUT-11": ("AUT-11 not found", None),
     "AUT-9": ("AUT-9", None),
@@ -283,7 +287,7 @@ STARTS = {
     f"{C}#51": (["cleffy#109"], []),
     f"{C}#52": (["cleffy#101"], ["cleffy#104"]),
     f"{C}#53": (["cleffy#110"], []),
-    f"{C}#54": (["cleffy#103"], []),
+    f"{C}#54 lib/x.py": (["cleffy#103"], []),
     f"{C}#70": (["cleffy#105"], []),
     f"{C}#71": (["cleffy#106"], []),
     "other/untracked#5": (["cleffy#107"], []),
@@ -293,14 +297,14 @@ STARTS = {
 def test_every_gate_renders(pack: dict) -> None:
     gates = backlog.gates(pack)
     rows = _rows(backlog.backlog_main(pack))
-    assert list(rows) == [gate.key or "none" for gate in gates]
+    assert list(rows) == [backlog.gate_id(gate) for gate in gates]
     assert len(rows) == len(gates) == 14
     for gate in gates:
-        cells = rows[gate.key or "none"]
+        cells = rows[backlog.gate_id(gate)]
         count = re.search(r'<b class="gate-n">(\d+)</b>', cells["starts"]).group(1)
         chips = [_text(chip) for chip in re.findall(r'<span class="tk">(.*?)</span>', cells["starts"])]
         assert (int(count), chips, _text(cells["then"]).split()) == (
-            len(gate.starts), *STARTS[gate.key or "none"]), gate.key
+            len(gate.starts), *STARTS[backlog.gate_id(gate)]), gate.key
     for key, (text, href) in WAY.items():
         way = rows[key]["way"]
         assert _text(way) == text, key
@@ -340,3 +344,88 @@ def test_a_backlog_with_no_gates_says_so(pack: dict) -> None:
     assert '<li class="gate"' not in page
     assert "Starts when it clears" not in page
     assert "<h1>Backlog</h1>" in page and '<div id="backlog">' in page
+
+
+def _waits(blocker: Ref, status: RefStatus) -> str:
+    ref = github_ref(C, 199)
+    return blocker_waits({ref: GateLines(blocked_by=frozenset({blocker}))}, {blocker: status})[ref].reason
+
+
+@pytest.mark.parametrize(
+    ("blocker", "status"),
+    [
+        (github_ref(C, 70), RefStatus(Progress.UNFINISHED, detail="closed as not planned")),
+        (github_ref(C, 70), RefStatus(Progress.UNFINISHED)),
+        (github_ref(C, 70), RefStatus(Progress.MISSING)),
+        (Ref("linear", "aut0-code/aut0", "AUT-9"), linear_status("canceled")),
+    ],
+)
+def test_only_an_open_blocker_is_nobody_yet(pack: dict, blocker: Ref, status: RefStatus) -> None:
+    reason = _waits(blocker, status)
+    assert _blocking(pack, reason).kind == "unknown", reason
+    open_reason = _waits(blocker, RefStatus(Progress.OPEN))
+    assert _blocking(pack, open_reason).kind == "nobody", open_reason
+
+
+@pytest.mark.parametrize("first", ["20", "30"])
+def test_a_blocker_one_item_reads_as_closed_is_not_nobody_yet(pack: dict, first: str) -> None:
+    reasons = {"20": "waiting on #70", "30": "waiting on #70 (closed as not planned)"}
+    order = [first, *(issue for issue in reasons if issue != first)]
+    items = [{"repo": C, "issue": issue, "state": "waiting-blocked", "blocked_by": _blocked_by(reasons[issue], C)}
+             for issue in order]
+    snapshot = {**pack, "feeder": {"items": items}}
+    (gate,) = backlog.gates(snapshot)
+    assert gate.who.kind == "unknown"
+    assert "nobody yet" not in _text(_rows(backlog.backlog_main(snapshot))[f"{C}#70"]["who"])
+
+
+def _px_keys(page: str) -> list[str]:
+    return re.findall(r'data-px-key="([^"]*)"', page)
+
+
+def _holder_and_bot(pack: dict) -> dict:
+    reasons = {"140": "waiting on file lib/x.py held by #52", "141": "waiting on #52",
+               "142": "waiting on file lib/y.py held by #52"}
+    pack["feeder"]["items"] += [
+        {"repo": C, "issue": issue, "state": "waiting-blocked", "blocked_by": _blocked_by(reason, C)}
+        for issue, reason in reasons.items()
+    ]
+    return pack
+
+
+def test_every_gate_row_has_its_own_strip_and_key(pack: dict) -> None:
+    page = backlog.backlog_main(_holder_and_bot(pack))
+    rows = re.findall(r'<li class="gate" data-gate="([^"]*)">', page)
+    keys = _px_keys(page)
+    assert len(rows) == len(set(rows)) == len(backlog.gates(pack))
+    assert len(keys) == len(set(keys)) == len(rows) + len(backlog.LEGEND)
+    whos = {html.unescape(key): cells["who"] for key, cells in _rows(page).items()}
+    assert 'data-px="field" data-tint="codex"' in whos[f"{C}#52"]
+    assert "cleffy#52 · lib/x.py" in _text(whos[f"{C}#52 lib/x.py"])
+    assert "cleffy#52 · lib/y.py" in _text(whos[f"{C}#52 lib/y.py"])
+
+
+@needs_node
+def test_every_strip_draws_and_a_bot_strip_beside_a_holder_of_its_ticket_moves(pack: dict, tmp_path: Path) -> None:
+    page = backlog.backlog_main(_holder_and_bot(pack))
+    canvases = [dict(re.findall(r'([\w-]+)="([^"]*)"', canvas)) for canvas in re.findall(r"<canvas [^>]*>", page)]
+    bot = next(i for i, attrs in enumerate(canvases) if attrs.get("data-tint") == "codex")
+    out = _node(tmp_path, "const attrs = " + json.dumps(canvases) + r""";
+      found = attrs.map(a => canvas(a, 160, 8)); PX.bind(); out.bind = found.map(draws);
+      frame(2000); out.frame = found.map(draws);
+    """)
+    assert all(draws >= 1 for draws in out["bind"]), out["bind"]
+    assert out["frame"][bot] > out["bind"][bot]
+
+
+@pytest.mark.parametrize(("blocker", "address"), [("#50", f"{C}#60"), ("#60", f"{C}#60"), ("#52", f"{C}#52")])
+def test_a_tracked_blocker_links_its_ticket(pack: dict, blocker: str, address: str) -> None:
+    pack["feeder"]["items"] = [{"repo": C, "issue": "199", "state": "waiting-blocked",
+                                "blocked_by": _blocked_by(f"waiting on {blocker}", C)}]
+    (row,) = _rows(backlog.backlog_main(pack)).values()
+    (href,) = re.findall(r'href="([^"]+)"', row["way"])
+    assert urllib.parse.unquote(href.removeprefix("ticket.html#t=")) == address
+    assert _text(row["way"]) == f"cleffy{blocker}"
+    records = {row["repo"] + "#" + row["ticket_id"]: dict(row) for row in pack["tickets"]}
+    snapshot = {**pack, "queued": []}
+    assert resolve_ticket(snapshot, address, records)["address"] == address
