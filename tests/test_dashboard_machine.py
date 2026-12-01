@@ -12,7 +12,7 @@ import pytest
 from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _snapshot, needs_node, run_harness
+from tests.test_dashboard_layout import _no_script, _snapshot, needs_node, run_harness
 
 
 def _row(component: str, state: str, device: str = "mac", **extra) -> dict:
@@ -145,7 +145,7 @@ def test_the_count_matches_the_pulse(base: dict, case: str) -> None:
 
 def test_machine_frame_has_its_heading_and_sub_nav(base: dict) -> None:
     html = render_pages(base)["machine.html"]
-    assert "<h1>Machine</h1>" in html
+    assert '<h1 class="mc-m-title">Machine</h1>' in html
     nav = re.search(r'<nav class="mc-m-sub" aria-label="Machine">(.*?)</nav>', html, flags=re.S).group(1)
     assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav) == [
         ("machine.html", ' aria-current="page"', "Health and devices"),
@@ -194,3 +194,81 @@ def test_machine_loads_no_external_asset(base: dict) -> None:
                        ("SCRIPT", machine.SCRIPT)):
         for pattern in EXTERNAL:
             assert not re.search(pattern, text), (name, pattern)
+
+
+def _top_level_rules(css: str) -> list[tuple[str, str]]:
+    rules, at = [], 0
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    while (open_at := css.find("{", at)) != -1:
+        prelude = css[at:open_at].strip()
+        depth, end = 1, open_at + 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(css[end], 0)
+            end += 1
+        if not prelude.startswith("@"):
+            rules.append((prelude, css[open_at + 1:end - 1]))
+        at = end
+    return rules
+
+
+def _matches(selector: str, tag: str, ident: str | None, classes: set[str]) -> tuple[int, int, int] | None:
+    *ancestors, last = selector.split()
+    if any(part not in ("#hud", "main", "main#hud") for part in ancestors):
+        return None
+    parts = re.fullmatch(r"([a-z][a-z0-9]*)?((?:[#.][\w-]+)*)", last)
+    if not parts:
+        return None
+    ids = re.findall(r"#([\w-]+)", parts.group(2))
+    cls = re.findall(r"\.([\w-]+)", parts.group(2))
+    if parts.group(1) not in (None, tag) or any(i != ident for i in ids) or not set(cls) <= classes:
+        return None
+    return (len(ids) + ancestors.count("#hud") + ancestors.count("main#hud"), len(cls),
+            bool(parts.group(1)) + ancestors.count("main") + ancestors.count("main#hud"))
+
+
+def _grid_column(css: str, tag: str, ident: str | None, classes: set[str]) -> str | None:
+    best: tuple | None = None
+    for order, (selectors, body) in enumerate(_top_level_rules(css)):
+        value = re.search(r"(?:^|;)\s*grid-column\s*:\s*([^;]+)", body)
+        for selector in selectors.split(","):
+            spec = value and _matches(selector.strip(), tag, ident, classes)
+            if spec and (best is None or (spec, order) >= best[:2]):
+                best = (spec, order, value.group(1).strip().replace(" ", ""))
+    return best[2] if best else None
+
+
+class _HudChildren(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth: int | None = None
+        self.children: list[tuple[str, str | None, set[str]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        attrs = dict(attrs)
+        if self.depth is None:
+            if tag == "main" and attrs.get("id") == "hud":
+                self.depth = 0
+            return
+        if self.depth == 0:
+            self.children.append((tag, attrs.get("id"), set((attrs.get("class") or "").split())))
+        if tag not in ("br", "img", "input", "meta", "link", "hr", "wbr"):
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.depth is None:
+            return
+        if self.depth == 0:
+            self.depth = None
+            return
+        self.depth -= 1
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_every_machine_page_row_spans_the_full_grid(base: dict, case: str) -> None:
+    snapshot = _with_health(base, CASES[case])
+    parser = _HudChildren()
+    parser.feed(_no_script(render_pages(snapshot)["machine.html"]))
+    css = render_static_assets(snapshot)["app.css"]
+    assert [tag for tag, _, _ in parser.children] == ["h1", "nav", "section"]
+    for tag, ident, classes in parser.children:
+        assert _grid_column(css, tag, ident, classes) == "1/-1", (tag, ident, sorted(classes))

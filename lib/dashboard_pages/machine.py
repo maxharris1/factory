@@ -70,6 +70,6 @@ def main(snapshot: dict) -> str:
     links = "".join(f'<a href="{_e(href)}"{current if href == "machine.html" else ""}>{_e(label)}</a>'
                     for label, href in SUB_NAV)
     return (
-        f'<h1>Machine</h1><nav class="mc-m-sub" aria-label="Machine">{links}</nav>'
+        f'<h1 class="mc-m-title">Machine</h1><nav class="mc-m-sub" aria-label="Machine">{links}</nav>'
         + needs_fixing(needs_model(snapshot))
     )
