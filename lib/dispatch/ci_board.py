@@ -45,9 +45,14 @@ _UPSERT = f"""
 """
 _UPSERT_HISTORY = """
     INSERT INTO ci_job_history (
-        repo, job_id, ticket_id, head, run_id, started_at, completed_at, conclusion, seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        repo, job_id, ticket_id, head, run_id, started_at, completed_at, conclusion, seen_at,
+        queued_at
+    ) VALUES (
+        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+        (SELECT MAX(created_at) FROM ci_jobs WHERE repo = ?1 AND job_id = ?2)
+    )
     ON CONFLICT (repo, job_id) DO UPDATE SET
+        queued_at = COALESCE(ci_job_history.queued_at, excluded.queued_at),
         started_at = COALESCE(excluded.started_at, ci_job_history.started_at),
         completed_at = COALESCE(ci_job_history.completed_at, excluded.completed_at),
         conclusion = excluded.conclusion,

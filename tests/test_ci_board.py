@@ -738,20 +738,56 @@ def test_a_seen_job_keeps_a_history_row_with_its_queue_and_run_times(tmp_path: P
 
 def test_a_job_whose_run_was_never_read_has_no_queue_time(tmp_path: Path) -> None:
     board = Board(tmp_path)
-    board.track("1")
+    ids = [str(n) for n in range(1, 5)]
+    board.track(*ids)
+    for n in ids:
+        board.github.jobs[f"90{n}"] = (hosted(f"1{n}"),)
 
-    board.cycle(pr("1", HEAD, check("pytest", "queued", job="1")))
+    board.cycle(
+        *[
+            pr(n, HEAD, check("pytest", "completed", run=f"90{n}", job=f"1{n}", started=50 + int(n)))
+            for n in ids
+        ]
+    )
+
+    assert board.github.job_reads == ["904", "903", "902"]
+    assert {row["run_id"]: row["queued_at"] for row in board.history()} == {
+        "901": None,
+        "902": 40.0,
+        "903": 40.0,
+        "904": 40.0,
+    }
+
+
+def test_a_job_seen_before_history_existed_keeps_the_queue_time_already_read(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.github.jobs["900"] = (hosted("1"),)
+    board.cycle(pr("1", HEAD, check("pytest", "in_progress", job="1")))
+    with board.queue.connect() as connection:
+        connection.execute("DELETE FROM ci_job_history")
+    board.github.job_reads.clear()
+
     board.now[0] += 60
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "success", job="1", completed=1050.0)))
+
+    assert board.github.job_reads == []
+    (row,) = board.history()
+    assert (row["queued_at"], row["completed_at"]) == (40.0, 1050.0)
+
+
+def test_a_rerun_never_takes_the_queue_time_of_the_attempt_it_replaced(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.github.jobs["900"] = (hosted("1"),)
     board.cycle(pr("1", HEAD, check("pytest", "completed", "failure", job="1")))
 
-    (row,) = board.history()
-    assert (row["queued_at"], row["started_at"], row["completed_at"], row["conclusion"]) == (
-        None,
-        50.0,
-        60.0,
-        "failure",
-    )
-    assert row["seen_at"] == 1060.0
+    board.now[0] += 60
+    board.cycle(pr("1", HEAD, check("pytest", "queued", job="2")))
+
+    assert {row["job_id"]: row["queued_at"] for row in board.history()} == {"1": 40.0, "2": None}
 
 
 def test_a_rerun_at_the_same_head_adds_a_history_row_and_keeps_the_first_attempt(
