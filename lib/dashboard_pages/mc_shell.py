@@ -8,9 +8,10 @@ usage chip: the Inbox count replaces the strip.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 from lib.dashboard_pages import machine
+from lib.dashboard_pages.backlog import backlog_main
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -29,6 +30,7 @@ class McPage(NamedTuple):
     label: str
     nav: str
     pulse: bool = True
+    main: Callable[[dict], str] | None = None
 
 
 class Slowest(NamedTuple):
@@ -60,12 +62,12 @@ MC_TABS = tuple(entry for entry in MC_NAV if entry[0] != "report")
 
 MC_PAGES = (
     McPage("floor.html", "floor", "Floor", "floor", pulse=False),
-    McPage("inbox.html", "inbox", "Inbox", "inbox"),
-    McPage("backlog.html", "backlog", "Backlog", "tickets"),
+    McPage("inbox.html", "inbox", "Inbox", "inbox", main=inbox_main),
+    McPage("backlog.html", "backlog", "Backlog", "tickets", main=backlog_main),
     McPage("tickets.html", "tickets", "Tickets", "tickets"),
     McPage("story.html", "story", "Story", "tickets"),
     McPage("report.html", "report", "Report", "report"),
-    McPage("machine.html", "machine", "Machine", "machine"),
+    McPage("machine.html", "machine", "Machine", "machine", main=machine.main),
     McPage("accounts.html", "accounts", "Accounts", "machine"),
 )
 
@@ -200,15 +202,12 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
     )
 
 
-MAINS = {"inbox": inbox_main, "machine": machine.main}
-
-
 def _not_built(page: McPage) -> str:
     return f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
 
 
 def mc_page(snapshot: dict, page: McPage) -> str:
     pulse = pulse_model(snapshot)
-    main = MAINS[page.key](snapshot) if page.key in MAINS else _not_built(page)
+    main = page.main(snapshot) if page.main else _not_built(page)
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
                     tail=_mc_tabs(pulse, page))

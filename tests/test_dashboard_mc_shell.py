@@ -102,7 +102,8 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
     placeholder = '<p class="empty mc-todo">This screen is not built yet.</p>' in html
-    assert placeholder == (name not in ("inbox.html", "machine.html"))
+    assert placeholder == (name not in ("inbox.html", "machine.html", "backlog.html"))
+    assert ('<div id="backlog">' in html) == (name == "backlog.html")
     assert ('id="in-list"' in html) == (name == "inbox.html")
     assert ('<section class="panel" id="mc-fix" aria-label="Needs fixing">' in html) == (name == "machine.html")
 

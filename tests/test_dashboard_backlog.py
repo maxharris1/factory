@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import html
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -206,5 +208,135 @@ def test_the_driver_owns_every_flag_past_the_inbox_cap(pack: dict) -> None:
     assert _blocking(pack, "waiting on #77").kind == "driver"
 
 
+def test_an_item_without_blocked_by_names_no_blocker() -> None:
+    snapshot = {"feeder": {"items": [{"repo": C, "issue": 8, "state": "waiting-blocked"}]},
+                "tickets": [{"repo": C, "ticket_id": 8, "pr": 55, "state": "building"}]}
+    (gate,) = backlog.gates(snapshot)
+    assert (gate.key, gate.blocker, _issues(gate.starts)) == ("", None, ["8"])
+    assert '<li class="gate" data-gate="none">' in backlog.backlog_main(snapshot)
+
+
 def test_a_snapshot_without_feeder_items_has_no_gates(pack: dict) -> None:
     assert backlog.gates({**pack, "feeder": None}) == []
+
+
+def _rows(page: str) -> dict[str, dict[str, str]]:
+    rows = re.findall(r'<li class="gate" data-gate="([^"]*)">(.*?)</li>', page, flags=re.S)
+    return {html.unescape(key): dict(re.findall(r'<div class="gate-(\w+)">(.*?)</div>', row, flags=re.S))
+            for key, row in rows}
+
+
+def _text(fragment: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", fragment)).split())
+
+
+WHO_CELL = {
+    f"{C}#50": ("you", "you", "static", "#ff9e64", "inbox.html"),
+    f"{C}#51": ("the driver", "muted", "static", "#8b93b8", None),
+    f"{C}#52": ("codex working on it", "bot", "field", "codex", None),
+    f"{C}#53": ("the factory · review", "muted", "static", "#8b93b8", None),
+    f"{C}#54": ("cleffy#54 · lib/x.py", "muted", "static", "#8b93b8", None),
+    f"{C}#101": ("the factory · its own gate", "muted", "static", "#8b93b8", None),
+    f"{C}#102": ("the factory · its own gate", "muted", "static", "#8b93b8", None),
+    "AUT-20": ("the factory · its own gate", "muted", "static", "#8b93b8", None),
+    f"{C}#70": ("nobody yet", "nobody", "static", "#f7768e", None),
+    "AUT-9": ("nobody yet", "nobody", "static", "#f7768e", None),
+    f"{C}#71": ("unknown", "muted", "static", "#8b93b8", None),
+    "AUT-11": ("unknown", "muted", "static", "#8b93b8", None),
+    "other/untracked#5": ("unknown", "muted", "static", "#8b93b8", None),
+    "none": ("unknown", "muted", "static", "#8b93b8", None),
+}
+
+
+def test_the_who_cell_follows_spec_section_7(pack: dict) -> None:
+    rows = _rows(backlog.backlog_main(pack))
+    found = {}
+    for key, cells in rows.items():
+        who = cells["who"]
+        (tone, text), = re.findall(r'<span class="who-(\w+)">(.*?)</span>', who, flags=re.S)
+        (px, tint), = re.findall(
+            rf'<canvas class="px" data-px="(\w+)" data-tint="([^"]+)"[^>]*data-px-key="gate-{re.escape(key)}"', who)
+        links = re.findall(r'<a href="([^"]+)">Decide it →</a>', who)
+        assert len(re.findall(r"<a ", who)) == len(links), key
+        found[key] = (_text(text), tone, px, tint, links[0] if links else None)
+    assert found == WHO_CELL
+
+
+WAY = {
+    f"{C}#50": ("cleffy#50", "ticket.html#t=maxharris1%2Fcleffy%2350"),
+    f"{C}#54": ("lib/x.py a file another ticket is changing", None),
+    f"{C}#71": ("cleffy#71 status unreadable", "ticket.html#t=maxharris1%2Fcleffy%2371"),
+    "AUT-11": ("AUT-11 not found", None),
+    "AUT-9": ("AUT-9", None),
+    "other/untracked#5": ("untracked#5", "ticket.html#t=other%2Funtracked%235"),
+    "none": ("no blocker named", None),
+}
+
+STARTS = {
+    f"{C}#50": (["cleffy#101", "#102"], ["cleffy#104", "#111"]),
+    "none": (["cleffy#108"], []),
+    "AUT-11": (["AUT-21"], []),
+    "AUT-20": (["AUT-22"], []),
+    "AUT-9": (["AUT-20"], ["AUT-22"]),
+    f"{C}#101": (["cleffy#104"], []),
+    f"{C}#102": (["cleffy#111"], []),
+    f"{C}#51": (["cleffy#109"], []),
+    f"{C}#52": (["cleffy#101"], ["cleffy#104"]),
+    f"{C}#53": (["cleffy#110"], []),
+    f"{C}#54": (["cleffy#103"], []),
+    f"{C}#70": (["cleffy#105"], []),
+    f"{C}#71": (["cleffy#106"], []),
+    "other/untracked#5": (["cleffy#107"], []),
+}
+
+
+def test_every_gate_renders(pack: dict) -> None:
+    gates = backlog.gates(pack)
+    rows = _rows(backlog.backlog_main(pack))
+    assert list(rows) == [gate.key or "none" for gate in gates]
+    assert len(rows) == len(gates) == 14
+    for gate in gates:
+        cells = rows[gate.key or "none"]
+        count = re.search(r'<b class="gate-n">(\d+)</b>', cells["starts"]).group(1)
+        chips = [_text(chip) for chip in re.findall(r'<span class="tk">(.*?)</span>', cells["starts"])]
+        assert (int(count), chips, _text(cells["then"]).split()) == (
+            len(gate.starts), *STARTS[gate.key or "none"]), gate.key
+    for key, (text, href) in WAY.items():
+        way = rows[key]["way"]
+        assert _text(way) == text, key
+        assert re.findall(r'href="([^"]+)"', way) == ([href] if href else []), key
+
+
+def test_the_backlog_page_writes_nothing(pack: dict) -> None:
+    page = backlog.backlog_main(pack)
+    for tag in ("<form", "<button", "<input", "<select", "<textarea"):
+        assert tag not in page, tag
+    hrefs = re.findall(r'href="([^"]*)"', page)
+    assert hrefs
+    for href in hrefs:
+        assert href in ("tickets.html", "inbox.html") or href.startswith("ticket.html#t="), href
+
+
+SAMPLES = (
+    "cleffy#285", "cleffy#310", "cleffy#347", "AUT-2298", "AUT-800", "AUT-2237", "AUT-2300", "factory#796",
+    "factory#782", "197", "73", "2d 4h", "QA worker super", "both are in your inbox", "Decide them",
+    "Label it ready", "Label them ready", "Run this next", "Open in Linear", "Show all gates", "57 more tickets",
+)
+
+
+@pytest.mark.parametrize("feeder", ["pack", "none"])
+def test_no_backlog_sample_or_placeholder_is_rendered(pack: dict, feeder: str) -> None:
+    text = _text(backlog.backlog_main(pack if feeder == "pack" else {**pack, "feeder": None}))
+    assert not re.search(r"\[[^\]]*\]", text)
+    assert not re.search(r"\bNEW\b", text)
+    assert "not built yet" not in text
+    for sample in SAMPLES:
+        assert not re.search(rf"\b{re.escape(sample)}\b", text), sample
+
+
+def test_a_backlog_with_no_gates_says_so(pack: dict) -> None:
+    page = backlog.backlog_main({**pack, "feeder": None})
+    assert "Nothing is waiting behind a gate." in _text(page)
+    assert '<li class="gate"' not in page
+    assert "Starts when it clears" not in page
+    assert "<h1>Backlog</h1>" in page and '<div id="backlog">' in page
