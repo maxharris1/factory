@@ -12,7 +12,7 @@ import pytest
 from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import inbox, mc_shell
 from lib.dashboard_static import read_asset
-from lib.max_actions import WHYS
+from lib.max_actions import ACTIONS, WHYS
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
 
@@ -135,7 +135,7 @@ def test_groups_keep_the_kinds_order_and_list_the_longest_wait_first(seeded: dic
 
 
 def test_a_row_reads_its_tone_id_pr_age_and_title(hostile: dict) -> None:
-    rows = re.findall(r'<li class="in-row" data-key="[^"]*">(.*?)</li>', _list(render_pages(hostile)["inbox.html"]))
+    rows = re.findall(r'<li class="in-row" data-key="[^"]*" tabindex="0">(.*?)</li>',_list(render_pages(hostile)["inbox.html"]))
     shown = "script&gt;#"
     assert rows == [
         '<span class="in-line"><span class="in-tone wait" aria-hidden="true"></span><span class="in-id">'
@@ -215,3 +215,255 @@ def test_inbox_loads_nothing_external(hostile: dict) -> None:
     assert HOSTILE_REPO not in html and HOSTILE_TITLE not in html
     assert f'data-key="{htmllib.escape(HOSTILE_REPO)}#' in html
     assert htmllib.escape(HOSTILE_TITLE) in html
+
+
+INBOX_HARNESS = POLL_HARNESS.replace(
+    "global.fetch = (url, opts) => {",
+    "const apiCalls = [];\n"
+    "global.fetch = (url, opts) => {\n"
+    "  if (String(url).startsWith('/api/')) {\n"
+    "    apiCalls.push(url);\n"
+    "    const answer = (evalsAnswer || {})[url];\n"
+    "    if (!answer) return Promise.reject(new Error('offline'));\n"
+    "    return Promise.resolve({ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
+    "      json: () => Promise.resolve(answer.body)});\n"
+    "  }",
+).replace(
+    "    } else if (kind === 'press') {",
+    "    } else if (kind === 'settle') {\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'press') {",
+).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, fetches,")
+SESSION = {"/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "c"}}}
+SIGNED_OUT = {"/api/session": {"status": 200, "body": {"signed_in": False}}}
+ASK_URL = "/api/ask?repo=acme%2Fapp&id=C1"
+PICK = ["click", {"attr": {"data-key": "acme/app#W-1"}}]
+EMPTY_CARD = '<p class="empty">Pick a row to see exactly what is asked.</p>'
+OPENING = "The reviewer blocked F1 again in round 3. Which option settles it?"
+COMMENT_URL = "https://github.com/acme/app/pull/7#issuecomment-1"
+VERDICT_URL = "https://github.com/acme/app/pull/7#issuecomment-2"
+
+
+def _waiting(template: dict, why: str, *, comment_id: str | None = "C1", detail: str | None = None,
+             actions: tuple[str, ...] = ("close", "hand-off"), ticket_id: str = "W-1") -> dict:
+    row = _row(template, ticket_id, why, pr="7", title=f"title {why}", age=4000)
+    row["wait"] = {"why": why, "comment_id": comment_id, "detail": detail}
+    row["actions"] = list(actions)
+    return row
+
+
+def _ask(parsed: dict, text: str = "", url: str = COMMENT_URL) -> dict:
+    return {ASK_URL: {"status": 200, "body": {"id": "C1", "author": "grok-bot", "created_at": "2026-11-30T10:00:00Z",
+                                              "url": url, "text": text, "truncated": False, "parsed": parsed}}}
+
+
+def _stop(*options: tuple[str, str], opening: str = OPENING) -> dict:
+    return {"kind": "stop", "opening": opening,
+            "quotes": [{"speaker": "The reviewer", "link": VERDICT_URL, "text": "F1 still blocks."}],
+            "options": [{"name": name, "consequence": does} for name, does in options]}
+
+
+def _card(tmp_path: Path, snapshot: dict, api: dict, actions: list | None = None) -> dict:
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                      ["in-list", "in-card"], [["settle", None], PICK, ["settle", None]] + (actions or []),
+                      evals=api)
+    out["tiles"] = [(htmllib.unescape(name), htmllib.unescape(does)) for name, does in re.findall(
+        r'<b class="in-opt-name">([^<]*)</b><span class="in-opt-does">([^<]*)</span>', out["html"]["in-card"])]
+    return out
+
+
+def _sole(seeded: dict, row: dict) -> dict:
+    return _with_rows(seeded, [row])
+
+
+def test_every_action_has_one_option_with_its_label() -> None:
+    assert set(inbox.OPTIONS) == set(ACTIONS)
+    assert {name: option.label for name, option in inbox.OPTIONS.items()} == {
+        name: spec.label for name, spec in ACTIONS.items()}
+    assert all(option.consequence.endswith(".") for option in inbox.OPTIONS.values())
+    assert inbox.OPTION_FOR_WHY[("another-round", "unsat")].label == "Fix round"
+
+
+def test_the_page_carries_an_empty_card_beside_the_list(every_why: dict) -> None:
+    html = render_pages(every_why)["inbox.html"]
+    assert ('<section class="in-card" id="in-card" aria-label="The decision">'
+            f'{EMPTY_CARD}</section>') in html
+    assert html.index('class="in-yours"') < html.index('id="in-list"') < html.index('id="in-card"')
+
+
+@needs_node
+def test_nothing_picked_draws_the_server_card(tmp_path: Path, every_why: dict) -> None:
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(every_why)["app.js"], every_why, "inbox",
+                      ["in-list", "in-card"], [["settle", None]], evals=SESSION)
+    assert out["html"]["in-card"] == EMPTY_CARD
+    assert out["html"]["in-list"] == _list(render_pages(every_why)["inbox.html"])
+    assert out["api"] == ["/api/session"]
+
+
+@needs_node
+def test_a_stop_ask_reads_its_opening_and_the_comment_wording_for_its_options(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "repeat-stop",
+                                      actions=("another-round", "close", "hand-off")))
+    polled = copy.deepcopy(snapshot)
+    polled["generated_at_epoch"] += 2
+    api = SESSION | _ask(_stop(("another round", "An approver's /go resumes the paused fix."),
+                               ("Overrule the finding", "Records the decision."), ("Split", "Closes this PR.")))
+    out = _card(tmp_path, snapshot, api, [["poll", polled], ["settle", None]])
+    card = out["text"]["in-card"]
+    assert OPENING in card
+    assert "grok-bot asks" in card
+    assert out["tiles"] == [
+        ("Another round", "An approver's /go resumes the paused fix."),
+        ("Close", inbox.OPTIONS["close"].consequence),
+        ("Hand off", inbox.OPTIONS["hand-off"].consequence),
+    ]
+    assert "Overrule" not in card and "Split" not in card
+    assert out["api"].count(ASK_URL) == 1
+    assert 'aria-current="true"' in out["html"]["in-list"]
+    assert f'href="{COMMENT_URL}"' in out["html"]["in-card"]
+    assert f'href="{VERDICT_URL}"' in out["html"]["in-card"]
+    assert 'href="https://github.com/acme/app/pull/7"' in out["html"]["in-card"]
+    assert 'rel="noopener noreferrer"' in out["html"]["in-card"]
+
+
+@needs_node
+def test_an_unsat_row_offers_a_fix_round_in_the_comment_wording(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", actions=("another-round", "close")))
+    api = SESSION | _ask(_stop(("Change the criterion", "New wording."), ("Fix round", "The builder gets a fix round."),
+                               opening="The reviewer called F2 unsatisfiable in round 2. Which option settles it?"))
+    out = _card(tmp_path, snapshot, api)
+    assert out["tiles"] == [("Fix round", "The builder gets a fix round."),
+                            ("Close", inbox.OPTIONS["close"].consequence)]
+    assert "Change the criterion" not in out["text"]["in-card"]
+
+
+@needs_node
+def test_an_unsat_row_without_comment_options_reads_the_fix_round_wording(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id=None, actions=("another-round",)))
+    out = _card(tmp_path, snapshot, SESSION)
+    fix = inbox.OPTION_FOR_WHY[("another-round", "unsat")]
+    assert out["tiles"] == [(fix.label, fix.consequence)]
+
+
+@needs_node
+def test_a_question_handoff_lists_each_question_its_choices_and_default(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    parsed = {"kind": "questions", "questions": [
+        {"text": "Which store?", "options": ["sqlite", "postgres"], "default": "sqlite", "tag": "product"},
+        {"text": "Ship behind a flag?", "options": [], "default": None, "tag": None},
+    ]}
+    out = _card(tmp_path, snapshot, SESSION | _ask(parsed))
+    card = out["text"]["in-card"]
+    for shown in ("Which store?", "sqlite", "postgres", "Default: sqlite", "Ship behind a flag?"):
+        assert shown in card, shown
+    assert card.count("Default:") == 1
+    assert out["tiles"][0] == ("Answer", inbox.OPTIONS["answer"].consequence)
+
+
+@needs_node
+def test_another_comment_reads_its_first_line_after_the_header(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", detail="the detail", actions=("retry", "close")))
+    text = "<!-- orch:v1 kind=stuck from=grok-bot -->\n\n  The build step failed twice.  \nMore below."
+    out = _card(tmp_path, snapshot, SESSION | _ask({}, text))
+    card = out["text"]["in-card"]
+    assert "The build step failed twice." in card
+    assert "More below." not in card and "orch:v1" not in card and "the detail" not in card
+
+
+@needs_node
+@pytest.mark.parametrize("detail", ["Requeue the failed review step.", None])
+def test_a_row_with_no_comment_reads_its_detail_and_links_the_ticket(tmp_path: Path, seeded: dict,
+                                                                     detail: str | None) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, detail=detail,
+                                      actions=("retry", "close")))
+    out = _card(tmp_path, snapshot, SESSION)
+    card = out["text"]["in-card"]
+    assert (detail or "Stopped, needs a call") in card
+    assert 'href="ticket.html#t=acme%2Fapp%23W-1"' in out["html"]["in-card"]
+    assert "full story" in card
+    assert "/api/ask" not in " ".join(out["api"])
+    assert "error" not in card.lower()
+    assert out["tiles"] == [("Requeue", inbox.OPTIONS["retry"].consequence),
+                            ("Close", inbox.OPTIONS["close"].consequence)]
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "body", "sentence"), [
+    (404, {"error": "not-in-snapshot"}, "The snapshot no longer names this comment; the next poll will catch up."),
+    (429, {"error": "rate-limited", "retry_after": 12}, "GitHub is rate-limiting reads; retry in 12 s."),
+    (502, {"error": "github"}, "GitHub did not return the comment."),
+    (401, {"error": "no-session"}, "Your GitHub sign-in has ended. Sign in again to read the ask."),
+    (None, None, "The dashboard did not answer."),
+])
+def test_a_failed_read_falls_back_to_the_detail_in_words(tmp_path: Path, seeded: dict, status: int | None,
+                                                         body: dict | None, sentence: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", detail="the detail", actions=("retry",)))
+    api = SESSION | ({ASK_URL: {"status": status, "body": body}} if status else {})
+    polled = copy.deepcopy(snapshot)
+    polled["generated_at_epoch"] += 2
+    out = _card(tmp_path, snapshot, api, [["poll", polled], ["settle", None]])
+    card = out["text"]["in-card"]
+    assert "the detail" in card and sentence in card
+    for code in ("not-in-snapshot", "rate-limited", "no-session", "error", "network"):
+        assert code not in card, code
+    assert not re.search(r"\bgithub\b", card)
+    assert out["api"].count(ASK_URL) == 1
+
+
+@needs_node
+def test_a_failed_read_is_tried_again_after_a_minute(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", detail="the detail", actions=("retry",)))
+    polled = copy.deepcopy(snapshot)
+    polled["generated_at_epoch"] += 61
+    api = SESSION | {ASK_URL: {"status": 502, "body": {"error": "github"}}}
+    out = _card(tmp_path, snapshot, api, [["advance", 61], ["poll", polled], ["settle", None]])
+    assert out["api"].count(ASK_URL) == 2
+
+
+@needs_node
+@pytest.mark.parametrize(("session", "note"), [
+    (SIGNED_OUT, "Sign in with GitHub to read the ask word for word."),
+    ({}, "The ask is a comment on GitHub that this dashboard cannot read."),
+])
+def test_signed_out_reads_the_detail_and_offers_the_sign_in(tmp_path: Path, seeded: dict, session: dict,
+                                                            note: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", detail="the detail", actions=("retry",)))
+    out = _card(tmp_path, snapshot, session | _ask(_stop(("Requeue", "x"))))
+    card = out["text"]["in-card"]
+    assert "the detail" in card and note in card
+    assert ("Sign in with GitHub" in card.replace(note, "")) == (session == SIGNED_OUT)
+    assert ASK_URL not in out["api"]
+
+
+@needs_node
+def test_a_hostile_comment_is_shown_as_text(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "repeat-stop", actions=("another-round",)))
+    out = _card(tmp_path, snapshot, SESSION | _ask(_stop(("Another round", HOSTILE_TITLE), opening=HOSTILE_TITLE),
+                                                    url="javascript:alert(1)"))
+    html = out["html"]["in-card"]
+    assert HOSTILE_TITLE in out["text"]["in-card"]
+    assert "<img" not in html and htmllib.escape(HOSTILE_TITLE) in html
+    assert "javascript:" not in html
+
+
+@needs_node
+def test_a_poll_that_answers_the_picked_row_empties_the_card(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    snapshot = _with_rows(seeded, [_waiting(template, "stuck", comment_id=None, detail="d", actions=("retry",)),
+                                   _waiting(template, "question", comment_id=None, ticket_id="W-2")])
+    answered = copy.deepcopy(snapshot)
+    answered["tickets"][0]["wait"] = None
+    answered["generated_at_epoch"] += 2
+    out = _card(tmp_path, snapshot, SESSION, [["poll", answered]])
+    assert out["html"]["in-card"] == EMPTY_CARD
+    assert out["html"]["in-list"] == _list(render_pages(answered)["inbox.html"])
+
+
+@needs_node
+def test_enter_on_a_focused_row_picks_it(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, detail="d", actions=("retry",)))
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                      ["in-list", "in-card"], [["settle", None], ["focus", ["data-key", "acme/app#W-1"]],
+                                               ["keyon", "Enter"]], evals=SESSION)
+    assert out["steps"] == [{"keyon": "Enter", "prevented": True}]
+    assert "Requeue" in out["text"]["in-card"]
