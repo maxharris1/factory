@@ -674,6 +674,129 @@ def test_install_refuses_a_bind_that_would_unprotect_the_system(
     node.assert_untouched()
 
 
+class Direct:
+    def __init__(self, root: Path) -> None:
+        self.state = root / "state"
+        self.state.mkdir()
+        self.db = self.state / "orch.db"
+        self.db.write_bytes(b"")
+        self.checkout = root / "factory"
+        (self.checkout / "lib").mkdir(parents=True)
+        (self.checkout / "lib" / "dashboard_direct.py").write_text("", encoding="utf-8")
+        self.logs = root / "logs"
+        self.logs.mkdir()
+        self.evals = root / "evals-state"
+        self.evals.mkdir()
+
+    def keys(self, **extra: str | None) -> dict[str, str | None]:
+        return {"DASHBOARD_DB_PATH": str(self.db), "DASHBOARD_FACTORY_DIR": str(self.checkout),
+                **extra}
+
+
+@pytest.fixture
+def direct(tmp_path: Path) -> Direct:
+    return Direct(tmp_path)
+
+
+def _drop_in(node: Node) -> list[str]:
+    return node.drop_in.read_text(encoding="utf-8").splitlines()
+
+
+def test_install_binds_the_database_dir_and_checkout_read_only_in_direct_mode(
+        node: Node, app: HTTPServer, direct: Direct) -> None:
+    node.write_env(app.server_address[1], **direct.keys())
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}"]
+
+
+def test_install_binds_a_separate_poll_log_dir_and_state_dir_read_only(
+        node: Node, app: HTTPServer, direct: Direct) -> None:
+    node.write_env(app.server_address[1], **direct.keys(
+        ORCH_POLL_LOG=str(direct.logs / "poller.log"), ORCH_STATE_DIR=str(direct.evals)))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}",
+        f"BindReadOnlyPaths={direct.logs}", f"BindReadOnlyPaths={direct.evals}"]
+
+
+def test_install_binds_a_poll_log_or_state_dir_beside_the_database_once(
+        node: Node, app: HTTPServer, direct: Direct) -> None:
+    node.write_env(app.server_address[1], **direct.keys(
+        ORCH_POLL_LOG=str(direct.state / "poller.log"), ORCH_STATE_DIR=str(direct.state)))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}"]
+
+
+def test_install_without_the_database_ignores_the_poll_log_and_state_dir(
+        node: Node, app: HTTPServer, direct: Direct) -> None:
+    node.write_env(app.server_address[1], ORCH_POLL_LOG=str(direct.logs / "poller.log"),
+                   ORCH_STATE_DIR=str(direct.evals))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == ["[Service]", f"BindReadOnlyPaths={node.dashboard}"]
+
+
+@pytest.mark.parametrize("key", ["DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"])
+def test_install_refuses_one_direct_mode_key_without_the_other(
+        node: Node, app: HTTPServer, direct: Direct, key: str) -> None:
+    node.write_env(app.server_address[1], **direct.keys(**{key: None}))
+    result = node.install()
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "DASHBOARD_DB_PATH" in result.stderr
+    assert "DASHBOARD_FACTORY_DIR" in result.stderr
+    node.assert_untouched()
+
+
+@pytest.mark.parametrize("case", ["db-missing", "db-is-dir", "checkout-missing", "not-a-checkout",
+                                  "log-dir-missing", "state-dir-missing"])
+def test_install_refuses_a_missing_database_checkout_or_dir(
+        node: Node, app: HTTPServer, direct: Direct, case: str) -> None:
+    key, value = {
+        "db-missing": ("DASHBOARD_DB_PATH", direct.state / "gone.db"),
+        "db-is-dir": ("DASHBOARD_DB_PATH", direct.state),
+        "checkout-missing": ("DASHBOARD_FACTORY_DIR", direct.checkout.parent / "gone"),
+        "not-a-checkout": ("DASHBOARD_FACTORY_DIR", direct.logs),
+        "log-dir-missing": ("ORCH_POLL_LOG", direct.logs / "gone" / "poller.log"),
+        "state-dir-missing": ("ORCH_STATE_DIR", direct.evals / "gone"),
+    }[case]
+    node.write_env(app.server_address[1], **direct.keys(**{key: str(value)}))
+    result = node.install()
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert key in result.stderr
+    node.assert_untouched()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("DASHBOARD_DB_PATH", "/orch.db"),
+    ("DASHBOARD_DB_PATH", "/srv/../orch.db"),
+    ("DASHBOARD_DB_PATH", "/srv/a:b/orch.db"),
+    ("DASHBOARD_DB_PATH", "orch.db"),
+    ("DASHBOARD_FACTORY_DIR", "/"),
+    ("DASHBOARD_FACTORY_DIR", "/srv/%h"),
+    ("ORCH_POLL_LOG", "/poller.log"),
+    ("ORCH_POLL_LOG", '"/srv/a b/poller.log"'),
+    ("ORCH_STATE_DIR", "/"),
+    ("ORCH_STATE_DIR", "/srv/./state"),
+], ids=["db-in-root", "db-dotdot", "db-colon", "db-relative", "checkout-root",
+        "checkout-specifier", "log-in-root", "log-space", "state-root", "state-dot"])
+def test_install_refuses_an_unsafe_direct_mode_path(
+        node: Node, app: HTTPServer, direct: Direct, key: str, value: str) -> None:
+    node.write_env(app.server_address[1], **direct.keys(**{key: value}))
+    result = node.install()
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert key in result.stderr
+    assert "/srv/" not in result.stderr
+    node.assert_untouched()
+
+
 def _session_store(tmp_path: Path, node: Node, case: str) -> Path:
     store = tmp_path / "sessions"
     if case == "missing":
