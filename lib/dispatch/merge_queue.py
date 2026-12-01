@@ -200,6 +200,8 @@ class MergeQueueMixin:
             return True, update_failed("the PR still conflicts")
         if fresh.mergeable is None:
             return False, "update-mergeable-pending"
+        if _behind_base_workflow(fresh):
+            return True, self._base_workflow_anew(ticket, back_to)
         ci = fresh.ci.get(head)
         if ci is None or ci.status == "pending":
             return False, "ci-pending"
@@ -295,6 +297,28 @@ class MergeQueueMixin:
                 f"{ticket.factory.base_branch} moved after the update; one more update"
             )
         return "update-conflicts-anew"
+
+    def _base_workflow_anew(self, ticket: TrackedTicket, back_to: str) -> str:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                back_to,
+                source="update-base-workflow-anew",
+                at=self.queue.now(),
+                also={"update_from_head": None},
+                guard="workflow_state = 'updating'",
+            )
+            connection.commit()
+        if self.log is not None:
+            self.log(
+                f"update behind a main workflow change: {ticket.repo}#{ticket.ticket_id}: "
+                f"{ticket.factory.base_branch} changed a CI workflow after the update; "
+                "one more update"
+            )
+        return "update-base-workflow-anew"
 
     def _classify_update(
         self, ticket: TrackedTicket, approved_head: str, head: str

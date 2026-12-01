@@ -17,6 +17,7 @@ from lib.brief import brief_kind
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
 from lib.dispatch.core import DispatcherBase
+from lib.dispatch.types import CIChange, CIResult
 from lib.factory_md import CheckCommand
 from lib.github_actions import _comment
 from lib.pre_ready import run as run_pre_ready
@@ -238,6 +239,77 @@ def test_a_conflict_from_a_later_merge_is_not_a_failed_update(tmp_path: Path) ->
     row = board.state("42")
     assert (row["stuck"], row["update_failures"]) == (0, 0)
     assert row["workflow_state"] == "updating"
+    assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1), sha(2)]
+
+
+def stale_after_base_workflow(board: Board) -> CIResult:
+    return CIResult("pending", stale=(CIChange("base-workflow", board.now[0]),))
+
+
+def transitions(board: Board, number: str) -> list[tuple[str | None, str, str]]:
+    with board.queue.connect() as connection:
+        return [
+            (row["from_state"], row["to_state"], row["source"])
+            for row in connection.execute(
+                "SELECT from_state, to_state, source FROM ticket_transitions "
+                "WHERE ticket_id = ? ORDER BY id",
+                (number,),
+            )
+        ]
+
+
+def test_an_update_stale_after_a_main_workflow_change_queues_one_more_update(
+    tmp_path: Path,
+) -> None:
+    board, pr, _approve = conflicted(tmp_path)
+    board.finish("claude")
+    pr.push(sha(2))
+    pr.ci[sha(2)] = stale_after_base_workflow(board)
+    ready = board.ready(pr, sha(2))
+    board.poll()
+
+    assert board.outcome(ready) == "update-base-workflow-anew"
+    row = board.state("42")
+    assert (row["stuck"], row["update_failures"]) == (0, 0)
+    assert row["approved_head"] == sha(1)
+    assert row["workflow_state"] == "updating"
+    jobs = board.jobs("update-from-main")
+    assert [job["head"] for job in jobs] == [sha(1), sha(2)]
+    assert "changed a CI workflow" in jobs[-1]["detail"]
+    assert transitions(board, "42")[-2:] == [
+        ("updating", "merge-queue", "update-base-workflow-anew"),
+        ("merge-queue", "updating", "update-queued"),
+    ]
+
+    for _ in range(3):
+        board.poll()
+    assert board.jobs("update-from-main") == jobs
+
+    board.finish("claude")
+    pr.push(sha(3))
+    board.ready(pr, sha(3))
+    board.poll()
+    assert board.actions.merges == [(True, sha(3))]
+    assert board.state("42")["workflow_state"] == "merged"
+
+
+def test_a_stalled_update_on_a_stale_base_workflow_unsticks_on_the_next_poll(
+    tmp_path: Path,
+) -> None:
+    board, pr, _approve = conflicted(tmp_path)
+    board.finish("claude")
+    pr.push(sha(2), ci="pending")
+    ready = board.ready(pr, sha(2))
+    board.poll()
+    assert board.outcome(ready) is None
+    row = board.state("42")
+    assert (row["workflow_state"], row["stuck"]) == ("updating", 0)
+
+    pr.ci[sha(2)] = stale_after_base_workflow(board)
+    board.poll()
+
+    assert board.outcome(ready) == "update-base-workflow-anew"
+    assert board.state("42")["workflow_state"] == "updating"
     assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1), sha(2)]
 
 

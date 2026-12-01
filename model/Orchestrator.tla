@@ -1037,6 +1037,12 @@ UpdateNonTrivial ==
 
 \* #130. An update fails (the job fails, its ready is still dirty, or no ready
 \* arrives). Once: one more update. Twice: stuck, update-failed-2.
+\* Two exits are not failures and are stutter steps here: a ready whose PR
+\* conflicts after a later merge (#559, update-conflicts-anew) and a ready
+\* whose CI is stale after a base workflow change (#2399,
+\* update-base-workflow-anew) go back to the queue with counts unchanged, and
+\* the queue's next pass queues one more update, so the ticket is in updating
+\* again with the same counters, flags and approval.
 UpdateRetry ==
   /\ "T6" \notin Omit
   /\ state = "updating"
