@@ -266,25 +266,30 @@ def test_after_a_restart_a_fresh_http_read_is_billed_though_the_gh_cache_store_h
     assert server.paths() == [f"/{RUNNERS}"]
 
 
+LABELS = "repos/acme/widgets/issues/7/labels?per_page=100"
+
+
 @pytest.mark.parametrize(
-    "actions",
-    [lambda source: source.review_actions_by_repo()[REPO], lambda source: source.github],
+    ("actions", "read_over_http"),
+    [(lambda source: source.review_actions_by_repo()[REPO], False), (lambda source: source.github, True)],
     ids=["review-actions", "poller-adapter"],
 )
-def test_writes_fork_gh_with_todays_argv(server: Server, actions) -> None:
+def test_writes_fork_gh_with_todays_argv(server: Server, actions, read_over_http: bool) -> None:
     labels = json.dumps([{"name": "orch:state/intake"}])
+    server.script(f"/{LABELS}", Reply(body=labels))
     forks = Forks(lambda argv, timeout: GhResult(0, labels if argv[-1].endswith("?per_page=100") else "{}", ""))
     source, _ = poller(forks, client(server.port))
 
     actions(source).set_state(pr(repo=REPO, ticket_id="7"), "refused")
 
     gh = [*source.gh, "api"]
+    read = [] if read_over_http else [[*gh, "--paginate", LABELS]]
     assert forks.calls == [
-        [*gh, "--paginate", "repos/acme/widgets/issues/7/labels?per_page=100"],
+        *read,
         [*gh, "-X", "POST", "repos/acme/widgets/issues/7/labels", "-f", "labels[]=orch:state/refused"],
         [*gh, "-X", "DELETE", "repos/acme/widgets/issues/7/labels/orch%3Astate%2Fintake"],
     ]
-    assert server.requests == []
+    assert server.paths() == ([f"/{LABELS}"] if read_over_http else [])
 
 
 GRAPHQL_STATES = json.dumps({"data": {"repository": {"p12": {"state": "OPEN"}}}})
@@ -294,15 +299,14 @@ GRAPHQL_STATES = json.dumps({"data": {"repository": {"p12": {"state": "OPEN"}}}}
     ("environ", "read", "printed", "forked"),
     [
         ({}, lambda s: s.github.failed_run_logs(REPO, "5"), "", ["run", "view", "5", "--repo", REPO, "--log-failed"]),
-        ({}, lambda s: s.github.list_comments(REPO, "7"), "[]",
-         ["api", "--paginate", "repos/acme/widgets/issues/7/comments?per_page=100"]),
-        ({}, lambda s: s.github.pull_states(REPO, ["12"]), GRAPHQL_STATES, ["api", "-X", "POST", "graphql"]),
+        ({"GH_HOST": "github.example.com"}, lambda s: s.github.pull_states(REPO, ["12"]), GRAPHQL_STATES,
+         ["api", "-X", "POST", "graphql"]),
         ({"GH_HOST": "github.example.com"}, lambda s: s._gh_call(PULL), "{}",
          ["api", "--cache", "60s", "--include", PULL]),
         ({"HTTPS_PROXY": "http://proxy.example:3128"}, lambda s: s._gh_call(PULL), "{}",
          ["api", "--cache", "60s", "--include", PULL]),
     ],
-    ids=["run-view-log-failed", "paginate", "graphql", "gh-host", "https-proxy"],
+    ids=["run-view-log-failed", "graphql-gh-host", "gh-host", "https-proxy"],
 )
 def test_reads_http_cannot_serve_fork_gh(server: Server, environ, read, printed: str, forked: list[str]) -> None:
     forks = Forks(lambda argv, timeout: GhResult(0, printed, ""))
@@ -482,3 +486,86 @@ def test_no_token_reaches_any_poller_output(
     told = "\n".join([repr(results), *seen, *lines, repr(errors), source.cycle_clock.end(), caplog.text])
     assert results
     assert SENTINEL not in told and TOKEN_SENTINEL not in told
+
+
+def comment(n: int) -> dict:
+    return {"id": n, "user": {"login": "alice"}, "body": f"c{n}", "created_at": f"2026-01-0{n}T00:00:00Z"}
+
+
+COMMENTS = "repos/acme/widgets/issues/7/comments?per_page=100"
+COMMENTS_2 = "repositories/9/issues/7/comments?per_page=100&page=2"
+PAGE_1 = json.dumps([comment(1)])
+PAGE_2 = json.dumps([comment(2)])
+NEXT = ("Link", f'<https://api.github.com/{COMMENTS_2}>; rel="next", <https://api.github.com/{COMMENTS_2}>; rel="last"')
+HTML = (("Content-Type", "text/html"),)
+SECOND_PAGES = {
+    "both-pages": (Reply(body=PAGE_2), GhResult(0, PAGE_1[:-1] + "," + PAGE_2[1:], "")),
+    "404-mid-run": (Reply(404, '{"message":"Not Found"}'),
+                    GhResult(1, PAGE_1[:-1] + '{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n")),
+    "502-mid-run": (Reply(502, "<html>Bad Gateway</html>", HTML),
+                    GhResult(1, PAGE_1[:-1] + "<html>Bad Gateway</html>", "gh: HTTP 502\n")),
+}
+
+
+def answering(printed: GhResult) -> Forks:
+    return Forks(lambda argv, timeout: GhResult(0, RATE, "") if argv[-1] == "rate_limit" else printed)
+
+
+def parity(server: Server, read, printed: GhResult) -> Forks:
+    server.script("/rate_limit", Reply(body=RATE))
+    over_http = answering(printed)
+    http, http_lines = poller(over_http, client(server.port))
+    forked, forked_lines = poller(answering(printed), None)
+
+    assert observed(read, http, http_lines) == observed(read, forked, forked_lines)
+    return over_http
+
+
+@pytest.mark.parametrize(("second", "printed"), SECOND_PAGES.values(), ids=SECOND_PAGES.keys())
+def test_a_paginated_read_over_http_leaves_the_poller_as_gh_would(
+    server: Server, second: Reply, printed: GhResult
+) -> None:
+    server.script(f"/{COMMENTS}", Reply(body=PAGE_1, headers=(("Content-Type", JSON), NEXT)))
+    server.script(f"/{COMMENTS_2}", second)
+
+    over_http = parity(server, lambda source: source.github.list_comments(REPO, "7"), printed)
+
+    assert [call for call in over_http.calls if "rate_limit" not in call] == []
+    assert [path for path in server.paths() if path != "/rate_limit"] == [f"/{COMMENTS}", f"/{COMMENTS_2}"]
+
+
+def test_paginated_comments_arrive_over_http(server: Server) -> None:
+    server.script(f"/{COMMENTS}", Reply(body=PAGE_1, headers=(("Content-Type", JSON), NEXT)))
+    server.script(f"/{COMMENTS_2}", Reply(body=PAGE_2))
+    source, _ = poller(Forks(), client(server.port))
+
+    assert [found.id for found in source.github.list_comments(REPO, "7")] == ["1", "2"]
+
+
+PARTIAL = json.dumps({
+    "data": {"repository": {"p12": {"state": "OPEN"}, "p13": None}},
+    "errors": [{"type": "NOT_FOUND", "path": ["repository", "p13"], "message": "Could not resolve p13."}],
+})
+FAILED = json.dumps({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]})
+GRAPHQL_REPLIES = {
+    "data": (GRAPHQL_STATES, GhResult(0, GRAPHQL_STATES, "")),
+    "partial-data": (PARTIAL, GhResult(1, PARTIAL, "gh: Could not resolve p13.\n")),
+    "errors-only": (FAILED, GhResult(1, FAILED, "gh: API rate limit exceeded\n")),
+}
+
+
+@pytest.mark.parametrize(("body", "printed"), GRAPHQL_REPLIES.values(), ids=GRAPHQL_REPLIES.keys())
+def test_a_graphql_read_over_http_leaves_the_poller_as_gh_would(server: Server, body: str, printed: GhResult) -> None:
+    server.script("/graphql", Reply(body=body))
+
+    over_http = parity(server, lambda source: source.github.pull_states(REPO, ["12", "13"]), printed)
+
+    assert [call for call in over_http.calls if "rate_limit" not in call] == []
+    assert [sent for sent in server.bodies if sent[0] == "POST"] and server.paths()[0] == "/graphql"
+
+
+def test_partial_graphql_data_over_http_still_yields_the_resolved_pulls(server: Server) -> None:
+    server.script("/graphql", Reply(body=PARTIAL))
+    source, _ = poller(Forks(), client(server.port))
+
+    assert source.github.pull_states(REPO, ["12", "13"]) == {"12": "OPEN"}

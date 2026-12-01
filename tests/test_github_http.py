@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -42,6 +42,7 @@ class Server:
     port: int = 0
     connections: int = 0
     requests: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
+    bodies: list[tuple[str, bytes]] = field(default_factory=list)
     scripts: dict[str, list[Reply]] = field(default_factory=dict)
 
     def script(self, path: str, *replies: Reply) -> None:
@@ -67,8 +68,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.state.connections += 1
 
     def do_GET(self) -> None:
+        self._reply(b"")
+
+    def do_POST(self) -> None:
+        self._reply(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+
+    def _reply(self, sent: bytes) -> None:
         state = self.server.state
         state.requests.append((self.path, list(self.headers.items())))
+        state.bodies.append((self.command, sent))
         reply = state.next_reply(self.path)
         body = reply.body.encode() if isinstance(reply.body, str) else reply.body
         self.send_response_only(reply.status)
@@ -540,7 +548,6 @@ def test_parse_api_read_takes_the_servable_flags() -> None:
         ["api", "repos/ö/r"],
         ["api", "-f", "x=1", "repos/o/r"],
         ["api", "-F", "x=1", "repos/o/r"],
-        ["api", "--paginate", "repos/o/r"],
         ["api", "--jq", ".x", "repos/o/r"],
         ["api", "--input", "f", "repos/o/r"],
         ["api", "-X", "POST", "repos/o/r"],
@@ -586,3 +593,284 @@ def test_github_host_set_to_github_dot_com_is_served(server: Server) -> None:
     result = client(server.port, environ={"GH_HOST": "github.com"}).run(["api", "repos/o/r"], None, 5)
 
     assert json.loads(result.stdout) == {}
+
+
+QUERY = 'query($owner: String!) { a(x: "<&>") }'
+
+
+def test_a_graphql_query_posts_the_body_gh_marshals(server: Server) -> None:
+    server.script("/graphql", Reply(body='{"data":{"a":1}}'))
+    args = [
+        "api", "graphql", "-f", f"query={QUERY}", "-f", "owner=o", "-F", "n=5", "-F", "flag=true",
+        "-F", "nil=null", "-F", "big=99999999999999999999", "-F", "max=9223372036854775807",
+        "-F", "over=9223372036854775808", "-F", "signed=+3", "-F", "neg=-07", "-f", "raw=5",
+        "-f", "operationName=Op", "-f", "esc=\u2028\x01\x7fé", "--field=word=false", "--raw-field=t=true",
+    ]
+
+    result = client(server.port).run(args, None, 5)
+
+    assert (result.returncode, result.stdout, result.stderr) == (0, '{"data":{"a":1}}', "")
+    assert server.paths() == ["/graphql"]
+    assert server.bodies == [(
+        "POST",
+        b'{"operationName":"Op","query":"query($owner: String!) { a(x: \\"\\u003c\\u0026\\u003e\\") }",'
+        b'"variables":{"big":"99999999999999999999","esc":"\\u2028\\u0001\x7f\xc3\xa9","flag":true,'
+        b'"max":9223372036854775807,"n":5,"neg":-7,"nil":null,"over":"9223372036854775808",'
+        b'"owner":"o","raw":"5","signed":3,"t":"true","word":false}}',
+    )]
+    assert server.header(0, "Content-Type") == [JSON]
+    assert server.header(0, "Accept") == ["*/*"]
+
+
+def test_a_graphql_query_without_variables_sends_no_variables_key(server: Server) -> None:
+    client(server.port).run(["api", "-X", "POST", "graphql", "-f", "query={ viewer { login } }"], None, 5)
+
+    assert server.bodies == [("POST", b'{"query":"{ viewer { login } }"}')]
+
+
+def test_a_given_content_type_replaces_the_json_default(server: Server) -> None:
+    client(server.port).run(["api", "graphql", "-H", "Content-Type: text/x", "-f", "query={ a }"], None, 5)
+
+    assert server.header(0, "Content-Type") == ["text/x"]
+
+
+def test_graphql_bodies_key_the_cache(server: Server) -> None:
+    server.script("/graphql", Reply(body='{"data":1}'), Reply(body='{"data":2}'))
+    http_client = client(server.port)
+    read = ["api", "--cache", "60s", "graphql", "-f", "query={ a }"]
+
+    first = http_client.run(read, None, 5)
+    other = http_client.run([*read, "-f", "x=1"], None, 5)
+    again = http_client.run(read, None, 5)
+
+    assert (first.stdout, other.stdout, again.stdout, again.replayed) == ('{"data":1}', '{"data":2}', '{"data":1}', True)
+    assert server.paths() == ["/graphql"] * 2
+
+
+GRAPHQL_ERRORS = [
+    ('{"data":{"a":1},"errors":[{"message":"x","type":"NOT_FOUND"}]}', 1, "gh: x\n"),
+    ('{"errors":[{"message":"first"},"second"]}', 1, "gh: first\nsecond\n"),
+    ('{"message":"m"}', 1, "gh: m (HTTP 200)\n"),
+    ('{"data":{"a":1}}', 0, ""),
+    ('{"data":{"a":1},"errors":[]}', 0, ""),
+    ("null", 0, ""),
+]
+
+
+@pytest.mark.parametrize(("body", "returncode", "stderr"), GRAPHQL_ERRORS)
+def test_graphql_errors_in_a_200_print_like_gh(server: Server, body: str, returncode: int, stderr: str) -> None:
+    server.script("/graphql", Reply(body=body))
+
+    result = client(server.port).run(["api", "graphql", "-f", "query={ a }"], None, 5)
+
+    assert (result.returncode, result.stdout, result.stderr) == (returncode, body, stderr)
+
+
+def test_a_graphql_200_that_is_not_json_is_printed_as_is(server: Server) -> None:
+    server.script("/graphql", Reply(body='{"errors":[{"message":"x"}]}', headers=(("Content-Type", "text/plain"),)))
+
+    result = client(server.port).run(["api", "graphql", "-f", "query={ a }"], None, 5)
+
+    assert (result.returncode, result.stderr) == (0, "")
+
+
+def test_a_graphql_200_gh_cannot_parse_is_left_to_gh(server: Server) -> None:
+    server.script("/graphql", Reply(body="[1]"))
+
+    assert client(server.port).run(["api", "graphql", "-f", "query={ a }"], None, 5) is None
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["api", "graphql", "-f", "query=mutation { x }"],
+        ["api", "graphql", "-f", "query=subscription { x }"],
+        ["api", "graphql", "-F", "query=5"],
+        ["api", "graphql", "-f", "operationName=Op"],
+        ["api", "graphql", "-f", "query={ a }", "-F", "x=@file"],
+        ["api", "graphql", "-f", "query={ a }", "-F", "x={owner}"],
+        ["api", "graphql", "-f", "query={ a }", "-F", "x=:repo"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "x=1", "-F", "x=2"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "query={ b }"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "a[]=1"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "a[b]=1"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "noequals"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "=1"],
+        ["api", "graphql", "-f", "query={ a }", "-fx=1"],
+        ["api", "graphql", "-f", "query={ a }", "-f", "s=\udcff"],
+        ["api", "graphql", "-f"],
+        ["api", "-X", "GET", "graphql", "-f", "query={ a }"],
+        ["api", "--paginate", "graphql", "-f", "query={ a }"],
+        ["api", "/graphql", "-f", "query={ a }"],
+        ["api", "--paginate", "--include", "repos/o/r"],
+        ["api", "--paginate=true", "repos/o/r"],
+        ["api", "repos/:owner/r"],
+        ["api", "repos/o/:branch"],
+    ],
+)
+def test_unservable_graphql_and_paginate_argv_is_left_to_gh(server: Server, args: list[str]) -> None:
+    assert parse_api_read(args) is None
+    assert client(server.port).run(args, None, 5) is None
+    assert server.requests == []
+
+
+def test_placeholder_lookalikes_in_typed_fields_stay_strings(server: Server) -> None:
+    args = ["api", "graphql", "-f", "query={ a }", "-F", "a=:owners", "-F", "b={Owner}", "-f", "c={owner}"]
+
+    client(server.port).run(args, None, 5)
+
+    assert server.bodies[0][1] == b'{"query":"{ a }","variables":{"a":":owners","b":"{Owner}","c":"{owner}"}}'
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "path"),
+    [
+        ("repos/o/r/issues", "repos/o/r/issues?per_page=100"),
+        ("/repos/o/r/issues?state=all", "repos/o/r/issues?state=all&per_page=100"),
+        ("repos/o/r/issues?per_page=5", "repos/o/r/issues?per_page=5"),
+        ("repos/o/r/issues?x=1&per%5Fpage=5", "repos/o/r/issues?x=1&per%5Fpage=5"),
+        ("repos/o/r/issues?per_page=", "repos/o/r/issues?per_page=&per_page=100"),
+        ("repos/o/r/issues?per_page=&per_page=5", "repos/o/r/issues?per_page=&per_page=5&per_page=100"),
+        ("repos/o/r/issues?per_page=5;x=1", "repos/o/r/issues?per_page=5;x=1&per_page=100"),
+        ("repos/o/r/issues?per_page=5&x=%zz", "repos/o/r/issues?per_page=5&x=%zz&per_page=100"),
+        ("repos/o/r/issues?", "repos/o/r/issues?&per_page=100"),
+    ],
+)
+def test_paginate_adds_per_page_as_gh_does(endpoint: str, path: str) -> None:
+    assert parse_api_read(["api", "--paginate", endpoint]) == ApiRead(path, (), False, None, paginate=True)
+
+
+ISSUES = "/repos/o/r/issues?per_page=100"
+PAGES = [ISSUES, "/repositories/1/issues?per_page=100&page=2", "/repositories/1/issues?per_page=100&page=3"]
+
+
+def paged(server: Server, *bodies: str | Reply) -> None:
+    for index, body in enumerate(bodies):
+        reply = body if isinstance(body, Reply) else Reply(body=body)
+        if index + 1 < len(bodies):
+            target = f"https://api.github.com{PAGES[index + 1]}"
+            links = f'<{target}>; rel="next", <https://api.github.com/x?page=9>; rel="last"'
+            reply = replace(reply, headers=(*reply.headers, ("Link", links)))
+        server.script(PAGES[index], reply)
+
+
+def paginate(server: Server, **kwargs) -> object:
+    return client(server.port, **kwargs).run(["api", "--paginate", "repos/o/r/issues"], None, 5)
+
+
+def test_paginate_follows_link_and_merges_array_pages_like_gh(server: Server) -> None:
+    paged(server, '[{"id":1},{"id":2}]', '[{"id":3}]', "[]")
+
+    result = paginate(server)
+
+    assert (result.returncode, result.stdout, result.stderr) == (0, '[{"id":1},{"id":2},{"id":3} ]', "")
+    assert json.loads(result.stdout) == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert server.paths() == PAGES
+
+
+def test_paginate_prints_object_pages_back_to_back(server: Server) -> None:
+    paged(server, '{"a":1}', '{"b":[2]}')
+
+    assert paginate(server).stdout == '{"a":1}{"b":[2]}'
+
+
+def test_paginate_leaves_non_json_pages_unmerged(server: Server) -> None:
+    text = (("Content-Type", "text/plain"),)
+    paged(server, Reply(body="[1]", headers=text), Reply(body="[2]", headers=text))
+
+    assert paginate(server).stdout == "[1][2]"
+
+
+def test_a_page_failing_mid_run_prints_earlier_pages_and_exits_1(server: Server) -> None:
+    paged(server, '[{"id":1}]', Reply(404, '{"message":"Not Found"}'))
+
+    result = paginate(server)
+
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, '[{"id":1}{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n"
+    )
+
+
+def test_a_5xx_page_mid_run_prints_its_html_and_the_status(server: Server) -> None:
+    paged(server, '[{"id":1}]', Reply(502, "<html>Bad Gateway</html>", (("Content-Type", "text/html"),)))
+
+    result = paginate(server)
+
+    assert (result.returncode, result.stdout, result.stderr) == (1, '[{"id":1}<html>Bad Gateway</html>', "gh: HTTP 502\n")
+
+
+def test_a_failing_first_page_stops_the_run(server: Server) -> None:
+    paged(server, Reply(404, '{"message":"Not Found"}'), "[1]")
+
+    result = paginate(server)
+
+    assert (result.returncode, result.stdout) == (1, '{"message":"Not Found"}')
+    assert server.paths() == [ISSUES]
+
+
+def failing_after(port: int, calls: int, error: BaseException):
+    made = [0]
+
+    def connect(timeout: float) -> http.client.HTTPConnection:
+        made[0] += 1
+        if made[0] > calls:
+            raise error
+        return local(port)(timeout)
+
+    return connect
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError(), socket.gaierror(8, "nodename")], ids=["refused", "dns"])
+def test_a_transport_failure_mid_run_leaves_the_whole_read_to_gh(server: Server, error: BaseException) -> None:
+    paged(server, Reply(body='[{"id":1}]', close=True), "[2]")
+
+    assert paginate(server, connect=failing_after(server.port, 1, error)) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [Reply(301, "", (("Location", "https://api.github.com/x"),)), Reply(422, "not json")],
+    ids=["redirect", "unparseable-error"],
+)
+def test_a_page_gh_would_print_differently_mid_run_leaves_the_read_to_gh(server: Server, reply: Reply) -> None:
+    paged(server, '[{"id":1}]', reply)
+
+    assert paginate(server) is None
+
+
+@pytest.mark.parametrize(
+    "target", ["https://evil.example/repositories/1/issues?page=2", "http://api.github.com/x?page=2",
+               "https://api.github.com/x y"],
+)
+def test_a_next_link_off_the_api_host_leaves_the_read_to_gh(server: Server, target: str) -> None:
+    server.script(ISSUES, Reply(body="[1]", headers=(("Content-Type", JSON), ("Link", f'<{target}>; rel="next"'))))
+
+    assert paginate(server) is None
+    assert server.paths() == [ISSUES]
+
+
+def test_a_cached_paginate_replays_every_page(server: Server) -> None:
+    paged(server, "[1]", "[2]", "[3]")
+    http_client = client(server.port)
+    read = ["api", "--cache", "60s", "--paginate", "repos/o/r/issues"]
+
+    first = http_client.run(read, None, 5)
+    again = http_client.run(read, None, 5)
+
+    assert (first.stdout, first.replayed) == ("[1,2,3]", False)
+    assert (again.stdout, again.replayed) == ("[1,2,3]", True)
+    assert server.paths() == PAGES
+
+
+def test_a_refreshed_token_carries_to_later_pages(server: Server) -> None:
+    paged(server, "[1]", "[2]")
+    server.scripts[ISSUES].insert(0, Reply(401, '{"message":"Bad credentials"}'))
+    gh = FakeGh(["login-1", "login-2"])
+
+    result = paginate(server, gh=gh)
+
+    assert result.stdout == "[1,2]"
+    assert [server.header(i, "Authorization") for i in range(3)] == [
+        ["token login-1"], ["token login-2"], ["token login-2"]
+    ]
+    assert gh.calls == 2
