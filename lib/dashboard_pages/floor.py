@@ -1,4 +1,5 @@
-"""floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on."""
+"""floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
+and Working now, every slot of every device as its Lanes tile."""
 
 from __future__ import annotations
 
@@ -6,7 +7,7 @@ import json
 from typing import NamedTuple
 
 from lib.dashboard_pages import lanes, mc_shell, shell, tickets
-from lib.dashboard_pages.common import _e, duration
+from lib.dashboard_pages.common import _chip, _e, _panel, duration
 from lib.dashboard_static import read_asset
 
 
@@ -110,5 +111,63 @@ def line_bar(snapshot: dict) -> str:
     return f'<nav class="fl-line" id="fl-line" aria-label="The line">{cells}{waits}</nav>'
 
 
+def _free(device: dict) -> int:
+    free = max(0, (device["slot_max"] or 0) - device["used"])
+    return free or (0 if device["used"] else 1)
+
+
+def _device_row(snapshot: dict, device: dict, index: int) -> str:
+    name, cap = device["name"], device["slot_max"]
+    down = lanes.probe_down(snapshot, name)
+    slots = max(1, device["used"]) if cap is None else max(1, cap)
+    meter = shell.px_strip(f"meter-{name}", effect="meter", tint="#f7768e" if down else "#9ece6a",
+                           used=device["used"], slots=slots, seed=21 + index, height=8,
+                           still=down or not device["enabled"])
+    harness = f'<span>{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
+    tiles = [lanes._slot(row, seed) for seed, row in enumerate(device["jobs"], 1)]
+    seed = len(tiles)
+    if down:
+        rest = device["used"] - seed + _free(device)
+        squares = "<i></i>" * rest
+        tiles.append(
+            f'<span class="fl-reach"><span class="fl-sqs" aria-hidden="true">{squares}</span>'
+            f'<span>{rest} slot{"" if rest == 1 else "s"} out of reach · '
+            f'<a href="machine.html">probe down →</a></span></span>'
+        )
+    else:
+        for _ in range(device["used"] - seed):
+            seed += 1
+            tiles.append(lanes._held_tile(f"slot-{name}-{seed}", seed))
+        for _ in range(_free(device)):
+            seed += 1
+            tiles.append(lanes._idle_tile(f"slot-{name}-{seed}", not device["enabled"], seed))
+    return (
+        f'<div class="fl-dev{"" if device["enabled"] else " disabled"}" data-device="{_e(name)}">'
+        f'<div class="fl-dhead"><span class="fl-dname"><b>{_e(name)}</b>{lanes._device_chip(device, down)}'
+        f'<span class="fl-meter" aria-hidden="true" style="width:{6 * slots}px">{meter}</span></span>'
+        f'<span>{device["used"]} / {"?" if cap is None else cap} slots</span>{harness}</div>'
+        f'<div class="fl-tgrid">{"".join(tiles)}</div></div>'
+    )
+
+
+def working_now(snapshot: dict) -> str:
+    devices, wakes = lanes.lane_devices(snapshot)
+    rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
+    if wakes:
+        rows.append(
+            '<div class="fl-dev" data-device="grok-wakes"><div class="fl-dhead"><span class="fl-dname">'
+            f'<b>grok wakes</b>{_chip("BOT-TO-BOT", "accent")}</span></div>'
+            f'<div class="fl-tgrid">{"".join(lanes._slot(row, i) for i, row in enumerate(wakes, 1))}</div></div>'
+        )
+    held = sum(device["used"] - len(device["jobs"]) for device in devices)
+    idle = sum(_free(device) for device in devices if device["enabled"])
+    warn = ' class="warn"' if held else ""
+    count = (
+        f'<b class="ok">{len(snapshot["running"])}</b> running · <b{warn}>{held}</b> held · '
+        f"<b>{idle}</b> idle · <b>{len(snapshot['queued'])}</b> queued"
+    )
+    return _panel("fl-work", "Working now", "".join(rows), count_html=count, extra="fl-work")
+
+
 def floor_page(snapshot: dict) -> str:
-    return mc_shell.mc_page(snapshot, FLOOR, line=line_bar(snapshot))
+    return mc_shell.mc_page(snapshot, FLOOR._replace(main=working_now), line=line_bar(snapshot))

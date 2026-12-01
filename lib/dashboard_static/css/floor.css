@@ -16,3 +16,19 @@
 .fl-line a.down{display:flex;align-items:center;gap:7px;color:var(--bad)}
 .fl-line a.down .mc-blk{background:repeating-conic-gradient(#f7768e 0 25%,#5a2c3a 0 50%) 0 0/4px 4px}
 @media (max-width:600px){.fl-line{padding:0 12px}}
+.fl-work{display:flex;flex-direction:column;gap:8px}
+.fl-work h2{flex-wrap:wrap;gap:4px 12px;margin-bottom:4px}
+.fl-work h2 .count{font-variant-numeric:tabular-nums}
+.fl-dev{display:flex;flex-wrap:wrap;gap:10px 16px;padding:12px;background:var(--bg);box-shadow:0 0 0 1px var(--line)}
+.fl-dhead{flex:0 0 150px;min-width:0;display:flex;flex-direction:column;gap:4px;font:12px/1.5 var(--mono);color:var(--muted)}
+.fl-dname{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.fl-dname b{min-width:0;overflow-wrap:anywhere;font-size:14px;color:var(--text)}
+.fl-meter{display:block;flex:none;max-width:100%;height:8px}
+.fl-meter .px{height:8px}
+.fl-tgrid{flex:999 1 420px;min-width:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
+.fl-tgrid .tile.empty{min-height:60px}
+.fl-reach{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font:12px/1.5 var(--mono);color:var(--muted)}
+.fl-sqs{display:flex;flex-wrap:wrap;gap:3px}
+.fl-sqs i{width:8px;height:8px;background:var(--line)}
+.fl-reach a{color:var(--bad)}
+@media (max-width:600px){.fl-dhead{flex-basis:100%}.fl-tgrid{flex-basis:100%;grid-template-columns:1fr}}

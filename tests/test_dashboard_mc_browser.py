@@ -7,6 +7,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -17,6 +18,7 @@ import pytest
 from lib.dashboard import render_pages
 from lib.dashboard_pages import mc_shell
 from tests.test_dashboard_backlog import PACK
+from tests.test_dashboard_floor import _fourteen
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
@@ -83,8 +85,9 @@ class _Site:
 
 
 @contextlib.contextmanager
-def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False, pack: bool = False):
-    snapshot = _snapshot(tmp_path)
+def _chrome(tmp_path: Path, *, width: int = 1440, reduced: bool = False, clock: bool = False, pack: bool = False,
+            snapshot: dict | None = None):
+    snapshot = snapshot or _snapshot(tmp_path)
     if pack:
         snapshot |= json.loads(PACK.read_text())
     site = _Site(tmp_path / "site", _with_inbox(snapshot))
@@ -110,6 +113,15 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
     chrome.wait_for(f"location.pathname === '/{name}' && document.readyState === 'complete' && "
                     "document.getElementById('link-text').textContent === 'LIVE'", f"{name} live")
     chrome.run("document.fonts.ready.then(() => true)")
+
+
+def _strips(site: _Site, name: str) -> set[str]:
+    if name != "floor.html":
+        return STRIPS[name]
+    keys = set(re.findall(r'data-px-key="([^"]+)"', (site.root / name).read_text()))
+    work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-"))}
+    assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
+    return keys
 
 
 def _rerendered(chrome: _Chrome, site: _Site) -> None:
@@ -209,15 +221,38 @@ def test_backlog_gates_stack_in_reading_order_at_390(tmp_path: Path) -> None:
         assert all(above[2] <= below[1] for above, below in zip(row, row[1:])), row
 
 
-def test_backlog_loads_only_same_origin_resources(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["backlog.html", "floor.html"])
+def test_backlog_loads_only_same_origin_resources(tmp_path: Path, name: str) -> None:
     with _chrome(tmp_path, pack=True) as (chrome, site):
-        _open(chrome, site, "backlog.html")
+        _open(chrome, site, name)
         seen = chrome.run(
             "({origin: location.origin, urls: [...performance.getEntriesByType('resource').map(e => e.name),"
             " ...[...document.querySelectorAll('link[href], script[src], img[src]')].map(n => n.href || n.src)]})"
         )
     assert seen["urls"], seen
     assert all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
+
+
+SLOTS = r"""
+(() => {
+  const shown = n => n.checkVisibility() && n.getBoundingClientRect().right <= innerWidth;
+  const row = document.querySelector('#fl-work .fl-dev[data-device="pc"]');
+  return {
+    tiles: [...row.querySelectorAll('.fl-tgrid > .tile')].filter(shown).length,
+    idle: [...row.querySelectorAll('.fl-tgrid > .tile.empty.free')].filter(shown).length,
+    head: row.querySelector('.fl-dhead').textContent,
+  };
+})()
+"""
+
+
+def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
+    (tmp_path / "fourteen").mkdir()
+    with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
+        _open(chrome, site, "floor.html")
+        slots = chrome.run(SLOTS)
+    assert (slots["tiles"], slots["idle"]) == (14, 12), slots
+    assert "2 / 14 slots" in slots["head"], slots
 
 
 ERRORS = "window.__errors = []; console.error = (...args) => window.__errors.push(args.map(String).join(' '));"
@@ -293,7 +328,7 @@ def test_strips_hold_a_still_frame_under_reduced_motion(tmp_path: Path, name: st
         _rerendered(chrome, site)
         time.sleep(0.3)
         after_poll = chrome.run(FRAMES)
-    assert set(first) == STRIPS[name]
+    assert set(first) == _strips(site, name)
     assert all(strip["lit"] for strip in first.values()), first
     assert later == first
     assert after_poll == first
@@ -322,7 +357,7 @@ def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name
         chrome.run("window.__clock = 9500; true")
         time.sleep(0.3)
         moved = chrome.run(FRAMES)
-    assert set(before) == STRIPS[name]
+    assert set(before) == _strips(site, name)
     assert after == before
     assert moved["band"]["frame"] != before["band"]["frame"]
 
