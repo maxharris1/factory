@@ -482,6 +482,41 @@ def test_the_remote_brief_works_in_the_orch_made_checkout():
     assert "cd repo" not in brief
 
 
+def _workdir_line(brief: str) -> str:
+    return next(line for line in brief.splitlines() if line.startswith("- working directory:"))
+
+
+@pytest.mark.parametrize("case", [BUILD, REVIEW_FIX, ("review", 1, HEAD, {"round": "1/3"})], ids=["build", "fix", "review"])
+def test_the_remote_brief_promises_the_head_only_for_a_fresh_checkout(case):
+    line = _workdir_line(_render(*case, remote=True))
+    assert "made by `orch job run` at the job's head" not in line
+    assert "`orch job run` makes a fresh one at the job's head" in line
+    assert "One this job already has there is reused as it is" in line
+    assert "may hold other commits or uncommitted work; never reset or discard it" in line
+
+
+def test_a_remote_review_checks_the_head_before_running_tests():
+    line = _workdir_line(_render("review", 1, HEAD, {"round": "1/3"}, remote=True))
+    assert "confirm `git rev-parse HEAD` is the head above; if not, check that head out" in line
+    assert "Before you run any test" in line
+    assert "git rev-parse HEAD" not in _workdir_line(_render(*BUILD, remote=True))
+
+
+def test_a_reused_remote_checkout_keeps_its_work_so_the_brief_cannot_promise_the_head(tmp_path):
+    from tests.test_remote_checkout import Mirrored, git
+
+    mirrored = Mirrored(tmp_path)
+    head = git("rev-parse", "HEAD", cwd=mirrored.origin)
+    mirrored.checkout("job1", head=head)
+    job = mirrored.job("job1")
+    git("switch", "-c", "investigation", cwd=job)
+    git("commit", "--allow-empty", "-m", "scratch", cwd=job)
+    assert mirrored.checkout("job1", head=head).endswith(" reused")
+    assert git("rev-parse", "HEAD", cwd=job) != head
+    line = _workdir_line(_render("review", 1, head, {}, remote=True))
+    assert "reused as it is" in line
+
+
 def test_only_a_box_brief_sends_scratch_to_the_job_tmpdir():
     assert "under `$TMPDIR`" in _render(*BUILD)
     assert "TMPDIR" not in _render(*BUILD, remote=True)

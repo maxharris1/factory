@@ -145,7 +145,7 @@ The ready names the pushed head, a merge commit of `origin/dev` that changes onl
 - attempt: 1
 - wall-clock budget: 60 minutes from the start of this run. Near it, push what you have and post `questions`. Past it, `orch job run` stops you and the job fails `wall-clock`.
 - repo skills: `.claude/skills/verify-cleffy/SKILL.md`
-- working directory: this job's checkout on device mac (`$ORCH_JOB_WORKTREE`), made by `orch job run` at the job's head: on the job's branch when that branch's tip is the head, else detached. Its `.orch-worker*` records are git-excluded. Check out the branch the task names there; never clone. This brief is also at `$ORCH_JOB_BRIEF`.
+- working directory: this job's checkout on device mac (`$ORCH_JOB_WORKTREE`). `orch job run` makes a fresh one at the job's head: on the job's branch when that branch's tip is the head, else detached. One this job already has there is reused as it is, so after a requeue it may hold other commits or uncommitted work; never reset or discard it. Its `.orch-worker*` records are git-excluded. Check out the branch the task names there; never clone. This brief is also at `$ORCH_JOB_BRIEF`.
 
 ## Handoff comment
 Post exactly one handoff comment on PR #42 as a PR issue comment (not a review, not an inline comment). Its first line is this orch:v1 header, with each `<a|b>` replaced by one choice and each other `<...>` by its value:

@@ -427,10 +427,18 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
     else:
         lines.append(
             f"- working directory: this job's checkout on device {remote_device} "
-            "(`$ORCH_JOB_WORKTREE`), made by `orch job run` at the job's head: on the job's "
-            "branch when that branch's tip is the head, else detached. Its `.orch-worker*` "
-            "records are git-excluded. Check out the branch the task names there; never clone. "
-            "This brief is also at `$ORCH_JOB_BRIEF`."
+            "(`$ORCH_JOB_WORKTREE`). `orch job run` makes a fresh one at the job's head: on the "
+            "job's branch when that branch's tip is the head, else detached. One this job already "
+            "has there is reused as it is, so after a requeue it may hold other commits or "
+            "uncommitted work; never reset or discard it. "
+            + (
+                "Before you run any test, confirm `git rev-parse HEAD` is the head above; "
+                "if not, check that head out. "
+                if kind == "review"
+                else ""
+            )
+            + "Its `.orch-worker*` records are git-excluded. Check out the branch the task names "
+            "there; never clone. This brief is also at `$ORCH_JOB_BRIEF`."
         )
     return "\n".join(lines)
 
