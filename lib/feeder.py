@@ -1104,6 +1104,37 @@ def _merged_issues(
     return frozenset(int(issue) for (issue,) in rows if str(issue).isdigit())
 
 
+def fed_untracked(
+    connection: sqlite3.Connection, *, fed_before: float | None = None
+) -> list[tuple[str, str, str, float]]:
+    """(repo, ticket_id, tracker, fed_at) of each fed row the poll has not tracked yet."""
+    if not (_has_table(connection, FEEDER_TABLE) and _has_table(connection, "tracked_tickets")):
+        return []
+    rows = connection.execute(
+        f"""
+        SELECT feed.repo, feed.ticket_id, feed.tracker, COALESCE(feed.fed_at, feed.seen_at) AS at
+        FROM {FEEDER_TABLE} AS feed
+        WHERE feed.state = 'fed' AND feed.ticket_id IS NOT NULL
+          AND (? IS NULL OR COALESCE(feed.fed_at, feed.seen_at) < ?)
+          AND NOT EXISTS (
+            SELECT 1 FROM tracked_tickets AS tracked
+            WHERE tracked.repo = feed.repo AND tracked.ticket_id = feed.ticket_id
+          )
+        ORDER BY at, feed.repo, feed.ticket_id
+        """,
+        (fed_before, fed_before),
+    ).fetchall()
+    return [(str(repo), str(ticket), str(tracker), float(at)) for repo, ticket, tracker, at in rows]
+
+
+def close_fed(connection: sqlite3.Connection, repo: str, ticket_id: str, error: str) -> None:
+    connection.execute(
+        f"UPDATE {FEEDER_TABLE} SET state = 'closed', error = ? "
+        "WHERE repo = ? AND ticket_id = ? AND state = 'fed'",
+        (error, repo.lower(), ticket_id),
+    )
+
+
 def feeder_items(connection: sqlite3.Connection) -> list[dict[str, object]]:
     """Tickets eligible at the last poll, priority order, as plain rows."""
     last = last_feeder_poll(connection)
