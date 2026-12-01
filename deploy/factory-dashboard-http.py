@@ -2080,9 +2080,9 @@ def is_restatement_title(line: str) -> bool:
 
 def is_questions_heading(heading: re.Match, in_restatement: bool) -> bool:
     line = heading.group(0)
-    if line.startswith(("#", "**")) or not heading.group("rest"):
+    if line.startswith("#") or not heading.group("rest"):
         return True
-    return not in_restatement and bool(heading.group("mark") or ASKS.search(line))
+    return not in_restatement and bool(line.startswith("**") or heading.group("mark") or ASKS.search(line))
 
 
 def parse_questions(body: str) -> list[AskedQuestion] | None:

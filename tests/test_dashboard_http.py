@@ -1673,6 +1673,8 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
 @pytest.mark.parametrize("restatement", [
     "The ticket asks: Which export format should the report use?",
     "Questions about export formats came up last week.",
+    "**Questions** about export formats came up last week.",
+    "**Questions:** which export format should the report use?",
 ])
 def test_a_written_question_handoff_leaves_its_restatement_out(
         ask_client: Client, fake_github, restatement: str) -> None:

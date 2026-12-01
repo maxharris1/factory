@@ -181,6 +181,9 @@ def test_question_parse_agrees_with_the_dispatcher(body: str) -> None:
       asked("Which cache size?", ["Small", "Large"], "Small", "default-able")]),
     ("**Questions:** [product] Which tier ships first?\n\n**Questions**\n- Which cache size?\n",
      [asked("Which tier ships first?", tag="product"), asked("Which cache size?")]),
+    ("**Restatement**\nAdd a read cap.\n\n## Context\nThe cap is new.\n\n"
+     "**Questions:** [product] Which tier ships first?\n",
+     [asked("Which tier ships first?", tag="product")]),
     ("## Questions: None.\n\n## Questions\n- Which cache size?\n",
      [asked("Which cache size?")]),
     ("Questions about the rollout?\n\n## Questions\n- Which cache size?\n",
@@ -217,6 +220,8 @@ def test_parse_questions_keeps_a_question_asked_before_the_first_questions_headi
     "Questions about export formats came up last week.",
     "Questions about export formats: which one did the report use?",
     "Questions: which export format should the report use?",
+    "**Questions** about export formats came up last week.",
+    "**Questions:** which export format should the report use?",
 ])
 def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restatement: str) -> None:
     body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
