@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from lib.dashboard_pages import machine, tickets2
+from lib.dashboard_pages.backlog import backlog_main
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -20,7 +21,7 @@ from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
-MAINS = {"inbox": inbox_main, "machine": machine.main, "story": story_main}
+MAINS = {"inbox": inbox_main, "backlog": backlog_main, "machine": machine.main, "story": story_main}
 
 
 class McPage(NamedTuple):
@@ -64,7 +65,7 @@ MC_TABS = tuple(entry for entry in MC_NAV if entry[0] != "report")
 MC_PAGES = (
     McPage("floor.html", "floor", "Floor", "floor", pulse=False),
     McPage("inbox.html", "inbox", "Inbox", "inbox"),
-    McPage("backlog.html", "backlog", "Backlog", "tickets"),
+    McPage("backlog.html", "backlog", "Backlog", "tickets", main=backlog_main),
     McPage("tickets.html", "tickets", "Tickets", "tickets",
            main=tickets2.render_main, css=tickets2.CSS, script=tickets2.SCRIPT),
     McPage("story.html", "story", "Story", "tickets"),

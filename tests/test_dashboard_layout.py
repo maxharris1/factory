@@ -488,7 +488,7 @@ def _main_children(html: str) -> list:
 def test_system_page_draws_devices_accounts_and_routing_after_the_log(tmp_path: Path) -> None:
     html = _pages(tmp_path)["health.html"]
     assert _main_children(html) == [
-        "broken", "components", "versions", ("sys-row", ["health", "log"]), "settings",
+        "broken", "components", "versions", "disk", ("sys-row", ["health", "log"]), "settings",
         "accounts", "routing", "routing-editor", "rules", "waiters",
     ]
     ids = re.findall(r'\bid="([^"]+)"', _no_script(html))

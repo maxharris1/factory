@@ -1,3 +1,4 @@
+#backlog{grid-column:1/-1;min-width:0}
 .top-row.mc-row{min-height:48px;gap:6px 20px;padding:8px 24px;background:var(--dim);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums}
 .mc-brand{gap:8px;text-decoration:none}
 .mc-brand .caret .px{height:14px!important}
