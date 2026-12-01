@@ -206,10 +206,24 @@ def test_parse_questions_keeps_a_question_asked_before_the_first_questions_headi
     assert server.parse_questions(HEADER + body) == expected
 
 
-def test_parse_questions_leaves_a_question_in_the_written_restatement_out() -> None:
-    body = questions_comment("The ticket asks: Which export format should the report use?",
-                             [ClassifiedQuestion("Should the export include headers?", "product")])
+@pytest.mark.parametrize("restatement", [
+    "The ticket asks: Which export format should the report use?",
+    "Questions about export formats came up last week.",
+    "Questions about export formats: which one did the report use?",
+    "Questions: which export format should the report use?",
+])
+def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restatement: str) -> None:
+    body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
     assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
+
+
+@pytest.mark.parametrize("heading", ["## Questions\n", ""])
+def test_parse_questions_leaves_context_prose_above_a_question_list_out(heading: str) -> None:
+    body = (heading + "The ticket asks: Which export format should the report use?\n"
+            "- [product] Should the export include headers?\n- Should the export include totals?")
+    assert server.parse_questions(HEADER + body) == [
+        asked("Should the export include headers?", tag="product"),
+        asked("Should the export include totals?")]
 
 
 EXPORT_HEADERS = "## Questions\n- [product] Should the export include headers?"
@@ -236,6 +250,11 @@ def test_parse_questions_does_not_count_a_question_mark_inside_a_link() -> None:
 
 @pytest.mark.parametrize(("body", "expected"), [
     (BUTTON_LABEL, []),
+    (BUTTON_LABEL.replace("?\n", "?\n\n", 1), []),
+    (BUTTON_LABEL.replace("?\n", "?\n\n", 1)
+     + "\nQuestions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
+    ("## Questions\n" + BUTTON_LABEL.replace("?\n", "?\n\n", 1), []),
     (BUTTON_LABEL + "\nQuestions about the rollout: which environment goes first?\n- Staging\n- Production",
      [asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
     ("## Questions\n" + BUTTON_LABEL + "- [product] Should it ship today?\n",
