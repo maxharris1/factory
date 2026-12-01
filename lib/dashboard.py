@@ -992,6 +992,10 @@ def collect_snapshot(
         for value in (log_mtime, db["newest_error_at"], db["newest_deferral_at"])
         if value is not None
     ]
+    # One slot count per device (#90): a running harness job with no
+    # placement runs on the orch host, so it counts in that host's held slots,
+    # and slots.box.running is every running job on the host, placed or not.
+    held = {**db["held"], host: db["held"].get(host, 0) + db["unplaced_running"]}
     attach_telemetry([*db["running"], *db["queued"]], telemetry, now)
     report = component_health.load_report(
         db_path,
@@ -1007,9 +1011,7 @@ def collect_snapshot(
         if c.component == component_health.DEVICE_PROBE and c.configured
     }
     overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
-    devices, box_max = _machines(
-        machine_items, host, db["held"], probes, overrides, now, unplaced=db["unplaced_running"]
-    )
+    devices, box_max = _machines(machine_items, host, held, probes, overrides, now)
     box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     for item in db["queued"]:
         flag = report.no_waiter_for(item["recipient"])
@@ -1041,6 +1043,7 @@ def collect_snapshot(
             "machines_yml": machines_state,
             "box": {"name": _clean(host, 40), "running": box_running, "slot_max": box_max},
             "devices": devices,
+            "held": {_clean(name, 40): count for name, count in held.items() if count},
         },
         "settings": {"results": _settings_results(db_path.parent / SETTINGS_AUDIT, live)},
         "stuck": {
@@ -2168,6 +2171,13 @@ def _read_db(
                 str(row["device"]),
                 epoch.read(row["placed_at"]) if row["placed_at"] is not None else None,
             )
+    if jobs and "qa_device_slots" in tables:
+        for row in connection.execute(
+            "SELECT device, COUNT(*) AS n FROM qa_device_slots "
+            "JOIN jobs ON jobs.id = qa_device_slots.job_id "
+            "WHERE jobs.state = 'running' GROUP BY device"
+        ):
+            held[str(row["device"])] = held.get(str(row["device"]), 0) + int(row["n"])
 
     slots = read_placements(connection) if "device_slots" in tables else {}
     running: list[dict] = []
@@ -2198,16 +2208,13 @@ def _read_db(
             cause: str | None = None
             if row["state"] == "running":
                 age = _age(now, row["last_activity_at"]) or 0
-                # The lane: a device-pool placement, else a box slot (grok
-                # wakes hold none). jobs has no claim time, so an unplaced
-                # job's elapsed time counts from when it was queued.
                 placement = placements.get(str(row["id"]))
                 if placement is not None:
                     device: str | None = _clean(placement[0], 40)
                     started = placement[1]
                     elapsed_from = "placed"
                 else:
-                    device = None if row["recipient"] == "grok" else _clean(host, 40)
+                    device = _clean(host, 40) if row["recipient"] in HARNESSES else None
                     started = None
                     elapsed_from = "queued"
                 if started is None:
@@ -2244,7 +2251,7 @@ def _read_db(
                 }
                 running.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
-                if row["recipient"] != "grok" and str(row["id"]) not in placed:
+                if row["recipient"] in HARNESSES and str(row["id"]) not in placed:
                     unplaced_running += 1
                 elif placement is not None:
                     running_on[placement[0]] = running_on.get(placement[0], 0) + 1
@@ -2939,11 +2946,7 @@ def _machines(
     probes: Mapping[str, component_health.Component],
     overrides: Mapping[str, frozenset[str]],
     now: float,
-    *,
-    unplaced: int = 0,
 ) -> tuple[list[dict], int | None]:
-    """Device rows and the orch host's slot_max; the `unplaced` running jobs
-    are counted in the host's held slots (#90)."""
     devices: list[dict] = []
     box_max = None
     for item in items:
@@ -2963,8 +2966,7 @@ def _machines(
             {
                 "name": _clean(item["name"], 40),
                 "slot_max": slot_max,
-                "held": held.get(item["name"], 0)
-                + (unplaced if item["name"] == host else 0),
+                "held": held.get(item["name"], 0),
                 "enabled": enabled is True,
                 "drain": item.get("drain") is True,
                 "local": item["name"] == host,
