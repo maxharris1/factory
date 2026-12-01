@@ -3,13 +3,14 @@ from typing import NamedTuple
 
 from lib import epoch
 from lib.dispatch.types import CHECK_FAILED
-from lib.eval_report import NoRatio, percentile
+from lib.eval_report import NoRatio, percentile, shipped
 
 APPROVER_STATES = frozenset({"waiting-max", "awaiting-ok", "capped", "blocked"})
 WINDOWS = (("last_7_days", 7 * 86400), ("last_28_days", 28 * 86400))
 UNKNOWN = "unknown"
 
 Key = tuple[str, str]
+Schema = dict[str, set[str]]
 
 
 class CiJob(NamedTuple):
@@ -23,27 +24,59 @@ class CiJob(NamedTuple):
 
 
 _APPROVER_SQL = ", ".join(f"'{state}'" for state in sorted(APPROVER_STATES))
+_TABLES = (
+    "ticket_transitions",
+    "handled_times",
+    "tracked_tickets",
+    "ticket_state",
+    "jobs",
+    "job_telemetry",
+    "ci_job_history",
+)
 
 
 def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
     epoch.register(connection)
-    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    moves = _moves(connection, tables)
+    schema = _schema(connection)
+    moves = _moves(connection, schema)
     ended = {key: _ended(rows) for key, rows in moves.items()}
     open_since = {key: rows[-1][1] for key, rows in moves.items() if rows[-1][0] in APPROVER_STATES}
-    handled = _handled(connection, tables)
+    handled = _handled(connection, schema)
     wait: dict[str, object] = {
         name: _window(ended, handled, now - span, now) for name, span in WINDOWS
     }
-    wait["waiting_now"] = _waiting_now(_waiting(connection, tables), moves, open_since, now)
-    jobs = _ci_jobs(connection, tables)
+    wait["waiting_now"] = _waiting_now(_waiting(connection, schema), moves, open_since, now)
+    shipped_spans = _shipped_spans(moves)
+    working = _working(connection, schema)
+    shipped_states = _shipped_states(connection, schema)
+    flow: dict[str, object] = {
+        name: _flow_window(shipped_spans, working, moves, shipped_states, handled, now - span, now)
+        for name, span in WINDOWS
+    }
+    jobs = _ci_jobs(connection, schema)
     ci = {name: _ci_window(jobs, set(moves), now - span, now) for name, span in WINDOWS}
-    return {"wait_on_approver": wait, "ci": ci}
+    return {"wait_on_approver": wait, "flow": flow, "ci": ci}
 
 
-def _moves(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, list[tuple[str, float]]]:
+def _schema(connection: sqlite3.Connection) -> Schema:
+    present = {
+        str(row[0]).lower()
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    return {
+        table: {str(row[1]).lower() for row in connection.execute(f"PRAGMA table_info({table})")}
+        for table in _TABLES
+        if table in present
+    }
+
+
+def _has(schema: Schema, **required: set[str]) -> bool:
+    return all(columns <= schema.get(table, set()) for table, columns in required.items())
+
+
+def _moves(connection: sqlite3.Connection, schema: Schema) -> dict[Key, list[tuple[str, float]]]:
     moves: dict[Key, list[tuple[str, float]]] = {}
-    if "ticket_transitions" not in tables:
+    if not _has(schema, ticket_transitions={"repo", "ticket_id", "to_state", "at", "id"}):
         return moves
     for repo, ticket_id, to_state, at in connection.execute(
         "SELECT lower(repo), ticket_id, to_state, epoch(at) AS instant FROM ticket_transitions "
@@ -61,8 +94,8 @@ def _ended(rows: list[tuple[str, float]]) -> list[tuple[float, float]]:
     ]
 
 
-def _handled(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[Key, float]]:
-    if "handled_times" not in tables:
+def _handled(connection: sqlite3.Connection, schema: Schema) -> list[tuple[Key, float]]:
+    if not _has(schema, handled_times={"repo", "ticket_id", "handled_at"}):
         return []
     return [
         ((repo, str(ticket_id)), at)
@@ -73,8 +106,12 @@ def _handled(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[Key
     ]
 
 
-def _waiting(connection: sqlite3.Connection, tables: set[str]) -> list[Key]:
-    if not {"tracked_tickets", "ticket_state"} <= tables:
+def _waiting(connection: sqlite3.Connection, schema: Schema) -> list[Key]:
+    if not _has(
+        schema,
+        tracked_tickets={"repo", "ticket_id"},
+        ticket_state={"repo", "ticket_id", "workflow_state"},
+    ):
         return []
     return [
         (repo, str(ticket_id))
@@ -112,8 +149,20 @@ def _window(
     }
 
 
-def _ci_jobs(connection: sqlite3.Connection, tables: set[str]) -> list[CiJob]:
-    if "ci_job_history" not in tables:
+def _ci_jobs(connection: sqlite3.Connection, schema: Schema) -> list[CiJob]:
+    if not _has(
+        schema,
+        ci_job_history={
+            "repo",
+            "ticket_id",
+            "run_id",
+            "queued_at",
+            "started_at",
+            "completed_at",
+            "conclusion",
+            "seen_at",
+        },
+    ):
         return []
     jobs = []
     for repo, ticket_id, run_id, queued, started, completed, conclusion, seen in connection.execute(
@@ -164,3 +213,80 @@ def _waiting_now(
 
 def _seconds(value: float | NoRatio) -> int | str:
     return UNKNOWN if isinstance(value, NoRatio) else round(value)
+
+
+def _share(value: float | NoRatio) -> float | str:
+    return UNKNOWN if isinstance(value, NoRatio) else round(value, 4)
+
+
+def _shipped_spans(moves: dict[Key, list[tuple[str, float]]]) -> dict[Key, tuple[float, float]]:
+    spans: dict[Key, tuple[float, float]] = {}
+    for key, rows in moves.items():
+        ship_at = next((at for state, at in rows if shipped(key[0], state)), None)
+        if ship_at is not None:
+            spans[key] = (ship_at, ship_at - rows[0][1])
+    return spans
+
+
+def _working(connection: sqlite3.Connection, schema: Schema) -> dict[Key, float]:
+    if not _has(
+        schema,
+        jobs={"id", "repo", "ticket_id"},
+        job_telemetry={"job_id", "elapsed_seconds"},
+    ):
+        return {}
+    return {
+        (repo, str(ticket_id)): float(seconds)
+        for repo, ticket_id, seconds in connection.execute(
+            """
+            SELECT lower(j.repo), j.ticket_id, SUM(t.elapsed_seconds)
+            FROM jobs AS j
+            JOIN job_telemetry AS t ON t.job_id = j.id
+            WHERE t.elapsed_seconds IS NOT NULL
+            GROUP BY lower(j.repo), j.ticket_id
+            """
+        )
+    }
+
+
+def _shipped_states(connection: sqlite3.Connection, schema: Schema) -> set[Key]:
+    if not _has(schema, ticket_state={"repo", "ticket_id", "workflow_state"}):
+        return set()
+    return {
+        (repo, str(ticket_id))
+        for repo, ticket_id, state in connection.execute(
+            "SELECT lower(repo), ticket_id, workflow_state FROM ticket_state "
+            "WHERE workflow_state IS NOT NULL"
+        )
+        if shipped(repo, state)
+    }
+
+
+def _flow_window(
+    shipped_spans: dict[Key, tuple[float, float]],
+    working: dict[Key, float],
+    moves: dict[Key, list[tuple[str, float]]],
+    shipped_states: set[Key],
+    handled: list[tuple[Key, float]],
+    since: float,
+    now: float,
+) -> dict[str, object]:
+    shares: list[float] = []
+    unmeasured = 0
+    for key, (ship_at, total) in shipped_spans.items():
+        if not (since <= ship_at <= now):
+            continue
+        if key not in working or total <= 0:
+            unmeasured += 1
+        else:
+            shares.append(working[key] / total)
+    untimed = {
+        key for key, at in handled if key not in moves and key in shipped_states and since <= at <= now
+    }
+    return {
+        "since": since,
+        "tickets": len(shares),
+        "working_share_p50": _share(percentile(shares, 0.5)),
+        "excluded": len(untimed),
+        "unmeasured": unmeasured,
+    }
