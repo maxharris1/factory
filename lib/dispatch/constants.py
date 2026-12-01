@@ -66,6 +66,10 @@ SETTLE_CLEARS = {
 WATCHED_STATES = ("merge-queue", "updating")
 UPDATE_FAILURES_TO_STOP = 2
 UPDATE_READY_GRACE_SECONDS = 600.0
+# #2400: how long a finished update's ready may wait on CI before the ticket
+# needs attention and Grok Bot is woken.
+UPDATE_CI_WAIT_SECONDS = 1800.0
+UPDATE_CI_WAIT_REASON = "update-ci-wait"
 # #255: how long a ready on a conflicting PR waits for any check run on its
 # head before the dispatcher queues a merge-only base update.
 BASE_UPDATE_GRACE_SECONDS = 120.0
@@ -92,6 +96,7 @@ GROK_WAKE_REASONS = (
     "ci-rerun-refused",
     STACK_PARENT_CLOSED,
     CI_STALE_REASON,
+    UPDATE_CI_WAIT_REASON,
 )
 GROK_WAKE_SKIP = frozenset({"done", "refused", "rejected", "unparsed", "stale"})
 CORE_KINDS = ("go", "plan", "ready", "retry", "rebase")

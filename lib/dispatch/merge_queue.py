@@ -10,6 +10,8 @@ from lib.dispatch.constants import (
     CI_BEHIND_BASE_WORKFLOW,
     STACK_PARENT_CLOSED,
     TERMINAL_STATES,
+    UPDATE_CI_WAIT_REASON,
+    UPDATE_CI_WAIT_SECONDS,
     UPDATE_FAILURES_TO_STOP,
     UPDATE_READY_GRACE_SECONDS,
     _NOT_FINISHED,
@@ -30,6 +32,7 @@ from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
+    CIResult,
     Comment,
     RetryableStateError,
     ShipError,
@@ -205,6 +208,7 @@ class MergeQueueMixin:
             return True, self._base_workflow_anew(ticket, back_to)
         ci = fresh.ci.get(head)
         if ci is None or ci.status == "pending":
+            self._watch_update_ci_wait(fresh, comment, head, ci, failed["job_id"])
             return False, "ci-pending"
         if approved is None or not ci.clears:
             return None
@@ -218,6 +222,38 @@ class MergeQueueMixin:
             return verdict.scope
         self._carry_approval(fresh, str(approved), head, verdict.reason, from_state="updating")
         return True, f"approval-carried:{str(approved)[:12]}->{head[:12]}"
+
+    def _watch_update_ci_wait(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        head: str,
+        ci: CIResult | None,
+        job_id: str | None,
+    ) -> None:
+        waited = self.queue.now() - comment.created_at
+        if job_id is None or waited < UPDATE_CI_WAIT_SECONDS:
+            return
+        with self._connect() as connection:
+            job = connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if job is None or job["state"] not in ("done", "failed"):
+                return
+            units = ", ".join(ci.pending) if ci is not None and ci.pending else "none reported"
+            text = (
+                f"update ready at {head} has waited {waited / 60:.0f} min on CI; "
+                f"pending checks: {units}"
+            )
+            self._flag_attention_once(
+                connection, ticket.repo, ticket.ticket_id, UPDATE_CI_WAIT_REASON, text
+            )
+        self.wake_grok_once(
+            ticket,
+            reason=UPDATE_CI_WAIT_REASON,
+            source_comment_id=comment.id,
+            detail=self._project_wake_detail(ticket, text),
+            head=head,
+            once_key=head,
+        )
 
     def _carry_approval(
         self, ticket: TrackedTicket, approved: str, head: str, reason: str, *, from_state: str
