@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -321,3 +323,73 @@ def test_remove_deletes_a_read_only_tree_without_following_symlinks(tree: Path,
     assert remove(tree, "loose") > 0
     assert not entry.exists() and not (tree / "loose").exists()
     assert (tmp_path / "outside" / "keep").read_text() == "keep\n"
+
+
+def kept_archive(root: Path, job_id: str, age_days: float) -> Path:
+    archive = root / "jobs-kept" / job_id
+    (archive / f"{job_id}.run").mkdir(parents=True)
+    (archive / f"{job_id}.run" / "log").write_bytes(os.urandom(2**20))
+    (archive / "kept.json").write_text(json.dumps({"at": time.time() - age_days * 86400}))
+    return archive
+
+
+def test_job_checkouts_count_the_jobs_kept_sweep(tmp_path: Path, capsys) -> None:
+    root = work_root(tmp_path)
+    (root / "jobs").mkdir(parents=True)
+    old = kept_archive(root, "old", 15)
+    fresh = kept_archive(root, "fresh", 2)
+    size = job_cleanup.disk_bytes([old])
+    database(tmp_path, [])
+
+    code, dry = prune(tmp_path, capsys, "--dry-run", "--only", "job-checkouts", "-v")
+    assert code == 0, dry
+    assert old.is_dir()
+    code, real = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+
+    assert code == 0, real
+    assert not old.exists() and fresh.is_dir()
+    for out in (dry, real):
+        assert freed(out, "job-checkouts") == size > 2**20
+        assert "1 removed, 0 kept" in class_line(out, "job-checkouts")
+        assert f"pc claude-bot {root}: jobs-kept/old {size} bytes" in out
+
+
+def test_a_cleanup_error_on_one_job_exits_1_and_keeps_it(tmp_path: Path, capsys) -> None:
+    root = work_root(tmp_path)
+    folder = job_folder(root, "done1")
+    (folder / ".git").write_text("gitdir: /nowhere/.git/worktrees/done1\n")
+    database(tmp_path, [("done1", "t1", "done", OLD)])
+    copies = copies_beside(tmp_path)
+
+    code, out = prune(tmp_path, capsys, "-v")
+
+    assert code == 1, out
+    assert folder.is_dir()
+    assert "is a worktree with no job record" in out
+    line = class_line(out, "job-checkouts")
+    assert "0 removed, 1 kept (error 1); failed: " in line and "done1" in line
+    assert [path.exists() for path in copies] == [True] * 5 + [False] * 3
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root ignores directory permissions")
+def test_a_db_copies_failure_still_reports_what_it_removed(tmp_path: Path, capsys) -> None:
+    database(tmp_path, [])
+    live_copies = copies_beside(tmp_path)
+    backup_copies = [db_copy(tmp_path / "backup" / f"orch.db.bak-{days}", days * 86400)
+                     for days in range(3, 11)]
+    size = job_cleanup.disk_bytes(backup_copies[5:])
+    (tmp_path / "wsl-prune.lock").touch()
+    tmp_path.chmod(0o555)
+    try:
+        code, out = prune(tmp_path, capsys, "--only", "db-copies", "-v")
+    finally:
+        tmp_path.chmod(0o755)
+
+    assert code == 1, out
+    assert [path.exists() for path in backup_copies] == [True] * 5 + [False] * 3
+    assert all(path.exists() for path in live_copies)
+    line = class_line(out, "db-copies")
+    assert freed(out, "db-copies") == size > 0
+    assert "3 removed, " in line and "error 3" in line and "newest 10" in line
+    assert "; failed: " in line and "Permission denied" in line
+    assert f"wsl-prune: db-copies removed {backup_copies[-1]} " in out

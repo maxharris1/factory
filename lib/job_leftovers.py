@@ -144,19 +144,19 @@ def pending(root: Path) -> set[str]:
 KEPT_RETENTION_DAYS = 14.0
 
 
-def prune_kept(
+def expired_kept(
     root: Path, *, now: float, retention_days: float = KEPT_RETENTION_DAYS
-) -> int:
-    """Remove committed jobs-kept/<id>/ archives older than retention_days."""
+) -> list[Path]:
+    """The committed jobs-kept/<id>/ archives older than retention_days."""
     kept_root = root / KEPT_ROOT
     if not kept_root.is_dir():
-        return 0
+        return []
     cutoff = now - retention_days * 86400.0
-    pruned = 0
     try:
-        entries = list(kept_root.iterdir())
+        entries = sorted(kept_root.iterdir())
     except OSError:
-        return 0
+        return []
+    expired = []
     for entry in entries:
         if entry.is_symlink() or not entry.is_dir():
             continue
@@ -177,6 +177,5 @@ def prune_kept(
             except OSError:
                 continue
         if archived_at < cutoff:
-            if scratch.remove(entry) is None:
-                pruned += 1
-    return pruned
+            expired.append(entry)
+    return expired

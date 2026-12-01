@@ -586,7 +586,8 @@ def prune_unlabelled(
 ) -> tuple[dict[Path, int], dict[Path, str]]:
     """Prune the hand-made copies in directories by the policy above, deleting
     nothing when dry_run; return the copies removed with the bytes freed, and
-    every other file kept with its reason."""
+    every other file kept with its reason, `error: ...` where it could not be
+    read or deleted."""
     from lib.job_cleanup import jobs_held_open
 
     rolling_stat = _stat(rolling)
@@ -612,7 +613,11 @@ def prune_unlabelled(
             if db.parent.resolve() == directory.resolve()
             for suffix in _DB_FILES
         }
-        entries = {path: found for path in directory.iterdir() if (found := _lstat(path))}
+        try:
+            entries = {path: found for path in directory.iterdir() if (found := _lstat(path))}
+        except OSError as exc:
+            kept[directory] = f"error: {exc}"
+            continue
         reasons = {
             path: _unlabelled_reason(path, found, names, inodes)
             for path, found in entries.items()
@@ -653,10 +658,14 @@ def prune_unlabelled(
             elif held & {path.name + suffix for suffix in _DB_FILES}:
                 kept[path] = "held-open"
             else:
+                try:
+                    if not dry_run:
+                        for file in copies[path]:
+                            file.unlink(missing_ok=True)
+                except OSError as exc:
+                    kept[path] = f"error: {exc}"
+                    continue
                 removed[path] = sum(entries[file].st_blocks * 512 for file in copies[path])
-                if not dry_run:
-                    for file in copies[path]:
-                        file.unlink(missing_ok=True)
     return removed, kept
 
 

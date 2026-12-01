@@ -87,7 +87,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TextIO
 
-from lib import health, job_leftovers, remote, worktrees
+from lib import health, job_leftovers, remote, scratch, worktrees
 from lib.device_deploy import PICK_PYTHON, PROBE_JOB, Target, targets
 from lib.job_leftovers import GONE, WORKER_RECORD
 from lib.remote import (
@@ -257,15 +257,16 @@ class Report:
     kept: dict[str, str]
     dry_run: bool
     held: tuple[str, ...] = ()
+    pruned: dict[str, int] = field(default_factory=dict)
 
     @property
     def bytes_freed(self) -> int:
-        return sum(self.removed.values())
+        return sum(self.removed.values()) + sum(self.pruned.values())
 
     def to_json(self) -> str:
         return json.dumps(
             {"removed": self.removed, "kept": self.kept, "dry_run": self.dry_run,
-             "held": list(self.held), "bytes_freed": self.bytes_freed}
+             "held": list(self.held), "pruned": self.pruned, "bytes_freed": self.bytes_freed}
         )
 
     @classmethod
@@ -276,6 +277,7 @@ class Report:
             {str(k): str(v) for k, v in data["kept"].items()},
             bool(data["dry_run"]),
             tuple(str(job_id) for job_id in data.get("held", ())),
+            {str(k): int(v) for k, v in data.get("pruned", {}).items()},
         )
 
 
@@ -664,9 +666,15 @@ def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None],
                     held.append(job_id)
         except OSError as exc:
             kept[job_id] = f"error: could not set aside {folder}: {exc}".splitlines()[0]
-    if prune and not plan.dry_run:
-        job_leftovers.prune_kept(root, now=time.time())
-    return Report(removed, kept, plan.dry_run, tuple(sorted(held)))
+    pruned: dict[str, int] = {}
+    for archive in job_leftovers.expired_kept(root, now=time.time()) if prune else ():
+        size = disk_bytes([archive])
+        failed = None if plan.dry_run else scratch.remove(archive)
+        if failed is None:
+            pruned[archive.name] = size
+        else:
+            kept[f"{job_leftovers.KEPT_ROOT}/{archive.name}"] = f"error: {failed}"
+    return Report(removed, kept, plan.dry_run, tuple(sorted(held)), pruned)
 
 
 def _finish_reason(aside: Path, job_id: str, plan: Plan, locks: bool,
@@ -763,7 +771,7 @@ def label_unnamed(report: Report, reasons: Mapping[str, str | None]) -> Report:
         job_id: (reasons.get(job_id) or UNKNOWN) if reason == NOT_NAMED else reason
         for job_id, reason in report.kept.items()
     }
-    return Report(report.removed, kept, report.dry_run)
+    return Report(report.removed, kept, report.dry_run, pruned=report.pruned)
 
 
 def _gib(size: int) -> str:
@@ -782,9 +790,10 @@ def summary(target: Target, outcome: Report | str) -> str:
     verb = "would remove" if report.dry_run else "removed"
     counts = Counter(reason.split(":", 1)[0] for reason in report.kept.values())
     kept = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
+    archives = f" and {len(report.pruned)} old archives" if report.pruned else ""
     return (
-        f"{label}: {verb} {len(report.removed)} checkouts ({_gib(report.bytes_freed)}), "
-        f"kept {len(report.kept)}" + (f" ({kept})" if kept else "")
+        f"{label}: {verb} {len(report.removed)} checkouts{archives} "
+        f"({_gib(report.bytes_freed)}), kept {len(report.kept)}" + (f" ({kept})" if kept else "")
     )
 
 
@@ -796,6 +805,8 @@ def report_lines(target: Target, outcome: Report | str) -> list[str]:
     return [summary(target, outcome),
             *(f"{label}: {verb} {job_id} {size} bytes"
               for job_id, size in sorted(outcome.removed.items())),
+            *(f"{label}: {verb} {job_leftovers.KEPT_ROOT}/{job_id} {size} bytes"
+              for job_id, size in sorted(outcome.pruned.items())),
             *(f"{label}: kept {job_id} {reason}"
               for job_id, reason in sorted(outcome.kept.items()))]
 
@@ -850,7 +861,8 @@ def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Pl
     removed = {i: hold.removed.get(i, 0) + finish.removed.get(i, 0)
                for i in hold.removed | finish.removed}
     return Report(removed,
-                  {**held.kept, **taken_back, **label_unnamed(finish, reread).kept}, False)
+                  {**held.kept, **taken_back, **label_unnamed(finish, reread).kept}, False,
+                  pruned=hold.pruned)
 
 
 class BadRoot(ValueError):

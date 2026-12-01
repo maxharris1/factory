@@ -5,8 +5,8 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
 - job-checkouts: `orch cleanup run --backlog` (lib/job_cleanup.py, #928) on
   every target in machines.yml. Finished jobs past a 6 h grace lose their
   checkout; their logs and handoffs move to `jobs-kept/<id>/`, and
-  `jobs-kept/` archives are pruned at 14 d. Live, retry-held and recent jobs
-  stay.
+  `jobs-kept/` archives are pruned at 14 d and counted in the class. Live,
+  retry-held and recent jobs stay.
 - db-copies: unlabelled orch.db copies (`orch.db.bak-*`, `orch.db.pre-*`,
   `pre-*`) beside orch.db and beside the rolling backup
   (lib/state_backup.py `prune_unlabelled`). The newest 5 per directory and
@@ -20,9 +20,10 @@ reaches another filesystem, and an entry a process of this user holds open
 
 The run holds `wsl-prune.lock` beside orch.db; when another prune holds it,
 the run ends at once with exit 75. It prints `/` used before and after and
-the bytes each class freed with its kept counts by reason. Every class runs
-even when one fails; the run then exits 1. Usage errors exit 2. `--dry-run`
-deletes nothing and reports the bytes it would free.
+the bytes each class freed with its kept counts by reason. A class fails when
+it raises, a target fails or it keeps anything with an `error` reason. Every
+class runs even when one fails; the run then exits 1. Usage errors exit 2.
+`--dry-run` deletes nothing and reports the bytes it would free.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from lib import health, job_cleanup, state_backup
+from lib import health, job_cleanup, job_leftovers, state_backup
 from lib.remote import CaptureTransport, SshTransport
 
 ALREADY_RUNNING = 75
@@ -62,6 +63,13 @@ class ClassResult:
     kept: dict[str, str]
     dry_run: bool
     error: str | None = None
+
+    @classmethod
+    def of(cls, removed: dict[str, int], kept: dict[str, str], dry_run: bool,
+           errors: list[str]) -> ClassResult:
+        errors = [*errors, *(f"{key} {reason}" for key, reason in kept.items()
+                             if reason.startswith("error"))]
+        return cls(removed, kept, dry_run, "; ".join(errors) or None)
 
     @property
     def bytes_freed(self) -> int:
@@ -96,8 +104,10 @@ def _job_checkouts(ctx: Context) -> ClassResult:
             errors.append(f"{label}: {outcome}")
             continue
         removed.update({f"{label}: {job_id}": size for job_id, size in outcome.removed.items()})
+        removed.update({f"{label}: {job_leftovers.KEPT_ROOT}/{job_id}": size
+                        for job_id, size in outcome.pruned.items()})
         kept.update({f"{label}: {job_id}": reason for job_id, reason in outcome.kept.items()})
-    return ClassResult(removed, kept, ctx.dry_run, "; ".join(errors) or None)
+    return ClassResult.of(removed, kept, ctx.dry_run, errors)
 
 
 def _db_copies(ctx: Context) -> ClassResult:
@@ -106,8 +116,8 @@ def _db_copies(ctx: Context) -> ClassResult:
     removed, kept = state_backup.prune_unlabelled(
         directories.values(), datetime.fromtimestamp(ctx.now, UTC),
         live=ctx.db, rolling=rolling, dry_run=ctx.dry_run)
-    return ClassResult({str(path): size for path, size in removed.items()},
-                       {str(path): reason for path, reason in kept.items()}, ctx.dry_run)
+    return ClassResult.of({str(path): size for path, size in removed.items()},
+                          {str(path): reason for path, reason in kept.items()}, ctx.dry_run, [])
 
 
 CLASSES: tuple[PruneClass, ...] = (
