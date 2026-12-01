@@ -744,6 +744,50 @@ def test_install_without_the_database_ignores_the_poll_log_and_state_dir(
     assert _drop_in(node) == ["[Service]", f"BindReadOnlyPaths={node.dashboard}"]
 
 
+def test_readme_sandbox_names_every_bind_the_installer_writes(
+        tmp_path: Path, node: Node, app: HTTPServer, direct: Direct) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(mode=0o700)
+    sessions.chmod(0o700)
+    (node.bin / "factory-dash.exists").write_text(str(os.getuid()), encoding="utf-8")
+    keys = {
+        "DASHBOARD_SETTINGS_SPOOL": tmp_path / "spool",
+        "DASHBOARD_SIGNIN_RELAY": tmp_path / "relay",
+        "DASHBOARD_ACTIONS_AUDIT": tmp_path / "audit" / "acts.jsonl",
+        "DASHBOARD_SESSION_STORE": sessions,
+        "ORCH_POLL_LOG": direct.logs / "poller.log",
+        "ORCH_STATE_DIR": direct.evals,
+    }
+    node.write_env(app.server_address[1], **direct.keys(**{k: str(v) for k, v in keys.items()}))
+    assert node.install().returncode == 0
+    source = {
+        str(node.dashboard): "pushed directory",
+        str(direct.state): "`DASHBOARD_DB_PATH`",
+        str(direct.checkout): "`DASHBOARD_FACTORY_DIR`",
+        str(direct.logs): "`ORCH_POLL_LOG`",
+        str(direct.evals): "`ORCH_STATE_DIR`",
+        str(keys["DASHBOARD_SETTINGS_SPOOL"]): "`DASHBOARD_SETTINGS_SPOOL`",
+        str(keys["DASHBOARD_SIGNIN_RELAY"]): "`DASHBOARD_SIGNIN_RELAY`",
+        str(keys["DASHBOARD_ACTIONS_AUDIT"].parent): "`DASHBOARD_ACTIONS_AUDIT`",
+        str(sessions): "`DASHBOARD_SESSION_STORE`",
+    }
+    binds: dict[str, list[str]] = {"BindReadOnlyPaths": [], "BindPaths": []}
+    for line in _drop_in(node)[1:]:
+        kind, path = line.split("=", 1)
+        binds[kind].append(source[path])
+    assert len(binds["BindReadOnlyPaths"]) == 5 and len(binds["BindPaths"]) == 4
+
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    start = readme.index("The unit is sandboxed:")
+    sandbox = readme[start:readme.index("`PrivateUsers`", start)]
+    read_only, read_write = sandbox.split("`BindPaths=`", 1)
+    assert "`BindReadOnlyPaths=`" in read_only
+    for name in binds["BindReadOnlyPaths"]:
+        assert name in read_only, name
+    for name in binds["BindPaths"]:
+        assert name in read_write, name
+
+
 @pytest.mark.parametrize("key", ["DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"])
 def test_install_refuses_one_direct_mode_key_without_the_other(
         node: Node, app: HTTPServer, direct: Direct, key: str) -> None:

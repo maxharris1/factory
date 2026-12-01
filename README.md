@@ -2496,11 +2496,15 @@ node's tailnet IPv4 address, never a wildcard address. Before starting
 empty, relative, missing, not a directory, `/`, `$HOME` or above `$HOME`
 (checked after resolving symlinks). If Tailscale is down the bind fails and
 systemd retries. It never falls back to another address. The unit is
-sandboxed: `ProtectSystem=strict`, `ProtectHome=tmpfs` with only the pushed
-directory bound back read-only (`BindReadOnlyPaths=`) and the spool, relay
-and audit directories bound read-write when set (`BindPaths=`, below),
-`PrivateUsers`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`,
-`RestrictNamespaces`, IPv4 and Unix sockets only, the `@system-service`
+sandboxed: `ProtectSystem=strict`, `ProtectHome=tmpfs` with only the paths
+the drop-in names (below) bound back. It binds read-only
+(`BindReadOnlyPaths=`) the pushed directory and, in direct mode, the
+directory of `DASHBOARD_DB_PATH`, `DASHBOARD_FACTORY_DIR`, and the
+directory of `ORCH_POLL_LOG` and `ORCH_STATE_DIR` when set. It binds
+read-write (`BindPaths=`) `DASHBOARD_SETTINGS_SPOOL`,
+`DASHBOARD_SIGNIN_RELAY`, the directory of `DASHBOARD_ACTIONS_AUDIT` and
+`DASHBOARD_SESSION_STORE` when each is set. It also sets `PrivateUsers`,
+`PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, `RestrictNamespaces`, IPv4 and Unix sockets only, the `@system-service`
 system call filter, and `UMask=0077`. Inside it the rest of `/home` and
 `/root` is empty, so no bot's `~/.ssh` is visible. WSL needs systemd enabled. Until Max runs
 `install` (below), `factory-dashboard.service` still serves 8090.

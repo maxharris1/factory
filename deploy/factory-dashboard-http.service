@@ -28,8 +28,9 @@
 #
 # Never run it as cursor-bot or another bot account: a bot that shares the
 # process's user could read the in-memory GitHub token.
-# The spool, relay and audit paths need a drop-in with BindPaths=, which the
-# install step (#1503) writes.
+# The spool, relay, audit and session store paths need BindPaths=, and the
+# direct mode paths BindReadOnlyPaths=, in the drop-in the install step
+# (#1503) writes.
 [Unit]
 Description=Factory dashboard server (tailnet only, read-only)
 Conflicts=factory-dashboard.service
