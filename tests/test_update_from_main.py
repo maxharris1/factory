@@ -313,6 +313,98 @@ def test_a_stalled_update_on_a_stale_base_workflow_unsticks_on_the_next_poll(
     assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1), sha(2)]
 
 
+def published_states(board: Board) -> dict[str, list[str]]:
+    published: dict[str, list[str]] = {}
+    write = board.actions.set_state
+
+    def set_state(ticket, state: str) -> None:
+        write(ticket, state)
+        published.setdefault(ticket.ticket_id, []).append(state)
+
+    board.actions.set_state = set_state
+    return published
+
+
+def after_next_fresh_read(board: Board, number: str, change) -> None:
+    read = board.fresh_ticket
+    pending = [change]
+
+    def fresh_ticket(ref):
+        ticket = read(ref)
+        if ref.ticket_id == number and pending:
+            pending.pop()()
+        return ticket
+
+    board.fresh_ticket = fresh_ticket
+
+
+def test_an_update_stale_then_red_before_the_queue_reads_it_gets_its_ci_fix(
+    tmp_path: Path,
+) -> None:
+    board, pr, _approve = conflicted(tmp_path)
+    published = published_states(board)
+    board.finish("claude")
+    pr.push(sha(2))
+    pr.ci[sha(2)] = stale_after_base_workflow(board)
+    ready = board.ready(pr, sha(2))
+    after_next_fresh_read(board, "42", lambda: pr.ci.update({sha(2): "failure"}))
+    board.poll()
+
+    assert board.outcome(ready) == "update-base-workflow-anew"
+    assert published["42"][-1] == board.state("42")["workflow_state"] == "merge-queue"
+
+    for _ in range(4):
+        board.poll()
+        assert published["42"][-1] == board.state("42")["workflow_state"]
+
+    row = board.state("42")
+    assert (row["workflow_state"], row["approved_head"]) == ("fixing", None)
+    assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1)]
+    [fix] = board.jobs("fix")
+    assert fix["head"] == sha(2)
+
+
+def test_an_update_that_conflicts_anew_then_comes_clean_is_settled_at_its_head(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    pr = board.open("42", sha(1))
+    younger = board.open("50", sha(50))
+    board.build_and_approve(pr, mergeable=None)
+    board.build_and_approve(younger, mergeable=None)
+    pr.conflict()
+    board.poll()
+    board.finish("claude")
+    pr.push(sha(2), ci="pending")
+    ready = board.ready(pr, sha(2))
+    board.poll()
+    younger.mergeable, younger.mergeable_state = True, "clean"
+    board.poll()
+    assert board.actions.merges == [(True, sha(50))]
+    published = published_states(board)
+
+    pr.conflict()
+    pr.ci[sha(2)] = "success"
+    after_next_fresh_read(board, "42", lambda: pr.push(sha(2)))
+    board.poll()
+
+    assert board.outcome(ready) == "update-conflicts-anew"
+    assert (published["42"][0], published["42"][-1]) == ("merge-queue", "merged")
+    assert board.actions.merges == [(True, sha(50)), (True, sha(2))]
+    assert board.state("42")["workflow_state"] == "merged"
+    assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1)]
+
+
+def test_a_first_failed_update_publishes_its_return_to_the_queue(tmp_path: Path) -> None:
+    board, _pr, _approve = conflicted(tmp_path)
+    published = published_states(board)
+    board.fail("claude")
+    board.poll()
+
+    assert board.state("42")["workflow_state"] == "merge-queue"
+    assert published["42"][-1] == "merge-queue"
+
+
 def test_a_successful_update_resets_the_failure_count(tmp_path: Path) -> None:
     board, pr, _approve = conflicted(tmp_path)
     board.fail("claude")
