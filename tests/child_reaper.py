@@ -31,9 +31,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.procs import alive
+from tests.procs import TAG, alive
 
-TAG = "FACTORY_TEST_PROC_TAG"
 PROC = Path("/proc")
 PR_SET_CHILD_SUBREAPER = 36
 ORPHAN_POLL_SECONDS = 0.05
@@ -42,6 +41,8 @@ _open, _read, _close, _listdir = os.open, os.read, os.close, os.listdir
 
 _spawned: set[int] = set()
 _spawning = threading.Lock()
+
+issued: set[str] = set()
 
 _before = pytest.StashKey[set]()
 _tag = pytest.StashKey[str]()
@@ -222,6 +223,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem):
     saved = os.environ.get(TAG)
     tag = uuid.uuid4().hex
     item.stash[_tag] = tag
+    issued.add(tag)
     item.stash[_before] = descendants(os.getpid())
     os.environ[TAG] = tag
     try:

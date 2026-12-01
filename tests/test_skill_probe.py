@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from lib import remote
 from lib import skill_probe as sp
 from lib.harness_env import ACCOUNT_ISOLATION, CLAUDE_BG_WAIT_ENV, harness_env
 from lib.machines_yml import load_machines_yml
@@ -344,7 +345,9 @@ def test_remote_run_fetches_the_transcript_over_the_bot_alias(tmp_path):
     )
     assert text == '{"type":"user"}\n'
     assert note == "timed out after 5s"
-    assert len(device.calls) == 1, "the timed-out run was checked on its device"
+    check, drop = device.calls
+    assert check[-1] == remote.fenced_check_script(launch.remote)
+    assert drop[-1] == remote.drop_temp_script(launch.remote), "the stopped run's temp is deleted"
     (argv,) = fetched
     assert argv[argv.index("-l") + 1] == "claude-bot"
     assert argv[argv.index("--") + 1] == "mac-claude-bot"

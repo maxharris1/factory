@@ -321,12 +321,12 @@ def test_job_leftovers_exempts_ssh_agent_and_setgid_and_prunes_kept(tmp_path: Pa
         json.dumps({"at": now - (15 * 86400)}), encoding="utf-8"
     )
     (fresh_dir / job_leftovers.KEPT_JSON).write_text(
-        json.dumps({"at": now - (2 * 86400)}), encoding="utf-8"
+        json.dumps({"at": now - 3600}), encoding="utf-8"
     )
     (pending_dir / job_leftovers.PENDING).write_text("{}", encoding="utf-8")
 
-    pruned = job_leftovers.prune_kept(root, now=now, retention_days=14.0)
-    assert pruned == 1
+    freed, errors = job_leftovers.prune_kept(root, now=now)
+    assert list(freed) == ["job-old"] and errors == {}
     assert not old_dir.exists()
     assert fresh_dir.exists()
     assert pending_dir.exists()
