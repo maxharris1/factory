@@ -1,9 +1,4 @@
-"""The Floor (#2451): the line bar, how many tickets sit at each stage of the line and who it waits on.
-
-The eight cells sum to the board's open tickets (Stopped aside) plus the
-backlog plus what shipped in 24 hours: a ticket whose CI run is running or
-queued counts under CI instead of its board column.
-"""
+"""floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on."""
 
 from __future__ import annotations
 
