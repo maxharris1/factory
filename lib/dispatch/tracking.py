@@ -35,24 +35,39 @@ class TrackingMixin:
         queued jobs within one poll). A feeder error is recorded and the
         poll goes on.
         """
+        from lib.feeder import close_fed, fed_untracked
+
         if self.feeder is None:
             return
+        fed: tuple[TicketRef, ...] = ()
         try:
-            report = self.feeder.feed_once()
+            fed = tuple(getattr(self.feeder.feed_once(), "fed", ()))
         except Exception as exc:
             self.record_poll_exception("feeder", "-", exc)
-            return
         fresh_reader = getattr(source, "fresh_ticket", None)
         if fresh_reader is None:
             return
-        for ref in getattr(report, "fed", ()):
+        with self._connect() as connection:
+            untracked = fed_untracked(connection)
+        refs = {(ref.repo.lower(), ref.ticket_id): ref for ref in fed}
+        for repo, ticket_id, tracker, _ in untracked:
+            refs.setdefault((repo, ticket_id), TicketRef(repo, ticket_id, tracker))
+        for ref in refs.values():
             try:
                 ticket = fresh_reader(ref)
             except Exception as exc:
                 self.record_poll_exception(ref.repo, ref.ticket_id, exc)
                 continue
-            if ticket is not None and not ticket.merged:
-                self._discover((ticket,), tracker=ref.tracker)
+            if ticket is None:
+                continue
+            if ticket.merged or ticket.closed:
+                with self._connect() as connection:
+                    close_fed(
+                        connection, ref.repo, ref.ticket_id,
+                        "merged before tracking" if ticket.merged else "closed before tracking",
+                    )
+                continue
+            self._discover((ticket,), tracker=ref.tracker)
 
     def record_terminal(
         self,
