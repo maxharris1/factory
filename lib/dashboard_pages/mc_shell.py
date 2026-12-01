@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import NamedTuple
 
-from lib.dashboard_pages import machine, tickets2
+from lib.dashboard_pages import machine, report, tickets2
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import inbox_main, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -66,7 +66,8 @@ MC_PAGES = (
     McPage("tickets.html", "tickets", "Tickets", "tickets",
            main=tickets2.render_main, css=tickets2.CSS, script=tickets2.SCRIPT),
     McPage("story.html", "story", "Story", "tickets"),
-    McPage("report.html", "report", "Report", "report"),
+    McPage("report.html", "report", "Report", "report",
+           main=report.render_main, css=report.CSS, script=report.SCRIPT),
     McPage("machine.html", "machine", "Machine", "machine"),
     McPage("accounts.html", "accounts", "Accounts", "machine"),
 )
