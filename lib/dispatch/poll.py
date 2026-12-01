@@ -93,7 +93,7 @@ class PollMixin:
         with self._phase("linear-states"):
             self.linear_states.read(source)
             self.linear_states.apply_moves()
-        with self._phase("feed"):
+        with self._phase("feed"), getattr(source, "discovery", nullcontext)():
             self._feed(source)
         with self._phase("github-candidates"):
             try:

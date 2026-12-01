@@ -24,6 +24,7 @@ import pytest
 import lib.dashboard_page as page
 from lib.attention import ensure_table
 from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard_pages import floor
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.health import CODE_COMPONENTS
@@ -1026,6 +1027,9 @@ def test_every_shell_link_lands_on_an_anchor_its_page_renders(base: dict, change
             if target == "ticket.html":
                 address = urllib.parse.unquote(anchor.removeprefix("t="))
                 assert 'class="jobpage ticketpage"' in ticket_view(snapshot, address), (name, href)
+            elif anchor.startswith("phase="):
+                assert target == "tickets.html" and target in pages, (name, href)
+                assert anchor.removeprefix("phase=") in {stage.key for stage in floor.STAGES}, (name, href)
             else:
                 assert anchor in ids[target], (name, href)
 

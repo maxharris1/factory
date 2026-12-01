@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -180,3 +181,29 @@ def test_a_fed_linear_ticket_closed_in_linear_is_closed_not_tracked(
     assert _tracked(tmp_path) == set()
     assert jobs == []
     assert reads == ["AUT-999"]
+
+
+def test_fed_ticket_reads_run_in_the_discovery_lane(tmp_path: Path) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path)
+    github.issues["owner/app"] = [issue(85)]
+    lanes: list[bool] = []
+
+    class LaneSource(FlakySource):
+        lane = False
+
+        @contextmanager
+        def discovery(self):
+            self.lane = True
+            try:
+                yield
+            finally:
+                self.lane = False
+
+        def fresh_ticket(self, ref):
+            lanes.append(self.lane)
+            return super().fresh_ticket(ref)
+
+    dispatcher_for(tmp_path, queue, feeder).poll_once(LaneSource(github))
+
+    assert lanes == [True]
+    assert _tracked(tmp_path) == {("owner/app", "501")}

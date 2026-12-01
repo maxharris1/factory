@@ -1,0 +1,18 @@
+.fl-line{display:flex;flex-wrap:wrap;align-items:stretch;gap:0 4px;box-sizing:border-box;padding:0 24px;background:var(--bg);border-bottom:1px solid var(--line);color:var(--text-2);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums}
+.fl-cell{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:4px;padding:7px 10px 8px 0;text-decoration:none;color:inherit}
+.fl-head{display:flex;align-items:baseline;gap:7px;white-space:nowrap}
+.fl-lab{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.fl-cell b{font-size:16px;line-height:1.2;font-weight:700;color:var(--text)}
+.fl-note{color:var(--muted)}
+.fl-cell.quiet b{color:var(--muted)}
+.fl-cell.slow :is(.fl-lab,b,.fl-note){color:var(--warn)}
+.fl-cell.done b{color:var(--ok)}
+.fl-strip{display:block;width:0;min-width:100%;height:6px}
+.fl-strip .px{height:6px}
+.fl-line .mc-waits{gap:4px 14px;padding:7px 0 8px 14px;border-left:1px solid var(--line)}
+.fl-line .mc-waits a{color:inherit;text-decoration:none}
+.fl-line .mc-waits b{font-weight:700}
+.fl-line a.hot{color:var(--warn)}
+.fl-line a.down{display:flex;align-items:center;gap:7px;color:var(--bad)}
+.fl-line a.down .mc-blk{background:repeating-conic-gradient(#f7768e 0 25%,#5a2c3a 0 50%) 0 0/4px 4px}
+@media (max-width:600px){.fl-line{padding:0 12px}}
