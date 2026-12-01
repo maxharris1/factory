@@ -328,6 +328,7 @@ def test_a_closed_review_row_is_not_read(tmp_path: Path) -> None:
     (429, {"error": "rate-limited"}, "too many reads, try again shortly"),
     (502, {"error": "github", "github_status": 503}, "GitHub answered 503"),
     (400, {"error": "bad-id"}, "bad-id"),
+    (404, None, "this dashboard does not read GitHub"),
 ])
 def test_an_unreadable_verdict_says_why_and_still_links_the_comment(
         tmp_path: Path, status: int, body: dict, reason: str) -> None:
