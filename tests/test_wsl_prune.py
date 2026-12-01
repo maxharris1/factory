@@ -339,7 +339,7 @@ def test_job_checkouts_count_the_jobs_kept_sweep(tmp_path: Path, capsys) -> None
     root = work_root(tmp_path)
     (root / "jobs").mkdir(parents=True)
     old = kept_archive(root, "old", 15)
-    fresh = kept_archive(root, "fresh", 2)
+    fresh = kept_archive(root, "fresh", 0.01)
     size = job_cleanup.disk_bytes([old])
     database(tmp_path, [])
 

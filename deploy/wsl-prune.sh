@@ -12,7 +12,8 @@
 # Caps per class:
 #   job-checkouts  `orch cleanup run --backlog` (#928): finished jobs past a
 #                  6 h grace lose their checkout; logs and handoffs move to
-#                  jobs-kept/<id>/, and jobs-kept/ is pruned at 14 d.
+#                  jobs-kept/<id>/, and jobs-kept/ keeps each bot's
+#                  newest 15 archives, none older than 1 d.
 #   db-copies      unlabelled orch.db copies beside orch.db and the rolling
 #                  backup: the newest 5 per directory and anything under 48 h
 #                  stay, and nothing goes while the rolling backup is stale.

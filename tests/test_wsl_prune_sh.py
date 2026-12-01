@@ -116,6 +116,6 @@ def test_run_passes_its_arguments_to_orch_prune_run(home: Path, args, passed) ->
 def test_header_and_docstring_state_the_caps() -> None:
     header = "".join(line for line in SCRIPT.read_text(encoding="utf-8").splitlines(True)
                      if line.startswith("#"))
-    for cap in ("6 h", "newest 5", "48 h", "14 d", "exit 75", "wsl-prune.lock"):
+    for cap in ("6 h", "newest 5", "48 h", "newest 15", "1 d", "exit 75", "wsl-prune.lock"):
         assert cap in header, cap
         assert cap in wsl_prune.__doc__, cap

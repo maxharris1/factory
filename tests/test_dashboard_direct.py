@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ import pytest
 
 from lib import dashboard, dashboard_cli, dashboard_direct, health
 from lib.dashboard import SNAPSHOT_FILES
-from lib.dashboard_direct import TTL_SECONDS, DirectSnapshot, SnapshotUnavailable
+from lib.dashboard_direct import TTL_SECONDS, DirectSnapshot, SnapshotUnavailable, last_cycle_end
 from tests.test_dashboard import NOW, add_job, seeded
 from tests.test_dashboard_evals_view import GOOD, write_week
 
@@ -312,3 +313,99 @@ def test_a_build_writes_no_file_and_attempts_no_sqlite_write(
     assert writes == []
     assert refused == []
     assert after == before
+
+
+def _utc(*parts: int) -> float:
+    return datetime(*parts, tzinfo=timezone.utc).timestamp()
+
+
+@pytest.mark.parametrize("ended", [
+    _utc(2026, 7, 4, 16, 5, 9),
+    _utc(2026, 12, 1, 2, 0, 0),
+    _utc(2026, 11, 1, 5, 30, 0),
+    _utc(2026, 11, 1, 6, 30, 0),
+    _utc(2026, 3, 8, 7, 0, 1),
+    _utc(2024, 2, 29, 23, 59, 59),
+])
+def test_last_cycle_end_inverts_the_pollers_eastern_stamp(ended: float) -> None:
+    line = f"orch poll: cycle end {health.et(ended)} (2.1s): poll 1.0s"
+    assert last_cycle_end([line], ended + 5) == ended
+
+
+def test_last_cycle_end_across_new_year_is_last_year() -> None:
+    ended = _utc(2027, 1, 1, 4, 59, 0)
+    assert health.et(ended).startswith("Dec 31 ")
+    line = f"orch poll: cycle end {health.et(ended)} (1.0s): poll 1.0s"
+    assert last_cycle_end([line], _utc(2027, 1, 1, 5, 1, 0)) == ended
+
+
+def test_last_cycle_end_reads_the_newest_cycle_end_line() -> None:
+    older, newer = NOW - 600, NOW - 30
+    lines = [
+        f"orch poll: cycle end {health.et(older)} (1.0s): poll 1.0s",
+        f"orch poll: cycle end {health.et(newer)} (1.0s): poll 1.0s",
+        "orch poll: queued q-1",
+    ]
+    assert last_cycle_end(lines, NOW) == float(int(newer))
+
+
+@pytest.mark.parametrize("lines", [
+    [],
+    ["orch poll: queued q-1"],
+    ["orch poll: cycle end Feb 30 1:00:00 AM ET (1.0s): poll 1.0s"],
+])
+def test_last_cycle_end_without_a_readable_line_is_none(lines: list[str]) -> None:
+    assert last_cycle_end(lines, NOW) is None
+
+
+def test_a_build_takes_poll_health_from_the_logs_last_cycle_end(tmp_path: Path) -> None:
+    where = state(tmp_path)
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.write(f"orch poll: cycle end {health.et(NOW - 12)} (1.0s): poll 1.0s\n")
+    poll = json.loads(direct(where).read("status.json"))["poller"]["health"]
+    assert poll["last_cycle_age_seconds"] == 12
+    assert poll["state"] == "ok"
+
+
+@pytest.mark.parametrize("after", [49, 50, 5000])
+def test_poll_health_survives_a_busy_cycle_past_the_display_tail(tmp_path: Path, after: int) -> None:
+    where = state(tmp_path)
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.write(f"orch poll: cycle end {health.et(NOW - 12)} (1.0s): poll 1.0s\n")
+        handle.writelines(f"orch poll: queued q-{n} {'x' * 80}\n" for n in range(after))
+    poll = json.loads(direct(where).read("status.json"))["poller"]["health"]
+    assert poll["last_cycle_age_seconds"] == 12
+    assert poll["state"] == "ok"
+
+
+def test_poll_health_follows_the_log_across_builds_and_rotation(tmp_path: Path) -> None:
+    where = state(tmp_path)
+    clock = Clock()
+    source = direct(where, clock=clock)
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.write(f"orch poll: cycle end {health.et(NOW - 300)} (1.0s): poll 1.0s\n")
+        handle.writelines(f"orch poll: queued q-{n}\n" for n in range(60))
+    assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] == 300
+    with where.log.open("a", encoding="utf-8") as handle:
+        handle.writelines(f"orch poll: queued r-{n}\n" for n in range(60))
+        handle.write(f"orch poll: cycle end {health.et(NOW - 20)} (1.0s): poll 1.0s\n")
+        handle.write("orch poll: queued r-partial")
+    clock.now += TTL_SECONDS
+    assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] == 20
+    where.log.write_text("orch poll: queued after rotation\n", encoding="utf-8")
+    clock.now += TTL_SECONDS
+    assert json.loads(source.read("status.json"))["poller"]["health"]["last_cycle_age_seconds"] is None
+
+
+def test_newest_cycle_end_skips_long_lines_and_partial_tails_across_chunks(tmp_path: Path) -> None:
+    log = tmp_path / "poller.log"
+    real = f"orch poll: cycle end {health.et(NOW - 40)} (1.0s): poll 1.0s"
+    fake = f"orch poll: cycle end {health.et(NOW - 5)} (1.0s): poll 1.0s"
+    log.write_text(
+        real + "\n"
+        + "y" * (3 * dashboard_direct.SCAN_CHUNK) + fake + "\n"
+        + "z" * (dashboard_direct.SCAN_CHUNK + 7) + "\n"
+        + fake,
+        encoding="utf-8",
+    )
+    assert dashboard_direct.NewestCycleEnd(log).find() == real

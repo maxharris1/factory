@@ -5,8 +5,8 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
 - job-checkouts: `orch cleanup run --backlog` (lib/job_cleanup.py, #928) on
   every target in machines.yml. Finished jobs past a 6 h grace lose their
   checkout; their logs and handoffs move to `jobs-kept/<id>/`, and
-  `jobs-kept/` archives are pruned at 14 d and counted in the class. Live,
-  retry-held and recent jobs stay.
+  `jobs-kept/` keeps each bot's newest 15 archives, none older than 1 d; the
+  pruned archives count in the class. Live, retry-held and recent jobs stay.
 - db-copies: unlabelled orch.db copies (`orch.db.bak-*`, `orch.db.pre-*`,
   `pre-*`) beside orch.db and beside the rolling backup
   (lib/state_backup.py `prune_unlabelled`). The newest 5 per directory and

@@ -7,10 +7,14 @@ regular file that HEAD does not track, every `.orch-worker*` record, and the
 same one level down in a subfolder that is a checkout (the local layout's
 `repo/`). `venv/` and `interrogate-*` trees are scratch and never kept, even
 when they hold their own `.git`. Other trees, symlinks and the checkout itself
-are not kept. The record goes to `kept.json.tmp` before the folder is deleted
-and is renamed to `kept.json` last, so a `kept.json` means the archive is whole.
-A crash after the `.gone` rename leaves `jobs/<id>.gone` or a `kept.json.tmp`
-behind for the next pass to finish.
+are not kept, and a worktree's saved patch leaves out the files git does not
+track under its dependency, build and cache trees (worktrees.ARTIFACT_TREES).
+The record goes to `kept.json.tmp` before the folder is deleted and is renamed
+to `kept.json` last, so a `kept.json` means the archive is whole. Retiring with
+the siblings also deletes the job's temp dir `jobs/<id>.tmp`. A crash after the
+`.gone` rename leaves `jobs/<id>.gone` or a `kept.json.tmp` behind for the next
+pass to finish. `prune_kept` deletes every whole archive it owns that is older
+than KEPT_MAX_AGE_SECONDS, and all but the KEPT_KEEP newest of each bot's.
 """
 
 from __future__ import annotations
@@ -20,9 +24,11 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 from lib import scratch, worktrees
+from lib.remote import JOB_TMP
 
 KEPT_ROOT = "jobs-kept"
 GONE = ".gone"
@@ -32,6 +38,8 @@ WORKER_RECORD = ".orch-worker"
 ARCHIVED_SIBLINGS = (".run", ".brief.md", ".launched")
 DELETED_SIBLINGS = (".claimed",)
 SCRATCH_TREES = ("venv", "interrogate-*")
+KEPT_KEEP = 15
+KEPT_MAX_AGE_SECONDS = 24 * 3600.0
 
 
 def _tracked(folder: Path) -> frozenset[str]:
@@ -112,6 +120,9 @@ def retire(root: Path, job_id: str, gone: Path, *, siblings: bool, finished_at: 
     if siblings:
         for suffix in DELETED_SIBLINGS:
             (root / "jobs" / f"{job_id}{suffix}").unlink(missing_ok=True)
+        failed = scratch.remove(root / "jobs" / f"{job_id}{JOB_TMP}")
+        if failed is not None:
+            raise OSError(failed)
     dest = root / KEPT_ROOT / job_id
     dest.mkdir(parents=True, exist_ok=True)
     record, pending = dest / KEPT_JSON, dest / PENDING
@@ -141,40 +152,61 @@ def pending(root: Path) -> set[str]:
     return {path.parent.name for path in (root / KEPT_ROOT).glob(f"*/{PENDING}")}
 
 
-KEPT_RETENTION_DAYS = 14.0
+def _archived_at(entry: Path) -> float:
+    record = entry / KEPT_JSON
+    try:
+        return float(json.loads(record.read_text())["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return record.stat().st_mtime
 
 
-def expired_kept(
-    root: Path, *, now: float, retention_days: float = KEPT_RETENTION_DAYS
-) -> list[Path]:
+def disk_bytes(paths: Iterable[Path]) -> int:
+    seen: set[tuple[int, int]] = set()
+    total = 0
+
+    def add(path: str) -> None:
+        nonlocal total
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if (info.st_dev, info.st_ino) not in seen:
+            seen.add((info.st_dev, info.st_ino))
+            total += info.st_blocks * 512
+
+    for top in paths:
+        add(str(top))
+        if top.is_symlink() or not top.is_dir():
+            continue
+        for root, directories, files in os.walk(top):
+            for name in (*directories, *files):
+                add(os.path.join(root, name))
+    return total
+
+
+def prune_kept(root: Path, *, now: float, owned: frozenset[str] | None = None,
+               bots: tuple[frozenset[str], ...] = (), keep: int = KEPT_KEEP,
+               max_age: float = KEPT_MAX_AGE_SECONDS,
+               dry_run: bool = False) -> tuple[dict[str, int], dict[str, str]]:
     kept_root = root / KEPT_ROOT
     if not kept_root.is_dir():
-        return []
-    cutoff = now - retention_days * 86400.0
-    try:
-        entries = sorted(kept_root.iterdir())
-    except OSError:
-        return []
-    expired = []
-    for entry in entries:
-        if entry.is_symlink() or not entry.is_dir():
-            continue
-        marker = entry / KEPT_JSON
-        if not marker.is_file():
-            continue
-        archived_at: float | None = None
-        try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
-            at = data.get("at")
-            if isinstance(at, (int, float)) and not isinstance(at, bool):
-                archived_at = float(at)
-        except (OSError, ValueError):
-            pass
-        if archived_at is None:
-            try:
-                archived_at = marker.stat().st_mtime
-            except OSError:
-                continue
-        if archived_at < cutoff:
-            expired.append(entry)
-    return expired
+        return {}, {}
+    entries = sorted(
+        ((_archived_at(entry), entry) for entry in kept_root.iterdir()
+         if (owned is None or entry.name in owned) and not entry.is_symlink()
+         and (entry / KEPT_JSON).is_file() and not os.path.lexists(entry / PENDING)),
+        reverse=True)
+    doomed = {entry for at, entry in entries if at < now - max_age}
+    for ids in bots:
+        doomed.update([entry for _, entry in entries if entry.name in ids][keep:])
+    freed: dict[str, int] = {}
+    errors: dict[str, str] = {}
+    for entry in sorted(doomed):
+        size = disk_bytes([entry])
+        failed = None if dry_run else scratch.remove(entry)
+        gone = size if failed is None else size - disk_bytes([entry])
+        if gone > 0:
+            freed[entry.name] = gone
+        if failed is not None:
+            errors[entry.name] = failed
+    return freed, errors
