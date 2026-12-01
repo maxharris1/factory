@@ -1214,7 +1214,7 @@ def test_a_lock_left_by_a_pass_that_stopped_after_retiring_goes_with_the_next_pa
     finished_with_leftovers(root, "j")
     real_commit = job_leftovers.commit_record
 
-    def commit_then_stop(*args) -> int:
+    def commit_then_stop(*args) -> None:
         real_commit(*args)
         raise SystemExit(1)
 
@@ -3197,10 +3197,11 @@ def test_prune_kept_keeps_only_the_newest_archives_of_the_bot(tmp_path: Path) ->
     kept_archive(tmp_path, "theirs", NOW - 30 * 86400)
     kept_archive(tmp_path, "waiting")
 
-    pruned = job_leftovers.prune_kept(tmp_path, now=NOW, owned=frozenset({*mine, "waiting"}),
-                                      bots=(frozenset(mine),))
+    freed, errors = job_leftovers.prune_kept(tmp_path, now=NOW,
+                                             owned=frozenset({*mine, "waiting"}),
+                                             bots=(frozenset(mine),))
 
-    assert pruned == 5
+    assert sorted(freed) == mine[15:] and errors == {}
     assert kept_ids(tmp_path) == sorted([*mine[:15], "theirs", "waiting"])
 
 
@@ -3211,7 +3212,8 @@ def test_prune_kept_drops_a_day_old_archive_under_the_cap(tmp_path: Path) -> Non
     (unreadable / job_leftovers.KEPT_JSON).write_text("not json")
     os.utime(unreadable / job_leftovers.KEPT_JSON, (NOW - 25 * HOUR, NOW - 25 * HOUR))
 
-    assert job_leftovers.prune_kept(tmp_path, now=NOW) == 2
+    freed, errors = job_leftovers.prune_kept(tmp_path, now=NOW)
+    assert sorted(freed) == ["old", "unreadable"] and errors == {}
     assert kept_ids(tmp_path) == ["fresh"]
 
 

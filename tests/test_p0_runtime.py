@@ -325,8 +325,8 @@ def test_job_leftovers_exempts_ssh_agent_and_setgid_and_prunes_kept(tmp_path: Pa
     )
     (pending_dir / job_leftovers.PENDING).write_text("{}", encoding="utf-8")
 
-    pruned = job_leftovers.prune_kept(root, now=now)
-    assert pruned == 1
+    freed, errors = job_leftovers.prune_kept(root, now=now)
+    assert list(freed) == ["job-old"] and errors == {}
     assert not old_dir.exists()
     assert fresh_dir.exists()
     assert pending_dir.exists()

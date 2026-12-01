@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 from lib import scratch, worktrees
@@ -141,10 +142,9 @@ def retire(root: Path, job_id: str, gone: Path, *, siblings: bool, finished_at: 
     commit_record(root, job_id)
 
 
-def commit_record(root: Path, job_id: str) -> int:
+def commit_record(root: Path, job_id: str) -> None:
     dest = root / KEPT_ROOT / job_id
     os.replace(dest / PENDING, dest / KEPT_JSON)
-    return int(json.loads((dest / KEPT_JSON).read_text())["removed_bytes"])
 
 
 def pending(root: Path) -> set[str]:
@@ -159,12 +159,37 @@ def _archived_at(entry: Path) -> float:
         return record.stat().st_mtime
 
 
+def disk_bytes(paths: Iterable[Path]) -> int:
+    seen: set[tuple[int, int]] = set()
+    total = 0
+
+    def add(path: str) -> None:
+        nonlocal total
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if (info.st_dev, info.st_ino) not in seen:
+            seen.add((info.st_dev, info.st_ino))
+            total += info.st_blocks * 512
+
+    for top in paths:
+        add(str(top))
+        if top.is_symlink() or not top.is_dir():
+            continue
+        for root, directories, files in os.walk(top):
+            for name in (*directories, *files):
+                add(os.path.join(root, name))
+    return total
+
+
 def prune_kept(root: Path, *, now: float, owned: frozenset[str] | None = None,
                bots: tuple[frozenset[str], ...] = (), keep: int = KEPT_KEEP,
-               max_age: float = KEPT_MAX_AGE_SECONDS) -> int:
+               max_age: float = KEPT_MAX_AGE_SECONDS,
+               dry_run: bool = False) -> tuple[dict[str, int], dict[str, str]]:
     kept_root = root / KEPT_ROOT
     if not kept_root.is_dir():
-        return 0
+        return {}, {}
     entries = sorted(
         ((_archived_at(entry), entry) for entry in kept_root.iterdir()
          if (owned is None or entry.name in owned) and not entry.is_symlink()
@@ -173,4 +198,14 @@ def prune_kept(root: Path, *, now: float, owned: frozenset[str] | None = None,
     doomed = {entry for at, entry in entries if at < now - max_age}
     for ids in bots:
         doomed.update([entry for _, entry in entries if entry.name in ids][keep:])
-    return sum(scratch.remove(entry) is None for entry in sorted(doomed))
+    freed: dict[str, int] = {}
+    errors: dict[str, str] = {}
+    for entry in sorted(doomed):
+        size = disk_bytes([entry])
+        failed = None if dry_run else scratch.remove(entry)
+        gone = size if failed is None else size - disk_bytes([entry])
+        if gone > 0:
+            freed[entry.name] = gone
+        if failed is not None:
+            errors[entry.name] = failed
+    return freed, errors

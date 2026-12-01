@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# WSL prune (issue #2284): free disk on the orch host's `/` with
+# `orch prune run` (lib/wsl_prune.py), daily from a systemd user timer.
+#
+#   wsl-prune.sh [run] [--dry-run] [--only CLASS] [-v]
+#                                  one pass; arguments go to `orch prune run`
+#   wsl-prune.sh install-autostart install factory-wsl-prune.{service,timer}
+#                                  and enable the timer (daily, 04:30
+#                                  America/New_York, catching up a missed run)
+#   wsl-prune.sh remove-autostart  disable the timer and remove both units
+#
+# Caps per class:
+#   job-checkouts  `orch cleanup run --backlog` (#928): finished jobs past a
+#                  6 h grace lose their checkout; logs and handoffs move to
+#                  jobs-kept/<id>/, and jobs-kept/ keeps each bot's
+#                  newest 15 archives, none older than 1 d.
+#   db-copies      unlabelled orch.db copies beside orch.db and the rolling
+#                  backup: the newest 5 per directory and anything under 48 h
+#                  stay, and nothing goes while the rolling backup is stale.
+#
+# A pass holds wsl-prune.lock beside orch.db; one that finds it held prints
+# so and ends with exit 75, which the service counts as success. Exit 1 when a
+# class failed (the others still ran), 2 on a usage error. --dry-run deletes
+# nothing. install-autostart needs a systemd user manager and otherwise
+# exits 1 having written nothing.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECKOUT="$(dirname "$HERE")"
+SYSTEMCTL="${ORCH_SYSTEMCTL:-systemctl}"
+UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+TIMER="factory-wsl-prune.timer"
+UNITS=(factory-wsl-prune.service "$TIMER")
+ORCH="${ORCH_BIN:-${HOME}/.local/bin/orch}"
+if [[ ! -x "$ORCH" ]]; then
+    ORCH="${CHECKOUT}/bin/orch"
+fi
+export PATH="${HOME}/.local/bin${PATH:+:${PATH}}:/usr/local/bin:/usr/bin:/bin"
+
+have_systemd_user() {
+    command -v "$SYSTEMCTL" >/dev/null 2>&1 && "$SYSTEMCTL" --user show-environment >/dev/null 2>&1
+}
+
+install_autostart() {
+    local unit
+    if ! have_systemd_user; then
+        echo "wsl-prune: no systemd user manager ('${SYSTEMCTL} --user show-environment' failed); nothing installed" >&2
+        exit 1
+    fi
+    mkdir -p "$UNIT_DIR"
+    for unit in "${UNITS[@]}"; do
+        sed "s|%h/factory/|${CHECKOUT}/|g" "${HERE}/${unit}" >"${UNIT_DIR}/${unit}"
+    done
+    "$SYSTEMCTL" --user daemon-reload
+    "$SYSTEMCTL" --user enable --now "$TIMER"
+    echo "wsl-prune autostart on: ${TIMER} runs '${HERE}/wsl-prune.sh run' daily at 04:30 America/New_York"
+}
+
+remove_autostart() {
+    local unit
+    if have_systemd_user; then
+        "$SYSTEMCTL" --user disable --now "$TIMER" >/dev/null 2>&1 || true
+    fi
+    for unit in "${UNITS[@]}"; do
+        rm -f "${UNIT_DIR}/${unit}"
+    done
+    if have_systemd_user; then
+        "$SYSTEMCTL" --user daemon-reload
+    fi
+    echo "wsl-prune autostart off"
+}
+
+case "${1:-}" in
+    install-autostart) install_autostart ;;
+    remove-autostart) remove_autostart ;;
+    run) shift && exec "$ORCH" prune run "$@" ;;
+    *) exec "$ORCH" prune run "$@" ;;
+esac
