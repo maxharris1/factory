@@ -131,9 +131,11 @@ taken is removed after 120 seconds.
 GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 (session and X-Factory-CSRF) the GitHub comment a status.json ticket row names
 in wait.comment_id, read with his token: id, author, created_at, url, text
-(the body cut to 8000 characters) and truncated. An unnamed id is 404 before
-GitHub is called. A comment is cached 60 seconds, and a session past 30
-GitHub reads in a minute gets 429 rate-limited with retry_after.
+(the body cut to 8000 characters), truncated and parsed. parsed holds the
+questions (text, options, default, tag) of the whole body when the comment is
+a kind=questions handoff, else {}. An unnamed id is 404 before GitHub is
+called. A comment is cached 60 seconds, and a session past 30 GitHub reads in
+a minute gets 429 rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -1793,6 +1795,120 @@ class Ask(NamedTuple):
     parsed: dict
 
 
+class AskedQuestion(NamedTuple):
+    text: str
+    options: tuple[str, ...]
+    default: str | None
+    tag: str | None
+
+
+ORCH_HEADER = re.compile(r"<!--\s*orch:v1\b\s*(.*?)\s*-->|`orch:v1\b\s*(.*?)\s*`")
+LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
+TAGGED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
+DEFAULT_LINE = re.compile(r"^(\s*)(?:(?:[-*]|[0-9]+[.)])\s+)?Default:\s*(\S.*?)\s*$")
+FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+QUESTIONS_HEADING = re.compile(
+    r"(?:#{1,6}\s*)?(?:\*\*)?(?P<asked>questions(?P<mark>:\*\*|\*\*:?|:)?(?:\s+(?P<rest>.*))?)",
+    re.IGNORECASE,
+)
+NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
+
+
+def is_question_handoff(first_line: str) -> bool:
+    header = ORCH_HEADER.fullmatch(first_line.strip())
+    return header is not None and "kind=questions" in (header.group(1) or header.group(2) or "").split()
+
+
+def collapse_fences(lines: list[str]) -> list[str | None]:
+    collapsed: list[str | None] = []
+    index = 0
+    while index < len(lines):
+        opening = FENCE_OPEN.match(lines[index])
+        if opening:
+            fence = opening.group(1)
+            closing = re.compile(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+            end = next((j for j in range(index + 1, len(lines)) if closing.fullmatch(lines[j])), None)
+            if end is not None:
+                collapsed.append(None)
+                index = end + 1
+                continue
+        collapsed.append(lines[index])
+        index += 1
+    return collapsed
+
+
+def asked_question(item: str, indent: int, following: list[str | None]) -> AskedQuestion:
+    tagged = TAGGED.fullmatch(item)
+    tag, text = tagged.groups() if tagged else (None, item)
+    options: list[str] = []
+    default = None
+    for line in following:
+        if line is None:
+            break
+        default_match = DEFAULT_LINE.match(line)
+        item_match = None if default_match else LIST_ITEM.match(line)
+        found = default_match or item_match
+        if found is None:
+            if line.strip():
+                break
+            continue
+        if len(found.group(1)) <= indent or (item_match and TAGGED.fullmatch(item_match.group(2))):
+            break
+        if item_match:
+            options.append(found.group(2))
+        else:
+            default = found.group(2)
+    return AskedQuestion(text, tuple(options), default, tag)
+
+
+def is_none_marker(text: str) -> bool:
+    return text.strip("*: \t").rstrip(".").lower() in NO_QUESTIONS
+
+
+def parse_questions(body: str) -> list[AskedQuestion] | None:
+    first, *rest = body.splitlines() or [""]
+    if not is_question_handoff(first):
+        return None
+    lines = collapse_fences(rest)
+    headings = [(i, heading) for i, line in enumerate(lines)
+                if line is not None and (heading := QUESTIONS_HEADING.fullmatch(line.strip()))]
+    if not headings:
+        return section_questions(lines)
+    ends = [i for i, _ in headings[1:]] + [len(lines)]
+    return [question for (start, heading), end in zip(headings, ends)
+            for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
+
+
+def inline_question(heading: re.Match) -> list[str]:
+    if not heading.group("rest"):
+        return []
+    return [heading.group("rest") if heading.group("mark") else heading.group("asked")]
+
+
+def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
+    items = [(i, match) for i, line in enumerate(lines)
+             if line is not None and not DEFAULT_LINE.match(line) and (match := LIST_ITEM.match(line))]
+    questions: list[AskedQuestion] = []
+    if items:
+        top = min(len(match.group(1)) for _, match in items)
+        questions = [asked_question(match.group(2), top, lines[i + 1:])
+                     for i, match in items if len(match.group(1)) == top]
+    if not any(q.tag or "?" in q.text or q.options or q.default for q in questions):
+        prose = [i for i, line in enumerate(lines)
+                 if line and line.strip() and not LIST_ITEM.match(line) and not DEFAULT_LINE.match(line)]
+        asking = [i for i in prose if "?" in lines[i]] or prose[:1]
+        if asking:
+            questions = [asked_question(lines[i].strip(), -1, lines[i + 1:]) for i in asking]
+    return [q for q in questions if not is_none_marker(q.text)]
+
+
+def parse_ask(body: str) -> dict:
+    questions = parse_questions(body)
+    if questions is not None:
+        return {"kind": "questions", "questions": [question._asdict() for question in questions]}
+    return {}
+
+
 def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
     tickets = status.get("tickets")
     return any(
@@ -1813,7 +1929,7 @@ def read_ask(comment_id: str, comment: dict) -> Ask:
             and isinstance(url, str) and isinstance(body, str)):
         raise ApiError(502, "github")
     return Ask(comment_id, author, created_at, url, body[:MAX_ASK_TEXT],
-               len(body) > MAX_ASK_TEXT, {})
+               len(body) > MAX_ASK_TEXT, parse_ask(body))
 
 
 class AskReads:

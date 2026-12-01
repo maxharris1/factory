@@ -1249,6 +1249,7 @@ from types import SimpleNamespace  # noqa: E402
 
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
+from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
 
 LINEAR_REPO = "maxharris1/aut0"
 
@@ -1539,6 +1540,74 @@ def test_ask_refuses_a_session_that_is_not_the_approver(
 def test_a_malformed_ask_is_400(ask_client: Client, fake_github, query: str, code: str) -> None:
     assert ask(ask_client, query) == (400, {"error": code})
     assert comment_reads(fake_github) == []
+
+
+def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -> None:
+    body = ("<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+            "**Restatement**\nAdd a read cap.\n\n**Questions**\n"
+            "- [product] Cap per session or per approver?\n"
+            "  - Per session\n  - Per approver\n  Default: Per session\n"
+            "- [observable] Does the log keep the query?\n"
+            "- Is 60 seconds long enough?\n")
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"]) == (200, body)
+    assert reply["parsed"] == {"kind": "questions", "questions": [
+        {"text": "Cap per session or per approver?", "options": ["Per session", "Per approver"],
+         "default": "Per session", "tag": "product"},
+        {"text": "Does the log keep the query?", "options": [], "default": None, "tag": "observable"},
+        {"text": "Is 60 seconds long enough?", "options": [], "default": None, "tag": None},
+    ]}
+
+
+def test_a_written_question_handoff_leaves_its_restatement_out(ask_client: Client, fake_github) -> None:
+    body = questions_comment("The ticket asks: Which export format should the report use?",
+                             [ClassifiedQuestion("Should the export include headers?", "product")])
+    assert parse_comment(body).as_dict()["kind"] == "questions"
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["parsed"]) == (200, {"kind": "questions", "questions": [
+        {"text": "Should the export include headers?", "options": [], "default": None, "tag": "product"}]})
+
+
+@pytest.mark.parametrize(("asked_body", "questions"), [
+    ("Which head should I review?",
+     [{"text": "Which head should I review?", "options": [], "default": None, "tag": None}]),
+    ("Should Cursor run as a build harness?\n- Yes, allow Cursor\n- No, review only\n",
+     [{"text": "Should Cursor run as a build harness?",
+       "options": ["Yes, allow Cursor", "No, review only"], "default": None, "tag": None}]),
+    ("- [default-able] Retry backoff seconds?\n  - Default: 5s\n",
+     [{"text": "Retry backoff seconds?", "options": [], "default": "5s", "tag": "default-able"}]),
+    ("**Restatement**\nPrevious example:\n~~~\n**Questions**\n- Obsolete question?\n~~~\n\n"
+     "**Questions**\n- [product] Which format?\n",
+     [{"text": "Which format?", "options": [], "default": None, "tag": "product"}]),
+    ("## Questions\n- Which export format?\n  - CSV\n  - JSON\n\n"
+     "## Questions\n- Which cache size?\n  - Small\n  - Large\n",
+     [{"text": "Which export format?", "options": ["CSV", "JSON"], "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": None, "tag": None}]),
+    ("Questions: Should the brief keep the old pricing table?\n- Keep it\n- Drop it\n\n"
+     "## Questions\n- [default-able] Which cache size?\n - Small\n - Large\n Default: Small",
+     [{"text": "Should the brief keep the old pricing table?", "options": ["Keep it", "Drop it"],
+       "default": None, "tag": None},
+      {"text": "Which cache size?", "options": ["Small", "Large"], "default": "Small",
+       "tag": "default-able"}]),
+])
+def test_every_accepted_question_handoff_comes_back_whole(
+        ask_client: Client, fake_github, asked_body: str, questions: list) -> None:
+    body = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n" + asked_body
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["parsed"]) == (200, {"kind": "questions", "questions": questions})
+
+
+def test_a_long_question_handoff_keeps_its_last_question(ask_client: Client, fake_github) -> None:
+    body = ("<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+            + "x" * 9000 + "\n\n- [product] Which colour?\n")
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["truncated"]) == (200, True)
+    assert reply["parsed"]["questions"] == [
+        {"text": "Which colour?", "options": [], "default": None, "tag": "product"}]
 
 
 @pytest.mark.parametrize("body", [
