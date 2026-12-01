@@ -3528,6 +3528,29 @@ def _queued(port: int) -> int:
     return json.loads(body)["queue"]["totals"]["queued"]
 
 
+def test_direct_mode_builds_at_startup_and_stops_building_on_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib import dashboard_direct
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    calls: list[int] = []
+    real = dashboard_direct.collect
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "collect", counting)
+    with _serving(site, _direct_env(site, where.db)):
+        deadline = time.monotonic() + 10
+        while not calls:
+            assert time.monotonic() < deadline, "no build started before a request"
+            time.sleep(0.001)
+    alive = {thread.name for thread in threading.enumerate()}
+    assert not alive & {"dashboard-direct-warm", "dashboard-direct-refresh"}
+
+
 def test_direct_mode_serves_every_snapshot_route_from_the_db_with_an_empty_dashboard_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

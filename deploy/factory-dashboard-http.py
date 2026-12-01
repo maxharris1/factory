@@ -55,9 +55,10 @@ built in process from the database opened read-only instead of read from
 DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
-those routes answer 503 {"error": "snapshot-unavailable"}. `--check` also does
-one build. Without DASHBOARD_DB_PATH the other two are ignored and nothing
-outside the standard library is imported.
+those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
+the first build at startup, before any request, and stops the background
+refresh on shutdown. `--check` also does one build. Without DASHBOARD_DB_PATH
+the other two are ignored and nothing outside the standard library is imported.
 
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
@@ -674,6 +675,12 @@ class DirectSource:
             return self._snapshot.read(name)
         except self._unavailable as exc:
             raise SnapshotUnavailable(str(exc)) from None
+
+    def warm(self) -> None:
+        self._snapshot.warm()
+
+    def close(self) -> None:
+        self._snapshot.close()
 
 
 SESSION_SECONDS = 12 * 3600
@@ -2824,6 +2831,8 @@ class SnapshotServer(ThreadingHTTPServer):
         if self.relay is not None:
             self.sweeper = threading.Thread(target=self._sweep, args=(self.relay,), daemon=True)
             self.sweeper.start()
+        if isinstance(self.source, DirectSource):
+            self.source.warm()
 
     def _sweep(self, relay: RelayDir) -> None:
         while not self.sweep_stop.wait(SWEEP_SECONDS):
@@ -2832,6 +2841,8 @@ class SnapshotServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         super().server_close()
+        if isinstance(self.source, DirectSource):
+            self.source.close()
         self.sweep_stop.set()
         if self.sweeper is not None:
             self.sweeper.join()

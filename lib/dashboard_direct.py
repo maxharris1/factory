@@ -13,10 +13,15 @@ TTL starts one background refresh, and every reader keeps serving the last
 build until the refresh swaps in the new one. A failed build logs one line and
 keeps serving the last good build until the next attempt, one TTL later; with
 no good build yet, `read` raises `SnapshotUnavailable`.
+
+`warm` starts the first build in a background thread, so readers that arrive
+during it wait on the lock and reuse it instead of paying for their own.
+`close` waits for a running build and stops any refresh from starting after.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import sys
@@ -170,6 +175,24 @@ class DirectSnapshot:
         self._due = float("-inf")
         self._marker: NewestCycleEnd | None = None
         self._refresher: threading.Thread | None = None
+        self._closed = False
+
+    def warm(self) -> None:
+        self._refresher = threading.Thread(
+            target=self._warm, name="dashboard-direct-warm", daemon=True
+        )
+        self._refresher.start()
+
+    def _warm(self) -> None:
+        with contextlib.suppress(SnapshotUnavailable):
+            self._first_build()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            refresher = self._refresher
+        if refresher is not None:
+            refresher.join()
 
     def read(self, name: str) -> bytes | None:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
@@ -190,7 +213,7 @@ class DirectSnapshot:
 
     def _refresh(self) -> None:
         with self._lock:
-            if self._clock() < self._due:
+            if self._closed or self._clock() < self._due:
                 return
             self._due = float("inf")
             self._refresher = threading.Thread(
