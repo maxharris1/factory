@@ -43,8 +43,8 @@ root another user owns, an entry that escapes the root, is a symlink or
 reaches another filesystem, and an entry a process of this user holds open
 (`job_cleanup.jobs_held_open` on the entry's parent); a failed hold scan
 keeps everything. The open-file scan and then the runner-worker scan are
-redone for each entry just before it is deleted, so a worker that starts
-during the open-file scan still keeps its runner.
+redone for each entry after its tree is opened and immediately before rmtree,
+so a worker that starts while the tree is opened still keeps its runner.
 
 The run holds `wsl-prune.lock` beside orch.db; when another prune holds it,
 the run ends at once with exit 75. It prints `/` used before and after and
@@ -451,7 +451,7 @@ def _reaches_another_filesystem(entry: Path, device: int) -> bool:
 
 
 def _open_up(directory: str) -> None:
-    os.chmod(directory, 0o700)
+    os.chmod(directory, stat.S_IMODE(os.lstat(directory).st_mode) | 0o700)
     with os.scandir(directory) as entries:
         for child in entries:
             if child.is_dir(follow_symlinks=False):
@@ -481,12 +481,13 @@ def _remove(root: Path, relative: str, *, dry_run: bool,
     if _reaches_another_filesystem(entry, info.st_dev):
         return "other-filesystem"
     size = job_cleanup.disk_bytes([entry])
+    if not dry_run and entry.is_dir():
+        _open_up(str(entry))
     if reason := next(filter(None, (hold() for hold in at_delete)), None):
         return reason
     if dry_run:
         return size
     if entry.is_dir():
-        _open_up(str(entry))
         shutil.rmtree(entry)
     else:
         entry.unlink()
