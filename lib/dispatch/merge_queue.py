@@ -208,7 +208,7 @@ class MergeQueueMixin:
             return True, self._base_workflow_anew(ticket, back_to)
         ci = fresh.ci.get(head)
         if ci is None or ci.status == "pending":
-            self._watch_update_ci_wait(fresh, comment, head, ci, failed["job_id"])
+            self._watch_update_ci_wait(fresh, comment, head, ci)
             return False, "ci-pending"
         if approved is None or not ci.clears:
             return None
@@ -224,19 +224,37 @@ class MergeQueueMixin:
         return True, f"approval-carried:{str(approved)[:12]}->{head[:12]}"
 
     def _watch_update_ci_wait(
-        self,
-        ticket: TrackedTicket,
-        comment: Comment,
-        head: str,
-        ci: CIResult | None,
-        job_id: str | None,
+        self, ticket: TrackedTicket, comment: Comment, head: str, ci: CIResult | None
     ) -> None:
-        waited = self.queue.now() - comment.created_at
-        if job_id is None or waited < UPDATE_CI_WAIT_SECONDS:
-            return
+        key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
-            job = connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if job is None or job["state"] not in ("done", "failed"):
+            latest = connection.execute(
+                """
+                SELECT state, handoff_comment_id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'update-from-main'
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                key,
+            ).fetchone()
+            if (
+                latest is None
+                or latest["state"] not in ("done", "failed")
+                or latest["handoff_comment_id"] != comment.id
+            ):
+                return
+            wait = connection.execute(
+                """
+                SELECT since FROM ci_waits
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND head = ?
+                  AND reason = 'ci-pending'
+                """,
+                (*key, comment.id, head),
+            ).fetchone()
+            if wait is None:
+                return
+            waited = self.queue.now() - float(wait["since"])
+            if waited < UPDATE_CI_WAIT_SECONDS:
                 return
             units = ", ".join(ci.pending) if ci is not None and ci.pending else "none reported"
             text = (
