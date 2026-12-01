@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import procs
+
 LIVE_STATE_ENV_PREFIXES = ("ORCH_", "FACTORY_", "LINEAR_WEBHOOK_", "XDG_")
 _live_state_env: dict[str, str] = {}
 _unguarded_env: dict[str, str] = {}
@@ -101,6 +103,8 @@ def reap_home(home: Path) -> None:
 
 
 def _homed(home: Path) -> list[int]:
+    if not Path("/proc/self").exists():
+        return [proc.pid for proc in procs.processes() if procs.names(proc.command, home)]
     needle = f"HOME={home}".encode()
     found = []
     for entry in Path("/proc").iterdir():
@@ -285,6 +289,30 @@ def _no_real_db_backup(tmp_path_factory: pytest.TempPathFactory):
         os.environ.pop("ORCH_DB_BACKUP", None)
     else:
         os.environ["ORCH_DB_BACKUP"] = previous
+
+
+@pytest.fixture(autouse=True)
+def _0_reap_spawned_groups(request: pytest.FixtureRequest):
+    """Sorts after `_0_no_leaked_processes`, so pytest tears it down first and
+    the leak check runs after the loops are reaped."""
+    from tests import child_reaper
+
+    root = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
+    yield
+    procs.reap({request.node.stash.get(child_reaper._tag, "")}, root)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _sweep_spawned_groups(tmp_path_factory: pytest.TempPathFactory):
+    from tests import child_reaper
+
+    yield
+    if leaked := procs.sweep(child_reaper.issued, tmp_path_factory.getbasetemp(), grace=5):
+        pytest.fail(
+            "orch-keeper or qa-worker `_supervise` loops outlived the session:\n"
+            + "\n".join(f"pid {proc.pid} group {proc.pgid}: {proc.command[:160]}" for proc in leaked),
+            pytrace=False,
+        )
 
 
 @pytest.fixture(autouse=True)
