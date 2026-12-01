@@ -187,6 +187,31 @@ def test_parse_questions_reads_a_question_inline_on_its_questions_heading(body: 
     assert server.parse_questions(HEADER + body) == expected
 
 
+@pytest.mark.parametrize(("body", "expected"), [
+    ("Which export format?\n- CSV\n- JSON\n\n"
+     "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
+     [asked("Which export format?", ["CSV", "JSON"]),
+      asked("Questions about the rollout: which environment goes first?", ["Staging", "Production"])]),
+    ("- [product] Which tier ships first?\n\n## Questions\n- Which cache size?\n",
+     [asked("Which tier ships first?", tag="product"), asked("Which cache size?")]),
+    ("The plan is open.\nThe cache stays.\n**Questions**\n- Which cache size?\n",
+     [asked("Which cache size?")]),
+    ("Which head?\n\n**Restatement**\nThe ticket asks: Which format?\n\n**Questions**\n- Which cache size?\n",
+     [asked("Which head?"), asked("Which cache size?")]),
+    ("## Context\nWhy is the cache 60 seconds?\n\n## Questions\n- Which cache size?\n",
+     [asked("Which cache size?")]),
+])
+def test_parse_questions_keeps_a_question_asked_before_the_first_questions_heading(
+        body: str, expected: list) -> None:
+    assert server.parse_questions(HEADER + body) == expected
+
+
+def test_parse_questions_leaves_a_question_in_the_written_restatement_out() -> None:
+    body = questions_comment("The ticket asks: Which export format should the report use?",
+                             [ClassifiedQuestion("Should the export include headers?", "product")])
+    assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
+
+
 @pytest.mark.parametrize("line", [
     "Questions", "questions:", "## Questions", "### Questions:", "**Questions**", "**Questions:**",
     "**Questions**:", "Questions: Which tier?", "**Questions:** Which tier?", "## Questions about X?",

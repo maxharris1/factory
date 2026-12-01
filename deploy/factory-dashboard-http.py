@@ -1849,6 +1849,7 @@ STOP_OPENING = re.compile(
 )
 SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
 OPTION_LINE = re.compile(r"- (.+?): (.*)")
+SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
 
 
@@ -1912,9 +1913,13 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
                 if line is not None and (heading := QUESTIONS_HEADING.fullmatch(line.strip()))]
     if not headings:
         return section_questions(lines)
+    preamble = lines[:headings[0][0]]
+    cut = next((i for i, line in enumerate(preamble)
+                if line is not None and SECTION_HEADING.fullmatch(line.strip())), len(preamble))
+    asked = [q for q in section_questions(preamble[:cut]) if q.tag or "?" in q.text]
     ends = [i for i, _ in headings[1:]] + [len(lines)]
-    return [question for (start, heading), end in zip(headings, ends)
-            for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
+    return asked + [question for (start, heading), end in zip(headings, ends)
+                    for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
 
 
 def inline_question(heading: re.Match) -> list[str]:
