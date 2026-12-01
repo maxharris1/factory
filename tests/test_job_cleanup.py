@@ -1214,7 +1214,7 @@ def test_a_lock_left_by_a_pass_that_stopped_after_retiring_goes_with_the_next_pa
     finished_with_leftovers(root, "j")
     real_commit = job_leftovers.commit_record
 
-    def commit_then_stop(*args) -> int:
+    def commit_then_stop(*args) -> None:
         real_commit(*args)
         raise SystemExit(1)
 

@@ -486,25 +486,38 @@ def test_a_partly_removed_archive_counts_the_bytes_it_freed(tmp_path: Path, caps
     assert "1 removed, 1 kept (error 1); failed: " in line and "Permission denied" in line
 
 
-def test_a_failed_record_after_the_checkout_is_gone_counts_its_bytes(tmp_path: Path, capsys,
-                                                                     monkeypatch) -> None:
+@pytest.mark.parametrize("crashed", [False, True], ids=["checkout", "gone"])
+def test_a_failed_record_after_the_checkout_is_gone_counts_its_bytes_once(
+    tmp_path: Path, capsys, monkeypatch, crashed: bool
+) -> None:
     root = work_root(tmp_path)
     folder = job_folder(root, "done1")
     database(tmp_path, [("done1", "t1", "done", OLD)])
     size = (job_cleanup.disk_bytes([folder])
             - job_cleanup.disk_bytes(job_leftovers.kept_entries(folder)))
+    if crashed:
+        folder.rename(folder.with_name(f"done1{job_leftovers.GONE}"))
 
-    def commit_record(root: Path, job_id: str) -> int:
+    def commit_record(root: Path, job_id: str) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(job_leftovers, "commit_record", commit_record)
-    code, out = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+    with monkeypatch.context() as failing:
+        failing.setattr(job_leftovers, "commit_record", commit_record)
+        code, first = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
 
-    assert code == 1, out
-    assert not any((root / "jobs").glob("done1*/repo"))
-    assert freed(out, "job-checkouts") == size > 64 * 1024
-    line = class_line(out, "job-checkouts")
+    assert code == 1, first
+    assert not any(path.is_dir() for path in (root / "jobs").glob("done1*"))
+    assert job_leftovers.pending(root) == {"done1"}
+    assert freed(first, "job-checkouts") == size > 64 * 1024
+    line = class_line(first, "job-checkouts")
     assert "1 removed, 1 kept (error 1); failed: " in line and "disk full" in line, line
+
+    code, second = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+
+    assert code == 0, second
+    assert job_leftovers.pending(root) == set()
+    assert (root / "jobs-kept" / "done1" / "kept.json").is_file()
+    assert freed(second, "job-checkouts") == 0, second
 
 
 def test_a_copy_whose_shm_will_not_unlink_still_counts_its_wal(tmp_path: Path, capsys,

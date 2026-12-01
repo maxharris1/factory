@@ -530,6 +530,17 @@ def _job_folders(jobs: Path, suffix: str = "") -> dict[str, Path]:
     return dict(sorted(found.items()))
 
 
+def _retire(root: Path, job_id: str, gone: Path, size: int, *, siblings: bool,
+            finished_at: float) -> tuple[int, str | None]:
+    try:
+        job_leftovers.retire(root, job_id, gone, siblings=siblings, finished_at=finished_at,
+                             removed_bytes=size)
+    except (OSError, worktrees.WorktreeError) as exc:
+        left = _deleted_bytes(gone) if os.path.lexists(gone) else 0
+        return max(size - left, 0), f"error: {exc}".splitlines()[0]
+    return size, None
+
+
 def _put_back(aside: Path, job_id: str) -> str | None:
     home = aside.with_name(job_id)
     if home.exists() or home.is_symlink():
@@ -551,19 +562,24 @@ def _finish_crashed(root: Path, plan: Plan, locks: bool) -> tuple[dict[str, int]
                     kept[job_id] = LOCK_HELD
                 elif gone.is_dir() and not gone.is_symlink():
                     size = _deleted_bytes(gone)
-                    if not plan.dry_run:
-                        siblings = (locks and job_id in plan.finished
-                                    and not _checked_out_again(jobs, job_id)
-                                    and not _claimed_since(jobs, job_id, plan.own_finish(job_id)))
-                        job_leftovers.retire(root, job_id, gone, siblings=siblings,
-                                             finished_at=plan.own_finish(job_id),
-                                             removed_bytes=size)
-                        if siblings:
-                            _unlink_held_lock(jobs, job_id, plan, locked)
-                    removed[job_id] = size
+                    if plan.dry_run:
+                        removed[job_id] = size
+                        continue
+                    siblings = (locks and job_id in plan.finished
+                                and not _checked_out_again(jobs, job_id)
+                                and not _claimed_since(jobs, job_id, plan.own_finish(job_id)))
+                    freed, error = _retire(root, job_id, gone, size, siblings=siblings,
+                                           finished_at=plan.own_finish(job_id))
+                    if error is None or freed:
+                        removed[job_id] = freed
+                    if error is not None:
+                        kept[job_id] = error
+                    elif siblings:
+                        _unlink_held_lock(jobs, job_id, plan, locked)
                 else:
-                    removed[job_id] = (0 if plan.dry_run
-                                       else job_leftovers.commit_record(root, job_id))
+                    if not plan.dry_run:
+                        job_leftovers.commit_record(root, job_id)
+                    removed[job_id] = 0
                     _unlink_held_lock(jobs, job_id, plan, locked)
         except (OSError, worktrees.WorktreeError) as exc:
             kept[job_id] = f"error: {exc}".splitlines()[0]
@@ -718,17 +734,13 @@ def _finish(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> 
                     continue
                 size = _deleted_bytes(aside)
                 aside.rename(gone)
-                try:
-                    job_leftovers.retire(root, job_id, gone, siblings=True,
-                                         finished_at=plan.own_finish(job_id),
-                                         removed_bytes=size)
-                except (OSError, worktrees.WorktreeError) as exc:
-                    left = _deleted_bytes(gone) if os.path.lexists(gone) else 0
-                    if size > left:
-                        removed[job_id] = size - left
-                    kept[job_id] = f"error: {exc}".splitlines()[0]
+                freed, error = _retire(root, job_id, gone, size, siblings=True,
+                                       finished_at=plan.own_finish(job_id))
+                if error is None or freed:
+                    removed[job_id] = freed
+                if error is not None:
+                    kept[job_id] = error
                     continue
-                removed[job_id] = size
                 _unlink_held_lock(jobs, job_id, plan, locked)
         except (OSError, worktrees.WorktreeError) as exc:
             kept[job_id] = f"error: {exc}".splitlines()[0]

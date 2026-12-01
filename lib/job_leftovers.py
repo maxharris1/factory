@@ -142,10 +142,9 @@ def retire(root: Path, job_id: str, gone: Path, *, siblings: bool, finished_at: 
     commit_record(root, job_id)
 
 
-def commit_record(root: Path, job_id: str) -> int:
+def commit_record(root: Path, job_id: str) -> None:
     dest = root / KEPT_ROOT / job_id
     os.replace(dest / PENDING, dest / KEPT_JSON)
-    return int(json.loads((dest / KEPT_JSON).read_text())["removed_bytes"])
 
 
 def pending(root: Path) -> set[str]:
