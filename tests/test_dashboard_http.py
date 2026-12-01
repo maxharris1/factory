@@ -1251,6 +1251,8 @@ from types import SimpleNamespace  # noqa: E402
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
 from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
+from lib.dispatch.types import Comment  # noqa: E402
+from lib.dispatch.verdict.repeat import STOP_OPTIONS, StopExchange, stop_question  # noqa: E402
 
 LINEAR_REPO = "maxharris1/aut0"
 
@@ -1609,6 +1611,41 @@ def test_a_long_question_handoff_keeps_its_last_question(ask_client: Client, fak
     assert (status, reply["truncated"]) == (200, True)
     assert reply["parsed"]["questions"] == [
         {"text": "Which colour?", "options": [], "default": None, "tag": "product"}]
+
+
+def stop_ask(rounds: int = 1, finding: str = "The cache key drops the repo.") -> str:
+    exchanges = [
+        StopExchange(number, Comment(
+            str(100 + number), "codex-bot",
+            f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer verdict=REVISE round={number} -->\n"
+            f"**Verdict:** REVISE\n\n- f-1 (blocking): {finding}\n",
+            float(number), ASK_URL), None, frozenset({"f-1"}))
+        for number in range(1, rounds + 1)
+    ]
+    return stop_question("repeat", frozenset({"f-1"}), rounds, exchanges)
+
+
+def test_a_stop_ask_comes_back_parsed(ask_client: Client, fake_github) -> None:
+    body = stop_ask()
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["text"]) == (200, body)
+    assert reply["parsed"] == {
+        "kind": "stop",
+        "opening": "The reviewer blocked f-1 again in round 1. Which option settles it?",
+        "quotes": [{"speaker": "Round 1 verdict", "link": ASK_URL,
+                    "text": "- f-1 (blocking): The cache key drops the repo."}],
+        "options": [{"name": option.name, "consequence": option.consequence}
+                    for option in STOP_OPTIONS["repeat"]],
+    }
+
+
+def test_a_long_stop_ask_keeps_its_options(ask_client: Client, fake_github) -> None:
+    body = stop_ask(rounds=12, finding="The key still drops the repo. " * 40)
+    fake_github.comments[(REPO, ASK_ID)] = github_comment(body)
+    status, reply = ask(ask_client)
+    assert (status, reply["truncated"], len(reply["parsed"]["quotes"])) == (200, True, 12)
+    assert reply["parsed"]["options"][-1] == {"name": "Split", "consequence": STOP_OPTIONS["repeat"][-1].consequence}
 
 
 @pytest.mark.parametrize("body", [

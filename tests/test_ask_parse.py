@@ -1,10 +1,14 @@
 import importlib.util
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
 from lib.dispatch.constants import _QUESTIONS_HEADING
+from lib.dispatch.helpers import _comment_link
 from lib.dispatch.questions import _offers
+from lib.dispatch.types import Comment
+from lib.dispatch.verdict.repeat import STOP_OPTIONS, Stop, StopExchange, _quote, stop_question
 from lib.handoff import parse_comment
 from lib.orchestrate import ClassifiedQuestion, questions_comment
 
@@ -193,3 +197,106 @@ def test_questions_heading_matches_the_dispatcher(line: str) -> None:
     dashboard = server.QUESTIONS_HEADING.fullmatch(line)
     assert (dashboard is None) == (dispatcher is None)
     assert dispatcher is None or dashboard.group("rest") == dispatcher.group("rest")
+
+
+VERDICT_URL = "https://github.com/maxharris1/factory/pull/43#issuecomment-{}"
+
+
+def verdict(comment_id: str, round_number: int, body: str) -> Comment:
+    return Comment(comment_id, "codex-bot",
+                   f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer verdict=REVISE round={round_number} -->\n"
+                   f"**Verdict:** REVISE\n\n{body}", float(comment_id), VERDICT_URL.format(comment_id))
+
+
+EXCHANGES = (
+    StopExchange(
+        1,
+        verdict("101", 1, "- f-1 (blocking): The cache key drops the repo.\n"
+                          "  Options:\n  - Split: not an option here\n\n"
+                          "- f-2 (blocking): Something else.\n\n"
+                          "A paragraph naming f-1 again: it still blocks.\n"),
+        Comment("102", "claude-bot", "<!-- orch:v1 kind=ready from=claude-bot role=builder head=" + "a" * 40 + " -->\n"
+                                     "f-1 is fixed by keying on the repo.\n", 102.0),
+        frozenset({"f-1"}),
+    ),
+    StopExchange(
+        2,
+        verdict("103", 2, "- f-1 (blocking): " + "The key still drops the repo. " * 40 + "\n"),
+        Comment("104", "claude-bot", "<!-- orch:v1 kind=ready from=claude-bot role=builder head=" + "d" * 40 + " -->\n",
+                104.0, VERDICT_URL.format("104")),
+        frozenset({"f-1"}),
+    ),
+    StopExchange(3, verdict("105", 3, "- f-1 (blocking): Same again.\n"), None, frozenset({"f-1"})),
+)
+
+
+def unquoted(quoted: str) -> str:
+    return "\n".join(line.removeprefix(">").removeprefix(" ") for line in quoted.splitlines())
+
+
+def written_quotes(exchanges) -> list:
+    quotes = []
+    for exchange in exchanges:
+        quotes.append(server.StopQuote(f"Round {exchange.round} verdict", _comment_link(exchange.verdict),
+                                       unquoted(_quote(exchange.verdict.body, exchange.ids))))
+        if exchange.response is not None:
+            quotes.append(server.StopQuote("Builder's response", _comment_link(exchange.response),
+                                           unquoted(_quote(exchange.response.body, exchange.ids))))
+    return quotes
+
+
+@pytest.mark.parametrize("stop", get_args(Stop))
+def test_stop_parse_agrees_with_stop_question(stop: Stop) -> None:
+    body = stop_question(stop, frozenset({"f-1"}), 3, EXCHANGES)
+    assert server.parse_stop(body) == server.StopAsk(
+        body.split("\n\n", 1)[0],
+        tuple(written_quotes(EXCHANGES)),
+        tuple(server.AskOption(option.name, option.consequence) for option in STOP_OPTIONS[stop]),
+    )
+
+
+def test_stop_parse_keeps_each_quoted_block_of_a_verdict() -> None:
+    body = stop_question("repeat", frozenset({"f-1"}), 1, EXCHANGES[:1])
+    first = server.parse_stop(body).quotes[0]
+    assert first.text.startswith("- f-1 (blocking): The cache key drops the repo.\n  Options:\n")
+    assert first.text.endswith("\n\nA paragraph naming f-1 again: it still blocks.")
+
+
+def test_stop_parse_keeps_a_quote_cut_at_the_limit() -> None:
+    body = stop_question("capped", frozenset({"f-1"}), 2, EXCHANGES[1:2])
+    assert server.parse_stop(body).quotes[0].text.endswith(" ...")
+
+
+def test_stop_parse_reads_a_response_with_nothing_to_quote() -> None:
+    body = stop_question("stalled", frozenset({"f-1"}), 2, EXCHANGES[1:2])
+    assert server.parse_stop(body).quotes[1] == server.StopQuote(
+        "Builder's response", VERDICT_URL.format("104"), "")
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda body: body.replace("\n", "\r\n"),
+    lambda body: "<!-- orch:v1 kind=questions from=grok-bot role=orchestrator -->\n" + body,
+    lambda body: body + "\n",
+])
+def test_stop_parse_reads_a_posted_stop_ask(wrap) -> None:
+    body = stop_question("unsat", frozenset({"f-1"}), 3, EXCHANGES)
+    assert server.parse_stop(wrap(body)) == server.parse_stop(body)
+    assert server.parse_ask(wrap(body))["kind"] == "stop"
+
+
+STOP_BODY = stop_question("repeat", frozenset({"f-1"}), 3, EXCHANGES)
+
+
+@pytest.mark.parametrize("body", [
+    "",
+    STOP_BODY.replace(" Which option settles it?", ""),
+    STOP_BODY.rsplit("\n\nOptions:", 1)[0],
+    STOP_BODY.replace("\n- Split:", "\nSplit:"),
+    STOP_BODY.replace("\n- Split: ", "\n- Split "),
+    STOP_BODY.replace("Round 1 verdict (", "Round 1 verdict ", 1),
+    STOP_BODY.replace("\n> ", "\n", 1),
+    "Before the stop ask.\n\n" + STOP_BODY,
+    "<!-- orch:v1 kind=verdict from=codex-bot role=reviewer -->\n**Verdict:** REVISE\n\n- f-1 (blocking): x",
+])
+def test_stop_parse_refuses_a_body_stop_question_did_not_write(body: str) -> None:
+    assert server.parse_stop(body) is None
