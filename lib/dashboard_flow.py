@@ -29,6 +29,7 @@ import math
 import re
 from collections import deque
 from collections.abc import Iterable, Sequence
+from functools import cached_property
 from pathlib import Path
 from typing import NamedTuple
 
@@ -161,14 +162,6 @@ def load_chart(path: Path | None = None) -> dict | None:
     return chart
 
 
-def _adjacency(chart: dict) -> dict[str, list[str]]:
-    adjacency: dict[str, list[str]] = {state["name"]: [] for state in chart["states"]}
-    for edge in chart["edges"]:
-        if edge["label"] not in NOT_FACTORY_STEPS:
-            adjacency[edge["from"]].append(edge["to"])
-    return adjacency
-
-
 def _bridge(
     adjacency: dict[str, list[str]], a: str, b: str, hops: int, avoid: frozenset[str]
 ) -> list[str] | None:
@@ -215,8 +208,8 @@ class Transition(NamedTuple):
 def chart_visits(
     chart: dict | None, observed: Iterable[tuple[str | None, JobStep | None]]
 ) -> list[Visit]:
-    known = None if chart is None else {state["name"] for state in chart["states"]}
-    adjacency = {} if chart is None else _adjacency(chart)
+    known = None if chart is None else chart_facts(chart).names
+    adjacency = {} if chart is None else chart_facts(chart).adjacency
     visits: list[Visit] = []
     for state, step in observed:
         if state is None or (known is not None and state not in known):
@@ -249,7 +242,7 @@ def successors(chart: dict | None, state: str | None) -> list[str]:
     """The chart's direct successors of `state`, in chart order."""
     if chart is None or state is None:
         return []
-    return list(dict.fromkeys(edge["to"] for edge in chart["edges"] if edge["from"] == state))
+    return list(chart_facts(chart).successors(state))
 
 
 def _reach(adjacency: dict[str, list[str]], state: str) -> set[str]:
@@ -271,11 +264,7 @@ def is_terminal(chart: dict | None, state: str | None) -> bool:
     only lead on to done."""
     if chart is None or state is None:
         return False
-    adjacency = _adjacency(chart)
-    if state not in adjacency:
-        return False
-    ahead = {state} | _reach(adjacency, state)
-    return not any(name in _reach(adjacency, name) for name in ahead)
+    return chart_facts(chart).terminal(state)
 
 
 PIPELINE = ("Ask", "Plan", "Build", "Review", "Ship")
@@ -290,52 +279,116 @@ def ticket_phases(chart: dict | None) -> dict[str, str]:
     the start state, then any state the start cannot reach."""
     if chart is None:
         return {}
-    legend = {item["group"]: item["name"] for item in chart["legend"]}
-    groups = {state["name"]: state["group"] for state in chart["states"]}
-    adjacency = _adjacency(chart)
-    order = [chart["start"]]
-    queue = deque(order)
-    while queue:
-        for nxt in adjacency[queue.popleft()]:
-            if nxt not in order:
-                order.append(nxt)
-                queue.append(nxt)
-    order += [name for name in groups if name not in order]
-    phases = {}
-    for name in order:
-        phase = PHASE_OVERRIDES.get(name) or legend.get(groups[name])
-        phases[name] = phase if phase in PHASES else "Stop"
-    return phases
+    return dict(chart_facts(chart).phases)
 
 
 def hops_to_shipped(chart: dict | None, state: str | None) -> int | None:
     if chart is None or state is None:
         return None
-    adjacency = _adjacency(chart)
-    if state not in adjacency:
+    return chart_facts(chart).hops(state)
+
+
+class ChartFacts:
+    def __init__(self, chart: dict) -> None:
+        self.chart = chart
+        self._terminal: dict[str, bool] = {}
+        self._hops: dict[str, int | None] = {}
+        self._successors: dict[str, list[str]] = {}
+
+    @cached_property
+    def adjacency(self) -> dict[str, list[str]]:
+        adjacency: dict[str, list[str]] = {state["name"]: [] for state in self.chart["states"]}
+        for edge in self.chart["edges"]:
+            if edge["label"] not in NOT_FACTORY_STEPS:
+                adjacency[edge["from"]].append(edge["to"])
+        return adjacency
+
+    @cached_property
+    def names(self) -> frozenset[str]:
+        return frozenset(state["name"] for state in self.chart["states"])
+
+    @cached_property
+    def labels(self) -> dict[tuple[str, str], str]:
+        return {(edge["from"], edge["to"]): edge["label"] for edge in self.chart["edges"]}
+
+    @cached_property
+    def phases(self) -> dict[str, str]:
+        chart = self.chart
+        legend = {item["group"]: item["name"] for item in chart["legend"]}
+        groups = {state["name"]: state["group"] for state in chart["states"]}
+        adjacency = self.adjacency
+        order = [chart["start"]]
+        queue = deque(order)
+        while queue:
+            for nxt in adjacency[queue.popleft()]:
+                if nxt not in order:
+                    order.append(nxt)
+                    queue.append(nxt)
+        order += [name for name in groups if name not in order]
+        phases = {}
+        for name in order:
+            phase = PHASE_OVERRIDES.get(name) or legend.get(groups[name])
+            phases[name] = phase if phase in PHASES else "Stop"
+        return phases
+
+    def successors(self, state: str) -> list[str]:
+        if state not in self._successors:
+            self._successors[state] = list(
+                dict.fromkeys(edge["to"] for edge in self.chart["edges"] if edge["from"] == state)
+            )
+        return self._successors[state]
+
+    def terminal(self, state: str) -> bool:
+        if state not in self._terminal:
+            adjacency = self.adjacency
+            self._terminal[state] = state in adjacency and not any(
+                name in _reach(adjacency, name) for name in {state} | _reach(adjacency, state)
+            )
+        return self._terminal[state]
+
+    def hops(self, state: str) -> int | None:
+        if state not in self._hops:
+            self._hops[state] = self._hops_from(state)
+        return self._hops[state]
+
+    def _hops_from(self, state: str) -> int | None:
+        adjacency = self.adjacency
+        if state not in adjacency:
+            return None
+        earners = frozenset(EARNED_IN.values())
+        start = (state, earners & {state})
+        hops = {start: 0}
+        queue = deque([start])
+        while queue:
+            node = queue.popleft()
+            name, passed = node
+            if name in SHIPPED:
+                return hops[node]
+            at_origin = hops[node] == 0
+            for nxt in adjacency[name]:
+                # Max's move in Linear is not a step the factory takes (#749).
+                if nxt == HANDED_OFF_EXTERNALLY:
+                    continue
+                need = EARNED_IN.get((name, nxt))
+                if need is not None and not at_origin and need not in passed:
+                    continue
+                ahead = (nxt, passed | (earners & {nxt}))
+                if ahead not in hops:
+                    hops[ahead] = hops[node] + 1
+                    queue.append(ahead)
         return None
-    earners = frozenset(EARNED_IN.values())
-    start = (state, earners & {state})
-    hops = {start: 0}
-    queue = deque([start])
-    while queue:
-        node = queue.popleft()
-        name, passed = node
-        if name in SHIPPED:
-            return hops[node]
-        at_origin = hops[node] == 0
-        for nxt in adjacency[name]:
-            # Max's move in Linear is not a step the factory takes (#749).
-            if nxt == HANDED_OFF_EXTERNALLY:
-                continue
-            need = EARNED_IN.get((name, nxt))
-            if need is not None and not at_origin and need not in passed:
-                continue
-            ahead = (nxt, passed | (earners & {nxt}))
-            if ahead not in hops:
-                hops[ahead] = hops[node] + 1
-                queue.append(ahead)
-    return None
+
+
+_held: list = [None, None]
+
+
+def chart_facts(chart: dict) -> ChartFacts:
+    """The ChartFacts for `chart`, kept for the last chart asked about. A
+    snapshot asks about one chart thousands of times, and charts are never
+    changed after load_chart."""
+    if _held[0] is not chart:
+        _held[:] = [chart, ChartFacts(chart)]
+    return _held[1]
 
 
 def ticket_phase(phases: dict[str, str], state: str, stuck: bool) -> str:
@@ -433,7 +486,7 @@ def _every_path_visits(chart: dict | None, origin: str | None, target: str, via:
         return True
     if chart is None or origin is None or origin == target:
         return False
-    adjacency = _adjacency(chart)
+    adjacency = chart_facts(chart).adjacency
     avoiding = {
         name: [nxt for nxt in nexts if via not in (nxt, EARNED_IN.get((name, nxt)))]
         for name, nexts in adjacency.items()
@@ -471,7 +524,7 @@ def _recorded_walk(
     transitions: Sequence[Transition],
     tracked_at: float | None,
 ) -> tuple[list[Visit], list[float | None]]:
-    known = None if chart is None else {state["name"] for state in chart["states"]}
+    known = None if chart is None else chart_facts(chart).names
     start = None if chart is None else chart["start"]
     first = transitions[0]
     ends = [row.at for row in transitions[1:]] + [math.inf]
@@ -533,9 +586,7 @@ def job_flow(
     when the next one starts, else when its last job finished; the current
     visit counts up to `now`. Unknown times are None."""
     steps = [(JOB_STATES[step.action], step) for step in history if step.action in JOB_STATES]
-    if chart is not None and current is not None and current not in {
-        state["name"] for state in chart["states"]
-    }:
+    if chart is not None and current is not None and current not in chart_facts(chart).names:
         current = None
     if transitions:
         walk, starts = _recorded_walk(chart, steps, current, transitions, tracked_at)
@@ -555,10 +606,8 @@ def job_flow(
             index -= 1
         age = int(max(0.0, now - float(steps[index][1].created_at)))
     at = max((i for i, state in enumerate(path) if state == current), default=-1)
-    phases = ticket_phases(chart)
-    labels = {} if chart is None else {
-        (edge["from"], edge["to"]): edge["label"] for edge in chart["edges"]
-    }
+    phases = {} if chart is None else chart_facts(chart).phases
+    labels = {} if chart is None else chart_facts(chart).labels
     jobs = [list(visit.steps) for visit in walk]
     placed = {id(step) for visit in walk for step in visit.steps}
     for step in history:
@@ -650,7 +699,7 @@ def _channel_y(row: int, off: int, rail: int) -> int:
 
 def _flowmap_places(chart: dict) -> tuple[dict[str, tuple[int, int]], int]:
     phases = ticket_phases(chart)
-    adjacency = _adjacency(chart)
+    adjacency = chart_facts(chart).adjacency
     places = {name: FLOWMAP_PLACES[name] for name in phases if name in FLOWMAP_PLACES}
     taken = set(places.values())
     stops = []
@@ -712,7 +761,7 @@ def flowmap_layout(chart: dict) -> dict:
     so an off-chart hop has one too. `edges` lists the chart's transitions."""
     places, rail = _flowmap_places(chart)
     phases = ticket_phases(chart)
-    adjacency = _adjacency(chart)
+    adjacency = chart_facts(chart).adjacency
     nodes = []
     for state in chart["states"]:
         name = state["name"]

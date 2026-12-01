@@ -192,6 +192,7 @@ job whose ticket is not tracked has no record.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -399,9 +400,11 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # JSON string escapes that can hide a URL or a quoted key: \/ \" \' and
 # \u00XX (ASCII only, so no lone surrogate can reach the UTF-8 writer).
 _JSON_ESCAPE = re.compile(r"\\(?:u00([0-7][0-9A-Fa-f])|([/\"']))")
+_DECODE_TRIGGERS = ("%", "\\")
 DECODE_ROUNDS = 8
 REDACT_PASSES = 4
 ENCODED_MARK = "[redacted-encoded]"
+REDACT_CACHE_SIZE = 1 << 16
 # PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
 _KEY_MARKER = r"-----\s*{0} [A-Z0-9 ]{{1,60}}-----"
 _KEY_BEGIN = re.compile(_KEY_MARKER.format("BEGIN"))
@@ -626,6 +629,12 @@ def _drop(text: str, origin: list[int], hidden: set[int]) -> str:
 
 
 def _redact_pass(text: str) -> str:
+    if not any(char in text for char in _DECODE_TRIGGERS):
+        return _apply_rules(text)[0]
+    return _decoded_pass(text)
+
+
+def _decoded_pass(text: str) -> str:
     decoded, spans, settled = _decode_map(text)
     if not settled:
         # Still changing after DECODE_ROUNDS rounds: too deep to inspect.
@@ -635,6 +644,7 @@ def _redact_pass(text: str) -> str:
     return _drop(redacted, origin, hidden) if hidden else redacted
 
 
+@functools.lru_cache(maxsize=REDACT_CACHE_SIZE)
 def redact(text: str) -> str:
     """Remove anything shaped like a credential, key, URL or email address.
 
@@ -765,13 +775,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
+_SCRUB_KEEPS = frozenset({int, bool, type(None)})
+
+
 def _scrub(value: object) -> object:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {key: _scrub(item) for key, item in value.items()}
+        return {
+            key: item if type(item) in _SCRUB_KEEPS else _scrub(item)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_scrub(item) for item in value]
+        return [item if type(item) in _SCRUB_KEEPS else _scrub(item) for item in value]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
