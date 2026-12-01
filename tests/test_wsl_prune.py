@@ -1144,6 +1144,30 @@ def test_a_worker_that_starts_while_runner_work_is_aged_keeps_its_home(
     assert kept_lines(out, "runner-work")[str(busy / "_work" / "repo")] == "worker-running"
 
 
+@pytest.mark.parametrize("step", ["disk_bytes", "jobs_held_open"])
+def test_a_worker_that_starts_while_a_workspace_is_readied_for_deletion_keeps_its_home(
+        tmp_path: Path, capsys, monkeypatch, step: str) -> None:
+    database(tmp_path, [])
+    busy, idle, listed = runners(tmp_path, monkeypatch)
+    real = getattr(job_cleanup, step)
+
+    def starting(arg):
+        if str(busy / "_work") in str(arg) and not (job_cleanup.PROC / "7").exists():
+            runner_worker(job_cleanup.PROC, "7", comm="Runner.Worker",
+                          argv=[str(busy / "bin" / "Runner.Worker")],
+                          exe=busy / "bin" / "Runner.Worker", cwd=busy)
+        return real(arg)
+
+    monkeypatch.setattr(job_cleanup, step, starting)
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert (job_cleanup.PROC / "7").exists()
+    assert (busy / "_work" / "repo").is_dir()
+    assert not (idle / "_work" / "repo").exists() and not (listed / "_work" / "repo").exists()
+    assert kept_lines(out, "runner-work")[str(busy / "_work" / "repo")] == "worker-running"
+
+
 def test_runner_work_reports_a_sibling_gha_runner_home_not_owner(tmp_path: Path, capsys,
                                                                  monkeypatch) -> None:
     database(tmp_path, [])

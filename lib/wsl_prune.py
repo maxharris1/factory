@@ -42,8 +42,9 @@ The host classes delete through `_remove`, which refuses a symlinked root, a
 root another user owns, an entry that escapes the root, is a symlink or
 reaches another filesystem, and an entry a process of this user holds open
 (`job_cleanup.jobs_held_open` on the entry's parent); a failed hold scan
-keeps everything. The open-file scan and the runner-worker scan are redone
-for each entry just before it is deleted.
+keeps everything. The open-file scan and then the runner-worker scan are
+redone for each entry just before it is deleted, so a worker that starts
+during the open-file scan still keeps its runner.
 
 The run holds `wsl-prune.lock` beside orch.db; when another prune holds it,
 the run ends at once with exit 75. It prints `/` used before and after and
@@ -232,8 +233,8 @@ def _settle(ctx: Context, candidates: list[Candidate]) -> ClassResult:
             try:
                 outcome = outcome or _remove(candidate.root, candidate.relative,
                                              dry_run=ctx.dry_run,
-                                             at_delete=(*candidate.at_delete,
-                                                    functools.partial(_held_open, entry)))
+                                             at_delete=(functools.partial(_held_open, entry),
+                                                        *candidate.at_delete))
             except OSError as exc:
                 outcome = f"error: {exc}"
         if isinstance(outcome, int):
