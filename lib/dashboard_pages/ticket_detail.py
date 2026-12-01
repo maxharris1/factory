@@ -982,11 +982,11 @@ def _ticket_article(found: dict, snapshot: dict) -> str:
     )
 
 
-def _no_ticket(address: str | None, loaded: bool) -> str:
+def _no_ticket(address: str | None, loaded: bool, href: str = "job.html", name: str = "Tickets board") -> str:
     title, lead = PANELS["none" if address is None else "missing" if loaded else "loading"]
     return (
         f'<section class="panel"><h1><span>{title}</span></h1>'
-        f'<p class="empty">{lead.format(_e(address))}Pick a ticket on the <a href="job.html">Tickets board</a>.</p></section>'
+        f'<p class="empty">{lead.format(_e(address))}Pick a ticket on the <a href="{href}">{name}</a>.</p></section>'
     )
 
 
