@@ -1,9 +1,4 @@
-"""The Machine page (#2458): its frame and the Needs fixing panel.
-
-`needs_model` turns the snapshot's health into faults, one per kind in
-`FAULTS` order; `renderMachine` in `js/machine.js` is the twin and draws the
-same panel from `status.json` on every poll.
-"""
+"""The Machine page (#2458): its frame and the Needs fixing panel."""
 
 from __future__ import annotations
 
