@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import render_pages
+from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_layout import _snapshot
@@ -86,10 +86,12 @@ class _Site:
 
 @contextlib.contextmanager
 def _chrome(tmp_path: Path, *, width: int = 1440, height: int = 900, reduced: bool = False, clock: bool = False,
-            pack: bool = False):
+            pack: bool = False, overlay: dict | None = None):
     snapshot = _snapshot(tmp_path)
     if pack:
         snapshot |= json.loads(PACK.read_text())
+    if overlay:
+        snapshot |= overlay
     site = _Site(tmp_path / "site", _with_inbox(snapshot))
     chrome = _Chrome(tmp_path / "profile")
     try:
@@ -287,6 +289,43 @@ def test_backlog_filter_and_show_all_work_in_chrome(tmp_path: Path, width: int) 
         chrome.run("document.querySelector('#bl-gates-body [data-action=\"show-all\"]').click(); true")
         expanded = chrome.run(state_js)
         assert expanded["gates"] == 14 and expanded["showAll"] is False
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+
+
+def test_backlog_wraps_long_unbroken_repo_names_at_390(tmp_path: Path) -> None:
+    repo = "north/interdepartmentalnotificationdeliveryconfiguration"
+    file_reason = "waiting on file lib/interdepartmentalnotificationdeliveryconfiguration/handler.py held by #840"
+    overlay = {
+        "feeder": {
+            "eligible": 3,
+            "fed": 1,
+            "waiting_capacity": 1,
+            "waiting_blocked": 1,
+            "items": [
+                {
+                    "repo": repo, "issue": "841", "title": "Start now item", "state": "waiting-capacity",
+                    "pr": None, "reason": "waiting on a free lane", "fed_age_seconds": None,
+                    "tier": 1, "own_tier": 1,
+                },
+                {
+                    "repo": repo, "issue": "842", "title": "Blocked on file", "state": "waiting-blocked",
+                    "pr": None, "reason": file_reason, "blocked_by": _blocked_by(file_reason, repo),
+                    "fed_age_seconds": None, "tier": None, "own_tier": None,
+                },
+                {
+                    "repo": repo, "issue": "843", "title": "Fed today item", "state": "fed",
+                    "pr": "943", "reason": None, "fed_age_seconds": 300,
+                    "tier": None, "own_tier": None,
+                },
+            ],
+        },
+    }
+    with _chrome(tmp_path, width=390, overlay=overlay) as (chrome, site):
+        _open(chrome, site, "backlog.html")
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+        chrome.run(f"document.querySelector('#bl-filters [data-project=\"{repo}\"]').click(); true")
+        lbl = chrome.run("document.querySelector('#bl-counters [data-counter=\"ready\"] .bl-lbl').textContent")
+        assert lbl == "labelled ready in interdepartmentalnotificationdeliveryconfiguration"
         assert chrome.run(SCROLL) == {"page": 0, "wider": []}
 
 

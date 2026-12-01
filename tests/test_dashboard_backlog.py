@@ -6,6 +6,7 @@ import copy
 import html
 import json
 import re
+import sqlite3
 import time
 import urllib.parse
 from datetime import datetime
@@ -13,11 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import _blocked_by, render_pages, render_static_assets, write_snapshot_pages
+from lib import feeder
+from lib.dashboard import _blocked_by, collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import PAGES, render_page
 from lib.dashboard_pages import backlog
 from lib.dashboard_pages.ticket_detail import resolve_ticket, ticket_view
+from lib.device_pool import free_slots
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
+from lib.machines_yml import Device, MachinesConfig
+from tests.test_dashboard import add_job, add_ticket, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _snapshot, run_harness
 from tests.test_dashboard_pixelstrip import _node, needs_node
@@ -630,6 +635,94 @@ def test_counters_and_summary_line_cover_every_combination(pack: dict) -> None:
     )
 
 
+def test_summary_reports_only_tickets_released_by_clearing_inbox_gates() -> None:
+    blocked_by_you_and_nobody = {
+        "projects": [{"repo": "org/clock"}],
+        "tickets": [
+            {"repo": "org/clock", "ticket_id": "410", "source": "#410", "pr": "410", "state": "waiting-max"},
+        ],
+        "feeder": {"items": [
+            {
+                "repo": "org/clock",
+                "issue": "799",
+                "title": "Blocked on two",
+                "state": "waiting-blocked",
+                "pr": None,
+                "reason": "waiting on #410, #411",
+                "blocked_by": [
+                    {"kind": "ticket", "ref": "org/clock#410"},
+                    {"kind": "ticket", "ref": "org/clock#411"},
+                ],
+                "fed_age_seconds": None,
+                "tier": None,
+                "own_tier": None,
+            },
+        ]},
+    }
+    line = backlog.backlog_model(blocked_by_you_and_nobody).line
+    assert "releases" not in line and "releases 1 ticket" not in line
+
+    mixed = {
+        "projects": [{"repo": C}],
+        "tickets": [
+            {"repo": C, "ticket_id": "50", "source": "#50", "pr": "50", "state": "waiting-max"},
+            {"repo": C, "ticket_id": "51", "source": "#51", "pr": "51", "state": "awaiting-ok"},
+        ],
+        "running": [
+            {"repo": C, "ticket_id": "52", "source": "#52", "pr": "52", "recipient": "codex", "device": "box"},
+        ],
+        "feeder": {"items": [
+            _item("101", "waiting on #50, #52"),
+            _item("102", "waiting on #50"),
+            _item("103", "waiting on #51, #70"),
+        ]},
+    }
+    assert backlog.backlog_model(mixed).line.endswith(
+        "Clearing the decision in your inbox releases 1 ticket."
+    )
+
+    two_you_one_ticket = {
+        "projects": [{"repo": C}],
+        "tickets": [
+            {"repo": C, "ticket_id": "50", "source": "#50", "pr": "50", "state": "waiting-max"},
+            {"repo": C, "ticket_id": "51", "source": "#51", "pr": "51", "state": "awaiting-ok"},
+        ],
+        "feeder": {"items": [
+            _item("102", "waiting on #50, #51"),
+        ]},
+    }
+    assert backlog.backlog_model(two_you_one_ticket).line.endswith(
+        "Clearing the 2 decisions in your inbox releases 1 ticket."
+    )
+
+
+def test_idle_slots_exclude_draining_devices() -> None:
+    draining_only = {
+        "slots": _slots({"name": "box", "slot_max": 4, "held": 0, "drain": True, "harnesses": ["codex"]}),
+        "running": [],
+        "feeder": {"items": [_item("120", "waiting on a free lane", state="waiting-capacity")]},
+    }
+    pool_free = free_slots(
+        MachinesConfig(devices=(Device("box", 4, {"codex": "codex-bot"}, drain=True),)),
+        "codex",
+        {},
+    )
+    model = backlog.backlog_model(draining_only)
+    assert pool_free == 0
+    assert model.counters.idle == pool_free == 0
+    assert model.line == "1 ticket can start as soon as a slot opens."
+
+    mixed = {
+        "slots": _slots(
+            {"name": "box", "slot_max": 4, "held": 0, "drain": True, "harnesses": ["codex"]},
+            {"name": "mac", "slot_max": 3, "held": 1, "drain": False, "harnesses": ["codex"]},
+        ),
+        "running": [],
+        "feeder": {"items": [_item("120", "waiting on a free lane", state="waiting-capacity")]},
+    }
+    assert backlog.backlog_model(mixed).counters.idle == 2
+
+
 def test_project_filter_narrows_counters_gates_then_start_now_and_fed_today(pack: dict) -> None:
     snap = copy.deepcopy(pack)
     snap["slots"] = _slots({"name": "box", "slot_max": 5, "held": 0})
@@ -767,7 +860,8 @@ def test_fed_today_panel_uses_local_midnight_orders_newest_caps_at_four_and_link
         assert 'id="bl-fed-count">6 · most recent first</span>' in page
         body = _inner(page, "bl-fed-body")
         assert '<p class="bl-more">2 more today</p>' in body
-        assert 'href="ticket.html#t=maxharris1%2Fcleffy%23203"' in body
+        assert '<div class="bl-row"><b class="m">cleffy#202</b>' in body
+        assert 'href="ticket.html#t=maxharris1%2Fcleffy%23203"' not in body
         assert 'href="ticket.html#t=aut0-code%2Faut0%23AUT-10"' in body
         assert 'href="ticket.html#t=maxharris1%2Fcleffy%23201"' in body
         assert '<div class="bl-row"><b class="m">AUT-11</b>' in body
@@ -779,6 +873,46 @@ def test_fed_today_panel_uses_local_midnight_orders_newest_caps_at_four_and_link
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_fed_today_links_only_resolvable_tickets(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    log_path = tmp_path / "poller.log"
+    now = datetime(2026, 6, 15, 12, 0, 0).timestamp()
+    make_db(db_path)
+    with sqlite3.connect(db_path) as connection:
+        feeder.ensure_tables(connection)
+        connection.execute("INSERT INTO feeder_poll (id, at) VALUES (1, ?)", (now - 30,))
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, pr_number, ticket_id, first_seen_at, seen_at, fed_at) "
+            "VALUES ('org/tracker', '888', 'github', 'Fed ticket', 'codex', 'fed', 'low', ?, '988', '988', ?, ?, ?)",
+            (now - 3600, now - 1800, now - 30, now - 900),
+        )
+
+    untracked_snap = collect_snapshot(db_path, log_path, now=now)
+    untracked_body = _inner(backlog.backlog_main(untracked_snap), "bl-fed-body")
+    assert "<a " not in untracked_body and "href=" not in untracked_body
+    assert '<div class="bl-row"><b class="m">tracker#888</b>' in untracked_body
+
+    with sqlite3.connect(db_path) as connection:
+        add_job(connection, "q-888", repo="org/tracker", ticket_id="988", state="queued", created_at=now - 600)
+    queued_snap = collect_snapshot(db_path, log_path, now=now)
+    queued_body = _inner(backlog.backlog_main(queued_snap), "bl-fed-body")
+    (queued_href,) = re.findall(r'href="([^"]+)"', queued_body)
+    queued_addr = urllib.parse.unquote(queued_href.removeprefix("ticket.html#t="))
+    queued_view = ticket_view(queued_snap, queued_addr)
+    assert "Ticket not found" not in queued_view and "No ticket chosen" not in queued_view
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("DELETE FROM jobs WHERE id = 'q-888'")
+        add_ticket(connection, "org/tracker", "988", state="building")
+    tracked_snap = collect_snapshot(db_path, log_path, now=now)
+    tracked_body = _inner(backlog.backlog_main(tracked_snap), "bl-fed-body")
+    (tracked_href,) = re.findall(r'href="([^"]+)"', tracked_body)
+    tracked_addr = urllib.parse.unquote(tracked_href.removeprefix("ticket.html#t="))
+    tracked_view = ticket_view(tracked_snap, tracked_addr)
+    assert "Ticket not found" not in tracked_view and "No ticket chosen" not in tracked_view
 
 
 def _variant(pack: dict, case: str) -> dict:
@@ -841,6 +975,44 @@ def _variant(pack: dict, case: str) -> dict:
             _item("1", "waiting on #9", repo="org-a/app"),
             _item("2", "waiting on #8", repo="org-b/app"),
         ]
+    elif case == "mixed-you-nobody":
+        snapshot["projects"] = [{"repo": C}]
+        snapshot["tickets"] = [
+            dict(pack["tickets"][0], repo=C, ticket_id="50", source="#50", pr="50", state="waiting-max"),
+            dict(pack["tickets"][0], repo=C, ticket_id="51", source="#51", pr="51", state="awaiting-ok"),
+        ]
+        snapshot["running"] = [
+            dict(pack["running"][0], repo=C, ticket_id="52", source="#52", pr="52", recipient="codex"),
+        ]
+        snapshot["feeder"]["items"] = [
+            _item("101", "waiting on #50, #52"),
+            _item("102", "waiting on #50"),
+            _item("103", "waiting on #51, #70"),
+        ]
+    elif case == "you-blocked-by-other":
+        snapshot["projects"] = [{"repo": "org/clock"}]
+        snapshot["tickets"] = [
+            dict(pack["tickets"][0], repo="org/clock", ticket_id="410", source="#410", pr="410", state="waiting-max"),
+        ]
+        snapshot["running"] = []
+        snapshot["feeder"]["items"] = [_item("799", "waiting on #410, #411", repo="org/clock")]
+    elif case == "draining-device":
+        snapshot["slots"] = _slots(
+            {"name": "box", "slot_max": 4, "held": 0, "drain": True},
+            {"name": "mac", "slot_max": 3, "held": 1, "drain": False},
+        )
+        snapshot["running"] = []
+        snapshot["feeder"]["items"] = [_item("120", "waiting on a free lane", state="waiting-capacity")]
+    elif case == "fed-queued":
+        snapshot["tickets"] = []
+        snapshot["running"] = []
+        snapshot["queued"] = [
+            {"repo": C, "ticket_id": "988", "source": "#888", "pr": "988", "recipient": "codex", "action": "build"},
+        ]
+        snapshot["feeder"]["items"] = [
+            _item("888", None, state="fed", pr="988", fed_age_seconds=300),
+            _item("889", None, state="fed", pr="989", fed_age_seconds=600),
+        ]
     return snapshot
 
 
@@ -848,7 +1020,8 @@ PARITY = (
     "pack", "holder-and-bot", "no-feeder", "no-blocked-by", "named-twice", "unreadable-20", "unreadable-30",
     "closed-20", "closed-30", "then-skips-starts", "drop-", "drop-you", "drop-you-driver", "drop-you-driver-bot",
     "drop-you-driver-bot-factory", "awaiting-ok", "tracked-by-source", "fed-more", "no-can-start", "midnight-cutoff",
-    "two-you-gates", "colliding-short-names",
+    "two-you-gates", "colliding-short-names", "mixed-you-nobody", "you-blocked-by-other", "draining-device",
+    "fed-queued",
 )
 
 

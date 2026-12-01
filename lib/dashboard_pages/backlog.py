@@ -126,7 +126,11 @@ def _context(snapshot: dict, items: list[dict]) -> _Context:
             str(row.get("repo") or "").casefold()
             for row in [*(snapshot.get("projects") or []), *items, *tickets]
         ),
-        tracked={key: row for row in [*tickets, *(snapshot.get("running") or [])] for key in _row_keys(row)},
+        tracked={
+            key: row
+            for row in [*tickets, *(snapshot.get("queued") or []), *(snapshot.get("running") or [])]
+            for key in _row_keys(row)
+        },
     )
 
 
@@ -244,13 +248,15 @@ def _projects(items: list[dict]) -> list[ProjectOption]:
 
 
 def _idle_slots(snapshot: dict) -> int:
-    if not snapshot.get("slots"):
+    slots = snapshot.get("slots")
+    if not slots:
         return 0
+    draining = {row["name"] for row in slots.get("devices") or [] if row.get("drain")}
     devices, _ = lane_devices({"running": [], **snapshot})
     return sum(
         max(0, dev["slot_max"] - dev["used"])
         for dev in devices
-        if dev["enabled"] and not dev["placeholder"] and dev["slot_max"]
+        if dev["enabled"] and not dev["placeholder"] and dev["slot_max"] and dev["name"] not in draining
     )
 
 
@@ -290,9 +296,25 @@ def _summary_line(has_feeder: bool, counters: Counters, all_gates: list[Gate]) -
     you_gates = [gate for gate in all_gates if gate.who.kind == "you"]
     if not you_gates:
         return first
-    you_tickets = len({(item["repo"].casefold(), item["issue"]) for gate in you_gates for item in gate.starts})
-    decisions = "the decision" if len(you_gates) == 1 else f"the {_num(len(you_gates))} decisions"
-    return f"{first} Clearing {decisions} in your inbox releases {_plural(you_tickets, 'ticket')}."
+    other_tickets = {
+        (item["repo"].casefold(), item["issue"])
+        for gate in all_gates
+        if gate.who.kind != "you"
+        for item in gate.starts
+    }
+    released = {
+        (item["repo"].casefold(), item["issue"])
+        for gate in you_gates
+        for item in gate.starts
+    } - other_tickets
+    if not released:
+        return first
+    releasing_gates = [
+        gate for gate in you_gates
+        if any((item["repo"].casefold(), item["issue"]) in released for item in gate.starts)
+    ]
+    decisions = "the decision" if len(releasing_gates) == 1 else f"the {_num(len(releasing_gates))} decisions"
+    return f"{first} Clearing {decisions} in your inbox releases {_plural(len(released), 'ticket')}."
 
 
 def backlog_model(snapshot: dict, *, project: str = "", show_all: bool = False) -> Backlog:
@@ -540,9 +562,7 @@ def _fed_href(item: dict, tracked: dict[str, dict]) -> str | None:
     for key in (ticket_key(item["repo"], tid) for tid in (item["issue"], item.get("pr")) if tid):
         if key in tracked:
             return ticket_page_href(tracked[key])
-    if _LINEAR.fullmatch(item["issue"]):
-        return None
-    return ticket_page_href({"repo": item["repo"], "ticket_id": item.get("pr") or item["issue"]})
+    return None
 
 
 def _fed_today(items: list[dict], more: int, tracked: dict[str, dict]) -> str:
