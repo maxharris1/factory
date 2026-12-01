@@ -22,8 +22,10 @@ OK_UNREAD: Final = "unread"
 OK_COVERED_STATES = ("awaiting-ok", "merge-queue", "updating", "handed-off")
 OK_WITHOUT_APPROVE: Final = "ok-without-approve"
 LOCAL_GATE_WAITING: Final = "local-gate-waiting"
+CI_BEHIND_BASE_WORKFLOW: Final = "ci-behind-base-workflow"
 CI_WAIT_REASONS = (
-    "ci-pending", "approved-ci-pending", CI_RERUN, CI_INFRA_WAIT, CI_BASE_RED, LOCAL_GATE_WAITING
+    "ci-pending", "approved-ci-pending", CI_RERUN, CI_INFRA_WAIT, CI_BASE_RED, LOCAL_GATE_WAITING,
+    CI_BEHIND_BASE_WORKFLOW,
 )
 CI_RERUN_SETTLE_SECONDS = 900.0
 OWN_CLOSE_SETTLE_SECONDS = 60.0

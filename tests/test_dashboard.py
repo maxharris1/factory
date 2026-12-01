@@ -938,9 +938,10 @@ def test_a_ready_held_for_ci_marks_its_ticket(tmp_path: Path) -> None:
         "reason": "ci-pending",
         "checks": ["build", "[redacted-token]"],
         "waiting_seconds": 125,
+        "head_short": "aaaaaaa",
     }
     assert tickets[("aut0-code/aut0", "AUT-7")]["ci_wait"] == {
-        "reason": "approved-ci-pending", "checks": [], "waiting_seconds": 5,
+        "reason": "approved-ci-pending", "checks": [], "waiting_seconds": 5, "head_short": "bbbbbbb",
     }
     assert [key for key, row in tickets.items() if "ci_wait" in row] == [
         ("aut0-code/aut0", "AUT-7"), ("maxharris1/cleffy", "13"),

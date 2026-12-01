@@ -1190,6 +1190,7 @@ def test_phase_presses_work_when_storage_throws(tmp_path: Path, snapshot: dict) 
 CI_WAIT = ("maxharris1/factory", "591")
 CI_WAIT_LINEAR = ("aut0-code/aut0", "AUT-591")
 NO_JOB = ("maxharris1/factory", "592")
+STALE_UPDATE = ("maxharris1/factory", "593")
 
 
 def ci_wait_snapshot(tmp_path: Path) -> dict:
@@ -1199,11 +1200,13 @@ def ci_wait_snapshot(tmp_path: Path) -> dict:
         add_ticket(connection, *CI_WAIT, state="building")
         add_ticket(connection, *CI_WAIT_LINEAR, tracker="linear", state="building")
         add_ticket(connection, *NO_JOB, state="building")
+        add_ticket(connection, *STALE_UPDATE, state="updating")
         connection.executemany(
             "INSERT INTO ci_waits (repo, ticket_id, comment_id, head, reason, checks, since) "
             "VALUES (?, ?, 'c-ready', ?, ?, ?, ?)",
             [(*CI_WAIT, "a" * 40, "ci-pending", '["build", "lint"]', NOW - 125),
-             (*CI_WAIT_LINEAR, "b" * 40, "approved-ci-pending", "[]", NOW - 5)],
+             (*CI_WAIT_LINEAR, "b" * 40, "approved-ci-pending", "[]", NOW - 5),
+             (*STALE_UPDATE, "c" * 40, "ci-behind-base-workflow", "[]", NOW - 60)],
         )
     log = tmp_path / "poller.log"
     log.write_text("cycle\n", encoding="utf-8")
@@ -1226,6 +1229,10 @@ def test_a_ready_held_for_ci_shows_waiting_on_ci_instead_of_no_job(tmp_path: Pat
     linear = _one(_card(board, "#".join(CI_WAIT_LINEAR)), _cls("tk-ci"))
     assert "checks pending" in _text(linear) and not _all(linear, lambda n: n["tag"] == "a")
 
+    stale = _text(_one(_card(board, "#".join(STALE_UPDATE)), _cls("tk-ci")))
+    assert "CI stale after a main workflow change; a new update is needed" in stale
+    assert "checks pending" not in stale
+
     idle = _card(board, "#".join(NO_JOB))
     assert _text(_one(idle, _cls("tk-in"))).startswith("in building") and "waiting on CI" not in _text(idle)
     assert "data-wait" not in idle["attrs"] and not _all(idle, lambda n: n["tag"] == "canvas")
@@ -1236,6 +1243,7 @@ def test_script_draws_a_ready_held_for_ci_like_the_server(tmp_path: Path) -> Non
     snapshot = ci_wait_snapshot(tmp_path)
     out, server = _script(tmp_path, snapshot), _server(snapshot)
     assert 'data-wait="ci"' in server["pipeline"]
+    assert "CI stale after a main workflow change" in server["pipeline"]
     for ident in BOARD:
         assert out["html"][ident] == server[ident], ident
 

@@ -293,6 +293,61 @@ def test_an_update_stale_after_a_main_workflow_change_queues_one_more_update(
     assert board.state("42")["workflow_state"] == "merged"
 
 
+def ci_waits(board: Board, number: str) -> list[tuple[str, str, str]]:
+    with board.queue.connect() as connection:
+        return [
+            (row["reason"], row["head"], row["comment_id"])
+            for row in connection.execute(
+                "SELECT reason, head, comment_id FROM ci_waits WHERE ticket_id = ?", (number,)
+            )
+        ]
+
+
+def test_an_update_stale_after_a_main_workflow_change_shows_its_ci_wait_until_fresh(
+    tmp_path: Path,
+) -> None:
+    board, pr, approve = conflicted(tmp_path)
+    board.finish("claude")
+    pr.push(sha(2))
+    pr.ci[sha(2)] = stale_after_base_workflow(board)
+    board.ready(pr, sha(2))
+    board.poll()
+
+    assert ci_waits(board, "42") == [("ci-behind-base-workflow", sha(2), approve)]
+    for _ in range(3):
+        board.poll()
+    assert ci_waits(board, "42") == [("ci-behind-base-workflow", sha(2), approve)]
+
+    board.finish("claude")
+    pr.push(sha(3), ci="pending")
+    ready = board.ready(pr, sha(3))
+    board.poll()
+    assert ci_waits(board, "42") == [("ci-pending", sha(3), ready)]
+
+    pr.ci[sha(3)] = "success"
+    board.poll()
+    assert board.actions.merges == [(True, sha(3))]
+    assert ci_waits(board, "42") == []
+
+
+def test_a_queue_ci_wait_never_replaces_a_readys_own_ci_wait(tmp_path: Path) -> None:
+    board, pr, _approve = conflicted(tmp_path)
+    board.finish("claude")
+    pr.push(sha(2))
+    pr.ci[sha(2)] = stale_after_base_workflow(board)
+    ready = board.ready(pr, sha(2))
+    board.poll()
+    with board.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ci_waits SET reason = 'ci-pending', comment_id = ? WHERE ticket_id = '42'",
+            (ready,),
+        )
+
+    board.poll()
+
+    assert ci_waits(board, "42") == [("ci-pending", sha(2), ready)]
+
+
 def test_a_stalled_update_on_a_stale_base_workflow_unsticks_on_the_next_poll(
     tmp_path: Path,
 ) -> None:

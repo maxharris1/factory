@@ -17,7 +17,7 @@ from lib.dashboard_pages import lanes as lanes_page
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests import test_dashboard_activity as activity
-from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard import NOW, add_ticket, seeded
 from tests.test_dashboard_lanes import CHROME, Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_layout import BAR, _no_script, _section, needs_node, run_harness
 
@@ -629,6 +629,43 @@ def test_the_script_draws_the_ci_attention_counts_as_the_server_does(tmp_path: P
     snapshot = snapshot_with(tmp_path, ci_attention_fixture)
     html = render_pages(snapshot)["index.html"]
     assert '<script src="/app.js" defer></script>' in html
+    script = page_script(snapshot.get("statechart"))
+    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+
+
+STALE_CAUSE = "CI stale after a main workflow change; a new update is needed"
+
+
+def behind_base_workflow_fixture(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, "16", state="updating")
+    connection.execute(
+        "INSERT INTO ci_waits (repo, ticket_id, comment_id, head, reason, checks, since) "
+        "VALUES (?, '16', 'c-approve', ?, 'ci-behind-base-workflow', '[]', ?)",
+        (REPO, HEAD_D, NOW - 90),
+    )
+
+
+def test_an_update_behind_a_main_workflow_change_names_its_wait_on_the_ci_card(tmp_path: Path) -> None:
+    snapshot = snapshot_with(tmp_path, behind_base_workflow_fixture)
+
+    (ticket,) = [t for t in snapshot["tickets"] if t["repo"] == REPO and t["ticket_id"] == "16"]
+    assert ticket["ci_wait"] == {"reason": "ci-behind-base-workflow", "checks": [], "waiting_seconds": 90,
+                                 "head_short": HEAD_D[:7], "cause": STALE_CAUSE}
+    card = snapshot["ci_lane"]["cards"][f"{REPO}#16"]
+    assert (card["status"], card["head_short"], card["progress_text"]) == ("queued", HEAD_D[:7], STALE_CAUSE)
+    assert (card["wait"]["step"], card["wait"]["cause"]) == ("update", STALE_CAUSE)
+    lane = ci_lane_html(snapshot)
+    text = " ".join(_text(lane.split(f'data-ci="{REPO}#16"')[1].split('<div class="tile ci ')[0]).split())
+    assert STALE_CAUSE in text and "then update" in text and HEAD_D[:7] in text
+    assert "0/0 passed" not in text and "checks pending" not in text
+
+
+@needs_node
+def test_the_script_draws_a_ci_wait_cause_as_the_server_does(tmp_path: Path) -> None:
+    from lib.dashboard_page import page_script
+    snapshot = snapshot_with(tmp_path, behind_base_workflow_fixture)
+    assert STALE_CAUSE in _lane(snapshot)
     script = page_script(snapshot.get("statechart"))
     out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)

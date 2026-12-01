@@ -7,6 +7,7 @@ import sqlite3
 
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
+    CI_BEHIND_BASE_WORKFLOW,
     STACK_PARENT_CLOSED,
     TERMINAL_STATES,
     UPDATE_FAILURES_TO_STOP,
@@ -447,6 +448,58 @@ class MergeQueueMixin:
                     and not self._update_job_in_flight(repo)
                 ):
                     self._update_oldest_behind(behind, reads)
+        self._record_queue_ci_waits()
+
+    def _record_queue_ci_waits(self) -> None:
+        for row in self._merge_queue_members():
+            key = (str(row["repo"]), str(row["ticket_id"]))
+            polled = self._polled.get(key)
+            if polled is None:
+                continue
+            head = polled.current_head
+            try:
+                with self._connect() as connection:
+                    if head is None or not _behind_base_workflow(polled):
+                        connection.execute(
+                            "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                            (*key, CI_BEHIND_BASE_WORKFLOW),
+                        )
+                        continue
+                    connection.execute(
+                        """
+                        INSERT INTO ci_waits
+                            (repo, ticket_id, comment_id, head, reason, checks, since, next_round)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                        ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                            comment_id = excluded.comment_id,
+                            head = excluded.head,
+                            checks = excluded.checks,
+                            since = CASE WHEN ci_waits.head = excluded.head
+                                         THEN ci_waits.since ELSE excluded.since END
+                        WHERE ci_waits.reason = excluded.reason
+                        """,
+                        (
+                            *key,
+                            str(row["approve_comment_id"] or ""),
+                            head,
+                            CI_BEHIND_BASE_WORKFLOW,
+                            json.dumps(list(polled.ci[head].pending)),
+                            self.queue.now(),
+                        ),
+                    )
+            except Exception as exc:
+                self._record_queue_error(row, exc)
+        with self._connect() as connection:
+            connection.execute(
+                f"""
+                DELETE FROM ci_waits WHERE reason = ? AND NOT EXISTS (
+                    SELECT 1 FROM ticket_state
+                    WHERE ticket_state.repo = ci_waits.repo
+                        AND ticket_state.ticket_id = ci_waits.ticket_id AND {_MEMBER}
+                )
+                """,
+                (CI_BEHIND_BASE_WORKFLOW,),
+            )
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self.record_poll_error(
