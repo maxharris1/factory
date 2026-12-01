@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard as dashboard
-from lib import feeder
+from lib import dashboard_flow, feeder
 from lib.branch_stack import stack_wait
 from lib.dashboard import (
     REFRESH_DEFAULT,
@@ -1560,6 +1560,33 @@ def test_redacting_a_multi_thousand_row_snapshot_is_five_times_faster(
 
     assert after == before
     assert slow / fast >= 5, (slow, fast)
+
+
+def test_a_multi_thousand_row_snapshot_builds_five_times_faster(tmp_path: Path, monkeypatch) -> None:
+    db, log = _many_rows(tmp_path, 2000)
+    cached = dashboard.redact
+
+    def build() -> tuple[float, dict]:
+        cached.cache_clear()
+        gc.collect()
+        started = time.perf_counter()
+        snapshot = collect_snapshot(db, log, now=NOW)
+        return time.perf_counter() - started, snapshot
+
+    def fastest() -> tuple[float, dict]:
+        return min((build() for _ in range(2)), key=lambda run: run[0])
+
+    with monkeypatch.context() as slow:
+        slow.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
+        slow.setattr(dashboard, "redact", cached.__wrapped__)
+        slow.setattr(dashboard_flow, "chart_facts", dashboard_flow.ChartFacts)
+        before, expected = fastest()
+
+    after, snapshot = fastest()
+
+    assert json.dumps(snapshot, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    assert len(snapshot["tickets"]) >= 2000
+    assert before / after >= 5, (before, after)
 
 
 def test_redact_removes_a_private_key_block_in_one_string() -> None:

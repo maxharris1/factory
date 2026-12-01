@@ -774,13 +774,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
+_SCRUB_KEEPS = frozenset({int, bool, type(None)})
+
+
 def _scrub(value: object) -> object:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {key: _scrub(item) for key, item in value.items()}
+        return {
+            key: item if type(item) in _SCRUB_KEEPS else _scrub(item)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_scrub(item) for item in value]
+        return [item if type(item) in _SCRUB_KEEPS else _scrub(item) for item in value]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
