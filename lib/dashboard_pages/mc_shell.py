@@ -126,6 +126,10 @@ def _pulse(pulse: Pulse) -> str:
         runner = " for a runner" if stage.runner else ""
         lead.append(_pulse_link("slowest", "floor.html", f"{BLOCK}slowest point: {_e(stage.stage)} · {stage.waiting} "
                                                          f"waiting {_e(duration(stage.seconds))}{runner}"))
+    return '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">' + "".join(lead) + _waits(pulse) + "</nav>"
+
+
+def _waits(pulse: Pulse) -> str:
     waits = [_pulse_link("you", "inbox.html", f"you <b>{pulse.you}</b>", "hot" if pulse.you else "")]
     if pulse.driver is not None:
         waits.append(_pulse_link("driver", "inbox.html", f"driver <b>{pulse.driver}</b>"))
@@ -133,10 +137,7 @@ def _pulse(pulse: Pulse) -> str:
         waits.append(_pulse_link("machine", "machine.html", f"{BLOCK}machine <b>{pulse.down} down</b>", "down"))
     else:
         waits.append(_pulse_link("machine", "machine.html", f"machine {'unknown' if pulse.down is None else 'ok'}"))
-    return (
-        '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">' + "".join(lead)
-        + '<span class="mc-waits"><span class="mc-waits-on">waits on</span>' + "".join(waits) + "</span></nav>"
-    )
+    return '<span class="mc-waits"><span class="mc-waits-on">waits on</span>' + "".join(waits) + "</span>"
 
 
 def _inbox_link(count: int) -> str:
@@ -170,7 +171,7 @@ def _mc_tabs(pulse: Pulse, page: McPage) -> str:
     return '<nav class="mc-tabs" aria-label="Screens">' + "".join(tabs) + "</nav>"
 
 
-def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
+def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
     current = ' aria-current="page"'
     links = "".join(
         f'<a href="{href}"{current if key == page.nav else ""}>'
@@ -194,13 +195,13 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
         '<div class="fresh-bar" id="fresh-bar" hidden><span class="fresh-blk" aria-hidden="true"></span>'
         '<b id="fresh-head" aria-hidden="true"></b><span id="fresh-text" aria-hidden="true"></span>'
         '<span class="vh" id="fresh-say" role="alert"></span></div>'
-        f"{_pulse(pulse) if page.pulse else ''}"
+        f"{_pulse(pulse) if page.pulse else line}"
         "</header>"
     )
 
 
-def mc_page(snapshot: dict, page: McPage) -> str:
+def mc_page(snapshot: dict, page: McPage, line: str = "") -> str:
     pulse = pulse_model(snapshot)
     main = f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
-    return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
+    return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse, line), main,
                     tail=_mc_tabs(pulse, page))

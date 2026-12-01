@@ -9,8 +9,8 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, lanes, mc_shell, routing, routing_editor, settings, shell,
-    system, ticket_detail, tickets, usage_chip,
+    activity, ci, cockpit, common, counts, efficiency, evals, floor, lanes, mc_shell, routing, routing_editor, settings,
+    shell, system, ticket_detail, tickets, usage_chip,
 )
 from tests.golden.pages import (
     PAGE_FILES, record, render, sha, snapshots, split, substitutions,
@@ -24,7 +24,7 @@ CSS_ORDER = (
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
-    (shell, "CSS_PX"), (mc_shell, "CSS"),
+    (shell, "CSS_PX"), (mc_shell, "CSS"), (floor, "CSS"),
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
@@ -33,6 +33,7 @@ SCRIPT_ORDER = (
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (common, "SCRIPT_GITHUB"), (cockpit, "SCRIPT"), (ticket_detail, "SCRIPT"),
     (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (mc_shell, "SCRIPT"),
+    (floor, "SCRIPT"),
     (common, "SCRIPT_TAIL"),
 )
 SHELL_SUBSTITUTIONS = ("__PIXELSTRIP__", "__SHELL__", "__POLL_MS__", "__FONTS__")
@@ -48,13 +49,15 @@ GOLDEN = {
     "common.CSS_TAIL": "2294685d9fc46b3e2f656db366bfe1d3e26684e291ceb97d6d04e31a58c42609",
     "usage_chip.CSS": "a2f6910d7943d3e793ed472eb224b59e51237e9a5dc5eb0370fe04557cabf7c9",
     "mc_shell.CSS": "907b1c2e1bd5196a8cafd168ce2f5e1a5fcbe2f4e970016a08809026be6c06f0",
+    "floor.CSS": "45e067811432accf784d374b062c4247bd3efc0b4d30149672615dff9a06948e",
     "common.SCRIPT_HEAD": "c04cf950b671b57d6e6af76acd291acd0252cc60c99869eec8ccfec692e90a87",
     "shell.SCRIPT": "57b1ba0452e63699465364da98284e7359acfe37e5845988e67092918bc410f5",
     "usage_chip.SCRIPT": "df931713c1df576a4f065e65488c25bfb98fa2b3e7a43b7ef5030f6cbc1d9aa6",
-    "mc_shell.SCRIPT": "43e6d73a8fe232552d908f32f8366dcdbaf0ef5771642a4d73071c4ff209515f",
+    "mc_shell.SCRIPT": "4459fbf875bd14b32ba14feb1384400209d8534352db15f11b6534898950175b",
+    "floor.SCRIPT": "a4c131e2f987729132f23c9d3e853f3fed88b360a50eb94b80b8442fbe5b5733",
     "common.SCRIPT_GITHUB": "0eb01bf0faff4f8dbcd44a4ff9dcb1d1b89284e89d16edf3a3ae85603b1726ae",
     "common.SCRIPT_TELEMETRY": "7d2a9166e208474d94a535dbbd9fbe8f2d78ad33591f287685a38bb0814bd34f",
-    "common.SCRIPT_TAIL": "4af95af6aafd0db00c87a40f92019a2b3f8b206bb4524efec15289eb714eb413",
+    "common.SCRIPT_TAIL": "1ea8f3fcc8030c3f86ae03c426aa799a96390cf8981f21a6f32cb1b06f261425",
     "PX_SCRIPT": "777ae1a8b65aa0d735a696c3e6ba885f3e5e086f61c26784d9e5efcb5bc5bef5",
     "__PIXELSTRIP__": "5eec0f40428daccb97fb1763e5316bd900c435f1f6535d3f7cf0b814847cd065",
     "__SHELL__": "c7afcd2bb9b13281221e4788582e90bc3447a057669a44fc7ae27b64d1289e84",
@@ -87,7 +90,7 @@ def key(module: ModuleType, attr: str) -> str:
 def digests(root: Path) -> dict[str, str]:
     found = {
         key(module, attr): sha(getattr(module, attr))
-        for module, attr in CSS_ORDER + SCRIPT_ORDER if module in (common, shell, usage_chip, mc_shell)
+        for module, attr in CSS_ORDER + SCRIPT_ORDER if module in (common, shell, usage_chip, mc_shell, floor)
     }
     found["PX_SCRIPT"] = sha(page.PX_SCRIPT)
     values = substitutions(None)

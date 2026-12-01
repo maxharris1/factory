@@ -14,8 +14,8 @@ from pathlib import Path
 
 from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, lanes, mc_shell, routing, routing_editor, settings, shell,
-    system, ticket_detail, tickets, usage_chip,
+    activity, ci, cockpit, common, counts, efficiency, evals, floor, lanes, mc_shell, routing, routing_editor, settings,
+    shell, system, ticket_detail, tickets, usage_chip,
 )
 from lib.dashboard_pages.activity import (  # noqa: F401
     _ATTENTION, _HEALTH_LINK, _VERDICT, _attention, _health_link, _relay, relay_threads,
@@ -67,14 +67,14 @@ CSS = "".join((
     common.CSS_BASE, shell.CSS, common.CSS_PANEL, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
     system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
     routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
-    shell.CSS_PX, mc_shell.CSS,
+    shell.CSS_PX, mc_shell.CSS, floor.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
     common.SCRIPT_HEAD, shell.SCRIPT, lanes.SCRIPT, ci.SCRIPT, activity.SCRIPT, tickets.SCRIPT_TICKETS, counts.SCRIPT,
     system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT, usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT,
     routing_editor.SCRIPT, common.SCRIPT_GITHUB, cockpit.SCRIPT, ticket_detail.SCRIPT, settings.SCRIPT,
-    common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, mc_shell.SCRIPT,
+    common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, mc_shell.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
 ))
 
@@ -136,4 +136,6 @@ def render_pages(snapshot: dict) -> dict[str, str]:
 def render_page(snapshot: dict, name: str) -> str:
     """One page of PAGES."""
     mc = next((mc for mc in MC_PAGES if mc.name == name), None)
-    return _page(snapshot, name) if mc is None else mc_page(snapshot, mc)
+    if mc is None:
+        return _page(snapshot, name)
+    return floor.floor_page(snapshot) if mc is floor.FLOOR else mc_page(snapshot, mc)
