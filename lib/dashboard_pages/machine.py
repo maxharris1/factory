@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Callable, NamedTuple
 
 from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
-from lib.dashboard_pages.system import broken_items
+from lib.dashboard_pages.system import _matrix_key, broken_items
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/machine.css")
@@ -68,7 +68,44 @@ def _down(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
     return (Fault("down", f"{_plural(len(facts), 'component')} down", facts, (), len(facts)),) if facts else ()
 
 
-FAULTS: dict[str, Callable[[dict, list[dict]], tuple[Fault, ...]]] = {"unreachable": _unreachable, "down": _down}
+def _heal_text(heal: dict | None, now: float) -> str:
+    if not heal:
+        return "unknown"
+    if heal["decision"] == "unknown":
+        return f"unknown: {heal['reason']}"
+    until = heal.get("until")
+    return heal["reason"] + (f", next try in {duration(until - now)}"
+                             if isinstance(until, (int, float)) and until > now else "")
+
+
+def _old_code(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
+    health = snapshot.get("health") or {}
+    rows = [row for row in health.get("components") or []
+            if row.get("stale_code") and row.get("configured") is not False]
+    if not rows:
+        return ()
+    now = snapshot["generated_at_epoch"]
+    facts = (("Checkout", health["code_version"]),) + tuple(
+        (f"{_matrix_key(row)} on {row['device']} runs {row['version']}", _heal_text(row.get("heal"), now))
+        for row in rows)
+    return (Fault("old-code", f"{_plural(len(rows), 'component')} on old code", facts, (), len(rows)),)
+
+
+def _ci_pool(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
+    failing = [read for read in (snapshot.get("ci_pool") or {}).get("reads") or [] if read["ok"] is False]
+    if not failing:
+        return ()
+    queued = (snapshot.get("ci_lane") or {}).get("queued") or 0
+    facts = tuple((read["repo"], f"{read['error'] or 'no error recorded'}, {duration(read['age_seconds'])} ago")
+                  for read in failing)
+    chips = (f"{_plural(queued, 'PR')} waiting on a runner",) if queued > 0 else ()
+    return (Fault("ci-pool", f"CI runner pool: {_plural(len(failing), 'read')} failing", facts, chips,
+                  len(failing)),)
+
+
+FAULTS: dict[str, Callable[[dict, list[dict]], tuple[Fault, ...]]] = {
+    "unreachable": _unreachable, "down": _down, "old-code": _old_code, "ci-pool": _ci_pool,
+}
 
 SUB_NAV = (
     ("Health and devices", "machine.html"),
