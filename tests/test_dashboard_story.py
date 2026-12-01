@@ -363,3 +363,82 @@ def test_a_review_round_with_no_verdict_comment_says_so_and_links_the_pr(tmp_pat
     assert '<a href="https://github.com/maxharris1/cleffy/pull/40" rel="noopener noreferrer" target="_blank">' in \
         row["markup"]
     assert out["asks"] == []
+
+
+@needs_node
+def test_the_now_row_shows_the_whole_factory_revision(tmp_path: Path) -> None:
+    from tests.test_dashboard_ticket_detail import EXPOSURE_ADDRESS, REAL, _exposed
+
+    facts = _facts(_rows(_story(tmp_path, _exposed(tmp_path, REAL), _query(EXPOSURE_ADDRESS)))[-1])
+    assert (facts["model"], facts["effort"], facts["host"], facts["factory revision"]) == \
+        (REAL.model, REAL.effort, REAL.host, REAL.factory_revision)
+
+
+@needs_node
+def test_a_requeued_ticket_s_now_row_does_not_show_the_last_run_s_tokens(tmp_path: Path) -> None:
+    from tests.test_dashboard_ticket_detail import _requeued_after_a_run
+
+    rows = _rows(_story(tmp_path, _requeued_after_a_run(tmp_path), _query("maxharris1/cleffy#52")))
+    assert "now" in rows[-1]["cls"]
+    assert _facts(rows[-1])["tokens"] == "not started"
+
+
+@needs_node
+def test_a_stopped_ticket_with_a_queued_stuck_notice_has_no_now_row(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.queue import JobRequest, SQLiteJobQueue
+    from tests.test_dashboard import NOW, seeded
+
+    db, log = seeded(tmp_path)
+    SQLiteJobQueue(db, clock=lambda: NOW).enqueue(
+        JobRequest(repo="aut0-code/aut0", ticket_id="AUT-7", action="stuck", recipient="grok",
+                   source_comment_id="1", timeout_seconds=600), dedupe_key="stuck:AUT-7")
+    snapshot = collect_snapshot(db, log, now=NOW)
+    assert snapshot[RECORDS][RECORD["stopped"]]["stopped"]["state"] == "stuck"
+    assert any(row["ticket_id"] == "AUT-7" and row["action"] == "stuck" for row in snapshot["queued"])
+    rows = _rows(_story(tmp_path, snapshot, _query(RECORD["stopped"])))
+    assert [row["state"] for row in rows] == ["intake", "stuck"]
+    assert not any("now" in row["cls"] for row in rows)
+    assert "st-facts" not in "".join(row["markup"] for row in rows)
+
+
+@needs_node
+def test_a_review_visit_with_no_recorded_job_opens_to_say_no_verdict_is_recorded(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from tests.test_dashboard import NOW
+    from tests.test_dashboard_ticket_records import _shipped
+
+    db, log = _shipped(tmp_path)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    address = "maxharris1/cleffy#80"
+    visits = snapshot[RECORDS][address]["visits"]
+    reviews = [i for i, visit in enumerate(visits) if visit["state"] == "review"]
+    assert reviews == [2, 4] and all(not visits[i]["jobs"] for i in reviews)
+    actions = [["open", {"attr": {"data-key": f"st-verdict:{address}:{i}"}}] for i in reviews]
+    out = _run(tmp_path, snapshot, _query(address), actions + [["settle", None]])
+    for i in reviews:
+        row = _review(out, i)
+        assert "review" in row["cls"]
+        assert re.search(r'<details class="st-verdict"[^>]* open="">', row["markup"])
+        assert "The verdict could not be read: no verdict comment is recorded for this round." in _text(row["markup"])
+        assert '<a href="https://github.com/maxharris1/cleffy/pull/80"' in row["markup"]
+    assert out["asks"] == []
+
+
+@needs_node
+def test_a_comment_that_holds_no_verdict_says_so_and_still_links_it(tmp_path: Path) -> None:
+    from tests.test_dashboard_http import github_comment, server_module
+
+    body = ("<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+            "## Questions\n1. Which user should own this report?")
+    read = server_module.read_ask("9002", github_comment(body))
+    assert read.parsed["kind"] == "questions"
+    answer = {**read._asdict(), "url": REVISE["url"]}
+    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["open", REVIEW_KEY], ["settle", None]],
+               {"/api/ask": {"status": 200, "body": answer}})
+    row = _review(out, 2)
+    text = _text(row["markup"])
+    assert "Which user should own this report?" in text
+    assert "No verdict was posted in this comment." in text
+    assert "No blocking findings." not in text and "Verdict:" not in text
+    assert '<a href="https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002"' in row["markup"]
