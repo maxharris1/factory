@@ -9,6 +9,5 @@
 .in-tone.stop{background:var(--bad)}
 .in-tone.wait{background:var(--warn)}
 .in-id{font:600 13px var(--mono)}
-.in-pr{font:12px var(--mono);color:var(--muted)}
 .in-age{margin-left:auto;font:12px var(--mono);color:var(--text-2)}
 .in-title{display:block;margin:2px 0 0 16px;font-size:13px;line-height:1.4;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import NamedTuple
 
-from lib.dashboard_pages.common import _e, duration
+from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_static import read_asset
 from lib.max_actions import Why
 
@@ -65,14 +65,12 @@ def groups(snapshot: dict) -> list[tuple[Kind, list[dict]]]:
 
 
 def _row(row: dict, kind: Kind) -> str:
-    pr = row.get("pr")
-    pr = f'<span class="in-pr">PR #{_e(pr)}</span>' if pr not in (None, "") else ""
     age = row.get("state_age_seconds")
     age = "unknown" if age is None else _e(duration(age))
     return (
         f'<li class="in-row" data-key="{_e(row_key(row))}"><span class="in-line">'
         f'<span class="in-tone {kind.tone}" aria-hidden="true"></span>'
-        f'<span class="in-id">{_e(row.get("ticket_id"))}</span>{pr}<span class="in-age">{age}</span></span>'
+        f'<span class="in-id">{_e(_ticket(row))}</span><span class="in-age">{age}</span></span>'
         f'<span class="in-title">{_e(row.get("title") or "")}</span></li>'
     )
 

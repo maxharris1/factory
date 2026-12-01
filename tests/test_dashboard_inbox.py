@@ -33,8 +33,8 @@ HOSTILE_REPO = "</script><script>x()</script>"
 
 
 def _row(template: dict, ticket_id: str, why: str | None, *, repo: str = "acme/app", age: int | None = None,
-         title: str | None = None, pr: str | None = None) -> dict:
-    return dict(template, repo=repo, ticket_id=ticket_id, state="waiting-max", title=title, pr=pr,
+         title: str | None = None, pr: str | None = None, source: str | None = None) -> dict:
+    return dict(template, repo=repo, ticket_id=ticket_id, state="waiting-max", title=title, pr=pr, source=source,
                 state_age_seconds=age, wait={"why": why, "comment_id": None, "detail": None} if why else None)
 
 
@@ -65,6 +65,16 @@ def hostile(seeded: dict) -> dict:
     return _with_rows(seeded, [
         _row(template, "'1'", "question", repo=HOSTILE_REPO, title=HOSTILE_TITLE, pr='"7"', age=61),
         _row(template, "<b>2</b>", "stuck", repo=HOSTILE_REPO, title="a & b"),
+    ])
+
+
+@pytest.fixture(scope="module")
+def github(seeded: dict) -> dict:
+    template = seeded["tickets"][0]
+    return _with_rows(seeded, [
+        _row(template, "111", "question", repo="MaxHarris1/Cleffy", source="#107", pr="111", age=30),
+        _row(template, "5", "question", repo="maxharris1/coo", source="#5", pr="5", age=20),
+        _row(template, "5", "question", repo="maxharris1/tracy-harris-coaching", pr="5", age=10),
     ])
 
 
@@ -126,13 +136,19 @@ def test_groups_keep_the_kinds_order_and_list_the_longest_wait_first(seeded: dic
 
 def test_a_row_reads_its_tone_id_pr_age_and_title(hostile: dict) -> None:
     rows = re.findall(r'<li class="in-row" data-key="[^"]*">(.*?)</li>', _list(render_pages(hostile)["inbox.html"]))
+    shown = "script&gt;#"
     assert rows == [
-        '<span class="in-line"><span class="in-tone wait" aria-hidden="true"></span><span class="in-id">&#x27;1&#x27;'
-        '</span><span class="in-pr">PR #&quot;7&quot;</span><span class="in-age">1m 01s</span></span>'
+        '<span class="in-line"><span class="in-tone wait" aria-hidden="true"></span><span class="in-id">'
+        f'{shown}&#x27;1&#x27; (PR #&quot;7&quot;)</span><span class="in-age">1m 01s</span></span>'
         '<span class="in-title">&lt;img src=x onerror=y&gt;</span>',
-        '<span class="in-line"><span class="in-tone stop" aria-hidden="true"></span><span class="in-id">&lt;b&gt;2'
-        '&lt;/b&gt;</span><span class="in-age">unknown</span></span><span class="in-title">a &amp; b</span>',
+        '<span class="in-line"><span class="in-tone stop" aria-hidden="true"></span><span class="in-id">'
+        f'{shown}&lt;b&gt;2&lt;/b&gt;</span><span class="in-age">unknown</span></span><span class="in-title">a &amp; b</span>',
     ]
+
+
+def test_a_row_names_its_short_repo_and_source_issue_before_a_different_pr(github: dict) -> None:
+    shown = re.findall(r'<span class="in-id">([^<]*)</span>', _list(render_pages(github)["inbox.html"]))
+    assert shown == ["Cleffy#107 (PR #111)", "coo#5", "tracy-harris-coaching#5"]
 
 
 def test_nothing_waiting_says_so(empty: dict) -> None:
@@ -145,7 +161,7 @@ def _script(tmp_path: Path, snapshot: dict, ids: list[str], actions: list | None
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["seeded", "empty", "hostile", "every_why"])
+@pytest.mark.parametrize("case", ["seeded", "empty", "hostile", "every_why", "github"])
 def test_the_script_list_is_the_server_list(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     assert _script(tmp_path, snapshot, ["in-list"])["html"]["in-list"] == _list(render_pages(snapshot)["inbox.html"])
