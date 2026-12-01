@@ -11,6 +11,7 @@ import http.client
 import importlib.util
 import os
 import socket
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -3724,3 +3725,40 @@ def test_direct_mode_ttl(tmp_path: Path, ttl: str | None, seconds: int) -> None:
 def test_without_a_db_path_direct_mode_is_off(site: Path) -> None:
     env = _env(site, DASHBOARD_FACTORY_DIR="relative", DASHBOARD_DB_TTL_SECONDS="0")
     assert server_module.load_config(env, process_user="x")[3] is None
+
+
+def test_direct_mode_server_closes_the_snapshot_and_exits_zero_on_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    probe = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('server', sys.argv[1])\n"
+        "server = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(server)\n"
+        "made = server.make_server\n"
+        "server.make_server = lambda host, port, *rest: made('127.0.0.1', 0, *rest)\n"
+        "sys.path.insert(0, sys.argv[2])\n"
+        "from lib import dashboard_direct\n"
+        "close = dashboard_direct.DirectSnapshot.close\n"
+        "def closing(self):\n"
+        "    close(self)\n"
+        "    print('snapshot closed', flush=True)\n"
+        "dashboard_direct.DirectSnapshot.close = closing\n"
+        "sys.exit(server.main([]))\n"
+    )
+    env = _direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-c", probe, str(SERVER_PATH), str(ROOT)],
+        env={**env, "PATH": os.environ.get("PATH", "")},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert "serving" in process.stderr.readline()
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=30)
+    finally:
+        process.kill()
+    assert process.returncode == 0, stderr
+    assert stdout == "snapshot closed\n"
+    assert "Traceback" not in stderr

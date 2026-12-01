@@ -56,9 +56,10 @@ DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_D
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
 those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
-the first build at startup, before any request, and stops the background
-refresh on shutdown. `--check` also does one build. Without DASHBOARD_DB_PATH
-the other two are ignored and nothing outside the standard library is imported.
+the first build at startup, before any request, and on SIGTERM or SIGINT
+waits for a running refresh and exits 0. `--check` also does one build.
+Without DASHBOARD_DB_PATH the other two are ignored and nothing outside the
+standard library is imported.
 
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
@@ -152,6 +153,7 @@ import os
 import pwd
 import re
 import secrets
+import signal
 import stat
 import sys
 import threading
@@ -2897,10 +2899,12 @@ def main(argv: list[str]) -> int:
     except ConfigError as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     source = f" and the snapshot from {direct.db}" if direct else ""
     print(f"factory-dashboard-http: serving {root}{source} on {host}:{port}", file=sys.stderr)
     try:
-        server.serve_forever()
+        with contextlib.suppress(KeyboardInterrupt):
+            server.serve_forever()
     finally:
         server.server_close()
     return 0
