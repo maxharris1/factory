@@ -279,7 +279,7 @@ def tree(tmp_path: Path) -> Path:
 
 def remove(root: Path, relative: str, *, dry_run: bool = False):
     return wsl_prune._remove(root, relative, dry_run=dry_run,
-                             holds=(lambda: wsl_prune._held_open(root / relative),))
+                             at_delete=(lambda: wsl_prune._held_open(root / relative),))
 
 
 def test_remove_refuses_a_symlinked_root(tree: Path, tmp_path: Path) -> None:
@@ -1094,7 +1094,7 @@ def test_a_dotnet_worker_keeps_the_home_its_dll_or_cwd_is_in(tmp_path: Path, cap
                                                              placed_by: str) -> None:
     database(tmp_path, [])
     busy, idle, listed = runners(tmp_path, monkeypatch)
-    dll = busy / "bin" / "Runner.Worker.dll" if placed_by == "dll" else Path("bin/Runner.Worker.dll")
+    dll = (busy if placed_by == "dll" else Path()) / "bin" / "Runner.Worker.dll"
     runner_worker(job_cleanup.PROC, "7", comm="dotnet",
                   argv=["/usr/bin/dotnet", str(dll), "spawnclient"], exe=Path("/usr/bin/dotnet"),
                   cwd=busy if placed_by == "cwd" else tmp_path / "elsewhere")

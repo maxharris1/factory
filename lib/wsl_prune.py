@@ -28,7 +28,8 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   containers. No docker on PATH keeps the class quiet.
 - runner-work: `_work/*` but `_tool` and `_actions` of each GitHub runner
   (`~/factory-ci-runners/*`, `~/actions-runner*`,
-  `/home/gha-runner-*/actions-runner*`, `ORCH_RUNNER_HOMES`) untouched 24 h.
+  `gha-runner-*/actions-runner*` beside `$HOME`, `ORCH_RUNNER_HOMES`)
+  untouched 24 h.
   A runner with a `Runner.Worker` under it (its path, `.dll`, exe or cwd)
   stays whole; a worker that cannot be placed in a runner home keeps every
   runner. Another user's runner is reported `not-owner`, an unreadable one
@@ -130,8 +131,8 @@ class Candidate:
     relative: str
     keep: str | None = None
     locks: tuple[Path, ...] = ()
-    checks: tuple[Callable[[], str | None], ...] = ()
-    holds: tuple[Callable[[], str | None], ...] = ()
+    under_lock: tuple[Callable[[], str | None], ...] = ()
+    at_delete: tuple[Callable[[], str | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,7 +200,7 @@ def _young(entry: Path, now: float, seconds: float) -> str | None:
     return "young" if now - newest < seconds else None
 
 
-def _locked(stack: ExitStack, lock: Path, *, create: bool) -> bool:
+def _take_lock(stack: ExitStack, lock: Path, *, create: bool) -> bool:
     try:
         descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | (os.O_CREAT if create else 0),
                              0o600)
@@ -224,14 +225,14 @@ def _settle(ctx: Context, candidates: list[Candidate]) -> ClassResult:
             kept[str(entry)] = candidate.keep
             continue
         with ExitStack() as stack:
-            if not all(_locked(stack, lock, create=not ctx.dry_run) for lock in candidate.locks):
+            if not all(_take_lock(stack, lock, create=not ctx.dry_run) for lock in candidate.locks):
                 kept[str(entry)] = "lock-held"
                 continue
-            outcome = next(filter(None, (check() for check in candidate.checks)), None)
+            outcome = next(filter(None, (check() for check in candidate.under_lock)), None)
             try:
                 outcome = outcome or _remove(candidate.root, candidate.relative,
                                              dry_run=ctx.dry_run,
-                                             holds=(*candidate.holds,
+                                             at_delete=(*candidate.at_delete,
                                                     functools.partial(_held_open, entry)))
             except OSError as exc:
                 outcome = f"error: {exc}"
@@ -259,7 +260,7 @@ def _qa_scratch(ctx: Context) -> ClassResult:
             Candidate(root, str(entry.relative_to(root)),
                       locks=(entry.with_name(lock.format(name=entry.name, stem=entry.stem)),)
                       if lock else (),
-                      checks=(functools.partial(_young, entry, ctx.now, cap),))
+                      under_lock=(functools.partial(_young, entry, ctx.now, cap),))
             for pattern, lock in locks.items() for entry in sorted(root.glob(pattern))
             if not entry.name.endswith(".lock")]
     return _settle(ctx, candidates)
@@ -271,7 +272,7 @@ def _npm(ctx: Context) -> ClassResult:
     candidates = [Candidate(root, "_cacache", None if job_cleanup.disk_bytes([cacache]) > GIB
                             else "under-cap")] if cacache.exists() else []
     candidates += [Candidate(root, str(entry.relative_to(root)),
-                             checks=(functools.partial(_young, entry, ctx.now, 7 * DAY),))
+                             under_lock=(functools.partial(_young, entry, ctx.now, 7 * DAY),))
                    for entry in sorted(root.glob("_npx/*"))]
     return _settle(ctx, candidates)
 
@@ -285,7 +286,7 @@ def _playwright(ctx: Context) -> ClassResult:
         newest[browser] = max(rev, newest.get(browser, rev))
     return _settle(ctx, [
         Candidate(root, entry.name, "newest" if rev == newest[browser] else None,
-                  checks=(functools.partial(_young, entry, ctx.now, 7 * DAY),))
+                  under_lock=(functools.partial(_young, entry, ctx.now, 7 * DAY),))
         for entry, browser, rev in builds])
 
 
@@ -417,8 +418,8 @@ def _runner_work(ctx: Context) -> ClassResult:
             candidates.append(Candidate(work, "", "worker-running"))
             continue
         candidates += [Candidate(work, name,
-                                 checks=(functools.partial(_young, work / name, ctx.now, DAY),),
-                                 holds=(functools.partial(_worker_running, real, reals),))
+                                 under_lock=(functools.partial(_young, work / name, ctx.now, DAY),),
+                                 at_delete=(functools.partial(_worker_running, real, reals),))
                        for name in names if name not in ("_tool", "_actions")]
     return _settle(ctx, candidates)
 
@@ -462,7 +463,7 @@ def _held_open(entry: Path) -> str | None:
 
 
 def _remove(root: Path, relative: str, *, dry_run: bool,
-            holds: tuple[Callable[[], str | None], ...]) -> int | str:
+            at_delete: tuple[Callable[[], str | None], ...]) -> int | str:
     if root.is_symlink():
         return "root-symlink"
     info = root.lstat()
@@ -479,7 +480,7 @@ def _remove(root: Path, relative: str, *, dry_run: bool,
     if _reaches_another_filesystem(entry, info.st_dev):
         return "other-filesystem"
     size = job_cleanup.disk_bytes([entry])
-    if reason := next(filter(None, (hold() for hold in holds)), None):
+    if reason := next(filter(None, (hold() for hold in at_delete)), None):
         return reason
     if dry_run:
         return size
