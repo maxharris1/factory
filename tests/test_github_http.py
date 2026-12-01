@@ -356,7 +356,7 @@ def test_a_zero_cache_ttl_neither_replays_nor_stores(server: Server) -> None:
     assert server.paths() == ["/zero"] * 2
 
 
-def test_storing_one_entry_keeps_an_older_one_for_a_later_longer_read(server: Server) -> None:
+def test_storing_one_entry_prunes_others_past_their_own_ttl(server: Server) -> None:
     now = [100.0]
     server.script("/a", Reply(body="a1"), Reply(body="a2"))
     server.script("/b", Reply(body="b1"))
@@ -367,8 +367,24 @@ def test_storing_one_entry_keeps_an_older_one_for_a_later_longer_read(server: Se
     http_client.run(["api", "--cache", "1s", "b"], None, 5)
     later = http_client.run(["api", "--cache", "1h", "a"], None, 5)
 
-    assert (later.replayed, later.stdout) == (True, "a1")
-    assert server.paths() == ["/a", "/b"]
+    assert (later.replayed, later.stdout) == (False, "a2")
+    assert server.paths() == ["/a", "/b", "/a"]
+
+
+def test_reads_revalidating_a_changing_etag_keep_one_cache_entry(server: Server) -> None:
+    now = [100.0]
+    server.script("/a", *(Reply(body=f"a{n}", headers=(("Content-Type", JSON), ("ETag", f'"e{n}"'))) for n in range(64)))
+    http_client = client(server.port, clock=lambda: now[0])
+
+    etag = None
+    for n in range(64):
+        sent = [] if etag is None else ["-H", f"If-None-Match: {etag}"]
+        result = http_client.run(["api", "--cache", "60s", *sent, "a"], None, 5)
+        assert result.stdout == f"a{n}"
+        etag = f'"e{n}"'
+        now[0] += 61
+
+    assert len(http_client._cache) == 1
 
 
 def test_app_account_uses_its_app_token_and_others_use_the_login(server: Server, tmp_path: Path) -> None:

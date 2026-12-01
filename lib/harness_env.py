@@ -17,7 +17,9 @@ GitHub App switch is on (#122).
 from __future__ import annotations
 
 import os
+import shlex
 import stat
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -33,6 +35,21 @@ if TYPE_CHECKING:
 
 CPU_CAP = 4
 TEST_WORKERS = 2
+
+SHARED_CACHE_ENV = "FACTORY_SHARED_CACHE"
+SHARED_CACHE_DEFAULT = "/srv/factory-cache"
+SHARED_CACHE_DARWIN = "/Users/Shared/factory-cache"
+SHARED_CACHES = MappingProxyType(
+    {
+        "PLAYWRIGHT_BROWSERS_PATH": "ms-playwright",
+        "npm_config_cache": "npm",
+        "DENO_DIR": "deno",
+        "UV_CACHE_DIR": "uv",
+        "NODE_COMPILE_CACHE": "node-compile",
+    }
+)
+_CASE_INSENSITIVE = frozenset({"npm_config_cache"})
+NEVER_INDEX = ".metadata_never_index"
 
 _BY_HARNESS = {
     driver.name: dict(driver.extra_env())
@@ -71,6 +88,77 @@ def cpu_window(allowed: Iterable[int], cap: int, tag: str) -> frozenset[int] | N
         return None
     start = int(tag[:8], 16) % len(cpus)
     return frozenset(cpus[(start + i) % len(cpus)] for i in range(cap))
+
+
+def shared_cache_root(environ: Mapping[str, str], platform: str = sys.platform) -> str:
+    if environ.get(SHARED_CACHE_ENV):
+        return environ[SHARED_CACHE_ENV]
+    return SHARED_CACHE_DARWIN if platform == "darwin" else SHARED_CACHE_DEFAULT
+
+
+def _usable_dir(path: str) -> bool:
+    return os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
+
+
+def _overridden(name: str, environ: Mapping[str, str]) -> bool:
+    if name in environ:
+        return True
+    return name in _CASE_INSENSITIVE and any(key.lower() == name for key in environ)
+
+
+def _unset_sh(name: str) -> str:
+    test = f'[ -z "${{{name}+x}}" ] && '
+    if name in _CASE_INSENSITIVE:
+        program = f'BEGIN {{ for (k in ENVIRON) if (tolower(k) == "{name}") exit 1 }}'
+        test += f"awk {shlex.quote(program)} && "
+    return test
+
+
+def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
+    configured = shared_cache_root(environ, platform)
+    if not os.path.isdir(configured):
+        return {}
+    root = os.path.realpath(configured)
+    if not _usable_dir(root):
+        return {}
+    env = {}
+    for name, sub in SHARED_CACHES.items():
+        path = os.path.join(root, sub)
+        if not _overridden(name, environ) and (not os.path.lexists(path) or _usable_dir(path)):
+            env[name] = path
+    return env
+
+
+def shared_cache_sh() -> str:
+    usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
+    exports = "".join(
+        f'p="$r"/{shlex.quote(sub)}; '
+        + _unset_sh(name)
+        + f'{{ {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
+        for name, sub in SHARED_CACHES.items()
+    )
+    return (
+        "_orch_shared_cache() { "
+        f'local p r="${{{SHARED_CACHE_ENV}:-}}"; '
+        f'[ -n "$r" ] || {{ [ "$(uname -s 2>/dev/null)" = Darwin ] '
+        f"&& r={shlex.quote(SHARED_CACHE_DARWIN)} || r={shlex.quote(SHARED_CACHE_DEFAULT)}; }}; "
+        'case "$r" in /*) ;; *) r="$(env pwd -P)/$r" ;; esac; '
+        'r=$(CDPATH= cd -P -- "$r" 2>/dev/null && pwd -P) || return 0; '
+        f"{usable.format('$r')} || return 0; "
+        f"{exports}return 0; }}; "
+        "_orch_shared_cache; unset -f _orch_shared_cache; "
+    )
+
+
+def never_index(root: str | os.PathLike[str], platform: str = sys.platform) -> None:
+    """Keep Spotlight from indexing a Mac's churning work root."""
+    if platform != "darwin":
+        return
+    try:
+        os.makedirs(root, exist_ok=True)
+        Path(root, NEVER_INDEX).touch()
+    except OSError:
+        pass
 
 
 def harness_env(harness: str, home: str | None = None) -> dict[str, str]:

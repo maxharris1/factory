@@ -612,7 +612,11 @@ def prune_unlabelled(
             if db.parent.resolve() == directory.resolve()
             for suffix in _DB_FILES
         }
-        entries = {path: found for path in directory.iterdir() if (found := _lstat(path))}
+        try:
+            entries = {path: found for path in directory.iterdir() if (found := _lstat(path))}
+        except OSError as exc:
+            kept[directory] = f"error: {exc}"
+            continue
         reasons = {
             path: _unlabelled_reason(path, found, names, inodes)
             for path, found in entries.items()
@@ -653,10 +657,18 @@ def prune_unlabelled(
             elif held & {path.name + suffix for suffix in _DB_FILES}:
                 kept[path] = "held-open"
             else:
-                removed[path] = sum(entries[file].st_blocks * 512 for file in copies[path])
-                if not dry_run:
+                freed = 0
+                try:
                     for file in copies[path]:
-                        file.unlink(missing_ok=True)
+                        if not dry_run:
+                            file.unlink(missing_ok=True)
+                        freed += entries[file].st_blocks * 512
+                except OSError as exc:
+                    kept[path] = f"error: {exc}"
+                    if freed:
+                        removed[path] = freed
+                    continue
+                removed[path] = freed
     return removed, kept
 
 
