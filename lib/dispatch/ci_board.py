@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from lib.dispatch.types import CHECK_FAILED, CheckRow, PoolRunner, RunJob, TrackedTicket
 
 RETAIN_SECONDS = 24 * 60 * 60
+HISTORY_SECONDS = 29 * 24 * 60 * 60
 RUN_READS = 3
 LOG_READS = 1
 ERROR_LIMIT = 500
@@ -42,6 +43,16 @@ _UPSERT = f"""
         runner_kind = CASE WHEN {_SAME_JOB} THEN ci_jobs.runner_kind END,
         failing_tests = CASE WHEN {_SAME_JOB} THEN ci_jobs.failing_tests END
 """
+_UPSERT_HISTORY = """
+    INSERT INTO ci_job_history (
+        repo, job_id, ticket_id, head, run_id, started_at, completed_at, conclusion, seen_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (repo, job_id) DO UPDATE SET
+        started_at = COALESCE(excluded.started_at, ci_job_history.started_at),
+        completed_at = COALESCE(ci_job_history.completed_at, excluded.completed_at),
+        conclusion = excluded.conclusion,
+        seen_at = excluded.seen_at
+"""
 
 
 def record(
@@ -57,6 +68,7 @@ def record(
         connection.execute("BEGIN IMMEDIATE")
         for ticket in tickets:
             connection.executemany(_UPSERT, _rows(ticket, now))
+            connection.executemany(_UPSERT_HISTORY, _history_rows(ticket, now))
         _prune(connection, tickets, now)
         connection.commit()
     if run_jobs is not None:
@@ -65,10 +77,12 @@ def record(
         _read_failures(connect, job_log, log)
 
 
-def _rows(ticket: TrackedTicket, now: float) -> list[tuple[object, ...]]:
+def _checks(ticket: TrackedTicket) -> Sequence[CheckRow]:
     result = ticket.ci.get(ticket.current_head) if ticket.current_head else None
-    if result is None:
-        return []
+    return () if result is None else result.checks
+
+
+def _rows(ticket: TrackedTicket, now: float) -> list[tuple[object, ...]]:
     return [
         (
             ticket.repo.lower(),
@@ -86,7 +100,25 @@ def _rows(ticket: TrackedTicket, now: float) -> list[tuple[object, ...]]:
             _completed_at(check, now),
             now,
         )
-        for check in result.checks
+        for check in _checks(ticket)
+    ]
+
+
+def _history_rows(ticket: TrackedTicket, now: float) -> list[tuple[object, ...]]:
+    return [
+        (
+            ticket.repo.lower(),
+            check.job_id,
+            ticket.ticket_id,
+            ticket.current_head,
+            check.run_id,
+            check.started_at,
+            _completed_at(check, now),
+            check.conclusion,
+            now,
+        )
+        for check in _checks(ticket)
+        if check.job_id is not None
     ]
 
 
@@ -100,6 +132,9 @@ def _prune(
     connection: sqlite3.Connection, tickets: Sequence[TrackedTicket], now: float
 ) -> None:
     connection.execute("DELETE FROM ci_jobs WHERE seen_at < ?", (now - RETAIN_SECONDS,))
+    connection.execute(
+        "DELETE FROM ci_job_history WHERE seen_at < ?", (now - HISTORY_SECONDS,)
+    )
     connection.execute(
         f"DELETE FROM ci_jobs WHERE {_FAILED} AND completed_at < ? AND {_NOT_SEEN_THIS_CYCLE}",
         (now - RETAIN_SECONDS, now),
@@ -181,6 +216,15 @@ def _read_runners(
                     )
                     for job in jobs
                 ],
+            )
+            connection.executemany(
+                """
+                UPDATE ci_job_history SET
+                    queued_at = COALESCE(?, queued_at),
+                    started_at = COALESCE(started_at, ?)
+                WHERE repo = ? AND job_id = ?
+                """,
+                [(job.created_at, job.started_at, repo, job.job_id) for job in jobs],
             )
 
 
