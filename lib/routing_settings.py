@@ -413,6 +413,21 @@ def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) ->
     }
 
 
+def mix(connection: sqlite3.Connection) -> dict:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_audit'"
+    ).fetchone()
+    if not exists:
+        return {"version": None, "saved_at": None}
+    applied = connection.execute(
+        "SELECT at FROM routing_audit WHERE result = 'applied' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return {
+        "version": _version(_live(connection)),
+        "saved_at": None if applied is None else epoch.cell(applied[0]),
+    }
+
+
 def observed(db: Path, *, now: float) -> dict:
     report = harness_report.rows(db, since=now - OBSERVED_WINDOW)
     return {role: _observed_role([row for row in report if row.role == role]) for role in ROLES}

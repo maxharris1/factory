@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -15,10 +15,17 @@ from lib.role_router import Sample, parse_sample, routed_slot
 Role = Literal["plan", "build", "review"]
 Mark = Literal["sampled", "default"]
 Ticket = tuple[str, str]
+MixVersion = int | Literal["defaults"]
 
 ROLE_ORDER: tuple[Role, ...] = ("plan", "build", "review")
 _ROLES: dict[str, Role] = {"plan": "plan", "build": "build", "fix": "build", "review": "review"}
 APPROVE, REVISE, BLOCKED = "APPROVE", "REVISE", "BLOCKED"
+_DETAIL_KEYS = ("kind", "risk", "routing")
+_DETAIL = (
+    "CASE WHEN json_valid(detail) THEN json_object("
+    + ", ".join(f"'{key}', json_extract(detail, '$.{key}')" for key in (*_DETAIL_KEYS, job_detail.MARKER))
+    + ") END"
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +69,12 @@ class Row:
 
 
 @dataclass(frozen=True)
+class Window:
+    since: float | None = None
+    mix: MixVersion | None = None
+
+
+@dataclass(frozen=True)
 class _Job:
     id: str
     ticket: Ticket
@@ -91,75 +104,83 @@ def rows(db: Path, *, since: float | None = None, repo: str | None = None) -> li
     uri = db.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
         connection.execute("PRAGMA query_only = ON")
-        epoch.register(connection)
-        tables = {
-            name
-            for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        }
-        if "jobs" not in tables:
-            return []
-        on_repo, params = ("WHERE lower(repo) = lower(?)", (repo,)) if repo is not None else ("", ())
-        ran = f"{on_repo or 'WHERE 1'} AND state IN ('done', 'failed')"
-        jobs = [
-            _Job(
-                job_id,
-                (job_repo.lower(), ticket_id),
-                action,
-                recipient,
-                created_at,
-                None if comment is None else str(comment),
-                _detail(connection, job_id, detail),
-            )
-            for job_id, job_repo, ticket_id, action, recipient, detail, created_at, comment
-            in connection.execute(
-                f"SELECT id, repo, ticket_id, action, recipient, detail, {epoch.sql('created_at')}, "
-                f"handoff_comment_id FROM jobs {ran} "
-                f"ORDER BY {epoch.sql('created_at')} IS NULL, {epoch.sql('created_at')}, rowid",
+        return windowed(connection, [Window(since)], repo=repo)[0]
+
+
+def windowed(
+    connection: sqlite3.Connection, windows: Sequence[Window], *, repo: str | None = None
+) -> list[list[Row]]:
+    epoch.register(connection)
+    tables = {
+        name
+        for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if "jobs" not in tables:
+        return [[] for _ in windows]
+    on_repo, params = ("WHERE lower(repo) = lower(?)", (repo,)) if repo is not None else ("", ())
+    ran = f"{on_repo or 'WHERE 1'} AND state IN ('done', 'failed')"
+    jobs = [
+        _Job(
+            job_id,
+            (job_repo.lower(), ticket_id),
+            action,
+            recipient,
+            created_at,
+            None if comment is None else str(comment),
+            _detail(connection, job_id, detail),
+        )
+        for job_id, job_repo, ticket_id, action, recipient, detail, created_at, comment
+        in connection.execute(
+            f"SELECT id, repo, ticket_id, action, recipient, {_DETAIL}, {epoch.sql('created_at')}, "
+            f"handoff_comment_id FROM jobs {ran} "
+            f"ORDER BY {epoch.sql('created_at')} IS NULL, {epoch.sql('created_at')}, rowid",
+            params,
+        )
+    ]
+    models: dict[str, str] = {}
+    if exposure.TABLE in tables:
+        models = dict(
+            connection.execute(
+                f"SELECT job_id, model FROM {exposure.TABLE} "
+                f"WHERE job_id IN (SELECT id FROM jobs {ran})",
                 params,
             )
-        ]
-        models: dict[str, str] = {}
-        if exposure.TABLE in tables:
-            models = dict(
-                connection.execute(
-                    f"SELECT job_id, model FROM {exposure.TABLE} "
-                    f"WHERE job_id IN (SELECT id FROM jobs {ran})",
-                    params,
-                )
+        )
+    verdicts: dict[Ticket, list[_Verdict]] = defaultdict(list)
+    if "verdict_heads" in tables:
+        verdict, lines, posted = _columns(
+            connection, "verdict_heads", "verdict", "changed_lines", "posted_at"
+        )
+        for head_repo, ticket_id, comment, value, changed in connection.execute(
+            f"SELECT repo, ticket_id, comment_id, {verdict}, {lines} "
+            f"FROM verdict_heads {on_repo} "
+            f"ORDER BY {epoch.sql(posted)} IS NULL, {epoch.sql(posted)}, rowid",
+            params,
+        ):
+            verdicts[(head_repo.lower(), ticket_id)].append(
+                _Verdict(str(comment), value, changed)
             )
-        verdicts: dict[Ticket, list[_Verdict]] = defaultdict(list)
-        if "verdict_heads" in tables:
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(verdict_heads)")}
-            verdict = "verdict" if "verdict" in columns else "NULL"
-            lines = "changed_lines" if "changed_lines" in columns else "NULL"
-            for head_repo, ticket_id, comment, value, changed in connection.execute(
-                f"SELECT repo, ticket_id, comment_id, {verdict}, {lines} "
-                f"FROM verdict_heads {on_repo} "
-                f"ORDER BY {epoch.sql('posted_at')} IS NULL, {epoch.sql('posted_at')}, rowid",
-                params,
-            ):
-                verdicts[(head_repo.lower(), ticket_id)].append(
-                    _Verdict(str(comment), value, changed)
-                )
-        first_ci: dict[Ticket, bool] = {}
-        if "ci_events" in tables:
-            for ci_repo, ticket_id, status in connection.execute(
-                f"SELECT repo, ticket_id, status FROM ci_events {on_repo} ORDER BY rowid", params
-            ):
-                first_ci.setdefault((ci_repo.lower(), ticket_id), status == "success")
-        telemetry: dict[str, _Telemetry] = {}
-        if "job_telemetry" in tables:
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
-            flag = "tokens_unknown" if "tokens_unknown" in columns else "NULL"
-            recipients = {job.id: job.recipient for job in jobs}
-            for job_id, harness, elapsed, *tokens, cost, unknown in connection.execute(
-                "SELECT job_id, harness, elapsed_seconds, tokens_in, tokens_cached, tokens_out, "
-                f"cost_usd, {flag} FROM job_telemetry WHERE job_id IN (SELECT id FROM jobs {ran})",
-                params,
-            ):
-                telemetry[job_id] = _telemetry(
-                    harness or recipients[job_id], elapsed, tokens, cost, unknown
-                )
+    first_ci: dict[Ticket, bool] = {}
+    if "ci_events" in tables:
+        for ci_repo, ticket_id, status in connection.execute(
+            f"SELECT repo, ticket_id, status FROM ci_events {on_repo} ORDER BY rowid", params
+        ):
+            first_ci.setdefault((ci_repo.lower(), ticket_id), status == "success")
+    telemetry: dict[str, _Telemetry] = {}
+    if "job_telemetry" in tables:
+        names = _columns(
+            connection, "job_telemetry", "job_id", "harness", "elapsed_seconds",
+            "tokens_in", "tokens_cached", "tokens_out", "cost_usd", "tokens_unknown",
+        )
+        recipients = {job.id: job.recipient for job in jobs}
+        for job_id, harness, elapsed, *tokens, cost, unknown in connection.execute(
+            f"SELECT {', '.join(names)} FROM job_telemetry "
+            f"WHERE {names[0]} IN (SELECT id FROM jobs {ran})",
+            params,
+        ):
+            telemetry[job_id] = _telemetry(
+                harness or recipients[job_id], elapsed, tokens, cost, unknown
+            )
 
     jobs = [job for job in jobs if job.detail.get("kind") != "merge-only"]
     planned = {job.ticket for job in jobs if job.action == "plan"}
@@ -180,73 +201,95 @@ def rows(db: Path, *, since: float | None = None, repo: str | None = None) -> li
         if any(v.changed_lines is not None for v in heads)
     }
 
-    groups: dict[tuple, list[_Job]] = defaultdict(list)
-    role_tickets: dict[Role, set[Ticket]] = defaultdict(set)
-    for job in jobs:
-        role = _ROLES.get(job.action)
-        if role is None or (
-            since is not None and (job.created_at is None or job.created_at < since)
-        ):
-            continue
-        key = (
-            role,
-            job.recipient,
-            _model(job, models.get(job.id)),
-            _risk(job),
-            job.ticket in planned,
-            _mark(job, role, samples.get(job.ticket)),
-        )
-        groups[key].append(job)
-        role_tickets[role].add(job.ticket)
-
-    report = []
-    for key, members in groups.items():
-        role = key[0]
-        tickets = {job.ticket for job in members}
-        if role == "review":
-            own = {(job.ticket, job.comment) for job in members}
-            counted = [
-                v.verdict for t in tickets for v in verdicts.get(t, ()) if (t, v.comment) in own
-            ]
-        else:
-            counted = [v.verdict for t in tickets for v in verdicts.get(t, ())]
-        everyone = len(role_tickets[role])
-        runs = [telemetry[job.id] for job in members if job.id in telemetry]
-        costs = [run.cost_usd for run in runs if run.cost_usd is not None]
-        measured = [run.tokens for run in runs if run.tokens is not None]
-        report.append(
-            Row(
-                *key,
-                tickets=len(tickets),
-                jobs=len(members),
-                share=Measure(len(tickets) / everyone, everyone),
-                rounds_to_approve=_mean([rounds[t] for t in tickets if t in rounds]),
-                verdicts=_mix(counted),
-                fix_rounds=_mean([fixes[t] for t in tickets]),
-                first_push_ci=_mean([first_ci[t] for t in tickets if t in first_ci]),
-                changed_lines=_mean([sizes[t] for t in tickets if t in sizes]),
-                elapsed_minutes=_mean(
-                    [run.elapsed_minutes for run in runs if run.elapsed_minutes is not None]
-                ),
-                tokens_in=_mean([tokens[0] for tokens in measured]),
-                tokens_cached=_mean([tokens[1] for tokens in measured]),
-                tokens_out=_mean([tokens[2] for tokens in measured]),
-                cost_usd=_mean(costs),
-                cost_estimated=any(run.cost_estimated for run in runs),
-                cost_unknown_jobs=len(members) - len(costs),
-                members=frozenset(tickets),
+    reports = []
+    for window in windows:
+        groups: dict[tuple, list[_Job]] = defaultdict(list)
+        role_tickets: dict[Role, set[Ticket]] = defaultdict(set)
+        for job in jobs:
+            role = _ROLES.get(job.action)
+            if role is None or not _in(window, job, role):
+                continue
+            key = (
+                role,
+                job.recipient,
+                _model(job, models.get(job.id)),
+                _risk(job),
+                job.ticket in planned,
+                _mark(job, role, samples.get(job.ticket)),
             )
-        )
-    return sorted(report, key=_order)
+            groups[key].append(job)
+            role_tickets[role].add(job.ticket)
+
+        report = []
+        for key, members in groups.items():
+            role = key[0]
+            tickets = {job.ticket for job in members}
+            if role == "review":
+                own = {(job.ticket, job.comment) for job in members}
+                counted = [
+                    v.verdict for t in tickets for v in verdicts.get(t, ()) if (t, v.comment) in own
+                ]
+            else:
+                counted = [v.verdict for t in tickets for v in verdicts.get(t, ())]
+            everyone = len(role_tickets[role])
+            runs = [telemetry[job.id] for job in members if job.id in telemetry]
+            costs = [run.cost_usd for run in runs if run.cost_usd is not None]
+            measured = [run.tokens for run in runs if run.tokens is not None]
+            report.append(
+                Row(
+                    *key,
+                    tickets=len(tickets),
+                    jobs=len(members),
+                    share=Measure(len(tickets) / everyone, everyone),
+                    rounds_to_approve=_mean([rounds[t] for t in tickets if t in rounds]),
+                    verdicts=_mix(counted),
+                    fix_rounds=_mean([fixes[t] for t in tickets]),
+                    first_push_ci=_mean([first_ci[t] for t in tickets if t in first_ci]),
+                    changed_lines=_mean([sizes[t] for t in tickets if t in sizes]),
+                    elapsed_minutes=_mean(
+                        [run.elapsed_minutes for run in runs if run.elapsed_minutes is not None]
+                    ),
+                    tokens_in=_mean([tokens[0] for tokens in measured]),
+                    tokens_cached=_mean([tokens[1] for tokens in measured]),
+                    tokens_out=_mean([tokens[2] for tokens in measured]),
+                    cost_usd=_mean(costs),
+                    cost_estimated=any(run.cost_estimated for run in runs),
+                    cost_unknown_jobs=len(members) - len(costs),
+                    members=frozenset(tickets),
+                )
+            )
+        reports.append(sorted(report, key=_order))
+    return reports
 
 
-def _detail(connection: sqlite3.Connection, job_id: str, raw: str | None) -> dict:
+def _in(window: Window, job: _Job, role: Role) -> bool:
+    if window.since is not None and (job.created_at is None or job.created_at < window.since):
+        return False
+    if window.mix is None:
+        return True
+    sample = _routing(job).get("sample")
+    draw = sample.get("review" if role == "review" else "build") if isinstance(sample, dict) else None
+    version = draw.get("shares_version") if isinstance(draw, dict) else None
+    return type(version) is type(window.mix) and version == window.mix
+
+
+def as_json(row: Row) -> dict:
+    return {key: value for key, value in asdict(row).items() if key != "members"}
+
+
+def _detail(connection: sqlite3.Connection, job_id: str, picked: str | None) -> dict:
+    fields = job_detail.as_object(picked) or {}
+    spilled = fields.pop(job_detail.MARKER, None)
+    detail = {key: value for key, value in fields.items() if value is not None}
+    names = [name for name in spilled if name in _DETAIL_KEYS] if isinstance(spilled, list) else []
+    if not names:
+        return detail
     try:
-        loaded = job_detail.load_row(connection, job_id, raw)
-        detail = json.loads(loaded) if loaded is not None else None
+        loaded = job_detail.load_row(connection, job_id, json.dumps({**detail, job_detail.MARKER: names}))
+        merged = json.loads(loaded) if loaded is not None else None
     except ValueError:
         return {}
-    return detail if isinstance(detail, dict) else {}
+    return merged if isinstance(merged, dict) else {}
 
 
 def _routing(job: _Job) -> dict:
@@ -269,6 +312,11 @@ def _risk(job: _Job) -> str | None:
 def _mark(job: _Job, role: Role, sample: Sample | None) -> Mark:
     draw = None if sample is None else sample.review if role == "review" else sample.build
     return "sampled" if draw is not None and draw.picked and job.recipient == draw.harness else "default"
+
+
+def _columns(connection: sqlite3.Connection, table: str, *names: str) -> list[str]:
+    present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    return [name if name in present else "NULL" for name in names]
 
 
 def _telemetry(
