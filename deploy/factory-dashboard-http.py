@@ -135,9 +135,11 @@ GET /api/ask?repo=&id=, with actions on, returns to the signed-in approver
 in wait.comment_id, read with his token: id, author, created_at, url, text
 (the body cut to 8000 characters), truncated and parsed. parsed holds the
 questions (text, options, default, tag) of the whole body when the comment is
-a kind=questions handoff, else {}. An unnamed id is 404 before GitHub is
-called. A comment is cached 60 seconds, and a session past 30 GitHub reads in
-a minute gets 429 rate-limited with retry_after.
+a kind=questions handoff. For a stop ask it holds the opening, the quotes
+(speaker, link, text) and the options (name, consequence). Otherwise it is
+{}. An unnamed id is 404 before GitHub is called. A comment is cached 60
+seconds, and a session past 30 GitHub reads in a minute gets 429
+rate-limited with retry_after.
 """
 
 from __future__ import annotations
@@ -147,6 +149,7 @@ import contextlib
 import hashlib
 import hmac
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -1811,6 +1814,23 @@ class AskedQuestion(NamedTuple):
     tag: str | None
 
 
+class StopQuote(NamedTuple):
+    speaker: str
+    link: str
+    text: str
+
+
+class AskOption(NamedTuple):
+    name: str
+    consequence: str
+
+
+class StopAsk(NamedTuple):
+    opening: str
+    quotes: tuple[StopQuote, ...]
+    options: tuple[AskOption, ...]
+
+
 ORCH_HEADER = re.compile(r"<!--\s*orch:v1\b\s*(.*?)\s*-->|`orch:v1\b\s*(.*?)\s*`")
 LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 TAGGED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
@@ -1820,6 +1840,15 @@ QUESTIONS_HEADING = re.compile(
     r"(?:#{1,6}\s*)?(?:\*\*)?(?P<asked>questions(?P<mark>:\*\*|\*\*:?|:)?(?:\s+(?P<rest>.*))?)",
     re.IGNORECASE,
 )
+STOP_OPENING = re.compile(
+    r"(?:The reviewer blocked .+ again in round \d+\."
+    r"|Round \d+ reached the review cap with .+ still blocking\."
+    r"|Blocking findings did not shrink in rounds \d+ and \d+: .+ still block\."
+    r"|The reviewer called .+ unsatisfiable in round \d+\.)"
+    r" Which option settles it\?"
+)
+SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
+OPTION_LINE = re.compile(r"- (.+?): (.*)")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
 
 
@@ -1911,7 +1940,32 @@ def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
     return [q for q in questions if not is_none_marker(q.text)]
 
 
+def parse_stop(body: str) -> StopAsk | None:
+    lines = body.splitlines()
+    if lines and ORCH_HEADER.fullmatch(lines[0].strip()):
+        lines = lines[1:]
+    parts = [list(group) for filled, group in itertools.groupby(lines, key=bool) if filled]
+    if len(parts) < 2 or len(parts[0]) != 1 or not STOP_OPENING.fullmatch(parts[0][0]):
+        return None
+    quotes = []
+    for speaker, *quoted in parts[1:-1]:
+        match = SPEAKER_LINE.fullmatch(speaker)
+        if match is None or not all(line.startswith(">") for line in quoted):
+            return None
+        text = "\n".join(line[1:].removeprefix(" ") for line in quoted)
+        quotes.append(StopQuote(match.group(1), match.group(2), text))
+    heading, *listed = parts[-1]
+    options = [OPTION_LINE.fullmatch(line) for line in listed]
+    if heading != "Options:" or not options or None in options:
+        return None
+    return StopAsk(parts[0][0], tuple(quotes), tuple(AskOption(*option.groups()) for option in options))
+
+
 def parse_ask(body: str) -> dict:
+    stop = parse_stop(body)
+    if stop is not None:
+        return {"kind": "stop", "opening": stop.opening, "quotes": [quote._asdict() for quote in stop.quotes],
+                "options": [option._asdict() for option in stop.options]}
     questions = parse_questions(body)
     if questions is not None:
         return {"kind": "questions", "questions": [question._asdict() for question in questions]}
