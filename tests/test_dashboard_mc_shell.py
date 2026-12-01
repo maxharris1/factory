@@ -101,7 +101,10 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert [text for _, text in links] == NAV_TEXTS
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
+    if name == "machine.html":
+        assert '<section class="panel" id="mc-fix" aria-label="Needs fixing">' in html
+    else:
+        assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
 
 
 @pytest.mark.parametrize("name", list(CURRENT))
@@ -208,9 +211,9 @@ def busy(seeded: dict) -> dict:
         ("8", "merged"),
     ], running=("1", "99"))
     snapshot["health"] = {"known": True, "components": [
-        {"component": "poller", "state": "up", "configured": True},
-        {"component": "relay", "state": "down", "configured": True},
-        {"component": "spare", "state": "down", "configured": False},
+        {"component": "poller", "device": "box", "state": "up", "configured": True},
+        {"component": "relay", "device": "box", "state": "down", "configured": True},
+        {"component": "spare", "device": "box", "state": "down", "configured": False},
     ]}
     snapshot["driver_inbox"] = [{"id": 1}, {"id": 2}]
     snapshot["attention"]["driver"] = {"count": 2, "more": 3}
