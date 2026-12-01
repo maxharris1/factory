@@ -9,8 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import render_pages, render_static_assets
+from lib import health
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
+from tests.pool_helpers import TARGET_MACHINES_YML
+from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _no_script, _snapshot, needs_node, run_harness
 
@@ -276,6 +279,34 @@ def test_an_unreachable_device_clears_on_the_next_poll(tmp_path: Path, base: dic
     assert "box cannot be reached" in _text(_script_fix(tmp_path / "before", out))
     inner = _script_fix(tmp_path / "after", out, [["poll", back]])
     assert _text(_body(inner)) == "Nothing needs fixing."
+
+
+def _collected(tmp_path: Path) -> dict:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(TARGET_MACHINES_YML.replace("    enabled: false\n", ""), encoding="utf-8")
+    store = health.HealthStore(db, devices={"pc", "box", "mac"}, clock=lambda: NOW - 40, uptime=lambda: None)
+    store.beat(health.DEVICE_PROBE, "pc", pid=7, interval=60)
+    store.checked(health.DEVICE_PROBE, "mac", pid=7, interval=60)
+    return collect_snapshot(db, tmp_path / "unused.log", now=NOW, machines_path=machines)
+
+
+def _failed_probe_first(inner: str) -> None:
+    assert _faults(inner)[0][0] == "mac cannot be reached"
+    assert "box cannot be reached" not in inner
+    assert "device-probe on box" in inner
+    assert "Last try 40s ago" in inner and "tried every 1m 00s" in inner
+    assert "— ago" not in inner
+
+
+def test_a_failed_probe_heads_the_list_and_a_device_never_tried_does_not(tmp_path: Path) -> None:
+    _failed_probe_first(_page_fix(_collected(tmp_path)))
+
+
+@needs_node
+def test_the_script_puts_a_failed_probe_ahead_of_a_device_never_tried(tmp_path: Path) -> None:
+    _failed_probe_first(_script_fix(tmp_path / "js", _collected(tmp_path)))
 
 
 EXTERNAL = [r"https?:", r"(?<![:\w])//[A-Za-z0-9.-]+\.[A-Za-z]", r"data:", r"@import", r"<style", r"\son\w+=",

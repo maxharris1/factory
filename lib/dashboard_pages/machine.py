@@ -32,7 +32,8 @@ def _plural(n: int, noun: str) -> str:
 
 def _out_of_reach(snapshot: dict) -> list[dict]:
     devices = (snapshot.get("slots") or {}).get("devices") or []
-    return [device for device in devices if device.get("probe") and device["probe"]["answered"] is False]
+    return [device for device in devices
+            if (probe := device.get("probe")) and probe["answered"] is False and probe["tried_at"] is not None]
 
 
 def _unreachable(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
