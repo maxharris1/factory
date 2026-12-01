@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from lib import maint_weekly
+from lib.queue import SQLiteJobQueue
+
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "wsl-weekly" / "wsl-steps.sh"
 DISPATCHER_DB = "/home/factory/.local/state/factory/orch.db"
 
@@ -51,12 +54,12 @@ WEEKLY = SCRIPT.with_name("weekly.ps1")
 KEEPALIVE = "GrokBot WSL Bots"
 HARNESS = r"""
 $cfg = $env:WEEKLY_CFG | ConvertFrom-Json
-$global:Now = [datetime]'2026-11-29T04:00:00'
+$global:Now = [datetime]$cfg.start
 $global:Drains = [Collections.Queue]::new([object[]]@($cfg.drain))
 $global:TaskState = 'Ready'
 function Ev($e) { Add-Content -Path $env:WEEKLY_EVENTS -Value $e }
 function Get-Date { param([string]$Format) if ($Format) { $global:Now.ToString($Format) } else { $global:Now } }
-function Start-Sleep { param([int]$Seconds) $global:Now = $global:Now.AddSeconds($Seconds) }
+function Start-Sleep { param([int]$Seconds) $global:Now = $global:Now.AddSeconds($Seconds + $cfg.sleep_extra) }
 function Get-TimeZone { [pscustomobject]@{ Id = 'test' } }
 function Disable-ScheduledTask {
   [CmdletBinding()] param([string]$TaskName)
@@ -117,7 +120,7 @@ def run_weekly(tmp_path, code, **scenario):
     pwsh = shutil.which("pwsh")
     if pwsh is None:
         pytest.skip("pwsh is not installed")
-    cfg = {"drain": [0, 0], "drain_rest": 0, "dbbackup": 0, "diskpart": 0,
+    cfg = {"start": "2026-11-29T04:00:00", "sleep_extra": 0, "drain": [0, 0], "drain_rest": 0, "dbbackup": 0, "diskpart": 0,
            "start_services": 0, "throw_on": None, "disable": "ok", "record": 0, **scenario}
     base = tmp_path / "maint-weekly"
     base.mkdir()
@@ -137,7 +140,7 @@ def run_weekly(tmp_path, code, **scenario):
     assert result.returncode == code and "=== done" in log, result.stdout + result.stderr + log
     [run] = [json.loads(line) for line in record.read_text().splitlines()]
     assert {k: run[k] for k in SIZES} == SIZES, run
-    assert run["run_id"] == "20261129T0400", run
+    maint_weekly.parse_run(run)
     return events.read_text().splitlines(), log, run
 
 
@@ -184,3 +187,23 @@ def test_a_failed_record_step_fails_the_job(tmp_path):
     _, log, run = run_weekly(tmp_path, 1, record=1)
     assert run["outcome"] == "shrunk", run
     assert "record failed (exit 1)" in log, log
+
+
+def test_a_busy_run_that_crosses_the_cutoff_between_checks_is_a_named_skip(tmp_path):
+    events, _, run = run_weekly(tmp_path, 0, start="2026-11-29T06:44:59", sleep_extra=1, drain=[], drain_rest=10)
+    assert run["outcome"] == "skipped" and run["reason"] == "busy at the 7:00 AM cutoff", run
+    assert not [e for e in events if e in SHRINK_STEPS], events
+
+
+def test_two_failed_runs_in_one_minute_each_wake_the_driver_once(tmp_path):
+    runs = []
+    for start in ("2026-11-29T04:00:05", "2026-11-29T04:00:49"):
+        (tmp_path / start).mkdir()
+        runs.append(run_weekly(tmp_path / start, 1, start=start, dbbackup=1)[2])
+    db = tmp_path / "orch.db"
+    job_queue = SQLiteJobQueue(db, clock=lambda: 0.0)
+    for run in (*runs, runs[0]):
+        maint_weekly.record(db, maint_weekly.parse_run(run), "owner/factory", 0.0)
+    with job_queue.connect() as connection:
+        [(count,)] = connection.execute("SELECT COUNT(*) FROM jobs WHERE action = 'maint-weekly-failed'")
+    assert count == 2, runs

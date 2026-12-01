@@ -53,7 +53,7 @@ def job_queue(tmp_path: Path) -> SQLiteJobQueue:
 
 
 def test_a_failed_run_raises_one_flag_naming_the_error_and_queues_one_grok_wake(job_queue: SQLiteJobQueue) -> None:
-    maint_weekly.record(job_queue, run(), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(), REPO, NOW)
     assert flags(job_queue) == [(*FLAG, BACKUP_ERROR, NOW)]
     [(action, recipient, ticket, dedupe, timeout, detail)] = wakes(job_queue)
     assert (action, recipient, ticket, dedupe, timeout) == (
@@ -65,25 +65,25 @@ def test_a_failed_run_raises_one_flag_naming_the_error_and_queues_one_grok_wake(
 
 
 def test_recording_the_same_run_twice_leaves_one_wake_and_one_flag(job_queue: SQLiteJobQueue) -> None:
-    maint_weekly.record(job_queue, run(), REPO, NOW)
-    maint_weekly.record(job_queue, run(), REPO, NOW + 60)
+    maint_weekly.record(Path(job_queue.path), run(), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(), REPO, NOW + 60)
     assert len(wakes(job_queue)) == 1
     assert flags(job_queue) == [(*FLAG, BACKUP_ERROR, NOW)]
 
 
 def test_a_new_failed_run_queues_a_second_wake(job_queue: SQLiteJobQueue) -> None:
-    maint_weekly.record(job_queue, run(), REPO, NOW)
-    maint_weekly.record(job_queue, run(run_id="20261206T0400", reason="compact failed"), REPO, NOW + 7 * 86400)
+    maint_weekly.record(Path(job_queue.path), run(), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(run_id="20261206T0400", reason="compact failed"), REPO, NOW + 7 * 86400)
     assert [row[3] for row in wakes(job_queue)] == [
         "maint-weekly-failed:owner/factory:20261129T0400", "maint-weekly-failed:owner/factory:20261206T0400"]
     assert flags(job_queue) == [(*FLAG, "compact failed", NOW)]
 
 
 def test_a_shrunk_run_clears_the_flag_and_a_skipped_run_leaves_it(job_queue: SQLiteJobQueue) -> None:
-    maint_weekly.record(job_queue, run(), REPO, NOW)
-    maint_weekly.record(job_queue, run(run_id="b", outcome="skipped", reason="busy at the 7:00 AM cutoff"), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(run_id="b", outcome="skipped", reason="busy at the 7:00 AM cutoff"), REPO, NOW)
     assert len(flags(job_queue)) == 1
-    maint_weekly.record(job_queue, run(run_id="c", outcome="shrunk", reason="compacted; services up"), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(run_id="c", outcome="shrunk", reason="compacted; services up"), REPO, NOW)
     assert flags(job_queue) == []
     assert len(wakes(job_queue)) == 1
 
@@ -95,14 +95,14 @@ def test_a_shrunk_run_clears_the_flag_and_a_skipped_run_leaves_it(job_queue: SQL
 ])
 def test_every_run_writes_the_summary_with_sizes_and_reason(
         job_queue: SQLiteJobQueue, outcome: str, reason: str) -> None:
-    maint_weekly.record(job_queue, run(outcome=outcome, reason=reason, vhdx_after=250 * GIB), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(outcome=outcome, reason=reason, vhdx_after=250 * GIB), REPO, NOW)
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(NOW))
     assert summary(job_queue) == (
         f"{stamp} {outcome}: {reason}; vhdx 300.0 GB -> 250.0 GB; WSL used 120.0 GB -> 118.0 GB\n")
 
 
 def test_a_missing_size_reads_unknown(job_queue: SQLiteJobQueue) -> None:
-    maint_weekly.record(job_queue, run(outcome="skipped", used_after=None), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(outcome="skipped", used_after=None), REPO, NOW)
     assert "WSL used 120.0 GB -> unknown" in summary(job_queue)
 
 
@@ -127,6 +127,7 @@ def orch_record(monkeypatch, capsys, db: Path, stdin: str, repo: str | None = RE
 
 def test_the_cli_records_a_failed_run_from_stdin(tmp_path: Path, monkeypatch, capsys) -> None:
     db = tmp_path / "orch.db"
+    SQLiteJobQueue(db, clock=time.time)
     code, err = orch_record(monkeypatch, capsys, db, json.dumps(RUN))
     assert (code, err) == (0, "")
     job_queue = SQLiteJobQueue(db, clock=time.time)
@@ -142,13 +143,14 @@ def test_the_cli_exits_1_on_bad_json(tmp_path: Path, monkeypatch, capsys) -> Non
 
 
 def test_the_cli_exits_1_when_a_failed_run_cannot_wake_anyone(tmp_path: Path, monkeypatch, capsys) -> None:
+    SQLiteJobQueue(tmp_path / "orch.db", clock=time.time)
     code, err = orch_record(monkeypatch, capsys, tmp_path / "orch.db", json.dumps(RUN), repo=None)
     assert code == 1 and "no wake" in err
     assert BACKUP_ERROR in (tmp_path / "maint-weekly-last.txt").read_text()
 
 
 def test_mission_control_lists_the_failed_shrink(job_queue: SQLiteJobQueue, tmp_path: Path) -> None:
-    maint_weekly.record(job_queue, run(), REPO, NOW)
+    maint_weekly.record(Path(job_queue.path), run(), REPO, NOW)
     log = tmp_path / "poller.log"
     log.write_text("")
     snapshot = collect_snapshot(Path(job_queue.path), log, now=NOW)
@@ -159,7 +161,7 @@ def test_mission_control_lists_the_failed_shrink(job_queue: SQLiteJobQueue, tmp_
 def test_an_undelivered_failed_shrink_wake_that_times_out_is_not_retried(tmp_path: Path) -> None:
     world = poller(tmp_path, sign_ins=False)
     world.dispatcher.grok_delivery = RaisingGrokDelivery(OSError("webhook down"))
-    maint_weekly.record(world.queue, run(), REPO, 60.0)
+    maint_weekly.record(Path(world.queue.path), run(), REPO, 60.0)
     world.poll(60.0)
     for at in (DAY + 60.0, DAY + 120.0):
         world.poll(at)
@@ -167,3 +169,23 @@ def test_an_undelivered_failed_shrink_wake_that_times_out_is_not_retried(tmp_pat
             rows = [tuple(row) for row in connection.execute(
                 "SELECT action, state, failure_handled, attempt FROM jobs ORDER BY created_at")]
             assert rows == [("maint-weekly-failed", "failed", 1, 1)]
+
+
+@pytest.mark.parametrize("outcome,code", [("failed", 1), ("skipped", 0), ("shrunk", 1)])
+def test_a_corrupt_dispatcher_db_still_gets_the_summary(tmp_path: Path, monkeypatch, capsys, outcome, code) -> None:
+    db = tmp_path / "orch.db"
+    db.write_text("not a database")
+    (tmp_path / "maint-weekly-last.txt").write_text("previous Sunday\n")
+    got, _ = orch_record(monkeypatch, capsys, db, json.dumps({**RUN, "outcome": outcome}))
+    assert got == code
+    assert BACKUP_ERROR in (tmp_path / "maint-weekly-last.txt").read_text()
+    assert db.read_text() == "not a database"
+
+
+@pytest.mark.parametrize("outcome,code", [("failed", 1), ("skipped", 0), ("shrunk", 0)])
+def test_recording_never_creates_the_dispatcher_db(tmp_path: Path, monkeypatch, capsys, outcome, code) -> None:
+    db = tmp_path / "orch.db"
+    got, _ = orch_record(monkeypatch, capsys, db, json.dumps({**RUN, "outcome": outcome, "reason": "dry run"}))
+    assert got == code
+    assert "dry run" in (tmp_path / "maint-weekly-last.txt").read_text()
+    assert not db.exists() and [p.name for p in tmp_path.iterdir()] == ["maint-weekly-last.txt"]

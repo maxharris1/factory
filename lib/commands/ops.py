@@ -39,7 +39,6 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.orch_yml import parse_bind
-from lib.queue import SQLiteJobQueue
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
 from lib.wait import WaitError
@@ -388,7 +387,7 @@ def _maint_weekly(argv: list[str]) -> int:
     try:
         run = maint_weekly.parse_run(json.loads(sys.stdin.read()))
         repo = self_deploy.own_repo()
-        maint_weekly.record(SQLiteJobQueue(args.db, clock=time.time), run, repo, time.time())
+        maint_weekly.record(args.db, run, repo, time.time())
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"{prog}: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1

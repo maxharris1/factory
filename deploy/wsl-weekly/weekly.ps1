@@ -37,7 +37,7 @@ function Finish($outcome, $reason) {
   exit $(if ($outcome -eq 'failed' -or -not $recorded) { 1 } else { 0 })
 }
 
-$runId = Get-Date -Format 'yyyyMMddTHHmm'
+$runId = "$(Get-Date -Format 'yyyyMMddTHHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 L "=== start $(if ($DryRun) {'(DRY RUN)'}) user=$env:USERNAME tz=$((Get-TimeZone).Id)"
 $vBefore = (Get-Item $vhdx).Length
 $uBefore = UsedBytes
@@ -80,9 +80,10 @@ try {
       L 'work appeared while stopping services; restarting them and waiting'
       W 'factory' 'start-services' | Out-Null
     }
-    if ((Get-Date).AddMinutes(15) -ge $deadline) { $skip = 'busy at the 7:00 AM cutoff'; L "still $skip; skipping shrink"; break }
+    if ((Get-Date).AddMinutes(15) -ge $deadline) { break }
     Start-Sleep -Seconds 900
   }
+  if (-not ($idle -or $err -or $skip)) { $skip = 'busy at the 7:00 AM cutoff'; L "still $skip; skipping shrink" }
   if ($idle) {
     if (Test-Path $lnk) { Rename-Item $lnk "$lnk.disabled"; L 'startup lnk disabled' }
     if (Test-Path $dk) { $o = Plain (& $dk desktop stop 2>&1); L "docker desktop stop exit $LASTEXITCODE $o" }

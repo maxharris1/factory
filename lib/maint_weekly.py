@@ -54,8 +54,13 @@ def summary_line(run: Run, now: float) -> str:
             f"WSL used {size(run.used_before)} -> {size(run.used_after)}")
 
 
-def record(queue: SQLiteJobQueue, run: Run, repo: str | None, now: float) -> Job | None:
-    _write(Path(queue.path).parent / SUMMARY, summary_line(run, now) + "\n")
+def record(db: Path, run: Run, repo: str | None, now: float) -> Job | None:
+    _write(db.parent / SUMMARY, summary_line(run, now) + "\n")
+    if run.outcome == "skipped" or (run.outcome == "shrunk" and not db.exists()):
+        return None
+    if not db.exists():
+        raise FileNotFoundError(f"no dispatcher database at {db}")
+    queue = SQLiteJobQueue(db, clock=lambda: now)
     job = None
     with contextlib.closing(queue.connect()) as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -94,7 +99,7 @@ def _request(repo: str, run: Run, dedupe: str) -> JobRequest:
     return JobRequest(
         repo=repo,
         ticket_id="maint-weekly",
-        action=MAINT_WEEKLY_FAILED,
+        action="maint-weekly-failed",
         recipient="grok",
         source_comment_id=dedupe,
         timeout_seconds=24 * 60 * 60,

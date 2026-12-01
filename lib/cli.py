@@ -406,8 +406,10 @@ maint-weekly record --db PATH
   used_before, used_after in bytes or null. Writes the one-line summary to
   maint-weekly-last.txt beside PATH. A failed run raises maint-weekly-failed
   in needs-attention and queues one grok wake per run_id; a shrunk run
-  clears the flag. Exit 1 on a bad payload, a failed write, or a failed run
-  when no wake could be queued (this checkout's origin names no repo).
+  clears the flag. Never creates PATH; the summary is written first. Exit 1
+  on a bad payload, a failed write, a missing PATH on a failed run, an
+  unreadable PATH, or a failed run when no wake could be queued (this
+  checkout's origin names no repo).
 
 db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
   Move bulky job detail out of the database (#653, #1777). --dry-run opens
