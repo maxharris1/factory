@@ -102,7 +102,7 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert [text for _, text in links] == NAV_TEXTS
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    if name in mc_shell.BUILT_SCREENS or name in ("inbox.html", "machine.html"):
+    if name in mc_shell.BUILT_SCREENS or name in ("inbox.html", "machine.html", "story.html"):
         assert "mc-todo" not in html
     else:
         assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
