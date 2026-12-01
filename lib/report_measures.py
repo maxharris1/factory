@@ -1,6 +1,8 @@
 import sqlite3
+from typing import NamedTuple
 
 from lib import epoch
+from lib.dispatch.types import CHECK_FAILED
 from lib.eval_report import NoRatio, percentile, shipped
 
 APPROVER_STATES = frozenset({"waiting-max", "awaiting-ok", "capped", "blocked"})
@@ -9,6 +11,18 @@ UNKNOWN = "unknown"
 
 Key = tuple[str, str]
 Schema = dict[str, set[str]]
+
+
+class CiJob(NamedTuple):
+    key: Key
+    run_id: str | None
+    queued: float | None
+    started: float | None
+    completed: float | None
+    failed: bool
+    placed: tuple[float | None, ...]
+
+
 _APPROVER_SQL = ", ".join(f"'{state}'" for state in sorted(APPROVER_STATES))
 _TABLES = (
     "ticket_transitions",
@@ -17,6 +31,7 @@ _TABLES = (
     "ticket_state",
     "jobs",
     "job_telemetry",
+    "ci_job_history",
 )
 
 
@@ -38,7 +53,9 @@ def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
         name: _flow_window(shipped_spans, working, moves, shipped_states, handled, now - span, now)
         for name, span in WINDOWS
     }
-    return {"wait_on_approver": wait, "flow": flow}
+    jobs = _ci_jobs(connection, schema)
+    ci = {name: _ci_window(jobs, set(moves), now - span, now) for name, span in WINDOWS}
+    return {"wait_on_approver": wait, "flow": flow, "ci": ci}
 
 
 def _schema(connection: sqlite3.Connection) -> Schema:
@@ -129,6 +146,54 @@ def _window(
         "p50_seconds": _seconds(percentile(values, 0.5)),
         "p90_seconds": _seconds(percentile(values, 0.9)),
         "excluded": len(untimed),
+    }
+
+
+def _ci_jobs(connection: sqlite3.Connection, schema: Schema) -> list[CiJob]:
+    if not _has(
+        schema,
+        ci_job_history={
+            "repo",
+            "ticket_id",
+            "run_id",
+            "queued_at",
+            "started_at",
+            "completed_at",
+            "conclusion",
+            "seen_at",
+        },
+    ):
+        return []
+    jobs = []
+    for repo, ticket_id, run_id, queued, started, completed, conclusion, seen in connection.execute(
+        "SELECT lower(repo), ticket_id, run_id, epoch(queued_at), epoch(started_at), "
+        "epoch(completed_at), conclusion, epoch(seen_at) FROM ci_job_history"
+    ):
+        placed = tuple(at for at in (queued, started, completed) if at is not None) or (seen,)
+        failed = conclusion in CHECK_FAILED
+        jobs.append(CiJob((repo, str(ticket_id)), run_id, queued, started, completed, failed, placed))
+    return jobs
+
+
+def _ci_window(jobs: list[CiJob], timed: set[Key], since: float, now: float) -> dict[str, object]:
+    def within(at: float | None) -> bool:
+        return at is not None and since <= at <= now
+
+    seen = [job for job in jobs if any(within(at) for at in job.placed)]
+    counted = [job for job in seen if job.key in timed]
+    waits = [job.started - job.queued for job in counted if job.queued is not None and within(job.started)]
+    red = {
+        (job.key[0], job.run_id)
+        for job in counted
+        if job.failed and job.run_id is not None and within(job.completed)
+    }
+    return {
+        "since": since,
+        "runner_waits": len(waits) if seen else UNKNOWN,
+        "runner_wait_p50_seconds": _seconds(percentile(waits, 0.5)),
+        "runner_wait_p90_seconds": _seconds(percentile(waits, 0.9)),
+        "red_runs": len(red) if seen else UNKNOWN,
+        "excluded": len({job.key for job in seen if job.key not in timed}),
     }
 
 
