@@ -36,6 +36,7 @@ WRITERS = {
     "update-queued": "lib/dispatch/merge_queue.py",
     "update-failed": "lib/dispatch/merge_queue.py",
     "update-conflicts-anew": "lib/dispatch/merge_queue.py",
+    "update-base-workflow-anew": "lib/dispatch/merge_queue.py",
     "plan-check": "lib/dispatch/plan.py",
     "plan-gap": "lib/dispatch/plan.py",
     "plan-auto-split": "lib/dispatch/plan.py",

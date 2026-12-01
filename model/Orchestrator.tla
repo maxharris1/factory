@@ -1037,6 +1037,16 @@ UpdateNonTrivial ==
 
 \* #130. An update fails (the job fails, its ready is still dirty, or no ready
 \* arrives). Once: one more update. Twice: stuck, update-failed-2.
+\* Two exits are not failures: a ready whose PR conflicts after a later merge
+\* (#559, update-conflicts-anew) and a ready whose CI is stale after a base
+\* workflow change (#2399, update-base-workflow-anew) go back to merge-queue
+\* with counts and approval unchanged (the approval is not carried to the new
+\* head) and update_from_head kept. The model abstracts them as stutter steps:
+\* the queue's next eligible pass, which may come only after the members ahead
+\* of the ticket move, queues one more update (updating again with the same
+\* counters, flags and approval), and a head that comes clean or whose CI
+\* finishes first is settled as its ready would have been (UpdateTrivial,
+\* UpdateNonTrivial, or a CI fix).
 UpdateRetry ==
   /\ "T6" \notin Omit
   /\ state = "updating"
