@@ -23,6 +23,8 @@ from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_a
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 
 PAGES = [page.name for page in mc_shell.MC_PAGES]
+LINE = {f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")}
+STRIPS = {"floor.html": {"caret", "band"} | LINE, "inbox.html": {"caret", "band"}}
 
 CLOCK = r"""
 window.__clock = 5000;
@@ -291,7 +293,7 @@ def test_strips_hold_a_still_frame_under_reduced_motion(tmp_path: Path, name: st
         _rerendered(chrome, site)
         time.sleep(0.3)
         after_poll = chrome.run(FRAMES)
-    assert set(first) == {"caret", "band"}
+    assert set(first) == STRIPS[name]
     assert all(strip["lit"] for strip in first.values()), first
     assert later == first
     assert after_poll == first
@@ -320,6 +322,7 @@ def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name
         chrome.run("window.__clock = 9500; true")
         time.sleep(0.3)
         moved = chrome.run(FRAMES)
+    assert set(before) == STRIPS[name]
     assert after == before
     assert moved["band"]["frame"] != before["band"]["frame"]
 

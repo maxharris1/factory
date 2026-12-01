@@ -1821,15 +1821,15 @@ def test_tracked_budget_deferral_keeps_cached_and_github_tickets() -> None:
 
     assert len(
         [ticket for ticket in found if ticket.ticket_id.startswith("AUT-")]
-    ) == 19
+    ) == 14
     assert any(ticket.ticket_id == "AUT-cached" for ticket in found)
     assert any(ticket.ticket_id == "12" for ticket in found)
     assert errors == []
-    assert {f"AUT-{index:03d}" for index in range(18)} <= {
+    assert {f"AUT-{index:03d}" for index in range(13)} <= {
         ticket.ticket_id for ticket in found
     }
     source.end_cycle()
-    assert deferrals == ["Linear poll budget deferred tracked ticket x23"]
+    assert deferrals == ["Linear poll budget deferred tracked ticket x28"]
 
 
 def test_tracked_budget_rotation_serves_every_ticket() -> None:
@@ -1863,13 +1863,13 @@ def test_tracked_budget_rotation_serves_every_ticket() -> None:
         for index in range(41)
     )
 
-    for _cycle in range(3):
+    for _cycle in range(4):
         source.begin_cycle()
         source.tracked_tickets(refs)
         reads_by_cycle.append(list(current_reads))
         current_reads.clear()
 
-    assert all(len(reads) == 18 for reads in reads_by_cycle)
+    assert all(len(reads) == 13 for reads in reads_by_cycle)
     assert reads_by_cycle[0] != reads_by_cycle[1]
     assert {
         identifier
@@ -2087,9 +2087,9 @@ def test_linear_rate_limit_uses_retry_after_backoff(
     ),
     [
         (5, 1, 2, 360, 169_140),
-        (25, 5, 10, 1_080, 730_020),
-        (100, 20, 40, 1_080, 650_460),
-        (500, 20, 460, 1_080, 730_020),
+        (25, 5, 10, 903, 592_137),
+        (100, 20, 40, 1_027, 609_173),
+        (500, 20, 460, 909, 596_811),
     ],
 )
 def test_linear_poll_hour_stays_within_shared_budget(
