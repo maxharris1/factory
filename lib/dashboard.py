@@ -22,7 +22,8 @@ Secrets: only allowlisted columns are selected (never comment bodies or
 environment values, and of a head only the 7-character short sha in `ci_runs`; the environment is not read except for the
 ORCH_* path variables). SQLite takes the `round` field out of jobs.detail
 with json_extract, so no detail value is read into Python; the round is
-kept only when it is digits/digits.
+kept only when it is digits/digits. The harness report takes only kind,
+risk and routing out of it the same way (lib/harness_report.py).
 Every free-text value (stuck reasons, poll_errors, deferrals, log lines)
 goes through `redact`. It runs its rules
 on the text as written and again on a decoded copy (percent and JSON
@@ -211,7 +212,7 @@ import yaml
 
 from lib import account_doctor, attention, disk_wake, epoch, exposure, maint_weekly
 from lib import health as component_health
-from lib import live_settings, routing_settings
+from lib import harness_report, live_settings, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -238,7 +239,7 @@ from lib.dispatch.constants import (
     OK_OUTCOMES,
     OK_WITHOUT_APPROVE,
 )
-from lib.ci_lane import ci_lane
+from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
@@ -974,6 +975,15 @@ def collect_snapshot(
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
         routing_editor = routing_settings.editor(connection, routing_path, now=now)
+        mix = routing_settings.mix(connection)
+        version = "defaults" if mix["version"] is None else mix["version"]
+        week, current = harness_report.windowed(
+            connection,
+            [
+                harness_report.Window(since=now - HARNESS_REPORT_WINDOW),
+                harness_report.Window(since=mix["saved_at"], mix=version),
+            ],
+        )
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -1106,6 +1116,18 @@ def collect_snapshot(
         "accounts": accounts,
         "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing),
         "routing_editor": routing_editor,
+        "mix": mix,
+        "harness_report": {
+            "last_7_days": {
+                "since": now - HARNESS_REPORT_WINDOW,
+                "rows": [harness_report.as_json(row) for row in week],
+            },
+            "since_mix": {
+                "version": mix["version"],
+                "since": mix["saved_at"],
+                "rows": [harness_report.as_json(row) for row in current],
+            },
+        },
         RECORDS: records,
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
@@ -1183,17 +1205,20 @@ def _ci_waits(connection: sqlite3.Connection, now: float) -> dict[tuple[str, str
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ci_waits)")}
     next_round = "next_round" if "next_round" in columns else "NULL"
     for row in connection.execute(
-        f"SELECT repo, ticket_id, reason, checks, since, {next_round} AS next_round FROM ci_waits"
+        f"SELECT repo, ticket_id, head, reason, checks, since, {next_round} AS next_round FROM ci_waits"
     ):
         try:
             names = json.loads(row["checks"])
         except ValueError:
             names = []
+        reason, head = _enum(row["reason"], CI_WAIT_REASONS), str(row["head"])
         found[(str(row["repo"]).casefold(), str(row["ticket_id"]))] = {
-            "reason": _enum(row["reason"], CI_WAIT_REASONS),
+            "reason": reason,
             "checks": [_clean(name, 80) for name in names] if isinstance(names, list) else [],
             "waiting_seconds": _age(now, row["since"]),
+            "head_short": head[:7] if _CI_HEAD.fullmatch(head) else None,
             **({"round": int(row["next_round"])} if row["next_round"] is not None else {}),
+            **({"cause": CI_WAIT_CAUSE[reason]} if reason in CI_WAIT_CAUSE else {}),
         }
     return found
 
@@ -1263,6 +1288,7 @@ CI_RUNNER_KINDS = ("self-hosted", "github-hosted", "none")
 CI_RUNNER_STATUSES = ("online", "offline")
 CI_POOL_STALE_SECONDS = 300
 CI_FAILURE_WINDOW = 86400
+HARNESS_REPORT_WINDOW = 7 * 86400
 RECENT_CI_FAILURES = 10
 CI_TESTS_SHOWN = 5
 _CI_ID = re.compile(r"[0-9]{1,20}")
@@ -2283,10 +2309,10 @@ def _read_db(
     paused: list[dict] = []
     ticket_info: dict[tuple[str, str], TicketInfo] = {}
     waiting_on: dict[tuple[str, str], str] = {}
+    ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
     if "tracked_tickets" in tables and "ticket_state" in tables:
         approvers = _hold_approvers(connection)
         wait_facts = max_actions.wait_facts(connection)
-        ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
         no_ci_bases = _no_ci_bases(connection, tables) if "no_ci_bases" in tables else {}
         state_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
         stuck_at = ", ".join([
@@ -2436,6 +2462,8 @@ def _read_db(
         item["flow"] = flows[key]
         if key in retries:
             item["retries"] = retries[key]
+        if ci_cause := ci_waits.get(key, {}).get("cause"):
+            item["ci_cause"] = ci_cause
     spent = ticket_totals(connection)
     ticket_records = {
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart)
