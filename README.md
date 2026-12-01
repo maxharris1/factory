@@ -1065,11 +1065,11 @@ the claim, with no model turn and no message to any bot. The harness posts its
   Claude and Cursor commands run exactly as configured.
 - **Every device (issue #85).** The autostart waiter claims through the whole
   device pool, so the least-loaded device takes the job. On a remote device
-  it runs `orch job run` without `--worktree` (the harness starts over the
-  bot's own SSH alias, "Remote start"), and the brief says the working
-  directory is `$ORCH_JOB_WORKDIR`. That device has no `orch.db`, so the
-  harness ends its output with `ORCH-HANDOFF: <comment-id>` (or
-  `ORCH-HANDOFF: failed`); the output returns over SSH into `run.log`, and
+  it runs `orch job run` with `--worktree`, as on the box (the harness
+  starts over the bot's own SSH alias, "Remote start", in the job's checkout
+  there), and the brief says the working directory is `$ORCH_JOB_WORKTREE`.
+  That device has no `orch.db`, so the harness ends its output with
+  `ORCH-HANDOFF: <comment-id>` (or `ORCH-HANDOFF: failed`); the output returns over SSH into `run.log`, and
   when the run ends the waiter runs `orch job done` on the box: done with
   that id only when `orch job run` exited 0 and the marker is the last line
   of this run's output (`run.log` from where this run began; the runner's
