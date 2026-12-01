@@ -171,7 +171,7 @@ def _chip(text: object, cls: str = "muted") -> str:
 
 
 def checks_named(ci: dict) -> str:
-    return ", ".join(ci["checks"]) or "checks pending"
+    return ci.get("cause") or ", ".join(ci["checks"]) or "checks pending"
 
 
 def checks_link(ticket: dict) -> str:

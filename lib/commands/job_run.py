@@ -1,0 +1,218 @@
+"""orch job run handler and the job proof checks it shares with orch job."""
+
+from __future__ import annotations
+
+import os
+import signal
+import sqlite3
+import stat
+import sys
+from collections.abc import Callable
+from typing import Any
+
+from lib import job_run, job_token, placed_run
+from lib.job_state import record_job_event
+from lib.queue import SLOTS_TABLE, Proof, QueueError, SQLiteJobQueue, require_proof
+from lib.wait import WaitError, retry_locked
+
+MAX_BRIEF_BYTES = 1024 * 1024
+
+
+def _proof_refusal(queue: SQLiteJobQueue, job_id: str) -> str | None:
+    """Why this process may not write to a running job, or None when it may (#127).
+
+    A running job takes heartbeat, done and job run only from a process
+    whose ORCH_JOB_PROOF (lib/job_token.py) matches the claim's token
+    (jobs.claim_token_hash) or its autostart run's token (the slot's
+    run_token_hash, #96). Only hashes are compared. There is no
+    process-tree check: a sandbox in its own PID namespace (Codex) cannot
+    see the run, but it inherits the token.
+    """
+    with queue.connect() as connection:
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        slot = (
+            connection.execute(
+                f"SELECT * FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if _has_slots(connection)
+            else None
+        )
+    if row is None:
+        raise QueueError(f"unknown job {job_id!r}")
+    if row["state"] != "running":
+        return None
+    # Codex PR #82 r2 F2.4: this path never opens a DevicePool or an
+    # initializing queue, so a column may predate this code; it reads as NULL.
+    claim_hash = _slot_value(row, "claim_token_hash")
+    run_hash = _slot_value(slot, "run_token_hash")
+    token = job_token.presented(os.environ)
+    if job_token.matches(token, claim_hash) or job_token.matches(token, run_hash):
+        return None
+    autostart = _slot_value(slot, "autostart_pid")
+    if autostart is not None:
+        if run_hash is None:
+            why = (
+                "its claim has no run token (claimed before run tokens, #96, or its "
+                "orch job run has not started), so no ORCH_JOB_PROOF can finish it"
+            )
+        elif token is None:
+            why = "this process has no ORCH_JOB_PROOF from that run"
+        else:
+            why = "the ORCH_JOB_PROOF this process holds is not that run's"
+        return (
+            f"job {job_id} was claimed by its autostart waiter (pid {autostart}), "
+            "whose harness run finishes it; only that run may call orch job done, so a "
+            f"bot turn must not run or post for it; {why}. Nothing changed"
+        )
+    if claim_hash is None and run_hash is None:
+        why = (
+            "its claim has no token (claimed before claim tokens, #127), "
+            "so no ORCH_JOB_PROOF can prove it; T6 ends it"
+        )
+    elif token is None:
+        why = "this process has no ORCH_JOB_PROOF"
+    else:
+        why = "the ORCH_JOB_PROOF this process holds is not this claim's"
+    return (
+        f"job {job_id} is running under a claim this process cannot prove; run it "
+        f"with ORCH_JOB_PROOF set to the proof orch wait printed; {why}. Nothing changed"
+    )
+
+
+def _slot_value(slot: sqlite3.Row | None, name: str) -> Any:
+    """A slot column, or None when there is no slot or the column predates it."""
+    if slot is None or name not in slot.keys():
+        return None
+    return slot[name]
+
+
+def _has_slots(connection: sqlite3.Connection) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (SLOTS_TABLE,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _settle_box(
+    queue: SQLiteJobQueue,
+    job_id: str,
+    owner: str,
+    log: Callable[[str], None],
+    live: Callable[[], int | None],
+    proof: Proof,
+) -> None:
+    """Fail an ended box run's job for T6, unless `live` names a worker that still runs.
+
+    #199: then the poller's dead-job check fails it once the worker is gone,
+    so no retry starts beside it.
+    """
+    pid = live()
+    if pid is not None:
+        log(f"worker pid {pid} still runs; job {job_id} not failed while it runs")
+        return
+    _fail_unfinished(queue, job_id, owner, log, proof)
+
+
+def _fail_unfinished(
+    queue: SQLiteJobQueue,
+    job_id: str,
+    owner: str,
+    log: Callable[[str], None],
+    proof: Proof,
+) -> None:
+    """An autostart run whose command ended without `orch job done` goes to T6 now (#80)."""
+    try:
+        with queue.connect() as connection:
+            row = connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None or row["state"] != "running":
+            return
+        retry_locked(
+            lambda: queue.finish(job_id, owner=owner, handoff_comment_id=None, proof=proof)
+        )
+    except QueueError:
+        return
+    except (sqlite3.Error, OSError) as exc:
+        log(f"could not fail job {job_id}: {' '.join(str(exc).split())}")
+        return
+    log(f"the command ended without orch job done; failed job {job_id} for T6")
+
+
+def _record_wall_clock(
+    queue: SQLiteJobQueue,
+    job_id: str,
+    budget: job_run.Budget,
+    device: str,
+    log: Callable[[str], None],
+    proof: Proof,
+) -> None:
+    """#199: the `wall-clock` job event, while the job still runs. Never raises."""
+    name = signal.Signals(budget.signum).name if budget.signum is not None else "a stop"
+    hours = budget.elapsed() / 3600
+    detail = (
+        f"its command on {device} ran past its {budget.describe()}; stopped with {name} "
+        f"after {budget.elapsed() / 60:.1f} minutes ({hours:.2f} slot-hours lost)"
+    )
+
+    def write() -> None:
+        with queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            require_proof(connection, job_id, proof)
+            row = connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is not None and row["state"] == "running":
+                record_job_event(connection, job_id, job_run.WALL_CLOCK, detail, queue.now())
+            connection.commit()
+
+    try:
+        retry_locked(write)
+    except (QueueError, sqlite3.Error, OSError) as exc:
+        log(f"could not record job {job_id}'s wall-clock stop: {' '.join(str(exc).split())}")
+        return
+    log(f"job {job_id}: {detail}")
+
+
+def _job_row(queue: SQLiteJobQueue, job_id: str) -> tuple[str, str | None, int, str | None]:
+    try:
+        with queue.connect() as connection:
+            row = connection.execute(
+                "SELECT repo, head, timeout_seconds, detail FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+    except (QueueError, sqlite3.Error, OSError) as exc:
+        raise WaitError(f"cannot read job {job_id}: {' '.join(str(exc).split())}") from exc
+    if row is None:
+        raise WaitError(f"unknown job {job_id!r}")
+    return str(row["repo"]), row["head"], int(row["timeout_seconds"]), row["detail"]
+
+
+def _stdin_brief() -> bytes:
+    """This process's stdin as the remote brief, when it is a regular file (#128).
+
+    A pipe or terminal is never read: it may never end.
+    """
+    try:
+        if not stat.S_ISREG(os.fstat(0).st_mode):
+            return b""
+        data = sys.stdin.buffer.read(MAX_BRIEF_BYTES + 1)
+    except (OSError, ValueError, AttributeError):
+        return b""
+    if len(data) > MAX_BRIEF_BYTES:
+        raise placed_run.CheckoutError(f"the brief on stdin is over {MAX_BRIEF_BYTES} bytes")
+    return data
+
+
+def _read_brief(path: str | None) -> bytes | None:
+    """The box's brief (ORCH_JOB_BRIEF), to copy beside a remote checkout (#94)."""
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_BRIEF_BYTES + 1)
+    except OSError as exc:
+        raise placed_run.CheckoutError(
+            f"cannot read the brief {path}: {' '.join(str(exc).split()) or type(exc).__name__}"
+        ) from exc
+    if len(data) > MAX_BRIEF_BYTES:
+        raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
+    return data

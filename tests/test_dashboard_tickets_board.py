@@ -1190,21 +1190,40 @@ def test_phase_presses_work_when_storage_throws(tmp_path: Path, snapshot: dict) 
 CI_WAIT = ("maxharris1/factory", "591")
 CI_WAIT_LINEAR = ("aut0-code/aut0", "AUT-591")
 NO_JOB = ("maxharris1/factory", "592")
+STALE_UPDATE = ("maxharris1/factory", "593")
+STALE_QUEUED = ("maxharris1/factory", "594")
+STALE_RUNNING = ("maxharris1/factory", "595")
+STALE_CAUSE = "CI stale after a main workflow change; a new update is needed"
 
 
-def ci_wait_snapshot(tmp_path: Path) -> dict:
+def stale_update_jobs(connection: sqlite3.Connection) -> None:
+    add_job(connection, "j-update-queued", action="update", state="queued", repo=STALE_QUEUED[0],
+            ticket_id=STALE_QUEUED[1], created_at=NOW - 30)
+    add_job(connection, "j-update-running", action="update", state="running", repo=STALE_RUNNING[0],
+            ticket_id=STALE_RUNNING[1], created_at=NOW - 40, last_activity_at=NOW - 6)
+
+
+def ci_wait_snapshot(tmp_path: Path, seed=None) -> dict:
     db = tmp_path / "orch.db"
     make_db(db)
     with sqlite3.connect(db) as connection:
         add_ticket(connection, *CI_WAIT, state="building")
         add_ticket(connection, *CI_WAIT_LINEAR, tracker="linear", state="building")
         add_ticket(connection, *NO_JOB, state="building")
+        add_ticket(connection, *STALE_UPDATE, state="updating")
+        add_ticket(connection, *STALE_QUEUED, state="updating")
+        add_ticket(connection, *STALE_RUNNING, state="updating")
         connection.executemany(
             "INSERT INTO ci_waits (repo, ticket_id, comment_id, head, reason, checks, since) "
             "VALUES (?, ?, 'c-ready', ?, ?, ?, ?)",
             [(*CI_WAIT, "a" * 40, "ci-pending", '["build", "lint"]', NOW - 125),
-             (*CI_WAIT_LINEAR, "b" * 40, "approved-ci-pending", "[]", NOW - 5)],
+             (*CI_WAIT_LINEAR, "b" * 40, "approved-ci-pending", "[]", NOW - 5),
+             (*STALE_UPDATE, "c" * 40, "ci-behind-base-workflow", "[]", NOW - 60),
+             (*STALE_QUEUED, "d" * 40, "ci-behind-base-workflow", "[]", NOW - 50),
+             (*STALE_RUNNING, "e" * 40, "ci-behind-base-workflow", "[]", NOW - 45)],
         )
+        if seed:
+            seed(connection)
     log = tmp_path / "poller.log"
     log.write_text("cycle\n", encoding="utf-8")
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
@@ -1226,9 +1245,23 @@ def test_a_ready_held_for_ci_shows_waiting_on_ci_instead_of_no_job(tmp_path: Pat
     linear = _one(_card(board, "#".join(CI_WAIT_LINEAR)), _cls("tk-ci"))
     assert "checks pending" in _text(linear) and not _all(linear, lambda n: n["tag"] == "a")
 
+    stale = _text(_one(_card(board, "#".join(STALE_UPDATE)), _cls("tk-ci")))
+    assert STALE_CAUSE in stale and "c" * 7 in stale
+    assert "checks pending" not in stale
+
     idle = _card(board, "#".join(NO_JOB))
     assert _text(_one(idle, _cls("tk-in"))).startswith("in building") and "waiting on CI" not in _text(idle)
     assert "data-wait" not in idle["attrs"] and not _all(idle, lambda n: n["tag"] == "canvas")
+
+
+def test_an_update_job_keeps_the_stale_ci_cause_on_its_card(tmp_path: Path) -> None:
+    board = _server(ci_wait_snapshot(tmp_path, stale_update_jobs))["pipeline"]
+    for ticket, head, job in ((STALE_QUEUED, "d" * 7, "for"), (STALE_RUNNING, "e" * 7, "T+ ")):
+        card = _card(board, "#".join(ticket))
+        assert job in _text(_one(card, _cls("tk-run"))), ticket
+        assert "data-wait" not in card["attrs"], ticket
+        stale = _text(_one(card, _cls("tk-ci")))
+        assert STALE_CAUSE in stale and head in stale, ticket
 
 
 @layout.needs_node
@@ -1236,6 +1269,16 @@ def test_script_draws_a_ready_held_for_ci_like_the_server(tmp_path: Path) -> Non
     snapshot = ci_wait_snapshot(tmp_path)
     out, server = _script(tmp_path, snapshot), _server(snapshot)
     assert 'data-wait="ci"' in server["pipeline"]
+    assert "CI stale after a main workflow change" in server["pipeline"]
+    for ident in BOARD:
+        assert out["html"][ident] == server[ident], ident
+
+
+@layout.needs_node
+def test_script_draws_an_update_job_with_stale_ci_like_the_server(tmp_path: Path) -> None:
+    snapshot = ci_wait_snapshot(tmp_path, stale_update_jobs)
+    out, server = _script(tmp_path, snapshot), _server(snapshot)
+    assert server["pipeline"].count(STALE_CAUSE) == 3
     for ident in BOARD:
         assert out["html"][ident] == server[ident], ident
 

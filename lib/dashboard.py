@@ -44,7 +44,8 @@ Health tab, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; they flag nothing.
+with null numbers; they flag nothing. `health.components[].heal` is the
+self-heal decision for each component (#2331, heal.published).
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
@@ -191,6 +192,7 @@ job whose ticket is not tracked has no record.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -199,6 +201,7 @@ import sqlite3
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -206,10 +209,10 @@ from urllib.parse import unquote
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure
+from lib import account_doctor, attention, disk_wake, epoch, exposure, maint_weekly
 from lib import health as component_health
 from lib import live_settings, routing_settings
-from lib.config_overlay import apply_overlay
+from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
@@ -235,7 +238,7 @@ from lib.dispatch.constants import (
     OK_OUTCOMES,
     OK_WITHOUT_APPROVE,
 )
-from lib.ci_lane import ci_lane
+from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
@@ -247,7 +250,7 @@ from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
 from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
 from lib.handoff import STATES as WORKFLOW_STATES
-from lib.heal import POLLER_SERVICE
+from lib import heal
 from lib.job_state import (
     DEAD,
     JOB_STATES,
@@ -318,6 +321,7 @@ _OUTCOME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 _ROUND = re.compile(r"[0-9]{1,3}/[0-9]{1,3}")
 _DETAIL_ROUND = "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.round') END"
 MACHINES_MAX_BYTES = 256 * 1024
+_LIVE_FIELDS = frozenset(f.name for f in fields(live_settings.Switch))
 WAIT_RECIPIENTS = ("claude", "codex", "cursor", "gemini")
 HARNESSES = ("claude", "codex", "cursor", "gemini")
 TRACKERS = ("github", "linear")
@@ -326,7 +330,7 @@ ATTENTION_REASONS = (
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
-    attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH,
+    attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH, maint_weekly.MAINT_WEEKLY_FAILED,
 )
 DRIVER_INBOX_LIMIT = 200
 PULL_STATES = ("queued", "claimed", "acked", "done")
@@ -398,9 +402,11 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # JSON string escapes that can hide a URL or a quoted key: \/ \" \' and
 # \u00XX (ASCII only, so no lone surrogate can reach the UTF-8 writer).
 _JSON_ESCAPE = re.compile(r"\\(?:u00([0-7][0-9A-Fa-f])|([/\"']))")
+_DECODE_TRIGGERS = ("%", "\\")
 DECODE_ROUNDS = 8
 REDACT_PASSES = 4
 ENCODED_MARK = "[redacted-encoded]"
+REDACT_CACHE_SIZE = 1 << 16
 # PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
 _KEY_MARKER = r"-----\s*{0} [A-Z0-9 ]{{1,60}}-----"
 _KEY_BEGIN = re.compile(_KEY_MARKER.format("BEGIN"))
@@ -625,6 +631,12 @@ def _drop(text: str, origin: list[int], hidden: set[int]) -> str:
 
 
 def _redact_pass(text: str) -> str:
+    if not any(char in text for char in _DECODE_TRIGGERS):
+        return _apply_rules(text)[0]
+    return _decoded_pass(text)
+
+
+def _decoded_pass(text: str) -> str:
     decoded, spans, settled = _decode_map(text)
     if not settled:
         # Still changing after DECODE_ROUNDS rounds: too deep to inspect.
@@ -634,6 +646,7 @@ def _redact_pass(text: str) -> str:
     return _drop(redacted, origin, hidden) if hidden else redacted
 
 
+@functools.lru_cache(maxsize=REDACT_CACHE_SIZE)
 def redact(text: str) -> str:
     """Remove anything shaped like a credential, key, URL or email address.
 
@@ -764,13 +777,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
+_SCRUB_KEEPS = frozenset({int, bool, type(None)})
+
+
 def _scrub(value: object) -> object:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {key: _scrub(item) for key, item in value.items()}
+        return {
+            key: item if type(item) in _SCRUB_KEEPS else _scrub(item)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_scrub(item) for item in value]
+        return [item if type(item) in _SCRUB_KEEPS else _scrub(item) for item in value]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
@@ -976,8 +995,7 @@ def collect_snapshot(
     # One slot count per device (#90): a running harness job with no
     # placement runs on the orch host, so it counts in that host's held slots,
     # and slots.box.running is every running job on the host, placed or not.
-    devices, box_max = _machines(machine_items, host, db["held"], unplaced=db["unplaced_running"])
-    box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
+    held = {**db["held"], host: db["held"].get(host, 0) + db["unplaced_running"]}
     attach_telemetry([*db["running"], *db["queued"]], telemetry, now)
     report = component_health.load_report(
         db_path,
@@ -987,6 +1005,14 @@ def collect_snapshot(
         orch=orch,
         uptime=uptime,
     )
+    probes = {
+        c.device: c
+        for c in report.components
+        if c.component == component_health.DEVICE_PROBE and c.configured
+    }
+    overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
+    devices, box_max = _machines(machine_items, host, held, probes, overrides, now)
+    box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     for item in db["queued"]:
         flag = report.no_waiter_for(item["recipient"])
         if flag is not None:
@@ -1017,6 +1043,7 @@ def collect_snapshot(
             "machines_yml": machines_state,
             "box": {"name": _clean(host, 40), "running": box_running, "slot_max": box_max},
             "devices": devices,
+            "held": {_clean(name, 40): count for name, count in held.items() if count},
         },
         "settings": {"results": _settings_results(db_path.parent / SETTINGS_AUDIT, live)},
         "stuck": {
@@ -1066,7 +1093,8 @@ def collect_snapshot(
             },
         },
         "driver_inbox": db["driver_inbox"],
-        "health": {**_without_checkout_paths(component_health.report_json(report, now)),
+        "health": {**_with_heal(_without_checkout_paths(component_health.report_json(report, now)),
+                                db_path, now),
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
         "feeder": db["feeder"],
@@ -1093,6 +1121,17 @@ def waiter_argv() -> dict[str, tuple[str, ...] | None]:
         except WaiterError:
             found[bot] = None
     return found
+
+
+def _with_heal(health: dict, db_path: Path, now: float) -> dict:
+    try:
+        rows, error = heal.read_decisions(db_path), None
+    except (sqlite3.Error, OSError) as exc:
+        rows, error = {}, type(exc).__name__
+    for component in health["components"]:
+        key = (component["component"], component["device"], component["bot"])
+        component["heal"] = heal.published(component, rows.get(key), error, now)
+    return health
 
 
 def _without_checkout_paths(health: dict) -> dict:
@@ -1144,17 +1183,20 @@ def _ci_waits(connection: sqlite3.Connection, now: float) -> dict[tuple[str, str
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ci_waits)")}
     next_round = "next_round" if "next_round" in columns else "NULL"
     for row in connection.execute(
-        f"SELECT repo, ticket_id, reason, checks, since, {next_round} AS next_round FROM ci_waits"
+        f"SELECT repo, ticket_id, head, reason, checks, since, {next_round} AS next_round FROM ci_waits"
     ):
         try:
             names = json.loads(row["checks"])
         except ValueError:
             names = []
+        reason, head = _enum(row["reason"], CI_WAIT_REASONS), str(row["head"])
         found[(str(row["repo"]).casefold(), str(row["ticket_id"]))] = {
-            "reason": _enum(row["reason"], CI_WAIT_REASONS),
+            "reason": reason,
             "checks": [_clean(name, 80) for name in names] if isinstance(names, list) else [],
             "waiting_seconds": _age(now, row["since"]),
+            "head_short": head[:7] if _CI_HEAD.fullmatch(head) else None,
             **({"round": int(row["next_round"])} if row["next_round"] is not None else {}),
+            **({"cause": CI_WAIT_CAUSE[reason]} if reason in CI_WAIT_CAUSE else {}),
         }
     return found
 
@@ -2132,6 +2174,13 @@ def _read_db(
                 str(row["device"]),
                 epoch.read(row["placed_at"]) if row["placed_at"] is not None else None,
             )
+    if jobs and "qa_device_slots" in tables:
+        for row in connection.execute(
+            "SELECT device, COUNT(*) AS n FROM qa_device_slots "
+            "JOIN jobs ON jobs.id = qa_device_slots.job_id "
+            "WHERE jobs.state = 'running' GROUP BY device"
+        ):
+            held[str(row["device"])] = held.get(str(row["device"]), 0) + int(row["n"])
 
     slots = read_placements(connection) if "device_slots" in tables else {}
     running: list[dict] = []
@@ -2162,16 +2211,13 @@ def _read_db(
             cause: str | None = None
             if row["state"] == "running":
                 age = _age(now, row["last_activity_at"]) or 0
-                # The lane: a device-pool placement, else a box slot (grok
-                # wakes hold none). jobs has no claim time, so an unplaced
-                # job's elapsed time counts from when it was queued.
                 placement = placements.get(str(row["id"]))
                 if placement is not None:
                     device: str | None = _clean(placement[0], 40)
                     started = placement[1]
                     elapsed_from = "placed"
                 else:
-                    device = None if row["recipient"] == "grok" else _clean(host, 40)
+                    device = _clean(host, 40) if row["recipient"] in HARNESSES else None
                     started = None
                     elapsed_from = "queued"
                 if started is None:
@@ -2208,7 +2254,7 @@ def _read_db(
                 }
                 running.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
-                if row["recipient"] != "grok" and str(row["id"]) not in placed:
+                if row["recipient"] in HARNESSES and str(row["id"]) not in placed:
                     unplaced_running += 1
                 elif placement is not None:
                     running_on[placement[0]] = running_on.get(placement[0], 0) + 1
@@ -2240,10 +2286,10 @@ def _read_db(
     paused: list[dict] = []
     ticket_info: dict[tuple[str, str], TicketInfo] = {}
     waiting_on: dict[tuple[str, str], str] = {}
+    ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
     if "tracked_tickets" in tables and "ticket_state" in tables:
         approvers = _hold_approvers(connection)
         wait_facts = max_actions.wait_facts(connection)
-        ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
         no_ci_bases = _no_ci_bases(connection, tables) if "no_ci_bases" in tables else {}
         state_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
         stuck_at = ", ".join([
@@ -2393,6 +2439,8 @@ def _read_db(
         item["flow"] = flows[key]
         if key in retries:
             item["retries"] = retries[key]
+        if ci_cause := ci_waits.get(key, {}).get("cause"):
+            item["ci_cause"] = ci_cause
     spent = ticket_totals(connection)
     ticket_records = {
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart)
@@ -2900,11 +2948,10 @@ def _machines(
     items: list[dict],
     host: str,
     held: dict[str, int],
-    *,
-    unplaced: int = 0,
+    probes: Mapping[str, component_health.Component],
+    overrides: Mapping[str, frozenset[str]],
+    now: float,
 ) -> tuple[list[dict], int | None]:
-    """Device rows and the orch host's slot_max; the `unplaced` running jobs
-    are counted in the host's held slots (#90)."""
     devices: list[dict] = []
     box_max = None
     for item in items:
@@ -2919,12 +2966,12 @@ def _machines(
             harnesses if isinstance(harnesses, list) else ()
         )
         enabled = item.get("enabled", True)
+        probe = probes.get(item["name"])
         devices.append(
             {
                 "name": _clean(item["name"], 40),
                 "slot_max": slot_max,
-                "held": held.get(item["name"], 0)
-                + (unplaced if item["name"] == host else 0),
+                "held": held.get(item["name"], 0),
                 "enabled": enabled is True,
                 "drain": item.get("drain") is True,
                 "local": item["name"] == host,
@@ -2932,11 +2979,24 @@ def _machines(
                 "harnesses": sorted(
                     {str(name) for name in names if str(name) in HARNESSES}
                 ),
+                "probe": None if probe is None else _probe(probe, now),
+                "local_overrides": sorted(_LIVE_FIELDS & overrides.get(item["name"], frozenset())),
             }
         )
         if item["name"] == host:
             box_max = slot_max if box_max is None else box_max
     return devices, box_max
+
+
+def _probe(c: component_health.Component, now: float) -> dict:
+    answered = c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0)
+    return {
+        "tried_at": c.checked_at,
+        "tried_age_seconds": _age(now, c.checked_at),
+        "answered": answered,
+        "answered_at": c.last_seen,
+        "error": None if answered else c.reason,
+    }
 
 
 def _audit_value(value: object) -> object:
@@ -2954,7 +3014,7 @@ def _every_service_uses(pending: object, version: int, live: live_settings.Live 
     if live is None or not live.is_applied(version) or not isinstance(pending, list):
         return False
     return all(
-        name == POLLER_SERVICE
+        name == heal.POLLER_SERVICE
         or (name in _WAITER_HARNESS and live.seen.get(_WAITER_HARNESS[name], 0) >= version)
         for name in pending
     )

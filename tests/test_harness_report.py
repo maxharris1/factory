@@ -261,19 +261,19 @@ def test_rows_group_claude_codex_and_gemini_jobs(db: Db) -> None:
     assert harness_report.rows(db.path) == [
         Row("plan", "claude", "claude-opus", "low", True, "default", 2, 2,
             Measure(1.0, 2), Measure(2.0, 1), VerdictMix(1, 1, 1, 3), Measure(0.5, 2),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=2),
         Row("build", "codex", "gpt-5", "low", True, "default", 2, 3,
             Measure(2 / 3, 3), Measure(2.0, 1), VerdictMix(1, 1, 1, 3), Measure(0.5, 2),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=3),
         Row("build", "gemini", "gemini-3", "high", False, "sampled", 1, 1,
             Measure(1 / 3, 3), Measure(1.0, 1), VerdictMix(1, 0, 0, 1), Measure(0.0, 1),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=1),
         Row("review", "claude", "claude-opus", "low", True, "default", 2, 3,
             Measure(2 / 3, 3), Measure(2.0, 1), VerdictMix(1, 1, 1, 3), Measure(0.5, 2),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=3),
         Row("review", "codex", "gpt-5", "high", False, "default", 1, 1,
             Measure(1 / 3, 3), Measure(1.0, 1), VerdictMix(1, 0, 0, 1), Measure(0.0, 1),
-            *UNMEASURED),
+            *UNMEASURED, cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -306,7 +306,8 @@ def test_unknown_values_are_none_not_zero(db: Db) -> None:
 
     assert harness_report.rows(db.path) == [
         Row("build", "claude", None, None, False, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -335,7 +336,8 @@ def test_since_counts_later_jobs_but_keeps_ticket_facts(db: Db) -> None:
 
     assert harness_report.rows(db.path, since=150) == [
         Row("build", "claude", None, None, True, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(1.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(1.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -471,7 +473,8 @@ def test_only_jobs_that_ran_count(db: Db, state: str) -> None:
 
     assert harness_report.rows(db.path) == [
         Row("build", "claude", None, None, False, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -571,7 +574,8 @@ def test_a_db_with_only_jobs_still_reports(tmp_path: Path) -> None:
 
     assert harness_report.rows(db.path) == [
         Row("build", "claude", "opus", None, False, "default", 1, 1,
-            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1.0, 1), Measure(None, 0), None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -608,9 +612,10 @@ def test_every_row_carries_ci_size_time_tokens_and_cost_with_their_counts(db: Db
             first_push_ci=Measure(0.5, 2), changed_lines=Measure(70.0, 2),
             elapsed_minutes=Measure(15.0, 2), tokens_in=Measure(2000.0, 2),
             tokens_cached=Measure(500.0, 2), tokens_out=Measure(300.0, 2),
-            cost_usd=Measure(1.0, 2)),
+            cost_usd=Measure(1.0, 2), cost_estimated=False, cost_unknown_jobs=0),
         Row("build", "codex", None, None, False, "default", 1, 1,
-            Measure(1 / 3, 3), UNKNOWN, None, Measure(0.0, 1), *UNMEASURED),
+            Measure(1 / 3, 3), UNKNOWN, None, Measure(0.0, 1), *UNMEASURED,
+            cost_estimated=False, cost_unknown_jobs=1),
     ]
 
 
@@ -634,11 +639,52 @@ def test_changed_lines_takes_the_first_head_by_post_time_that_has_a_count(db: Db
     assert _only(harness_report.rows(db.path), "build").changed_lines == Measure(30.0, 1)
 
 
-def test_a_reported_cost_beats_the_token_estimate(db: Db) -> None:
+def test_a_reported_cost_is_not_estimated(db: Db) -> None:
     db.job("build", "1", "build", "claude")
     db.telemetry("build", "claude", tokens_in=1_000_000, cost_usd=0.25)
 
-    assert _only(harness_report.rows(db.path), "build").cost_usd == Measure(0.25, 1)
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == Measure(0.25, 1)
+    assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 0
+
+
+def test_a_harness_with_no_reported_cost_is_estimated(db: Db) -> None:
+    db.job("build", "1", "build", "codex")
+    db.telemetry("build", "codex", tokens_in=1_000_000, tokens_out=1_000)
+    estimate = estimate_cost_usd("codex", tokens_in=1_000_000, tokens_cached=0, tokens_out=1_000)
+
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == Measure(estimate, 1)
+    assert row.cost_estimated is True
+    assert row.cost_unknown_jobs == 0
+
+
+def test_a_job_with_no_tokens_is_cost_unknown_and_adds_nothing(db: Db) -> None:
+    db.job("priced", "1", "build", "claude")
+    db.job("silent", "2", "build", "claude")
+    db.job("untracked", "3", "build", "claude")
+    db.telemetry("priced", "claude", tokens_in=1_000, cost_usd=1.0)
+    db.telemetry("silent", "claude", tokens_in=1_000_000, cost_usd=2.0, tokens_unknown=1)
+
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == Measure(1.0, 1)
+    assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 2
+
+
+def test_an_unpriced_harness_with_no_reported_cost_is_cost_unknown(db: Db) -> None:
+    db.job("build", "1", "build", "grok")
+    db.telemetry("build", "grok", tokens_in=1_000_000)
+
+    row = _only(harness_report.rows(db.path), "build")
+
+    assert row.cost_usd == UNKNOWN
+    assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 1
 
 
 def test_the_token_estimate_stands_in_when_no_cost_was_reported(db: Db) -> None:
@@ -660,7 +706,7 @@ def test_the_estimate_prices_by_the_job_recipient_when_telemetry_names_no_harnes
     assert _only(harness_report.rows(db.path), "build").cost_usd == Measure(estimate, 1)
 
 
-def test_unknown_tokens_are_not_counted_and_cost_only_when_reported(db: Db) -> None:
+def test_unknown_tokens_are_not_counted_and_cost_is_unknown_even_when_reported(db: Db) -> None:
     db.job("silent", "1", "build", "claude")
     db.job("billed", "2", "build", "claude")
     db.telemetry("silent", "claude", tokens_in=1_000_000, tokens_unknown=1)
@@ -669,7 +715,8 @@ def test_unknown_tokens_are_not_counted_and_cost_only_when_reported(db: Db) -> N
     row = _only(harness_report.rows(db.path), "build")
 
     assert (row.tokens_in, row.tokens_cached, row.tokens_out) == (UNKNOWN, UNKNOWN, UNKNOWN)
-    assert row.cost_usd == Measure(2.0, 1)
+    assert row.cost_usd == UNKNOWN
+    assert row.cost_unknown_jobs == 2
 
 
 def test_a_null_unknown_flag_means_unknown_only_when_every_token_count_is_zero(db: Db) -> None:

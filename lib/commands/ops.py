@@ -1,4 +1,4 @@
-"""orch eval-report, log-message, linear-webhook, usage and accounts handlers."""
+"""orch eval-report, log-message, linear-webhook, usage, accounts and maint-weekly handlers."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from lib import (
     account_home,
     health,
     linear_webhook,
+    maint_weekly,
+    self_deploy,
     usage_readings,
     usage_record,
     usage_refresh,
@@ -373,4 +375,23 @@ def _accounts_doctor(args: argparse.Namespace, prog: str) -> int:
         return 0
     for row in rows:
         print(f"{row.account}@{row.device} {row.status} {row.auth_method or '-'} {row.detail}".rstrip())
+    return 0
+
+
+def _maint_weekly(argv: list[str]) -> int:
+    parser = _Parser(prog="orch maint-weekly", add_help=True, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    commands.add_parser("record", allow_abbrev=False).add_argument("--db", type=Path, required=True)
+    args = parser.parse_args(argv)
+    prog = "orch maint-weekly record"
+    try:
+        run = maint_weekly.parse_run(json.loads(sys.stdin.read()))
+        repo = self_deploy.own_repo()
+        maint_weekly.record(args.db, run, repo, time.time())
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f"{prog}: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    if run.outcome == "failed" and repo is None:
+        print(f"{prog}: no wake queued: this checkout's origin names no GitHub repo", file=sys.stderr)
+        return 1
     return 0

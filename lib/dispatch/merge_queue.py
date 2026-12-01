@@ -7,6 +7,7 @@ import sqlite3
 
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
+    CI_BEHIND_BASE_WORKFLOW,
     STACK_PARENT_CLOSED,
     TERMINAL_STATES,
     UPDATE_FAILURES_TO_STOP,
@@ -171,7 +172,7 @@ class MergeQueueMixin:
                         f"{ticket.repo}#{ticket.ticket_id}: {why}"
                     )
                 return "update-unattributed"
-            return self._update_failed(**failed, why=why)
+            return self._update_failed(**failed, why=why, ticket=ticket)
 
         if row["update_from_head"] is not None and _matching_head(
             reported_head, str(row["update_from_head"])
@@ -200,6 +201,8 @@ class MergeQueueMixin:
             return True, update_failed("the PR still conflicts")
         if fresh.mergeable is None:
             return False, "update-mergeable-pending"
+        if _behind_base_workflow(fresh):
+            return True, self._base_workflow_anew(ticket, back_to)
         ci = fresh.ci.get(head)
         if ci is None or ci.status == "pending":
             return False, "ci-pending"
@@ -276,6 +279,7 @@ class MergeQueueMixin:
             )
 
     def _conflicts_anew(self, ticket: TrackedTicket, back_to: str) -> str:
+        self._write_state_label(ticket, back_to)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             write_workflow_state(
@@ -285,7 +289,7 @@ class MergeQueueMixin:
                 back_to,
                 source="update-conflicts-anew",
                 at=self.queue.now(),
-                also={"update_from_head": None},
+                also={"update_failed_job": None},
                 guard="workflow_state = 'updating'",
             )
             connection.commit()
@@ -295,6 +299,29 @@ class MergeQueueMixin:
                 f"{ticket.factory.base_branch} moved after the update; one more update"
             )
         return "update-conflicts-anew"
+
+    def _base_workflow_anew(self, ticket: TrackedTicket, back_to: str) -> str:
+        self._write_state_label(ticket, back_to)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                back_to,
+                source="update-base-workflow-anew",
+                at=self.queue.now(),
+                also={"update_failed_job": None},
+                guard="workflow_state = 'updating'",
+            )
+            connection.commit()
+        if self.log is not None:
+            self.log(
+                f"update behind a main workflow change: {ticket.repo}#{ticket.ticket_id}: "
+                f"{ticket.factory.base_branch} changed a CI workflow after the update; "
+                "one more update"
+            )
+        return "update-base-workflow-anew"
 
     def _classify_update(
         self, ticket: TrackedTicket, approved_head: str, head: str
@@ -421,6 +448,58 @@ class MergeQueueMixin:
                     and not self._update_job_in_flight(repo)
                 ):
                     self._update_oldest_behind(behind, reads)
+        self._record_queue_ci_waits()
+
+    def _record_queue_ci_waits(self) -> None:
+        for row in self._merge_queue_members():
+            key = (str(row["repo"]), str(row["ticket_id"]))
+            polled = self._polled.get(key)
+            if polled is None:
+                continue
+            head = polled.current_head
+            try:
+                with self._connect() as connection:
+                    if head is None or not _behind_base_workflow(polled):
+                        connection.execute(
+                            "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                            (*key, CI_BEHIND_BASE_WORKFLOW),
+                        )
+                        continue
+                    connection.execute(
+                        """
+                        INSERT INTO ci_waits
+                            (repo, ticket_id, comment_id, head, reason, checks, since, next_round)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                        ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                            comment_id = excluded.comment_id,
+                            head = excluded.head,
+                            checks = excluded.checks,
+                            since = CASE WHEN ci_waits.head = excluded.head
+                                         THEN ci_waits.since ELSE excluded.since END
+                        WHERE ci_waits.reason = excluded.reason
+                        """,
+                        (
+                            *key,
+                            str(row["approve_comment_id"] or ""),
+                            head,
+                            CI_BEHIND_BASE_WORKFLOW,
+                            json.dumps(list(polled.ci[head].pending)),
+                            self.queue.now(),
+                        ),
+                    )
+            except Exception as exc:
+                self._record_queue_error(row, exc)
+        with self._connect() as connection:
+            connection.execute(
+                f"""
+                DELETE FROM ci_waits WHERE reason = ? AND NOT EXISTS (
+                    SELECT 1 FROM ticket_state
+                    WHERE ticket_state.repo = ci_waits.repo
+                        AND ticket_state.ticket_id = ci_waits.ticket_id AND {_MEMBER}
+                )
+                """,
+                (CI_BEHIND_BASE_WORKFLOW,),
+            )
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self.record_poll_error(
@@ -471,7 +550,7 @@ class MergeQueueMixin:
         if ticket.factory.finish_line != "merge":
             return False
         from_head = row["update_from_head"]
-        if from_head is None or not int(row["update_failures"]):
+        if from_head is None:
             return False
         if _matching_head(head, str(from_head)) is not None or ticket.mergeable is not True:
             return False
@@ -481,7 +560,7 @@ class MergeQueueMixin:
         with self._connect() as connection:
             if _harness_job_active(connection, (ticket.repo.lower(), ticket.ticket_id)):
                 return False
-        return not self._approval_carries(ticket, str(row["approved_head"]), head)
+        return not ci.clears or not self._approval_carries(ticket, str(row["approved_head"]), head)
 
     def _settle_failed_update_head(self, polled: TrackedTicket) -> None:
         row = next(
@@ -508,9 +587,11 @@ class MergeQueueMixin:
 
     def _unmet_gate_instruction(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> str | None:
         job_id = row["update_failed_job"]
+        if job_id is None:
+            return None
         events: list[sqlite3.Row] = []
         with self._connect() as connection:
-            if job_id is not None and has_job_events(connection):
+            if has_job_events(connection):
                 events = connection.execute(
                     f"""
                     SELECT event, detail FROM {JOB_EVENTS_TABLE}
@@ -692,6 +773,7 @@ class MergeQueueMixin:
                 back_to=_queue_state(ticket.factory.ship),
                 job_id=job_id,
                 why=why,
+                ticket=ticket,
             )
             if counted == "update-failed-1":
                 self._settle_failed_update_head(ticket)
@@ -1252,6 +1334,7 @@ class MergeQueueMixin:
         back_to: str,
         job_id: str,
         why: str,
+        ticket: TrackedTicket | None = None,
     ) -> str:
         """Count one failed update job, once however many signals report it
         (its old-head ready, its failed exit). The second stops the ticket,
@@ -1299,6 +1382,11 @@ class MergeQueueMixin:
                     also={"update_failures": failures, "update_failed_job": job_id},
                 )
                 connection.commit()
+                if ticket is not None:
+                    try:
+                        self._write_state_label(ticket, back_to)
+                    except Exception as exc:
+                        self.record_poll_error(repo, ticket_id, f"state-label:{type(exc).__name__}")
                 if self.log is not None:
                     self.log(f"update failed once: {repo}#{ticket_id}: {why}")
                 return "update-failed-1"
@@ -1454,7 +1542,7 @@ def _may_share_files(head: TrackedTicket | None, entry: TrackedTicket) -> bool:
 
 def _failed_update_may_settle(row: sqlite3.Row, polled: TrackedTicket) -> bool:
     from_head = row["update_from_head"]
-    if from_head is None or not int(row["update_failures"]) or row["workflow_state"] == "updating":
+    if from_head is None or row["workflow_state"] == "updating":
         return False
     head = polled.current_head
     if head is None or _matching_head(head, str(from_head)) is not None:

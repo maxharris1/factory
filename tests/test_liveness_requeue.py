@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from lib import cli, job_run, job_token, remote
+from lib.commands import job_run as job_run_command
 from lib.dashboard import collect_snapshot
 from lib.dispatcher import CIResult, Dispatcher
 from lib.job_state import (
@@ -726,7 +727,7 @@ def _run_in_process(
         return fail(*args)
 
     monkeypatch.setattr(DevicePool, "release", released)
-    monkeypatch.setattr(cli, "_fail_unfinished", failed)
+    monkeypatch.setattr(job_run_command, "_fail_unfinished", failed)
     code = cli._job_run([
         "codex-bot", job_id, "--db", str(poller.path), "--machines", str(poller.machines),
         "--interval", "0.2", "--follow-grace", "2",

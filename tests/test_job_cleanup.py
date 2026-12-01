@@ -1214,7 +1214,7 @@ def test_a_lock_left_by_a_pass_that_stopped_after_retiring_goes_with_the_next_pa
     finished_with_leftovers(root, "j")
     real_commit = job_leftovers.commit_record
 
-    def commit_then_stop(*args) -> int:
+    def commit_then_stop(*args) -> None:
         real_commit(*args)
         raise SystemExit(1)
 
@@ -2275,6 +2275,13 @@ def crash_at(point: str) -> tuple[object, str, Callable]:
             raise Crash
         return call
 
+    def on_the_gone_folder(crash):
+        def call(path, *args, **kwargs):
+            if path.name.endswith(job_leftovers.GONE):
+                return crash(path, *args, **kwargs)
+            return real_remove(path, *args, **kwargs)
+        return call
+
     def on_the_third_rename(source, target):
         renames.append(source)
         if len(renames) == 3:
@@ -2285,8 +2292,10 @@ def crash_at(point: str) -> tuple[object, str, Callable]:
         "after the rename": (job_leftovers, "archive", at_once),
         "partway through the archive": (job_leftovers.os, "rename", on_the_third_rename),
         "after the archive": (job_leftovers, "archive", after(real_archive)),
-        "after .claimed is deleted": (job_leftovers.scratch, "remove", at_once),
-        "after the folder is deleted": (job_leftovers.scratch, "remove", after(real_remove)),
+        "after .claimed is deleted": (job_leftovers.scratch, "remove",
+                                      on_the_gone_folder(at_once)),
+        "after the folder is deleted": (job_leftovers.scratch, "remove",
+                                        on_the_gone_folder(after(real_remove))),
     }[point]
 
 
@@ -3111,3 +3120,251 @@ def test_the_owner_guard_leaves_a_pending_archive_another_user_owns(
 
     assert "x4" not in hold.removed, hold
     assert record.is_file() and not (record.parent / job_leftovers.KEPT_JSON).exists()
+
+
+def edit_committed_build_source(folder: Path) -> None:
+    (folder / "build").mkdir()
+    (folder / "build" / "gen.py").write_text("original source\n")
+    git_out(folder, "add", "build/gen.py")
+    git_out(folder, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+            "commit", "-qm", "build source")
+    (folder / "build" / "gen.py").write_text("uncommitted source edit\n")
+    write_random(folder / "build" / "out" / "blob")
+
+
+@pytest.mark.parametrize("index", ["as committed", "file dropped from it"])
+def test_an_edit_to_a_tracked_file_in_a_build_tree_is_saved_and_its_artifacts_are_not(
+    tmp_path: Path, index: str
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    edit_committed_build_source(folder)
+    if index == "file dropped from it":
+        git_out(folder, "rm", "-q", "--cached", "build/gen.py")
+
+    report = collect_stale(tmp_path, root)
+
+    assert_retired(root, report)
+    patch = root / "jobs-kept" / "j" / "worktree.patch"
+    assert b"build/out/blob" not in patch.read_bytes()
+    fresh = apply_to_a_fresh_worktree(tmp_path, root, pinned(root), patch)
+    assert (fresh / "build" / "gen.py").read_text() == "uncommitted source edit\n"
+
+
+def test_a_new_build_tree_source_staged_then_edited_keeps_its_latest_contents(
+    tmp_path: Path
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    start = json.loads((root / "jobs" / "j.json").read_text())["start"]
+    (folder / "build").mkdir()
+    (folder / "build" / "gen.py").write_text("staged source\n")
+    git_out(folder, "add", "build/gen.py")
+    (folder / "build" / "gen.py").write_text("newer working source\n")
+    write_random(folder / "build" / "out" / "blob")
+
+    report = collect_stale(tmp_path, root)
+
+    assert_retired(root, report)
+    patch = root / "jobs-kept" / "j" / "worktree.patch"
+    assert b"build/out/blob" not in patch.read_bytes()
+    fresh = apply_to_a_fresh_worktree(tmp_path, root, start, patch)
+    assert (fresh / "build" / "gen.py").read_text() == "newer working source\n"
+
+
+@pytest.mark.parametrize("child", ["tracked.txt/part.py", "tracked.txt/build/gen.py"])
+def test_a_tracked_file_staged_as_a_directory_then_edited_is_retired_with_its_latest_contents(
+    tmp_path: Path, child: str
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    start = json.loads((root / "jobs" / "j.json").read_text())["start"]
+    git_out(folder, "rm", "-q", "tracked.txt")
+    (folder / child).parent.mkdir(parents=True)
+    (folder / child).write_text("staged source\n")
+    git_out(folder, "add", child)
+    (folder / child).write_text("newer working source\n")
+    write_random(folder / "node_modules" / "pkg" / "blob")
+
+    report = collect_stale(tmp_path, root)
+
+    assert_retired(root, report)
+    patch = root / "jobs-kept" / "j" / "worktree.patch"
+    assert b"node_modules" not in patch.read_bytes()
+    fresh = apply_to_a_fresh_worktree(tmp_path, root, start, patch)
+    assert (fresh / child).read_text() == "newer working source\n"
+
+
+def test_a_refused_save_puts_the_folder_back_with_every_file(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    edit_committed_build_source(folder)
+    write_random(folder / "node_modules" / "pkg" / "blob")
+    (folder / git_out(folder, "rev-parse", "--git-path", "index")).write_bytes(b"not an index")
+
+    report = collect_stale(tmp_path, root)
+
+    assert report.removed == {} and report.kept["j"].startswith("error:"), report
+    assert (folder / "build" / "gen.py").read_text() == "uncommitted source edit\n"
+    assert (folder / "build" / "out" / "blob").is_file()
+    assert (folder / "node_modules" / "pkg" / "blob").is_file()
+
+
+def test_a_dead_owners_build_trees_stay_out_of_its_archive_and_count_as_freed(
+    tmp_path: Path
+) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    start = json.loads((root / "jobs" / "j.json").read_text())["start"]
+    (folder / "notes.md").write_text("valuable new file\n")
+    (folder / "node_modules" / "pkg").mkdir(parents=True)
+    (folder / "node_modules" / "pkg" / "blob").write_bytes(os.urandom(1 << 20))
+    git_checkout(folder / "web" / "node_modules" / "dep")
+    write_random(folder / ".next" / "cache" / "blob")
+
+    report = collect_stale(tmp_path, root)
+
+    assert_retired(root, report)
+    assert report.removed["j"] >= 1 << 20
+    kept = root / "jobs-kept" / "j"
+    assert not [name for name in files_under(kept) if "node_modules" in name or ".next" in name]
+    patch = (kept / "worktree.patch").read_bytes()
+    assert b"node_modules" not in patch and b".next" not in patch
+    fresh = apply_to_a_fresh_worktree(tmp_path, root, start, kept / "worktree.patch")
+    assert (fresh / "notes.md").read_text() == "valuable new file\n"
+
+
+@pytest.mark.parametrize("siblings", [True, False])
+def test_retire_removes_the_jobs_temp_dir_only_with_its_siblings(
+    tmp_path: Path, siblings: bool
+) -> None:
+    root = work_root(tmp_path)
+    jobs = root / "jobs"
+    gone = jobs / "j.gone"
+    gone.mkdir(parents=True)
+    write_random(jobs / f"j{remote.JOB_TMP}" / "claude-1" / "blob")
+
+    job_leftovers.retire(root, "j", gone, siblings=siblings, finished_at=OLD, removed_bytes=0)
+
+    assert (jobs / f"j{remote.JOB_TMP}").exists() is not siblings
+
+
+def kept_archive(root: Path, job_id: str, at: float | None = None) -> Path:
+    kept = root / job_leftovers.KEPT_ROOT / job_id
+    kept.mkdir(parents=True)
+    write_random(kept / job_id / "handoff.md")
+    if at is None:
+        (kept / job_leftovers.PENDING).write_text("{}")
+    else:
+        (kept / job_leftovers.KEPT_JSON).write_text(json.dumps({"id": job_id, "at": at}))
+    return kept
+
+
+def kept_ids(root: Path) -> list[str]:
+    return sorted(path.name for path in (root / job_leftovers.KEPT_ROOT).iterdir())
+
+
+def test_prune_kept_keeps_only_the_newest_archives_of_the_bot(tmp_path: Path) -> None:
+    mine = [f"m{n:02d}" for n in range(20)]
+    for n, job_id in enumerate(mine):
+        kept_archive(tmp_path, job_id, NOW - n * 60)
+    kept_archive(tmp_path, "theirs", NOW - 30 * 86400)
+    kept_archive(tmp_path, "waiting")
+
+    freed, errors = job_leftovers.prune_kept(tmp_path, now=NOW,
+                                             owned=frozenset({*mine, "waiting"}),
+                                             bots=(frozenset(mine),))
+
+    assert sorted(freed) == mine[15:] and errors == {}
+    assert kept_ids(tmp_path) == sorted([*mine[:15], "theirs", "waiting"])
+
+
+def test_prune_kept_drops_a_day_old_archive_under_the_cap(tmp_path: Path) -> None:
+    kept_archive(tmp_path, "fresh", NOW - HOUR)
+    kept_archive(tmp_path, "old", NOW - 25 * HOUR)
+    unreadable = kept_archive(tmp_path, "unreadable", NOW)
+    (unreadable / job_leftovers.KEPT_JSON).write_text("not json")
+    os.utime(unreadable / job_leftovers.KEPT_JSON, (NOW - 25 * HOUR, NOW - 25 * HOUR))
+
+    freed, errors = job_leftovers.prune_kept(tmp_path, now=NOW)
+    assert sorted(freed) == ["old", "unreadable"] and errors == {}
+    assert kept_ids(tmp_path) == ["fresh"]
+
+
+def test_a_bot_pass_prunes_its_old_archives_and_leaves_another_bots(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    (root / "jobs").mkdir(parents=True)
+    kept_archive(root, "mine1", 1_000_000_000.0)
+    kept_archive(root, "theirs1", 1_000_000_000.0)
+    plan = Plan(frozenset(), NOW, False, unlink_lock=True, owned=frozenset({"mine1"}))
+
+    job_cleanup.device_step(root, plan, scan=no_process_holds)
+
+    assert kept_ids(root) == ["theirs1"]
+
+
+def recent_archives(root: Path, ids: list[str]) -> None:
+    for n, job_id in enumerate(ids):
+        kept_archive(root, job_id, time.time() - (len(ids) - n) * 60)
+
+
+def test_a_pass_that_archives_a_job_leaves_the_bots_newest_fifteen(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    ids = [f"a{n:02d}" for n in range(16)]
+    recent_archives(root, ids[:15])
+    job_folder(root, ids[15])
+    db = database(tmp_path, [(job_id, "t1", "done", OLD) for job_id in ids])
+
+    [(_, report)] = job_cleanup.run(db, machines(tmp_path, "pc"), InProcessTransport(root),
+                                    now=NOW, grace_hours=6, dry_run=False, bot="claude-bot")
+
+    assert set(report.removed) == {"a15"}, report
+    assert kept_ids(root) == ids[1:]
+
+
+def test_a_backlog_pass_caps_each_bots_archives_on_a_shared_root(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    (root / "jobs").mkdir(parents=True)
+    claude = [f"a{n:02d}" for n in range(17)]
+    codex = [f"b{n:02d}" for n in range(10)]
+    recent_archives(root, claude)
+    recent_archives(root, codex)
+    db = database(tmp_path, [(job_id, "t1", "done", OLD) for job_id in claude + codex],
+                  recipients=dict.fromkeys(codex, "codex"))
+
+    job_cleanup.run(db, machines(tmp_path, "pc"), InProcessTransport(root),
+                    now=NOW, grace_hours=6, dry_run=False)
+
+    assert kept_ids(root) == sorted(claude[2:] + codex)
+
+
+def job_temp_marker(root: Path, job_id: str = "j") -> Path:
+    temp = root / "jobs" / f"{job_id}{remote.JOB_TMP}"
+    write_random(temp / TAG / "marker")
+    return temp
+
+
+def test_gc_removes_the_temp_dir_of_the_job_worktree_it_removes(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    folder = stale_worktree(tmp_path, root)
+    temp = job_temp_marker(root)
+
+    assert worktrees.gc(root, older_than_hours=0, log=print) == 0
+
+    assert not folder.exists() and not temp.exists()
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_pass_removes_a_finished_jobs_temp_dir_left_without_its_folder(
+    tmp_path: Path, named: bool
+) -> None:
+    root = work_root(tmp_path)
+    (root / "jobs").mkdir(parents=True)
+    temp = job_temp_marker(root)
+    age(temp, OLD)
+
+    job_cleanup.run(database(tmp_path, DONE if named else [("j", "t1", "running", None)]),
+                    machines(tmp_path, "pc"), InProcessTransport(root), now=NOW,
+                    grace_hours=6, dry_run=False)
+
+    assert temp.exists() is not named

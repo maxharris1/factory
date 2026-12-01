@@ -5,12 +5,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import lib.dashboard as dashboard
-from lib import feeder
+from lib import dashboard_flow, feeder
 from lib.branch_stack import stack_wait
 from lib.dashboard import (
     REFRESH_DEFAULT,
@@ -937,9 +938,10 @@ def test_a_ready_held_for_ci_marks_its_ticket(tmp_path: Path) -> None:
         "reason": "ci-pending",
         "checks": ["build", "[redacted-token]"],
         "waiting_seconds": 125,
+        "head_short": "aaaaaaa",
     }
     assert tickets[("aut0-code/aut0", "AUT-7")]["ci_wait"] == {
-        "reason": "approved-ci-pending", "checks": [], "waiting_seconds": 5,
+        "reason": "approved-ci-pending", "checks": [], "waiting_seconds": 5, "head_short": "bbbbbbb",
     }
     assert [key for key, row in tickets.items() if "ci_wait" in row] == [
         ("aut0-code/aut0", "AUT-7"), ("maxharris1/cleffy", "13"),
@@ -980,6 +982,7 @@ def test_slots_without_machines_yml(tmp_path: Path) -> None:
         "machines_yml": "absent",
         "box": {"name": "box", "running": 2, "slot_max": None},
         "devices": [],
+        "held": {"box": 2},
     }
 
 
@@ -1029,6 +1032,8 @@ devices:
             "local": True,
             "placeholder": False,
             "harnesses": ["claude", "codex", "cursor"],
+            "probe": None,
+            "local_overrides": [],
         },
         {
             "name": "pc",
@@ -1039,6 +1044,8 @@ devices:
             "local": False,
             "placeholder": True,
             "harnesses": ["claude"],
+            "probe": None,
+            "local_overrides": [],
         },
     ]
     assert "tail68624b" not in json.dumps(slots)
@@ -1498,6 +1505,94 @@ def test_redact_is_stable_when_run_twice() -> None:
     for sample in samples:
         once = redact(sample)
         assert redact(once) == once, sample
+
+
+def _many_rows(tmp_path: Path, rows: int) -> tuple[Path, Path]:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for index in range(rows):
+            repo = f"maxharris1/repo{index % 7}"
+            add_ticket(connection, repo, str(index), state=("building", "review", "done")[index % 3])
+            add_job(
+                connection,
+                f"{index:032x}",
+                state=("done", "failed", "queued")[index % 3],
+                repo=repo,
+                ticket_id=str(index),
+                created_at=NOW - 600 - index,
+                detail=json.dumps({"round": "1/3", "head": f"{index:040x}"}),
+            )
+    return db, log
+
+
+def _redacted_strings(db: Path, log: Path, monkeypatch) -> list[str]:
+    seen: list[str] = []
+    real = dashboard.redact
+    monkeypatch.setattr(dashboard, "redact", lambda text: seen.append(text) or real(text))
+    collect_snapshot(db, log, now=NOW)
+    monkeypatch.undo()
+    return seen
+
+
+def test_the_fast_pass_matches_the_decoded_pass(tmp_path: Path, monkeypatch) -> None:
+    db, log = _many_rows(tmp_path, 50)
+    corpus = _redacted_strings(db, log, monkeypatch)
+    for samples in (SHAPE_SAMPLES, JSON_SAMPLES, ENCODED_SAMPLES, SPLIT_SAMPLES, SPLIT_GUARDS):
+        corpus += [sample for _, sample in samples.values()]
+    corpus += ["\n".join(KEY_BLOCK_LINES), KEY_LAST, KEY_END]
+    corpus += [redact(text) for text in corpus]
+    for text in map(dashboard._strip_control, corpus):
+        assert dashboard._redact_pass(text) == dashboard._decoded_pass(text), text
+
+
+def test_redacting_a_multi_thousand_row_snapshot_is_five_times_faster(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db, log = _many_rows(tmp_path, 2000)
+    strings = _redacted_strings(db, log, monkeypatch)
+    assert len(strings) > 50_000
+
+    monkeypatch.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
+    uncached = dashboard.redact.__wrapped__
+    started = time.perf_counter()
+    before = [uncached(text) for text in strings]
+    slow = time.perf_counter() - started
+    monkeypatch.undo()
+
+    dashboard.redact.cache_clear()
+    started = time.perf_counter()
+    after = [dashboard.redact(text) for text in strings]
+    fast = time.perf_counter() - started
+
+    assert after == before
+    assert slow / fast >= 5, (slow, fast)
+
+
+def test_a_multi_thousand_row_snapshot_builds_five_times_faster(tmp_path: Path, monkeypatch) -> None:
+    db, log = _many_rows(tmp_path, 2000)
+    cached = dashboard.redact
+
+    def build() -> tuple[float, dict]:
+        cached.cache_clear()
+        gc.collect()
+        started = time.perf_counter()
+        snapshot = collect_snapshot(db, log, now=NOW)
+        return time.perf_counter() - started, snapshot
+
+    def fastest() -> tuple[float, dict]:
+        return min((build() for _ in range(2)), key=lambda run: run[0])
+
+    with monkeypatch.context() as slow:
+        slow.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
+        slow.setattr(dashboard, "redact", cached.__wrapped__)
+        slow.setattr(dashboard_flow, "chart_facts", dashboard_flow.ChartFacts)
+        before, expected = fastest()
+
+    after, snapshot = fastest()
+
+    assert json.dumps(snapshot, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    assert len(snapshot["tickets"]) >= 2000
+    assert before / after >= 5, (before, after)
 
 
 def test_redact_removes_a_private_key_block_in_one_string() -> None:

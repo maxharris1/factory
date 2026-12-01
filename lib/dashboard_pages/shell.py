@@ -575,7 +575,7 @@ def _page(snapshot: dict, name: str) -> str:
     return document(snapshot, page, label, _topbar(snapshot, name), heading + panels)
 
 
-def document(snapshot: dict, page: str, label: str, topbar: str, main: str) -> str:
+def document(snapshot: dict, page: str, label: str, topbar: str, main: str, tail: str = "") -> str:
     """A whole page around its top bar and main: the head, skip link, status line and script."""
     refresh = int(snapshot["refresh_seconds"])
     return "\n".join(
@@ -597,6 +597,7 @@ def document(snapshot: dict, page: str, label: str, topbar: str, main: str) -> s
             topbar,
             f'<main id="hud" tabindex="-1">{main}</main>',
             _statusline(snapshot),
+            *([tail] if tail else []),
             '<script src="/app.js" defer></script>',
             "</body></html>",
         ]

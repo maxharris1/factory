@@ -55,6 +55,17 @@ def estimate_cost_usd(
     return round(cost, 6)
 
 
+def reported_cost(cost_usd: float | None) -> float | None:
+    if (
+        isinstance(cost_usd, (int, float))
+        and not isinstance(cost_usd, bool)
+        and math.isfinite(cost_usd)
+        and cost_usd >= 0
+    ):
+        return float(cost_usd)
+    return None
+
+
 def effective_cost_usd(
     harness: str,
     cost_usd: float | None,
@@ -66,13 +77,9 @@ def effective_cost_usd(
     pricing: Mapping[str, tuple[float, float, float, float]] | None = None,
 ) -> float | None:
     """Reported CLI cost when present and valid, else estimated cost from token pricing."""
-    if (
-        isinstance(cost_usd, (int, float))
-        and not isinstance(cost_usd, bool)
-        and math.isfinite(cost_usd)
-        and cost_usd >= 0
-    ):
-        return float(cost_usd)
+    reported = reported_cost(cost_usd)
+    if reported is not None:
+        return reported
     return estimate_cost_usd(
         harness,
         tokens_in=tokens_in,

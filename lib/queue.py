@@ -78,6 +78,7 @@ ACTIONS = (
     "usage-record",
     "device-unreachable",
     "disk-usage-high",
+    "maint-weekly-failed",
 )
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
 QA_RECIPIENT = "qa"

@@ -48,6 +48,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 
+from lib import scratch
+from lib.remote import JOB_TMP
+
 WORK_ROOT_ENV = "ORCH_WORK_ROOT"
 URL_TEMPLATE_ENV = "ORCH_GIT_URL_TEMPLATE"
 DEFAULT_URL_TEMPLATE = "https://github.com/{repo}.git"
@@ -61,6 +64,9 @@ INDEX_PATCH = "index.patch"
 BUNDLE = "unpushed.bundle"
 ORIGIN_TAGS = "refs/remotes/origin-tags/"
 _SET_ASIDE = (".cleanup", ".gone")
+ARTIFACT_TREES = ("node_modules", ".next", ".nuxt", "dist", "build", ".turbo", ".supabase", ".venv",
+                  "__pycache__", ".pytest_cache")
+_ARTIFACTS_EXCLUDED = tuple(f":(exclude,glob)**/{name}/**" for name in ARTIFACT_TREES)
 _OPERATION_STATE = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 
 _NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -515,11 +521,11 @@ def gc(
 ) -> int:
     """Remove job worktrees older than N hours with no work and no live owner.
 
-    Returns the number of records that could not be read or removed. The
-    clone is always `<root>/clones/<owner>/<name>.git` for the record's repo
-    (the record's own `clone` field is ignored), a worktree is removed only
-    if it belongs to that clone, and a symlinked `jobs` directory or job
-    path is refused.
+    Each goes with its job's `<job_dir>.tmp` temp dir. Returns the number of
+    records that could not be read or removed. The clone is always
+    `<root>/clones/<owner>/<name>.git` for the record's repo (the record's
+    own `clone` field is ignored), a worktree is removed only if it belongs
+    to that clone, and a symlinked `jobs` directory or job path is refused.
     """
     root = root.absolute()
     jobs = root / "jobs"
@@ -604,8 +610,9 @@ def owns(root: Path, record: Path, folder: Path) -> bool:
 def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
     """Save a dead job's work before its worktree folder is deleted (#1297).
 
-    Uncommitted changes and untracked files go to `dest/worktree.patch` (the
-    first free `.1`, `.2` name; one already holding the same patch is kept),
+    Uncommitted changes to paths tracked by HEAD or the index, and untracked
+    files outside ARTIFACT_TREES, go to `dest/worktree.patch` (the first free
+    `.1`, `.2` name; one already holding the same patch is kept),
     applicable with `git apply` on HEAD. Staged content that differs from it
     goes to `dest/index.patch` the same way. Unpushed commits are pinned by
     `_pin_if_unpushed`, or for a standalone checkout saved to `dest/unpushed.bundle`
@@ -626,10 +633,14 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
         unsavable = _unsavable_state(folder)
         if unsavable is not None:
             raise WorktreeError(f"{folder} has {unsavable}")
-        with tempfile.TemporaryDirectory(prefix="orch-patch-") as scratch:
-            index = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        with tempfile.TemporaryDirectory(prefix="orch-patch-") as staging:
+            index = {"GIT_INDEX_FILE": str(Path(staging) / "index")}
             _git(folder, "read-tree", "HEAD", env=index)
-            _git(folder, "add", "-A", env=index)
+            tracked = _git_bytes(folder, "ls-files", "-z")
+            _git_bytes(folder, "update-index", "--add", "--remove", "--replace", "-z",
+                       "--stdin", env=index, stdin=tracked)
+            _git(folder, "add", "-A", "--", ".", *_ARTIFACTS_EXCLUDED, env=index)
+            _git(folder, "add", "-u", env=index)
             raw = _git(folder, "diff", "--cached", "--raw", "HEAD", env=index)
             if any(line.split()[1] == "160000" for line in raw.splitlines()):
                 raise WorktreeError(
@@ -798,6 +809,9 @@ def _remove_locked(checkout: JobCheckout) -> None:
             # keep_reason found nothing to keep; --force only lets git also
             # drop ignored build output, which `worktree remove` refuses.
             _git(checkout.clone, "worktree", "remove", "--force", str(checkout.path))
+    failed = scratch.remove(checkout.path.with_name(checkout.path.name + JOB_TMP))
+    if failed is not None:
+        raise WorktreeError(failed)
     if not checkout.standalone and checkout.clone.is_dir():
         _pin_then_prune_locked(checkout.clone)
     checkout.record.unlink(missing_ok=True)
@@ -1077,12 +1091,13 @@ def _git(cwd: Path, *args: str, network: bool = False, env: dict[str, str] | Non
     return _run_git(cwd, args, network=network, env=env, text=True).stdout
 
 
-def _git_bytes(cwd: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
-    return _run_git(cwd, args, network=False, env=env, text=False).stdout
+def _git_bytes(cwd: Path, *args: str, env: dict[str, str] | None = None,
+               stdin: bytes | None = None) -> bytes:
+    return _run_git(cwd, args, network=False, env=env, text=False, stdin=stdin).stdout
 
 
 def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, str] | None,
-             text: bool) -> subprocess.CompletedProcess:
+             text: bool, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
     try:
         result = subprocess.run(
@@ -1090,6 +1105,7 @@ def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, 
             cwd=cwd,
             env=environment,
             text=text,
+            input=stdin,
             capture_output=True,
             check=False,
             timeout=NETWORK_TIMEOUT_SECONDS if network else LOCAL_TIMEOUT_SECONDS,

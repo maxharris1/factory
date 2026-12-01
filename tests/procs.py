@@ -1,9 +1,28 @@
-"""Process liveness for tests that poll a pid while it may exit and be reaped."""
+"""Process liveness and cleanup for tests that start processes which may outlive them."""
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import NamedTuple
+
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+TAG = "FACTORY_TEST_PROC_TAG"
+KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper(?P<darwin> \d+ \S+\.keeper\.pid)?", re.DOTALL)
+SUPERVISOR = re.compile(r"(?:\S*/)?bash (?:\S*/)?qa-worker-service\.sh _supervise (?P<state>\S+)")
+
+
+class Proc(NamedTuple):
+    pid: int
+    pgid: int
+    command: str
 
 
 def alive(pid: int) -> bool:
@@ -30,3 +49,128 @@ def open_files(pid: int) -> set[str]:
         except FileNotFoundError:
             continue
     return found
+
+
+def processes() -> list[Proc]:
+    """Every process but zombies, from one ps listing."""
+    ps = shutil.which("ps", path=SYSTEM_PATH) or "ps"
+    listing = subprocess.run(
+        [ps, "-A", "-ww", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "command="],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    found = []
+    for line in listing.splitlines():
+        pid, pgid, stat, command = (line.split(None, 3) + ["", ""])[:4]
+        if not stat.startswith("Z"):
+            found.append(Proc(int(pid), int(pgid), command))
+    return found
+
+
+def environ(pid: int) -> list[bytes] | None:
+    """pid's environment, None where it cannot be read (macOS, another user's process, gone)."""
+    try:
+        return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+
+
+def names(command: str, path: Path) -> bool:
+    """True when command names path, or a path under it, as an argument or the value after an `=`."""
+    return any(re.search(rf"(?:^|[\s=]){re.escape(str(form))}(?:/|\s|$)", command)
+               for form in {path, Path(os.path.realpath(path))})
+
+
+def cwd(pid: int) -> Path | None:
+    """pid's working directory, None where it cannot be read."""
+    if Path("/proc/self").exists():
+        try:
+            return Path(os.readlink(f"/proc/{pid}/cwd"))
+        except OSError:
+            return None
+    lsof = shutil.which("lsof", path=SYSTEM_PATH) or "lsof"
+    listing = subprocess.run(
+        [lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, check=False,
+    ).stdout
+    return next((Path(line[1:]) for line in listing.splitlines() if line.startswith("n")), None)
+
+
+def loops(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
+    """The orch-keeper and qa-worker `_supervise` loops whose environment carries one of tags,
+    or, where it cannot be read, `_supervise` loops whose state lies under root and
+    lib/remote.py's Darwin keepers whose job directory, their cwd, lies under root."""
+    marks = {f"{TAG}={tag}".encode() for tag in tags if tag}
+    found = []
+    for pid, command in _commands():
+        supervisor = SUPERVISOR.fullmatch(command)
+        keeper = KEEPER.fullmatch(command)
+        if not (supervisor or keeper):
+            continue
+        env = environ(pid)
+        if env is not None:
+            owned = not marks.isdisjoint(env)
+        elif not root:
+            owned = False
+        elif supervisor:
+            owned = _under(Path(supervisor["state"]), root)
+        else:
+            owned = bool(keeper["darwin"] and (where := cwd(pid)) and _under(where, root))
+        if owned:
+            with contextlib.suppress(OSError):
+                found.append(Proc(pid, os.getpgid(pid), command))
+    return found
+
+
+def kill(groups: Iterable[int], pids: Iterable[int] = ()) -> None:
+    """SIGKILL each of pids and every member of groups except pytest's own, then wait up to 5 s for them to go."""
+    own = os.getpgrp()
+    groups = set(groups) - {own}
+    pids = set(pids)
+    if not (groups or pids):
+        return
+    for pgid in groups:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(
+        proc.pgid in groups or proc.pid in pids for proc in processes()
+    ):
+        time.sleep(0.05)
+
+
+def reap(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
+    """The loops tags own, each killed with its whole group, or alone where it shares pytest's group."""
+    found = loops(tags, root)
+    own = os.getpgrp()
+    kill({proc.pgid for proc in found}, {proc.pid for proc in found if proc.pgid == own})
+    return found
+
+
+def sweep(tags: Iterable[str], root: Path, grace: float) -> list[Proc]:
+    """The loops tags own that were still running after grace seconds, now reaped."""
+    tags = set(tags)
+    deadline = time.monotonic() + grace
+    while loops(tags, root) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return reap(tags, root)
+
+
+def _under(path: Path, root: Path) -> bool:
+    return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(root))
+
+
+def _commands() -> Iterator[tuple[int, str]]:
+    if not Path("/proc/self").exists():
+        yield from ((proc.pid, proc.command) for proc in processes())
+        return
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = Path(f"/proc/{entry.name}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if argv:
+            yield int(entry.name), argv.rstrip(b"\0").replace(b"\0", b" ").decode(errors="replace")
