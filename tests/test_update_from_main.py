@@ -17,7 +17,7 @@ from lib.brief import brief_kind
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
 from lib.dispatch.core import DispatcherBase
-from lib.dispatch.types import CIChange, CIResult
+from lib.dispatch.types import CIChange, CIResult, ci_fresh
 from lib.factory_md import CheckCommand
 from lib.github_actions import _comment
 from lib.pre_ready import run as run_pre_ready
@@ -357,6 +357,32 @@ def test_an_update_stale_then_red_before_the_queue_reads_it_gets_its_ci_fix(
         board.poll()
         assert published["42"][-1] == board.state("42")["workflow_state"]
 
+    row = board.state("42")
+    assert (row["workflow_state"], row["approved_head"]) == ("fixing", None)
+    assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1)]
+    [fix] = board.jobs("fix")
+    assert fix["head"] == sha(2)
+
+
+def test_an_update_stale_then_red_at_a_head_its_approval_covers_gets_its_ci_fix(
+    tmp_path: Path,
+) -> None:
+    board, pr, _approve = conflicted(tmp_path)
+    board.finish("claude")
+    pr.push(sha(2), ci="pending")
+    ready = board.ready(pr, sha(2))
+    board.poll()
+    assert board.outcome(ready) is None
+
+    board.actions.patch_ids = {sha(1): "a" * 40, sha(2): "a" * 40}
+    pr.ci[sha(2)] = ci_fresh(
+        CIResult("success"), (CIChange("base-workflow", board.now[0]),), ("pytest",)
+    )
+    after_next_fresh_read(board, "42", lambda: pr.ci.update({sha(2): CIResult("failure")}))
+    for _ in range(5):
+        board.poll()
+
+    assert board.outcome(ready) == "update-base-workflow-anew"
     row = board.state("42")
     assert (row["workflow_state"], row["approved_head"]) == ("fixing", None)
     assert [job["head"] for job in board.jobs("update-from-main")] == [sha(1)]

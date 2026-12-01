@@ -507,7 +507,7 @@ class MergeQueueMixin:
         with self._connect() as connection:
             if _harness_job_active(connection, (ticket.repo.lower(), ticket.ticket_id)):
                 return False
-        return not self._approval_carries(ticket, str(row["approved_head"]), head)
+        return not ci.clears or not self._approval_carries(ticket, str(row["approved_head"]), head)
 
     def _settle_failed_update_head(self, polled: TrackedTicket) -> None:
         row = next(
