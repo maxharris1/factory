@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import RECORDS, render_pages, tickets_json
+from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, tickets_json
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_flow, load_chart
 from lib.dashboard_pages import ticket_detail
 from lib.exposure import Exposure
@@ -1327,7 +1327,7 @@ def test_a_running_ticket_opened_by_its_record_key_stays_live_when_its_repo_is_c
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_job, add_ticket, seeded
     db, log = seeded(tmp_path / "db")
-    repo = "owner/" + "a" * 95
+    repo = "owner/" + "a" * REPO_LIMIT
     with sqlite3.connect(db) as connection:
         add_ticket(connection, repo, "7")
         add_job(connection, "r-long", state="running", repo=repo, ticket_id="7")
@@ -1347,7 +1347,8 @@ def test_two_live_jobs_whose_shown_ids_collide_open_their_own_records(tmp_path: 
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_job, add_ticket, seeded
     db, log = seeded(tmp_path / "db")
-    repos = ["owner/" + "a" * 95 + suffix for suffix in ("A", "B")]
+    repos = ["owner/" + "a" * REPO_LIMIT + suffix for suffix in ("A", "B")]
+    assert _clean(repos[0], REPO_LIMIT) == _clean(repos[1], REPO_LIMIT)
     with sqlite3.connect(db) as connection:
         for index, (repo, action, age) in enumerate(zip(repos, ("build", "review"), (600, 20)), 1):
             add_ticket(connection, repo, "7")
