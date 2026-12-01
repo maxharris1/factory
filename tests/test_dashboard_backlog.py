@@ -6,16 +6,23 @@ import copy
 import html
 import json
 import re
+import sqlite3
+import time
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from lib.dashboard import _blocked_by, render_pages, render_static_assets, write_snapshot_pages
+from lib import feeder
+from lib.dashboard import _blocked_by, collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import PAGES, render_page
 from lib.dashboard_pages import backlog
 from lib.dashboard_pages.ticket_detail import resolve_ticket, ticket_view
+from lib.device_pool import free_slots
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
+from lib.machines_yml import Device, MachinesConfig
+from tests.test_dashboard import add_job, add_ticket, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _snapshot, run_harness
 from tests.test_dashboard_pixelstrip import _node, needs_node
@@ -258,7 +265,7 @@ WHO_CELL = {
 
 
 def test_the_who_cell_follows_spec_section_7(pack: dict) -> None:
-    rows = _rows(backlog.backlog_main(pack))
+    rows = _rows(backlog.backlog_main(pack, show_all=True))
     found = {}
     for key, cells in rows.items():
         who = cells["who"]
@@ -301,7 +308,7 @@ STARTS = {
 
 def test_every_gate_renders(pack: dict) -> None:
     gates = backlog.gates(pack)
-    rows = _rows(backlog.backlog_main(pack))
+    rows = _rows(backlog.backlog_main(pack, show_all=True))
     assert list(rows) == [backlog.gate_id(gate) for gate in gates]
     assert len(rows) == len(gates) == 14
     for gate in gates:
@@ -318,29 +325,45 @@ def test_every_gate_renders(pack: dict) -> None:
 
 def test_the_backlog_page_writes_nothing(pack: dict) -> None:
     page = backlog.backlog_main(pack)
-    for tag in ("<form", "<button", "<input", "<select", "<textarea"):
+    for tag in ("<form", "<input", "<select", "<textarea"):
         assert tag not in page, tag
+    buttons = re.findall(r"<button\b([^>]*)>(.*?)</button>", page, flags=re.S)
+    assert buttons
+    for attrs, label in buttons:
+        assert 'type="button"' in attrs, attrs
+        is_filter = 'data-project="' in attrs
+        is_show_all = 'data-action="show-all"' in attrs and _text(label) == "Show all gates"
+        assert is_filter or is_show_all, (attrs, label)
     hrefs = re.findall(r'href="([^"]*)"', page)
     assert hrefs
     for href in hrefs:
         assert href in ("tickets.html", "inbox.html") or href.startswith("ticket.html#t="), href
+    for token in ("fetch(", "XMLHttpRequest", "method=", "sendBeacon", "WebSocket"):
+        assert token not in backlog.SCRIPT, token
 
 
 SAMPLES = (
     "cleffy#285", "cleffy#310", "cleffy#347", "AUT-2298", "AUT-800", "AUT-2237", "AUT-2300", "factory#796",
-    "factory#782", "197", "73", "2d 4h", "QA worker super", "both are in your inbox", "Decide them",
-    "Label it ready", "Label them ready", "Run this next", "Open in Linear", "Show all gates", "57 more tickets",
+    "factory#782", "factory#2112", "factory#2045", "factory#2125", "factory#2092", "PR #2131", "PR #2129",
+    "1h 01m ago", "1h 10m ago", "second wave", "197", "110 already fed", "73", "2d 4h", "QA worker super",
+    "both are in your inbox", "Decide them", "Label it ready", "Label them ready", "Run this next",
+    "Open in Linear", "57 more tickets", "59 other blockers", "6 more today",
 )
 
 
 @pytest.mark.parametrize("feeder", ["pack", "none"])
 def test_no_backlog_sample_or_placeholder_is_rendered(pack: dict, feeder: str) -> None:
-    text = _text(backlog.backlog_main(pack if feeder == "pack" else {**pack, "feeder": None}))
+    page = backlog.backlog_main(pack if feeder == "pack" else {**pack, "feeder": None})
+    text = _text(page)
     assert not re.search(r"\[[^\]]*\]", text)
     assert not re.search(r"\bNEW\b", text)
     assert "not built yet" not in text
     for sample in SAMPLES:
         assert not re.search(rf"\b{re.escape(sample)}\b", text), sample
+    if feeder == "pack":
+        assert "Show all gates" in text
+    else:
+        assert "Show all gates" not in text
 
 
 def test_a_backlog_with_no_gates_says_so(pack: dict) -> None:
@@ -399,7 +422,7 @@ def _holder_and_bot(pack: dict) -> dict:
 
 
 def test_every_gate_row_has_its_own_strip_and_key(pack: dict) -> None:
-    page = backlog.backlog_main(_holder_and_bot(pack))
+    page = backlog.backlog_main(_holder_and_bot(pack), show_all=True)
     rows = re.findall(r'<li class="gate" data-gate="([^"]*)">', page)
     keys = _px_keys(page)
     assert len(rows) == len(set(rows)) == len(backlog.gates(pack))
@@ -412,7 +435,7 @@ def test_every_gate_row_has_its_own_strip_and_key(pack: dict) -> None:
 
 @needs_node
 def test_every_strip_draws_and_a_bot_strip_beside_a_holder_of_its_ticket_moves(pack: dict, tmp_path: Path) -> None:
-    page = backlog.backlog_main(_holder_and_bot(pack))
+    page = backlog.backlog_main(_holder_and_bot(pack), show_all=True)
     canvases = [dict(re.findall(r'([\w-]+)="([^"]*)"', canvas)) for canvas in re.findall(r"<canvas [^>]*>", page)]
     bot = next(i for i, attrs in enumerate(canvases) if attrs.get("data-tint") == "codex")
     out = _node(tmp_path, "const attrs = " + json.dumps(canvases) + r""";
@@ -449,7 +472,7 @@ def test_backlog_css_loads_nothing() -> None:
 def test_the_pack_renders_every_page(pack: dict, tmp_path: Path) -> None:
     pages = render_pages({**_snapshot(tmp_path), **pack})
     assert set(pages) >= set(PAGES)
-    assert pages["backlog.html"].count('<li class="gate"') == 14
+    assert pages["backlog.html"].count('<li class="gate"') == backlog.GATE_LIMIT == 10
 
 
 def test_the_pack_rows_carry_every_collected_key(pack: dict, tmp_path: Path) -> None:
@@ -487,15 +510,409 @@ def test_the_pack_renders_the_ticket_page_for_every_row(pack: dict, tmp_path: Pa
         assert "No ticket chosen" not in ticket_view(snapshot, address), address
 
 
-def _gates_body(page: str) -> str:
-    match = re.search(r'<div id="bl-gates-body">(.*)</div></section></div>', page, flags=re.S)
-    assert match, "backlog.html wraps the gate rows in #bl-gates-body"
-    return match.group(1)
+BL_HTML_IDS = ("bl-counters", "bl-filters", "bl-gates-body", "bl-start-body", "bl-fed-body")
+BL_TEXT_IDS = ("bl-start-count", "bl-fed-count")
+BL_PARITY_IDS = (*BL_HTML_IDS, *BL_TEXT_IDS)
+BL_HARNESS_IDS = [*BL_PARITY_IDS, "bl-start", "bl-fed"]
+BL_HARNESS = POLL_HARNESS.replace(
+    "      steps.push({snap: Object.fromEntries(arg.map(id => [id, ids[id].children.map(c => c.html()).join('')])),\n"
+    "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});",
+    "      steps.push({snap: Object.fromEntries(arg.map(id => [id, ids[id].children.map(c => c.html()).join('')])),\n"
+    "        text: Object.fromEntries(arg.map(id => [id, ids[id].textContent])),\n"
+    "        cls: Object.fromEntries(arg.map(id => [id, ids[id].className])),\n"
+    "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});",
+)
 
 
-def _item(issue: str, reason: str | None) -> dict:
-    blocked_by = {} if reason is None else {"blocked_by": _blocked_by(reason, C)}
-    return {"repo": C, "issue": issue, "state": "waiting-blocked", **blocked_by}
+def _inner(markup: str, ident: str) -> str:
+    match = re.search(rf'<(section|article|div|aside|nav|main|a|span)\b[^>]*\bid="{re.escape(ident)}"[^>]*>', markup)
+    assert match, ident
+    tag = match.group(1)
+    depth = 0
+    for item in re.finditer(rf"<(/?){tag}\b[^>]*>", markup[match.start() :]):
+        depth += -1 if item.group(1) else 1
+        if depth == 0:
+            outer = markup[match.start() : match.start() + item.end()]
+            return outer[outer.index(">") + 1 : outer.rindex("</")]
+    raise AssertionError(f"unclosed {ident}")
+
+
+def _server_parts(markup: str) -> dict[str, str]:
+    return {
+        **{ident: _inner(markup, ident) for ident in BL_HTML_IDS},
+        **{ident: html.unescape(_inner(markup, ident)) for ident in BL_TEXT_IDS},
+    }
+
+
+def _drawn_parts(snap_html: dict[str, str], snap_text: dict[str, str]) -> dict[str, str]:
+    return {
+        **{ident: snap_html[ident] for ident in BL_HTML_IDS},
+        **{ident: snap_text[ident] for ident in BL_TEXT_IDS},
+    }
+
+
+def _slots(*devices: dict) -> dict:
+    return {
+        "box": {"name": "box", "slot_max": 4},
+        "held": {},
+        "devices": [
+            {"name": "box", "slot_max": 4, "held": 0, "enabled": True, "placeholder": False, "harnesses": ["codex"],
+             **dev}
+            for dev in devices
+        ],
+    }
+
+
+def _item(issue: str, reason: str | None = None, *, repo: str = C, state: str = "waiting-blocked", **extra) -> dict:
+    blocked_by = {} if reason is None or state != "waiting-blocked" else {"blocked_by": _blocked_by(reason, repo)}
+    return {"repo": repo, "issue": issue, "title": f"Ticket {issue}", "state": state, "pr": None, "reason": reason,
+            "fed_age_seconds": None, "tier": None, "own_tier": None, **blocked_by, **extra}
+
+
+def test_counters_and_summary_line_cover_every_combination(pack: dict) -> None:
+    idle_slots = _slots(
+        {"name": "box", "slot_max": 5, "held": 1},
+        {"name": "mac", "slot_max": 3, "enabled": False},
+        {"name": "stub", "slot_max": 2, "placeholder": True},
+    )
+    running = [{"repo": C, "ticket_id": "52", "source": "#52", "pr": "52", "recipient": "codex", "device": "box"},
+               {"repo": C, "ticket_id": "53", "source": "#53", "pr": "53", "recipient": "codex", "device": "box"},
+               {"repo": C, "ticket_id": "54", "source": "#54", "pr": "54", "recipient": "qa", "device": "box"}]
+    no_feeder = backlog.backlog_model({**pack, "feeder": None, "slots": idle_slots, "running": running})
+    assert no_feeder.counters == backlog.Counters(None, None, None, None, 3)
+    assert no_feeder.line == "No feeder snapshot yet."
+
+    nothing = backlog.backlog_model({"feeder": {"items": [_item("1", state="fed", fed_age_seconds=60)]},
+                                     "slots": idle_slots, "running": running})
+    assert nothing.counters == backlog.Counters(1, 1, 0, 0, 3)
+    assert nothing.line == "Nothing is waiting in the backlog."
+
+    blocked_only = {"feeder": {"items": [_item("10", "waiting on #70")]}, "projects": [{"repo": C}]}
+    assert backlog.backlog_model({**blocked_only, "slots": idle_slots, "running": running}).line == (
+        "Nothing can start, and capacity is not why."
+    )
+    assert backlog.backlog_model(blocked_only).line == "Nothing can start, and no slots are idle."
+
+    one_cap = {"feeder": {"items": [_item("120", "waiting on a free lane", state="waiting-capacity")]}}
+    one_slot = _slots({"name": "box", "slot_max": 1, "held": 0})
+    assert backlog.backlog_model({**one_cap, "slots": one_slot, "running": []}).line == (
+        "1 ticket can start now, with 1 slot idle."
+    )
+    assert backlog.backlog_model(one_cap).line == "1 ticket can start as soon as a slot opens."
+
+    two_cap = {"feeder": {"items": [
+        _item("120", "waiting on a free lane", state="waiting-capacity"),
+        _item("121", "waiting on a free lane", state="waiting-capacity"),
+    ]}}
+    assert backlog.backlog_model({**two_cap, "slots": idle_slots, "running": running}).line == (
+        "2 tickets can start now, with 3 slots idle."
+    )
+    assert backlog.backlog_model(two_cap).line == "2 tickets can start as soon as a slot opens."
+
+    one_you_one_ticket = {
+        "tickets": [{"repo": C, "ticket_id": "50", "source": "#50", "pr": "50", "state": "waiting-max"}],
+        "feeder": {"items": [_item("101", "waiting on #50")]},
+    }
+    assert backlog.backlog_model(one_you_one_ticket).line == (
+        "Nothing can start, and no slots are idle. Clearing the decision in your inbox releases 1 ticket."
+    )
+
+    two_you_overlap = {
+        "tickets": [
+            {"repo": C, "ticket_id": "50", "source": "#50", "pr": "50", "state": "waiting-max"},
+            {"repo": C, "ticket_id": "51", "source": "#51", "pr": "51", "state": "awaiting-ok"},
+        ],
+        "feeder": {"items": [
+            _item("101", "waiting on #50"),
+            _item("102", "waiting on #50, #51"),
+            _item("103", "waiting on #51"),
+        ]},
+        "slots": idle_slots,
+        "running": running,
+    }
+    assert backlog.backlog_model(two_you_overlap).line == (
+        "Nothing can start, and capacity is not why. Clearing the 2 decisions in your inbox releases 3 tickets."
+    )
+
+
+def test_summary_reports_only_tickets_released_by_clearing_inbox_gates() -> None:
+    blocked_by_you_and_nobody = {
+        "projects": [{"repo": "org/clock"}],
+        "tickets": [
+            {"repo": "org/clock", "ticket_id": "410", "source": "#410", "pr": "410", "state": "waiting-max"},
+        ],
+        "feeder": {"items": [
+            {
+                "repo": "org/clock",
+                "issue": "799",
+                "title": "Blocked on two",
+                "state": "waiting-blocked",
+                "pr": None,
+                "reason": "waiting on #410, #411",
+                "blocked_by": [
+                    {"kind": "ticket", "ref": "org/clock#410"},
+                    {"kind": "ticket", "ref": "org/clock#411"},
+                ],
+                "fed_age_seconds": None,
+                "tier": None,
+                "own_tier": None,
+            },
+        ]},
+    }
+    line = backlog.backlog_model(blocked_by_you_and_nobody).line
+    assert "releases" not in line and "releases 1 ticket" not in line
+
+    mixed = {
+        "projects": [{"repo": C}],
+        "tickets": [
+            {"repo": C, "ticket_id": "50", "source": "#50", "pr": "50", "state": "waiting-max"},
+            {"repo": C, "ticket_id": "51", "source": "#51", "pr": "51", "state": "awaiting-ok"},
+        ],
+        "running": [
+            {"repo": C, "ticket_id": "52", "source": "#52", "pr": "52", "recipient": "codex", "device": "box"},
+        ],
+        "feeder": {"items": [
+            _item("101", "waiting on #50, #52"),
+            _item("102", "waiting on #50"),
+            _item("103", "waiting on #51, #70"),
+        ]},
+    }
+    assert backlog.backlog_model(mixed).line.endswith(
+        "Clearing the decision in your inbox releases 1 ticket."
+    )
+
+    two_you_one_ticket = {
+        "projects": [{"repo": C}],
+        "tickets": [
+            {"repo": C, "ticket_id": "50", "source": "#50", "pr": "50", "state": "waiting-max"},
+            {"repo": C, "ticket_id": "51", "source": "#51", "pr": "51", "state": "awaiting-ok"},
+        ],
+        "feeder": {"items": [
+            _item("102", "waiting on #50, #51"),
+        ]},
+    }
+    assert backlog.backlog_model(two_you_one_ticket).line.endswith(
+        "Clearing the 2 decisions in your inbox releases 1 ticket."
+    )
+
+
+def test_idle_slots_exclude_draining_devices() -> None:
+    draining_only = {
+        "slots": _slots({"name": "box", "slot_max": 4, "held": 0, "drain": True, "harnesses": ["codex"]}),
+        "running": [],
+        "feeder": {"items": [_item("120", "waiting on a free lane", state="waiting-capacity")]},
+    }
+    pool_free = free_slots(
+        MachinesConfig(devices=(Device("box", 4, {"codex": "codex-bot"}, drain=True),)),
+        "codex",
+        {},
+    )
+    model = backlog.backlog_model(draining_only)
+    assert pool_free == 0
+    assert model.counters.idle == pool_free == 0
+    assert model.line == "1 ticket can start as soon as a slot opens."
+
+    mixed = {
+        "slots": _slots(
+            {"name": "box", "slot_max": 4, "held": 0, "drain": True, "harnesses": ["codex"]},
+            {"name": "mac", "slot_max": 3, "held": 1, "drain": False, "harnesses": ["codex"]},
+        ),
+        "running": [],
+        "feeder": {"items": [_item("120", "waiting on a free lane", state="waiting-capacity")]},
+    }
+    assert backlog.backlog_model(mixed).counters.idle == 2
+
+
+def test_project_filter_narrows_counters_gates_then_start_now_and_fed_today(pack: dict) -> None:
+    snap = copy.deepcopy(pack)
+    snap["slots"] = _slots({"name": "box", "slot_max": 5, "held": 0})
+    snap["feeder"]["items"].append(
+        _item("AUT-30", f"waiting on {C}#50", repo="aut0-code/aut0", state="waiting-blocked")
+    )
+    snap["feeder"]["items"].append(
+        _item("AUT-40", None, repo="aut0-code/aut0", state="fed", pr="400", fed_age_seconds=120)
+    )
+    full = backlog.backlog_model(snap)
+    assert full.projects == [
+        backlog.ProjectOption("maxharris1/cleffy", "cleffy"),
+        backlog.ProjectOption("aut0-code/aut0", "aut0"),
+    ]
+    assert full.counters == backlog.Counters(19, 3, 15, 1, 4)
+
+    aut0 = backlog.backlog_model(snap, project="AUT0-CODE/AUT0")
+    assert aut0.project == "aut0-code/aut0"
+    assert aut0.counters == backlog.Counters(5, 1, 4, 0, 4)
+    assert {g.key for g in aut0.gates} == {"AUT-9", "AUT-11", "AUT-20", f"{C}#50"}
+    cross = next(g for g in aut0.gates if g.key == f"{C}#50")
+    assert cross.who.kind == "you"
+    assert _issues(cross.starts) == ["AUT-30"]
+    assert cross.then == []
+    assert aut0.start_now == []
+    assert _issues(aut0.fed) == ["AUT-40"]
+    assert aut0.line == (
+        "Nothing can start, and capacity is not why. Clearing the decision in your inbox releases 1 ticket."
+    )
+    page = backlog.backlog_main(snap, project="aut0-code/aut0")
+    assert "labelled ready in aut0" in _text(page)
+
+    unknown = backlog.backlog_model(snap, project="no/such-repo")
+    assert unknown.project == ""
+    assert unknown.counters == full.counters
+
+    colliding = backlog.backlog_model({"feeder": {"items": [
+        _item("1", state="fed", repo="org-b/app", fed_age_seconds=10),
+        _item("2", state="fed", repo="org-a/app", fed_age_seconds=20),
+    ]}})
+    assert colliding.projects == [
+        backlog.ProjectOption("org-a/app", "org-a/app"),
+        backlog.ProjectOption("org-b/app", "org-b/app"),
+    ]
+
+
+def test_gate_limit_and_hidden_counts(pack: dict) -> None:
+    model = backlog.backlog_model(pack)
+    assert len(model.gates) == 14
+    assert len(model.shown) == backlog.GATE_LIMIT == 10
+    assert any(g.key == f"{C}#52" for g in model.shown)
+    assert model.hidden == backlog.Hidden(tickets=4, blockers=4, files=1)
+    page = backlog.backlog_main(pack)
+    assert (
+        "4 more tickets wait, spread over 4 other blockers. "
+        "Some wait on a file another ticket is changing, not on a dependency."
+    ) in _text(page)
+    assert 'data-action="show-all"' in page
+
+    expanded = backlog.backlog_model(pack, show_all=True)
+    assert len(expanded.shown) == 14
+    assert expanded.hidden == backlog.Hidden(0, 0, 0)
+    assert 'data-action="show-all"' not in backlog.backlog_main(pack, show_all=True)
+
+    eleven_no_file = {"feeder": {"items": [
+        _item(str(200 + i), f"waiting on #{300 + i}") for i in range(11)
+    ]}}
+    m1 = backlog.backlog_model(eleven_no_file)
+    assert m1.hidden == backlog.Hidden(tickets=1, blockers=1, files=0)
+    text1 = _text(backlog.backlog_main(eleven_no_file))
+    assert "1 more ticket waits, spread over 1 other blocker." in text1
+    assert "Some wait on a file" not in text1
+
+    overlap_items = [_item(str(200 + i), f"waiting on #{300 + i}") for i in range(10)]
+    overlap_items[0] = _item("200", "waiting on #300, #999")
+    m0 = backlog.backlog_model({"feeder": {"items": overlap_items}})
+    assert m0.hidden == backlog.Hidden(tickets=0, blockers=1, files=0)
+    assert "1 other blocker not shown." in _text(backlog.backlog_main({"feeder": {"items": overlap_items}}))
+
+
+def test_can_start_now_panel_renders_order_tier_reason_and_empty_state() -> None:
+    snap = {"feeder": {"items": [
+        _item("120", "waiting on a free lane", state="waiting-capacity", tier=1, own_tier=1),
+        _item("AUT-55", "waiting on codex slot", repo="aut0-code/aut0", state="waiting-capacity", tier=1, own_tier=2),
+        _item("121", None, state="waiting-capacity", tier=2, own_tier=None, title=""),
+    ]}}
+    page = backlog.backlog_main(snap)
+    assert 'id="bl-start-count">3 · in the order the feeder will take them</span>' in page
+    assert 'class="panel" id="bl-start"' in page
+    body = _inner(page, "bl-start-body")
+    rows = re.findall(r'<li class="bl-row">(.*?)</li>', body, flags=re.S)
+    assert [_text(r) for r in rows] == [
+        "cleffy#120 Ticket 120 tier 1 waiting on a free lane",
+        "AUT-55 Ticket AUT-55 tier 1 (own 2) waiting on codex slot",
+        "cleffy#121 tier 2 (own none)",
+    ]
+
+    empty = backlog.backlog_main({"feeder": {"items": []}})
+    assert 'class="panel bl-empty" id="bl-start"' in empty
+    assert "No ticket is free of a gate. When one is, it shows here with its tier and the slot it is waiting for." in _text(
+        _inner(empty, "bl-start-body")
+    )
+
+
+def test_fed_today_panel_uses_local_midnight_orders_newest_caps_at_four_and_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        now = datetime(2026, 6, 15, 3, 0, 0).timestamp()
+        snap = {
+            "generated_at_epoch": now,
+            "tickets": [
+                {"repo": C, "ticket_id": "201", "source": "#200", "pr": "201", "state": "building"},
+                {"repo": "aut0-code/aut0", "ticket_id": "AUT-10", "source": None, "pr": "99", "state": "building"},
+            ],
+            "feeder": {"items": [
+                _item("200", state="fed", pr="201", fed_age_seconds=1800),
+                _item("202", state="done", pr="203", fed_age_seconds=600),
+                _item("AUT-10", repo="aut0-code/aut0", state="fed", pr="99", fed_age_seconds=900),
+                _item("AUT-11", repo="aut0-code/aut0", state="fed", pr=None, fed_age_seconds=1200),
+                _item("204", state="fed", pr=None, fed_age_seconds=3600),
+                _item("205", state="fed", pr=None, fed_age_seconds=10800),
+                _item("206", state="fed", pr=None, fed_age_seconds=10801),
+                _item("207", "waiting on #1", state="waiting-blocked", fed_age_seconds=60),
+            ]},
+        }
+        model = backlog.backlog_model(snap)
+        assert _issues(model.fed) == ["202", "AUT-10", "AUT-11", "200", "204", "205"]
+        assert _issues(model.fed_shown) == ["202", "AUT-10", "AUT-11", "200"]
+        assert model.fed_more == 2
+
+        page = backlog.backlog_main(snap)
+        assert 'id="bl-fed-count">6 · most recent first</span>' in page
+        body = _inner(page, "bl-fed-body")
+        assert '<p class="bl-more">2 more today</p>' in body
+        assert '<div class="bl-row"><b class="m">cleffy#202</b>' in body
+        assert 'href="ticket.html#t=maxharris1%2Fcleffy%23203"' not in body
+        assert 'href="ticket.html#t=aut0-code%2Faut0%23AUT-10"' in body
+        assert 'href="ticket.html#t=maxharris1%2Fcleffy%23201"' in body
+        assert '<div class="bl-row"><b class="m">AUT-11</b>' in body
+        assert "→ PR #203" in body and "10m 00s ago" in body
+
+        empty = backlog.backlog_main({"generated_at_epoch": now, "feeder": {"items": []}})
+        assert 'class="panel bl-empty" id="bl-fed"' in empty
+        assert _text(_inner(empty, "bl-fed-body")) == "Nothing fed today."
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_fed_today_links_only_resolvable_tickets(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    log_path = tmp_path / "poller.log"
+    now = datetime(2026, 6, 15, 12, 0, 0).timestamp()
+    make_db(db_path)
+    with sqlite3.connect(db_path) as connection:
+        feeder.ensure_tables(connection)
+        connection.execute("INSERT INTO feeder_poll (id, at) VALUES (1, ?)", (now - 30,))
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, pr_number, ticket_id, first_seen_at, seen_at, fed_at) "
+            "VALUES ('org/tracker', '888', 'github', 'Fed ticket', 'codex', 'fed', 'low', ?, '988', '988', ?, ?, ?)",
+            (now - 3600, now - 1800, now - 30, now - 900),
+        )
+
+    untracked_snap = collect_snapshot(db_path, log_path, now=now)
+    untracked_body = _inner(backlog.backlog_main(untracked_snap), "bl-fed-body")
+    assert "<a " not in untracked_body and "href=" not in untracked_body
+    assert '<div class="bl-row"><b class="m">tracker#888</b>' in untracked_body
+
+    with sqlite3.connect(db_path) as connection:
+        add_job(connection, "q-888", repo="org/tracker", ticket_id="988", state="queued", created_at=now - 600)
+    queued_snap = collect_snapshot(db_path, log_path, now=now)
+    queued_body = _inner(backlog.backlog_main(queued_snap), "bl-fed-body")
+    (queued_href,) = re.findall(r'href="([^"]+)"', queued_body)
+    queued_addr = urllib.parse.unquote(queued_href.removeprefix("ticket.html#t="))
+    queued_view = ticket_view(queued_snap, queued_addr)
+    assert "Ticket not found" not in queued_view and "No ticket chosen" not in queued_view
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("DELETE FROM jobs WHERE id = 'q-888'")
+        add_ticket(connection, "org/tracker", "988", state="building")
+    tracked_snap = collect_snapshot(db_path, log_path, now=now)
+    tracked_body = _inner(backlog.backlog_main(tracked_snap), "bl-fed-body")
+    (tracked_href,) = re.findall(r'href="([^"]+)"', tracked_body)
+    tracked_addr = urllib.parse.unquote(tracked_href.removeprefix("ticket.html#t="))
+    tracked_view = ticket_view(tracked_snap, tracked_addr)
+    assert "Ticket not found" not in tracked_view and "No ticket chosen" not in tracked_view
 
 
 def _variant(pack: dict, case: str) -> dict:
@@ -535,34 +952,168 @@ def _variant(pack: dict, case: str) -> dict:
         snapshot["feeder"]["items"] = [_item("199", "waiting on #77")]
     elif case == "tracked-by-source":
         snapshot["feeder"]["items"] = [_item("199", "waiting on #50"), _item("198", "waiting on AUT-9")]
+    elif case == "fed-more":
+        snapshot["feeder"]["items"] += [
+            _item("132", None, state="fed", pr="133", fed_age_seconds=300),
+            _item("134", None, state="done", pr=None, fed_age_seconds=600),
+            _item("AUT-40", None, repo="aut0-code/aut0", state="fed", pr=None, fed_age_seconds=900),
+            _item("135", None, state="fed", pr="136", fed_age_seconds=1200),
+        ]
+    elif case == "no-can-start":
+        snapshot["feeder"]["items"] = [i for i in items if i["state"] != "waiting-capacity"]
+    elif case == "midnight-cutoff":
+        snapshot["feeder"]["items"] = [
+            _item("200", None, state="fed", pr="201", fed_age_seconds=300),
+            _item("202", None, state="fed", pr="203", fed_age_seconds=86399),
+        ]
+    elif case == "two-you-gates":
+        snapshot["tickets"].append(
+            dict(pack["tickets"][0], repo=C, ticket_id="51", source="#51", pr="51", state="awaiting-ok")
+        )
+    elif case == "colliding-short-names":
+        snapshot["feeder"]["items"] = [
+            _item("1", "waiting on #9", repo="org-a/app"),
+            _item("2", "waiting on #8", repo="org-b/app"),
+        ]
+    elif case == "mixed-you-nobody":
+        snapshot["projects"] = [{"repo": C}]
+        snapshot["tickets"] = [
+            dict(pack["tickets"][0], repo=C, ticket_id="50", source="#50", pr="50", state="waiting-max"),
+            dict(pack["tickets"][0], repo=C, ticket_id="51", source="#51", pr="51", state="awaiting-ok"),
+        ]
+        snapshot["running"] = [
+            dict(pack["running"][0], repo=C, ticket_id="52", source="#52", pr="52", recipient="codex"),
+        ]
+        snapshot["feeder"]["items"] = [
+            _item("101", "waiting on #50, #52"),
+            _item("102", "waiting on #50"),
+            _item("103", "waiting on #51, #70"),
+        ]
+    elif case == "you-blocked-by-other":
+        snapshot["projects"] = [{"repo": "org/clock"}]
+        snapshot["tickets"] = [
+            dict(pack["tickets"][0], repo="org/clock", ticket_id="410", source="#410", pr="410", state="waiting-max"),
+        ]
+        snapshot["running"] = []
+        snapshot["feeder"]["items"] = [_item("799", "waiting on #410, #411", repo="org/clock")]
+    elif case == "draining-device":
+        snapshot["slots"] = _slots(
+            {"name": "box", "slot_max": 4, "held": 0, "drain": True},
+            {"name": "mac", "slot_max": 3, "held": 1, "drain": False},
+        )
+        snapshot["running"] = []
+        snapshot["feeder"]["items"] = [_item("120", "waiting on a free lane", state="waiting-capacity")]
+    elif case == "fed-queued":
+        snapshot["tickets"] = []
+        snapshot["running"] = []
+        snapshot["queued"] = [
+            {"repo": C, "ticket_id": "988", "source": "#888", "pr": "988", "recipient": "codex", "action": "build"},
+        ]
+        snapshot["feeder"]["items"] = [
+            _item("888", None, state="fed", pr="988", fed_age_seconds=300),
+            _item("889", None, state="fed", pr="989", fed_age_seconds=600),
+        ]
     return snapshot
 
 
 PARITY = (
     "pack", "holder-and-bot", "no-feeder", "no-blocked-by", "named-twice", "unreadable-20", "unreadable-30",
     "closed-20", "closed-30", "then-skips-starts", "drop-", "drop-you", "drop-you-driver", "drop-you-driver-bot",
-    "drop-you-driver-bot-factory", "awaiting-ok", "tracked-by-source",
+    "drop-you-driver-bot-factory", "awaiting-ok", "tracked-by-source", "fed-more", "no-can-start", "midnight-cutoff",
+    "two-you-gates", "colliding-short-names", "mixed-you-nobody", "you-blocked-by-other", "draining-device",
+    "fed-queued",
 )
 
 
 @needs_node
 @pytest.mark.parametrize("case", PARITY)
-def test_the_script_draws_the_gates_the_server_draws(pack: dict, tmp_path: Path, case: str) -> None:
+def test_the_script_draws_the_backlog_the_server_draws(pack: dict, tmp_path: Path, case: str) -> None:
     snapshot = {**_snapshot(tmp_path / "seed"), **_variant(pack, case)}
-    out = run_harness(tmp_path / "run", POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "backlog",
-                      ["bl-gates-body"], [])
-    assert out["html"]["bl-gates-body"] == _gates_body(render_page(snapshot, "backlog.html"))
+    out = run_harness(tmp_path / "run", BL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "backlog",
+                      BL_HARNESS_IDS, [])
+    expected = _server_parts(render_page(snapshot, "backlog.html"))
+    assert _drawn_parts(out["html"], out["text"]) == expected
+
+
+@needs_node
+def test_the_project_filter_narrows_rows_and_counts(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    out = run_harness(
+        tmp_path / "run", BL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "backlog",
+        BL_HARNESS_IDS,
+        [
+            ["press", ["data-project", "aut0-code/aut0"]],
+            ["snap", list(BL_HARNESS_IDS)],
+            ["press", ["data-project", ""]],
+            ["snap", list(BL_HARNESS_IDS)],
+        ],
+    )
+    filtered_step, restored_step = out["steps"][0], out["steps"][1]
+    filtered_parts = _drawn_parts(filtered_step["snap"], filtered_step["text"])
+    restored_parts = _drawn_parts(restored_step["snap"], restored_step["text"])
+    assert filtered_parts == _server_parts(backlog.backlog_main(snapshot, project="aut0-code/aut0"))
+    assert restored_parts == _server_parts(backlog.backlog_main(snapshot))
+    assert "bl-empty" in filtered_step["cls"]["bl-start"]
+    assert "bl-empty" in filtered_step["cls"]["bl-fed"]
+    assert "bl-empty" not in restored_step["cls"]["bl-start"]
+    assert "bl-empty" not in restored_step["cls"]["bl-fed"]
+    idle_before = re.search(r'data-counter="idle"><span[^>]*>([^<]+)', restored_parts["bl-counters"]).group(1)
+    idle_after = re.search(r'data-counter="idle"><span[^>]*>([^<]+)', filtered_parts["bl-counters"]).group(1)
+    assert idle_after == idle_before
+
+
+@needs_node
+def test_show_all_gates_reveals_hidden_gates_and_survives_poll(pack: dict, tmp_path: Path) -> None:
+    first = {**_snapshot(tmp_path / "seed"), **pack}
+    later = {**first, **_variant(pack, "holder-and-bot"), "generated_at_epoch": first["generated_at_epoch"] + 5}
+    out = run_harness(
+        tmp_path / "run", BL_HARNESS, render_static_assets(first)["app.js"], first, "backlog",
+        BL_HARNESS_IDS,
+        [
+            ["press", ["data-action", "show-all"]],
+            ["snap", ["bl-gates-body"]],
+            ["poll", later],
+            ["snap", ["bl-gates-body"]],
+            ["press", ["data-project", "aut0-code/aut0"]],
+            ["press", ["data-project", ""]],
+            ["snap", ["bl-gates-body"]],
+        ],
+    )
+    expanded, polled, reset = (step["snap"]["bl-gates-body"] for step in out["steps"])
+    assert expanded == _inner(backlog.backlog_main(first, show_all=True), "bl-gates-body")
+    assert polled == _inner(backlog.backlog_main(later, show_all=True), "bl-gates-body")
+    assert reset == _inner(backlog.backlog_main(later), "bl-gates-body")
+    assert set(_px_keys(expanded)) < set(_px_keys(polled))
 
 
 @needs_node
 def test_a_poll_redraws_the_gates_and_keeps_each_strip_key(pack: dict, tmp_path: Path) -> None:
     first = {**_snapshot(tmp_path / "seed"), **pack}
     later = {**first, **_variant(pack, "holder-and-bot"), "generated_at_epoch": first["generated_at_epoch"] + 5}
-    out = run_harness(tmp_path / "run", POLL_HARNESS, render_static_assets(first)["app.js"], first, "backlog",
-                      ["bl-gates-body"], [["poll", later]])
-    drawn = out["html"]["bl-gates-body"]
-    assert drawn == _gates_body(render_page(later, "backlog.html"))
-    assert set(_px_keys(_gates_body(render_page(first, "backlog.html")))) < set(_px_keys(drawn))
+    out = run_harness(tmp_path / "run", BL_HARNESS, render_static_assets(first)["app.js"], first, "backlog",
+                      BL_HARNESS_IDS, [["poll", later]])
+    expected = _server_parts(render_page(later, "backlog.html"))
+    assert _drawn_parts(out["html"], out["text"]) == expected
+    assert "gate-maxharris1/cleffy#52" in _px_keys(out["html"]["bl-gates-body"])
+
+
+@needs_node
+def test_a_vanished_project_filter_resets_to_all_on_poll(pack: dict, tmp_path: Path) -> None:
+    first = {**_snapshot(tmp_path / "seed"), **pack}
+    later = copy.deepcopy(first)
+    later["generated_at_epoch"] = first["generated_at_epoch"] + 5
+    later["feeder"]["items"] = [item for item in later["feeder"]["items"] if item["repo"] != "aut0-code/aut0"]
+    out = run_harness(
+        tmp_path / "run", BL_HARNESS, render_static_assets(first)["app.js"], first, "backlog",
+        BL_HARNESS_IDS,
+        [
+            ["press", ["data-project", "aut0-code/aut0"]],
+            ["poll", later],
+            ["snap", list(BL_PARITY_IDS)],
+        ],
+    )
+    step = out["steps"][0]
+    assert _drawn_parts(step["snap"], step["text"]) == _server_parts(backlog.backlog_main(later))
 
 
 def test_the_backlog_page_is_served_under_the_strict_csp(pack: dict, tmp_path: Path) -> None:
