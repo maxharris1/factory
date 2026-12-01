@@ -197,7 +197,7 @@ def test_an_unreachable_device_heads_the_list(base: dict) -> None:
         ["1 component down", "waiter · claude-bot on mac", "no heartbeat for 12m"],
     ]
     assert '<p class="mc-m-chips"><span class="chip bad">2 slots out of the pool</span></p>' in inner
-    assert ('<button class="mc-m-btn mc-m-warn" type="button" data-device="box" data-field="enabled">'
+    assert ('<button class="mc-m-btn mc-m-warn" type="button" data-device="box" data-field="enabled" disabled="">'
             'Take box out of the pool</button>') in inner
 
 
@@ -422,16 +422,27 @@ def _card(markup: str, device: str) -> str:
     return match.group(0)
 
 
-def _machine_harness(session: dict | None = None, reply: dict | None = None) -> str:
+def _ctl(card_html: str) -> str:
+    match = re.search(r'<div class="mc-m-ctl">.*?</article>', card_html, flags=re.S)
+    assert match, "missing controls block in device card"
+    return match.group(0)
+
+
+def _machine_harness(session: dict | None = None, reply: dict | list[dict] | None = None) -> str:
+    preamble = ""
     stubs = ""
     if session is not None:
         stubs += ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
                   f"    Promise.resolve({json.dumps(session)})}});\n")
     if reply is not None:
+        replies = reply if isinstance(reply, list) else [reply]
+        preamble += f"const settingsReplies = {json.dumps(replies)};\nlet settingsReplyAt = 0;\n"
         stubs += ("  if (url === '/api/settings') { steps.push({post: url, method: opts.method, body: JSON.parse(opts.body),\n"
                   "    csrf: opts.headers['X-Factory-CSRF']});\n"
-                  f"    return Promise.resolve({{ok: {json.dumps(reply['status'] < 300)}, status: {reply['status']},\n"
-                  f"      json: () => Promise.resolve({json.dumps(reply['body'])})}}); }}\n")
+                  "    const r = settingsReplies[Math.min(settingsReplyAt++, settingsReplies.length - 1)];\n"
+                  "    return Promise.resolve({ok: r.status < 300, status: r.status,\n"
+                  "      json: () => Promise.resolve(r.body)}); }\n")
+    fetch_decl = "global.fetch = (url, opts) => {"
     marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
     extra_actions = (
         "    } else if (kind === 'type') {\n"
@@ -466,13 +477,17 @@ def _machine_harness(session: dict | None = None, reply: dict | None = None) -> 
         "        slots: Object.fromEntries((status.slots.devices || []).map(d => [d.name, slotVal(d.name)]))});\n"
         "    } else if (kind === 'press') {"
     )
-    harness = POLL_HARNESS.replace(marker, stubs + marker).replace("    } else if (kind === 'press') {", extra_actions)
+    harness = (
+        POLL_HARNESS.replace(fetch_decl, preamble + fetch_decl, 1)
+        .replace(marker, stubs + marker)
+        .replace("    } else if (kind === 'press') {", extra_actions)
+    )
     assert marker in harness and "kind === 'click_in'" in harness
     return harness
 
 
 def _run_machine(
-    tmp_path: Path, snapshot: dict, *, session: dict | None = None, reply: dict | None = None,
+    tmp_path: Path, snapshot: dict, *, session: dict | None = None, reply: dict | list[dict] | None = None,
     actions: list | None = None, ids: list[str] | None = None,
 ) -> dict:
     script = render_static_assets(snapshot)["app.js"]
@@ -540,8 +555,8 @@ def test_devices_panel_draws_each_device_card_with_components_and_latest_result(
     assert '<span class="chip warn">disabled</span>' in mac
     assert '<span class="chip ok">drained</span>' in mac
     assert "no components · no changes yet" in mac
-    assert 'aria-pressed="false">Enable</button>' in mac
-    assert 'aria-pressed="true">Stop draining</button>' in mac
+    assert 'aria-pressed="false" disabled="">Enable</button>' in mac
+    assert 'aria-pressed="true" disabled="">Stop draining</button>' in mac
 
     empty = _with_devices(base, [], [])
     empty["slots"]["machines_yml"] = "absent"
@@ -739,7 +754,8 @@ def test_a_local_override_disables_its_lever_and_names_the_file(tmp_path: Path, 
     assert 'data-field="slot_max" aria-label="slot_max for box" value="5" disabled=""' in server_box
     assert 'data-field="apply" disabled=""' in server_box
     assert '<p class="mc-m-lock" data-locked="slot_max">slot_max is set in machines.local.yml</p>' in server_box
-    assert 'data-field="drain" aria-pressed="false">Drain</button>' in server_box
+    assert 'data-field="drain" aria-pressed="false" disabled="">Drain</button>' in server_box
+    assert 'data-locked="drain"' not in server_box
     assert 'data-field="drain" aria-pressed="false" disabled=""' in server_pc
     assert 'data-field="enabled" aria-pressed="true" disabled=""' in server_pc
     assert '<p class="mc-m-lock" data-locked="drain">drain is set in machines.local.yml</p>' in server_pc
@@ -764,6 +780,7 @@ def test_a_local_override_disables_its_lever_and_names_the_file(tmp_path: Path, 
     clicks = [step for step in out["steps"] if "clicked" in step]
     assert len(clicks) == 4 and all(c["disabled"] and c["disabled_attr"] for c in clicks)
     assert "slot_max is set in machines.local.yml" in _card(out["html"]["mc-devices"], "box")
+    assert 'data-field="drain" aria-pressed="false">Drain</button>' in _card(out["html"]["mc-devices"], "box")
     assert "drain is set in machines.local.yml" in _card(out["html"]["mc-devices"], "pc")
     assert "enabled is set in machines.local.yml" in _card(out["html"]["mc-devices"], "pc")
     assert "enabled is set in machines.local.yml" in out["html"]["mc-fix"]
@@ -824,3 +841,225 @@ def test_signed_out_disables_levers_and_shows_sign_in(tmp_path: Path, base: dict
     assert all(info["disabled"] and info["disabled_attr"] for info in state["slots"].values())
     clicks = [step for step in out["steps"] if "clicked" in step]
     assert len(clicks) == 4 and all(c["disabled"] and c["disabled_attr"] for c in clicks)
+
+
+@needs_node
+def test_overlapping_disable_and_drain_preserve_both_results_and_scope_fault_status(tmp_path: Path, base: dict) -> None:
+    snapshot = _rich_snapshot(base)
+    snapshot["settings"]["results"] = []
+    refusal = "box holds 2 running job(s); drain it first"
+    poll1 = copy.deepcopy(snapshot)
+    poll1["generated_at_epoch"] += 2
+    poll1["settings"]["results"] = [
+        {"id": "req-disable-1", "device": "box", "field": "enabled", "previous": True, "new": False,
+         "result": "refused", "error": refusal, "applied_at": "2026-11-17T12:05:00Z",
+         "target": None, "account": None},
+        {"id": "req-drain-2", "device": "box", "field": "drain", "previous": False, "new": True,
+         "result": "pending", "waiting": False, "pending": ["waiter-cursor-bot"], "error": None,
+         "applied_at": "2026-11-17T12:05:05Z", "target": None, "account": None},
+    ]
+    poll2 = copy.deepcopy(poll1)
+    poll2["generated_at_epoch"] += 2
+    poll2["slots"]["devices"][1]["drain"] = True
+    poll2["settings"]["results"][1] = {
+        **poll2["settings"]["results"][1], "result": "applied", "pending": [], "applied_at": "2026-11-17T12:06:00Z",
+    }
+
+    out = _run_machine(
+        tmp_path, snapshot, session=SIGNED_IN,
+        reply=[{"status": 202, "body": {"id": "req-disable-1"}}, {"status": 202, "body": {"id": "req-drain-2"}}],
+        actions=[
+            ["click_in", {"panel": "mc-fix", "device": "box", "field": "enabled"}],
+            ["read", "after-disable"],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "drain"}],
+            ["read", "after-drain"],
+            ["poll", poll1],
+            ["read", "after-poll-1"],
+            ["poll", poll2],
+        ],
+    )
+    posts = [step for step in out["steps"] if "post" in step]
+    assert posts == [
+        {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+         "body": {"device": "box", "field": "enabled", "expect": True, "value": False}},
+        {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+         "body": {"device": "box", "field": "drain", "expect": False, "value": True}},
+    ]
+    after_disable = next(step for step in out["steps"] if step.get("read") == "after-disable")
+    assert "Queued. Applies within about 2 minutes." in after_disable["fix_html"]
+    after_drain = next(step for step in out["steps"] if step.get("read") == "after-drain")
+    assert "Queued. Applies within about 2 minutes." in after_drain["fix_html"]
+
+    after_poll_1 = next(step for step in out["steps"] if step.get("read") == "after-poll-1")
+    box_poll_1 = _ctl(_card(after_poll_1["dev_html"], "box"))
+    assert f"enabled: refused: {refusal}" in box_poll_1
+    assert "drain: pending: restart pending: waiter-cursor-bot" in box_poll_1
+    assert f'<span class="mc-m-out bad" role="status">refused: {refusal}</span>' in after_poll_1["fix_html"]
+    assert "restart pending" not in after_poll_1["fix_html"]
+
+    box_poll_2 = _ctl(_card(out["html"]["mc-devices"], "box"))
+    assert f"enabled: refused: {refusal}" in box_poll_2
+    assert "drain: applied" in box_poll_2
+    assert f'<span class="mc-m-out bad" role="status">refused: {refusal}</span>' in out["html"]["mc-fix"]
+    assert "applied" not in out["html"]["mc-fix"]
+
+
+@needs_node
+def test_drain_slots_and_enable_feedback_never_label_the_disable_fault_action(tmp_path: Path, base: dict) -> None:
+    snap1 = _rich_snapshot(base)
+    snap1["settings"]["results"] = []
+    snap1["slots"]["devices"][1]["slot_max"] = 6
+    poll1 = copy.deepcopy(snap1)
+    poll1["generated_at_epoch"] += 2
+    poll1["slots"]["devices"][1]["slot_max"] = 4
+    poll1["settings"]["results"] = [
+        {"id": "req-slots-1", "device": "box", "field": "slot_max", "previous": 6, "new": 4,
+         "result": "applied", "error": None, "applied_at": "2026-11-17T12:05:00Z", "target": None, "account": None},
+        {"id": "req-drain-2", "device": "box", "field": "drain", "previous": False, "new": True,
+         "result": "pending", "waiting": False, "pending": ["waiter-cursor-bot"], "error": None,
+         "applied_at": "2026-11-17T12:05:05Z", "target": None, "account": None},
+    ]
+    out1 = _run_machine(
+        tmp_path / "slots-drain", snap1, session=SIGNED_IN,
+        reply=[{"status": 202, "body": {"id": "req-slots-1"}}, {"status": 202, "body": {"id": "req-drain-2"}}],
+        actions=[
+            ["type", {"device": "box", "value": "4"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "apply"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "drain"}],
+            ["poll", poll1],
+        ],
+    )
+    box_ctl = _ctl(_card(out1["html"]["mc-devices"], "box"))
+    assert "slot_max: applied" in box_ctl
+    assert "drain: pending: restart pending: waiter-cursor-bot" in box_ctl
+    assert '<span class="mc-m-out" role="status"></span>' in out1["html"]["mc-fix"]
+    assert "applied" not in out1["html"]["mc-fix"] and "restart pending" not in out1["html"]["mc-fix"]
+
+    snap2 = _rich_snapshot(base)
+    snap2["settings"]["results"] = []
+    snap2["slots"]["devices"][1]["enabled"] = False
+    poll2 = copy.deepcopy(snap2)
+    poll2["generated_at_epoch"] += 2
+    poll2["slots"]["devices"][1]["enabled"] = True
+    poll2["settings"]["results"] = [
+        {"id": "req-enable-1", "device": "box", "field": "enabled", "previous": False, "new": True,
+         "result": "applied", "error": None, "applied_at": "2026-11-17T12:06:00Z", "target": None, "account": None},
+    ]
+    out2 = _run_machine(
+        tmp_path / "enable", snap2, session=SIGNED_IN, reply={"status": 202, "body": {"id": "req-enable-1"}},
+        actions=[
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "enabled"}],
+            ["poll", poll2],
+        ],
+    )
+    posts2 = [step for step in out2["steps"] if "post" in step]
+    assert posts2 == [
+        {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+         "body": {"device": "box", "field": "enabled", "expect": False, "value": True}},
+    ]
+    assert "Take box out of the pool" in out2["html"]["mc-fix"]
+    assert '<span class="mc-m-out" role="status"></span>' in out2["html"]["mc-fix"]
+    assert "applied" not in out2["html"]["mc-fix"]
+    assert "applied" in _ctl(_card(out2["html"]["mc-devices"], "box"))
+
+
+@needs_node
+def test_overlapping_same_field_and_errors_do_not_drop_accepted_request(tmp_path: Path, base: dict) -> None:
+    snap1 = _rich_snapshot(base)
+    snap1["settings"]["results"] = []
+    poll1 = copy.deepcopy(snap1)
+    poll1["generated_at_epoch"] += 2
+    poll1["slots"]["devices"][0]["slot_max"] = 5
+    poll1["settings"]["results"] = [
+        {"id": "req-s1", "device": "pc", "field": "slot_max", "previous": 3, "new": 4,
+         "result": "superseded", "superseded_by": "req-s2", "error": None,
+         "applied_at": "2026-11-17T12:05:00Z", "target": None, "account": None},
+        {"id": "req-s2", "device": "pc", "field": "slot_max", "previous": 3, "new": 5,
+         "result": "applied", "error": None, "applied_at": "2026-11-17T12:05:05Z",
+         "target": None, "account": None},
+    ]
+    out1 = _run_machine(
+        tmp_path / "same-field", snap1, session=SIGNED_IN,
+        reply=[{"status": 202, "body": {"id": "req-s1"}}, {"status": 202, "body": {"id": "req-s2"}}],
+        actions=[
+            ["type", {"device": "pc", "value": "4"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "apply"}],
+            ["type", {"device": "pc", "value": "abc"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "apply"}],
+            ["type", {"device": "pc", "value": "5"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "apply"}],
+            ["poll", poll1],
+        ],
+    )
+    posts1 = [step for step in out1["steps"] if "post" in step]
+    assert posts1 == [
+        {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+         "body": {"device": "pc", "field": "slot_max", "expect": 3, "value": 4}},
+        {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+         "body": {"device": "pc", "field": "slot_max", "expect": 3, "value": 5}},
+    ]
+    pc_ctl = _ctl(_card(out1["html"]["mc-devices"], "pc"))
+    assert "superseded by req-s2" in pc_ctl
+    assert "applied" in pc_ctl
+
+    snap2 = _rich_snapshot(base)
+    snap2["settings"]["results"] = []
+    refusal = "box holds 2 running job(s); drain it first"
+    poll2 = copy.deepcopy(snap2)
+    poll2["generated_at_epoch"] += 2
+    poll2["settings"]["results"] = [
+        {"id": "req-dis-1", "device": "box", "field": "enabled", "previous": True, "new": False,
+         "result": "refused", "error": refusal, "applied_at": "2026-11-17T12:05:00Z",
+         "target": None, "account": None},
+    ]
+    out2 = _run_machine(
+        tmp_path / "conflict", snap2, session=SIGNED_IN,
+        reply=[{"status": 202, "body": {"id": "req-dis-1"}}, {"status": 409, "body": {"error": "changed"}}],
+        actions=[
+            ["click_in", {"panel": "mc-fix", "device": "box", "field": "enabled"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "drain"}],
+            ["poll", poll2],
+        ],
+    )
+    box_ctl = _ctl(_card(out2["html"]["mc-devices"], "box"))
+    assert f"enabled: refused: {refusal}" in box_ctl
+    assert "drain: error: changed" in box_ctl
+    assert f'<span class="mc-m-out bad" role="status">refused: {refusal}</span>' in out2["html"]["mc-fix"]
+
+
+@needs_node
+def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_path: Path, base: dict) -> None:
+    snapshot = _rich_snapshot(base)
+    server_dev = _page_devices(snapshot)
+    server_fix = _page_fix(snapshot)
+    assert "read-only: sign-in is not available here" in server_dev
+    dev_controls = re.findall(r"<(?:input|button)\b[^>]*>", server_dev)
+    fix_controls = re.findall(r"<(?:input|button)\b[^>]*>", server_fix)
+    assert dev_controls and fix_controls
+    assert all(' disabled=""' in tag for tag in dev_controls + fix_controls)
+    assert "data-locked=" not in server_dev and "data-locked=" not in server_fix
+
+    out = _run_machine(
+        tmp_path, snapshot, session=None, reply={"status": 202, "body": {"id": "never"}},
+        actions=[
+            ["read", "ro"],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "apply"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "drain"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "enabled"}],
+            ["click_in", {"panel": "mc-fix", "device": "box", "field": "enabled"}],
+        ],
+    )
+    assert "read-only: sign-in is not available here" in out["text"]["mc-devices"]
+    state = next(step for step in out["steps"] if step.get("read") == "ro")
+    assert state["slots"] and all(info["disabled"] is True and info["disabled_attr"] is True for info in state["slots"].values())
+    clicks = [step for step in out["steps"] if "clicked" in step]
+    assert len(clicks) == 4 and all(c["disabled"] is True and c["disabled_attr"] is True for c in clicks)
+    assert [step for step in out["steps"] if "post" in step] == []
+    assert re.findall(r'<div class="mc-m-out[^"]*" role="status">.*?</div>', out["html"]["mc-devices"], flags=re.S) == [
+        '<div class="mc-m-out" role="status"></div>'
+    ] * 3
+    assert re.findall(r'<span class="mc-m-out[^"]*" role="status">.*?</span>', out["html"]["mc-fix"], flags=re.S) == [
+        '<span class="mc-m-out" role="status"></span>'
+    ]
+    assert out["html"]["mc-devices"] == server_dev
+    assert out["html"]["mc-fix"] == server_fix

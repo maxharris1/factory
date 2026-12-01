@@ -40,8 +40,8 @@
 :is(.mc-m-auth,.mc-m-ctl,.mc-m-act) :is(button,input):focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .mc-m-locks{display:flex;flex-direction:column;gap:2px}
 .mc-m-lock{margin:0;font:12px/1.5 var(--mono);color:var(--warn);overflow-wrap:anywhere}
-.mc-m-out{font:12px/1.5 var(--mono);color:var(--text-2);overflow-wrap:anywhere}
-.mc-m-out.ok{color:var(--ok)}
-.mc-m-out.warn{color:var(--warn)}
-.mc-m-out.bad{color:var(--bad)}
-.mc-m-out.muted{color:var(--muted)}
+.mc-m-out{display:flex;flex-direction:column;gap:2px;font:12px/1.5 var(--mono);color:var(--text-2);overflow-wrap:anywhere}
+.mc-m-out.ok,.mc-m-out-item.ok{color:var(--ok)}
+.mc-m-out.warn,.mc-m-out-item.warn{color:var(--warn)}
+.mc-m-out.bad,.mc-m-out-item.bad{color:var(--bad)}
+.mc-m-out.muted,.mc-m-out-item.muted{color:var(--muted)}

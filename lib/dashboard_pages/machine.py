@@ -228,12 +228,11 @@ def _fault(fault: Fault) -> str:
     act = ""
     if fault.disable is not None and fault.device is not None:
         locked = fault.disable.locked
-        dis = ' disabled=""' if locked else ""
         lock = f'<span class="mc-m-lock" data-locked="enabled">{_e(locked)}</span>' if locked else ""
         act = (
             '<p class="mc-m-act">'
             f'<button class="mc-m-btn mc-m-warn" type="button" data-device="{_e(fault.device)}" '
-            f'data-field="enabled"{dis}>Take {_e(fault.device)} out of the pool</button>'
+            f'data-field="enabled" disabled="">Take {_e(fault.device)} out of the pool</button>'
             f'{lock}<span class="mc-m-out" role="status"></span></p>'
         )
     return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3>{chips}<ul class="mc-m-facts">{facts}</ul>{act}</div>'
@@ -250,7 +249,6 @@ def needs_fixing(needs: Needs) -> str:
 
 
 def _card(card: Card) -> str:
-    slot_lever, drain_lever, enabled_lever = card.levers
     head = (
         f'<div class="mc-m-card-head"><h3>{_e(card.name)}</h3>'
         f'{_chip(card.role, "muted")}{_chip(card.reach, card.reach_tone)}'
@@ -268,19 +266,16 @@ def _card(card: Card) -> str:
         if card.comps else ""
     )
     slot_val = "" if card.slot_max is None else str(card.slot_max)
-    slot_dis = ' disabled=""' if slot_lever.locked else ""
-    drain_dis = ' disabled=""' if drain_lever.locked else ""
-    enabled_dis = ' disabled=""' if enabled_lever.locked else ""
     levers = (
         '<div class="mc-m-levers">'
         f'<label class="mc-m-slots">slots<input class="mc-m-in" type="number" min="1" max="64" '
-        f'data-field="slot_max" aria-label="slot_max for {_e(card.name)}" value="{_e(slot_val)}"{slot_dis}></label>'
-        f'<button class="mc-m-btn" type="button" data-field="apply"{slot_dis}>Apply</button>'
+        f'data-field="slot_max" aria-label="slot_max for {_e(card.name)}" value="{_e(slot_val)}" disabled=""></label>'
+        '<button class="mc-m-btn" type="button" data-field="apply" disabled="">Apply</button>'
         f'<button class="mc-m-btn" type="button" data-field="drain" '
-        f'aria-pressed="{"true" if card.drain else "false"}"{drain_dis}>'
+        f'aria-pressed="{"true" if card.drain else "false"}" disabled="">'
         f'{"Stop draining" if card.drain else "Drain"}</button>'
         f'<button class="mc-m-btn" type="button" data-field="enabled" '
-        f'aria-pressed="{"true" if card.enabled else "false"}"{enabled_dis}>'
+        f'aria-pressed="{"true" if card.enabled else "false"}" disabled="">'
         f'{"Disable" if card.enabled else "Enable"}</button>'
         '</div>'
     )
