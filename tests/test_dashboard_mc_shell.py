@@ -99,9 +99,9 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     html = body.decode("utf-8")
     links = _links(html)
     assert [text for _, text in links] == NAV_TEXTS
-    assert html.count('aria-current="page"') == 1
+    assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    assert '<p class="empty">This screen is not built yet.</p>' in html
+    assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
 
 
 @pytest.mark.parametrize("name", list(CURRENT))
@@ -130,9 +130,17 @@ def test_inbox_count_is_hidden_at_zero(empty: dict) -> None:
         assert _inbox_name(pages[name]) == "Inbox", name
 
 
-def _script_inbox(tmp_path: Path, snapshot: dict, actions: list | None = None) -> tuple[str, bool, str]:
+COUNT_IDS = ["mc-inbox-n", "mc-inbox-say", "mc-tab-inbox-n", "mc-tab-inbox-say", "mc-tab-down-n", "mc-tab-down-say",
+             "mc-tab-machine"]
+
+
+def _script_counts(tmp_path: Path, snapshot: dict, actions: list | None = None) -> dict:
     script = render_static_assets(snapshot)["app.js"]
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "inbox", ["mc-inbox-n", "mc-inbox-say"], actions or [])
+    return run_harness(tmp_path, POLL_HARNESS, script, snapshot, "inbox", COUNT_IDS, actions or [])
+
+
+def _script_inbox(tmp_path: Path, snapshot: dict, actions: list | None = None) -> tuple[str, bool, str]:
+    out = _script_counts(tmp_path, snapshot, actions)
     return out["text"]["mc-inbox-n"], out["hidden"]["mc-inbox-n"], out["text"]["mc-inbox-say"]
 
 
@@ -168,7 +176,8 @@ def _mc_html(snapshot: dict, name: str = "inbox.html") -> str:
 
 
 def _pulse_text(snapshot: dict) -> str:
-    return re.sub(r"<[^>]+>", "", _pulse_html(_mc_html(snapshot)))
+    links = re.findall(r"<a [^>]*>(.*?)</a>", _pulse_html(_mc_html(snapshot)))
+    return " · ".join(re.sub(r"<[^>]+>", "", link) for link in links)
 
 
 def _ticket(template: dict, ticket_id: str, state: str, age: int | None = None, shipped_at: float | None = None) -> dict:
@@ -316,6 +325,159 @@ def test_the_script_pulse_is_the_server_pulse(tmp_path: Path, request, case: str
     script = render_static_assets(snapshot)["app.js"]
     out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "inbox", ["mc-pulse"], [])
     server = _pulse_html(_mc_html(snapshot))
+    assert out["html"]["mc-pulse"] == server
     assert out["text"]["mc-pulse"] == re.sub(r"<[^>]+>", "", server)
     assert re.findall(r'href="([^"]+)"', out["html"]["mc-pulse"]) == re.findall(r'href="([^"]+)"', server)
     assert re.findall(r'data-metric="([^"]+)"', out["html"]["mc-pulse"]) == re.findall(r'data-metric="([^"]+)"', server)
+
+
+ARTBOARDS = Path(__file__).resolve().parents[1] / "docs/design/mission-control/rethink/reference/artboards"
+TAB_CURRENT = {
+    "floor.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
+    "story.html": "Tickets", "report.html": None, "machine.html": "Machine", "accounts.html": "Machine",
+}
+
+
+def _region(html: str, pattern: str) -> str:
+    match = re.search(pattern, html, flags=re.S)
+    assert match, pattern
+    return match.group(0)
+
+
+def _tabs_html(html: str) -> str:
+    return _region(html, r'<nav class="mc-tabs" aria-label="Screens">.*?</nav>')
+
+
+def _visible(html: str) -> str:
+    parts = [_region(html, r'<header class="topbar".*?</header>'), _region(html, r"<main .*?</main>"), _tabs_html(html)]
+    return re.sub(r"<[^>]+>", " ", re.sub(r"<script.*?</script>", "", "".join(parts), flags=re.S))
+
+
+def _tabs(html: str) -> list[tuple[str, str]]:
+    return re.findall(r'<a class="(mc-tab[^"]*)"[^>]*href="([^"]+)"[^>]*>', _tabs_html(html))
+
+
+def _tab_labels(html: str) -> list[tuple[str, bool]]:
+    found = re.findall(r'<a class="mc-tab[^"]*"[^>]*?( aria-current="page")?>([^<]*)', _tabs_html(html))
+    return [(label, bool(current)) for current, label in found]
+
+
+def _pulse_numbers(html: str) -> dict[str, list[int]]:
+    pulse = _pulse_html(html) or ""
+    return {metric: [int(n) for n in re.findall(r"\d+", re.sub(r"<[^>]+>", "", text))]
+            for metric, text in re.findall(r'data-metric="([^"]+)">(.*?)</a>', pulse)}
+
+
+def _server_counts(html: str) -> dict:
+    def count(ident: str) -> tuple[str, bool, str]:
+        badge = re.search(rf'<b id="{ident}-n"( hidden)? aria-hidden="true">([^<]*)</b>', html)
+        say = re.search(rf'<span class="vh" id="{ident}-say">([^<]*)</span>', html).group(1)
+        return badge.group(2), badge.group(1) is not None, say
+    machine = re.search(r'<a class="([^"]*)" id="mc-tab-machine"', html).group(1).split()
+    return {"inbox": count("mc-tab-inbox"), "down": count("mc-tab-down"), "machine-down": "down" in machine}
+
+
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy"])
+def test_no_artboard_sample_or_placeholder_is_rendered(request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    pulse = mc_shell.pulse_model(snapshot)
+    waiting = len(cockpit.inbox_tickets(snapshot))
+    for page in mc_shell.MC_PAGES:
+        html = mc_shell.mc_page(snapshot, page)
+        text = _visible(html)
+        assert not re.search(r"\[[^\]]*\]", text), (page.name, re.search(r"\[[^\]]*\]", text))
+        assert not re.search(r"\bNEW\b", text), page.name
+        for sample in ("maxharris1", "75m", "14s ago", "4d for a runner"):
+            assert sample not in text, (page.name, sample)
+        if page.pulse:
+            numbers = _pulse_numbers(html)
+            assert numbers["working"] == [pulse.working] and numbers["waiting"] == [pulse.waiting], page.name
+            assert numbers["shipped"] == [pulse.shipped, 24] and numbers["you"] == [pulse.you], page.name
+            assert numbers.get("driver") == (None if pulse.driver is None else [pulse.driver]), page.name
+            assert numbers["machine"] == ([pulse.down] if pulse.down else []), page.name
+            if pulse.slowest:
+                assert numbers["slowest"][0] == pulse.slowest.waiting, page.name
+        assert _badge(html).group(2) == str(waiting), page.name
+        counts = _server_counts(html)
+        assert counts["inbox"][0] == str(waiting) and counts["down"][0] == str(pulse.down or 0), page.name
+
+
+def test_the_tab_bar_marks_its_page(seeded: dict) -> None:
+    for page in mc_shell.MC_PAGES:
+        html = mc_shell.mc_page(seeded, page)
+        labels = _tab_labels(html)
+        assert [label for label, _ in labels] == ["Floor", "Inbox", "Tickets", "Machine"], page.name
+        assert [href for _, href in _tabs(html)] == ["floor.html", "inbox.html", "tickets.html", "machine.html"]
+        current = [label for label, on in labels if on]
+        assert current == ([TAB_CURRENT[page.name]] if TAB_CURRENT[page.name] else []), page.name
+
+
+def test_tab_counts_follow_the_snapshot(empty: dict, busy: dict) -> None:
+    for page in mc_shell.MC_PAGES:
+        calm = _server_counts(mc_shell.mc_page(empty, page))
+        assert calm == {"inbox": ("0", True, ""), "down": ("0", True, ""), "machine-down": False}, page.name
+        loud = _server_counts(mc_shell.mc_page(busy, page))
+        assert loud == {"inbox": ("1", False, ", 1 waiting on you"), "down": ("1", False, ", 1 down"),
+                        "machine-down": True}, page.name
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy"])
+def test_the_script_tabs_are_the_server_tabs(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    out = _script_counts(tmp_path, snapshot)
+    script = {
+        ident: (out["text"][f"mc-tab-{ident}-n"], out["hidden"][f"mc-tab-{ident}-n"], out["text"][f"mc-tab-{ident}-say"])
+        for ident in ("inbox", "down")
+    }
+    script["machine-down"] = "down" in out["dump"]["mc-tab-machine"].split()[0].split(".")[1:]
+    assert script == _server_counts(_mc_html(snapshot))
+
+
+def _rule(selector: str) -> str:
+    match = re.search(re.escape(selector) + r"\{([^}]*)\}", mc_shell.CSS)
+    assert match, selector
+    return match.group(1)
+
+
+ARTBOARD_STYLE = [
+    ("TopBar", "gap: 6px 20px; min-height: 48px; padding: 8px {{ pad }}", ".top-row.mc-row",
+     "min-height:48px;gap:6px 20px;padding:8px 24px"),
+    ("TopBar", "margin-left: auto; display: flex; align-items: center; gap: 10px; min-width: 190px; padding: 5px 10px; "
+               "border: 1px solid #414868; background: #0e0e14; color: #8b93b8", ".mc-find",
+     "margin-left:auto;display:flex;align-items:center;gap:10px;box-sizing:content-box;min-width:190px;padding:5px 10px;"
+     "border:1px solid var(--line-hi);background:var(--field);color:var(--muted)"),
+    ("TopBar", "gap: 4px 22px; min-height: 36px; padding: 7px {{ pad }}; background: #1a1b26; "
+               "border-bottom: 1px solid #24283b; color: #a9b1d6", ".mc-pulse",
+     "gap:4px 22px;min-height:36px;box-sizing:border-box;padding:7px 24px;background:var(--bg);"
+     "border-bottom:1px solid var(--line);color:var(--text-2)"),
+    ("TopBar", "margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px", ".mc-waits",
+     "margin-left:auto;display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px"),
+    ("TopBar", "font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #8b93b8", ".mc-waits-on",
+     "font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)"),
+    ("TopBar", "repeating-conic-gradient(#f7768e 0 25%, #5a2c3a 0 50%) 0 0 / 4px 4px", ".mc-pulse a.down .mc-blk",
+     "repeating-conic-gradient(#f7768e 0 25%,#5a2c3a 0 50%) 0 0/4px 4px"),
+    ("FloorPhone", "position: sticky; bottom: 0; display: flex; background: #13141c; border-top: 1px solid #24283b",
+     ".mc-tabs", "position:sticky;bottom:0;z-index:3;background:var(--dim);border-top:1px solid var(--line)"),
+    ("FloorPhone", ".tab{flex:1 1 0;display:flex;flex-direction:column;align-items:center;justify-content:center;"
+                   "min-height:52px;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}",
+     ".mc-tab", "flex:1 1 0;display:flex;flex-direction:column;align-items:center;justify-content:center;"
+                "min-height:52px;font:500 12px/1.4 var(--mono);color:var(--text-2)"),
+    ("FloorPhone", 'style="color: #9ece6a; box-shadow: inset 0 2px 0 #9ece6a"', ".mc-tab[aria-current=page]",
+     "color:var(--ok);box-shadow:inset 0 2px 0 var(--ok)"),
+]
+
+
+def test_current_entry_style_is_the_artboards() -> None:
+    from lib.dashboard_pages import common
+    base = common.CSS_BASE
+    for var, hex_ in (("--line-hi", "#414868"), ("--field", "#0e0e14"), ("--muted", "#8b93b8"), ("--bg", "#1a1b26"),
+                      ("--line", "#24283b"), ("--text-2", "#a9b1d6"), ("--dim", "#13141c"), ("--ok", "#9ece6a")):
+        assert f"{var}:{hex_}" in base, var
+    boards = {name: (ARTBOARDS / f"{name}.dc.html").read_text(encoding="utf-8") for name in ("TopBar", "FloorPhone")}
+    assert "pad: compact ? '12px' : '24px'" in boards["TopBar"]
+    for board_name, source, selector, css in ARTBOARD_STYLE:
+        assert source in boards[board_name], (board_name, source)
+        assert css in _rule(selector), selector
+    assert '<span aria-hidden="true" style="display: block; width: 8px; height: 14px">' in boards["TopBar"]
+    assert _rule(".mc-brand .caret .px") == "height:14px!important"
