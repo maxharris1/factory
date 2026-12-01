@@ -1992,12 +1992,11 @@ STOP_OPENING = re.compile(
 )
 SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
 OPTION_LINE = re.compile(r"- (.+?): (.*)")
-BOLD_TITLE = re.compile(r"\*\*[^*]*[^*\s.!?]\*\*:?")
-STRUCTURAL_HEADING = re.compile(rf"#{{1,6}}\s+\S.*|{BOLD_TITLE.pattern}")
-LABEL_HEADING = re.compile(r"[^\W\d_][^:?]*:")
+SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
 SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
+WRITER_TAIL = re.compile(r"|None\.|- \[(?:observable|default-able|product)\] \S.*|  Default: .*")
 BLOCKING_FINDING = re.compile(
     r"\[blocking\]\s+[*_`]*(f-[1-9][0-9]*)[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])\s*(?:[:,.\u2013\u2014-]\s*)?(.*)",
     re.IGNORECASE,
@@ -2067,14 +2066,13 @@ def is_none_marker(text: str) -> bool:
     return text.strip("*: \t").rstrip(".").lower() in NO_QUESTIONS
 
 
-def title_rank(lines: list[str | None], index: int) -> int:
+def is_section_title(lines: list[str | None], index: int) -> bool:
     line = lines[index]
     if not line or not line.strip():
-        return 0
+        return False
     underline = lines[index + 1] if index + 1 < len(lines) else None
-    if STRUCTURAL_HEADING.fullmatch(line.strip()) or (underline is not None and SETEXT_UNDERLINE.fullmatch(underline)):
-        return 2
-    return 1 if LABEL_HEADING.fullmatch(line.strip()) else 0
+    return bool(SECTION_HEADING.fullmatch(line.strip())
+                or (underline is not None and SETEXT_UNDERLINE.fullmatch(underline)))
 
 
 def is_restatement_title(line: str) -> bool:
@@ -2083,27 +2081,37 @@ def is_restatement_title(line: str) -> bool:
 
 def is_questions_heading(heading: re.Match, in_restatement: bool) -> bool:
     line = heading.group(0)
-    if line.startswith("#") or not heading.group("rest"):
+    if line.startswith(("#", "**")) or not heading.group("rest"):
         return True
-    return not in_restatement and bool(line.startswith("**") or heading.group("mark") or ASKS.search(line))
+    return not in_restatement and bool(heading.group("mark") or ASKS.search(line))
+
+
+def writer_questions(lines: list[str]) -> list[AskedQuestion] | None:
+    marks = [i for i, line in enumerate(lines) if line.strip() == "**Questions**"]
+    if not marks or lines[0].strip() != "**Restatement**":
+        return None
+    tail = lines[marks[-1] + 1:]
+    return section_questions(tail) if all(WRITER_TAIL.fullmatch(line) for line in tail) else None
 
 
 def parse_questions(body: str) -> list[AskedQuestion] | None:
     first, *rest = body.splitlines() or [""]
     if not is_question_handoff(first):
         return None
+    writer = writer_questions(rest)
+    if writer is not None:
+        return writer
     lines = collapse_fences(rest)
-    headings: list[tuple[int, list[str]]] = []
+    headings: list[tuple[int, re.Match]] = []
     cut = None
-    restatement = 0
+    in_restatement = False
     for i, line in enumerate(lines):
         heading = None if line is None else QUESTIONS_HEADING.fullmatch(line.strip())
-        rank = title_rank(lines, i)
-        if heading and (rank == 2 or is_questions_heading(heading, restatement > 0)):
-            headings.append((i, [] if BOLD_TITLE.fullmatch(line.strip()) else inline_question(heading)))
-            restatement = 0
-        elif rank >= max(restatement, 1):
-            restatement = rank if is_restatement_title(line) else 0
+        if heading and is_questions_heading(heading, in_restatement):
+            headings.append((i, heading))
+            in_restatement = False
+        elif is_section_title(lines, i):
+            in_restatement = is_restatement_title(line)
             if not headings and cut is None:
                 cut = i
     if not headings:
@@ -2111,8 +2119,8 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     preamble = lines[:min(headings[0][0], len(lines) if cut is None else cut)]
     asked = [q for q in section_questions(preamble) if q.tag or ASKS.search(q.text)]
     ends = [i for i, _ in headings[1:]] + [len(lines)]
-    return asked + [question for (start, inline), end in zip(headings, ends)
-                    for question in section_questions([*inline, *lines[start + 1:end]])]
+    return asked + [question for (start, heading), end in zip(headings, ends)
+                    for question in section_questions([*inline_question(heading), *lines[start + 1:end]])]
 
 
 def inline_question(heading: re.Match) -> list[str]:

@@ -239,10 +239,29 @@ def test_parse_questions_keeps_a_question_asked_before_the_first_questions_headi
     "**Questions about export formats?**",
     "**Questions remain out of scope!**\nThe export keeps its columns.",
     "The request says:\n\n**Questions about old exports**",
+    "**Questions remain out of scope**\nThe export keeps its columns.",
+    "**Questions for the maintainer**\nWhich format should we use?",
+    "**Questions for the maintainer**\n- [product] Which format?",
+    "**Questions:** [product] Which format?\n---------------\nThe export keeps its columns.",
+    "Keep the export flow.\n\n## Questions\n- Which format?",
+    "**Questions**\n- [product] Which format?",
 ])
 def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restatement: str) -> None:
     body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
     assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
+
+
+@pytest.mark.parametrize(("questions", "expected"), [
+    ([], []),
+    ([ClassifiedQuestion("Which cache size?", "default-able", "Small"),
+      ClassifiedQuestion("Does the log keep the query?", "observable")],
+     [asked("Which cache size?", default="Small", tag="default-able"),
+      asked("Does the log keep the query?", tag="observable")]),
+])
+def test_parse_questions_reads_only_the_writers_questions_under_a_bold_restatement_title(
+        questions: list[ClassifiedQuestion], expected: list) -> None:
+    body = questions_comment("**Questions remain out of scope**\nThe export keeps its columns.", questions)
+    assert server.parse_questions(body) == expected
 
 
 @pytest.mark.parametrize("heading", ["## Questions\n", ""])
