@@ -169,8 +169,10 @@ every <, > and & is written as a JSON escape:
                visits, shipped, stopped, jobs}
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
-               jobs: [{job, action, recipient, exposure}]}], every job
-               of the ticket in exactly one visit
+               jobs: [{job, action, recipient, exposure, suite_wait_seconds,
+               verdict}]}], every job of the ticket in exactly one visit;
+               `verdict` is a review job's handoff comment id when it is
+               all digits, else null
     shipped:  null | {at, how: "merged" | "handed-off", intake_to_ship_seconds,
                revise_rounds, jobs, tokens_in, tokens_out, cost_usd}
     stopped:  null | {state, at, stopped_in, reason, ways_out: [{to, label}]}
@@ -2833,6 +2835,12 @@ def _ticket_record(
     }
 
 
+def _verdict(action: object, handoff_comment_id: object) -> str | None:
+    if action != "review" or not isinstance(handoff_comment_id, str):
+        return None
+    return handoff_comment_id if re.fullmatch(r"[0-9]{1,20}", handoff_comment_id) else None
+
+
 def _ticket_flows(
     connection: sqlite3.Connection,
     keys: set[tuple[str, str]],
@@ -2862,7 +2870,7 @@ def _ticket_flows(
         kept = []
         for row in connection.execute(
             "SELECT jobs.id, jobs.repo, jobs.ticket_id, jobs.action, jobs.recipient, jobs.created_at, "
-            f"jobs.attempt, {times} "
+            f"jobs.attempt, jobs.handoff_comment_id, {times} "
             "FROM jobs "
             + ("LEFT JOIN job_telemetry t ON t.job_id = jobs.id " if joined else "")
             + f"ORDER BY {epoch.sql('jobs.created_at')}, jobs.rowid"
@@ -2888,6 +2896,7 @@ def _ticket_flows(
                     _review_round(_round(rounds.get(row["id"])), qa_rounds.get(str(row["id"]))),
                 ),
                 _maybe_count(row["suite_wait_seconds"]),
+                _verdict(row["action"], row["handoff_comment_id"]),
             ))
     recorded: dict[tuple[str, str], list[Transition]] = {key: [] for key in keys}
     if "ticket_transitions" in tables:

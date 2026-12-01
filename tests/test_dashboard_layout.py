@@ -635,7 +635,7 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
 
     def ran(job: str, action: str, recipient: str, number: str = "unknown") -> list[dict]:
         return [{"job": job, "action": action, "recipient": recipient, "exposure": {**unknown, "round": number},
-                 "suite_wait_seconds": None}]
+                 "suite_wait_seconds": None, "verdict": None}]
     assert job["flow"] == {
         "state": "review",
         "path": ["intake", "building", "review", "fixing", "review"],
