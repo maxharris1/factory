@@ -5,6 +5,7 @@ Who can clear a gate follows SPEC section 7, one resolver per row of its table.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Callable, NamedTuple
 
@@ -183,6 +184,12 @@ INTRO = (
 )
 
 
+SCRIPT = read_asset("js/backlog.js").replace("__BACKLOG__", json.dumps({
+    "linear": _LINEAR.pattern, "waiting": _WAITING, "unreadable": _UNREADABLE,
+    "tone": TONE, "tint": TINT, "headings": HEADINGS,
+}, separators=(",", ":")).replace("<", "\\u003c"))
+
+
 def _short(repo: str, number: str) -> str:
     return f"{repo.rpartition('/')[2]}#{number}"
 
@@ -274,7 +281,10 @@ def _gates(rows: list[Gate]) -> str:
 
 
 def backlog_main(snapshot: dict) -> str:
-    inner = '<p class="sub">most tickets released first</p>' + _legend() + _gates(gates(snapshot))
+    inner = (
+        '<p class="sub">most tickets released first</p>' + _legend()
+        + f'<div id="bl-gates-body">{_gates(gates(snapshot))}</div>'
+    )
     return (
         '<div id="backlog"><nav aria-label="Breadcrumb"><a href="tickets.html">Tickets</a> / Backlog</nav>'
         f'<h1>Backlog</h1><p class="intro">{INTRO}</p>{_panel("bl-gates", "Gates", inner)}</div>'
