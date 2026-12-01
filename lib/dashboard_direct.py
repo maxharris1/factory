@@ -1,41 +1,146 @@
 """The dashboard snapshot built in process from a read-only orch.db.
 
 A build is `orch dashboard snapshot`'s own `collect` at the wall clock, and
-each file is `snapshot_text`, so every body is byte-equal to that command's
-file for the same inputs and `now`. orch.db is opened
+it renders every file with `snapshot_text` before it is served, so a read
+never renders and every body is byte-equal to that command's file for the
+same inputs and `now`. orch.db is opened
 `mode=ro` with `query_only` (`open_readonly`), and a build writes no file.
 
-A build is kept for `ttl` seconds after it ends. The first reader past that
-rebuilds while the others wait on the lock and reuse the result. A failed
-rebuild logs one line and keeps serving the last good build until the next
-attempt, one TTL later; with no good build yet, `read` raises
-`SnapshotUnavailable`.
+The first build runs in the reader's thread, and concurrent first readers
+wait on the lock and reuse it. After that a build is kept for `ttl` seconds
+after it ends, and a read never waits on a rebuild: the first reader past the
+TTL starts one background refresh, and every reader keeps serving the last
+build until the refresh swaps in the new one. A failed build logs one line and
+keeps serving the last good build until the next attempt, one TTL later; with
+no good build yet, `read` raises `SnapshotUnavailable`.
+
+`warm` starts the first build in a background thread, so readers that arrive
+during it wait on the lock and reuse it instead of paying for their own.
+`close` waits for a running build and stops any build, first or refresh, from
+starting after.
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
+import re
 import sys
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
-from lib.dashboard import SNAPSHOT_FILES, DashboardError, snapshot_text
-from lib.dashboard_cli import collect, load_config
+from lib.dashboard import RAW_LINE_LIMIT, SNAPSHOT_FILES, DashboardError, snapshot_text
+from lib.dashboard_cli import collect, load_config, poll_log
+from lib.health import et
 
 TTL_SECONDS = 3.0
 PROG = "dashboard direct"
+CYCLE_END = re.compile(
+    r"orch poll: cycle end ((\w{3}) (\d{1,2}) (\d{1,2}):(\d\d):(\d\d) ([AP]M) ET)"
+)
+SCAN_CHUNK = 64 * 1024
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def last_cycle_end(lines: Sequence[str], now: float) -> float | None:
+    for line in reversed(lines):
+        match = CYCLE_END.search(line)
+        if match is not None:
+            return _eastern(match, now)
+    return None
+
+
+def _eastern(match: re.Match[str], now: float) -> float | None:
+    text, month, day, hour, minute, second, half = match.groups()
+    if month not in MONTHS:
+        return None
+    hour24 = int(hour) % 12 + (12 if half == "PM" else 0)
+    year = datetime.fromtimestamp(now, tz=timezone.utc).year
+    readings = []
+    for candidate_year in (year, year - 1):
+        try:
+            wall = datetime(candidate_year, MONTHS.index(month) + 1, int(day), hour24,
+                            int(minute), int(second), tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        readings += [wall + hours * 3600 for hours in (4, 5)]
+    fits = [when for when in readings if when <= now and et(when) == text]
+    return max(fits, default=None)
+
+
+class NewestCycleEnd:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._identity: tuple[int, int] | None = None
+        self._scanned = 0
+        self._line: str | None = None
+
+    def find(self) -> str | None:
+        try:
+            handle = self.path.open("rb")
+        except OSError:
+            self._reset(None)
+            return None
+        with handle:
+            info = os.fstat(handle.fileno())
+            if (info.st_dev, info.st_ino) != self._identity or info.st_size < self._scanned:
+                self._reset((info.st_dev, info.st_ino))
+            end = _end_of_last_full_line(handle, self._scanned, info.st_size)
+            line = _newest_marker(handle, self._scanned, end)
+            if line is not None:
+                self._line = line
+            self._scanned = end
+        return self._line
+
+    def _reset(self, identity: tuple[int, int] | None) -> None:
+        self._identity, self._scanned, self._line = identity, 0, None
+
+
+def _end_of_last_full_line(handle: BinaryIO, start: int, size: int) -> int:
+    pos = size
+    while pos > start:
+        step = min(SCAN_CHUNK, pos - start)
+        pos -= step
+        handle.seek(pos)
+        cut = handle.read(step).rfind(b"\n")
+        if cut >= 0:
+            return pos + cut + 1
+    return start
+
+
+def _newest_marker(handle: BinaryIO, start: int, end: int) -> str | None:
+    pos, carry, overlong = end, b"", False
+    while pos > start:
+        step = min(SCAN_CHUNK, pos - start)
+        pos -= step
+        handle.seek(pos)
+        pieces = (handle.read(step) + carry).split(b"\n")
+        carry = pieces.pop(0) if pos > start else b""
+        for index, piece in enumerate(reversed(pieces)):
+            if index == 0 and overlong:
+                overlong = False
+                continue
+            line = _marker(piece)
+            if line is not None:
+                return line
+        if len(carry) > RAW_LINE_LIMIT:
+            carry, overlong = b"", True
+    return None if overlong else _marker(carry)
+
+
+def _marker(raw: bytes) -> str | None:
+    if len(raw) > RAW_LINE_LIMIT:
+        return None
+    line = raw.decode("utf-8", errors="replace")
+    return line if CYCLE_END.search(line) else None
 
 
 class SnapshotUnavailable(DashboardError):
     pass
-
-
-@dataclass
-class _Build:
-    snapshot: dict
-    bodies: dict[str, bytes] = field(default_factory=dict)
 
 
 def _stderr(line: str) -> None:
@@ -66,30 +171,66 @@ class DirectSnapshot:
         self._wall = wall
         self._report = report
         self._lock = threading.Lock()
-        self._build: _Build | None = None
+        self._bodies: dict[str, bytes] | None = None
         self._error = "no build yet"
         self._due = float("-inf")
+        self._marker: NewestCycleEnd | None = None
+        self._refresher: threading.Thread | None = None
+        self._closed = False
+
+    def warm(self) -> None:
+        self._refresher = threading.Thread(
+            target=self._warm, name="dashboard-direct-warm", daemon=True
+        )
+        self._refresher.start()
+
+    def _warm(self) -> None:
+        with contextlib.suppress(SnapshotUnavailable):
+            self._first_build()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            refresher = self._refresher
+        if refresher is not None:
+            refresher.join()
 
     def read(self, name: str) -> bytes | None:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
         if name not in SNAPSHOT_FILES:
             return None
+        bodies = self._bodies or self._first_build()
+        if self._clock() >= self._due:
+            self._refresh()
+        return bodies[name]
+
+    def _first_build(self) -> dict[str, bytes]:
         with self._lock:
-            if self._clock() >= self._due:
+            if self._bodies is None and not self._closed and self._clock() >= self._due:
                 self._rebuild()
-            if self._build is None:
+            if self._bodies is None:
                 raise SnapshotUnavailable(f"dashboard snapshot unavailable: {self._error}")
-            bodies = self._build.bodies
-            if name not in bodies:
-                bodies[name] = snapshot_text(self._build.snapshot, name).encode("utf-8")
-            return bodies[name]
+            return self._bodies
+
+    def _refresh(self) -> None:
+        with self._lock:
+            if self._closed or self._clock() < self._due:
+                return
+            self._due = float("inf")
+            self._refresher = threading.Thread(
+                target=self._rebuild, name="dashboard-direct-refresh", daemon=True
+            )
+            self._refresher.start()
 
     def _rebuild(self) -> None:
         try:
-            self._build = _Build(self._collect())
+            snapshot = self._collect()
+            self._bodies = {
+                name: snapshot_text(snapshot, name).encode("utf-8") for name in SNAPSHOT_FILES
+            }
         except Exception as exc:
             self._error = " ".join(f"{type(exc).__name__}: {exc}".split())
-            kept = "the last good snapshot" if self._build is not None else "nothing"
+            kept = "the last good snapshot" if self._bodies is not None else "nothing"
             self._report(f"{PROG}: build failed, serving {kept}: {self._error}")
         self._due = self._clock() + self._ttl
 
@@ -98,10 +239,16 @@ class DirectSnapshot:
         if loaded is None:
             raise DashboardError("orch.yml did not load")
         config, job_states, poll_seconds, orch = loaded
+        now = self._wall()
+        log = poll_log(self._db, self._log)
+        if self._marker is None or self._marker.path != log:
+            self._marker = NewestCycleEnd(log)
+        marker = self._marker.find()
         return collect(
             self._db,
-            now=self._wall(),
-            log=self._log,
+            now=now,
+            log=log,
+            last_cycle_at=None if marker is None else last_cycle_end([marker], now),
             machines=self._machines,
             evals_dir=self._evals_dir,
             refresh_seconds=config.refresh_seconds,

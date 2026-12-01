@@ -31,6 +31,7 @@ from typing import ClassVar, NamedTuple
 
 from lib import account_requests
 from lib.account_requests import ADD_REFUSED, COMMON_KEYS
+from lib.config_overlay import entry_keys
 from lib.device_pool import RunningPair
 from lib.load import is_strict_int
 from lib.machines_yml import ACCOUNT_ID, EXTERNAL, Account, MachinesConfig, default_account
@@ -46,7 +47,6 @@ from lib.settings_apply import (
     _is_bool,
     _item,
     _key_lines,
-    _overlay_sets,
     _render,
     _set_key,
     _yaml_str,
@@ -267,7 +267,7 @@ def _plan_set(request: AccountRequest, old: MachinesConfig, machines: Path) -> P
         raise Refused("bad-value", previous)
     if request.field == "signed_in_on":
         _check_devices(old, account.harness, request.value, previous)
-    if _overlay_sets(machines, "accounts", "id", request.account, request.field):
+    if request.field in entry_keys(machines, "accounts").get(request.account, ()):
         raise Refused(f"{request.field} is set in machines.local.yml", previous)
     if attr(request.expect) != current:
         raise Refused("changed", previous)
@@ -306,7 +306,7 @@ def _plan_remove(request: AccountRequest, old: MachinesConfig, machines: Path) -
     devices = expect["signed_in_on"]
     if {**expect, "signed_in_on": sorted(devices) if _is_devices(devices) else devices} != previous:
         raise Refused("changed", previous)
-    if _overlay_sets(machines, "accounts", "id", request.account, "id"):
+    if request.account in entry_keys(machines, "accounts"):
         raise Refused(f"{request.account} is set in machines.local.yml", previous)
     if not account.paused:
         raise Refused("not-paused", previous)

@@ -44,7 +44,8 @@ Health tab, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; they flag nothing.
+with null numbers; they flag nothing. `health.components[].heal` is the
+self-heal decision for each component (#2331, heal.published).
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
@@ -191,6 +192,7 @@ job whose ticket is not tracked has no record.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -199,6 +201,7 @@ import sqlite3
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -209,7 +212,7 @@ import yaml
 from lib import account_doctor, attention, disk_wake, epoch, exposure, maint_weekly
 from lib import health as component_health
 from lib import live_settings, routing_settings
-from lib.config_overlay import apply_overlay
+from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
@@ -247,7 +250,7 @@ from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
 from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
 from lib.handoff import STATES as WORKFLOW_STATES
-from lib.heal import POLLER_SERVICE
+from lib import heal
 from lib.job_state import (
     DEAD,
     JOB_STATES,
@@ -318,6 +321,7 @@ _OUTCOME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 _ROUND = re.compile(r"[0-9]{1,3}/[0-9]{1,3}")
 _DETAIL_ROUND = "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.round') END"
 MACHINES_MAX_BYTES = 256 * 1024
+_LIVE_FIELDS = frozenset(f.name for f in fields(live_settings.Switch))
 WAIT_RECIPIENTS = ("claude", "codex", "cursor", "gemini")
 HARNESSES = ("claude", "codex", "cursor", "gemini")
 TRACKERS = ("github", "linear")
@@ -398,9 +402,11 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # JSON string escapes that can hide a URL or a quoted key: \/ \" \' and
 # \u00XX (ASCII only, so no lone surrogate can reach the UTF-8 writer).
 _JSON_ESCAPE = re.compile(r"\\(?:u00([0-7][0-9A-Fa-f])|([/\"']))")
+_DECODE_TRIGGERS = ("%", "\\")
 DECODE_ROUNDS = 8
 REDACT_PASSES = 4
 ENCODED_MARK = "[redacted-encoded]"
+REDACT_CACHE_SIZE = 1 << 16
 # PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
 _KEY_MARKER = r"-----\s*{0} [A-Z0-9 ]{{1,60}}-----"
 _KEY_BEGIN = re.compile(_KEY_MARKER.format("BEGIN"))
@@ -625,6 +631,12 @@ def _drop(text: str, origin: list[int], hidden: set[int]) -> str:
 
 
 def _redact_pass(text: str) -> str:
+    if not any(char in text for char in _DECODE_TRIGGERS):
+        return _apply_rules(text)[0]
+    return _decoded_pass(text)
+
+
+def _decoded_pass(text: str) -> str:
     decoded, spans, settled = _decode_map(text)
     if not settled:
         # Still changing after DECODE_ROUNDS rounds: too deep to inspect.
@@ -634,6 +646,7 @@ def _redact_pass(text: str) -> str:
     return _drop(redacted, origin, hidden) if hidden else redacted
 
 
+@functools.lru_cache(maxsize=REDACT_CACHE_SIZE)
 def redact(text: str) -> str:
     """Remove anything shaped like a credential, key, URL or email address.
 
@@ -764,13 +777,19 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
+_SCRUB_KEEPS = frozenset({int, bool, type(None)})
+
+
 def _scrub(value: object) -> object:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {key: _scrub(item) for key, item in value.items()}
+        return {
+            key: item if type(item) in _SCRUB_KEEPS else _scrub(item)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_scrub(item) for item in value]
+        return [item if type(item) in _SCRUB_KEEPS else _scrub(item) for item in value]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
@@ -973,11 +992,6 @@ def collect_snapshot(
         for value in (log_mtime, db["newest_error_at"], db["newest_deferral_at"])
         if value is not None
     ]
-    # One slot count per device (#90): a running harness job with no
-    # placement runs on the orch host, so it counts in that host's held slots,
-    # and slots.box.running is every running job on the host, placed or not.
-    devices, box_max = _machines(machine_items, host, db["held"], unplaced=db["unplaced_running"])
-    box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     attach_telemetry([*db["running"], *db["queued"]], telemetry, now)
     report = component_health.load_report(
         db_path,
@@ -987,6 +1001,16 @@ def collect_snapshot(
         orch=orch,
         uptime=uptime,
     )
+    probes = {
+        c.device: c
+        for c in report.components
+        if c.component == component_health.DEVICE_PROBE and c.configured
+    }
+    overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
+    devices, box_max = _machines(
+        machine_items, host, db["held"], probes, overrides, now, unplaced=db["unplaced_running"]
+    )
+    box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     for item in db["queued"]:
         flag = report.no_waiter_for(item["recipient"])
         if flag is not None:
@@ -1066,7 +1090,8 @@ def collect_snapshot(
             },
         },
         "driver_inbox": db["driver_inbox"],
-        "health": {**_without_checkout_paths(component_health.report_json(report, now)),
+        "health": {**_with_heal(_without_checkout_paths(component_health.report_json(report, now)),
+                                db_path, now),
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
         "feeder": db["feeder"],
@@ -1093,6 +1118,17 @@ def waiter_argv() -> dict[str, tuple[str, ...] | None]:
         except WaiterError:
             found[bot] = None
     return found
+
+
+def _with_heal(health: dict, db_path: Path, now: float) -> dict:
+    try:
+        rows, error = heal.read_decisions(db_path), None
+    except (sqlite3.Error, OSError) as exc:
+        rows, error = {}, type(exc).__name__
+    for component in health["components"]:
+        key = (component["component"], component["device"], component["bot"])
+        component["heal"] = heal.published(component, rows.get(key), error, now)
+    return health
 
 
 def _without_checkout_paths(health: dict) -> dict:
@@ -2900,6 +2936,9 @@ def _machines(
     items: list[dict],
     host: str,
     held: dict[str, int],
+    probes: Mapping[str, component_health.Component],
+    overrides: Mapping[str, frozenset[str]],
+    now: float,
     *,
     unplaced: int = 0,
 ) -> tuple[list[dict], int | None]:
@@ -2919,6 +2958,7 @@ def _machines(
             harnesses if isinstance(harnesses, list) else ()
         )
         enabled = item.get("enabled", True)
+        probe = probes.get(item["name"])
         devices.append(
             {
                 "name": _clean(item["name"], 40),
@@ -2932,11 +2972,24 @@ def _machines(
                 "harnesses": sorted(
                     {str(name) for name in names if str(name) in HARNESSES}
                 ),
+                "probe": None if probe is None else _probe(probe, now),
+                "local_overrides": sorted(_LIVE_FIELDS & overrides.get(item["name"], frozenset())),
             }
         )
         if item["name"] == host:
             box_max = slot_max if box_max is None else box_max
     return devices, box_max
+
+
+def _probe(c: component_health.Component, now: float) -> dict:
+    answered = c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0)
+    return {
+        "tried_at": c.checked_at,
+        "tried_age_seconds": _age(now, c.checked_at),
+        "answered": answered,
+        "answered_at": c.last_seen,
+        "error": None if answered else c.reason,
+    }
 
 
 def _audit_value(value: object) -> object:
@@ -2954,7 +3007,7 @@ def _every_service_uses(pending: object, version: int, live: live_settings.Live 
     if live is None or not live.is_applied(version) or not isinstance(pending, list):
         return False
     return all(
-        name == POLLER_SERVICE
+        name == heal.POLLER_SERVICE
         or (name in _WAITER_HARNESS and live.seen.get(_WAITER_HARNESS[name], 0) >= version)
         for name in pending
     )

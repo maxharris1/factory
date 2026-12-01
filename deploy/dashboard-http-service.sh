@@ -23,9 +23,11 @@
 # The env file is parsed as systemd 255 parses an EnvironmentFile. Only
 # TAILNET_IP, DASHBOARD_PORT and the path keys are read from it, and only the
 # address and the paths (in the drop-in) leave it. install refuses (exit 78)
-# before changing anything if a required key is missing, a path is unsafe, or
+# before changing anything if a required key is missing, a path is unsafe,
 # DASHBOARD_SESSION_STORE is not a directory of mode 0700 owned by
-# factory-dash. It adds a missing factory-dash before checking that owner.
+# factory-dash, only one of DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR is
+# set, or a direct mode file, checkout or directory is missing. It adds a
+# missing factory-dash before checking that owner.
 # restart refuses (exit 3) unless the HTTP unit is enabled and
 # factory-dashboard.service is inactive or failed.
 # Overrides: DASHBOARD_SYSTEMCTL, DASHBOARD_ENV_FILE, DASHBOARD_PROBE_ADDR,
@@ -401,6 +403,43 @@ paths_conf() {
                 ;;
             *) echo "BindPaths=${bind}" ;;
         esac
+    done
+    direct_binds
+}
+
+direct_binds() {
+    local db factory key value bind problem
+    local -a bound=("$(env_value DASHBOARD_DIR)")
+    db="$(env_value DASHBOARD_DB_PATH)"
+    factory="$(env_value DASHBOARD_FACTORY_DIR)"
+    [[ -n "$db" || -n "$factory" ]] || return 0
+    if [[ -z "$db" || -z "$factory" ]]; then
+        refuse "DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR in ${ENV_FILE} go together: set both or neither"
+        return 78
+    fi
+    for key in DASHBOARD_DB_PATH DASHBOARD_FACTORY_DIR ORCH_POLL_LOG ORCH_STATE_DIR; do
+        value="$(env_value "$key")"
+        [[ -n "$value" ]] || continue
+        bind="$value"
+        case "$key" in DASHBOARD_DB_PATH | ORCH_POLL_LOG) bind="$(dirname "$value")" ;; esac
+        if ! safe_path "$value" || ! safe_path "$bind"; then
+            refuse "${key} in ${ENV_FILE} must be an absolute path below / of only letters, digits and . _ @ + - with no . or .. part"
+            return 78
+        fi
+        problem=""
+        case "$key" in
+            DASHBOARD_DB_PATH) [[ -f "$value" ]] || problem="is not a file" ;;
+            DASHBOARD_FACTORY_DIR) [[ -f "${value}/lib/dashboard_direct.py" ]] || problem="is not a factory checkout with lib/dashboard_direct.py" ;;
+            ORCH_POLL_LOG) [[ -d "$bind" ]] || problem="is not in an existing directory" ;;
+            ORCH_STATE_DIR) [[ -d "$value" ]] || problem="is not a directory" ;;
+        esac
+        if [[ -n "$problem" ]]; then
+            refuse "${key} in ${ENV_FILE} ${problem}"
+            return 78
+        fi
+        [[ " ${bound[*]} " != *" ${bind} "* ]] || continue
+        bound+=("$bind")
+        echo "BindReadOnlyPaths=${bind}"
     done
 }
 

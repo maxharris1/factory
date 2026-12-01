@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the factory WSL prune daily at 04:30 America/New_York
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 America/New_York
+Persistent=true
+Unit=factory-wsl-prune.service
+
+[Install]
+WantedBy=timers.target

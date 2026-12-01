@@ -32,6 +32,7 @@ from lib.poll_source import (
     LivePollSource,
     PollSourceError,
     RequiredGlobs,
+    poller_http,
 )
 from lib.queue import QueueError, SQLiteJobQueue
 from lib.remote import SshTransport
@@ -188,6 +189,7 @@ def _runtime(
         fed_pulls=None if create else FedPulls(path),
         gh_cache=None if create else GhCacheExpiries(path),
         required_globs=None if create else RequiredGlobs(path),
+        github_http=None if create else poller_http(config, os.environ),
     )
     devices = None
     machines = None

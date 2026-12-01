@@ -77,6 +77,15 @@ def read_overlay(path: Path) -> tuple[dict | None, list[Finding]]:
     return data, []
 
 
+def entry_keys(path: Path, section: str) -> dict[str, frozenset[str]]:
+    data, _ = read_overlay(path)
+    keys: dict[str, frozenset[str]] = {}
+    for entry in (data or {}).get(section) or ():
+        ident = entry[KEYED_LISTS[section]]
+        keys[ident] = keys.get(ident, frozenset()) | entry.keys()
+    return keys
+
+
 def apply_overlay(path: Path, data: dict) -> tuple[dict | None, list[Finding]]:
     """`data` (the parsed base of `path`) with its overlay merged in.
 
