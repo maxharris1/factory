@@ -56,6 +56,17 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             groups = status["queue"]["by_recipient_action"]
             assert {group["action"] for group in groups} >= {"build", "review", "plan"}
             assert sum(group["queued"] for group in groups) == 3
+            with urllib.request.urlopen(url + "tickets.json", timeout=5) as response:
+                assert response.status == 200
+                records = json.load(response)["tickets"]
+            in_flight, shipped, stopped = (records[f"maxharris1/factory#{n}"] for n in ("4", "5", "6"))
+            assert [visit["state"] for visit in in_flight["visits"]] == [
+                "intake", "questions", "building", "review", "fixing"]
+            (review,) = (visit for visit in in_flight["visits"] if visit["state"] == "review")
+            assert [job["verdict"] for job in review["jobs"]] == ["9000000004"]
+            assert (in_flight["shipped"], in_flight["stopped"]) == (None, None)
+            assert shipped["shipped"] is not None
+            assert stopped["stopped"] is not None
             with socket.socket() as probe:
                 assert probe.connect_ex(("127.0.0.2", port)) != 0
         finally:
