@@ -166,3 +166,34 @@ def test_a_superseded_update_raises_nothing_while_its_retry_runs(tmp_path: Path)
     assert board.outcome(ready) is None
     assert attention(board) == []
     assert board.wakes(UPDATE_CI_WAIT_REASON) == []
+
+
+def test_the_current_ready_alarms_beside_a_superseded_ready_on_the_same_head(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr, mergeable=False)
+    first = board.claim("claude")
+    board.ready(pr, sha(1), "first-old-ready")
+    board.poll()
+    board.queue.finish(first.id, owner="claude", handoff_comment_id="first-late-ready")
+    board.poll()
+    retry = board.claim("claude")
+    pr.push(sha(2))
+    pr.ci[sha(2)] = PENDING
+    board.ready(pr, sha(2), "first-late-ready")
+    board.poll()
+    ready = board.ready(pr, sha(2), "retry-ready")
+    board.queue.finish(retry.id, owner="claude", handoff_comment_id=ready)
+    board.poll()
+    assert (ci_wait(board)["comment_id"], ci_wait(board)["head"]) == (ready, sha(2))
+
+    board.now[0] += UPDATE_CI_WAIT_SECONDS + 1
+    for _ in range(3):
+        board.poll()
+
+    assert board.state("42")["workflow_state"] == "updating"
+    assert len(attention(board)) == 1
+    [wake] = board.jobs(UPDATE_CI_WAIT_REASON)
+    assert (wake["source_comment_id"], wake["head"]) == (ready, sha(2))

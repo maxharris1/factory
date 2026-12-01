@@ -32,7 +32,6 @@ from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
-    CIResult,
     Comment,
     RetryableStateError,
     ShipError,
@@ -208,7 +207,6 @@ class MergeQueueMixin:
             return True, self._base_workflow_anew(ticket, back_to)
         ci = fresh.ci.get(head)
         if ci is None or ci.status == "pending":
-            self._watch_update_ci_wait(fresh, comment, head, ci)
             return False, "ci-pending"
         if approved is None or not ci.clears:
             return None
@@ -223,11 +221,14 @@ class MergeQueueMixin:
         self._carry_approval(fresh, str(approved), head, verdict.reason, from_state="updating")
         return True, f"approval-carried:{str(approved)[:12]}->{head[:12]}"
 
-    def _watch_update_ci_wait(
-        self, ticket: TrackedTicket, comment: Comment, head: str, ci: CIResult | None
-    ) -> None:
+    def _watch_update_ci_wait(self, ticket: TrackedTicket, comment: Comment) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
+            state = connection.execute(
+                "SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?", key
+            ).fetchone()
+            if state is None or state["workflow_state"] != "updating":
+                return
             latest = connection.execute(
                 """
                 SELECT state, handoff_comment_id FROM jobs
@@ -245,17 +246,18 @@ class MergeQueueMixin:
                 return
             wait = connection.execute(
                 """
-                SELECT since FROM ci_waits
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND head = ?
-                  AND reason = 'ci-pending'
+                SELECT head, since FROM ci_waits
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND reason = 'ci-pending'
                 """,
-                (*key, comment.id, head),
+                (*key, comment.id),
             ).fetchone()
             if wait is None:
                 return
+            head = str(wait["head"])
             waited = self.queue.now() - float(wait["since"])
             if waited < UPDATE_CI_WAIT_SECONDS:
                 return
+            ci = ticket.ci.get(head)
             units = ", ".join(ci.pending) if ci is not None and ci.pending else "none reported"
             text = (
                 f"update ready at {head} has waited {waited / 60:.0f} min on CI; "
