@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_static import read_asset
-from lib.max_actions import Why
+from lib.max_actions import ActionName, Why
 
 
 class Kind(NamedTuple):
@@ -31,10 +31,46 @@ KINDS = (
 )
 _KIND_OF = {why: kind for kind in KINDS for why in kind.whys}
 
+
+class Option(NamedTuple):
+    label: str
+    consequence: str
+
+
+OPTIONS: dict[ActionName, Option] = {
+    "ok": Option("Merge OK", "Approves this head for merge."),
+    "request-changes": Option("Request changes", "Sends your visual QA notes on this head to the builder for a fix."),
+    "rerun-qa": Option("Re-run QA", "Runs visual QA again on this head."),
+    "approve-plan": Option("Approve plan as-is", "Approves the plan at its size, and the builder starts."),
+    "split": Option("Split", "Ends this ticket so the plan's proposed split can be filed as smaller tickets."),
+    "another-round": Option(
+        "Another round",
+        "The builder resumes the fix and the reviewer checks again. At the round cap it also adds one round.",
+    ),
+    "answer": Option("Answer", "Posts your answer on the ticket's PR or issue. The builder continues."),
+    "retry": Option("Requeue", "Queues the failed step again."),
+    "resume": Option("Resume", "Resumes the blocked review."),
+    "close": Option("Close", "Ends the ticket. The factory does no more work on it."),
+    "hand-off": Option("Hand off", "The ticket leaves the factory with its PR open."),
+}
+OPTION_FOR_WHY: dict[tuple[ActionName, Why], Option] = {
+    ("another-round", "unsat"): Option(
+        "Fix round", "The criterion stands. The builder gets a fix round and the reviewer checks again. The round counts."
+    ),
+}
+
+
+def _script_json(value: object) -> str:
+    return json.dumps(value, separators=(",", ":")).replace("<", "\\u003c")
+
+
 CSS = read_asset("css/inbox.css")
-SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", json.dumps(
-    [{"heading": kind.heading, "whys": kind.whys, "tone": kind.tone} for kind in KINDS], separators=(",", ":"),
-).replace("<", "\\u003c"))
+SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
+    [{"heading": kind.heading, "whys": kind.whys, "tone": kind.tone} for kind in KINDS],
+)).replace("__INBOX_OPTIONS__", _script_json(
+    {name: option._asdict() for name, option in OPTIONS.items()}
+    | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
+))
 
 
 def row_key(row: dict) -> str:
@@ -68,7 +104,7 @@ def _row(row: dict, kind: Kind) -> str:
     age = row.get("state_age_seconds")
     age = "unknown" if age is None else _e(duration(age))
     return (
-        f'<li class="in-row" data-key="{_e(row_key(row))}"><span class="in-line">'
+        f'<li class="in-row" data-key="{_e(row_key(row))}" tabindex="0"><span class="in-line">'
         f'<span class="in-tone {kind.tone}" aria-hidden="true"></span>'
         f'<span class="in-id">{_e(_ticket(row))}</span><span class="in-age">{age}</span></span>'
         f'<span class="in-title">{_e(row.get("title") or "")}</span></li>'
@@ -87,6 +123,8 @@ def inbox_main(snapshot: dict) -> str:
     found = groups(snapshot)
     body = "".join(_group(kind, rows) for kind, rows in found) or '<p class="empty">Nothing is waiting on you.</p>'
     return (
-        '<h1 class="vh">Inbox</h1>'
+        '<h1 class="vh">Inbox</h1><div class="in-yours">'
         f'<section class="in-list" id="in-list" aria-label="Decisions waiting on you">{body}</section>'
+        '<section class="in-card" id="in-card" aria-label="The decision">'
+        '<p class="empty">Pick a row to see exactly what is asked.</p></section></div>'
     )
