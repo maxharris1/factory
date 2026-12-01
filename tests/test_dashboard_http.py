@@ -3496,7 +3496,10 @@ def test_direct_mode_sees_a_new_commit_after_the_ttl(
         if time.monotonic() - built < 0.9:
             assert _queued(port) == 2
         time.sleep(1.1)
-        assert _queued(port) == 3
+        deadline = time.monotonic() + 10
+        while _queued(port) != 3:
+            assert time.monotonic() < deadline, "the refresh never landed"
+            time.sleep(0.05)
 
 
 def test_direct_mode_answers_503_before_any_good_build(

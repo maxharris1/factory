@@ -5,11 +5,13 @@ each file is `snapshot_text`, so every body is byte-equal to that command's
 file for the same inputs and `now`. orch.db is opened
 `mode=ro` with `query_only` (`open_readonly`), and a build writes no file.
 
-A build is kept for `ttl` seconds after it ends. The first reader past that
-rebuilds while the others wait on the lock and reuse the result. A failed
-rebuild logs one line and keeps serving the last good build until the next
-attempt, one TTL later; with no good build yet, `read` raises
-`SnapshotUnavailable`.
+The first build runs in the reader's thread, and concurrent first readers
+wait on the lock and reuse it. After that a build is kept for `ttl` seconds
+after it ends, and a read never waits on a rebuild: the first reader past the
+TTL starts one background refresh, and every reader keeps serving the last
+build until the refresh swaps in the new one. A failed build logs one line and
+keeps serving the last good build until the next attempt, one TTL later; with
+no good build yet, `read` raises `SnapshotUnavailable`.
 """
 
 from __future__ import annotations
@@ -173,20 +175,38 @@ class DirectSnapshot:
         self._error = "no build yet"
         self._due = float("-inf")
         self._marker: NewestCycleEnd | None = None
+        self._refresher: threading.Thread | None = None
 
     def read(self, name: str) -> bytes | None:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
         if name not in SNAPSHOT_FILES:
             return None
+        build = self._build or self._first_build()
+        if self._clock() >= self._due:
+            self._refresh()
+        body = build.bodies.get(name)
+        if body is None:
+            rendered = snapshot_text(build.snapshot, name).encode("utf-8")
+            body = build.bodies.setdefault(name, rendered)
+        return body
+
+    def _first_build(self) -> _Build:
         with self._lock:
-            if self._clock() >= self._due:
+            if self._build is None and self._clock() >= self._due:
                 self._rebuild()
             if self._build is None:
                 raise SnapshotUnavailable(f"dashboard snapshot unavailable: {self._error}")
-            bodies = self._build.bodies
-            if name not in bodies:
-                bodies[name] = snapshot_text(self._build.snapshot, name).encode("utf-8")
-            return bodies[name]
+            return self._build
+
+    def _refresh(self) -> None:
+        with self._lock:
+            if self._clock() < self._due:
+                return
+            self._due = float("inf")
+            self._refresher = threading.Thread(
+                target=self._rebuild, name="dashboard-direct-refresh", daemon=True
+            )
+            self._refresher.start()
 
     def _rebuild(self) -> None:
         try:
