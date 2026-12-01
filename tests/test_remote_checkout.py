@@ -970,12 +970,26 @@ def _visited_feature_then_mirror_lost_it(m: Mirrored, visit: tuple[str, ...]) ->
     return main, feature
 
 
-def test_a_rerun_refetches_what_its_reflog_still_needs_before_it_stops_borrowing(tmp_path: Path) -> None:
+def test_a_rerun_refetches_what_its_reflog_still_needs_before_it_stops_borrowing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    auto_gc = tmp_path / "auto-gc"
+    (hooks / "pre-auto-gc").write_text(f'#!/bin/sh\npwd >> "{auto_gc}"\nexit 1\n', encoding="utf-8")
+    (hooks / "pre-auto-gc").chmod(0o755)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "gc.autoPackLimit")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "core.hooksPath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", str(hooks))
     m = Mirrored(tmp_path)
     main, feature = _visited_feature_then_mirror_lost_it(m, ("checkout", "-q", "--detach", "origin/feature"))
+    auto_gc.unlink(missing_ok=True)
 
     assert m.checkout("job1", head=main) == f"orch-checkout: ok {main} reused"
 
+    assert not auto_gc.exists(), auto_gc.read_text(encoding="utf-8")
     assert_whole_plain_checkout(m, "job1", main)
     git("checkout", "-q", "-", cwd=m.job("job1"))
     assert git("rev-parse", "HEAD", cwd=m.job("job1")) == feature
