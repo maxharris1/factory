@@ -13,10 +13,12 @@ from typing import NamedTuple
 from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.shell import _band, document, px_strip
+from lib.dashboard_pages.story import story_main
 from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
+MAINS = {"story": story_main}
 
 CSS = read_asset("css/mc_shell.css")
 SCRIPT = read_asset("js/mc_shell.js").replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
@@ -201,6 +203,8 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse) -> str:
 
 def mc_page(snapshot: dict, page: McPage) -> str:
     pulse = pulse_model(snapshot)
-    main = f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>'
+    render = MAINS.get(page.key)
+    main = render(snapshot) if render else (
+        f'<h1 class="vh">{_e(page.label)}</h1><p class="empty mc-todo">This screen is not built yet.</p>')
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse), main,
                     tail=_mc_tabs(pulse, page))

@@ -101,7 +101,7 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert [text for _, text in links] == NAV_TEXTS
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
+    assert ('<p class="empty mc-todo">This screen is not built yet.</p>' in html) == (name != "story.html")
 
 
 @pytest.mark.parametrize("name", list(CURRENT))

@@ -1,0 +1,3 @@
+.st-say{display:flex;flex-direction:column;gap:4px}
+.st-say p{margin:0;font-size:15px;line-height:1.5;color:var(--text-2)}
+.st-say b{font-weight:600;color:var(--text)}
