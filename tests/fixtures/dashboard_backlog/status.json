@@ -10,6 +10,10 @@
   }
  ],
  "feeder": {
+  "eligible": 17,
+  "fed": 2,
+  "waiting_capacity": 1,
+  "waiting_blocked": 14,
   "items": [
    {
     "repo": "maxharris1/cleffy",
@@ -320,7 +324,24 @@
    "pr": "60",
    "title": null,
    "tracker": "github",
-   "state": "waiting-max"
+   "state": "waiting-max",
+   "round": 1,
+   "gate_count": 0,
+   "stuck": false,
+   "paused_action": null,
+   "wait": {
+    "why": "question",
+    "comment_id": null,
+    "detail": null
+   },
+   "actions": [
+    "answer",
+    "close"
+   ],
+   "state_age_seconds": 3600,
+   "shipped_at": null,
+   "shipped_how": null,
+   "record": "maxharris1/cleffy#60"
   },
   {
    "repo": "maxharris1/cleffy",
@@ -329,7 +350,17 @@
    "pr": "51",
    "title": null,
    "tracker": "github",
-   "state": "review"
+   "state": "review",
+   "round": 1,
+   "gate_count": 0,
+   "stuck": false,
+   "paused_action": null,
+   "wait": null,
+   "actions": [],
+   "state_age_seconds": 3600,
+   "shipped_at": null,
+   "shipped_how": null,
+   "record": "maxharris1/cleffy#51"
   },
   {
    "repo": "maxharris1/cleffy",
@@ -338,7 +369,17 @@
    "pr": "52",
    "title": null,
    "tracker": "github",
-   "state": "building"
+   "state": "building",
+   "round": 0,
+   "gate_count": 0,
+   "stuck": false,
+   "paused_action": null,
+   "wait": null,
+   "actions": [],
+   "state_age_seconds": 3600,
+   "shipped_at": null,
+   "shipped_how": null,
+   "record": "maxharris1/cleffy#52"
   },
   {
    "repo": "maxharris1/cleffy",
@@ -347,7 +388,17 @@
    "pr": "53",
    "title": null,
    "tracker": "github",
-   "state": "review"
+   "state": "review",
+   "round": 1,
+   "gate_count": 0,
+   "stuck": false,
+   "paused_action": null,
+   "wait": null,
+   "actions": [],
+   "state_age_seconds": 3600,
+   "shipped_at": null,
+   "shipped_how": null,
+   "record": "maxharris1/cleffy#53"
   },
   {
    "repo": "maxharris1/cleffy",
@@ -356,7 +407,17 @@
    "pr": "54",
    "title": null,
    "tracker": "github",
-   "state": "building"
+   "state": "building",
+   "round": 0,
+   "gate_count": 0,
+   "stuck": false,
+   "paused_action": null,
+   "wait": null,
+   "actions": [],
+   "state_age_seconds": 3600,
+   "shipped_at": null,
+   "shipped_how": null,
+   "record": "maxharris1/cleffy#54"
   },
   {
    "repo": "maxharris1/cleffy",
@@ -365,7 +426,17 @@
    "pr": "131",
    "title": null,
    "tracker": "github",
-   "state": "building"
+   "state": "building",
+   "round": 0,
+   "gate_count": 0,
+   "stuck": false,
+   "paused_action": null,
+   "wait": null,
+   "actions": [],
+   "state_age_seconds": 3600,
+   "shipped_at": null,
+   "shipped_how": null,
+   "record": "maxharris1/cleffy#131"
   }
  ],
  "running": [
@@ -376,7 +447,91 @@
    "source": "#52",
    "pr": "52",
    "action": "build",
-   "recipient": "codex"
+   "recipient": "codex",
+   "job_state": "running",
+   "stale_cause": null,
+   "round": null,
+   "heartbeat_age_seconds": 30,
+   "heartbeat_at": 1799999970.0,
+   "timeout_seconds": 5400,
+   "overdue": false,
+   "device": "box",
+   "elapsed_seconds": 600,
+   "elapsed_from": "queued",
+   "exposure": {
+    "round": "unknown",
+    "model": "unknown",
+    "effort": "unknown",
+    "harness": "unknown",
+    "cli_version": "unknown",
+    "brief_sha256": "unknown",
+    "skill_paths": "unknown",
+    "host": "unknown",
+    "factory_revision": "unknown"
+   },
+   "tracker": "github",
+   "stuck": false,
+   "flow": {
+    "state": "building",
+    "path": [
+     "intake",
+     "building"
+    ],
+    "state_age_seconds": 600,
+    "next": [
+     "waiting-max",
+     "review",
+     "stuck",
+     "building"
+    ],
+    "terminal": false,
+    "visits": [
+     {
+      "state": "intake",
+      "who": "script",
+      "started_at": null,
+      "duration_seconds": null,
+      "time_known": false,
+      "off_chart": false,
+      "reason": null,
+      "current": false,
+      "jobs": []
+     },
+     {
+      "state": "building",
+      "who": "codex",
+      "started_at": 1799999400.0,
+      "duration_seconds": 600,
+      "time_known": true,
+      "off_chart": false,
+      "reason": null,
+      "current": true,
+      "jobs": [
+       {
+        "job": "r-52",
+        "action": "build",
+        "recipient": "codex",
+        "exposure": {
+         "round": "unknown",
+         "model": "unknown",
+         "effort": "unknown",
+         "harness": "unknown",
+         "cli_version": "unknown",
+         "brief_sha256": "unknown",
+         "skill_paths": "unknown",
+         "host": "unknown",
+         "factory_revision": "unknown"
+        },
+        "suite_wait_seconds": null,
+        "verdict": null
+       }
+      ]
+     }
+    ],
+    "hops_to_shipped": 3,
+    "all_durations_known": false
+   },
+   "telemetry": null
   }
  ],
  "driver_inbox": [

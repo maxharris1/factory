@@ -228,6 +228,96 @@ def test_a_device_that_never_answered_says_so(base: dict) -> None:
     assert "mc-m-chips" not in _page_fix(snapshot)
 
 
+def _old_code(base: dict) -> dict:
+    now = base["generated_at_epoch"]
+    stale = {"stale_code": True, "version": "old1111"}
+    return _with_health(base, {"known": True, "error": None, "code_version": "abc1234", "components": [
+        _row("waiter", "up", **stale, heal={"decision": "skip", "code": "backoff",
+                                            "reason": "3 restarts in 30m, backing off", "until": now + 1800,
+                                            "decided_age_seconds": 10}),
+        _row("listener", "up", device="box", **stale,
+             heal={"decision": "drain", "code": "draining",
+                   "reason": "stale code, waiting for the waiter to stop claiming", "until": None,
+                   "decided_age_seconds": 10}),
+        _row("relay", "up", device="box", **stale,
+             heal={"decision": "unknown", "reason": "no self-heal pass on box owns orch-relay"}),
+        _row("dashboard", "up", bot=None, **stale),
+        _row("poller", "up", last_seen_age_seconds=5),
+        _row("spare", "up", configured=False, **stale),
+    ]})
+
+
+def test_old_code_shows_each_self_heal_reason_or_unknown(base: dict) -> None:
+    inner = _page_fix(_old_code(base))
+    assert re.search(r'<span class="count bad">4</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
+    assert _faults(inner) == [[
+        "4 components on old code",
+        "Checkout", "abc1234",
+        "waiter · claude-bot on mac runs old1111", "3 restarts in 30m, backing off, next try in 30m 00s",
+        "listener · claude-bot on box runs old1111", "stale code, waiting for the waiter to stop claiming",
+        "relay · claude-bot on box runs old1111", "unknown: no self-heal pass on box owns orch-relay",
+        "dashboard on mac runs old1111", "unknown",
+    ]]
+    assert "spare" not in inner and "poller" not in inner
+
+
+def _old_code_out_of_service(base: dict) -> dict:
+    now = base["generated_at_epoch"]
+    stale = {"stale_code": True, "version": "old1111"}
+    snapshot = _with_devices(base, [_device("box", _failed_probe(now), slot_max=1)], [
+        _probe_row("box", "down", reason="exited 124: timed out"),
+        _row("waiter", "down", device="box", reason="device exited 124: timed out", **stale),
+        _row("relay", "up", device="box", **stale),
+        _row("poller", "down", reason="no heartbeat for 10m", last_seen_age_seconds=600, **stale),
+        _row("dashboard", "up", bot=None, **stale),
+    ])
+    snapshot["health"]["code_version"] = "abc1234"
+    return snapshot
+
+
+def test_a_down_or_unreachable_component_is_not_on_old_code(base: dict) -> None:
+    inner = _page_fix(_old_code_out_of_service(base))
+    assert re.search(r'<span class="count bad">3</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
+    assert [fault[0] for fault in _faults(inner)] == [
+        "box cannot be reached", "1 component down", "1 component on old code"]
+    assert _faults(inner)[2] == ["1 component on old code", "Checkout", "abc1234",
+                                 "dashboard on mac runs old1111", "unknown"]
+
+
+def _ci_pool(base: dict, queued: int, error: str | None) -> dict:
+    snapshot = _with_health(base, CASES["healthy"])
+    now = snapshot["generated_at_epoch"]
+    snapshot["ci_pool"] = {**snapshot["ci_pool"], "reads": [
+        {"repo": "acme/ok", "read_at": now - 10, "age_seconds": 10, "ok": True, "error": None},
+        {"repo": "acme/web", "read_at": now - 90, "age_seconds": 90, "ok": False, "error": error},
+    ]}
+    snapshot["ci_lane"]["queued"] = queued
+    return snapshot
+
+
+@pytest.mark.parametrize(("queued", "error", "fault"), [
+    (2, "HTTP 502",
+     ["CI runner pool: 1 read failing", "2 PRs waiting on a runner", "acme/web", "HTTP 502, 1m 30s ago"]),
+    (0, None, ["CI runner pool: 1 read failing", "acme/web", "no error recorded, 1m 30s ago"]),
+])
+def test_ci_pool_fault_shows_the_error_and_age(base: dict, queued: int, error: str | None, fault: list) -> None:
+    inner = _page_fix(_ci_pool(base, queued, error))
+    assert _faults(inner) == [fault]
+    assert re.search(r'<span class="count bad">1</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
+
+
+def _every_fault(base: dict) -> dict:
+    snapshot = _ci_pool(base, 1, "HTTP 502")
+    snapshot["health"] = _old_code(base)["health"]
+    snapshot["health"]["components"] = [*DOWN[:1], *snapshot["health"]["components"][:1]]
+    return snapshot
+
+
+def test_faults_run_down_then_old_code_then_ci_pool(base: dict) -> None:
+    assert [fault[0] for fault in _faults(_page_fix(_every_fault(base)))] == [
+        "1 component down", "1 component on old code", "CI runner pool: 1 read failing"]
+
+
 def test_machine_frame_has_its_heading_and_sub_nav(base: dict) -> None:
     html = render_pages(base)["machine.html"]
     assert '<h1 class="mc-m-title">Machine</h1>' in html
@@ -255,6 +345,15 @@ def test_the_script_needs_fixing_is_the_server_needs_fixing(tmp_path: Path, base
     poll = copy.deepcopy(snapshot)
     poll["generated_at_epoch"] += 2
     assert _script_fix(tmp_path, snapshot, [["poll", poll]]) == server
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["old-code", "out-of-service", "ci-pool", "every"])
+def test_the_script_draws_old_code_and_ci_pool_as_the_server_does(tmp_path: Path, base: dict, case: str) -> None:
+    build = {"old-code": _old_code, "out-of-service": _old_code_out_of_service,
+             "ci-pool": lambda b: _ci_pool(b, 2, "HTTP 502"), "every": _every_fault}[case]
+    snapshot = build(base)
+    assert _script_fix(tmp_path, snapshot) == _page_fix(snapshot)
 
 
 @needs_node
