@@ -62,7 +62,8 @@ MC_TABS = tuple(entry for entry in MC_NAV if entry[0] != "report")
 MC_PAGES = (
     McPage("floor.html", "floor", "Floor", "floor", pulse=False),
     McPage("inbox.html", "inbox", "Inbox", "inbox"),
-    McPage("backlog.html", "backlog", "Backlog", "tickets", main=backlog.backlog_main, css=backlog.CSS),
+    McPage("backlog.html", "backlog", "Backlog", "tickets", main=backlog.backlog_main, css=backlog.CSS,
+           script=backlog.SCRIPT),
     McPage("tickets.html", "tickets", "Tickets", "tickets",
            main=tickets2.render_main, css=tickets2.CSS, script=tickets2.SCRIPT),
     McPage("story.html", "story", "Story", "tickets"),
