@@ -1992,7 +1992,8 @@ STOP_OPENING = re.compile(
 )
 SPEAKER_LINE = re.compile(r"(.+) \((\S+)\):")
 OPTION_LINE = re.compile(r"- (.+?): (.*)")
-SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
+STRUCTURAL_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?")
+LABEL_HEADING = re.compile(r"[^\W\d_][^:?]*:")
 SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
@@ -2065,13 +2066,14 @@ def is_none_marker(text: str) -> bool:
     return text.strip("*: \t").rstrip(".").lower() in NO_QUESTIONS
 
 
-def is_section_title(lines: list[str | None], index: int) -> bool:
+def title_rank(lines: list[str | None], index: int) -> int:
     line = lines[index]
     if not line or not line.strip():
-        return False
+        return 0
     underline = lines[index + 1] if index + 1 < len(lines) else None
-    return bool(SECTION_HEADING.fullmatch(line.strip())
-                or (underline is not None and SETEXT_UNDERLINE.fullmatch(underline)))
+    if STRUCTURAL_HEADING.fullmatch(line.strip()) or (underline is not None and SETEXT_UNDERLINE.fullmatch(underline)):
+        return 2
+    return 1 if LABEL_HEADING.fullmatch(line.strip()) else 0
 
 
 def is_restatement_title(line: str) -> bool:
@@ -2092,14 +2094,15 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     lines = collapse_fences(rest)
     headings: list[tuple[int, re.Match]] = []
     cut = None
-    in_restatement = False
+    restatement = 0
     for i, line in enumerate(lines):
         heading = None if line is None else QUESTIONS_HEADING.fullmatch(line.strip())
-        if heading and is_questions_heading(heading, in_restatement):
+        rank = title_rank(lines, i)
+        if heading and (rank == 2 or is_questions_heading(heading, restatement > 0)):
             headings.append((i, heading))
-            in_restatement = False
-        elif is_section_title(lines, i):
-            in_restatement = is_restatement_title(line)
+            restatement = 0
+        elif rank >= max(restatement, 1):
+            restatement = rank if is_restatement_title(line) else 0
             if not headings and cut is None:
                 cut = i
     if not headings:
