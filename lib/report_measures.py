@@ -8,23 +8,32 @@ WINDOWS = (("last_7_days", 7 * 86400), ("last_28_days", 28 * 86400))
 UNKNOWN = "unknown"
 
 Key = tuple[str, str]
+Schema = dict[str, set[str]]
 _APPROVER_SQL = ", ".join(f"'{state}'" for state in sorted(APPROVER_STATES))
+_TABLES = (
+    "ticket_transitions",
+    "handled_times",
+    "tracked_tickets",
+    "ticket_state",
+    "jobs",
+    "job_telemetry",
+)
 
 
 def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
     epoch.register(connection)
-    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    moves = _moves(connection, tables)
+    schema = _schema(connection)
+    moves = _moves(connection, schema)
     ended = {key: _ended(rows) for key, rows in moves.items()}
     open_since = {key: rows[-1][1] for key, rows in moves.items() if rows[-1][0] in APPROVER_STATES}
-    handled = _handled(connection, tables)
+    handled = _handled(connection, schema)
     wait: dict[str, object] = {
         name: _window(ended, handled, now - span, now) for name, span in WINDOWS
     }
-    wait["waiting_now"] = _waiting_now(_waiting(connection, tables), moves, open_since, now)
+    wait["waiting_now"] = _waiting_now(_waiting(connection, schema), moves, open_since, now)
     shipped_spans = _shipped_spans(moves)
-    working = _working(connection, tables)
-    shipped_states = _shipped_states(connection, tables)
+    working = _working(connection, schema)
+    shipped_states = _shipped_states(connection, schema)
     flow: dict[str, object] = {
         name: _flow_window(shipped_spans, working, moves, shipped_states, handled, now - span, now)
         for name, span in WINDOWS
@@ -32,9 +41,25 @@ def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
     return {"wait_on_approver": wait, "flow": flow}
 
 
-def _moves(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, list[tuple[str, float]]]:
+def _schema(connection: sqlite3.Connection) -> Schema:
+    present = {
+        str(row[0]).lower()
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    return {
+        table: {str(row[1]).lower() for row in connection.execute(f"PRAGMA table_info({table})")}
+        for table in _TABLES
+        if table in present
+    }
+
+
+def _has(schema: Schema, **required: set[str]) -> bool:
+    return all(columns <= schema.get(table, set()) for table, columns in required.items())
+
+
+def _moves(connection: sqlite3.Connection, schema: Schema) -> dict[Key, list[tuple[str, float]]]:
     moves: dict[Key, list[tuple[str, float]]] = {}
-    if "ticket_transitions" not in tables:
+    if not _has(schema, ticket_transitions={"repo", "ticket_id", "to_state", "at", "id"}):
         return moves
     for repo, ticket_id, to_state, at in connection.execute(
         "SELECT lower(repo), ticket_id, to_state, epoch(at) AS instant FROM ticket_transitions "
@@ -52,8 +77,8 @@ def _ended(rows: list[tuple[str, float]]) -> list[tuple[float, float]]:
     ]
 
 
-def _handled(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[Key, float]]:
-    if "handled_times" not in tables:
+def _handled(connection: sqlite3.Connection, schema: Schema) -> list[tuple[Key, float]]:
+    if not _has(schema, handled_times={"repo", "ticket_id", "handled_at"}):
         return []
     return [
         ((repo, str(ticket_id)), at)
@@ -64,8 +89,12 @@ def _handled(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[Key
     ]
 
 
-def _waiting(connection: sqlite3.Connection, tables: set[str]) -> list[Key]:
-    if not {"tracked_tickets", "ticket_state"} <= tables:
+def _waiting(connection: sqlite3.Connection, schema: Schema) -> list[Key]:
+    if not _has(
+        schema,
+        tracked_tickets={"repo", "ticket_id"},
+        ticket_state={"repo", "ticket_id", "workflow_state"},
+    ):
         return []
     return [
         (repo, str(ticket_id))
@@ -134,8 +163,12 @@ def _shipped_spans(moves: dict[Key, list[tuple[str, float]]]) -> dict[Key, tuple
     return spans
 
 
-def _working(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, float]:
-    if not {"jobs", "job_telemetry"} <= tables:
+def _working(connection: sqlite3.Connection, schema: Schema) -> dict[Key, float]:
+    if not _has(
+        schema,
+        jobs={"id", "repo", "ticket_id"},
+        job_telemetry={"job_id", "elapsed_seconds"},
+    ):
         return {}
     return {
         (repo, str(ticket_id)): float(seconds)
@@ -151,8 +184,8 @@ def _working(connection: sqlite3.Connection, tables: set[str]) -> dict[Key, floa
     }
 
 
-def _shipped_states(connection: sqlite3.Connection, tables: set[str]) -> set[Key]:
-    if "ticket_state" not in tables:
+def _shipped_states(connection: sqlite3.Connection, schema: Schema) -> set[Key]:
+    if not _has(schema, ticket_state={"repo", "ticket_id", "workflow_state"}):
         return set()
     return {
         (repo, str(ticket_id))

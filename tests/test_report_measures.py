@@ -387,3 +387,107 @@ def test_flow_zero_elapsed_telemetry_is_measured(db: sqlite3.Connection) -> None
         "excluded": 0,
         "unmeasured": 0,
     }
+
+
+def test_flow_tolerates_job_telemetry_missing_elapsed_seconds(db: sqlite3.Connection) -> None:
+    db.execute("DROP TABLE IF EXISTS job_telemetry")
+    db.execute("CREATE TABLE job_telemetry (job_id TEXT, updated_at REAL)")
+    _moves(db, "1", ("building", NOW - DAY), ("merged", NOW - DAY + 1000))
+    add_job(db, "j-1", repo=REPO, ticket_id="1", state="done")
+    db.execute("INSERT INTO job_telemetry VALUES ('j-1', ?)", (NOW,))
+    _ticket_state(db, "9", "merged")
+    _handled(db, "9", NOW - DAY)
+    flow = _flow(db)
+    for name, span in (("last_7_days", 7 * DAY), ("last_28_days", 28 * DAY)):
+        assert flow[name] == {
+            "since": NOW - span,
+            "tickets": 0,
+            "working_share_p50": "unknown",
+            "excluded": 1,
+            "unmeasured": 1,
+        }
+
+
+@pytest.mark.parametrize(
+    ("table", "ddl"),
+    [
+        ("job_telemetry", "CREATE TABLE job_telemetry (elapsed_seconds REAL)"),
+        ("jobs", "CREATE TABLE jobs (id TEXT, repo TEXT)"),
+    ],
+)
+def test_flow_tolerates_working_tables_missing_join_columns(
+    db: sqlite3.Connection, table: str, ddl: str
+) -> None:
+    telemetry.ensure_table(db)
+    db.execute(f"DROP TABLE IF EXISTS {table}")
+    db.execute(ddl)
+    _moves(db, "1", ("building", NOW - DAY), ("merged", NOW - DAY + 1000))
+    assert _flow(db)["last_7_days"] == {
+        "since": NOW - 7 * DAY,
+        "tickets": 0,
+        "working_share_p50": "unknown",
+        "excluded": 0,
+        "unmeasured": 1,
+    }
+
+
+def test_measures_tolerates_ticket_state_missing_workflow_state(db: sqlite3.Connection) -> None:
+    db.execute("DROP TABLE ticket_state")
+    db.execute("CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, stuck INTEGER)")
+    db.execute(
+        "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, '1', 'github', 0)",
+        (REPO,),
+    )
+    db.execute("INSERT INTO ticket_state VALUES (?, '1', 0)", (REPO,))
+    db.execute("INSERT INTO ticket_state VALUES (?, '9', 0)", (REPO,))
+    _handled(db, "9", NOW - DAY)
+    _moves(db, "1", ("building", NOW - DAY), ("merged", NOW - DAY + 1000))
+    _job_telemetry(db, "j-1", "1", 400.0)
+    result = report_measures.measures(db, NOW)
+    assert result["wait_on_approver"]["waiting_now"] == {
+        "count": 0,
+        "oldest_seconds": "unknown",
+        "excluded": 0,
+    }
+    assert result["flow"]["last_7_days"] == {
+        "since": NOW - 7 * DAY,
+        "tickets": 1,
+        "working_share_p50": 0.4,
+        "excluded": 0,
+        "unmeasured": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("table", "ddl"),
+    [
+        ("ticket_transitions", "CREATE TABLE ticket_transitions (id INTEGER, repo TEXT, ticket_id TEXT, at REAL)"),
+        ("ticket_transitions", "CREATE TABLE ticket_transitions (repo TEXT, ticket_id TEXT, to_state TEXT, at REAL)"),
+        ("handled_times", "CREATE TABLE handled_times (repo TEXT, ticket_id TEXT)"),
+        ("tracked_tickets", "CREATE TABLE tracked_tickets (repo TEXT, tracker TEXT)"),
+    ],
+)
+def test_measures_tolerates_missing_required_columns_on_each_table(
+    db: sqlite3.Connection, table: str, ddl: str
+) -> None:
+    db.execute(f"DROP TABLE IF EXISTS {table}")
+    db.execute(ddl)
+    result = report_measures.measures(db, NOW)
+    wait = result["wait_on_approver"]
+    flow = result["flow"]
+    assert wait["waiting_now"] == {"count": 0, "oldest_seconds": "unknown", "excluded": 0}
+    for name, span in (("last_7_days", 7 * DAY), ("last_28_days", 28 * DAY)):
+        assert wait[name] == {
+            "since": NOW - span,
+            "tickets": 0,
+            "p50_seconds": "unknown",
+            "p90_seconds": "unknown",
+            "excluded": 0,
+        }
+        assert flow[name] == {
+            "since": NOW - span,
+            "tickets": 0,
+            "working_share_p50": "unknown",
+            "excluded": 0,
+            "unmeasured": 0,
+        }

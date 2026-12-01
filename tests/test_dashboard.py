@@ -679,6 +679,20 @@ def test_snapshot_publishes_flow(tmp_path: Path) -> None:
         assert set(flow[name]) == {"since", "tickets", "working_share_p50", "excluded", "unmeasured"}
 
 
+def test_snapshot_tolerates_legacy_ticket_state_without_workflow_state(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, stuck INTEGER)")
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    flow = snapshot["measures"]["flow"]
+    for name in ("last_7_days", "last_28_days"):
+        assert flow[name]["tickets"] == 0
+        assert flow[name]["working_share_p50"] == "unknown"
+        assert flow[name]["excluded"] == 0
+        assert flow[name]["unmeasured"] == 0
+
+
 def test_queue_counts_by_recipient_and_action(tmp_path: Path) -> None:
     queue = snapshot_for(tmp_path)["queue"]
     assert queue["totals"] == {"queued": 2, "running": 2, "done": 3, "failed": 1, "cancelled": 0}
