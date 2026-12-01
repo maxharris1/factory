@@ -2496,11 +2496,15 @@ node's tailnet IPv4 address, never a wildcard address. Before starting
 empty, relative, missing, not a directory, `/`, `$HOME` or above `$HOME`
 (checked after resolving symlinks). If Tailscale is down the bind fails and
 systemd retries. It never falls back to another address. The unit is
-sandboxed: `ProtectSystem=strict`, `ProtectHome=tmpfs` with only the pushed
-directory bound back read-only (`BindReadOnlyPaths=`) and the spool, relay
-and audit directories bound read-write when set (`BindPaths=`, below),
-`PrivateUsers`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`,
-`RestrictNamespaces`, IPv4 and Unix sockets only, the `@system-service`
+sandboxed: `ProtectSystem=strict`, `ProtectHome=tmpfs` with only the paths
+the drop-in names (below) bound back. It binds read-only
+(`BindReadOnlyPaths=`) the pushed directory and, in direct mode, the
+directory of `DASHBOARD_DB_PATH`, `DASHBOARD_FACTORY_DIR`, and the
+directory of `ORCH_POLL_LOG` and `ORCH_STATE_DIR` when set. It binds
+read-write (`BindPaths=`) `DASHBOARD_SETTINGS_SPOOL`,
+`DASHBOARD_SIGNIN_RELAY`, the directory of `DASHBOARD_ACTIONS_AUDIT` and
+`DASHBOARD_SESSION_STORE` when each is set. It also sets `PrivateUsers`,
+`PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, `RestrictNamespaces`, IPv4 and Unix sockets only, the `@system-service`
 system call filter, and `UMask=0077`. Inside it the rest of `/home` and
 `/root` is empty, so no bot's `~/.ssh` is visible. WSL needs systemd enabled. Until Max runs
 `install` (below), `factory-dashboard.service` still serves 8090.
@@ -2514,7 +2518,11 @@ root on the PC: `deploy/dashboard-http-service.sh install|status|restart|rollbac
   `DASHBOARD_DIR` is not a directory, a path key is not an absolute path
   of only letters, digits and `. _ @ + -` with no `.` or `..` part, or
   `DASHBOARD_SESSION_STORE` is set but is not a directory (a symlink counts
-  as not one) of mode 0700 owned by `factory-dash`. It adds the system user
+  as not one) of mode 0700 owned by `factory-dash`. In direct mode it also
+  exits 78 if only one of `DASHBOARD_DB_PATH` and `DASHBOARD_FACTORY_DIR`
+  is set, `DASHBOARD_DB_PATH` is not a file, `DASHBOARD_FACTORY_DIR` has no
+  `lib/dashboard_direct.py`, or the directory of `ORCH_POLL_LOG` or
+  `ORCH_STATE_DIR` does not exist. It adds the system user
   `factory-dash` if it is missing and checks that owner again before any
   unit changes. It then gives the group
   read and search on `DASHBOARD_DIR`, copies the app to
@@ -2524,6 +2532,10 @@ root on the PC: `deploy/dashboard-http-service.sh install|status|restart|rollbac
   `BindReadOnlyPaths=` for `DASHBOARD_DIR`, and `BindPaths=` for
   `DASHBOARD_SETTINGS_SPOOL`, `DASHBOARD_SIGNIN_RELAY`, the directory of
   `DASHBOARD_ACTIONS_AUDIT` and `DASHBOARD_SESSION_STORE` when each is set.
+  With `DASHBOARD_DB_PATH` set it adds `BindReadOnlyPaths=` for the
+  directory of `DASHBOARD_DB_PATH`, `DASHBOARD_FACTORY_DIR`, the directory of
+  `ORCH_POLL_LOG` and `ORCH_STATE_DIR`, each once, so a poll log beside the
+  database adds no line. Without it the drop-in has no direct mode lines.
   Then it moves 8090 over. It
   disables `factory-dashboard.service`, enables and restarts the HTTP unit
   (whose `Conflicts=` stops the static server), and waits up to
@@ -2565,7 +2577,13 @@ Three keys are required: `TAILNET_IP` (the node's `tailscale ip -4`),
 `DASHBOARD_GITHUB_CLIENT_ID`, `DASHBOARD_APPROVER`,
 `DASHBOARD_ACTION_CLIENTS`, `DASHBOARD_SETTINGS_SPOOL`,
 `DASHBOARD_ACTIONS_AUDIT`, `DASHBOARD_SIGNIN_RELAY`,
-`DASHBOARD_SESSION_STORE` and `DASHBOARD_SESSION_DAYS`. The file holds no
+`DASHBOARD_SESSION_STORE` and `DASHBOARD_SESSION_DAYS`. Direct mode adds
+`DASHBOARD_DB_PATH` (the absolute path of `orch.db`) and
+`DASHBOARD_FACTORY_DIR` (the factory checkout), which go together, and the
+optional `DASHBOARD_DB_TTL_SECONDS` (1 to 60, default 3), `ORCH_POLL_LOG` and
+`ORCH_STATE_DIR`. The last two mean what they mean for `orch dashboard
+snapshot`. The unit sees the database's directory, the checkout and those
+paths read-only through the drop-in. The file holds no
 secret. The client id of an OAuth App with device flow on is public.
 Any secret or OAuth value is Max's to create and set himself.
 Nothing in this repository, the script or a factory job reads, creates or
