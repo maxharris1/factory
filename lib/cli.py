@@ -13,7 +13,6 @@ import secrets
 import shutil
 import signal
 import sqlite3
-import stat
 import sys
 import tempfile
 import threading
@@ -67,7 +66,6 @@ from lib.scratch import remove as remove_scratch
 from lib.device_monitor import DeviceMonitor, read_memory, retry_stranded
 from lib.feeder import Feeder
 from lib.intake_live import GitHubIntakeClient, LinearIntakeClient
-from lib.job_state import record_job_event
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.orch_yml import (
     OrchConfig,
@@ -120,7 +118,6 @@ from lib.queue import (
     SQLiteJobQueue,
     job_from_row,
     require_latest_claim,
-    require_proof,
 )
 from lib.remote import SshTransport
 from lib.role_router import RoutingError, load_routing_yml, routing_argv_for_detail
@@ -211,12 +208,22 @@ from lib.commands.ops import (
     _usage_migrate,
     _usage_refresh,
 )
-from lib.commands.job_run import _has_slots, _proof_refusal, _slot_value
+from lib.commands.job_run import (
+    MAX_BRIEF_BYTES,
+    _fail_unfinished,
+    _has_slots,
+    _job_row,
+    _proof_refusal,
+    _read_brief,
+    _record_wall_clock,
+    _settle_box,
+    _slot_value,
+    _stdin_brief,
+)
 
 # `orch job run` could not start a remote job (preflight or checkout failed,
 # #94) and requeued it: EX_TEMPFAIL, nothing ran, try again.
 REQUEUED_EXIT = 75
-MAX_BRIEF_BYTES = 1024 * 1024
 
 USAGE = """\
 usage: orch <command> [options]
@@ -1804,126 +1811,3 @@ def _job_run_command(argv: list[str]) -> int:
             log(f"could not release the device slot: {' '.join(str(exc).split())}")
             if settle is not None:
                 settle()  # a settled or requeued job is no longer running: left alone
-
-
-def _settle_box(
-    queue: SQLiteJobQueue,
-    job_id: str,
-    owner: str,
-    log: Callable[[str], None],
-    live: Callable[[], int | None],
-    proof: Proof,
-) -> None:
-    """Fail an ended box run's job for T6, unless `live` names a worker that still runs.
-
-    #199: then the poller's dead-job check fails it once the worker is gone,
-    so no retry starts beside it.
-    """
-    pid = live()
-    if pid is not None:
-        log(f"worker pid {pid} still runs; job {job_id} not failed while it runs")
-        return
-    _fail_unfinished(queue, job_id, owner, log, proof)
-
-
-def _fail_unfinished(
-    queue: SQLiteJobQueue,
-    job_id: str,
-    owner: str,
-    log: Callable[[str], None],
-    proof: Proof,
-) -> None:
-    """An autostart run whose command ended without `orch job done` goes to T6 now (#80)."""
-    try:
-        with queue.connect() as connection:
-            row = connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if row is None or row["state"] != "running":
-            return
-        retry_locked(
-            lambda: queue.finish(job_id, owner=owner, handoff_comment_id=None, proof=proof)
-        )
-    except QueueError:
-        return
-    except (sqlite3.Error, OSError) as exc:
-        log(f"could not fail job {job_id}: {' '.join(str(exc).split())}")
-        return
-    log(f"the command ended without orch job done; failed job {job_id} for T6")
-
-
-def _record_wall_clock(
-    queue: SQLiteJobQueue,
-    job_id: str,
-    budget: job_run.Budget,
-    device: str,
-    log: Callable[[str], None],
-    proof: Proof,
-) -> None:
-    """#199: the `wall-clock` job event, while the job still runs. Never raises."""
-    name = signal.Signals(budget.signum).name if budget.signum is not None else "a stop"
-    hours = budget.elapsed() / 3600
-    detail = (
-        f"its command on {device} ran past its {budget.describe()}; stopped with {name} "
-        f"after {budget.elapsed() / 60:.1f} minutes ({hours:.2f} slot-hours lost)"
-    )
-
-    def write() -> None:
-        with queue.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            require_proof(connection, job_id, proof)
-            row = connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is not None and row["state"] == "running":
-                record_job_event(connection, job_id, job_run.WALL_CLOCK, detail, queue.now())
-            connection.commit()
-
-    try:
-        retry_locked(write)
-    except (QueueError, sqlite3.Error, OSError) as exc:
-        log(f"could not record job {job_id}'s wall-clock stop: {' '.join(str(exc).split())}")
-        return
-    log(f"job {job_id}: {detail}")
-
-
-def _job_row(queue: SQLiteJobQueue, job_id: str) -> tuple[str, str | None, int, str | None]:
-    try:
-        with queue.connect() as connection:
-            row = connection.execute(
-                "SELECT repo, head, timeout_seconds, detail FROM jobs WHERE id = ?",
-                (job_id,),
-            ).fetchone()
-    except (QueueError, sqlite3.Error, OSError) as exc:
-        raise WaitError(f"cannot read job {job_id}: {' '.join(str(exc).split())}") from exc
-    if row is None:
-        raise WaitError(f"unknown job {job_id!r}")
-    return str(row["repo"]), row["head"], int(row["timeout_seconds"]), row["detail"]
-
-
-def _stdin_brief() -> bytes:
-    """This process's stdin as the remote brief, when it is a regular file (#128).
-
-    A pipe or terminal is never read: it may never end.
-    """
-    try:
-        if not stat.S_ISREG(os.fstat(0).st_mode):
-            return b""
-        data = sys.stdin.buffer.read(MAX_BRIEF_BYTES + 1)
-    except (OSError, ValueError, AttributeError):
-        return b""
-    if len(data) > MAX_BRIEF_BYTES:
-        raise placed_run.CheckoutError(f"the brief on stdin is over {MAX_BRIEF_BYTES} bytes")
-    return data
-
-
-def _read_brief(path: str | None) -> bytes | None:
-    """The box's brief (ORCH_JOB_BRIEF), to copy beside a remote checkout (#94)."""
-    if path is None:
-        return None
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read(MAX_BRIEF_BYTES + 1)
-    except OSError as exc:
-        raise placed_run.CheckoutError(
-            f"cannot read the brief {path}: {' '.join(str(exc).split()) or type(exc).__name__}"
-        ) from exc
-    if len(data) > MAX_BRIEF_BYTES:
-        raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
-    return data
