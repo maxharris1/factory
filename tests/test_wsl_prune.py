@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 
 from lib import job_cleanup, job_leftovers, scratch, state_backup, wsl_prune
 from lib.job_cleanup import Plan
+from lib.qa_runners import cursor_cloud
 from lib.remote import SSH_UNREACHABLE, Called
 from tests.test_job_cleanup import (
     HOUR,
@@ -275,9 +277,9 @@ def tree(tmp_path: Path) -> Path:
     return root
 
 
-def remove(root: Path, relative: str, *, dry_run: bool = False, held: set[str] | None = None):
+def remove(root: Path, relative: str, *, dry_run: bool = False):
     return wsl_prune._remove(root, relative, dry_run=dry_run,
-                             held=set() if held is None else held)
+                             holds=(lambda: wsl_prune._held_open(root / relative),))
 
 
 def test_remove_refuses_a_symlinked_root(tree: Path, tmp_path: Path) -> None:
@@ -315,17 +317,17 @@ def test_remove_refuses_a_tree_reaching_another_filesystem(tree: Path, monkeypat
     assert (tree / "entry" / "deep" / "blob").is_file()
 
 
-def test_remove_keeps_everything_when_the_hold_scan_failed(tree: Path) -> None:
-    assert wsl_prune._remove(tree, "entry", dry_run=False, held=None) == "held-scan-failed"
+def test_remove_keeps_everything_when_the_hold_scan_failed(tree: Path, monkeypatch) -> None:
+    monkeypatch.setattr(job_cleanup, "jobs_held_open", lambda _: None)
+    assert remove(tree, "entry") == "held-scan-failed"
     assert (tree / "entry" / "deep" / "blob").is_file()
 
 
 def test_remove_keeps_an_entry_a_process_works_in(tree: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(job_cleanup, "PROC",
                         fake_proc(tmp_path / "busy", {"1": ("0", tree / "entry" / "deep")}))
-    held = job_cleanup.jobs_held_open(tree)
-    assert held == {"entry"}
-    assert remove(tree, "entry", held=held) == "held-open"
+    assert job_cleanup.jobs_held_open(tree) == {"entry"}
+    assert remove(tree, "entry") == "held-open"
     assert (tree / "entry" / "deep" / "blob").is_file()
 
 
@@ -903,13 +905,14 @@ def runner_home(home: Path) -> Path:
 
 
 def runner_worker(proc: Path, pid: str, *, comm: str, argv: list[str],
-                  exe: Path | None = None) -> None:
+                  exe: Path | None = None, cwd: Path | None = None) -> None:
     process = proc / pid
     process.mkdir()
     (process / "comm").write_text(f"{comm}\n")
     (process / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
-    if exe:
-        (process / "exe").symlink_to(exe)
+    for link, target in (("exe", exe), ("cwd", cwd)):
+        if target:
+            (process / link).symlink_to(target)
 
 
 def runners(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Path]:
@@ -1006,3 +1009,195 @@ def test_dry_run_deletes_nothing_in_the_host_classes(tmp_path: Path, capsys,
     assert code == 0, out
     assert snapshot(tmp_path) == before
     assert all(freed(out, name) > 0 for name in names)
+
+
+ROOT = os.getuid() == 0
+
+
+@pytest.mark.parametrize("name", ["qa-scratch", "playwright"])
+def test_an_entry_opened_while_its_sibling_is_removed_stays(tmp_path: Path, capsys, monkeypatch,
+                                                            name: str) -> None:
+    database(tmp_path, [])
+    if name == "qa-scratch":
+        parent = wsl_prune.TMP / "factory-qa-lane"
+        first, second = entry(parent / "a", 80), entry(parent / "b", 80)
+    else:
+        parent = tmp_path / "home" / ".cache" / "ms-playwright"
+        first = entry(parent / "chromium-1000", 30 * 24)
+        second = entry(parent / "chromium-1050", 30 * 24)
+        entry(parent / "chromium-1100", 30 * 24)
+    process = add_process(job_cleanup.PROC, "2", "1", tmp_path)
+    real = shutil.rmtree
+
+    def rmtree(path, *args, **kwargs) -> None:
+        real(path, *args, **kwargs)
+        if not (process / "fd" / "3").is_symlink():
+            (process / "fd" / "3").symlink_to(second / "blob")
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    code, out = prune(tmp_path, capsys, "--only", name, "-v")
+
+    assert code == 0, out
+    assert not first.exists() and second.is_dir()
+    assert kept_lines(out, name)[str(second)] == "held-open"
+
+
+def test_a_qa_marker_rewritten_before_its_lock_is_taken_stays(tmp_path: Path, capsys,
+                                                              monkeypatch) -> None:
+    database(tmp_path, [])
+    lanes = wsl_prune.TMP / "factory-qa-cursor" / "lanes"
+    marker = entry(lanes / "c1.json", 80, file=True)
+    real = wsl_prune._settle
+
+    def settle(ctx, candidates):
+        with cursor_cloud._lock(lanes / "c1.lock"):
+            cursor_cloud._write_json_atomic(marker, {"agent_id": "bc-new"})
+            os.utime(marker, (NOW, NOW))
+        return real(ctx, candidates)
+
+    monkeypatch.setattr(wsl_prune, "_settle", settle)
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert json.loads(marker.read_text()) == {"agent_id": "bc-new"}
+    assert kept_lines(out, "qa-scratch") == {str(marker): "young"}
+
+
+def test_a_qa_producer_cannot_take_its_lock_while_prune_deletes_its_entry(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    sessions = wsl_prune.TMP / "factory-qa-claude" / "sessions"
+    marker = entry(sessions / "s1.json", 80, file=True)
+    producer = []
+    real = job_cleanup.jobs_held_open
+
+    def held_open(parent: Path):
+        with open(sessions / "s1.lock", "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                producer.append("blocked")
+            else:
+                producer.append("acquired")
+        return real(parent)
+
+    monkeypatch.setattr(job_cleanup, "jobs_held_open", held_open)
+    code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
+
+    assert code == 0, out
+    assert producer == ["blocked"]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("placed_by", ["dll", "cwd"])
+def test_a_dotnet_worker_keeps_the_home_its_dll_or_cwd_is_in(tmp_path: Path, capsys, monkeypatch,
+                                                             placed_by: str) -> None:
+    database(tmp_path, [])
+    busy, idle, listed = runners(tmp_path, monkeypatch)
+    dll = busy / "bin" / "Runner.Worker.dll" if placed_by == "dll" else Path("bin/Runner.Worker.dll")
+    runner_worker(job_cleanup.PROC, "7", comm="dotnet",
+                  argv=["/usr/bin/dotnet", str(dll), "spawnclient"], exe=Path("/usr/bin/dotnet"),
+                  cwd=busy if placed_by == "cwd" else tmp_path / "elsewhere")
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert (busy / "_work" / "repo").is_dir()
+    assert not (idle / "_work" / "repo").exists() and not (listed / "_work" / "repo").exists()
+    assert kept_lines(out, "runner-work")[str(busy / "_work")] == "worker-running"
+
+
+def test_a_worker_placed_outside_every_runner_keeps_them_all(tmp_path: Path, capsys,
+                                                             monkeypatch) -> None:
+    database(tmp_path, [])
+    homes = runners(tmp_path, monkeypatch)
+    runner_worker(job_cleanup.PROC, "7", comm="dotnet",
+                  argv=["/usr/bin/dotnet", "/opt/runner/bin/Runner.Worker.dll", "spawnclient"],
+                  exe=Path("/usr/bin/dotnet"), cwd=tmp_path / "elsewhere")
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert all((home / "_work" / "repo").is_dir() for home in homes)
+
+
+def test_a_worker_that_starts_while_runner_work_is_aged_keeps_its_home(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    busy, idle, listed = runners(tmp_path, monkeypatch)
+    real = os.walk
+
+    def walk(top, *args, **kwargs):
+        if (str(top).startswith(str(busy / "_work") + os.sep)
+                and not (job_cleanup.PROC / "7").exists()):
+            runner_worker(job_cleanup.PROC, "7", comm="Runner.Worker",
+                          argv=[str(busy / "bin" / "Runner.Worker")])
+        return real(top, *args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", walk)
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert (job_cleanup.PROC / "7").exists()
+    assert (busy / "_work" / "repo").is_dir()
+    assert not (idle / "_work" / "repo").exists() and not (listed / "_work" / "repo").exists()
+    assert kept_lines(out, "runner-work")[str(busy / "_work" / "repo")] == "worker-running"
+
+
+def test_runner_work_reports_a_sibling_gha_runner_home_not_owner(tmp_path: Path, capsys,
+                                                                 monkeypatch) -> None:
+    database(tmp_path, [])
+    homes = runners(tmp_path, monkeypatch)
+    sibling = runner_home(tmp_path / "gha-runner-1" / "actions-runner")
+    uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+
+    code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+
+    assert code == 0, out
+    assert (sibling / "_work" / "repo").is_dir()
+    assert kept_lines(out, "runner-work") == {str(home): "not-owner"
+                                              for home in (*homes, sibling)}
+
+
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
+def test_a_private_runner_home_keeps_only_itself(tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    busy, idle, listed = runners(tmp_path, monkeypatch)
+    busy.chmod(0)
+    try:
+        code, out = prune(tmp_path, capsys, "--only", "runner-work", "-v")
+    finally:
+        busy.chmod(0o755)
+
+    assert code == 0, out
+    assert (busy / "_work" / "repo").is_dir()
+    assert not (idle / "_work" / "repo").exists() and not (listed / "_work" / "repo").exists()
+    assert kept_lines(out, "runner-work")[str(busy)] == "unreadable"
+
+
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
+@pytest.mark.parametrize("name", ["qa-scratch", "runner-work"])
+def test_an_entry_whose_tree_cannot_be_read_is_not_proven_old(tmp_path: Path, capsys,
+                                                              monkeypatch, name: str) -> None:
+    database(tmp_path, [])
+    if name == "qa-scratch":
+        old = entry(wsl_prune.TMP / "factory-qa-lane" / "x", 80)
+    else:
+        old = runners(tmp_path, monkeypatch)[1] / "_work" / "repo"
+    hidden = old / "hidden"
+    hidden.mkdir()
+    (hidden / "new").write_bytes(b"x")
+    os.utime(hidden / "new", (NOW, NOW))
+    for path in (hidden, old):
+        os.utime(path, (NOW - 80 * HOUR, NOW - 80 * HOUR))
+    hidden.chmod(0)
+    try:
+        code, out = prune(tmp_path, capsys, "--only", name, "-v")
+    finally:
+        if hidden.exists():
+            hidden.chmod(0o700)
+
+    assert code == 0, out
+    assert (hidden / "new").is_file()
+    assert kept_lines(out, name)[str(old)] == "unreadable"
