@@ -194,6 +194,41 @@ def test_reads_past_the_ttl_serve_the_last_build_while_one_refresh_runs(
     assert calls == [1]
 
 
+def test_reads_of_a_built_snapshot_never_render_on_the_reader_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where = state(tmp_path)
+    clock = Clock()
+    source = direct(where, clock=clock)
+    source.read("index.html")
+    clock.now += TTL_SECONDS
+    source.read("index.html")
+    source._refresher.join(10)
+    renders: list[str] = []
+    gate = threading.Event()
+    real = dashboard_direct.snapshot_text
+
+    def held(*args, **kwargs):
+        renders.append(threading.current_thread().name)
+        assert gate.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_direct, "snapshot_text", held)
+    try:
+        for name in SNAPSHOT_FILES:
+            bodies: list[bytes] = []
+            threads = [threading.Thread(target=lambda: bodies.append(source.read(name)))
+                       for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+            assert renders == [], name
+            assert len(bodies) == 8 and len({id(body) for body in bodies}) == 1, name
+    finally:
+        gate.set()
+
+
 def test_concurrent_first_reads_build_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     where = state(tmp_path)
     calls: list[int] = []
