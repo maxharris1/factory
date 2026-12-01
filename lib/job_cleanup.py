@@ -17,7 +17,11 @@ since the first read is moved back. For each confirmed folder the device
 renames `<job-id>.cleanup` to `<job-id>.gone`, the commit point, then moves
 its logs, results and worker records with the `.run/`, `.brief.md` and
 `.launched` beside it to `jobs-kept/<job-id>/` (lib/job_leftovers.py),
-deletes `.claimed` and the folder, and writes `kept.json` last. A folder
+deletes `.claimed`, the `.tmp` temp dir and the folder, and writes
+`kept.json` last. Each HOLD and FINISH then prunes `jobs-kept/` to the
+KEPT_KEEP newest archives of each bot the plan names, none older than
+KEPT_MAX_AGE_SECONDS. A HOLD also deletes the `.tmp` temp dir of a finished
+job whose folder is gone. A folder
 that is a dead owner's worktree has its uncommitted work saved as
 `jobs-kept/<job-id>/worktree.patch` and its unpushed commits pinned as
 `refs/orch-kept/<job-id>` just before that rename, and its `<job-id>.json`
@@ -87,7 +91,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TextIO
 
-from lib import health, job_leftovers, remote, worktrees
+from lib import health, job_leftovers, remote, scratch, worktrees
 from lib.device_deploy import PICK_PYTHON, PROBE_JOB, Target, targets
 from lib.job_leftovers import GONE, WORKER_RECORD
 from lib.remote import (
@@ -216,6 +220,7 @@ class Plan:
     finished_at: Mapping[str, float] = field(default_factory=dict)
     unlink_lock: bool = False
     owned: frozenset[str] | None = None
+    bots: tuple[frozenset[str], ...] = ()
 
     def own_finish(self, job_id: str) -> float:
         return self.finished_at.get(job_id, self.cutoff)
@@ -230,6 +235,8 @@ class Plan:
                 "unlink_lock": self.unlink_lock}
         if self.owned is not None:
             data["owned"] = sorted(self.owned)
+        if self.bots:
+            data["bots"] = [sorted(ids) for ids in self.bots]
         return json.dumps(data)
 
     @classmethod
@@ -240,6 +247,9 @@ class Plan:
         step = data.get("step", HOLD)
         if step not in (HOLD, FINISH):
             raise ValueError(f"unknown step {step!r}")
+        bots = data.get("bots", [])
+        if not isinstance(bots, list):
+            raise ValueError("bots must be a list of job id lists")
         finished_at = data.get("finished_at", {})
         if not isinstance(finished_at, dict) or not all(
             isinstance(key, str) and _JOB_ID.fullmatch(key) for key in finished_at
@@ -248,7 +258,8 @@ class Plan:
         return cls(finished, float(data["cutoff"]), bool(data["dry_run"]), step,
                    {key: float(value) for key, value in finished_at.items()},
                    bool(data.get("unlink_lock", False)),
-                   None if owned is None else _job_ids(owned, "owned"))
+                   None if owned is None else _job_ids(owned, "owned"),
+                   tuple(_job_ids(ids, "bots") for ids in bots))
 
 
 @dataclass(frozen=True)
@@ -627,14 +638,36 @@ def _unlink_stranded_locks(jobs: Path, plan: Plan) -> dict[str, str]:
     return kept
 
 
-def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None],
-          prune: bool) -> Report:
+def _orphan_temps(jobs: Path, plan: Plan) -> dict[str, str]:
+    kept: dict[str, str] = {}
+    for job_id, temp in _job_folders(jobs, remote.JOB_TMP).items():
+        if (plan.dry_run or job_id not in plan.finished or not plan.owns(job_id)
+                or any(os.path.lexists(jobs / f"{job_id}{mark}")
+                       for mark in ("", SET_ASIDE, GONE))):
+            continue
+        try:
+            with _claim_lock(jobs, job_id, wait=False) as locked:
+                if (locked and not _claimed_since(jobs, job_id, plan.own_finish(job_id))
+                        and not os.path.lexists(jobs / job_id)):
+                    failed = scratch.remove(temp)
+                    if failed is not None:
+                        kept[job_id] = f"error: {failed}".splitlines()[0]
+                        continue
+                    _unlink_held_lock(jobs, job_id, plan, locked)
+        except OSError as exc:
+            kept[job_id] = f"error: {exc}".splitlines()[0]
+    return kept
+
+
+def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> Report:
     jobs = root / "jobs"
     locks = runner_locks()
     removed, kept = _finish_crashed(root, plan, locks)
     orphans_removed, orphans_kept = _orphan_records(root, plan, locks)
     removed = {**orphans_removed, **removed}
     kept = {**_unlink_stranded_locks(jobs, plan), **orphans_kept, **kept}
+    if locks:
+        kept = {**_orphan_temps(jobs, plan), **kept}
     held = list(filter(plan.owns, _job_folders(jobs, SET_ASIDE)))
     folders = {job_id: folder for job_id, folder in _job_folders(jobs).items()
                if plan.owns(job_id)}
@@ -664,8 +697,6 @@ def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None],
                     held.append(job_id)
         except OSError as exc:
             kept[job_id] = f"error: could not set aside {folder}: {exc}".splitlines()[0]
-    if prune and not plan.dry_run:
-        job_leftovers.prune_kept(root, now=time.time())
     return Report(removed, kept, plan.dry_run, tuple(sorted(held)))
 
 
@@ -750,11 +781,12 @@ def _may_prune(root: Path) -> bool:
 def device_step(root: Path, plan: Plan, *, scan: Callable[[Path], set[str] | None] = jobs_held_open,
                 owner_guard: bool = False) -> Report:
     foreign: dict[str, str] = {}
-    prune = True
+    owned = plan.owned
     if owner_guard:
         plan, foreign = _guarded(root, plan)
-        prune = _may_prune(root)
-    report = _finish(root, plan, scan) if plan.step == FINISH else _hold(root, plan, scan, prune)
+    report = _finish(root, plan, scan) if plan.step == FINISH else _hold(root, plan, scan)
+    if not plan.dry_run and (not owner_guard or _may_prune(root)):
+        job_leftovers.prune_kept(root, now=time.time(), owned=owned, bots=plan.bots)
     return replace(report, kept={**report.kept, **foreign})
 
 
@@ -840,10 +872,9 @@ def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Pl
         return held
     reread = keep_reasons(read_jobs(db), plan.cutoff)
     confirmed = frozenset(i for i in hold.held if i in reread and reread[i] is None)
-    finish = _device_call(transport, target, Plan(
-        confirmed, plan.cutoff, False, FINISH,
-        {i: at for i, at in plan.finished_at.items() if i in confirmed}, plan.unlink_lock,
-        plan.owned), owner_guard)
+    finish = _device_call(transport, target, replace(
+        plan, finished=confirmed, step=FINISH,
+        finished_at={i: at for i, at in plan.finished_at.items() if i in confirmed}), owner_guard)
     if isinstance(finish, str):
         return f"set aside {len(hold.held)} checkouts, then {finish}"
     taken_back = {i: reread.get(i) or RECENT for i in hold.held if i not in finish.removed}
@@ -908,8 +939,11 @@ def run(db: Path, machines, transport: CaptureTransport, *, now: float, grace_ho
             print(f"orch cleanup run: kept {row.id} {BAD_FINISHED_AT}", flush=True)
     finished_at = {row.id: row.finished_at for row in mine
                    if reasons[row.id] is None and isinstance(row.finished_at, float)}
+    bots: dict[str, set[str]] = {}
+    for row in mine:
+        bots.setdefault(row.recipient, set()).add(row.id)
     plan = Plan(frozenset(finished_at), cutoff, dry_run, HOLD, finished_at, unlink_lock=True,
-                owned=owned)
+                owned=owned, bots=tuple(frozenset(ids) for _, ids in sorted(bots.items())))
     found = {(t.device, t.remote.workdir_root): t for t in targets(machines)
              if bot is None or t.bot == bot}
     work = list(found.values()) if sweep is None else sweep
