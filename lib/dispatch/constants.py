@@ -66,8 +66,6 @@ SETTLE_CLEARS = {
 WATCHED_STATES = ("merge-queue", "updating")
 UPDATE_FAILURES_TO_STOP = 2
 UPDATE_READY_GRACE_SECONDS = 600.0
-# #2400: how long a finished update's ready may wait on CI before the ticket
-# needs attention and Grok Bot is woken.
 UPDATE_CI_WAIT_SECONDS = 1800.0
 UPDATE_CI_WAIT_REASON = "update-ci-wait"
 # #255: how long a ready on a conflicting PR waits for any check run on its

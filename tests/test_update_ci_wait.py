@@ -1,6 +1,3 @@
-"""#2400: a finished update's ready that waits on CI past
-UPDATE_CI_WAIT_SECONDS raises one needs-attention row and one Grok wake."""
-
 from __future__ import annotations
 
 import json
