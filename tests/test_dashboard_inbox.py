@@ -232,7 +232,21 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "    } else if (kind === 'press') {",
     "    } else if (kind === 'settle') {\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'answer') {\n"
+    "      Object.assign(evalsAnswer, arg);\n"
+    "    } else if (kind === 'button') {\n"
+    "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+    "      if (!node) throw new Error('no button: ' + arg);\n"
+    "      fire(node, 'click');\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'timers') {\n"
+    "      timers.splice(0).forEach(fn => fn());\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'press') {",
+).replace(
+    "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
+    "const timers = [];\n"
+    "global.setTimeout = (fn, ms) => { (ms === 1500 ? polls : timers).push(fn); return 0; };",
 ).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, fetches,")
 SESSION = {"/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "c"}}}
 SIGNED_OUT = {"/api/session": {"status": 200, "body": {"signed_in": False}}}
@@ -392,7 +406,6 @@ def test_a_row_with_no_comment_reads_its_detail_and_links_the_ticket(tmp_path: P
     (404, {"error": "not-in-snapshot"}, "The snapshot no longer names this comment; the next poll will catch up."),
     (429, {"error": "rate-limited", "retry_after": 12}, "GitHub is rate-limiting reads; retry in 12 s."),
     (502, {"error": "github"}, "GitHub did not return the comment."),
-    (401, {"error": "no-session"}, "Your GitHub sign-in has ended. Sign in again to read the ask."),
     (None, None, "The dashboard did not answer."),
 ])
 def test_a_failed_read_falls_back_to_the_detail_in_words(tmp_path: Path, seeded: dict, status: int | None,
@@ -408,6 +421,59 @@ def test_a_failed_read_falls_back_to_the_detail_in_words(tmp_path: Path, seeded:
         assert code not in card, code
     assert not re.search(r"\bgithub\b", card)
     assert out["api"].count(ASK_URL) == 1
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "body"), [
+    (401, {"error": "no-session"}),
+    (403, {"error": "csrf"}),
+    (502, {"error": "github", "github_status": 401}),
+])
+def test_an_ended_sign_in_offers_the_sign_in_and_reads_the_ask_once_back(tmp_path: Path, seeded: dict,
+                                                                          status: int, body: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", detail="the detail", actions=("retry",)))
+    back = _ask(_stop(("Requeue", "Requeued as the comment says.")))
+    back["/api/signin"] = {"status": 200, "body": {"user_code": "AB-12", "verification_uri": "https://github.com/login/device",
+                                                   "interval": 5}}
+    back["/api/signin/poll"] = {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}
+    out = _card(tmp_path, snapshot, SESSION | {ASK_URL: {"status": status, "body": body}},
+                [["answer", back], ["button", "Sign in with GitHub"], ["timers", None],
+                 ["settle", None]])
+    card = out["text"]["in-card"]
+    assert OPENING in card and "the detail" not in card
+    assert ("Requeue", "Requeued as the comment says.") in out["tiles"]
+    assert out["api"].count(ASK_URL) == 2
+
+
+@needs_node
+def test_a_reader_who_is_not_the_approver_is_told_so_and_can_sign_out(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", detail="the detail", actions=("retry",)))
+    out = _card(tmp_path, snapshot, SESSION | {ASK_URL: {"status": 403, "body": {"error": "not-approver"}}})
+    card = out["text"]["in-card"]
+    assert "the detail" in card
+    assert "max is signed in, but only the factory's approver can read the ask here." in card
+    assert "sign-in has ended" not in card
+    assert '<button type="button">Sign out</button>' in out["html"]["in-card"]
+
+
+def test_every_inbox_container_spans_the_main_grid(every_why: dict) -> None:
+    from lib.dashboard_page import app_css
+    html = render_pages(every_why)["inbox.html"]
+    inner = html[html.index('<main id="hud" tabindex="-1">') + len('<main id="hud" tabindex="-1">'):html.index("</main>")]
+    depth, tops = 0, []
+    for closing, tag, attrs in re.findall(r"<(/?)([a-z0-9]+)([^>]*)>", inner):
+        if closing:
+            depth -= 1
+            continue
+        if depth == 0:
+            tops.append(re.search(r'class="([^"]*)"', attrs).group(1).split()[0])
+        depth += 1
+    rules = re.findall(r"([^{}]+)\{([^{}]*)\}", app_css())
+    def spans(cls: str) -> bool:
+        decls = [body for sel, body in rules if f".{cls}" in [s.strip() for s in sel.split(",")]]
+        return any("grid-column:1/-1" in d or "position:absolute" in d for d in decls)
+    assert tops == ["vh", "in-yours"]
+    assert [cls for cls in tops if not spans(cls)] == []
 
 
 @needs_node

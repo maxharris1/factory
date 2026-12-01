@@ -1,4 +1,4 @@
-.in-yours{display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px}
+.in-yours{grid-column:1/-1;min-width:0;display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px}
 .in-list{flex:1 1 380px;min-width:0;max-width:480px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
 .in-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:12px 14px 6px}
 .in-head .lab{margin:0;font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
