@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 
 from lib import report_measures
+from tests.test_ci_board import HEAD, Board, check, pr
+from tests.test_ci_board import REPO as BOARD_REPO
 from tests.test_dashboard import make_db
 
 NOW = 1_800_000_000.0
@@ -286,16 +288,71 @@ def test_ci_excludes_ticket_without_transitions(db: sqlite3.Connection) -> None:
     assert after["last_28_days"] == {**before["last_28_days"], "excluded": 2}
 
 
-def test_ci_window_with_only_an_excluded_ticket_reads_unknown(db: sqlite3.Connection) -> None:
-    _job(db, "9", "x", "r1", NOW - 3 * DAY - 60, NOW - 3 * DAY, NOW - 3 * DAY + 60, "failure")
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_ci_window_with_only_an_excluded_ticket_counts_no_wait_and_no_red_run(
+    db: sqlite3.Connection, conclusion: str
+) -> None:
+    _job(db, "9", "x", "r1", NOW - 3 * DAY - 60, NOW - 3 * DAY, NOW - 3 * DAY + 60, conclusion)
     assert _ci(db)["last_7_days"] == {
         "since": NOW - 7 * DAY,
-        "runner_waits": "unknown",
+        "runner_waits": 0,
         "runner_wait_p50_seconds": "unknown",
         "runner_wait_p90_seconds": "unknown",
-        "red_runs": "unknown",
+        "red_runs": 0,
         "excluded": 1,
     }
+
+
+def test_a_job_with_no_lifecycle_stamp_is_placed_by_when_it_was_seen(db: sqlite3.Connection) -> None:
+    _moves(db, "1", ("building", NOW - 20 * DAY))
+    _job(db, "1", "a", "r1", None, None, None, None)
+    _job(db, "2", "b", "r2", None, None, None, None)
+    db.execute("UPDATE ci_job_history SET seen_at = ? WHERE job_id = 'b'", (NOW - 10 * DAY,))
+    ci = _ci(db)
+    week = {key: ci["last_7_days"][key] for key in ("runner_waits", "red_runs", "excluded")}
+    month = {key: ci["last_28_days"][key] for key in ("runner_waits", "red_runs", "excluded")}
+    assert week == {"runner_waits": 0, "red_runs": 0, "excluded": 0}
+    assert month == {"runner_waits": 0, "red_runs": 0, "excluded": 1}
+
+
+def test_a_stamped_job_is_never_placed_by_when_it_was_seen(db: sqlite3.Connection) -> None:
+    _moves(db, "1", ("building", NOW - 20 * DAY))
+    old = NOW - 10 * DAY
+    _job(db, "1", "a", "r1", old, old + 60, old + 120, "failure")
+    assert _ci(db)["last_7_days"]["red_runs"] == "unknown"
+    assert _ci(db)["last_7_days"]["runner_waits"] == "unknown"
+
+
+def _board_ci(board: Board) -> list[tuple[object, object, object]]:
+    with board.queue.connect() as connection:
+        ci = report_measures.measures(connection, board.now[0])["ci"]
+    return [(ci[name]["runner_waits"], ci[name]["red_runs"], ci[name]["excluded"]) for name in ci]
+
+
+def test_the_writers_green_job_on_a_ticket_without_transitions_reads_zero_red_runs(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+    board.cycle(pr("1", HEAD, check("pytest", "completed", "success", started=930, completed=960)))
+    with board.queue.connect() as connection:
+        connection.execute("DELETE FROM ticket_transitions")
+    assert _board_ci(board) == [(0, 0, 1), (0, 0, 1)]
+
+
+def test_the_writers_queued_jobs_count_before_they_start(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1", "2")
+    board.cycle(
+        pr("1", HEAD, check("pytest", "queued", job="1")),
+        pr("2", HEAD, check("pytest", "queued", job="2")),
+    )
+    with board.queue.connect() as connection:
+        connection.execute("DELETE FROM ticket_transitions")
+        _moves(connection, "1", ("building", board.now[0] - DAY), repo=BOARD_REPO)
+        stamps = connection.execute(
+            "SELECT queued_at, started_at, completed_at FROM ci_job_history"
+        ).fetchall()
+    assert [tuple(row) for row in stamps] == [(None, None, None), (None, None, None)]
+    assert _board_ci(board) == [(0, 0, 1), (0, 0, 1)]
 
 
 def test_ci_on_an_old_database_without_the_history_reads_unknown() -> None:

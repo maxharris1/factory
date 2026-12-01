@@ -19,6 +19,7 @@ class CiJob(NamedTuple):
     started: float | None
     completed: float | None
     failed: bool
+    placed: tuple[float | None, ...]
 
 
 _APPROVER_SQL = ", ".join(f"'{state}'" for state in sorted(APPROVER_STATES))
@@ -114,20 +115,22 @@ def _window(
 def _ci_jobs(connection: sqlite3.Connection, tables: set[str]) -> list[CiJob]:
     if "ci_job_history" not in tables:
         return []
-    return [
-        CiJob((repo, str(ticket_id)), run_id, queued, started, completed, conclusion in CHECK_FAILED)
-        for repo, ticket_id, run_id, queued, started, completed, conclusion in connection.execute(
-            "SELECT lower(repo), ticket_id, run_id, epoch(queued_at), epoch(started_at), "
-            "epoch(completed_at), conclusion FROM ci_job_history"
-        )
-    ]
+    jobs = []
+    for repo, ticket_id, run_id, queued, started, completed, conclusion, seen in connection.execute(
+        "SELECT lower(repo), ticket_id, run_id, epoch(queued_at), epoch(started_at), "
+        "epoch(completed_at), conclusion, epoch(seen_at) FROM ci_job_history"
+    ):
+        placed = tuple(at for at in (queued, started, completed) if at is not None) or (seen,)
+        failed = conclusion in CHECK_FAILED
+        jobs.append(CiJob((repo, str(ticket_id)), run_id, queued, started, completed, failed, placed))
+    return jobs
 
 
 def _ci_window(jobs: list[CiJob], timed: set[Key], since: float, now: float) -> dict[str, object]:
     def within(at: float | None) -> bool:
         return at is not None and since <= at <= now
 
-    seen = [job for job in jobs if within(job.queued) or within(job.started) or within(job.completed)]
+    seen = [job for job in jobs if any(within(at) for at in job.placed)]
     counted = [job for job in seen if job.key in timed]
     waits = [job.started - job.queued for job in counted if job.queued is not None and within(job.started)]
     red = {
@@ -137,10 +140,10 @@ def _ci_window(jobs: list[CiJob], timed: set[Key], since: float, now: float) -> 
     }
     return {
         "since": since,
-        "runner_waits": len(waits) if counted else UNKNOWN,
+        "runner_waits": len(waits) if seen else UNKNOWN,
         "runner_wait_p50_seconds": _seconds(percentile(waits, 0.5)),
         "runner_wait_p90_seconds": _seconds(percentile(waits, 0.9)),
-        "red_runs": len(red) if counted else UNKNOWN,
+        "red_runs": len(red) if seen else UNKNOWN,
         "excluded": len({job.key for job in seen if job.key not in timed}),
     }
 
