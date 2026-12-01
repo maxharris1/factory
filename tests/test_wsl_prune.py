@@ -331,6 +331,32 @@ def test_remove_keeps_an_entry_a_process_works_in(tree: Path, tmp_path: Path, mo
     assert (tree / "entry" / "deep" / "blob").is_file()
 
 
+def read_only(top: Path) -> None:
+    for here, directories, _ in os.walk(top, topdown=False):
+        for name in directories:
+            os.chmod(os.path.join(here, name), 0o555)
+    top.chmod(0o555)
+
+
+def test_remove_leaves_a_held_open_read_only_tree_unmodified(tree: Path, tmp_path: Path,
+                                                             monkeypatch) -> None:
+    read_only(tree / "entry")
+    before = snapshot(tree)
+    monkeypatch.setattr(job_cleanup, "PROC",
+                        fake_proc(tmp_path / "busy", {"1": ("0", tree / "entry" / "deep")}))
+    assert remove(tree, "entry") == "held-open"
+    assert snapshot(tree) == before
+
+
+def test_remove_restores_the_modes_of_a_tree_held_while_it_is_opened(tree: Path) -> None:
+    read_only(tree / "entry")
+    before = snapshot(tree)
+    checks = iter([None, "held-open"])
+    assert wsl_prune._remove(tree, "entry", dry_run=False,
+                             at_delete=(lambda: next(checks),)) == "held-open"
+    assert snapshot(tree) == before
+
+
 def test_remove_reports_a_missing_entry(tree: Path) -> None:
     assert remove(tree, "gone") == "missing"
 
@@ -776,6 +802,21 @@ def test_npm_drops_cacache_over_1_gib_and_npx_untouched_7_days(tmp_path: Path, c
     assert freed(out, "npm") == 2 * GIB
 
 
+def test_npm_leaves_a_held_open_read_only_npx_entry_unmodified(tmp_path: Path, capsys,
+                                                               monkeypatch) -> None:
+    database(tmp_path, [])
+    held = entry(tmp_path / "home" / ".npm" / "_npx" / "a", 8 * 24)
+    read_only(held)
+    before = snapshot(held.parent)
+    holding(tmp_path, monkeypatch, cwd=held)
+
+    code, out = prune(tmp_path, capsys, "--only", "npm", "-v")
+
+    assert code == 0, out
+    assert kept_lines(out, "npm")[str(held)] == "held-open"
+    assert snapshot(held.parent) == before
+
+
 def test_playwright_keeps_the_newest_build_per_browser_and_young_ones(tmp_path: Path,
                                                                      capsys) -> None:
     database(tmp_path, [])
@@ -1085,7 +1126,7 @@ def test_a_qa_producer_cannot_take_its_lock_while_prune_deletes_its_entry(
     code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "-v")
 
     assert code == 0, out
-    assert producer == ["blocked"]
+    assert producer and set(producer) == {"blocked"}
     assert not marker.exists()
 
 
@@ -1176,6 +1217,7 @@ def test_a_worker_that_starts_while_a_workspace_is_opened_for_deletion_keeps_its
     nested.mkdir()
     os.utime(nested, (NOW - 48 * HOUR,) * 2)
     os.utime(nested.parent, (NOW - 48 * HOUR,) * 2)
+    nested.chmod(0o555)
     real = os.chmod
 
     def chmod(path, *args, **kwargs):
@@ -1190,7 +1232,7 @@ def test_a_worker_that_starts_while_a_workspace_is_opened_for_deletion_keeps_its
 
     assert code == 0, out
     assert (job_cleanup.PROC / "7").exists()
-    assert nested.is_dir()
+    assert nested.is_dir() and nested.stat().st_mode & 0o777 == 0o555
     assert not (idle / "_work" / "repo").exists() and not (listed / "_work" / "repo").exists()
     assert kept_lines(out, "runner-work")[str(busy / "_work" / "repo")] == "worker-running"
 

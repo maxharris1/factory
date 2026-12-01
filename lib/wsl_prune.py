@@ -42,9 +42,10 @@ The host classes delete through `_remove`, which refuses a symlinked root, a
 root another user owns, an entry that escapes the root, is a symlink or
 reaches another filesystem, and an entry a process of this user holds open
 (`job_cleanup.jobs_held_open` on the entry's parent); a failed hold scan
-keeps everything. The open-file scan and then the runner-worker scan are
-redone for each entry after its tree is opened and immediately before rmtree,
-so a worker that starts while the tree is opened still keeps its runner.
+keeps everything. The open-file scan and then the runner-worker scan run for
+each entry before its tree is opened, and again after it is opened and
+immediately before rmtree. A held entry keeps its permissions: a tree held
+only once opened gets its directory modes back.
 
 The run holds `wsl-prune.lock` beside orch.db; when another prune holds it,
 the run ends at once with exit 75. It prints `/` used before and after and
@@ -450,17 +451,24 @@ def _reaches_another_filesystem(entry: Path, device: int) -> bool:
     return False
 
 
-def _open_up(directory: str) -> None:
-    os.chmod(directory, stat.S_IMODE(os.lstat(directory).st_mode) | 0o700)
+def _open_up(directory: str, opened: list[tuple[str, int]]) -> None:
+    mode = stat.S_IMODE(os.lstat(directory).st_mode)
+    if mode & 0o700 != 0o700:
+        os.chmod(directory, mode | 0o700)
+        opened.append((directory, mode))
     with os.scandir(directory) as entries:
         for child in entries:
             if child.is_dir(follow_symlinks=False):
-                _open_up(child.path)
+                _open_up(child.path, opened)
 
 
 def _held_open(entry: Path) -> str | None:
     held = job_cleanup.jobs_held_open(entry.parent)
     return "held-scan-failed" if held is None else "held-open" if entry.name in held else None
+
+
+def _hold(at_delete: tuple[Callable[[], str | None], ...]) -> str | None:
+    return next(filter(None, (hold() for hold in at_delete)), None)
 
 
 def _remove(root: Path, relative: str, *, dry_run: bool,
@@ -481,12 +489,17 @@ def _remove(root: Path, relative: str, *, dry_run: bool,
     if _reaches_another_filesystem(entry, info.st_dev):
         return "other-filesystem"
     size = job_cleanup.disk_bytes([entry])
-    if not dry_run and entry.is_dir():
-        _open_up(str(entry))
-    if reason := next(filter(None, (hold() for hold in at_delete)), None):
+    if reason := _hold(at_delete):
         return reason
     if dry_run:
         return size
+    opened: list[tuple[str, int]] = []
+    if entry.is_dir():
+        _open_up(str(entry), opened)
+    if reason := _hold(at_delete):
+        for directory, mode in reversed(opened):
+            os.chmod(directory, mode)
+        return reason
     if entry.is_dir():
         shutil.rmtree(entry)
     else:
