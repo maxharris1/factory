@@ -22,6 +22,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -236,6 +237,52 @@ def test_main_page_panels_are_five_full_width_rows() -> None:
     assert ".pair" not in lanes.CSS
     assert shell._PANELS["index.html"] == (_counts, cockpit._needs_max, lanes._intake, lanes._lanes,
                                            lanes._just_happened)
+
+
+class _HudChildren(HTMLParser):
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth, self.hud, self.children = 0, None, []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        attrs = dict(attrs)
+        if self.hud is not None and self.depth == self.hud + 1:
+            self.children.append((attrs.get("id"), (attrs.get("class") or "").split()))
+        if tag == "main" and attrs.get("id") == "hud":
+            self.hud = self.depth
+        if tag not in self.VOID:
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag not in self.VOID:
+            self.depth -= 1
+            if self.depth == self.hud:
+                self.hud = None
+
+
+def _full_width_selectors(css: str) -> set[str]:
+    css = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}", "", css)
+    return {selector.split()[-1] for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", css)
+            if "grid-column:1/-1" in body for selector in selectors.split(",")}
+
+
+def test_every_hud_child_spans_the_whole_grid(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    css = dashboard.render_static_assets(snapshot)["app.css"]
+    assert "grid-template-columns:repeat(12,minmax(0,1fr))" in css
+    full = _full_width_selectors(css)
+    narrow = []
+    for name, page in render_pages(snapshot).items():
+        parser = _HudChildren()
+        parser.feed(page)
+        for element_id, classes in parser.children:
+            if "vh" in classes:
+                continue
+            if f"#{element_id}" not in full and not {f".{cls}" for cls in classes} & full:
+                narrow.append((name, element_id, classes))
+    assert narrow == []
 
 
 def test_script_renderer_order_matches_the_server_page(tmp_path: Path) -> None:
