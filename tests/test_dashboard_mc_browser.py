@@ -18,6 +18,7 @@ import pytest
 
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
+from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _fourteen, _rooms
 from tests.test_dashboard_layout import _snapshot
@@ -27,7 +28,7 @@ pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed"
 
 PAGES = [page.name for page in mc_shell.MC_PAGES]
 LINE = {f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")}
-STRIPS = {"floor.html": {"caret", "band"} | LINE, "inbox.html": {"caret", "band"}}
+STRIPS = {"floor.html": {"caret", "band"} | LINE, "inbox.html": {"caret", "band"}, "machine.html": {"caret", "band"}}
 
 CLOCK = r"""
 window.__clock = 5000;
@@ -119,7 +120,7 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
-    panel = "#bl-gates-body canvas" if name == "backlog.html" else "#band canvas"
+    panel = {"backlog.html": "#bl-gates-body canvas", "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
     chrome.run(f"window.__band = document.querySelector('#band canvas');"
                f" window.__panel = document.querySelector('{panel}'); true")
     site.next_snapshot()
@@ -128,7 +129,7 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                     f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "machine.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
@@ -156,6 +157,105 @@ def _strips(site: _Site, name: str) -> set[str]:
         return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
     return keys
+
+
+MACHINE = r"""
+(() => {
+  const box = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const one = s => box(document.querySelector(s));
+  return {
+    head: [...document.querySelector('.mc-m-head').children].map(box),
+    rows: ['.mc-m-head', '#mc-fix', '.mc-m-how', '#mc-devices', '.mc-m-pair'].map(one),
+    cards: [...document.querySelectorAll('.mc-m-card')].map(box),
+    plumb: one('#mc-plumb'), log: one('#mc-log'),
+  };
+})()
+"""
+
+
+def test_machine_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _chrome(tmp_path, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "machine.html")
+        page = chrome.run(MACHINE)
+        scroll = chrome.run(SCROLL)
+    head, rows, cards, plumb, log = page["head"], page["rows"], page["cards"], page["plumb"], page["log"]
+    assert scroll == {"page": 0, "wider": []}
+    assert max(b[1] for b in head) < min(b[3] for b in head), head
+    assert all(left[2] < right[0] for left, right in zip(head, head[1:])), head
+    assert all(row[0] == 24 and row[2] == 1440 - 24 for row in rows), rows
+    assert all(above[3] < below[1] for above, below in zip(rows, rows[1:])), rows
+    assert len(cards) == 3 and len({card[1] for card in cards}) == 1, cards
+    assert plumb[1] == log[1] and plumb[2] + 16 == log[0], (plumb, log)
+    free = (1440 - 48 - 16) - (480 + 560)
+    assert abs((plumb[2] - plumb[0]) - (480 + free * 2 / 5)) <= 1, plumb
+    assert abs((log[2] - log[0]) - (560 + free * 3 / 5)) <= 1, log
+
+
+def test_machine_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
+        _open(chrome, site, "machine.html")
+        page = chrome.run(MACHINE)
+        scroll = chrome.run(SCROLL)
+    rows, cards, plumb, log = page["rows"], page["cards"], page["plumb"], page["log"]
+    assert scroll == {"page": 0, "wider": []}
+    assert all(above[3] < below[1] for above, below in zip(rows, rows[1:])), rows
+    assert all(above[3] <= below[1] and above[0] == below[0] for above, below in zip(cards, cards[1:])), cards
+    assert plumb[0] == log[0] and plumb[3] <= log[1], (plumb, log)
+
+
+TITLES = r"""
+(() => Object.fromEntries(['mc-fix', 'mc-devices', 'mc-plumb', 'mc-log'].map(id => {
+  const span = document.querySelector('#' + id + ' h2 > span:first-child');
+  const range = document.createRange();
+  range.selectNodeContents(span.firstChild);
+  const box = span.getBoundingClientRect();
+  const text = range.getBoundingClientRect();
+  return [id, Math.abs(box.top - text.top) <= 1 && Math.abs(box.bottom - text.bottom) <= 1];
+})))()
+"""
+
+
+def test_machine_panel_titles_sit_on_one_line_with_their_square_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
+        _open(chrome, site, "machine.html")
+        titles = chrome.run(TITLES)
+    assert titles == {"mc-fix": True, "mc-devices": True, "mc-plumb": True, "mc-log": True}
+
+
+def test_machine_unbroken_snapshot_text_does_not_scroll_at_390(tmp_path: Path) -> None:
+    snapshot = machine_test._unbroken_machine(_snapshot(tmp_path))
+    with _chrome(tmp_path, width=390, snapshot=snapshot) as (chrome, site):
+        _open(chrome, site, "machine.html")
+        chrome.run("document.querySelector('#mc-log summary').click(); true")
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+
+
+LOG = r"""
+(() => {
+  const all = document.querySelector('#mc-log details.mc-m-all');
+  return {open: all.open, flagged: document.querySelector('#mc-log > .mc-m-log').checkVisibility(),
+          lines: all.open ? all.querySelectorAll('.mc-m-log > div').length : 0};
+})()
+"""
+
+
+def test_show_all_opens_the_whole_log_and_stays_open_across_a_poll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
+        _open(chrome, site, "machine.html")
+        closed = chrome.run(LOG)
+        chrome.run("document.querySelector('#mc-log summary').click(); true")
+        opened = chrome.run(LOG)
+        chrome.run("window.__summary = document.querySelector('#mc-log summary'); true")
+        site.next_snapshot()
+        chrome.wait_for("document.querySelector('#mc-log summary') !== window.__summary", "the log re-rendered")
+        polled = chrome.run(LOG)
+    assert closed == {"open": False, "flagged": True, "lines": 0}
+    assert opened == polled == {"open": True, "flagged": False, "lines": 52}
 
 
 TABS = r"""

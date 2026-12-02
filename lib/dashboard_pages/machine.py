@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 from typing import Callable, NamedTuple
 
-from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
-from lib.dashboard_pages.system import _matrix_key, broken_items
+from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
+from lib.dashboard_pages.system import _log_kinds, _matrix_key, broken_items
+from lib.health import DASHBOARD, DASHBOARD_PUSH
 from lib.dashboard_static import read_asset
 
 QUEUED = "Queued. Applies within about 2 minutes."
@@ -59,6 +60,18 @@ class Card(NamedTuple):
     comps: tuple[tuple[str, str], ...]
     note: str
     levers: tuple[Lever, ...]
+
+
+class Pipe(NamedTuple):
+    key: str
+    chip: tuple[str, str] | None
+    parts: tuple[tuple[str, str | None], ...]
+
+
+class Log(NamedTuple):
+    present: bool
+    flagged: tuple[tuple[str, str], ...]
+    lines: tuple[tuple[str, str | None], ...]
 
 
 class Devices(NamedTuple):
@@ -348,12 +361,161 @@ def devices_panel(devices: Devices) -> str:
     return _panel("mc-devices", "Devices", inner, count=count)
 
 
+_POLL_TONE = {"ok": "ok", "late": "warn", "stale": "bad"}
+_BUDGET_TONE = {"ok": "ok", "deferring": "warn", "exhausted": "bad", "rate_limited": "bad"}
+_STATE_RANK = {"down": 0, "stale": 1, "unknown": 2, "up": 3}
+
+
+def _poll(snapshot: dict) -> Pipe:
+    health = snapshot["poller"].get("health") or {"state": "unknown"}
+    state = health["state"]
+    cycle = health.get("last_cycle_age_seconds")
+    text = "cycle time unknown (live push off)" if cycle is None else f"last cycle {duration(cycle)} ago"
+    return Pipe("poll", (state, _POLL_TONE.get(state, "muted")), ((text, None),))
+
+
+def _poll_errors(snapshot: dict) -> Pipe:
+    errors = snapshot["poller"]["errors"]
+    hour, day = errors["last_hour"], errors["last_day"]
+    parts = [(_num(hour), "bad" if hour else "ok"), (" in the last hour · ", None), (_num(day), "num"),
+             (" in 24 h", None)]
+    if errors["recent"]:
+        latest = errors["recent"][0]
+        parts.append((f" · latest: {latest['error']} {duration(latest['age_seconds'])} ago", None))
+    return Pipe("poll errors", None, tuple(parts))
+
+
+def _budget(snapshot: dict) -> Pipe:
+    budget = snapshot["poller"].get("linear_budget")
+    if not budget:
+        return Pipe("Linear budget", ("unknown", "muted"), (("no Linear budget read", None),))
+    state = budget["state"]
+    deferrals = budget.get("deferrals_last_hour") or 0
+    hits = (budget.get("exhausted_last_hour") or 0) + (budget.get("rate_limited_last_hour") or 0)
+    return Pipe("Linear budget", (state.replace("_", " "), _BUDGET_TONE.get(state, "muted")), (
+        (_num(deferrals), "warn" if deferrals else "ok"),
+        (f" deferrals in the last hour · {_num(hits)} limit hits · {_num(budget.get('requests_per_hour'))} req/h, "
+         f"{_num(budget.get('complexity_per_hour'))} complexity/h", None),
+    ))
+
+
+def _webhook(snapshot: dict) -> Pipe:
+    hook = snapshot["poller"].get("linear_webhook")
+    if not hook:
+        return Pipe("Linear webhook", ("off", "muted"), (("no listener has run here", None),))
+    age = hook.get("last_received_age_seconds")
+    received = "never received" if age is None else f"last received {duration(age)} ago"
+    if hook.get("last_event"):
+        received += f" ({hook['last_event']})"
+    if hook.get("warning"):
+        chip, tail = ("missed", "bad"), hook["warning"]
+    else:
+        chip = ("quiet", "muted") if hook.get("note") else ("ok", "ok")
+        tail = "nothing missed by the last reconcile"
+    return Pipe("Linear webhook", chip, ((f"{received} · {tail}", None),))
+
+
+def _feeder(snapshot: dict) -> Pipe:
+    feeder = snapshot.get("feeder")
+    if not feeder:
+        return Pipe("feeder", ("none", "muted"), (("no feeder has run here", None),))
+    failed = sum(item.get("state") == "error" for item in feeder.get("items") or [])
+    text = (f"{_num(feeder.get('fed'))} fed · {_num(feeder.get('eligible'))} labelled ready · "
+            f"{_num(feeder.get('waiting_capacity'))} waiting for a slot · "
+            f"{_num(feeder.get('waiting_blocked'))} blocked")
+    if failed:
+        text += f" · {_num(failed)} failed"
+    hook = snapshot["poller"].get("linear_webhook")
+    if hook:
+        text += f" · dirty queue {_num(hook.get('dirty'))}"
+    return Pipe("feeder", ("error", "bad") if failed else ("ok", "ok"), ((text, None),))
+
+
+def _dashboard(snapshot: dict) -> Pipe:
+    health = snapshot.get("health") or {}
+    rows = [row for row in health.get("components") or []
+            if row["component"] in (DASHBOARD, DASHBOARD_PUSH) and row.get("configured") is not False]
+    log = snapshot["poller"]["log"]
+    written = (f"the log was written {duration(log['age_seconds'])} before this snapshot" if log["present"]
+               else "poller.log is absent")
+    if not health.get("known") or not rows:
+        return Pipe("dashboard", ("unknown", "muted"), ((f"no dashboard component reported · {written}", None),))
+    worst = min((row["state"] for row in rows), key=lambda state: _STATE_RANK.get(state, 2))
+    if all(row["state"] == "up" for row in rows):
+        names = " and ".join(row["component"] for row in rows)
+        status = f"{names} {'is' if len(rows) == 1 else 'are'} up"
+    else:
+        status = ", ".join(f"{row['component']} {row['state']}" for row in rows)
+    return Pipe("dashboard", (worst, _COMP_TONE.get(worst, "muted")), ((f"{status} · {written}", None),))
+
+
+PLUMBING = (_poll, _poll_errors, _budget, _webhook, _feeder, _dashboard)
+
+
+def plumbing_model(snapshot: dict) -> tuple[Pipe, ...]:
+    return tuple(build(snapshot) for build in PLUMBING)
+
+
+def log_model(snapshot: dict) -> Log:
+    log = snapshot["poller"]["log"]
+    tail = log["tail"]
+    lines = tuple(reversed(list(zip(tail, _log_kinds(tail)))))
+    flagged = tuple((line, kind) for line, kind in lines if kind in ("bad", "warn"))
+    return Log(bool(log["present"]), flagged, lines)
+
+
+def _pipe(pipe: Pipe) -> str:
+    chip = _chip(*pipe.chip) if pipe.chip else ""
+    parts = "".join(_e(text) if tone is None else f'<b class="{tone}">{_e(text)}</b>' for text, tone in pipe.parts)
+    return f'<div class="mc-m-kv">{_span("mc-m-k", pipe.key)}{chip}<span class="mc-m-v">{parts}</span></div>'
+
+
+def plumbing_panel(pipes: tuple[Pipe, ...]) -> str:
+    return _panel("mc-plumb", "Plumbing", "".join(map(_pipe, pipes)), count="how tickets get in and out")
+
+
+def _log_lines(lines) -> str:
+    return '<div class="mc-m-log">' + "".join(
+        f'<div class="{kind}">{_e(line)}</div>' if kind else f"<div>{_e(line)}</div>" for line, kind in lines
+    ) + "</div>"
+
+
+def log_panel(log: Log) -> str:
+    if not log.present:
+        inner = '<p class="empty">poller.log is absent</p>'
+    elif not log.lines:
+        inner = '<p class="empty">poller.log is empty</p>'
+    else:
+        inner = (_log_lines(log.flagged) if log.flagged
+                 else f'<p class="empty">no errors or warnings in the last {_plural(len(log.lines), "line")}</p>')
+        inner += (f'<details class="mc-m-all"><summary>Show all {_plural(len(log.lines), "line")}</summary>'
+                  f"{_log_lines(log.lines)}</details>")
+    return _panel("mc-log", "poller.log", inner, count="newest first, redacted · errors and warnings only")
+
+
+def how_note(snapshot: dict) -> str:
+    host = ((snapshot.get("slots") or {}).get("box") or {}).get("name") or "the orch host"
+    return (
+        '<p class="mc-m-how"><b>How a fix gets there.</b> '
+        f"A button sends a request to the dashboard on {_e(host)}. {_e(host)} carries it out on the device over "
+        "the tailnet, the path Disable, Drain and account sign-in already use, and the row shows queued, then the "
+        "result. So it works from a phone. A settings change applies within about 2 minutes; a sign-in starts "
+        f"within seconds. It cannot work when {_e(host)} is down or the device is out of reach.</p>"
+    )
+
+
 def main(snapshot: dict) -> str:
     current = ' aria-current="page"'
     links = "".join(f'<a href="{_e(href)}"{current if href == "machine.html" else ""}>{_e(label)}</a>'
                     for label, href in SUB_NAV)
     return (
-        f'<h1 class="mc-m-title">Machine</h1><nav class="mc-m-sub" aria-label="Machine">{links}</nav>'
+        f'<div class="mc-m-head"><h1 class="mc-m-title">Machine</h1><nav class="mc-m-sub" aria-label="Machine">'
+        f'{links}</nav><span class="mc-m-tag">What is wrong, and a way to fix it from here.</span></div>'
         + needs_fixing(needs_model(snapshot))
+        + how_note(snapshot)
         + devices_panel(devices_model(snapshot))
+        + '<div class="mc-m-pair">'
+        + plumbing_panel(plumbing_model(snapshot))
+        + log_panel(log_model(snapshot))
+        + "</div>"
     )
