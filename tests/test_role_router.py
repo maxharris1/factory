@@ -1012,14 +1012,19 @@ def test_builds_in_flight_do_not_hold_a_review_draw() -> None:
     assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
 
 
-
-def test_a_zero_in_flight_cap_does_not_skip_a_build_draw() -> None:
+@pytest.mark.parametrize("builds_in_flight", [0, 2, 5, 50])
+def test_a_zero_in_flight_cap_never_skips_a_build_draw(builds_in_flight: int) -> None:
     ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
     shares = HarnessShares(build=0.625, review=1.0, max_builds_in_flight=0)
     open_draw = _gemini("build", ticket, shares)
     assert open_draw.picked and open_draw.skipped_reason is None
-    build = _gemini("build", ticket, shares, GuardFacts(builds_in_flight=8))
-    assert build == open_draw
+    assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=builds_in_flight)) == open_draw
+
+
+def test_the_shipped_config_does_not_skip_a_gemini_build_for_builds_in_flight() -> None:
+    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
+    assert _gemini("build", ticket, cfg.shares["gemini"], GuardFacts(builds_in_flight=5)).skipped_reason is None
 
 
 _TWO = ShareTable(

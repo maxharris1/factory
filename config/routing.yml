@@ -15,9 +15,9 @@
 #   (docs/decisions/1830-gemini-shares.md). `roles.review` is the default
 #   order; a won draw is the only thing that puts Gemini first. Set `build` or
 #   `review` to 0, or remove the block, to turn that share off.
-#   `max_builds_in_flight: 0` disables the in-flight cap (Max, 5:04 PM ET
-#   Dec 2 2026: "Remove the Gemini in-flight cap"). A positive value still
-#   skips the build draw at that many Gemini plan, build or fix jobs.
+#   `max_builds_in_flight: 0` disables the in-flight cap. A positive value
+#   skips the build draw at that many other tickets with a Gemini plan, build
+#   or fix job in flight.
 budget: medium
 
 shares:
