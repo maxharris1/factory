@@ -8,7 +8,12 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import sqlite3
+import stat
+import sys
+import tempfile
+import threading
 import time
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -118,8 +123,8 @@ def freed(out: str, name: str) -> int:
     return int(re.search(r"(?:would free|freed) (\d+) bytes", class_line(out, name)).group(1))
 
 
-NAMES = ["job-checkouts", "db-copies", "qa-scratch", "npm", "playwright", "deno", "docker",
-         "runner-work", "bot-homes"]
+NAMES = ["job-checkouts", "db-copies", "qa-scratch", "tmp", "npm", "playwright", "deno",
+         "docker", "runner-work", "bot-homes"]
 
 
 def test_classes_run_in_order(tmp_path: Path, capsys) -> None:
@@ -298,6 +303,23 @@ def test_remove_refuses_a_root_another_user_owns(tree: Path, monkeypatch) -> Non
     monkeypatch.setattr(os, "getuid", lambda: uid + 1)
     assert remove(tree, "entry") == "not-owner"
     assert (tree / "entry" / "deep" / "blob").is_file()
+
+
+STICKY_TMP = Path("/tmp")
+
+
+@pytest.mark.skipif(os.getuid() == 0 or STICKY_TMP.stat().st_uid == os.getuid()
+                    or not STICKY_TMP.stat().st_mode & stat.S_ISVTX,
+                    reason="needs a sticky /tmp another user owns")
+def test_remove_takes_this_users_entry_from_a_sticky_root_another_user_owns() -> None:
+    mine = Path(tempfile.mkdtemp(dir=STICKY_TMP))
+    try:
+        (mine / "blob").write_bytes(os.urandom(4096))
+        size = job_cleanup.disk_bytes([mine])
+        assert remove(STICKY_TMP, mine.name) == size
+        assert not mine.exists()
+    finally:
+        shutil.rmtree(mine, ignore_errors=True)
 
 
 @pytest.mark.parametrize("relative", ["../outside", "entry/../../outside", ".", "OUTSIDE"])
@@ -507,11 +529,9 @@ def test_a_failed_reread_between_hold_and_finish_keeps_the_hold_accounting(
         tmp_path: Path, capsys, monkeypatch) -> None:
     root, archive, size = finished_checkout_and_old_archive(tmp_path)
     real = job_cleanup.read_jobs
-    calls = []
 
     def read_jobs(db: Path):
-        calls.append(db)
-        if len(calls) > 1:
+        if (root / "jobs" / f"done1{job_cleanup.SET_ASIDE}").is_dir():
             raise sqlite3.OperationalError("database is locked")
         return real(db)
 
@@ -1046,14 +1066,19 @@ def test_dry_run_deletes_nothing_in_the_host_classes(tmp_path: Path, capsys,
     deno = entry(home / ".cache" / "deno" / "deps", 30 * 24)
     measured_as(monkeypatch, 2 * GIB, deno)
     runners(tmp_path, monkeypatch)
+    entry(sticky_tmp() / "stale", 80)
     (tmp_path / "wsl-prune.lock").touch()
+    poller = sqlite3.connect(tmp_path / "orch.db")
+    poller.execute("SELECT count(*) FROM jobs").fetchone()
     before = snapshot(tmp_path)
     names = NAMES[2:-1]
 
     code, out = prune(tmp_path, capsys, "--dry-run", *(f"--only={name}" for name in names))
+    after = snapshot(tmp_path)
+    poller.close()
 
     assert code == 0, out
-    assert snapshot(tmp_path) == before
+    assert without_reader_mark(after) == without_reader_mark(before)
     assert all(freed(out, name) > 0 for name in names)
 
 
@@ -1314,16 +1339,22 @@ def bot_home(tmp_path: Path, login: str) -> Path:
     return tmp_path / "homes" / login
 
 
-def device_run(home: Path, *args: str) -> tuple[int, dict]:
-    held = os.environ["HOME"]
+def as_login(home: Path, argv: list[str], stdin: str = "") -> tuple[int, str]:
+    held = os.environ["HOME"], sys.stdin
     os.environ["HOME"] = str(home)
+    sys.stdin = StringIO(stdin)
     out = StringIO()
     try:
         with redirect_stdout(out):
-            code = wsl_prune.main(["device", *args], clock=lambda: NOW)
+            code = wsl_prune.main(argv, clock=lambda: NOW)
     finally:
-        os.environ["HOME"] = held
-    said = wsl_prune._marked(out.getvalue(), wsl_prune.DEVICE_MARK)
+        os.environ["HOME"], sys.stdin = held
+    return code, out.getvalue()
+
+
+def device_run(home: Path, *args: str) -> tuple[int, dict]:
+    code, out = as_login(home, ["device", *args])
+    said = wsl_prune._marked(out, wsl_prune.DEVICE_MARK)
     return code, json.loads(said) if said is not None else {}
 
 
@@ -1331,31 +1362,35 @@ class BotLogins:
     def __init__(self, tmp_path: Path, unreachable: frozenset[str] = frozenset()):
         self.tmp_path = tmp_path
         self.unreachable = unreachable
-        self.cleanup = InProcessTransport(work_root(tmp_path))
         self.calls: list[list[str]] = []
+        self.one_login = threading.Lock()
 
     def call(self, argv, *, timeout: float, input: bytes | None = None) -> Called:
-        if "orch prune device" not in argv[-1]:
-            return self.cleanup.call(argv, timeout=timeout, input=input)
+        with self.one_login:
+            return self._call(argv, input)
+
+    def _call(self, argv, input: bytes | None) -> Called:
+        script = argv[-1]
+        assert "./bin/orch prune device" in script, script
         self.calls.append(argv)
         login = argv[argv.index("-l") + 1]
         if login in self.unreachable:
             return Called(SSH_UNREACHABLE, "", "ssh: connect to host: Connection refused")
-        flags = ["--dry-run"] if "--dry-run" in argv[-1] else []
-        out = StringIO()
-        held = os.environ["HOME"]
-        os.environ["HOME"] = str(bot_home(self.tmp_path, login))
-        try:
-            with redirect_stdout(out):
-                code = wsl_prune.main(["device", *flags], clock=lambda: NOW)
-        finally:
-            os.environ["HOME"] = held
-        return Called(code, out.getvalue(), "")
+        last = shlex.split(script)[-1]
+        if "--jobs-root" in script:
+            flags = ["--jobs-root", last]
+        else:
+            flags = [*(["--dry-run"] if "--dry-run" in script else []),
+                     *(["--active", last] if "--active" in script else [])]
+        code, out = as_login(bot_home(self.tmp_path, login), ["device", *flags],
+                             (input or b"").decode())
+        return Called(code, out, "")
 
 
 def run_bot_homes(tmp_path: Path, capsys, monkeypatch, *args: str,
-                  logins: BotLogins | None = None) -> tuple[int, str, BotLogins]:
-    monkeypatch.setattr(wsl_prune.health, "load_machines", lambda _: orch_host_machines(tmp_path))
+                  logins: BotLogins | None = None, config=None) -> tuple[int, str, BotLogins]:
+    config = config or orch_host_machines(tmp_path)
+    monkeypatch.setattr(wsl_prune.health, "load_machines", lambda _: config)
     logins = logins or BotLogins(tmp_path)
     code = wsl_prune.main(
         ["run", *args, "--db", str(tmp_path / "orch.db"), "--machines", str(tmp_path / "m.yml")],
@@ -1369,7 +1404,8 @@ def qa_claude(home: Path) -> Path:
 
 def test_bot_homes_reach_each_orch_host_login_over_ssh_and_name_no_path(
         tmp_path: Path, capsys, monkeypatch) -> None:
-    database(tmp_path, [])
+    database(tmp_path, [("run1", "t1", "running", None), ("q1", "t2", "queued", None),
+                        ("done1", "t3", "done", OLD)])
     checkout = entry(qa_claude(bot_home(tmp_path, "codex-bot")) / "checkouts" / "o__a" / "main", 80)
 
     code, out, logins = run_bot_homes(tmp_path, capsys, monkeypatch, "--only", "bot-homes",
@@ -1379,8 +1415,8 @@ def test_bot_homes_reach_each_orch_host_login_over_ssh_and_name_no_path(
     assert [(argv[argv.index("-l") + 1], argv[argv.index("--") + 1]) for argv in logins.calls] == [
         ("claude-bot", "pc-claude-bot"), ("codex-bot", "pc-codex-bot")]
     for argv in logins.calls:
-        assert argv[-1].endswith(" orch-prune " + shlex.quote(str(FACTORY_ROOT)))
-        assert "./bin/orch prune device --dry-run'" in argv[-1]
+        assert argv[-1].endswith(" orch-prune " + shlex.quote(str(FACTORY_ROOT)) + " q1,run1")
+        assert """./bin/orch prune device --dry-run --active "$2"'""" in argv[-1]
     assert checkout.is_dir()
     assert freed(out, "bot-homes") == job_cleanup.disk_bytes([checkout]) > 0
 
@@ -1454,7 +1490,7 @@ def test_device_prunes_the_bot_caches_under_the_host_caps(tmp_path: Path, monkey
     code, said = device_run(home)
 
     assert code == 0
-    assert list(said) == ["qa-claude", "npm", "playwright", "deno"]
+    assert list(said) == ["qa-claude", "tmp", "npm", "playwright", "deno"]
     assert set(said["npm"]["removed"]) == {str(npx)}
     assert set(said["playwright"]["removed"]) == {str(stale)}
     assert set(said["deno"]["removed"]) == {str(deno)}
@@ -1473,7 +1509,8 @@ def test_device_lists_only_its_own_trees_never_home_or_a_credential_dir(
     entry(home / ".cache" / "ms-playwright" / "chromium-1000", 8 * 24)
     entry(home / ".cache" / "deno" / "deps", 1)
     allowed = [qa_claude(home) / "checkouts", qa_claude(home) / "repos", home / ".npm",
-               home / ".cache" / "ms-playwright", home / ".cache" / "deno", job_cleanup.PROC]
+               home / ".cache" / "ms-playwright", home / ".cache" / "deno", wsl_prune.TMP,
+               job_cleanup.PROC]
     listed: list[str] = []
     real_scandir, real_listdir = os.scandir, os.listdir
 
@@ -1623,3 +1660,222 @@ def test_device_refuses_a_relocated_cache_root_before_listing_it(tmp_path: Path,
                for key in result["removed"])
     assert [path for path in listed if Path(path).is_relative_to(home / link)
             or Path(path).is_relative_to(elsewhere)] == []
+
+
+def sticky_tmp() -> Path:
+    wsl_prune.TMP.mkdir(parents=True, exist_ok=True)
+    wsl_prune.TMP.chmod(0o1777)
+    return wsl_prune.TMP
+
+
+def bound_socket(directory: Path, name: str, hours: float) -> Path:
+    held = os.getcwd()
+    os.chdir(directory)
+    try:
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(name)
+    finally:
+        os.chdir(held)
+    when = NOW - hours * HOUR
+    os.utime(directory / name, (when, when))
+    os.utime(directory, (when, when))
+    return directory / name
+
+
+def test_tmp_removes_entries_untouched_6h_and_keeps_young_system_socket_and_active_job(
+        tmp_path: Path, capsys) -> None:
+    database(tmp_path, [("abc123", "t1", "running", None), ("q1", "t2", "queued", None),
+                        ("done1", "t3", "done", OLD)])
+    tmp = sticky_tmp()
+    stale = [entry(tmp / "pytest-of-x", 7), entry(tmp / "old.log", 7, file=True),
+             entry(tmp / "orch-done1-x", 7)]
+    young = entry(tmp / "fresh", 5)
+    system = [entry(tmp / name, 80) for name in
+              (".X11-unix", "systemd-private-x", "ssh-x", "tmux-1000", "orch-ssh-x")]
+    nested = entry(tmp / "sockets", 80)
+    bound_socket(nested, "s", 80)
+    top = bound_socket(tmp, "agent.sock", 80)
+    active = [entry(tmp / "job-abc123-work", 80), entry(tmp / "q1.tmp", 80, file=True)]
+    unlisted = [entry(tmp / "x.lock", 80, file=True, size=0),
+                entry(tmp / "factory-qa-lane" / "old", 80),
+                entry(tmp / "factory-qa-lanes" / "old", 80)]
+    size = job_cleanup.disk_bytes(stale)
+
+    code, out = prune(tmp_path, capsys, "--only", "tmp", "-v")
+
+    assert code == 0, out
+    assert [line.split()[1] for line in out.splitlines()
+            if re.match(r"wsl-prune: \S+ +freed ", line)] == ["tmp"]
+    assert not any(os.path.lexists(path) for path in stale)
+    assert all(os.path.lexists(path)
+               for path in [young, *system, nested, top, *active, *unlisted])
+    assert removed_keys(out, "tmp") == {str(path) for path in stale}
+    assert kept_lines(out, "tmp") == {
+        str(young): "young", **{str(path): "system" for path in system},
+        str(nested): "socket", str(top): "socket",
+        **{str(path): "active-job" for path in active}}
+    assert freed(out, "tmp") == size > 0
+
+
+def test_tmp_keeps_an_entry_a_process_holds_open(tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    tmp = sticky_tmp()
+    held = entry(tmp / "held", 80)
+    other = entry(tmp / "other", 80)
+    holding(tmp_path, monkeypatch, open_file=held / "blob")
+
+    code, out = prune(tmp_path, capsys, "--only", "tmp", "-v")
+
+    assert code == 0, out
+    assert held.is_dir() and not other.exists()
+    assert kept_lines(out, "tmp") == {str(held): "held-open"}
+
+
+def test_tmp_dry_run_measures_and_changes_no_mode(tmp_path: Path, capsys) -> None:
+    database(tmp_path, [])
+    tmp = sticky_tmp()
+    stale = entry(tmp / "stale", 80)
+    entry(stale / "inner" / "blob", 80, file=True)
+    os.utime(stale / "inner", (OLD, OLD))
+    read_only(stale)
+    before = snapshot(tmp)
+
+    code, out = prune(tmp_path, capsys, "--only", "tmp", "--dry-run", "-v")
+
+    assert code == 0, out
+    assert snapshot(tmp) == before
+    assert freed(out, "tmp") == job_cleanup.disk_bytes([stale]) > 0
+    assert f"wsl-prune: tmp would remove {stale} " in out
+
+
+def test_tmp_fails_and_deletes_nothing_when_active_jobs_are_unknown(tmp_path: Path, capsys,
+                                                                     monkeypatch) -> None:
+    database(tmp_path, [])
+    stale = entry(sticky_tmp() / "stale", 80)
+
+    def unreadable(db: Path):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(job_cleanup, "read_jobs", unreadable)
+    code, out = prune(tmp_path, capsys, "--only", "tmp")
+
+    assert code == 1, out
+    assert stale.is_dir()
+    line = class_line(out, "tmp")
+    assert "failed: " in line and "active jobs unknown" in line, line
+
+
+def test_device_sweeps_its_own_tmp_entries_and_keeps_active_jobs(tmp_path: Path) -> None:
+    tmp = sticky_tmp()
+    stale = entry(tmp / "stale", 80)
+    active = entry(tmp / "orch-abc-x", 80)
+    size = job_cleanup.disk_bytes([stale])
+
+    code, said = device_run(tmp_path / "home", "--active", "abc,def")
+
+    assert code == 0
+    assert said["tmp"] == {"removed": {str(stale): size}, "kept": {str(active): "active-job"},
+                           "error": None}
+    assert not stale.exists() and active.is_dir()
+
+
+def test_device_tmp_fails_and_deletes_nothing_without_active_jobs(tmp_path: Path) -> None:
+    stale = entry(sticky_tmp() / "stale", 80)
+
+    code, said = device_run(tmp_path / "home")
+
+    assert code == 0
+    assert "active jobs unknown" in said["tmp"]["error"]
+    assert stale.is_dir()
+
+
+def bot_roots(tmp_path: Path) -> dict[str, Path]:
+    return {login: tmp_path / "pc" / login / "work" for login in BOTS.values()}
+
+
+def test_job_checkouts_run_orch_prune_device_over_each_bot_login(tmp_path: Path, capsys,
+                                                                 monkeypatch) -> None:
+    roots = bot_roots(tmp_path)
+    folders = [job_folder(roots["claude-bot"], "done1"), job_folder(roots["codex-bot"], "done2")]
+    database(tmp_path, [("done1", "t1", "done", OLD), ("done2", "t2", "done", OLD)])
+
+    code, out, logins = run_bot_homes(tmp_path, capsys, monkeypatch, "--only", "job-checkouts",
+                                      "-v")
+
+    assert code == 0, out
+    reached = {(argv[argv.index("-l") + 1], argv[argv.index("--") + 1]) for argv in logins.calls}
+    assert reached == {(login, f"{device}-{login}") for device in ("pc", "box")
+                       for login in BOTS.values()}
+    for argv in logins.calls:
+        assert """./bin/orch prune device --jobs-root "$2"'""" in argv[-1]
+    assert not any(folder.exists() for folder in folders)
+    assert "2 removed, 0 kept" in class_line(out, "job-checkouts")
+    for login, job_id in (("claude-bot", "done1"), ("codex-bot", "done2")):
+        assert re.search(rf"job-checkouts removed pc \S+ {re.escape(str(roots[login]))}: "
+                         rf"{job_id} [1-9]\d* bytes", out), out
+
+
+def test_job_checkouts_dry_run_over_bot_logins_measures_and_changes_nothing(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    roots = bot_roots(tmp_path)
+    folders = [job_folder(roots["claude-bot"], "done1"), job_folder(roots["codex-bot"], "done2")]
+    database(tmp_path, [("done1", "t1", "done", OLD), ("done2", "t2", "done", OLD)])
+    before = {root: snapshot(root) for root in roots.values()}
+
+    code, dry, _ = run_bot_homes(tmp_path, capsys, monkeypatch, "--only", "job-checkouts",
+                                 "--dry-run")
+
+    assert code == 0, dry
+    assert {root: snapshot(root) for root in roots.values()} == before
+    code, real, _ = run_bot_homes(tmp_path, capsys, monkeypatch, "--only", "job-checkouts")
+    assert code == 0, real
+    assert not any(folder.exists() for folder in folders)
+    assert freed(dry, "job-checkouts") == freed(real, "job-checkouts") > 0
+
+
+def test_prune_device_reports_nothing_for_a_root_without_jobs(tmp_path: Path) -> None:
+    plan = Plan(frozenset({"done1"}), NOW, False)
+
+    code, out = as_login(tmp_path / "home", ["device", "--jobs-root", str(tmp_path / "none")],
+                         plan.to_json())
+
+    assert code == 0
+    report = job_cleanup.Report.parse(wsl_prune._marked(out, job_cleanup.MARK))
+    assert (report.removed, report.kept, report.pruned) == ({}, {}, {})
+
+
+def test_prune_device_rejects_a_bad_plan(tmp_path: Path, capsys) -> None:
+    code, out = as_login(tmp_path / "home", ["device", "--jobs-root", str(tmp_path)], "{}")
+
+    assert code == 2
+    assert job_cleanup.MARK not in out
+    assert "bad plan" in capsys.readouterr().err
+
+
+def test_bot_logins_sharing_a_root_each_prune_their_own_jobs_without_not_owner_noise(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    config = orch_host_machines(tmp_path)
+    config = replace(config, devices=(replace(config.devices[0],
+                                              workdir_root=f"{tmp_path}/pc/shared/work"),))
+    root = tmp_path / "pc" / "shared" / "work"
+    folders = [job_folder(root, "a1"), job_folder(root, "b1")]
+    database(tmp_path, [("a1", "t1", "done", OLD), ("b1", "t2", "done", OLD)])
+    owners = {"a1": "claude-bot", "b1": "codex-bot"}
+    real = job_cleanup._owner
+
+    def owner(path: Path) -> int:
+        login = owners.get(path.name.split(".", 1)[0])
+        if login is None:
+            return real(path)
+        mine = os.environ["HOME"] == str(bot_home(tmp_path, login))
+        return os.getuid() if mine else os.getuid() + 1
+
+    monkeypatch.setattr(job_cleanup, "_owner", owner)
+    code, out, logins = run_bot_homes(tmp_path, capsys, monkeypatch, "--only", "job-checkouts",
+                                      "-v", config=config)
+
+    assert code == 0, out
+    assert {argv[argv.index("-l") + 1] for argv in logins.calls} == set(BOTS.values())
+    assert not any(folder.exists() for folder in folders)
+    assert "not-owner" not in out
+    assert "2 removed, 0 kept" in class_line(out, "job-checkouts")
