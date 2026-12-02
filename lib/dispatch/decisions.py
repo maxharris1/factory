@@ -12,6 +12,7 @@ from lib.handoff import HandoffError, parse_comment
 
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _MAX_WORDS = "**Max's words**"
+_OPTION = "**Option**"
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,32 @@ def unquoted(body: str) -> str:
     if not first.startswith(_MAX_WORDS):
         return body.strip()
     return "\n".join(line.removeprefix(">").removeprefix(" ") for line in rest.splitlines()).strip()
+
+
+def _max_words_block(rest: str) -> str:
+    lines = rest.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith(_MAX_WORDS):
+            quoted: list[str] = []
+            for entry in lines[index + 1 :]:
+                if not entry.startswith(">"):
+                    break
+                quoted.append(entry.removeprefix(">").removeprefix(" "))
+            return "\n".join(quoted).strip()
+    return rest
+
+
+def explicit_choice(body: str) -> tuple[str, str] | None:
+    try:
+        text = parse_comment(body).body
+    except HandoffError:
+        return None
+    lines = text.strip().splitlines()
+    if len(lines) < 2 or lines[0].strip() != _OPTION or not lines[1].strip():
+        return None
+    option = lines[1].strip()
+    rest = "\n".join(lines[2:]).strip()
+    return option, _max_words_block(rest)
 
 
 def chosen_words(body: str) -> str:

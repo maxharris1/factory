@@ -1693,16 +1693,13 @@ def clock() -> datetime:
     return datetime.now(EASTERN)
 
 
-def words_block(words: str, at: datetime, option: str | None = None) -> str:
+def words_block(words: str, at: datetime) -> str:
     """Max's words, each line quoted and any HTML comment marker escaped, so
     nothing he types can be a comment's first line or close a header."""
     at = at.astimezone(EASTERN)
     stamp = f"{at:%Y-%m-%d} {at.hour % 12 or 12}:{at:%M %p} ET"
-    text = words.strip()
-    if option and not text.lower().startswith(option.lower()):
-        text = f"{option}: {text}"
     quoted = []
-    for line in text.splitlines():
+    for line in words.strip().splitlines():
         line = line.rstrip().replace("<!--", "&lt;!--").replace("-->", "--&gt;")
         quoted.append(f"> {line}" if line else ">")
     return f"**Max's words** (Max {stamp})\n" + "\n".join(quoted) + "\n"
@@ -1715,6 +1712,11 @@ class ActFacts(NamedTuple):
     head: str | None
     plan_comment_id: str | None
     words: str
+    why: str | None = None
+
+
+def _option_body(header: str, option: str) -> Callable[[ActFacts], str]:
+    return lambda facts: f"{header}\n\n**Option**\n{option}\n\n{facts.words}"
 
 
 def _split_body(facts: ActFacts) -> str:
@@ -1727,8 +1729,9 @@ def _split_body(facts: ActFacts) -> str:
 
 
 def _another_round_body(facts: ActFacts) -> str:
+    option = "Fix round" if facts.why == "unsat" else "Another round"
     return (
-        f"{GO_HEADER}\n\n**Ticket**\n{facts.repo}#{facts.ticket_id}\n\n{facts.words}\n"
+        f"{GO_HEADER}\n\n**Option**\n{option}\n\n**Ticket**\n{facts.repo}#{facts.ticket_id}\n\n{facts.words}\n"
         "**Instruction**\nRun one more round, as Max's words above say.\n"
     )
 
@@ -1763,8 +1766,8 @@ ACTIONS: dict[str, ActionSpec] = {
     "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
     "split": ActionSpec(False, _split_body),
     "another-round": ActionSpec(False, _another_round_body),
-    "overrule": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}", "Overrule the finding"),
-    "split-stop": ActionSpec(False, lambda facts: f"{CLOSE_HEADER}\n\n{facts.words}", "Split"),
+    "overrule": ActionSpec(False, _option_body(GO_HEADER, "Overrule the finding"), "Overrule the finding"),
+    "split-stop": ActionSpec(False, _option_body(CLOSE_HEADER, "Split"), "Split"),
     "answer": ActionSpec(False, lambda facts: f"{ANSWERS_HEADER}\n\n{facts.words}"),
     "retry": ActionSpec(False, lambda facts: f"{RETRY_HEADER}\n\n{facts.words}"),
     "resume": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
@@ -2796,7 +2799,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         facts = ActFacts(
             target.repo, row["ticket_id"], target.number, head,
             plan if isinstance(plan, str) and COMMENT_ID.fullmatch(plan) else None,
-            words_block(words, clock(), spec.option),
+            words_block(words, clock()),
+            why if isinstance(why := wait.get("why"), str) else None,
         )
         return actions.post_as_approver(session, target, spec.body(facts))
 

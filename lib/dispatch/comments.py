@@ -352,6 +352,8 @@ class CommentsMixin:
             or self._resume_after_cap(ticket, comment)
             or self._resume_paused(ticket, comment)
         )
+        if resumed is not None and resumed[1].startswith("rejected-"):
+            self._wake_comment_problem(ticket, comment, "rejected", resumed[1])
         return "slash-go-no-target" if resumed is None else resumed[1]
 
     def _slash_qa(self, ticket: TrackedTicket, comment: Comment, command: SlashQa) -> str:

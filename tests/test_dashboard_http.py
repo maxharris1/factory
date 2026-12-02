@@ -1331,20 +1331,19 @@ def act_client(serve_actions, fake_github, actions_site: Path, audit: Path, monk
     ("41", "split", SUMMER, {}, REPO, 41,
      f"{CLOSE_LINE}\n\nSplit per the plan's Proposed split.\n\n{SUMMER_WORDS}"),
     ("42", "another-round", WINTER, {}, REPO, 52,
-     f"{GO_LINE}\n\n**Ticket**\n{REPO}#42\n\n{WINTER_WORDS}\n"
+     f"{GO_LINE}\n\n**Option**\nAnother round\n\n**Ticket**\n{REPO}#42\n\n{WINTER_WORDS}\n"
+     "**Instruction**\nRun one more round, as Max's words above say.\n"),
+    ("46", "another-round", SUMMER, {}, REPO, 56,
+     f"{GO_LINE}\n\n**Option**\nFix round\n\n**Ticket**\n{REPO}#46\n\n{SUMMER_WORDS}\n"
      "**Instruction**\nRun one more round, as Max's words above say.\n"),
     ("42", "overrule", WINTER, {}, REPO, 52,
-     f"{GO_LINE}\n\n**Max's words** (Max 2026-01-15 3:04 PM ET)\n"
-     "> Overrule the finding: first line\n> second line\n"),
+     f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{WINTER_WORDS}"),
     ("45", "overrule", SUMMER, {}, REPO, 55,
-     f"{GO_LINE}\n\n**Max's words** (Max 2026-07-15 9:05 AM ET)\n"
-     "> Overrule the finding: first line\n> second line\n"),
+     f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{SUMMER_WORDS}"),
     ("42", "split-stop", WINTER, {}, REPO, 52,
-     f"{CLOSE_LINE}\n\n**Max's words** (Max 2026-01-15 3:04 PM ET)\n"
-     "> Split: first line\n> second line\n"),
+     f"{CLOSE_LINE}\n\n**Option**\nSplit\n\n{WINTER_WORDS}"),
     ("46", "split-stop", SUMMER, {}, REPO, 56,
-     f"{CLOSE_LINE}\n\n**Max's words** (Max 2026-07-15 9:05 AM ET)\n"
-     "> Split: first line\n> second line\n"),
+     f"{CLOSE_LINE}\n\n**Option**\nSplit\n\n{SUMMER_WORDS}"),
     ("43", "answer", SUMMER, {}, REPO, 43,
      f"<!-- orch:v1 kind=answers from=approver role=approver -->\n\n{SUMMER_WORDS}"),
     ("44", "retry", WINTER, {}, REPO, 44,
@@ -1377,16 +1376,20 @@ def test_words_are_quoted_line_by_line_and_blank_lines_kept(act_client, fake_git
         "(Max 2026-01-15 3:04 PM ET)\n> one\n>\n>   two\n> three\n")
 
 
-@pytest.mark.parametrize(("ticket_id", "action", "words", "expected_quote"), [
-    ("42", "overrule", "overrule the finding: f-1 is accepted.", "> overrule the finding: f-1 is accepted.\n"),
-    ("46", "split-stop", "Split: smaller PRs.", "> Split: smaller PRs.\n"),
-    ("45", "overrule", "  Overrule the finding: f-1\nkeep it  ", "> Overrule the finding: f-1\n> keep it\n"),
+@pytest.mark.parametrize(("ticket_id", "action", "option", "words", "expected_quote"), [
+    ("42", "overrule", "Overrule the finding",
+     "**Question**\nKeep f-1?\n**Answer**\nAnother round is not needed.",
+     "> **Question**\n> Keep f-1?\n> **Answer**\n> Another round is not needed.\n"),
+    ("46", "split-stop", "Split", "Splitting into smaller PRs.", "> Splitting into smaller PRs.\n"),
+    ("45", "overrule", "Overrule the finding", "  Overrule the finding: f-1\nkeep it  ",
+     "> Overrule the finding: f-1\n> keep it\n"),
 ])
-def test_already_prefixed_stop_option_words_are_not_double_prefixed(
-    act_client: Client, fake_github, ticket_id: str, action: str, words: str, expected_quote: str
+def test_stop_option_actions_keep_maxs_words_verbatim(
+    act_client: Client, fake_github, ticket_id: str, action: str, option: str, words: str, expected_quote: str
 ) -> None:
     assert act(act_client, ticket_id, action, words)[0] == 201
-    assert fake_github.posts[0][2].endswith(f"(Max 2026-01-15 3:04 PM ET)\n{expected_quote}")
+    posted = fake_github.posts[0][2]
+    assert f"\n\n**Option**\n{option}\n\n**Max's words** (Max 2026-01-15 3:04 PM ET)\n{expected_quote}" in posted
 
 
 def test_act_ok_on_a_moved_head_is_409_and_posts_nothing(
