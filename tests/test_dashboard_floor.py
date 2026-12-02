@@ -18,7 +18,7 @@ from lib.dashboard_pages import floor, lanes, machine, mc_shell, tickets
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_ci import crowded_snapshot
+from tests.test_dashboard_ci import HEAD_A, REPO, add_ci, crowded_snapshot, snapshot_with
 from tests.test_dashboard_counts import feeder
 from tests.test_dashboard_lanes import _base, _row, _run_series, _shape, _tiles
 from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
@@ -465,15 +465,15 @@ def _ci_keys(row: str) -> tuple[set[str], set[str]]:
     return set(re.findall(r'data-ci="([^"]*)"', row)), set(re.findall(r'data-runner="([^"]*)"', row))
 
 
-@pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded"])
+@pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "pending"])
 def test_the_ci_row_lists_the_live_lane_runs(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     pages = render_pages(snapshot)
     row = _block(_work(pages["floor.html"]), CI_ROW)
     lane = _block(_no_script(pages["index.html"]), CI_LANE)
     assert _ci_keys(row) == _ci_keys(lane)
-    queued = "".join(_blocks(lane, '<div class="ci-group" data-group="queued">'))
-    live_tiles = [tile for tile in _blocks(lane, '<div class="tile ci ') if tile not in queued]
+    queued = '<div class="tile ci queued'
+    live_tiles = [tile for tile in _blocks(lane, '<div class="tile ci ') if not tile.startswith(queued)]
     assert _blocks(row, '<div class="tile ci ') == live_tiles
     assert _blocks(row, '<div class="ci-slot"') == _blocks(lane, '<div class="ci-slot"')
     assert row.endswith("</div></div>") and _work(pages["floor.html"]).endswith(row)
@@ -528,7 +528,7 @@ def test_no_stalled_row_without_queued_runs(seeded: dict) -> None:
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "noted"])
+@pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "noted", "pending"])
 def test_the_script_ci_row_is_the_server_ci_row(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     server = _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
@@ -538,3 +538,49 @@ def test_the_script_ci_row_is_the_server_ci_row(tmp_path: Path, request, case: s
     assert re.findall(r'href="([^"]*)"', script) == re.findall(r'href="([^"]*)"', server)
     assert _text(script.split('class="fl-cibody"', 1)[0]) == _text(server.split('class="fl-cibody"', 1)[0])
     assert _notes(script) == _notes(server)
+
+
+def _eight_runners(tmp_path: Path) -> dict:
+    def seed(connection) -> None:
+        for n in range(8):
+            connection.execute("INSERT INTO ci_runners VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               (REPO, f"runner-{n}", "Linux", "online", int(n < 6), '["self-hosted"]', NOW))
+
+    return snapshot_with(tmp_path / "db", seed)
+
+
+@needs_node
+def test_the_ci_meter_draws_every_runner_and_its_occupancy(tmp_path: Path) -> None:
+    snapshot = _eight_runners(tmp_path)
+    server = _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
+    script = _block(_run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
+    for row in (server, script):
+        assert _meter_blocks(tmp_path / "px", row) == (6, 2)
+
+
+@pytest.fixture
+def pending(tmp_path: Path) -> dict:
+    def seed(connection) -> None:
+        add_ci(connection, "12", HEAD_A, "live-runner-details-pending", "in_progress", pr="112",
+               created_at=NOW - 90, started_at=NOW - 60)
+
+    return snapshot_with(tmp_path, seed)
+
+
+def _assert_running_not_stalled(row: str) -> None:
+    (tile,) = _blocks(row, '<div class="tile ci ')
+    assert tile.startswith('<div class="tile ci running"') and "0/1 passed, 1 running, 0 failed" in tile
+    assert re.findall(r'data-group="(\w+)"', row) == ["pending"] and floor.RUNNER_PENDING in row
+    assert "1 running · 0 queued" in row
+    assert 'class="fl-stalled"' not in row and _chips(row) == []
+
+
+def test_a_running_job_awaiting_its_runner_is_running_not_stalled(pending: dict) -> None:
+    _assert_running_not_stalled(_block(_work(render_pages(pending)["floor.html"]), CI_ROW))
+    assert floor.stalled(pending["ci_lane"], pending) == floor.Stalled([], "", [])
+
+
+@needs_node
+def test_the_script_keeps_a_job_awaiting_its_runner_running(tmp_path: Path, pending: dict) -> None:
+    script = _block(_run_page(tmp_path / "page", pending, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
+    _assert_running_not_stalled(script)

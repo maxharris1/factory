@@ -52,11 +52,13 @@ STAGES = (
     Stage("shipped", "Shipped", None, "tickets.html#phase=shipped", "off", "#9ece6a"),
 )
 CI_COUNTED = ("running", "queued")
+RUNNER_PENDING = "Running · runner not known yet"
 FLOOR = next(page for page in mc_shell.MC_PAGES if page.name == "floor.html")
 
 CSS = read_asset("css/floor.css")
 SCRIPT = read_asset("js/floor.js").replace("__FLOOR__", json.dumps(
-    {"stages": [stage._asdict() for stage in STAGES], "ci_counted": CI_COUNTED}, separators=(",", ":"),
+    {"stages": [stage._asdict() for stage in STAGES], "ci_counted": CI_COUNTED, "runner_pending": RUNNER_PENDING},
+    separators=(",", ":"),
 ))
 
 
@@ -168,7 +170,7 @@ def _waited(card: dict) -> int | None:
 
 def stalled(lane: dict, snapshot: dict) -> Stalled:
     keys = next((group["cards"] for group in lane["groups"] if group["name"] == "queued"), [])
-    cards = sorted(((key, lane["cards"][key]) for key in keys),
+    cards = sorted(((key, lane["cards"][key]) for key in keys if lane["cards"][key]["status"] == "queued"),
                    key=lambda item: (_waited(item[1]) is None, -(_waited(item[1]) or 0)))
     waits = [wait for _, card in cards if (wait := _waited(card)) is not None]
     span = ""
@@ -202,17 +204,20 @@ def ci_row(snapshot: dict) -> str:
     slots = lane["slots"]
     used = sum(slot["state"] in ("lead", "cont", "busy") for slot in slots)
     meter = shell.px_strip("meter-ci", effect="meter", tint="#9ece6a", used=used, slots=max(1, len(slots)), seed=30,
-                           height=8, still=not slots)
+                           cell=2, height=8, still=not slots)
     failed = _chip(f"{lane['failed_24h']} failed in 24 h", "bad") if lane["failed_24h"] else ""
     held = _chip(f"base red {lane['base_red']}", "warn") if lane["base_red"] else ""
     stale = _chip(f"stale {lane['stale']}", "bad") if lane["stale"] else ""
     seed = len(slots)
     groups = []
     for group in lane["groups"]:
-        if group["name"] != "queued":
-            cards = "".join(ci._card(key, lane["cards"][key], seed + n) for n, key in enumerate(group["cards"], 1))
+        pending = group["name"] == "queued"
+        cards = "".join(ci._card(key, lane["cards"][key], seed + n) for n, key in enumerate(group["cards"], 1)
+                        if not pending or lane["cards"][key]["status"] == "running")
+        if cards:
+            name, label = ("pending", RUNNER_PENDING) if pending else (group["name"], ci.GROUP_LABEL[group["name"]])
             groups.append(
-                f'<div class="ci-group" data-group="{group["name"]}">{_span("igroup", ci.GROUP_LABEL[group["name"]])}'
+                f'<div class="ci-group" data-group="{name}">{_span("igroup", label)}'
                 f'<div class="tiles">{cards}</div></div>'
             )
         seed += len(group["cards"])
