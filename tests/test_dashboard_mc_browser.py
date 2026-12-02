@@ -20,7 +20,7 @@ from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_backlog import PACK
-from tests.test_dashboard_floor import _fourteen, _rooms
+from tests.test_dashboard_floor import _disabled, _fourteen, _rooms
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
@@ -120,7 +120,8 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
-    panel = {"backlog.html": "#bl-gates-body canvas", "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
+    panel = {"backlog.html": "#bl-gates-body canvas", "tickets.html": ".mc-tk-board canvas",
+             "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
     chrome.run(f"window.__band = document.querySelector('#band canvas');"
                f" window.__panel = document.querySelector('{panel}'); true")
     site.next_snapshot()
@@ -129,14 +130,16 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                     f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "machine.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
+LIVE_CARD = "job-h-review"
+MOVING = {"backlog.html": BOT_GATE, "tickets.html": LIVE_CARD}
 
 
 def _moving(name: str) -> list[str]:
-    return ["band", BOT_GATE] if name == "backlog.html" else ["band"]
+    return ["band", MOVING[name]] if name in MOVING else ["band"]
 
 
 def _motion(tmp_path: Path, name: str, **opts: bool):
@@ -154,6 +157,11 @@ def _strips(site: _Site, name: str) -> set[str]:
     if name == "floor.html":
         work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-", "head-"))}
         assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
+        return keys
+    if name == "tickets.html":
+        cards = keys - {"caret", "band"}
+        assert LIVE_CARD in cards and all(key.startswith(("mc-tk-", "job-")) for key in cards), keys
+        assert len(cards) == render_pages(site.snapshot)[name].count('class="mc-tk-item"'), keys
         return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
     return keys
@@ -450,11 +458,18 @@ SLOTS = r"""
 (() => {
   const shown = n => n.checkVisibility() && n.getBoundingClientRect().right <= innerWidth;
   const row = document.querySelector('#fl-work .fl-dev[data-device="pc"]');
+  const rail = row.querySelector('.fl-rail-sqs');
   return {
     tiles: [...row.querySelectorAll('.fl-tgrid > .tile')].filter(shown).length,
     idle: [...row.querySelectorAll('.fl-tgrid > .tile.empty.free')].filter(shown).length,
-    head: row.querySelector('.fl-dhead').textContent,
+    head: row.querySelector('.fl-dhead').innerText.replace(/\s+/g, ' '),
     columns: new Set([...row.querySelectorAll('.fl-tgrid > .tile')].map(n => n.getBoundingClientRect().left)).size,
+    squares: [...row.querySelectorAll('.fl-rail-sqs i')].filter(shown)
+      .map(n => [n.getBoundingClientRect().width, n.getBoundingClientRect().height]),
+    look: [...new Set([...row.querySelectorAll('.fl-rail-sqs i')]
+      .map(n => getComputedStyle(n).borderStyle + ' ' + getComputedStyle(n).backgroundColor))],
+    railInside: rail.checkVisibility() &&
+      rail.getBoundingClientRect().right <= document.getElementById('fl-work').getBoundingClientRect().right,
   };
 })()
 """
@@ -465,9 +480,81 @@ def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
     with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
         _open(chrome, site, "floor.html")
         slots = chrome.run(SLOTS)
-    assert (slots["tiles"], slots["idle"]) == (14, 12), slots
-    assert "2 / 14 slots" in slots["head"], slots
+    assert (slots["tiles"], slots["idle"], slots["squares"]) == (14, 12, []), slots
+    assert "2 / 14 slots" in slots["head"] and "idle" not in slots["head"], slots
     assert slots["columns"] >= 4, slots
+
+
+def test_floor_phone_shows_running_tiles_and_an_idle_rail(tmp_path: Path) -> None:
+    (tmp_path / "fourteen").mkdir()
+    with _chrome(tmp_path, width=390, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
+        _open(chrome, site, "floor.html")
+        slots = chrome.run(SLOTS)
+    assert (slots["tiles"], slots["idle"]) == (2, 0), slots
+    assert slots["squares"] == [[8, 8]] * 12, slots
+    assert "2 / 14 slots · 12 idle" in slots["head"], slots
+    assert slots["railInside"], slots
+
+
+
+def test_floor_phone_rail_shows_a_disabled_device_s_slots_off(tmp_path: Path) -> None:
+    looks = {}
+    for name, build in (("idle", _fourteen), ("off", _disabled)):
+        (tmp_path / name).mkdir()
+        with _chrome(tmp_path / name, width=390, snapshot=build(tmp_path / name)) as (chrome, site):
+            _open(chrome, site, "floor.html")
+            looks[name] = chrome.run(SLOTS)
+    off = looks["off"]
+    assert (off["tiles"], off["idle"]) == (2, 0), off
+    assert off["squares"] == [[8, 8]] * 12, off
+    assert "2 / 14 slots · 12 off" in off["head"] and "idle" not in off["head"], off
+    assert len(off["look"]) == 1 and off["look"] != looks["idle"]["look"], looks
+
+FLOOR_LAYOUT = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+  const one = sel => box(document.querySelector(sel));
+  const left = (cell, sel) => Math.round(cell.querySelector(sel).getBoundingClientRect().left);
+  const cells = [...document.querySelectorAll('#fl-line .fl-cell')];
+  return {
+    cells: cells.map(box), waits: one('#fl-line .mc-waits'),
+    columns: cells.map(cell => [cell.querySelector('b').textContent, left(cell, '.fl-lab') - box(cell)[0],
+                                left(cell, 'b') - box(cell)[0], left(cell, '.fl-strip') - box(cell)[0]]),
+    work: one('#fl-work'), side: one('.fl-side'), headroom: one('#fl-headroom'), tape: one('#fl-tape'),
+    tiles: new Set([...document.querySelectorAll('.fl-dev[data-device="pc"] .fl-tgrid > .tile')]
+      .map(n => n.getBoundingClientRect().left)).size,
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_floor_lays_out_as_the_artboard_at_1440_and_wraps_at_390(tmp_path: Path, width: int) -> None:
+    (tmp_path / "fourteen").mkdir()
+    (tmp_path / "rooms").mkdir()
+    rooms = _rooms(tmp_path / "rooms")
+    overlay = {"usage": rooms["usage"], "handoff_savings": rooms["handoff_savings"]}
+    with _chrome(tmp_path, width=width, snapshot=_fourteen(tmp_path / "fourteen"), overlay=overlay) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "floor.html")
+        found = chrome.run(FLOOR_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    work, side, head, tape = found["work"], found["side"], found["headroom"], found["tape"]
+    assert scroll == {"page": 0, "wider": []}, scroll
+    assert head[3] <= tape[1], found
+    if width == 1440:
+        assert len({cell[1] for cell in found["cells"]} | {found["waits"][1]}) == 1, found
+        assert work[0] == 24 and side[2] == 1416 and side[1] == work[1] and work[2] < side[0], found
+        assert work[2] - work[0] > side[2] - side[0], found
+        assert found["tiles"] >= 4, found
+    else:
+        assert len(found["cells"]) == 8, found
+        assert all(above[3] <= below[1] for above, below in zip(found["cells"], found["cells"][1:])), found
+        assert all(column[1:3] == [0, 84] for column in found["columns"]), found
+        assert all(column[3] == 152 for column in found["columns"] if column[0] != "unknown"), found
+        assert any(column[0] == "unknown" and column[3] > 152 for column in found["columns"]), found
+        assert work[3] <= head[1], found
 
 
 HEADROOM = r"""
@@ -475,7 +562,6 @@ HEADROOM = r"""
   const box = n => n.getBoundingClientRect();
   const head = box(document.getElementById('fl-headroom')), tape = box(document.getElementById('fl-tape'));
   return {
-    beside: Math.round(head.top) === Math.round(tape.top) && head.right <= tape.left,
     stacked: head.bottom <= tape.top,
     rows: [...document.querySelectorAll('#fl-headroom .fl-room')].map(row => {
       const left = row.querySelector('.fl-left');
@@ -494,7 +580,7 @@ def test_headroom_labels_read_on_one_line_and_meters_line_up(tmp_path: Path, wid
     with _chrome(tmp_path, width=width, overlay={"usage": rooms["usage"]}) as (chrome, site):
         _open(chrome, site, "floor.html")
         found = chrome.run(HEADROOM)
-    assert found["beside"] if width == 1440 else found["stacked"], found
+    assert found["stacked"], found
     assert any(row["limit"] for row in found["rows"]) and {"unknown", "59%"} <= {row["text"] for row in found["rows"]}
     assert all(row["lines"] == 1 for row in found["rows"]), found
     assert len({row["meter"] for row in found["rows"] if not row["limit"]}) == 1, found
@@ -719,6 +805,27 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
     assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
     assert not reloaded["marker"], reloaded
     assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+
+
+def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:
+    _rerendered(chrome, site, "tickets.html")
+
+
+def test_card_strips_do_not_restart_across_a_table_round_trip_and_a_hidden_poll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, clock=True) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _pick_view(chrome, "table")
+        _rerendered(chrome, site, "tickets.html")
+        _pick_view(chrome, "board")
+        time.sleep(0.3)
+        _paint_under_a_pinned_clock(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert LIVE_CARD in before and all(strip["lit"] for strip in before.values()), before
+    assert after == before
 
 
 def test_no_horizontal_scroll_on_the_tickets_table_at_390(tmp_path: Path) -> None:
