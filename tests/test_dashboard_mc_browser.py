@@ -993,3 +993,75 @@ def test_no_horizontal_scroll_on_the_tickets_table_at_390(tmp_path: Path) -> Non
         scroll = chrome.run(SCROLL)
     assert shown["table"] and shown["rows"] > 0, shown
     assert scroll == {"page": 0, "wider": []}
+
+
+INBOX = r"""
+(() => {
+  const rect = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const shown = n => !!n && n.checkVisibility();
+  return {
+    cells: [...document.querySelectorAll('#in-owners .in-own')].filter(shown).map(n => n.getAttribute('data-owner')),
+    cellBoxes: [...document.querySelectorAll('#in-owners .in-own')].filter(shown).map(rect),
+    list: rect(document.getElementById('in-list')),
+    card: shown(document.getElementById('in-card')) ? rect(document.getElementById('in-card')) : null,
+    ask: shown(document.querySelector('#in-card .in-ask')),
+    facts: shown(document.querySelector('#in-card .in-facts')),
+    does: [...document.querySelectorAll('#in-card .in-opt-does')].some(shown),
+    buttons: [...document.querySelectorAll('#in-card button.in-opt, #in-list .in-row')].filter(shown)
+      .map(n => Math.round(n.getBoundingClientRect().height)),
+  };
+})()
+"""
+
+LONG_TITLE = "fix(viewer): " + "re-settle-the-phone-scroll-position-" * 8
+LONG_DETAIL = "x" * 2000
+
+
+def _long_row(snapshot: dict) -> dict:
+    template = snapshot["tickets"][0]
+    snapshot["tickets"] = snapshot["tickets"] + [dict(
+        template, repo="acme/app", ticket_id="104", state="stuck", title=LONG_TITLE, state_age_seconds=50000,
+        wait={"why": "stuck", "comment_id": None, "detail": LONG_DETAIL}, actions=["retry", "close", "hand-off"])]
+    return snapshot
+
+
+def _pick(chrome: _Chrome, ticket: str) -> None:
+    chrome.run(f"document.querySelector('#in-list li[data-key=\"acme/app#{ticket}\"]').click(); true")
+    chrome.wait_for("!!document.querySelector('#in-card .in-ask')", "the card drew the picked row")
+
+
+def test_inbox_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _chrome(tmp_path, snapshot=_long_row(_snapshot(tmp_path))) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "inbox.html")
+        _pick(chrome, "104")
+        page = chrome.run(INBOX)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert page["cells"] == ["yours", "driver", "another", "machine"]
+    boxes = page["cellBoxes"]
+    assert len({box[1] for box in boxes}) == 1 and boxes[0][0] == 24 and boxes[-1][2] == 1440 - 24, boxes
+    list_, card = page["list"], page["card"]
+    free = (1440 - 48 - 16) - (380 + 600)
+    assert list_[0] == 24 and abs((list_[2] - list_[0]) - (380 + free / 1000)) <= 1, list_
+    assert card[0] == list_[2] + 16 and card[1] == list_[1] and card[2] == 1440 - 24, card
+    assert page["ask"] and page["facts"] and page["does"]
+
+
+def test_inbox_wraps_at_390_with_the_card_first_and_no_horizontal_scroll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=_long_row(_snapshot(tmp_path))) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        unpicked = chrome.run(INBOX)
+        _pick(chrome, "104")
+        page = chrome.run(INBOX)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert unpicked["card"] is None
+    assert page["cells"] == ["yours", "driver"]
+    assert page["card"][3] <= page["list"][1], (page["card"], page["list"])
+    assert page["card"][0] == page["list"][0] == 12 and page["card"][2] == page["list"][2] == 390 - 12
+    assert page["ask"] and not page["facts"] and not page["does"]
+    assert page["buttons"] and min(page["buttons"]) >= 44, page["buttons"]

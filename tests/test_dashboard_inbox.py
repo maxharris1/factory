@@ -13,6 +13,7 @@ from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import inbox, mc_shell
 from lib.dashboard_static import read_asset
 from lib.max_actions import ACTIONS, WHYS, Wait, applicable
+from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
 
@@ -105,7 +106,7 @@ def test_each_waiting_row_appears_once_under_its_kind(every_why: dict) -> None:
     for hidden in ("the duplicate", "title waiting-external", "no wait", "NO-WAIT"):
         assert hidden not in html, hidden
     assert "This screen is not built yet." not in html
-    assert '<h1 class="vh">Inbox</h1>' in html
+    assert '<h1 class="in-h1">Inbox</h1>' in html
 
 
 def test_every_why_but_waiting_external_has_one_kind() -> None:
@@ -481,7 +482,7 @@ def test_every_inbox_container_spans_the_main_grid(every_why: dict) -> None:
     def spans(cls: str) -> bool:
         decls = [body for sel, body in rules if f".{cls}" in [s.strip() for s in sel.split(",")]]
         return any("grid-column:1/-1" in d or "position:absolute" in d for d in decls)
-    assert tops == ["vh", "in-yours"]
+    assert tops == ["in-top", "in-owners", "in-yours"]
     assert [cls for cls in tops if not spans(cls)] == []
 
 
@@ -802,3 +803,135 @@ def test_posted_does_not_stay_once_the_rows_wait_moves_on(tmp_path: Path, seeded
     out = _posted_then(tmp_path, snapshot, "answer", "Use sqlite.", [["poll", moved], ["settle", None]])
     assert POSTED not in out["text"]["in-card"]
     assert _acts(out["html"]["in-card"]) == [("ok", "Merge OK"), ("close", "Close")]
+
+
+ARTBOARD = Path(__file__).resolve().parents[1] / "docs/design/mission-control/rethink/reference/artboards/Main.dc.html"
+
+
+def _owners(html: str) -> str:
+    return re.search(r'<div class="in-owners" id="in-owners">(.*?)</div><div class="in-yours">', html).group(1)
+
+
+def _cells(owners: str) -> list[tuple[str, str, str, str]]:
+    return [(key, count, htmllib.unescape(label), htmllib.unescape(note)) for key, count, label, note in re.findall(
+        r'data-owner="([^"]*)"><span class="in-own-n[^"]*">([^<]*)</span><b>([^<]*)</b>'
+        r'<span class="in-own-note">([^<]*)</span>', owners)]
+
+
+def _feeder(items: list[dict]) -> dict:
+    return {"eligible": len(items), "fed": 0, "waiting_capacity": 0, "waiting_blocked": 0, "items": items}
+
+
+@pytest.fixture(scope="module")
+def counted(stopped: dict) -> dict:
+    snapshot = copy.deepcopy(stopped)
+    snapshot["driver_inbox"] = [{"detail": "a"}, {"detail": "b"}]
+    snapshot["attention"] = dict(snapshot.get("attention") or {}, driver={"more": 1})
+    snapshot["feeder"] = _feeder([{"repo": "acme/app", "issue": str(n), "state": state, "blocked_by": []}
+                                  for n, state in enumerate(("waiting-blocked", "waiting-blocked", "fed"))])
+    snapshot["health"] = dict(snapshot["health"], known=True, components=[
+        machine_test._row("waiter", "down"), machine_test._row("relay", "down", configured=False),
+        machine_test._row("poller", "up")])
+    return snapshot
+
+
+def test_the_owner_cells_count_the_snapshot(counted: dict) -> None:
+    html = render_pages(counted)["inbox.html"]
+    owners = _owners(html)
+    assert _cells(owners) == [
+        ("yours", "4", "Yours", "a call only you can make"),
+        ("driver", "3", "The driver's", "flagged for the driver"),
+        ("another", "2", "On another ticket", "see what each one waits for →"),
+        ("machine", "1", "The machine", "out of reach: fix it there →"),
+    ]
+    pulse = mc_shell.pulse_model(counted)
+    assert (pulse.you, pulse.driver, pulse.down) == (4, 3, 1)
+    assert re.findall(r'<a class="in-own" href="([^"]*)"', owners) == ["backlog.html", "machine.html"]
+    assert '<div class="in-own" data-owner="driver">' in owners
+
+
+def test_owner_cells_the_snapshot_cannot_count_read_unknown(empty: dict) -> None:
+    snapshot = copy.deepcopy(empty)
+    snapshot.pop("driver_inbox", None)
+    snapshot["feeder"] = None
+    snapshot["health"] = dict(snapshot["health"], known=False, components=[])
+    assert [(key, count, note) for key, count, _, note in _cells(_owners(render_pages(snapshot)["inbox.html"]))] == [
+        ("yours", "0", "a call only you can make"), ("driver", "unknown", "flagged for the driver"),
+        ("another", "unknown", "see what each one waits for →"), ("machine", "unknown", "its state is unknown →")]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["seeded", "empty", "hostile", "every_why", "counted"])
+def test_the_script_owner_cells_are_the_server_cells(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    out = _script(tmp_path, snapshot, ["in-owners", "in-list"])
+    assert out["html"]["in-owners"] == _owners(render_pages(snapshot)["inbox.html"])
+
+
+@needs_node
+def test_the_card_reads_its_kind_and_the_facts_to_decide(tmp_path: Path, seeded: dict) -> None:
+    row = dict(_waiting(seeded["tickets"][0], "stuck", comment_id=None, detail="the detail"), round=2)
+    snapshot = _sole(seeded, row)
+    snapshot["feeder"] = _feeder([
+        {"repo": "acme/app", "issue": "9", "state": "waiting-blocked",
+         "blocked_by": [{"kind": "ticket", "ref": "acme/app#7", "path": None, "note": None}]},
+        {"repo": "acme/app", "issue": "10", "state": "waiting-blocked",
+         "blocked_by": [{"kind": "ticket", "ref": "ACME/App#7", "path": None, "note": None}]},
+        {"repo": "acme/app", "issue": "11", "state": "waiting-blocked",
+         "blocked_by": [{"kind": "ticket", "ref": "acme/app#8", "path": None, "note": None}]},
+    ])
+    card = _card(tmp_path, snapshot, SESSION)["html"]["in-card"]
+    assert '<span class="in-chip stop">stuck</span>' in card
+    facts = re.findall(r'<span class="in-fk">([^<]*)</span><span class="in-fv">([^<]*)</span>', card)
+    assert facts == [("where it stands", "waiting-max · round 2"),
+                     ("holds up", "2 tickets wait on this one: app#9, app#10")]
+    snapshot["feeder"]["items"] = []
+    card = _card(tmp_path, snapshot, SESSION)["html"]["in-card"]
+    assert ("holds up", "Nothing.") in re.findall(r'<span class="in-fk">([^<]*)</span><span class="in-fv">([^<]*)</span>', card)
+    snapshot["feeder"] = None
+    card = _card(tmp_path, snapshot, SESSION)["html"]["in-card"]
+    assert "holds up" not in card
+
+
+def test_every_kind_of_wait_has_a_chip() -> None:
+    assert set(inbox.CHIPS) == {why for kind in inbox.KINDS for why in kind.whys}
+
+
+ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Overrule", "Let the driver decide", "for all",
+                    "Claude is on these", "no CI runner", "Change the criterion")
+
+
+def _main(html: str) -> str:
+    return html[html.index('<main id="hud"'):html.index("</main>")]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted"])
+def test_no_artboard_sample_or_placeholder_is_rendered(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    main = _main(render_pages(snapshot)["inbox.html"])
+    rows = inbox.waiting_rows(snapshot)
+    pick = [["click", {"attr": {"data-key": inbox.row_key(rows[0])}}], ["settle", None]] if rows else []
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                      ["in-owners", "in-list", "in-card"], [["settle", None]] + pick, evals=SESSION)
+    drawn = [htmllib.unescape(re.sub(r"<[^>]*>", " ", main))] + [out["text"][key] for key in out["text"]]
+    for text in drawn:
+        assert not re.search(r"\[[^\]]*\]", text), text
+        for sample in ARTBOARD_SAMPLES:
+            assert sample not in text, sample
+    counts = [count for _, count, _, _ in _cells(_owners(render_pages(snapshot)["inbox.html"]))]
+    assert counts[0] == str(len(rows))
+
+
+def test_inbox_css_takes_the_artboards_values() -> None:
+    board = re.sub(r":\s+", ":", re.sub(r";\s+", ";", ARTBOARD.read_text()))
+    css = inbox.CSS
+    for value in ("flex:1 1 220px", "flex:0 0 170px", "600 26px/1.15", "flex:1 1 380px", "max-width:480px",
+                  "flex:999 1 600px", "flex:1 1 200px", "#0e0e14", "rgba(255,158,100,.5)", "padding:10px 14px 12px",
+                  "padding:18px 20px 20px", "font-size:19px", "gap:2px 14px"):
+        assert value in board, value
+        assert value in css, value
+    phone = css[css.index("@media (max-width:600px)"):]
+    for rule in ("min-height:44px", "order:-1", "white-space:normal", '.in-own[data-owner="another"]',
+                 '.in-own[data-owner="machine"]', ".in-opt-does", ".in-facts"):
+        assert rule in phone, rule
