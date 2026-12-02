@@ -2464,3 +2464,51 @@ def test_spec_audit_section_names_the_finish_that_calls_it() -> None:
     section = spec.split("\n### QA receipts audit\n", 1)[1].split("\n## ", 1)[0]
     assert "Nothing calls it yet" not in section
     assert "section 4.2.2, Finish" in section
+
+
+def test_requeue_and_launch_failures_log_sanitized_causes_without_links(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        RunnerOutage("timed out at https://storage.googleapis.com/qa/signed?X-Amz-Signature=SECRET sk-ant-xyz")
+    )
+    job = lab.enqueue(ids=1)
+    lab.tick()
+
+    requeued = [line for line in lines if f"qa job {job}: requeued claude-cloud: RunnerOutage: " in line]
+    assert len(requeued) == 1
+    assert "SECRET" not in requeued[0]
+    assert "sk-ant-xyz" not in requeued[0]
+    assert "https://" not in requeued[0]
+    assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+        ("claude-cloud:RunnerOutage",)
+    ]
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        LaunchFailed("workspace trust not accepted https://example.com/secret?sig=abc")
+    )
+    lab.tick(11)
+
+    failed = [line for line in lines if "launch failed on claude-cloud: LaunchFailed: " in line]
+    assert len(failed) == 1
+    assert "sig=abc" not in failed[0]
+    assert "https://" not in failed[0]
+
+
+def test_runner_failover_logs_sanitized_cause(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        RunnerOutage("helper timed out https://storage.googleapis.com/qa?sig=NOPE")
+    )
+    lab.enqueue(ids=1)
+    lab.tick()
+
+    moved = [line for line in lines if "claude-cloud RunnerOutage (" in line and "); moving to cursor-cloud" in line]
+    assert len(moved) == 1
+    assert "NOPE" not in moved[0]
+    assert "https://" not in moved[0]

@@ -58,6 +58,19 @@ DEFAULT_MAX_CLOUD_LANES = 10
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
+_LOG_URL = re.compile(r"(?:https?|s3)://\S+", re.IGNORECASE)
+_LOG_SECRET = re.compile(
+    r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
+    re.IGNORECASE,
+)
+
+
+def _safe_log_detail(exc: Exception, *, max_len: int = 240) -> str:
+    text = _LOG_URL.sub("<url>", str(exc))
+    text = _LOG_SECRET.sub("<redacted>", text)
+    return re.sub(r"\s+", " ", text).strip()[:max_len]
+
+
 _WORDS = {
     "verified": "Verified",
     "failed": "Failed",
@@ -773,6 +786,10 @@ class QaWorker:
                 launched = self.runners[runner].launch(lane)
             except (RunnerOutage, UsageLimit) as exc:
                 if not first:
+                    self.log(
+                        f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
+                        f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                    )
                     self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                     return "gap"
                 with self.queue.connect() as connection:
@@ -789,9 +806,17 @@ class QaWorker:
                 if following is None or not self._move(row, following):
                     self._requeue(job, plan, runner, exc, limited)
                     return "requeued"
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id}: {runner} {type(exc).__name__} "
+                    f"({_safe_log_detail(exc)}); moving to {following}"
+                )
                 runner = following
                 continue
             except Exception as exc:
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
+                    f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                )
                 self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                 return "gap"
             break
@@ -1070,6 +1095,8 @@ class QaWorker:
                     ),
                 )
             connection.commit()
+        if changed:
+            self.log(f"qa job {job.id}: requeued {runner}: {type(exc).__name__}: {_safe_log_detail(exc)}")
         self._plans.pop(plan.detail.run_id, None)
 
     def _move(self, row: LaneRow, runner: str) -> bool:

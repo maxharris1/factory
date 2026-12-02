@@ -3411,3 +3411,33 @@ def test_only_config_dir_targets_switch_the_login_between_pooled_accounts(tmp_pa
         )
         distinct.launch(_lane("lane-distinct", environment="qa-pool"))
         assert _launch_accounts(distinct_state) == [str(account_a), str(account_b)]
+
+
+def test_remote_exec_detects_packed_trust_prompt_and_fails_fast(tmp_path: Path) -> None:
+    assert _claude_cloud_exec._looks_like_trust_prompt(PACKED_TRUST_PROMPT)
+    assert not _claude_cloud_exec._looks_like_trust_prompt(MEASURED_780_TRANSCRIPT)
+    assert not _claude_cloud_exec._looks_like_trust_prompt('{"ok": true, "title": "Quick safety check trust this folder"}')
+    transport, bot_state = _bot_transport(tmp_path)
+    (bot_state / "mode.json").write_text(json.dumps({"trust_prompt": "packed"}), encoding="utf-8")
+
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+        _ssh_runner(tmp_path, transport).launch(_lane("lane-packed-remote"))
+
+
+def test_remote_timeout_includes_sanitized_pty_output_without_leaking_links() -> None:
+    reply = _reply(
+        "timeout",
+        error="claude --cloud launch timed out",
+        output="Waiting on prompt https://storage.googleapis.com/bucket?X-Amz-Signature=TOPSECRET sk-ant-secret123",
+    )
+    helper = _RemoteHelper(BOT_TARGET, _FakeTransport(reply=reply))
+
+    with pytest.raises(RunnerOutage) as exc_info:
+        helper.run(
+            _claude_cloud_exec.VersionRequest(claude_binary="claude", config_dir=None, timeout=5.0),
+            timeout=10.0,
+        )
+    message = str(exc_info.value)
+    assert "output: Waiting on prompt <url> <redacted>" in message
+    assert "TOPSECRET" not in message
+    assert "sk-ant-secret123" not in message

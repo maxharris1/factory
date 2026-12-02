@@ -297,11 +297,25 @@ def launch_fields(output: str) -> tuple[str | None, str | None, str]:
     return agent_id, view_url, machine
 
 
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    return re.compile(r"\s*".join(re.escape(word) for word in phrase.split()), re.IGNORECASE)
+
+
+# Claude Code's PTY renderer can drop the spaces between words, never the letters inside one.
+_TRUST_PROMPT_MARKERS = (
+    (_phrase_pattern("quick safety check"), _phrase_pattern("trust this folder")),
+    (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),
+    (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
+)
+_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session\s*:", re.IGNORECASE)
+
+
 def _looks_like_trust_prompt(text: str) -> bool:
-    low = _strip_ansi(text).lower()
-    if "quick safety check" in low and ("trust this folder" in low or "project you created" in low):
-        return True
-    return "yes, i trust this folder" in low and "no, exit" in low
+    plain = _strip_ansi(text)
+    if plain.lstrip().startswith("{"):
+        return False
+    before_launch = _CLOUD_SESSION_CREATED.split(plain, maxsplit=1)[0]
+    return any(all(marker.search(before_launch) for marker in group) for group in _TRUST_PROMPT_MARKERS)
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 240) -> str:

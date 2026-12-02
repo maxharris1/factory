@@ -711,7 +711,12 @@ def _helper_script() -> str:
 
 
 def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
-    return RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {_reply_error(reply)}")
+    detail = _reply_error(reply)
+    if reply.get("kind") == "timeout":
+        snippet = _sanitize_error_text(_reply_text(reply, "output"))
+        if snippet:
+            detail = f"{detail}; output: {snippet}"
+    return RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
 
 
 def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
@@ -1240,8 +1245,11 @@ class ClaudeCloudRunner:
                 ) from None
             except FileNotFoundError:
                 raise RunnerOutage("claude binary is not installed") from None
-            except subprocess.TimeoutExpired:
-                raise RunnerOutage("claude --cloud launch timed out") from None
+            except subprocess.TimeoutExpired as exc:
+                raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
+                snippet = _sanitize_error_text(raw_out)
+                msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
+                raise RunnerOutage(msg) from None
             except OSError as exc:
                 raise RunnerOutage(f"claude invocation failed: {exc}") from None
             return _started(proc, str(checkout), account.config_dir)
