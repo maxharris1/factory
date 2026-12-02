@@ -1218,82 +1218,101 @@ class LivePollSource:
         """Open PRs that may start tracking; exclude, (repo lowercased, PR
         number) pairs already tracked, are skipped unread (#108: a tracked
         PR is read by tracked_tickets on its own cadence)."""
+        projects = [
+            project
+            for project in self.config.projects
+            if not project.linear_project_ids
+        ]
         tickets: list[TrackedTicket] = []
-        for project in self.config.projects:
-            if project.linear_project_ids:
-                continue
+        for outcome in self.fan_out(
+            projects,
+            lambda project: self._project_candidates(project, label_prefix, exclude),
+        ):
+            if isinstance(outcome, Exception):
+                raise outcome
+            tickets.extend(outcome)
+        return tuple(tickets)
+
+    def _project_candidates(
+        self,
+        project: Project,
+        label_prefix: str,
+        exclude: frozenset[tuple[str, str]],
+    ) -> list[TrackedTicket]:
+        tickets: list[TrackedTicket] = []
+        try:
+            factory = self._factory(project)
+        except Exception as exc:
+            self._record(project.repo, "-", exc)
+            return []
+        if factory.tickets != "github":
+            return []
+        endpoint = f"repos/{project.repo}/issues?state=open&per_page=100"
+        try:
+            pages = self._gh_list(endpoint)
+        except Exception as exc:
+            self._record(project.repo, "-", exc)
+            return []
+        listed: set[str] = set()
+        for item in pages:
             try:
-                factory = self._factory(project)
+                raw_items = _array(item, "GitHub issue page")
             except Exception as exc:
                 self._record(project.repo, "-", exc)
                 continue
-            if factory.tickets != "github":
-                continue
-            endpoint = f"repos/{project.repo}/issues?state=open&per_page=100"
-            try:
-                pages = self._gh_list(endpoint)
-            except Exception as exc:
-                self._record(project.repo, "-", exc)
-                continue
-            listed: set[str] = set()
-            for item in pages:
+            for raw in raw_items:
                 try:
-                    raw_items = _array(item, "GitHub issue page")
+                    issue = _object(raw, "GitHub issue")
+                    if "pull_request" not in issue:
+                        continue
+                    # Issue #59: a ready_starts_review project builds its
+                    # PRs outside the queue, so nothing writes the
+                    # orch:state/ label before tracking starts. Its open
+                    # PRs are candidates on a parseable ready;
+                    # Dispatcher._starts_tracking then admits them only
+                    # on a trusted builder ready naming the PR head
+                    # (admitted_by_ready: a Grok brief/go does not count). Other projects stay label-only and
+                    # pay no comment read here.
+                    labelled = _has_label(issue.get("labels"), label_prefix)
+                    if not labelled and not project.ready_starts_review:
+                        continue
+                    number = str(
+                        _positive_int(issue.get("number"), "issue number")
+                    )
+                    listed.add(number)
+                    if (project.repo.lower(), number) in exclude:
+                        continue
+                    comments = (
+                        None
+                        if labelled
+                        else self._comments_for(project.repo, number, issue)
+                    )
+                    if comments is not None and not _has_ready(comments):
+                        continue
+                    ticket = self._github_ticket(
+                        project,
+                        factory,
+                        number,
+                        comments=comments,
+                        listed=issue,
+                    )
+                    if not labelled:
+                        # Not cached: the flag describes this
+                        # discovery, not the PR snapshot.
+                        ticket = replace(ticket, admitted_by_ready=True)
+                    tickets.append(ticket)
                 except Exception as exc:
-                    self._record(project.repo, "-", exc)
-                    continue
-                for raw in raw_items:
-                    try:
-                        issue = _object(raw, "GitHub issue")
-                        if "pull_request" not in issue:
-                            continue
-                        # Issue #59: a ready_starts_review project builds its
-                        # PRs outside the queue, so nothing writes the
-                        # orch:state/ label before tracking starts. Its open
-                        # PRs are candidates on a parseable ready;
-                        # Dispatcher._starts_tracking then admits them only
-                        # on a trusted builder ready naming the PR head
-                        # (admitted_by_ready: a Grok brief/go does not count). Other projects stay label-only and
-                        # pay no comment read here.
-                        labelled = _has_label(issue.get("labels"), label_prefix)
-                        if not labelled and not project.ready_starts_review:
-                            continue
-                        number = str(
-                            _positive_int(issue.get("number"), "issue number")
-                        )
-                        listed.add(number)
-                        if (project.repo.lower(), number) in exclude:
-                            continue
-                        comments = (
-                            None
-                            if labelled
-                            else self._comments_for(project.repo, number, issue)
-                        )
-                        if comments is not None and not _has_ready(comments):
-                            continue
-                        ticket = self._github_ticket(
-                            project,
-                            factory,
-                            number,
-                            comments=comments,
-                            listed=issue,
-                        )
-                        if not labelled:
-                            # Not cached: the flag describes this
-                            # discovery, not the PR snapshot.
-                            ticket = replace(ticket, admitted_by_ready=True)
-                        tickets.append(ticket)
-                    except Exception as exc:
-                        if isinstance(exc, _TerminalTicket):
-                            continue
-                        ticket_id = _ticket_hint(raw)
-                        self._record(project.repo, ticket_id, exc)
+                    if isinstance(exc, _TerminalTicket):
+                        continue
+                    ticket_id = _ticket_hint(raw)
+                    self._record(project.repo, ticket_id, exc)
+        with self._state_lock:
             self._candidate_comments = {
                 key: held
                 for key, held in self._candidate_comments.items()
                 if key[0] != project.repo.lower() or key[1] in listed
             }
-        return tuple(tickets)
+        return tickets
 
     def _comments_for(
         self, repo: str, number: str, issue: dict[str, Any]
@@ -1306,7 +1325,8 @@ class LivePollSource:
             return held[2]
         comments = self.github.list_comments(repo, number)
         if valid:
-            self._candidate_comments[key] = (*stamp, comments)
+            with self._state_lock:
+                self._candidate_comments[key] = (*stamp, comments)
         return comments
 
     @contextmanager
