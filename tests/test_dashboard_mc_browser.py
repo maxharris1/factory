@@ -598,6 +598,10 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
     assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
 
 
+def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:
+    _rerendered(chrome, site, "tickets.html")
+
+
 def test_card_strips_do_not_restart_across_a_table_round_trip_and_a_hidden_poll(tmp_path: Path) -> None:
     with _chrome(tmp_path, clock=True) as (chrome, site):
         _open(chrome, site, "tickets.html")
@@ -608,8 +612,7 @@ def test_card_strips_do_not_restart_across_a_table_round_trip_and_a_hidden_poll(
         _rerendered(chrome, site, "tickets.html")
         _pick_view(chrome, "board")
         time.sleep(0.3)
-        # A pinned clock stalls the frame loop, so only a poll's PX.bind() paints the board drawn while hidden.
-        _rerendered(chrome, site, "tickets.html")
+        _paint_under_a_pinned_clock(chrome, site)
         time.sleep(0.3)
         after = chrome.run(FRAMES)
     assert LIVE_CARD in before and all(strip["lit"] for strip in before.values()), before
