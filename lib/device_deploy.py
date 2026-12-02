@@ -41,10 +41,11 @@ checkout) is moved by that bot's waiter with the same git steps
 
 deploy/self-heal.sh starts this pass detached after each box pass, so a
 slow clone never delays the box. A pass that finds device-deploy.lock held
-exits at once. Every pass converges from what it observes, so a crashed
-pass (a target left deploying) is repaired by the next one. Git runs with no
-token or webhook variable in its environment, and only exit codes and our
-own reasons are logged.
+exits at once. An update-code settings request (lib/device_requests.py)
+runs the same pass for one device's targets. Every pass converges from
+what it observes, so a crashed pass (a target left deploying) is repaired
+by the next one. Git runs with no token or webhook variable in its
+environment, and only exit codes and our own reasons are logged.
 """
 
 from __future__ import annotations
@@ -268,15 +269,17 @@ def run_pass(
     transport: CaptureTransport,
     now: Callable[[], float] = time.time,
     dry_run: bool = False,
+    only: str | None = None,
 ) -> list[Result]:
-    found = targets(config)
+    every = targets(config)
+    found = [t for t in every if only is None or t.device == only]
     seen = dict(zip((t.key for t in found), _each(lambda t: observe(transport, t, pinned), found)))
     results: dict[tuple[str, str], Result] = {}
     deploying: list[Target] = []
     with queue.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         device_sync.ensure(connection)
-        device_sync.forget_except(connection, seen, (orch_host(config),))
+        device_sync.forget_except(connection, (t.key for t in every), (orch_host(config),))
         known = {(row.device, row.bot): row for row in device_sync.read(connection)}
         when = now()
         for target in found:
@@ -396,6 +399,63 @@ def report(
         save_state(state_path, state)
 
 
+class NoCheckout(Exception):
+    pass
+
+
+def deploy_devices(
+    *,
+    state_dir: Path,
+    db: Path,
+    checkout: Path,
+    machines: MachinesConfig | None,
+    orch: Path,
+    clock: Callable[[], float],
+    transport: CaptureTransport,
+    only: str | None = None,
+    dry_run: bool = False,
+) -> list[Result] | None:
+    """One pass over every target, or only `only`'s; None when another pass holds the lock."""
+    found = targets(machines)
+    if only is not None and not any(t.device == only for t in found):
+        return []
+    if not found:
+        if db.is_file():
+            with SQLiteJobQueue(db, clock=clock).connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                device_sync.forget_except(connection, (), (orch_host(machines),))
+                connection.commit()
+        return []
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with open(state_dir / LOCK_NAME, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        sha = health.checkout_sha(checkout)
+        repo = own_repo(checkout)
+        if sha is None or repo is None:
+            raise NoCheckout("cannot read the box checkout's HEAD or origin")
+        webhook = _webhook(orch)
+        environ = dict(os.environ)
+        for name in (*TOKEN_NAMES, *webhook.secret_names):
+            os.environ.pop(name, None)
+        results = run_pass(
+            SQLiteJobQueue(db, clock=clock),
+            machines,
+            sha=sha,
+            url=url_template(None).format(repo=repo),
+            pinned=pinned_files(checkout),
+            transport=transport,
+            now=clock,
+            dry_run=dry_run,
+            only=only,
+        )
+        report(results, state_dir, sha=sha, device=orch_host(machines),
+               webhook=webhook, environ=environ, now=clock(), dry_run=dry_run)
+    return results
+
+
 USAGE = """\
 orch heal devices [--state DIR] [--db PATH] [--checkout DIR] [--machines PATH]
                   [--orch PATH] [--dry-run]
@@ -417,41 +477,19 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         return exc.code if isinstance(exc.code, int) else 2
     state_dir = args.state or Path(os.environ.get("ORCH_STATE_DIR")
                                    or Path.home() / ".local/state/factory")
-    state_dir.mkdir(parents=True, exist_ok=True)
     checkout = args.checkout.resolve()
-    machines = health.load_machines(args.machines)
-    db = args.db or Path(os.environ.get("ORCH_DB") or state_dir / "orch.db")
-    if not targets(machines):
-        if db.is_file():
-            with SQLiteJobQueue(db, clock=clock).connect() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                device_sync.forget_except(connection, (), (orch_host(machines),))
-                connection.commit()
-        return 0
-    with open(state_dir / LOCK_NAME, "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0
-        sha = health.checkout_sha(checkout)
-        repo = own_repo(checkout)
-        if sha is None or repo is None:
-            print("orch heal devices: cannot read the box checkout's HEAD or origin", flush=True)
-            return 1
-        webhook = _webhook(args.orch if args.orch is not None else checkout / "orch.yml")
-        environ = dict(os.environ)
-        for name in (*TOKEN_NAMES, *webhook.secret_names):
-            os.environ.pop(name, None)
-        results = run_pass(
-            SQLiteJobQueue(db, clock=clock),
-            machines,
-            sha=sha,
-            url=url_template(None).format(repo=repo),
-            pinned=pinned_files(checkout),
+    try:
+        deploy_devices(
+            state_dir=state_dir,
+            db=args.db or Path(os.environ.get("ORCH_DB") or state_dir / "orch.db"),
+            checkout=checkout,
+            machines=health.load_machines(args.machines),
+            orch=args.orch if args.orch is not None else checkout / "orch.yml",
+            clock=clock,
             transport=transport if transport is not None else SshTransport(),
-            now=clock,
             dry_run=args.dry_run,
         )
-        report(results, state_dir, sha=sha, device=orch_host(machines),
-               webhook=webhook, environ=environ, now=clock(), dry_run=args.dry_run)
+    except NoCheckout as exc:
+        print(f"orch heal devices: {exc}", flush=True)
+        return 1
     return 0

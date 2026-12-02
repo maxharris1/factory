@@ -127,10 +127,10 @@ def fleet(tmp_path: Path):
 
 
 def run(origin: Origin, transport: LocalTransport, config: MachinesConfig, queue: SQLiteJobQueue,
-        *, pinned: Pinned | None = None, dry_run: bool = False):
+        *, pinned: Pinned | None = None, dry_run: bool = False, only: str | None = None):
     return device_deploy.run_pass(
         queue, config, sha=origin.new, url=origin.url,
-        pinned=pinned or Pinned("x", {}, {}), transport=transport, dry_run=dry_run,
+        pinned=pinned or Pinned("x", {}, {}), transport=transport, dry_run=dry_run, only=only,
     )
 
 
@@ -677,3 +677,69 @@ def test_cli_runs_one_pass_and_skips_when_the_lock_is_held(tmp_path: Path, fleet
 
     assert device_deploy.main(argv, transport=transport) == 0
     assert on_main_at(tmp_path / "cli" / "claude-bot" / "factory", origin.new)
+
+
+def seed_row(queue: SQLiteJobQueue, device: str, bot: str = "claude-bot") -> None:
+    with queue.connect() as connection:
+        device_sync.upsert(connection, device=device, bot=bot, harness="claude",
+                           checkout="/srv/factory", target="a" * 40, sha="a" * 40,
+                           state=device_sync.LAGGING, detail="", now=1)
+        connection.commit()
+
+
+def test_a_pass_for_one_device_moves_only_its_checkout_and_keeps_every_other_row(
+    tmp_path: Path, fleet
+) -> None:
+    origin, transport, config, queue, _home = fleet
+    for name in ("pc", "lab"):
+        seed_row(queue, name)
+
+    results = run(origin, transport, config, queue, only="mac")
+
+    assert [(r.target.device, r.state) for r in results] == [("mac", "synced")]
+    assert on_main_at(checkout(tmp_path, "mac"), origin.new)
+    assert not checkout(tmp_path, "pc").exists() and not checkout(tmp_path, "lab").exists()
+    assert {alias for alias, _ in transport.scripts} == {"mac-claude-bot"}
+    assert states(queue) == {("pc", "claude-bot"): "lagging", ("lab", "claude-bot"): "lagging",
+                             ("mac", "claude-bot"): "synced"}
+
+
+def deploy_devices(tmp_path: Path, fleet, **kwargs):
+    origin, transport, config, queue, _home = fleet
+    return device_deploy.deploy_devices(
+        state_dir=tmp_path / "dd-state", db=queue.path, checkout=kwargs.pop("checkout", origin.work),
+        machines=config, orch=tmp_path / "absent-orch.yml", clock=lambda: 100.0,
+        transport=transport, **kwargs)
+
+
+def test_deploying_a_device_with_no_target_touches_nothing(tmp_path: Path, fleet) -> None:
+    _origin, transport, _config, queue, _home = fleet
+    seed_row(queue, "lab")
+
+    assert deploy_devices(tmp_path, fleet, only="box") == []
+    assert deploy_devices(tmp_path, fleet, only="off") == []
+    assert transport.scripts == []
+    assert not (tmp_path / "dd-state").exists()
+    assert list(states(queue)) == [("lab", "claude-bot")]
+
+
+def test_deploying_one_device_while_a_pass_holds_the_lock_is_none(tmp_path: Path, fleet) -> None:
+    import fcntl
+
+    _origin, transport, _config, _queue, _home = fleet
+    state = tmp_path / "dd-state"
+    state.mkdir()
+
+    with open(state / device_deploy.LOCK_NAME, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert deploy_devices(tmp_path, fleet, only="mac") is None
+    assert transport.scripts == []
+
+
+def test_deploying_without_a_readable_box_checkout_raises(tmp_path: Path, fleet) -> None:
+    not_git = tmp_path / "not-git"
+    not_git.mkdir()
+
+    with pytest.raises(device_deploy.NoCheckout,
+                       match="cannot read the box checkout's HEAD or origin"):
+        deploy_devices(tmp_path, fleet, only="mac", checkout=not_git)

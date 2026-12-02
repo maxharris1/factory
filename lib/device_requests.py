@@ -11,9 +11,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lib import health, heal
+from lib import device_deploy, device_sync, health, heal, self_deploy
 from lib.dashboard_config import is_approver
 from lib.machines_yml import orch_host
+from lib.remote import SshTransport
 from lib.settings_apply import (
     APPLIED,
     FAILED,
@@ -31,10 +32,26 @@ from lib.wait import OWNING_BOTS
 if TYPE_CHECKING:
     from lib.orch_yml import OrchConfig
 
+RESTART = "restart"
+UPDATE_CODE = "update-code"
 WAITERS = "waiters"
 COMPONENTS = frozenset({*heal.HOST_SERVICES, *(f"waiter:{bot}" for bot in OWNING_BOTS), WAITERS})
-KEYS = frozenset({"id", "actor", "requested_at", "target", "device", "component"})
+FIELDS = ("id", "actor", "requested_at", "device", "component")
+KEYS = {
+    RESTART: frozenset({"target", *FIELDS}),
+    UPDATE_CODE: frozenset({"target", *FIELDS} - {"component"}),
+}
 MAX_AGE_SECONDS = 15 * 60
+HOST_RESULTS: Mapping[str, tuple[str, bool]] = {
+    self_deploy.DEPLOYED: (APPLIED, True),
+    self_deploy.UP_TO_DATE: (APPLIED, True),
+    self_deploy.SKIPPED: (PENDING, False),
+    self_deploy.REFUSED: (REFUSED, False),
+    self_deploy.CONFLICT: (REFUSED, False),
+    self_deploy.FETCH_FAILED: (FAILED, False),
+    self_deploy.ROLLED_BACK: (FAILED, False),
+    self_deploy.INSTALL_FAILED: (FAILED, True),
+}
 
 
 @dataclass(frozen=True)
@@ -44,6 +61,20 @@ class RestartRequest:
     requested_at: str
     device: str
     component: str
+
+
+@dataclass(frozen=True)
+class UpdateCodeRequest:
+    id: str
+    actor: str
+    requested_at: str
+    device: str
+
+
+@dataclass(frozen=True)
+class Deploys:
+    orch_host: Callable[[str], self_deploy.Outcome]
+    remote: Callable[[str], list[device_deploy.Result] | None]
 
 
 @dataclass(frozen=True)
@@ -76,11 +107,11 @@ def _asked(requested_at: str) -> float:
     return calendar.timegm(time.strptime(requested_at, "%Y-%m-%dT%H:%M:%SZ"))
 
 
-def parse(data: dict, stem: str) -> RestartRequest:
-    if frozenset(data) != KEYS:
+def parse(data: dict, stem: str) -> RestartRequest | UpdateCodeRequest:
+    if frozenset(data) != KEYS[data["target"]]:
         raise BadRequest("bad-keys")
-    for key in ("id", "actor", "requested_at", "device", "component"):
-        if not isinstance(data[key], str):
+    for key in FIELDS:
+        if key in data and not isinstance(data[key], str):
             raise BadRequest(f"bad-{key}")
     if data["id"] != stem:
         raise BadRequest("id-not-file-name")
@@ -88,9 +119,12 @@ def parse(data: dict, stem: str) -> RestartRequest:
         _asked(data["requested_at"])
     except ValueError:
         raise BadRequest("bad-requested_at") from None
+    fields = {k: v for k, v in data.items() if k != "target"}
+    if data["target"] == UPDATE_CODE:
+        return UpdateCodeRequest(**fields)
     if data["component"] not in COMPONENTS:
         raise BadRequest("bad-component")
-    return RestartRequest(**{k: v for k, v in data.items() if k != "target"})
+    return RestartRequest(**fields)
 
 
 def host_for(machines: Path, orch_config: OrchConfig | None, config_dir: Path, state_dir: Path, db: Path,
@@ -135,7 +169,8 @@ def budget_labels_by_service(host: Host, device: str) -> dict[str, tuple[str, ..
     return {service: tuple(found) for service, found in labels.items() if service in serving}
 
 
-def _refusal(request: RestartRequest, host: Host, approver: str, now: float) -> str | None:
+def _refusal(request: RestartRequest | UpdateCodeRequest, host: Host, approver: str,
+             now: float) -> str | None:
     if not is_approver(request.actor, approver):
         return "not-approver"
     if request.device not in host.devices:
@@ -231,3 +266,79 @@ def apply_restart(request: RestartRequest, *, look: Callable[[float], Host] | No
     result, error = _outcome(verdicts, failures)
     pending = tuple(note for verdict, note in verdicts if verdict is Verdict.PENDING)
     return entry(result, error, tuple(restarted), pending)
+
+
+def _host_outcome(outcome: self_deploy.Outcome) -> tuple[str, str | None, str | None, str | None]:
+    result, at_new = HOST_RESULTS.get(outcome.kind, (FAILED, False))
+    error = None if result == APPLIED else (
+        f"{outcome.kind}: {outcome.detail}" if outcome.detail else outcome.kind)
+    if not at_new:
+        return result, error, None, None
+    return result, error, outcome.old[:12] or None, outcome.new[:12] or None
+
+
+def _remote_outcome(device: str, results: list[device_deploy.Result] | None
+                    ) -> tuple[str, str | None, str | None]:
+    if results is None:
+        return PENDING, "a device deploy pass is running", None
+    if not results:
+        return REFUSED, "not in the pool", None
+    by_state: dict[str, list[device_deploy.Result]] = {}
+    for result in results:
+        by_state.setdefault(result.state, []).append(result)
+    if set(by_state) == {device_sync.SYNCED}:
+        return APPLIED, None, (results[0].sha or "")[:12] or None
+    if device_sync.UNREACHABLE in by_state:
+        away = by_state[device_sync.UNREACHABLE][0]
+        return REFUSED, f"{device} is out of reach: {away.detail}", None
+    if device_sync.REFUSED in by_state:
+        return REFUSED, "; ".join(f"{r.target.bot}: {r.detail}"
+                                  for r in by_state[device_sync.REFUSED]), None
+    return PENDING, "; ".join(f"{r.target.bot} {r.state}" + (f": {r.detail}" if r.detail else "")
+                              for r in results if r.state != device_sync.SYNCED), None
+
+
+def apply_update(request: UpdateCodeRequest, *, look: Callable[[float], Host] | None,
+                 deploys: Deploys | None, approver: str, clock: Callable[[], float]) -> AuditEntry:
+    now = clock()
+
+    def entry(result: str, error: str | None, previous: str | None = None,
+              new: str | None = None) -> AuditEntry:
+        return AuditEntry(
+            id=request.id, actor=_clip(request.actor), requested_at=request.requested_at,
+            applied_at=heal.stamp(now), device=_clip(request.device), field="code",
+            previous=previous, new=new, result=result, error=error, target=UPDATE_CODE)
+
+    if look is None or deploys is None:
+        return entry(REFUSED, "update-unavailable")
+    host = look(now)
+    refusal = _refusal(request, host, approver, now)
+    if refusal is not None:
+        return entry(REFUSED, refusal)
+    if request.device == host.device:
+        return entry(*_host_outcome(deploys.orch_host(request.device)))
+    try:
+        results = deploys.remote(request.device)
+    except device_deploy.NoCheckout as exc:
+        return entry(FAILED, str(exc))
+    result, error, new = _remote_outcome(request.device, results)
+    return entry(result, error, None, new)
+
+
+def moved_here(entry: AuditEntry) -> bool:
+    return entry.target == UPDATE_CODE and entry.previous is not None and entry.previous != entry.new
+
+
+def deploys_for(machines: Path, orch: Path, state_dir: Path, db: Path, environ: Mapping[str, str],
+                clock: Callable[[], float]) -> Deploys:
+    def on_orch_host(device: str) -> self_deploy.Outcome:
+        return self_deploy.deploy(self_deploy.ROOT, state_dir, device=device, environ=environ,
+                                  webhook=heal._webhook(orch), now=clock())
+
+    def remote(device: str) -> list[device_deploy.Result] | None:
+        return device_deploy.deploy_devices(
+            state_dir=state_dir, db=db, checkout=self_deploy.ROOT,
+            machines=health.load_machines(machines), orch=orch, clock=clock,
+            transport=SshTransport(), only=device)
+
+    return Deploys(orch_host=on_orch_host, remote=remote)
