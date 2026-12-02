@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from lib.dispatch.constants import FINISHED_STATES, HANDED_OFF_EXTERNALLY
-from lib.dispatch.decisions import Decision, answer_blocks, answer_text, record_decisions
+from lib.dispatch.decisions import Decision, answer_blocks, answer_text, explicit_choice, record_decisions
 from lib.dispatch.helpers import (
     _ANSWERS,
     _REGISTERING_ACTIONS,
@@ -299,12 +299,16 @@ class QuestionsMixin:
             ticket, comment, fields, "grok-bot", role="orchestrator"
         ):
             return True, "rejected-answers-author"
-        if self._parked_for_max(ticket) == "repeat":
+        explicit = explicit_choice(comment.body)
+        criterion = explicit is not None and explicit[0].lower() == "change the criterion"
+        if criterion and not explicit[1].strip():
+            return True, "rejected-criterion-words"
+        if not criterion and self._parked_for_max(ticket) == "repeat":
             self._wake_comment_problem(
                 ticket, comment, "go-not-from-approver", "answers-while-repeat-block"
             )
             return True, "answers-while-repeat-block"
-        resumed = self._resume_paused(ticket, comment)
+        resumed = self._resume_paused(ticket, comment, criterion=criterion)
         return (True, "rejected-answers-without-question") if resumed is None else resumed
 
     def _resume_paused(
@@ -313,6 +317,7 @@ class QuestionsMixin:
         comment: Comment,
         *,
         grant: RoundGrant | None = None,
+        criterion: bool = False,
     ) -> tuple[bool, str] | None:
         with self._connect() as connection:
             paused = connection.execute(
@@ -341,6 +346,9 @@ class QuestionsMixin:
             resumed_state = str(paused["workflow_state"])
             self._write_state_label(ticket, resumed_state)
             return True, f"resumed-{resumed['action']}"
+        stop = self._parked_for_max(ticket)
+        if criterion and stop != "unsat":
+            return True, "rejected-criterion-state"
         if (
             paused is None
             or paused["workflow_state"] != "waiting-max"
@@ -356,7 +364,6 @@ class QuestionsMixin:
             (item for item in ticket.comments if item.id == paused["paused_question_id"]),
             None,
         )
-        stop = self._parked_for_max(ticket)
         if grant is not None and grant.released_by == "engine":
             decisions = []
         elif question is not None and stop in _STOP_DEFAULTS:
@@ -403,6 +410,12 @@ class QuestionsMixin:
             ):
                 connection.commit()
                 return None
+            if criterion and connection.execute(
+                "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone() is not None:
+                connection.commit()
+                return True, "rejected-criterion-state"
             resumed_state = self._resume_step(connection, fresh, comment, step, decisions, grant)
             connection.commit()
         self._write_state_label(fresh, resumed_state)

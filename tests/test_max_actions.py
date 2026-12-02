@@ -72,7 +72,7 @@ PAUSED_BUILD = {"paused_action": "build"}
     ("waiting-max", False, {"parked_outcome": "waiting-max-repeat"}, {"paused_action": "fix", "running": True},
      ["another-round", "close"]),
     ("waiting-max", False, {"parked_outcome": "waiting-max-unsat"}, {"paused_action": "review"},
-     ["another-round", "split-stop", "close", "hand-off"]),
+     ["change-criterion", "another-round", "split-stop", "close", "hand-off"]),
     ("waiting-max", False, {"parked_outcome": "waiting-max-unsat"}, {"paused_action": "review", "running": True},
      ["another-round", "close"]),
     ("waiting-max", False, {"question_id": "7"}, PAUSED_BUILD, ["answer", "close", "hand-off"]),
@@ -127,6 +127,7 @@ def body(action: str, words: str = "Ship it.", *, repo: str = "owner/repo",
     ("approve-plan", GO),
     ("split", CLOSE),
     ("another-round", GO),
+    ("change-criterion", ANSWERS),
     ("overrule", GO),
     ("split-stop", CLOSE),
     ("answer", ANSWERS),
@@ -148,7 +149,7 @@ STOP_FOR_WHY = {
 
 def test_each_server_option_matches_the_action_label_and_stop_options() -> None:
     assert {name for name, spec in server.ACTIONS.items() if spec.option is not None} == {
-        "overrule", "split-stop",
+        "change-criterion", "overrule", "split-stop",
     }
     for name, spec in server.ACTIONS.items():
         if spec.option is None:
@@ -309,7 +310,7 @@ def test_max_taking_another_round_on_a_stop_records_its_option(
     ("capped", None, None,
      ["another-round", "overrule", "split-stop", "close", "hand-off"]),
     ("waiting-max", "review", "waiting-max-unsat",
-     ["another-round", "split-stop", "close", "hand-off"]),
+     ["change-criterion", "another-round", "split-stop", "close", "hand-off"]),
 ], ids=["repeat-stop", "capped", "unsat"])
 def test_snapshot_omits_overrule_split_and_hand_off_while_a_job_runs(
     tmp_path: Path, state: str, paused_action: str | None, parked: str | None, idle_actions: list[str]
@@ -415,6 +416,48 @@ def test_overrule_button_ignores_option_header_inside_maxs_words(tmp_path: Path)
     assert decisions(flow)[-1]["choice"] == f"Overrule the finding: {spoof}"
 
 
+NEW_WORDING = "ac-1 now reads: the CLI exits 2 on a bad flag."
+
+
+@pytest.mark.parametrize("words", [NEW_WORDING, PASTE_FIX_ROUND, PASTE_SPLIT], ids=["plain", "paste-fix", "paste-split"])
+def test_changing_the_criterion_resumes_the_review_at_the_same_round_without_a_fix(
+    tmp_path: Path, words: str
+) -> None:
+    flow = unsat_stop(tmp_path)
+    before = work(flow)
+
+    assert flow.post("criterion", body("change-criterion", words), MAX) == "resumed-review"
+
+    assert flow.state()["workflow_state"] == "review"
+    assert work(flow) == {**before, "review": before["review"] + 1}
+    assert decisions(flow)[-1]["choice"] == f"Change the criterion: {words}"
+
+
+def test_changing_the_criterion_with_empty_words_is_refused(tmp_path: Path) -> None:
+    flow = unsat_stop(tmp_path)
+    before = work(flow)
+    empty = f"{server.ANSWERS_HEADER}\n\n**Option**\nChange the criterion\n\n**Max's words** (Max)\n>\n"
+
+    assert flow.post("empty", empty, MAX) == "rejected-criterion-words"
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert work(flow) == before
+    assert decisions(flow) == []
+
+
+@pytest.mark.parametrize("make", [repeat_stop, capped_stop], ids=["repeat", "capped"])
+def test_changing_the_criterion_off_an_unsat_stop_is_refused(tmp_path: Path, make) -> None:
+    flow = make(tmp_path)
+    before_state = flow.state()["workflow_state"]
+    before = work(flow)
+
+    assert flow.post("criterion", body("change-criterion", NEW_WORDING), MAX) == "rejected-criterion-state"
+
+    assert flow.state()["workflow_state"] == before_state
+    assert work(flow) == before
+    assert decisions(flow) == []
+
+
 def _flow_snapshot(tmp_path: Path, flow) -> dict:
     log = tmp_path / "poller.log"
     log.write_text("", encoding="utf-8")
@@ -463,8 +506,10 @@ def _job_state(flow, job_id: str) -> str:
     (repeat_stop, "split-stop", "clarify", "rejected-split-state"),
     (capped_stop, "split-stop", "capped", "rejected-split-state"),
     (unsat_stop, "split-stop", "clarify", "rejected-split-state"),
+    (unsat_stop, "change-criterion", "clarify", "rejected-criterion-state"),
     (repeat_stop, "hand-off", "clarify", "rejected-handoff-state"),
-], ids=["repeat-overrule", "capped-overrule", "repeat-split", "capped-split", "unsat-split", "repeat-handoff"])
+], ids=["repeat-overrule", "capped-overrule", "repeat-split", "capped-split", "unsat-split", "unsat-criterion",
+        "repeat-handoff"])
 def test_stale_snapshot_overrule_and_split_are_refused_while_a_job_runs(
     tmp_path: Path, make, action: str, expected_job: str, expected_outcome: str
 ) -> None:
@@ -498,7 +543,10 @@ def test_stale_snapshot_overrule_and_split_are_refused_while_a_job_runs(
     assert _job_state(flow, claimed.id) == "running"
 
     flow.queue.finish(claimed.id, owner="grok", handoff_comment_id=None)
-    final_expected = {"overrule": "overruled-finding", "split-stop": "abandoned", "hand-off": "handed-off"}[action]
+    final_expected = {
+        "overrule": "overruled-finding", "split-stop": "abandoned", "hand-off": "handed-off",
+        "change-criterion": "resumed-review",
+    }[action]
     assert flow.post("after-job", posted, MAX) == final_expected
 
 

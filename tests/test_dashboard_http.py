@@ -1277,7 +1277,7 @@ ROWS = {
     "45": _row("45", "waiting-max", "repeat-stop",
                ["another-round", "overrule", "split-stop", "close", "hand-off"], pr="55", comment_id="9005"),
     "46": _row("46", "waiting-max", "unsat",
-               ["another-round", "split-stop", "close", "hand-off"], pr="56", comment_id="9006"),
+               ["change-criterion", "another-round", "split-stop", "close", "hand-off"], pr="56", comment_id="9006"),
     "47": _row("47", "waiting-max", "repeat-stop", ["another-round", "close"], pr="57", comment_id="9007"),
     "AUT-7": _row("AUT-7", "waiting-external", "waiting-external", ["close", "hand-off"],
                   repo=LINEAR_REPO, source="AUT-7"),
@@ -1290,6 +1290,7 @@ SUMMER = datetime(2026, 7, 15, 13, 5, tzinfo=timezone.utc)
 WINTER_WORDS = "**Max's words** (Max 2026-01-15 3:04 PM ET)\n> first line\n> second line\n"
 SUMMER_WORDS = "**Max's words** (Max 2026-07-15 9:05 AM ET)\n> first line\n> second line\n"
 GO_LINE = "<!-- orch:v1 kind=go from=approver role=approver state=building -->"
+ANSWERS_LINE = "<!-- orch:v1 kind=answers from=approver role=approver -->"
 CLOSE_LINE = "<!-- orch:v1 kind=answers from=approver role=approver state=abandoned -->"
 HANDOFF_LINE = "<!-- orch:v1 kind=answers from=approver role=approver state=handed-off -->"
 
@@ -1336,6 +1337,8 @@ def act_client(serve_actions, fake_github, actions_site: Path, audit: Path, monk
     ("46", "another-round", SUMMER, {}, REPO, 56,
      f"{GO_LINE}\n\n**Option**\nFix round\n\n**Ticket**\n{REPO}#46\n\n{SUMMER_WORDS}\n"
      "**Instruction**\nRun one more round, as Max's words above say.\n"),
+    ("46", "change-criterion", WINTER, {}, REPO, 56,
+     f"{ANSWERS_LINE}\n\n**Option**\nChange the criterion\n\n{WINTER_WORDS}"),
     ("42", "overrule", WINTER, {}, REPO, 52,
      f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{WINTER_WORDS}"),
     ("45", "overrule", SUMMER, {}, REPO, 55,
@@ -2033,6 +2036,10 @@ def test_without_an_audit_file_act_is_an_unknown_route(max_client: Client, fake_
     ("46", "overrule", {}, 409, "not-applicable"),
     ("47", "overrule", {}, 409, "not-applicable"),
     ("47", "split-stop", {}, 409, "not-applicable"),
+    ("45", "change-criterion", {}, 409, "not-applicable"),
+    ("47", "change-criterion", {}, 409, "not-applicable"),
+    ("46", "change-criterion", {"words": ""}, 400, "bad-words"),
+    ("46", "change-criterion", {"words": " \n\t "}, 400, "bad-words"),
     ("13", "close", {}, 409, "not-applicable"),
     ("AUT-7", "close", {}, 409, "no-target"),
     ("43", "answer", {"ticket_id": "99"}, 404, "not-in-snapshot"),

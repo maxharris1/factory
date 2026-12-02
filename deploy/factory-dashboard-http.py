@@ -1765,6 +1765,7 @@ ACTIONS: dict[str, ActionSpec] = {
     "rerun-qa": ActionSpec(True, _rerun_qa_body),
     "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
     "split": ActionSpec(False, _split_body),
+    "change-criterion": ActionSpec(False, _option_body(ANSWERS_HEADER, "Change the criterion"), "Change the criterion"),
     "another-round": ActionSpec(False, _another_round_body),
     "overrule": ActionSpec(False, _option_body(GO_HEADER, "Overrule the finding"), "Overrule the finding"),
     "split-stop": ActionSpec(False, _option_body(CLOSE_HEADER, "Split"), "Split"),

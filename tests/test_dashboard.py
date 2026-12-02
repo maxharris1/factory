@@ -2288,7 +2288,7 @@ def test_each_waiting_ticket_says_why_it_waits_and_which_actions_apply(tmp_path:
         "1": (("awaiting-ok", "601"), ["ok", "close", "hand-off"]),
         "2": (("plan-size", "602"), ["approve-plan", "split", "close", "hand-off"]),
         "3": (("repeat-stop", "603"), ["another-round", "overrule", "split-stop", "close", "hand-off"]),
-        "4": (("unsat", "604"), ["another-round", "split-stop", "close", "hand-off"]),
+        "4": (("unsat", "604"), ["change-criterion", "another-round", "split-stop", "close", "hand-off"]),
         "5": (("question", "605"), ["answer", "close", "hand-off"]),
         "6": (("capped", "606"), ["another-round", "overrule", "split-stop", "close", "hand-off"]),
         "7": (("blocked", "607"), ["resume", "close", "hand-off"]),

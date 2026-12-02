@@ -50,6 +50,7 @@ _STOP_OPTION = {option.name: option for options in STOP_OPTIONS.values() for opt
 class Option(NamedTuple):
     label: str
     consequence: str
+    ask: str | None = None
 
 
 OPTIONS: dict[ActionName, Option] = {
@@ -58,6 +59,11 @@ OPTIONS: dict[ActionName, Option] = {
     "rerun-qa": Option("Re-run QA", "Runs visual QA again on this head."),
     "approve-plan": Option("Approve plan as-is", "Approves the plan at its size, and the builder starts."),
     "split": Option("Split", "Ends this ticket so the plan's proposed split can be filed as smaller tickets."),
+    "change-criterion": Option(
+        _STOP_OPTION["Change the criterion"].name,
+        _STOP_OPTION["Change the criterion"].consequence,
+        "The new wording of the criterion. The reviewer checks this head against it at the same round.",
+    ),
     "another-round": Option(
         "Another round",
         "The builder resumes the fix and the reviewer checks again. At the round cap it also adds one round.",

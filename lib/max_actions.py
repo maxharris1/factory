@@ -45,8 +45,8 @@ WHYS: tuple[Why, ...] = (
 )
 
 ActionName = Literal[
-    "ok", "request-changes", "rerun-qa", "approve-plan", "split", "another-round", "overrule", "split-stop",
-    "answer", "retry", "resume", "close", "hand-off",
+    "ok", "request-changes", "rerun-qa", "approve-plan", "split", "change-criterion", "another-round", "overrule",
+    "split-stop", "answer", "retry", "resume", "close", "hand-off",
 ]
 
 
@@ -64,6 +64,7 @@ ACTIONS: dict[ActionName, ActionSpec] = {
     "rerun-qa": ActionSpec("Re-run QA", frozenset({"visual-qa-review"}), head_bound=True),
     "approve-plan": ActionSpec("Approve plan as-is", frozenset({"plan-size"})),
     "split": ActionSpec("Split", frozenset({"plan-size"})),
+    "change-criterion": ActionSpec("Change the criterion", frozenset({"unsat"}), idle=True),
     "another-round": ActionSpec("Another round", frozenset({"capped", "repeat-stop", "unsat"})),
     "overrule": ActionSpec("Overrule the finding", frozenset({"repeat-stop", "capped"}), idle=True),
     "split-stop": ActionSpec("Split", frozenset({"repeat-stop", "capped", "unsat"}), idle=True),
