@@ -234,6 +234,38 @@ def test_efficiency_rolls_up_tokens_and_cost_per_harness_repo_and_job(tmp_path: 
         assert needle in page, needle
 
 
+def test_by_harness_tracks_effective_cost_estimated_and_unknown_cost_jobs(tmp_path: Path) -> None:
+    rollup = _rollup(
+        tmp_path,
+        {"harness": "claude", "cost_usd": 1.25, "tokens_in": 100_000, "tokens_cached": 0, "tokens_out": 0},
+        {"harness": "claude", "cost_usd": None, "tokens_in": 1_000_000, "tokens_cached": 0, "tokens_out": 0},
+        {"harness": "claude", "cost_usd": None, "tokens_in": 0, "tokens_cached": 0, "tokens_out": 0, "tokens_unknown": 1},
+        {"harness": "codex", "cost_usd": None, "tokens_in": 400_000, "tokens_cached": 0, "tokens_out": 100_000},
+        {"harness": "codex", "cost_usd": None, "tokens_in": 50_000, "tokens_cached": 0, "tokens_out": 10_000,
+         "tokens_unknown": 1},
+        {"harness": "grok", "cost_usd": None, "tokens_in": 200_000, "tokens_cached": 0, "tokens_out": 10_000},
+    )["telemetry"]
+    by_harness = {row["name"]: row for row in rollup["by_harness"]}
+    assert set(by_harness) == {"claude", "codex", "other"}
+    for bucket in by_harness.values():
+        assert bucket["jobs"] == bucket["priced_jobs"] + bucket["estimated_jobs"] + bucket["cost_unknown_jobs"]
+        assert (bucket["effective_cost_usd"] is None) == (bucket["priced_jobs"] + bucket["estimated_jobs"] == 0)
+    assert by_harness["claude"]["effective_cost_usd"] == 4.25
+    assert (by_harness["claude"]["priced_jobs"], by_harness["claude"]["estimated_jobs"],
+            by_harness["claude"]["cost_unknown_jobs"]) == (1, 1, 1)
+    assert by_harness["codex"]["effective_cost_usd"] == 2.0
+    assert (by_harness["codex"]["priced_jobs"], by_harness["codex"]["estimated_jobs"],
+            by_harness["codex"]["cost_unknown_jobs"]) == (0, 1, 1)
+    assert by_harness["other"]["effective_cost_usd"] is None
+    assert (by_harness["other"]["priced_jobs"], by_harness["other"]["estimated_jobs"],
+            by_harness["other"]["cost_unknown_jobs"]) == (0, 0, 1)
+    total_effective = round(
+        sum(row["effective_cost_usd"] for row in rollup["by_harness"] if row["effective_cost_usd"] is not None),
+        4,
+    )
+    assert total_effective == rollup["spend"]["estimated_total_usd"] == 6.25
+
+
 def test_an_older_or_odd_table_reads_as_unreadable_not_an_error(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
