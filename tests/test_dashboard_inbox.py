@@ -903,7 +903,9 @@ def test_every_kind_of_wait_has_a_chip() -> None:
 
 ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Overrule", "Let the driver decide", "for all",
                     "Claude is on these", "no CI runner", "Change the criterion", "Take it", "factory#796", "AUT-2288",
-                    "were not captured", "Claude, the driver")
+                    "were not captured", "Claude, the driver", "yours: answer it", "You can take any of them",
+                    "factory#782", "factory#797", "factory#798", "owns these 29", "for this mock-up",
+                    "which driver session", "ci.branches", "waited about four days", "product call")
 
 
 def _main(html: str) -> str:
@@ -911,7 +913,7 @@ def _main(html: str) -> str:
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted", "driver_alone"])
+@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted", "driver_alone", "driver_and_yours"])
 def test_no_artboard_sample_or_placeholder_is_rendered(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     main = _main(render_pages(snapshot)["inbox.html"])
@@ -923,10 +925,15 @@ def test_no_artboard_sample_or_placeholder_is_rendered(tmp_path: Path, request, 
     drawn = [htmllib.unescape(re.sub(r"<[^>]*>", " ", main))] + [out["text"][key] for key in out["text"]]
     for text in drawn:
         assert not re.search(r"\[[^\]]*\]", text), text
+        assert not re.search(r"\+\s*new\b", text, re.I), text
         for sample in ARTBOARD_SAMPLES:
             assert sample not in text, sample
+    for markup in [main, *out["html"].values()]:
+        assert "NewTag" not in markup and "dc-import" not in markup, markup
     counts = [count for _, count, _, _ in _cells(_owners(render_pages(snapshot)["inbox.html"]))]
+    driver_count = inbox.driver_waiting(snapshot)
     assert counts[0] == str(len(rows))
+    assert counts[1] == ("unknown" if driver_count is None else str(driver_count))
 
 
 def test_inbox_css_takes_the_artboards_values() -> None:
@@ -934,12 +941,17 @@ def test_inbox_css_takes_the_artboards_values() -> None:
     css = inbox.CSS
     for value in ("flex:1 1 220px", "flex:0 0 170px", "600 26px/1.15", "flex:1 1 380px", "max-width:480px",
                   "flex:999 1 600px", "flex:1 1 200px", "#0e0e14", "rgba(255,158,100,.5)", "padding:10px 14px 12px",
-                  "padding:18px 20px 20px", "font-size:19px", "gap:2px 14px"):
+                  "padding:18px 20px 20px", "font-size:19px", "gap:2px 14px",
+                  "padding:14px 16px 16px", "font-size:20px", "letter-spacing:-0.02em",
+                  "font-size:16px;font-weight:500", "padding:7px 14px", "border:1px solid #414868",
+                  "background:#13141c", "border-color:#7dcfff", "margin-top:8px", "font-size:14px;color:#a9b1d6",
+                  "gap:6px 12px"):
         assert value in board, value
         assert value in css, value
     phone = css[css.index("@media (max-width:600px)"):]
     for rule in ("min-height:44px", "order:-1", "white-space:normal", '.in-own[data-owner="another"]',
-                 '.in-own[data-owner="machine"]', ".in-opt-does", ".in-facts"):
+                 '.in-own[data-owner="machine"]', ".in-opt-does", ".in-facts",
+                 ".in-cause{padding:14px 12px}", ".in-cause-link", "margin-left:0", ".in-fk,.in-fv{flex:1 1 100%}"):
         assert rule in phone, rule
 
 
@@ -956,6 +968,11 @@ def driver(seeded: dict) -> dict:
 @pytest.fixture(scope="module")
 def driver_alone(empty: dict) -> dict:
     return {**empty, **json.loads(PACK.read_text())}
+
+
+@pytest.fixture(scope="module")
+def driver_and_yours(every_why: dict) -> dict:
+    return {**every_why, **json.loads(PACK.read_text())}
 
 
 def _with_flags(snapshot: dict, flags: list[dict] | None, more: int = 0) -> dict:

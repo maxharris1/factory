@@ -21,6 +21,7 @@ from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
+from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
@@ -773,26 +774,64 @@ def _regrouped(chrome: _Chrome, site: _Site) -> None:
                     + ROW_SHOWN.format(ticket="103"), "the inbox list regrouped by a poll")
 
 
-def test_redrawing_the_inbox_list_does_not_restart_a_strip(tmp_path: Path) -> None:
-    with _chrome(tmp_path, clock=True) as (chrome, site):
+def _open_driver(chrome: _Chrome, expected: int = 5) -> None:
+    chrome.run("document.querySelector('#in-owners button[data-owner=\"driver\"]').click(); true")
+    chrome.wait_for(f"!document.getElementById('in-driver').hidden && "
+                    f"document.querySelectorAll('#in-driver .in-cause').length === {expected}",
+                    f"driver tab with {expected} cause cards")
+
+
+def _driver_polled(chrome: _Chrome, site: _Site) -> None:
+    chrome.run("window.__cause = document.querySelector('#in-driver .in-cause');"
+               "window.__band = document.querySelector('#band canvas'); true")
+    assert chrome.run("document.querySelectorAll('#in-driver .in-cause').length") == 5
+    site.snapshot["driver_inbox"] = [flag for flag in site.snapshot["driver_inbox"] if flag["reason"] != "slow-cycle"]
+    site.next_snapshot()
+    chrome.wait_for(
+        "!!window.__cause && !!window.__band && "
+        "document.querySelector('#in-driver .in-cause') !== window.__cause && "
+        "document.querySelector('#band canvas') !== window.__band && "
+        "document.querySelectorAll('#in-driver .in-cause').length === 4 && "
+        "!document.getElementById('in-driver').hidden",
+        "the driver tab re-rendered by a poll",
+    )
+
+
+@pytest.mark.parametrize("tab", ["yours", "driver"])
+def test_redrawing_the_inbox_list_does_not_restart_a_strip(tmp_path: Path, tab: str) -> None:
+    overlay = json.loads(DRIVER_PACK.read_text()) if tab == "driver" else None
+    with _chrome(tmp_path, clock=True, overlay=overlay) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
         _open(chrome, site, "inbox.html")
+        if tab == "driver":
+            _open_driver(chrome)
         chrome.run("window.__clock = 9000; true")
         time.sleep(0.3)
         before = chrome.run(FRAMES)
-        _regrouped(chrome, site)
+        (_driver_polled if tab == "driver" else _regrouped)(chrome, site)
         time.sleep(0.3)
         after = chrome.run(FRAMES)
+        chrome.run("window.__clock = 9500; true")
+        time.sleep(0.3)
+        moved = chrome.run(FRAMES)
     assert set(before) == {"caret", "band"}
     assert after == before
+    assert moved["band"]["frame"] != before["band"]["frame"]
 
 
-def test_redrawing_the_inbox_list_keeps_still_frames_under_reduced_motion(tmp_path: Path) -> None:
-    with _chrome(tmp_path, reduced=True) as (chrome, site):
+@pytest.mark.parametrize("tab", ["yours", "driver"])
+def test_redrawing_the_inbox_list_keeps_still_frames_under_reduced_motion(tmp_path: Path, tab: str) -> None:
+    overlay = json.loads(DRIVER_PACK.read_text()) if tab == "driver" else None
+    with _chrome(tmp_path, reduced=True, overlay=overlay) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
         _open(chrome, site, "inbox.html")
+        if tab == "driver":
+            _open_driver(chrome)
         first = chrome.run(FRAMES)
-        _regrouped(chrome, site)
+        (_driver_polled if tab == "driver" else _regrouped)(chrome, site)
         time.sleep(0.3)
         after = chrome.run(FRAMES)
+    assert set(first) == {"caret", "band"}
     assert all(strip["lit"] for strip in first.values()), first
     assert after == first
 
@@ -1124,3 +1163,144 @@ def test_inbox_wraps_at_390_with_the_card_first_and_no_horizontal_scroll(tmp_pat
     assert page["card"][0] == page["list"][0] == 12 and page["card"][2] == page["list"][2] == 390 - 12
     assert page["ask"] and not page["facts"] and not page["does"]
     assert page["buttons"] and min(page["buttons"]) >= 44, page["buttons"]
+
+
+DRIVER_LAYOUT = r"""
+(() => {
+  const rect = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const lede = document.querySelector('#in-driver .in-dr-lede');
+  const ledeStyle = getComputedStyle(lede);
+  const cards = [...document.querySelectorAll('#in-driver .in-cause')].map(card => {
+    const head = card.querySelector('.in-cause-head');
+    const n = card.querySelector('.in-cause-n');
+    const title = card.querySelector('.in-cause-title');
+    const link = card.querySelector('.in-cause-link');
+    const linkStyle = link && getComputedStyle(link);
+    const facts = [...card.querySelectorAll('.in-fact')].map(fact => {
+      const fk = fact.querySelector('.in-fk');
+      const fv = fact.querySelector('.in-fv');
+      return {
+        label: fk.textContent,
+        box: rect(fact),
+        fk: rect(fk),
+        fv: rect(fv),
+        fvColor: getComputedStyle(fv).color,
+      };
+    });
+    return {
+      key: card.getAttribute('data-cause'),
+      box: rect(card),
+      headBox: rect(head),
+      headKids: [...head.children].map(rect),
+      nStyle: {fontSize: getComputedStyle(n).fontSize, color: getComputedStyle(n).color},
+      titleStyle: {fontSize: getComputedStyle(title).fontSize, fontWeight: getComputedStyle(title).fontWeight},
+      link: link && {
+        box: rect(link),
+        height: Math.round(link.getBoundingClientRect().height),
+        backgroundColor: linkStyle.backgroundColor,
+        borderTopColor: linkStyle.borderTopColor,
+        borderTopWidth: linkStyle.borderTopWidth,
+      },
+      facts,
+    };
+  });
+  const main = document.querySelector('main');
+  return {
+    yoursHidden: !document.getElementById('in-yours').checkVisibility(),
+    driverShown: document.getElementById('in-driver').checkVisibility(),
+    lede: {fontSize: ledeStyle.fontSize, color: ledeStyle.color},
+    cards,
+    text: main.innerText,
+    html: main.innerHTML,
+  };
+})()
+"""
+
+
+def test_the_driver_tab_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    overlay = json.loads(DRIVER_PACK.read_text())
+    with _chrome(tmp_path, overlay=overlay) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "inbox.html")
+        _open_driver(chrome, 5)
+        page = chrome.run(DRIVER_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert page["yoursHidden"] and page["driverShown"]
+    assert page["lede"] == {"fontSize": "14px", "color": "rgb(169, 177, 214)"}
+    cards = page["cards"]
+    assert len(cards) == 5
+    assert all(card["box"][0] == 24 and card["box"][2] == 1416 for card in cards), [c["box"] for c in cards]
+    assert all(below["box"][1] - above["box"][3] == 12 for above, below in zip(cards, cards[1:])), [
+        c["box"] for c in cards
+    ]
+    assert [card["key"] for card in cards if card["link"]] == ["gate", "ci", "intake"]
+    for card in cards:
+        kids = card["headKids"]
+        assert max(b[1] for b in kids) < min(b[3] for b in kids), (card["key"], kids)
+        assert all(left[2] < right[0] for left, right in zip(kids, kids[1:])), (card["key"], kids)
+        assert card["nStyle"] == {"fontSize": "20px", "color": "rgb(192, 202, 245)"}, card["key"]
+        assert card["titleStyle"] == {"fontSize": "16px", "fontWeight": "500"}, card["key"]
+        if card["link"]:
+            link = card["link"]
+            assert link["backgroundColor"] == "rgb(19, 20, 28)", card["key"]
+            assert link["borderTopColor"] == "rgb(65, 72, 104)", card["key"]
+            assert link["borderTopWidth"] == "1px", card["key"]
+            assert link["box"][2] == 1400, (card["key"], link["box"])
+        facts = card["facts"]
+        expected_labels = ["what happened", "who has it"] if card["key"] == "slow-cycle" else [
+            "what happened", "why it matters", "who has it",
+        ]
+        assert [fact["label"] for fact in facts] == expected_labels, (card["key"], facts)
+        assert facts[0]["box"][1] - card["headBox"][3] == 8, (card["key"], card["headBox"], facts[0]["box"])
+        for fact in facts:
+            assert (fact["fk"][0], fact["fk"][2]) == (40, 210), (card["key"], fact)
+            assert (fact["fv"][0], fact["fv"][2]) == (224, 1400), (card["key"], fact)
+        assert facts[0]["fvColor"] == "rgb(192, 202, 245)", (card["key"], facts[0])
+        for later in facts[1:]:
+            assert later["fvColor"] == "rgb(169, 177, 214)", (card["key"], later)
+    text = page["text"]
+    assert not re.search(r"\[[^\]]*\]", text), text
+    assert not re.search(r"\+\s*new\b", text, re.I), text
+    for sample in ARTBOARD_SAMPLES:
+        assert sample not in text, sample
+    assert "NewTag" not in page["html"] and "dc-import" not in page["html"]
+
+
+def test_the_driver_tab_wraps_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
+    overlay = json.loads(DRIVER_PACK.read_text())
+    long_word = "unbroken-" + "segment" * 14
+    overlay["driver_inbox"].append({
+        "repo": "north/" + long_word,
+        "ticket_id": "999",
+        "source": "#999",
+        "pr": "999",
+        "reason": "reason-" + long_word,
+        "detail": "detail-" + long_word,
+        "raised_at": 1796131800.0,
+        "wake": {
+            "pull_state": "done",
+            "claimed_by": "orchestrator@" + long_word,
+            "claimed_at": 1796134000.0,
+            "finished_at": 1796134200.0,
+            "result": "result-" + long_word,
+        },
+    })
+    with _chrome(tmp_path, width=390, overlay=overlay) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        _open_driver(chrome, 6)
+        page = chrome.run(DRIVER_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    cards = page["cards"]
+    assert len(cards) == 6
+    assert all(card["box"][0] == 12 and card["box"][2] == 378 for card in cards), [c["box"] for c in cards]
+    for card in cards:
+        for fact in card["facts"]:
+            assert fact["fk"][3] <= fact["fv"][1] and fact["fk"][0] == fact["fv"][0], (card["key"], fact)
+    links = [card["link"] for card in cards if card["link"]]
+    assert len(links) == 3
+    assert all(link["height"] >= 44 for link in links), links
