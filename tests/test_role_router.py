@@ -95,7 +95,7 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
     ):
         assert slot in cfg.roles
     assert cfg.shares == {
-        "gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=2)
+        "gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=0)
     }
     assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
 
@@ -1010,6 +1010,16 @@ def test_builds_in_flight_do_not_hold_a_review_draw() -> None:
     assert review.skipped_reason is None
     assert review.picked
     assert _gemini("build", ticket, shares, GuardFacts(builds_in_flight=1)).skipped_reason is None
+
+
+
+def test_a_zero_in_flight_cap_does_not_skip_a_build_draw() -> None:
+    ticket = _ticket(3, plan_first=True, touches=("a", "b", "c", "d"), ticket_type="feature")
+    shares = HarnessShares(build=0.625, review=1.0, max_builds_in_flight=0)
+    open_draw = _gemini("build", ticket, shares)
+    assert open_draw.picked and open_draw.skipped_reason is None
+    build = _gemini("build", ticket, shares, GuardFacts(builds_in_flight=8))
+    assert build == open_draw
 
 
 _TWO = ShareTable(

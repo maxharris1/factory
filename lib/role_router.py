@@ -942,7 +942,13 @@ def _skip_reason(role: DrawRole, guards: GuardFacts, tracked: HarnessShares | No
         return None
     if _low_headroom(guards, tracked):
         return "low-headroom"
-    if role == "build" and guards.builds_in_flight >= tracked.max_builds_in_flight:
+    # 0 disables the cap (Max, 5:04 PM ET Dec 2 2026). A positive value
+    # still skips the build draw at that many jobs in flight.
+    if (
+        role == "build"
+        and tracked.max_builds_in_flight > 0
+        and guards.builds_in_flight >= tracked.max_builds_in_flight
+    ):
         return "builds-in-flight"
     return None
 
