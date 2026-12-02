@@ -131,14 +131,21 @@ def _git(*args: object, cwd: Path) -> str:
     return proc.stdout.strip()
 
 
-def run_exact_commit(clone: Path, sha: str, worktree: Path, *, timeout: float = 20) -> subprocess.CompletedProcess[str]:
-    block = re.search(
-        r"\n(`{4,})\n(.*?)\n\1", sections(render_qa_brief(replace(QA_FACTS, commit=sha), "claude-cloud"))["Exact commit"], re.S
-    ).group(2)
+def run_brief_block(
+    brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20
+) -> subprocess.CompletedProcess[str]:
+    block = re.search(r"\n(`{4,})\n(.*?)\n\1", sections(brief)[section], re.S).group(2)
+    for old, new in paths.items():
+        block = block.replace(old, str(new))
     return subprocess.run(
-        ["bash", "-e", "-c", block.replace(WORKTREE, str(worktree))],
-        cwd=clone, env=GIT_ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        ["bash", "-e", "-c", block],
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
+
+
+def run_exact_commit(clone: Path, sha: str, worktree: Path, *, timeout: float = 20) -> subprocess.CompletedProcess[str]:
+    brief = render_qa_brief(replace(QA_FACTS, commit=sha), "claude-cloud")
+    return run_brief_block(brief, "Exact commit", clone, {WORKTREE: worktree}, timeout=timeout)
 
 
 def _clone_without_remotes(tmp_path: Path, *, tag_pr: bool) -> tuple[Path, str]:
