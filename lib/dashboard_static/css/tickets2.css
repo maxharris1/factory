@@ -46,6 +46,17 @@
 .mc-tk-link{font-weight:600;color:var(--text);text-decoration:none}
 .mc-tk-link:hover{color:var(--ok)}
 .mc-tk-link:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.mc-tk-filters{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;min-width:0;font-family:var(--mono)}
+.mc-tk-find{flex:1 1 280px;max-width:420px;display:flex;align-items:center;gap:10px;min-width:0}
+.mc-tk-find-label{font-size:12px;color:var(--muted);white-space:nowrap}
+.mc-tk-search{flex:1 1 auto;min-width:0;padding:7px 10px;border:1px solid var(--line-hi);background:var(--dim);color:var(--text);font:inherit;font-size:12px}
+.mc-tk-search:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.mc-tk-projects,.mc-tk-states{display:flex;flex-wrap:wrap;min-width:0}
+.mc-tk-btn{display:inline-block;margin-right:-1px;padding:6px 12px;border:1px solid var(--line-hi);background:var(--panel);color:var(--text);font:inherit;font-size:12px;text-decoration:none;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.mc-tk-projects .mc-tk-btn{cursor:pointer}
+.mc-tk-btn:hover{border-color:var(--text-2)}
+.mc-tk-btn:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.mc-tk-btn[aria-pressed="true"],.mc-tk-btn.mc-tk-on{position:relative;border-color:var(--ok);color:var(--ok)}
 @media (max-width:1100px){.mc-tk-board{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media (max-width:760px){.mc-tk-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:600px){.mc-tk-board{grid-template-columns:minmax(0,1fr)}}
