@@ -325,27 +325,26 @@ class RebaseMixin:
         source_comment_id: str,
         enqueue: Callable[[JobRequest], object],
     ) -> None:
-        enqueue(
-            JobRequest(
-                repo=ticket.repo,
-                ticket_id=ticket.ticket_id,
+        request = JobRequest(
+            repo=ticket.repo,
+            ticket_id=ticket.ticket_id,
+            action="fix",
+            recipient=ticket.factory.builder_harness,
+            source_comment_id=source_comment_id,
+            timeout_seconds=ticket.job_timeout_minutes * 60,
+            generation=generation,
+            head=step.from_head,
+            detail=self._job_detail(
+                ticket,
                 action="fix",
-                recipient=ticket.factory.builder_harness,
-                source_comment_id=source_comment_id,
-                timeout_seconds=ticket.job_timeout_minutes * 60,
-                generation=generation,
                 head=step.from_head,
-                detail=self._job_detail(
-                    ticket,
-                    action="fix",
-                    head=step.from_head,
-                    round_number=step.round + 1,
-                    cap=self._effective_cap(ticket, connection),
-                    rebase_step=step,
-                    connection=connection,
-                ),
-            )
+                round_number=step.round + 1,
+                cap=self._effective_cap(ticket, connection),
+                rebase_step=step,
+                connection=connection,
+            ),
         )
+        enqueue(self._apply_fix_share(ticket, request)[1])
         write_workflow_state(
             connection,
             ticket.repo,

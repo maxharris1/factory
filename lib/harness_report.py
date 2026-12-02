@@ -262,13 +262,18 @@ def windowed(
     return reports
 
 
+def _has_fix(sample: object) -> bool:
+    return isinstance(sample, dict) and isinstance(sample.get("fix"), dict)
+
+
 def _in(window: Window, job: _Job, role: Role) -> bool:
     if window.since is not None and (job.created_at is None or job.created_at < window.since):
         return False
     if window.mix is None:
         return True
     sample = _routing(job).get("sample")
-    draw = sample.get("review" if role == "review" else "build") if isinstance(sample, dict) else None
+    side = "review" if role == "review" else "fix" if job.action == "fix" and _has_fix(sample) else "build"
+    draw = sample.get(side) if isinstance(sample, dict) else None
     version = draw.get("shares_version") if isinstance(draw, dict) else None
     return type(version) is type(window.mix) and version == window.mix
 
@@ -310,8 +315,12 @@ def _risk(job: _Job) -> str | None:
 
 
 def _mark(job: _Job, role: Role, sample: Sample | None) -> Mark:
-    draw = None if sample is None else sample.review if role == "review" else sample.build
-    return "sampled" if draw is not None and draw.picked and job.recipient == draw.harness else "default"
+    if sample is None:
+        return "default"
+    # A fix is sampled when its own draw or the build draw sent it to this harness.
+    draws = (sample.review,) if role == "review" else (sample.fix, sample.build) if job.action == "fix" else (sample.build,)
+    sampled = any(d is not None and d.picked and job.recipient == d.harness for d in draws)
+    return "sampled" if sampled else "default"
 
 
 def _columns(connection: sqlite3.Connection, table: str, *names: str) -> list[str]:

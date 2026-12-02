@@ -9,6 +9,7 @@ import pytest
 from lib import account_doctor, lane_limit, routing_settings, usage_readings
 from lib.dispatch import helpers
 from lib.dispatch.helpers import _route_go, _ticket_facts
+from lib.dispatch.rebase import RebaseStep
 from lib.dispatch.types import RouteError
 from lib.device_pool import DevicePool
 from lib.dispatcher import CIResult, Dispatcher
@@ -53,8 +54,8 @@ def _go(extra: str = "", state: str = "building") -> str:
     )
 
 
-def _table(*, build: float, review: float):
-    return replace(central_routing(), shares={"gemini": HarnessShares(build=build, review=review)})
+def _table(*, build: float, review: float, fix: float = 0.0):
+    return replace(central_routing(), shares={"gemini": HarnessShares(build=build, review=review, fix=fix)})
 
 
 NOW = 1_800_000_000.0
@@ -114,8 +115,8 @@ def guard_harnesses(_guard_spy: tuple[list[GuardFacts], list[str]]) -> list[str]
     return _guard_spy[1]
 
 
-def _shares(monkeypatch: pytest.MonkeyPatch, *, build: float, review: float) -> None:
-    table = _table(build=build, review=review)
+def _shares(monkeypatch: pytest.MonkeyPatch, *, build: float, review: float, fix: float = 0.0) -> None:
+    table = _table(build=build, review=review, fix=fix)
     monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: table)
 
 
@@ -1198,7 +1199,7 @@ def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
 
     for role in ("build", "review"):
         drawn = routing["sample"][role]
-        assert (drawn["shares_version"], drawn["off"], drawn["share"]) == ("defaults", [], 0.25)
+        assert (drawn["shares_version"], drawn["off"], drawn["share"]) == ("defaults", [], 0.5)
 
 
 def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
@@ -1239,9 +1240,12 @@ def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
 
     for routing in (built, reviewed, fixed):
         assert (routing["builder"], routing["reviewer"]) == (stored["builder"], stored["reviewer"])
-        assert routing["sample"] == stored["sample"]
+        assert {k: v for k, v in routing["sample"].items() if k != "fix"} == stored["sample"]
+    assert "fix" not in built["sample"] and "fix" not in reviewed["sample"]
+    fix = fixed["sample"]["fix"]
+    assert (fix["shares_version"], fix["off"], fix["share"]) == ("defaults", [], 0.5)
     assert live_reads == []
-    assert len(guard_reads) == guards
+    assert len(guard_reads) == guards + 1  # only the fix draw, which reads gemini's facts once
 
 
 @pytest.mark.parametrize("reason", sorted(_HARD_SKIPS))
@@ -1417,3 +1421,177 @@ def test_an_unnamed_go_before_a_named_go_draws_from_the_live_shares(tmp_path: Pa
     sample = json.loads(builds[0]["detail"])["routing"]["sample"]
     assert sample["build"]["shares_version"] == ("defaults" if reset else version)
     assert _outcome(queue, "go-2") == "deduped-build"
+
+
+# The fix draw (#2605): one draw per ticket, taken when its first fix job is queued.
+
+
+def _revised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, build: float, review: float, fix: float
+) -> tuple[Dispatcher, SQLiteJobQueue, Callable[..., None], object, tuple[object, ...]]:
+    """A ticket built and reviewed under the shares, with the REVISE verdict not yet polled."""
+    _shares(monkeypatch, build=build, review=review, fix=fix)
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    builder, reviewer = ("claude", "gemini") if review else ("claude", "codex")
+
+    def poll(*comments: object) -> None:
+        dispatcher.process(ticket(go, *comments, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+
+    poll()
+    ready = _handoff("ready-1", "ready", builder, "builder", 2, f"head={HEAD} ")
+    _claimed(queue, builder, "build", "ready-1")
+    poll(ready)
+    _claimed(queue, reviewer, "review", "verdict-1")
+    verdict = _handoff(
+        "verdict-1", "verdict", reviewer, "reviewer", 3, f"round=1/3 head={HEAD} verdict=REVISE risk=high "
+    )
+    return dispatcher, queue, poll, go, (ready, verdict)
+
+
+def test_a_won_fix_draw_sends_the_fix_to_gemini_and_review_stays_cross_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue, poll, go, (ready, verdict) = _revised(tmp_path, monkeypatch, build=0.0, review=1.0, fix=1.0)
+    stored = _build_routing(queue, "42")
+    assert (stored["builder"], stored["reviewer"]) == ("claude", "gemini")
+
+    poll(ready, verdict)
+
+    fixed, _ = _claimed(queue, "gemini", "fix", "fix-1")
+    assert fixed["builder"] == "gemini"
+    assert fixed["reviewer"] in {"claude", "codex"}
+    assert "reviewer_model" not in fixed or family_for(fixed["reviewer"], fixed["reviewer_model"])[0] != "google"
+    fix = fixed["sample"]["fix"]
+    assert (fix["harness"], fix["picked"], fix["seed"], fix["shares_version"]) == ("gemini", True, "owner/repo#42:fix", "defaults")
+    assert {role: draw for role, draw in fixed["sample"].items() if role != "fix"} == stored["sample"]
+    with queue.connect() as connection:
+        (detail,) = connection.execute("SELECT detail FROM jobs WHERE action = 'fix'").fetchone()
+    assert json.loads(detail)["reviewer_harness"] == fixed["reviewer"]
+
+    routed = dispatcher._routed(ticket(go, ready, verdict, head=HEAD, factory_config=ROUTED))
+    assert (routed.factory.builder_harness, routed.factory.reviewer_harness) == ("gemini", fixed["reviewer"])
+    again = _route_go(routed, {"kind": "go", "state": "building"})
+    assert again is not None and again.router_picks is not None
+    assert again.factory.builder_harness == "gemini"
+    assert again.factory.reviewer_harness in {"claude", "codex"}
+    assert sample_json(again.router_picks.sample) == fixed["sample"]
+
+
+def test_a_lost_fix_draw_is_stored_and_the_fix_stays_with_the_builder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue, poll, go, (ready, verdict) = _revised(tmp_path, monkeypatch, build=0.0, review=0.0, fix=0.001)
+
+    poll(ready, verdict)
+
+    fixed, _ = _claimed(queue, "claude", "fix", "fix-1")
+    assert (fixed["builder"], fixed["reviewer"]) == ("claude", "codex")
+    fix = fixed["sample"]["fix"]
+    assert (fix["harness"], fix["picked"], fix["skipped_reason"]) == ("gemini", False, None)
+
+
+def test_a_won_fix_draw_with_no_other_family_to_review_is_recorded_as_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(helpers, "_review_pick", lambda *args, **kwargs: None)
+    dispatcher, queue, poll, go, (ready, verdict) = _revised(tmp_path, monkeypatch, build=0.0, review=1.0, fix=1.0)
+
+    poll(ready, verdict)
+
+    fixed, _ = _claimed(queue, "claude", "fix", "fix-1")
+    assert (fixed["builder"], fixed["reviewer"]) == ("claude", "gemini")
+    fix = fixed["sample"]["fix"]
+    assert (fix["picked"], fix["skipped_reason"]) == (False, "same-family")
+
+
+def _fix_request(routing: dict | None = None) -> JobRequest:
+    detail = {} if routing is None else {"routing": routing}
+    return JobRequest(
+        repo="owner/repo",
+        ticket_id="42",
+        action="fix",
+        recipient="claude",
+        source_comment_id="fix-1",
+        timeout_seconds=5400,
+        detail=json.dumps(detail),
+    )
+
+
+def test_a_dashboard_save_does_not_change_the_fix_draw(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    plain = dispatcher._routed(ticket(go, factory_config=ROUTED))
+    _, request = dispatcher._apply_fix_share(plain, _fix_request())
+    base = json.loads(request.detail)["routing"]["sample"]["fix"]
+
+    version = None
+    for override in (_CODEX_BUILDS, _override(claude={"build": 100}, codex={"review": 0}, gemini={"review": 100})):
+        version = _change(tmp_path, "save", version, override)
+        routed = dispatcher._routed(ticket(go, factory_config=ROUTED))
+        _, request = dispatcher._apply_fix_share(routed, _fix_request())
+        fix = json.loads(request.detail)["routing"]["sample"]["fix"]
+        assert (fix["share"], fix["chance"], fix["draw"], fix["shares_version"]) == (
+            base["share"],
+            base["chance"],
+            base["draw"],
+            "defaults",
+        )
+        assert base["share"] == 0.5
+
+
+def test_a_harness_only_route_stores_the_lost_and_skipped_fix_draws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _shares(monkeypatch, build=0.0, review=0.0, fix=0.001)
+    dispatcher, queue = setup(tmp_path)
+    _seed_route(queue, {"builder": "claude", "reviewer": "codex"})
+    routed = dispatcher._routed(ticket(factory_config=ROUTED))
+    assert routed.router_picks is None
+
+    _, request = dispatcher._apply_fix_share(routed, _fix_request({"builder": "claude", "reviewer": "codex"}))
+
+    routing = json.loads(request.detail)["routing"]
+    assert request.recipient == "claude"
+    assert (routing["builder"], routing["reviewer"]) == ("claude", "codex")
+    assert routing["sample"]["fix"]["picked"] is False
+    assert set(routing) == {"builder", "reviewer", "sample"}
+
+    _shares(monkeypatch, build=0.0, review=0.0, fix=1.0)
+    _, won = dispatcher._apply_fix_share(routed, _fix_request({"builder": "claude", "reviewer": "codex"}))
+    assert won.recipient == "gemini"
+    assert json.loads(won.detail)["routing"]["builder"] == "gemini"
+
+
+def test_a_fix_draw_is_taken_once_and_replayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _shares(monkeypatch, build=0.0, review=0.0, fix=1.0)
+    dispatcher, queue = setup(tmp_path)
+    routed = dispatcher._routed(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
+
+    after, request = dispatcher._apply_fix_share(routed, _fix_request())
+    _shares(monkeypatch, build=0.0, review=0.0, fix=0.001)
+    same, again = dispatcher._apply_fix_share(after, request)
+
+    assert (same, again) == (after, request)
+    assert json.loads(again.detail)["routing"]["sample"]["fix"]["picked"] is True
+
+
+def test_the_auto_retarget_rebase_fix_takes_the_fix_draw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _shares(monkeypatch, build=0.0, review=1.0, fix=1.0)
+    dispatcher, queue = setup(tmp_path)
+    routed = dispatcher._routed(ticket(comment("go-1", _go(), author="grok-login"), head=HEAD, factory_config=ROUTED))
+    assert (routed.factory.builder_harness, routed.factory.reviewer_harness) == ("claude", "gemini")
+    queued: list[JobRequest] = []
+
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        dispatcher._queue_rebase_fix(
+            connection, routed, 1, RebaseStep("approved", HEAD, 1, onto_from="b" * 40), "retarget:x", queued.append
+        )
+
+    (request,) = queued
+    routing = json.loads(request.detail)["routing"]
+    assert request.recipient == routing["builder"] == "gemini"
+    assert routing["reviewer"] in {"claude", "codex"}
+    assert routing["sample"]["fix"]["picked"] is True
+    assert json.loads(request.detail)["kind"] == "rebase"

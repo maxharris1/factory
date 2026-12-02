@@ -19,7 +19,7 @@ A save sets, for each harness, a build share and a review share as whole percent
 
 The shares reach only repos whose `factory.md` has a `routing:` block, and only a side whose pool comes from `config/routing.yml`. A `go` that names `builder=` or `reviewer=` reads no override and takes no draw for either side. A side a `factory.md` slot overrides keeps that slot's pool and takes no draw. So a repo whose `factory.md` slot pins Gemini builds still builds on Gemini when only Claude is on for builds.
 
-A change applies to the next ticket routed for the first time. A ticket already routed keeps its route, a fix or re-build follows the build route stored on its ticket, and a plan runs on the harness that builds its ticket. The guards and the cross-family review rule still apply to whichever harness is drawn.
+A change applies to the next ticket routed for the first time. A ticket already routed keeps its route, a re-build follows the build route stored on its ticket, a ticket's first fix draws from the tracked `shares.gemini.fix` in `config/routing.yml` (the editor sets build and review only, so a save never changes it), and a plan runs on the harness that builds its ticket. The guards and the cross-family review rule still apply to whichever harness is drawn.
 
 ## How the draw works with several harnesses
 

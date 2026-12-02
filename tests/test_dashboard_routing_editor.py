@@ -364,7 +364,7 @@ def test_an_unreadable_live_value_reads_as_the_defaults(tmp_path, planted):
 
 
 NOTES = (
-    "A fix or a re-build follows the build route stored on its ticket, not these shares.",
+    "A re-build follows the build route stored on its ticket. The first fix on a ticket draws from the tracked fix share in routing.yml, which this editor does not change.",
     "A plan runs on the harness that builds its ticket.",
     "Only a repo whose factory.md has a routing: block uses these shares.",
     "A change applies to the next ticket routed for the first time; a ticket already routed keeps its route.",

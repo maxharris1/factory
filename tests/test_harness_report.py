@@ -210,16 +210,16 @@ def db(tmp_path: Path) -> Db:
 
 
 def _draw(role: str, harness: str, picked: bool) -> Draw:
-    hardness = Hardness("low", False, 1, None, 1.0) if role == "build" else None
+    hardness = Hardness("low", False, 1, None, 1.0) if role in ("build", "fix") else None
     return Draw(role, harness, "seed", 0.1, 0.2, 0.2, picked, None, hardness)
 
 
 def _routing(
-    *, build: Draw | None = None, review: Draw | None = None, **models: str
+    *, build: Draw | None = None, review: Draw | None = None, fix: Draw | None = None, **models: str
 ) -> dict:
     routing: dict = dict(models)
-    if build is not None or review is not None:
-        routing["sample"] = sample_json(Sample(build=build, review=review))
+    if build is not None or review is not None or fix is not None:
+        routing["sample"] = sample_json(Sample(build=build, review=review, fix=fix))
     return routing
 
 
@@ -385,6 +385,17 @@ def test_mark_is_default_when_the_draw_picked_gemini_but_the_job_ran_on_claude(d
     db.job("build", "1", "build", "claude", routing=_routing(build=_draw("build", "gemini", True)))
 
     assert harness_report.rows(db.path)[0].mark == "default"
+
+
+def test_a_won_gemini_fix_draw_marks_the_fix_sampled_and_a_lost_one_default(db: Db) -> None:
+    won = _routing(build=_draw("build", "gemini", False), fix=_draw("fix", "gemini", True))
+    lost = _routing(build=_draw("build", "gemini", False), fix=_draw("fix", "gemini", False))
+    db.job("won", "1", "fix", "gemini", routing=won)
+    db.job("lost", "2", "fix", "claude", routing=lost)
+
+    marks = {row.harness: row.mark for row in harness_report.rows(db.path) if row.role == "build"}
+
+    assert marks == {"gemini": "sampled", "claude": "default"}
 
 
 def test_mark_is_default_when_the_draw_did_not_pick(db: Db) -> None:

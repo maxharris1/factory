@@ -40,6 +40,7 @@ from lib.role_router import (
     RoutingError,
     Sample,
     ShareTable,
+    SkipReason,
     TicketFacts,
     build_role_for_ticket_type,
     central_routing,
@@ -499,11 +500,105 @@ def _router_picks(
             builder_family=family_for(builder.harness, builder.model)[0],
         ),
     )
-    return RouterPicks(
+    fix = None if sample is None else sample.fix
+    picks = RouterPicks(
         builder,
         reviewer,
         _plan_pick(central, base, refused, on=builder.harness),
-        sample=None if build_draw is None and review_draw is None else Sample(build_draw, review_draw),
+        sample=(
+            None
+            if build_draw is None and review_draw is None and fix is None
+            else Sample(build_draw, review_draw, fix)
+        ),
+    )
+    if fix is not None and fix.picked and builder_only is None:
+        picks = _fixed_picks(ticket, refused, picks, fix)[0]
+    return picks
+
+
+def _fixed_picks(
+    ticket: TrackedTicket, refused: frozenset[str], picks: RouterPicks, fix: Draw
+) -> tuple[RouterPicks, SkipReason | None]:
+    """picks with a won fix draw's harness as builder (#2605), and why not.
+
+    The reviewer and planner are resolved again for the new builder, so a
+    Gemini fix never keeps a Gemini reviewer. When no other family can review
+    it, or the drawn harness cannot take the job, picks come back unchanged
+    with the reason the draw is recorded lost.
+    """
+    base = ticket.factory_md or ticket.factory
+    central = central_routing()
+    brief = ticket.brief_comment
+    build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
+    try:
+        slot = resolve_slot(
+            build_role,
+            routing=central,
+            factory=base,
+            refused_harnesses=refused,
+            unavailable_harnesses=_UNQUEUEABLE,
+            drawn=fix,
+        )
+    except RoutingError:
+        return picks, "refused"
+    if slot.harness != fix.harness:
+        return picks, fix.skipped_reason or "refused"
+    fixer = Candidate(slot.harness, slot.model, slot.effort)
+    reviewer = picks.reviewer
+    if family_for(reviewer.harness, reviewer.model)[0] == family_for(fixer.harness, fixer.model)[0]:
+        drawn = None if picks.sample is None else picks.sample.review
+        reviewer = _review_pick(ticket, refused, fixer, drawn)
+        if reviewer is None:
+            return picks, "same-family"
+    planner = picks.planner
+    if planner is not None:
+        planner = _plan_pick(central, base, refused, on=fixer.harness)
+    return replace(picks, builder=fixer, reviewer=reviewer, planner=planner), None
+
+
+def _fix_draw(
+    ticket: TrackedTicket,
+    refused: frozenset[str],
+    guards: Callable[[str], GuardFacts] | None,
+) -> tuple[RouterPicks, Sample] | None:
+    """The one fix draw of a ticket that has none yet, with the picks it leaves.
+
+    Drawn from the tracked shares (the dashboard editor sets build and
+    review only), with the build pool's rules. A won draw moves the builder to
+    the drawn harness, with the reviewer and planner picked again for it. A
+    lost or skipped one leaves picks as they are. None when nothing is drawn:
+    no routing, no fix share, a factory.md slot override, or no guard facts.
+    """
+    base = ticket.factory_md or ticket.factory
+    central = central_routing()
+    if base.routing is None or central is None or guards is None:
+        return None
+    table = defaults_table(central)
+    if not table.fix:
+        return None
+    brief = ticket.brief_comment
+    build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
+    pool, source = slot_pool(build_role, routing=central, factory=base)
+    if source != "routing.yml":
+        return None
+    fix = draw("fix", _ticket_facts(ticket), table, pool, guards, shares=central.shares)
+    if fix is None:
+        return None
+    picks = ticket.router_picks
+    if picks is None:
+        picks = RouterPicks(
+            Candidate(ticket.factory.builder_harness, ticket.factory.builder_model),
+            Candidate(ticket.factory.reviewer_harness, ticket.factory.reviewer_model),
+        )
+    if fix.picked:
+        picks, reason = _fixed_picks(ticket, refused, picks, fix)
+        if reason is not None:
+            fix = replace(fix, picked=False, skipped_reason=reason)
+    before = None if ticket.router_picks is None else ticket.router_picks.sample
+    return picks, Sample(
+        None if before is None else before.build,
+        None if before is None else before.review,
+        fix,
     )
 
 

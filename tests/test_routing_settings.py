@@ -493,11 +493,6 @@ def test_routing_audit_refuses_invalid_rows(db, fields):
 
 
 
-def _live_expected(value, version, config=SHIPPED):
-    """A saved override plus the tracked fix share live_table keeps in force."""
-    return replace(parse_override(value, config).table(version=version), fix=defaults_table(config).fix)
-
-
 def test_live_table_reads_the_newest_applied_save_by_id(db):
     other = {
         "claude": {"difficulty": "any", "build": 100, "review": 0},
@@ -507,7 +502,7 @@ def test_live_table_reads_the_newest_applied_save_by_id(db):
     _insert(db, at=500.0, request_id="req-1", new=json.dumps(other))
     live_id = _insert(db, at=100.0, request_id="req-2", new=json.dumps(SPLIT))
     _insert(db, at=900.0, request_id="req-3", result="refused", error="bad-shape")
-    assert live_table(db, SHIPPED) == _live_expected(SPLIT, live_id)
+    assert live_table(db, SHIPPED) == parse_override(SPLIT, SHIPPED).table(version=live_id)
 
 
 def test_live_table_returns_defaults_when_newest_applied_row_is_a_reset(db):
@@ -569,7 +564,7 @@ def test_live_table_reads_on_a_read_only_connection_inside_a_transaction(tmp_pat
         reader.execute("PRAGMA query_only = ON")
         reader.execute("BEGIN")
         assert reader.in_transaction
-        assert live_table(reader, SHIPPED) == _live_expected(SPLIT, live_id)
+        assert live_table(reader, SHIPPED) == parse_override(SPLIT, SHIPPED).table(version=live_id)
         assert reader.in_transaction
     finally:
         reader.close()
@@ -629,7 +624,6 @@ def test_live_table_marks_cursor_off_when_omitted_at_shipped_budget(db):
     assert table.version == live_id
     assert table.build_off == frozenset({"cursor"})
     assert table.review_off == frozenset({"cursor"})
-    assert table.fix == defaults_table(SHIPPED).fix
     unlimited = live_table(db, replace(SHIPPED, budget="unlimited"))
     assert unlimited.version == live_id
     assert unlimited.build_off == frozenset({"cursor"})
@@ -766,7 +760,7 @@ def test_a_stale_expect_is_refused_as_changed(tmp_path, action, expect):
         now=2000.0,
     )
     assert outcome == Outcome(2, "refused", "changed", 1, 1, "max")
-    assert _live_at(db) == _live_expected(SPLIT, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     rows = _audit(db)
     assert rows[1] == (2, 2000.0, "max", action, "req-2", "refused", "changed", CANONICAL_SPLIT, "refused")
     assert not any(TOKEN in str(cell) for row in rows for cell in row)
@@ -780,7 +774,7 @@ def test_a_90_split_is_refused_and_its_value_is_not_stored(tmp_path):
     assert outcome == Outcome(2, "refused", "build-total", 1, 1, "max")
     unknown = _save(db, "req-3", {**SPLIT, TOKEN: {"difficulty": "any"}}, expect=1, now=3000.0)
     assert unknown == Outcome(3, "refused", "unknown-harness", 1, 1, "max")
-    assert _live_at(db) == _live_expected(SPLIT, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     rows = _audit(db)
     assert rows[1] == (2, 2000.0, "max", "save", "req-2", "refused", "build-total", CANONICAL_SPLIT, "refused")
     assert rows[2] == (3, 3000.0, "max", "save", "req-3", "refused", "unknown-harness", CANONICAL_SPLIT, "refused")
@@ -796,7 +790,7 @@ def test_a_save_from_the_defaults_is_applied_over_a_malformed_newest_row(tmp_pat
     outcome = _save(db, "req-3", OTHER, expect=None)
     assert outcome == Outcome(3, "applied", None, None, 3, "max")
     assert _audit(db)[2][7:] == ("defaults", CANONICAL_OTHER)
-    assert _live_at(db) == _live_expected(OTHER, 3)
+    assert _live_at(db) == parse_override(OTHER, SHIPPED).table(version=3)
 
 
 def test_a_replayed_request_writes_nothing_and_returns_the_first_outcome(tmp_path):
@@ -860,7 +854,7 @@ def test_a_change_by_anyone_but_the_approver_is_refused(tmp_path, action, actor,
         now=2000.0,
     )
     assert outcome == Outcome(2, "refused", "not-approver", 1, 1, "(other)")
-    assert _live_at(db) == _live_expected(SPLIT, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     assert _audit(db)[1] == (
         2,
         2000.0,
@@ -888,7 +882,7 @@ def test_not_approver_precedes_stale_expect_and_invalid_value(tmp_path):
     second = _save(db, "req-3", _ExplodingItems(SPLIT), expect=None, actor="claude-bot", now=3000.0)
     assert first == Outcome(2, "refused", "not-approver", 1, 1, "(other)")
     assert second == Outcome(3, "refused", "not-approver", 1, 1, "(other)")
-    assert _live_at(db) == _live_expected(SPLIT, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
     assert _audit(db)[1:] == [
         (2, 2000.0, "(other)", "save", "req-2", "refused", "not-approver", CANONICAL_SPLIT, "refused"),
         (3, 3000.0, "(other)", "save", "req-3", "refused", "not-approver", CANONICAL_SPLIT, "refused"),
@@ -907,7 +901,7 @@ def test_replayed_request_returns_stored_outcome_for_any_actor(tmp_path):
     assert _save(db, "req-1", OTHER, expect=1, actor="someone-else", now=4000.0) == applied
     assert _reset(db, "req-1", expect=1, actor="claude-bot", now=5000.0) == applied
     assert _audit(db) == rows
-    assert _live_at(db) == _live_expected(SPLIT, 1)
+    assert _live_at(db) == parse_override(SPLIT, SHIPPED).table(version=1)
 
 
 def test_unapproved_call_never_leaks_tokens_into_routing_audit(tmp_path):

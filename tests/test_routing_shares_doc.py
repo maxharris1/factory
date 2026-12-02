@@ -36,7 +36,7 @@ def test_the_spec_routing_bullet_records_max_and_the_override_rules() -> None:
     )
     assert "Reset to defaults returns to the tracked defaults in `config/routing.yml`." in ROUTING_BULLET
     assert "Only repos whose `factory.md` has a `routing:` block are affected." in ROUTING_BULLET
-    assert "A `fix` follows the stored build route, not the shares." in ROUTING_BULLET
+    assert "A re-build follows the stored build route, and a ticket's first fix draws from the tracked `shares.gemini.fix`, which an override does not change" in ROUTING_BULLET
     assert "Decision `docs/decisions/1833-routing-shares-editor.md`." in ROUTING_BULLET
 
 

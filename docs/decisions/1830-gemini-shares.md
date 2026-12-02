@@ -40,7 +40,7 @@ The dispatcher draws when it first routes a ticket in a repo whose `factory.md` 
 
 1. Each role draws once per ticket. The value is the first 8 bytes of `sha256("<repo>#<ticket>:<role>")` read as a fraction of 2^64, with the repo in lower case. It never uses the clock or a shared random generator, so the same ticket always gets the same value.
 2. The draw wins when the value is below the role's chance and no guard holds. A won draw moves Gemini to the front of that role's pool. The rest of the pool keeps its order, and the refused, unavailable and same-family filters still apply.
-3. The result is stored on the job's `detail.routing` as `sample`, one entry per role: `role`, `harness`, `seed`, `draw`, `share`, `chance`, `picked`, `skipped_reason`, `model`, `shares_version`, `off`, and for the build its `hardness`. A record stored before `model`, `shares_version` and `off` existed reads as no model, `defaults` and nobody off. Plan, re-build and re-review jobs reuse the stored build and review routes and never draw again. The first fix job on a ticket draws once for `fix` (seed `repo#ticket:fix`) and stores `sample.fix`; later fix rounds reuse that draw. A won fix draw sends the job to Gemini and that ticket's later builder-of-record follows the stored fix route. A lost or skipped fix draw keeps the ticket's current builder, so the other half of fixes do not jump to the build list's first candidate. The chance uses the same hardness tilt and the same guards as a build draw, including `low-headroom` and `builds-in-flight`.
+3. The result is stored on the job's `detail.routing` as `sample`, one entry per role: `role`, `harness`, `seed`, `draw`, `share`, `chance`, `picked`, `skipped_reason`, `model`, `shares_version`, `off`, and for the build its `hardness`. A record stored before `model`, `shares_version` and `off` existed reads as no model, `defaults` and nobody off. Plan, re-build and re-review jobs reuse the stored build and review routes and never draw again. The first fix job on a ticket draws once for `fix` (seed `repo#ticket:fix`) and stores `sample.fix`; later fix rounds reuse that draw. The auto-retarget and explicit rebase fixes take it too. A won fix draw also picks the reviewer and planner again for the new builder, so review stays cross-family, and the draw is recorded lost with `same-family` when no other family can review. A later unnamed go keeps `sample.fix` and the fix-selected builder. A won fix draw sends the job to Gemini and that ticket's later builder-of-record follows the stored fix route. A lost or skipped fix draw keeps the ticket's current builder, so the other half of fixes do not jump to the build list's first candidate. The chance uses the same hardness tilt and the same guards as a build draw, including `low-headroom` and `builds-in-flight`.
 
 ### The tilt toward harder tickets
 
@@ -65,7 +65,7 @@ A guard skips the draw. The role keeps its list order, and the first guard that 
 2. `signed-out`: no device that takes new Gemini jobs has a Gemini account free of a sign-in hold and a live sign-out lock.
 3. `usage-held`: the signed-in Gemini accounts are held by a usage limit or the device pool's headroom floor, or are paused.
 4. `low-headroom`: the freshest five-hour or seven-day reading is below `min_headroom`.
-5. `builds-in-flight`: the build draw only, when `max_builds_in_flight` other tickets have a Gemini build in flight.
+5. `builds-in-flight`: the build and fix draws, not review, when `max_builds_in_flight` other tickets have a Gemini build in flight.
 
 `orch.yml` still lists `gemini` in `refused_harnesses`, so until it comes out, every draw records `refused` and every ticket takes the list order.
 
@@ -80,4 +80,4 @@ A share of 0 stops the draw, not Gemini. Gemini stays a fallback in the `build` 
 
 A ticket already routed keeps its stored route either way.
 
-#1833 made these shares editable from the dashboard. A saved override replaces them until Reset to defaults, as [the routing shares editor decision](1833-routing-shares-editor.md) records.
+#1833 made these shares editable from the dashboard. A saved override replaces the build and review shares until Reset to defaults, and leaves the tracked `fix` share in force (the editor sets build and review only), as [the routing shares editor decision](1833-routing-shares-editor.md) records.
