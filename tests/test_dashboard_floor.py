@@ -1,6 +1,7 @@
 """The Floor's line bar: how many tickets sit at each stage of the line, and who it waits on (#2451);
 and Working now: every slot of every device as its Lanes tile (#2452), and the CI lane's runners, runs and
-stalled PRs (#2453)."""
+stalled PRs (#2453); Headroom, what is left in each account's fullest window, and the Tape, the newest
+finished handoffs (#2454)."""
 
 from __future__ import annotations
 
@@ -14,14 +15,16 @@ import pytest
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib import health
-from lib.dashboard_pages import floor, lanes, machine, mc_shell, tickets
+from lib.dashboard_pages import efficiency, floor, lanes, machine, mc_shell, tickets
+from lib.dashboard_pages.common import _e, ticket_page_href
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_ci import HEAD_A, REPO, add_ci, crowded_snapshot, snapshot_with
 from tests.test_dashboard_counts import feeder
+from tests.test_dashboard_efficiency import _snapshot as _usage_world
 from tests.test_dashboard_lanes import _base, _row, _run_series, _shape, _tiles
-from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
+from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_mc_shell import _with
 from tests.test_dashboard_pixelstrip import _node as _pixel_node
 
@@ -584,3 +587,139 @@ def test_a_running_job_awaiting_its_runner_is_running_not_stalled(pending: dict)
 def test_the_script_keeps_a_job_awaiting_its_runner_running(tmp_path: Path, pending: dict) -> None:
     script = _block(_run_page(tmp_path / "page", pending, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
     _assert_running_not_stalled(script)
+
+
+LIMIT = "usage limit until 2026-11-17 03:00 UTC"
+
+
+def _account(entry: dict, account: str, **fields: object) -> dict:
+    return {**copy.deepcopy(entry), "account": account, "label": None, **fields}
+
+
+@pytest.fixture(scope="module")
+def rooms(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    snapshot = _usage_world(tmp_path_factory.mktemp("rooms"))
+    claude, codex, cursor = snapshot["usage"]["accounts"]
+    stale = {w: {**claude[w], "state": "stale"} for w in ("five_hour", "seven_day")}
+    unread = {w: {**cursor[w]} for w in ("five_hour", "seven_day")}
+    claude.update(label="Claude main", running=2, recent_placements=1)
+    snapshot["usage"]["accounts"] = [
+        claude, codex, cursor,
+        _account(claude, "claude-lim", limit_label=LIMIT, running=1, recent_placements=3),
+        _account(claude, "claude-stale", state="stale", **stale),
+        _account(codex, "codex-none", state="no telemetry", age_seconds=None, **unread),
+    ]
+    rows = [
+        {"job": f"h{i}", "repo": "o/factory", "ticket_id": str(100 + i), "source": None, "pr": None,
+         "action": "review", "recipient": "codex", "state": "done", "kind": "handoff", "age_seconds": 30 + i * 70}
+        for i in range(8)
+    ]
+    rows[0].update(kind="bot_to_bot", recipient="grok")
+    rows[2].update(state="failed", recipient="claude", source="#7", pr="9")
+    snapshot["handoff_savings"]["recent"] = rows
+    return snapshot
+
+
+def test_headroom_rows_are_the_usage_accounts(rooms: dict) -> None:
+    found = floor.headroom_model(rooms)
+    cursor = rooms["usage"]["accounts"][2]["not_tracked"]
+    assert found == [
+        floor.Room("claude", "Claude main", "head-claude-claude-default", "59%", "ok", 12,
+                   "resets in 2h 05m · 2 running · 1 recent placement"),
+        floor.Room("codex", "codex-default", "head-codex-codex-default", "90%", "neutral", 18,
+                   "5-hour only · resets in 1h 00m · 0 running · 0 recent placements"),
+        floor.Room("cursor", "cursor-default", "head-cursor-cursor-default", "unknown", "muted", 0,
+                   f"not tracked: {cursor} · never read"),
+        floor.Room("claude", "claude-lim", "head-claude-claude-lim", LIMIT, "bad", 0,
+                   "resets in 2h 05m · 1 running · 3 recent placements"),
+        floor.Room("claude", "claude-stale", "head-claude-claude-stale", "unknown", "muted", 0,
+                   "no reading · read 1m 00s ago"),
+        floor.Room("codex", "codex-none", "head-codex-codex-none", "unknown", "muted", 0,
+                   "no telemetry · never read"),
+    ]
+    now = rooms["generated_at_epoch"]
+    for room, entry in zip(found, rooms["usage"]["accounts"]):
+        assert room.name == efficiency._name(entry)
+        if entry["state"] == "not tracked":
+            continue
+        view = efficiency._view(entry, now)
+        assert room.lit == view["lit"]
+        assert (room.left, room.tone) == (
+            (view["limit"], "bad") if view["limit"]
+            else ("unknown", "muted") if view["pct"] is None else (f"{view['pct']}%", view["tone"]))
+    panel = _section(_no_script(render_pages(rooms)["floor.html"]), "fl-headroom")
+    drawn = re.findall(r'<div class="fl-room"><span class="bot (\w+)">\1</span><span class="fl-hname">([^<]*)</span>'
+                       r'<span class="fl-hmeter" aria-hidden="true"><canvas class="px"[^>]*data-px-key="([^"]*)"'
+                       r'[^>]*></canvas></span><span class="fl-left (\w+)">([^<]*)</span>'
+                       r'<span class="fl-hnote">([^<]*)</span></div>', panel)
+    assert [tuple(unescape(cell) for cell in row) for row in drawn] == [
+        (room.harness, room.name, room.key, room.tone, room.left, room.note) for room in found]
+
+
+def test_headroom_without_accounts_says_so(empty: dict) -> None:
+    assert floor.headroom_model(empty) == []
+    assert '<p class="empty">no accounts</p>' in _section(render_pages(empty)["floor.html"], "fl-headroom")
+
+
+GH = re.compile(r'<span class="gh">.*?</span>')
+LI = re.compile(r'<li><span class="bot [^"]*">([^<]*)</span>(?:<span class="ticket">|<a class="ticket" href="[^"]*">)'
+                r'([^<]*)</(?:span|a)><span class="what">([^<]*)</span>((?:<span class="chip [^"]*">[^<]*</span>)*)'
+                r'<span class="when">([^<]*)</span></li>')
+
+
+def _feed(markup: str) -> list[tuple[str, ...]]:
+    return LI.findall(GH.sub("", markup))
+
+
+@pytest.mark.parametrize("case", [*CASES, "rooms"])
+def test_the_tape_is_the_just_happened_list(request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    tape = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-tape")
+    rows = (snapshot.get("handoff_savings") or {}).get("recent", [])
+    assert _feed(tape) == _feed(lanes._just_happened(snapshot))
+    assert len(_feed(tape)) == min(len(rows), floor.TAPE_ROWS) == tape.count("<li>")
+    assert re.findall(r'<a class="ticket" href="([^"]*)"', tape) == [
+        _e(ticket_page_href(row)) for row in rows[: floor.TAPE_ROWS]]
+    assert "github.com" not in tape and 'href="tickets.html">full log →</a>' in tape
+    assert ('<p class="empty">no finished jobs yet</p>' in tape) == (not rows)
+
+
+def test_the_busy_tape_marks_wakes_and_failures(rooms: dict) -> None:
+    feed = _feed(_section(render_pages(rooms)["floor.html"], "fl-tape"))
+    assert len(feed) == 6
+    assert feed[0] == ("grok", "factory#100", "done", '<span class="chip wake">grok wake</span>', "30s ago")
+    assert feed[2] == ("claude", "factory#7 (PR #9)", "review", '<span class="chip bad">failed</span>', "2m 50s ago")
+
+
+@pytest.mark.parametrize("case", ["rooms", "seeded", "empty"])
+def test_headroom_and_tape_name_only_snapshot_values(request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    page = _no_script(render_pages(snapshot)["floor.html"])
+    accounts = snapshot["usage"]["accounts"]
+    rows = (snapshot.get("handoff_savings") or {}).get("recent", [])[: floor.TAPE_ROWS]
+    head, tape = _section(page, "fl-headroom"), _section(page, "fl-tape")
+    assert re.findall(r'<span class="fl-hname">([^<]*)</span>', head) == [_e(efficiency._name(e)) for e in accounts]
+    assert [bot for bot, *_ in _feed(tape)] == [row["recipient"] for row in rows]
+    for text in (unescape(_text(head)), unescape(_text(tape))):
+        assert not re.search(r"[\[\]]|\bn/a\b|\bNEW\b|—", text), text
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["rooms", "seeded", "empty"])
+def test_the_script_headroom_and_tape_are_the_server_s(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    page = _no_script(render_pages(snapshot)["floor.html"])
+    still = HARNESS.replace("let nowMs = 1800000003000;", f"let nowMs = {int(snapshot['generated_at_epoch'] * 1000)};")
+    out = run_harness(tmp_path, still, render_static_assets(snapshot)["app.js"], snapshot, "floor",
+                      ["fl-headroom", "fl-tape"], [])["html"]
+    for ident in ("fl-headroom", "fl-tape"):
+        section = _section(page, ident)
+        assert out[ident] == section[section.index(">") + 1 : section.rindex("<")], ident
+
+
+def test_headroom_and_tape_sit_side_by_side_on_desktop(seeded: dict) -> None:
+    css = floor.CSS
+    assert "#fl-headroom,#fl-tape{grid-column:span 6}" in css
+    assert re.search(r"@media \(max-width:760px\)\{#fl-headroom,#fl-tape\{grid-column:1/-1\}\}", css)
+    main = render_pages(seeded)["floor.html"]
+    assert main.index('id="fl-work"') < main.index('id="fl-headroom"') < main.index('id="fl-tape"')

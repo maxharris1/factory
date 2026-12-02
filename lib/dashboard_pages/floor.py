@@ -1,6 +1,7 @@
 """floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
 and Working now, every slot of every device as its Lanes tile, then the CI lane's runners and runs with the
-PRs that wait for a runner folded into chips."""
+PRs that wait for a runner folded into chips; Headroom, what is left in each account's fullest window, and the
+Tape, the newest finished handoffs."""
 
 from __future__ import annotations
 
@@ -8,8 +9,10 @@ import json
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import ci, lanes, machine, mc_shell, shell, tickets
-from lib.dashboard_pages.common import _chip, _e, _panel, _span, _tile_label, duration, ticket_page_href
+from lib.dashboard_pages import ci, efficiency, lanes, machine, mc_shell, shell, tickets
+from lib.dashboard_pages.common import (
+    _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, ticket_page_href,
+)
 from lib.dashboard_static import read_asset
 
 
@@ -26,6 +29,16 @@ class Stalled(NamedTuple):
     cards: list[tuple[str, dict]]
     span: str
     notes: list[tuple[str, int]]
+
+
+class Room(NamedTuple):
+    harness: str
+    name: str
+    key: str
+    left: str
+    tone: str
+    lit: int
+    note: str
 
 
 class Cell(NamedTuple):
@@ -53,11 +66,14 @@ STAGES = (
 )
 CI_COUNTED = ("running", "queued")
 RUNNER_PENDING = "Running · runner not known yet"
+TAPE_ROWS = 6
+TONE_TINT = {"ok": "#9ece6a", "warn": "#ff9e64", "bad": "#f7768e", "neutral": "#8b93b8", "muted": "#8b93b8"}
 FLOOR = next(page for page in mc_shell.MC_PAGES if page.name == "floor.html")
 
 CSS = read_asset("css/floor.css")
 SCRIPT = read_asset("js/floor.js").replace("__FLOOR__", json.dumps(
-    {"stages": [stage._asdict() for stage in STAGES], "ci_counted": CI_COUNTED, "runner_pending": RUNNER_PENDING},
+    {"stages": [stage._asdict() for stage in STAGES], "ci_counted": CI_COUNTED, "runner_pending": RUNNER_PENDING,
+     "tone_tint": TONE_TINT, "tape_rows": TAPE_ROWS},
     separators=(",", ":"),
 ))
 
@@ -252,5 +268,62 @@ def working_now(snapshot: dict) -> str:
     return _panel("fl-work", "Working now", "".join(rows), count_html=count, extra="fl-work")
 
 
+def _room(entry: dict, now: float) -> Room:
+    harness, age = entry["harness"], entry["age_seconds"]
+    known = (efficiency._name(entry), f"head-{harness}-{entry['account']}")
+    read = "never read" if age is None else f"read {duration(age)} ago"
+    if entry["state"] == "not tracked":
+        return Room(harness, *known, "unknown", "muted", 0, f"not tracked: {entry['not_tracked']} · {read}")
+    view = efficiency._view(entry, now)
+    if not view["limit"] and view["pct"] is None:
+        return Room(harness, *known, "unknown", "muted", 0,
+                    f"{'no telemetry' if entry['state'] == 'no telemetry' else 'no reading'} · {read}")
+    resets, muted = view["resets"]
+    placed = entry["recent_placements"]
+    facts = (view["tag"] and view["tag"].strip("()"), not muted and f"resets {resets}", f"{entry['running']} running",
+             f"{placed} recent placement{'' if placed == 1 else 's'}")
+    left, tone = (view["limit"], "bad") if view["limit"] else (f"{view['pct']}%", view["tone"])
+    return Room(harness, *known, left, tone, view["lit"], " · ".join(fact for fact in facts if fact))
+
+
+def headroom_model(snapshot: dict) -> list[Room]:
+    return [_room(entry, snapshot["generated_at_epoch"]) for entry in snapshot["usage"]["accounts"]]
+
+
+def _room_row(room: Room, index: int) -> str:
+    meter = shell.px_strip(room.key, effect="meter", tint=TONE_TINT[room.tone], used=room.lit,
+                           slots=efficiency.METER_CELLS, seed=index, still=True, cell=2, height=8)
+    return (
+        f'<div class="fl-room">{_span("bot " + room.harness, room.harness)}{_span("fl-hname", room.name)}'
+        f'<span class="fl-hmeter" aria-hidden="true">{meter}</span>'
+        f'{_span("fl-left " + room.tone, room.left)}{_span("fl-hnote", room.note)}</div>'
+    )
+
+
+def headroom(snapshot: dict) -> str:
+    rows = "".join(_room_row(room, index) for index, room in enumerate(headroom_model(snapshot)))
+    return _panel("fl-headroom", "Headroom", rows or '<p class="empty">no accounts</p>',
+                  count="what is left in each account's fullest window")
+
+
+def tape(snapshot: dict) -> str:
+    items = []
+    for row in (snapshot.get("handoff_savings") or {}).get("recent", [])[:TAPE_ROWS]:
+        wake = row["kind"] == "bot_to_bot"
+        items.append(
+            f'<li>{_bot(row["recipient"])}<a class="ticket" href="{_e(ticket_page_href(row))}">{_e(_ticket(row))}</a>'
+            + _span("what", "done" if wake else row["action"])
+            + (_chip("grok wake", "wake") if wake else "")
+            + (_chip("failed", "bad") if row["state"] == "failed" else "")
+            + _when(row["age_seconds"], suffix=" ago") + "</li>"
+        )
+    inner = f'<ul class="fl-feed">{"".join(items)}</ul>' if items else '<p class="empty">no finished jobs yet</p>'
+    return _panel("fl-tape", "Tape", inner, count_html='<a href="tickets.html">full log →</a>')
+
+
+def floor_main(snapshot: dict) -> str:
+    return working_now(snapshot) + headroom(snapshot) + tape(snapshot)
+
+
 def floor_page(snapshot: dict) -> str:
-    return mc_shell.mc_page(snapshot, FLOOR._replace(main=working_now), line=line_bar(snapshot))
+    return mc_shell.mc_page(snapshot, FLOOR._replace(main=floor_main), line=line_bar(snapshot))

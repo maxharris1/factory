@@ -151,7 +151,7 @@ def _strip_keys(site: _Site, name: str) -> set[str]:
 def _strips(site: _Site, name: str) -> set[str]:
     keys = _strip_keys(site, name)
     if name == "floor.html":
-        work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-"))}
+        work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-", "head-"))}
         assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
         return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
