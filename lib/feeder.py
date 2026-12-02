@@ -916,15 +916,6 @@ class _Holder:
     watch: bool
 
 
-class _SplitPrep(NamedTuple):
-    repo: str
-    label: str
-    cursor: float
-    pending: dict[int, float]
-    fresh: set[int]
-    unnoted: tuple[int, ...]
-
-
 class _StateWrite(NamedTuple):
     # Field order is the parameter order of the UPDATE in Feeder._set_states.
     state: str
@@ -1483,17 +1474,15 @@ class Feeder:
     def _close_split_parents(
         self, contexts: Sequence[tuple[Project, FactoryContext]], now: float
     ) -> int:
-        preps = [
-            self._split_prep(project.repo, label, now)
-            for project, context in contexts
-            if (label := github_intake_label(project, context.config.tickets)) is not None
-        ]
         errors = 0
-        for prep, read in zip(preps, self.fan_out(preps, self._split_reads)):
-            errors += self._close_repo_split_parents(prep, read, now)
+        for project, context in contexts:
+            label = github_intake_label(project, context.config.tickets)
+            if label is None:
+                continue
+            errors += self._close_repo_split_parents(project.repo, label, now)
         return errors
 
-    def _split_prep(self, repo: str, label: str, now: float) -> _SplitPrep:
+    def _close_repo_split_parents(self, repo: str, label: str, now: float) -> int:
         key = repo.lower()
         with self.queue.connect() as connection:
             row = connection.execute(
@@ -1514,29 +1503,11 @@ class Feeder:
             else:
                 last = last_feeder_poll(connection)
                 cursor = now if last is None else last - SPLIT_CURSOR_OVERLAP_SECONDS
-        unnoted = tuple(sorted(self._merged_issues(repo, unnoted=True)))
-        return _SplitPrep(repo, label, cursor, pending, fresh, unnoted)
-
-    def _split_reads(
-        self, prep: _SplitPrep
-    ) -> tuple[Sequence[IssueRecord], list[IssueRecord | Exception]]:
-        closed = self.github.closed_issues_since(prep.repo, prep.cursor)
-        return closed, inline_fan_out(
-            prep.unnoted, lambda issue: self.github.issue_record(prep.repo, issue)
-        )
-
-    def _close_repo_split_parents(
-        self,
-        prep: _SplitPrep,
-        read: tuple[Sequence[IssueRecord], list[IssueRecord | Exception]] | Exception,
-        now: float,
-    ) -> int:
-        repo, label, pending, fresh = prep.repo, prep.label, prep.pending, prep.fresh
-        key = repo.lower()
-        if isinstance(read, Exception):
-            self.log(f"feeder: cannot read closed issues for {repo}: {safe_ship_error(read)}")
+        try:
+            closed = self.github.closed_issues_since(repo, cursor)
+        except Exception as exc:
+            self.log(f"feeder: cannot read closed issues for {repo}: {safe_ship_error(exc)}")
             return 1
-        closed, records = read
         errors = 0
         triggers: dict[int, list[IssueRecord]] = {}
         for record in closed:
@@ -1545,7 +1516,9 @@ class Feeder:
                 triggers.setdefault(parent, []).append(record)
         noted: list[int] = []
         merged_parents: set[int] = set()
-        for issue, record in zip(prep.unnoted, records):
+        unnoted = sorted(self._merged_issues(repo, unnoted=True))
+        records = self.fan_out(unnoted, lambda issue: self.github.issue_record(repo, issue))
+        for issue, record in zip(unnoted, records):
             if isinstance(record, Exception):
                 errors += 1
                 self.log(f"feeder: cannot read merged part {repo}#{issue}: {safe_ship_error(record)}")
@@ -1612,7 +1585,8 @@ class Feeder:
             if not project.linear_project_ids
             and (label := github_intake_label(project, context.config.tickets)) is not None
         }
-        github = self._github_intakes(contexts, labels)
+        reads = [(contexts[index][0].repo, label) for index, label in labels.items()]
+        github = dict(zip(labels, self.fan_out(reads, lambda read: self.github.github_intake(*read))))
         for index, (project, context) in enumerate(contexts):
             intake = project.intake
             assert intake is not None
@@ -1679,13 +1653,6 @@ class Feeder:
                 )
         return found, read, errors
 
-    def _github_intakes(
-        self, contexts: Sequence[tuple[Project, FactoryContext]], labels: Mapping[int, str]
-    ) -> dict[int, Sequence[IntakeIssue] | Exception]:
-        """Each labelled context's GitHub intake read, keyed by its index in contexts."""
-        reads = [(contexts[index][0].repo, label) for index, label in labels.items()]
-        return dict(zip(labels, self.fan_out(reads, lambda read: self.github.github_intake(*read))))
-
     def _feeder_started_keys(self) -> set[tuple[str, str]]:
         """(repo, issue) already feeding, fed, done, closed or abandoned."""
         keep = (*IN_FLIGHT, *FINAL)
@@ -1724,38 +1691,27 @@ class Feeder:
         started = self._started() | self._feeder_started_keys()
         queued = 0
         errors = 0
-        labels = {
-            index: project.intake.natural_label
-            for index, (project, _) in enumerate(natural_projects)
-            if not project.linear_project_ids
-            and project.intake is not None
-            and project.intake.natural_label is not None
-        }
-        github = self._github_intakes(natural_projects, labels)
-        for index, (project, context) in enumerate(natural_projects):
+        for project, context in natural_projects:
             intake = project.intake
             assert intake is not None
-            issues: Sequence[IntakeIssue] | Exception
-            if project.linear_project_ids:
-                assert self.linear is not None and intake.natural_linear_state is not None
-                signal_name = intake.natural_linear_state
-                try:
+            try:
+                if project.linear_project_ids:
+                    assert self.linear is not None and intake.natural_linear_state is not None
+                    signal_name = intake.natural_linear_state
                     issues = self.linear.linear_intake(
                         project.linear_project_ids,
                         intake.natural_linear_state,
                         intake.linear_assignees,
                     )
-                except Exception as exc:
-                    issues = exc
-            else:
-                assert intake.natural_label is not None
-                signal_name = intake.natural_label
-                issues = github[index]
-            if isinstance(issues, Exception):
+                else:
+                    assert intake.natural_label is not None
+                    signal_name = intake.natural_label
+                    issues = self.github.github_intake(project.repo, intake.natural_label)
+            except Exception as exc:
                 errors += 1
                 self.log(
                     f"feeder: cannot read natural intake for {project.repo}: "
-                    f"{safe_ship_error(issues)}"
+                    f"{safe_ship_error(exc)}"
                 )
                 continue
             trusted = intake_trusted(self.config, project)

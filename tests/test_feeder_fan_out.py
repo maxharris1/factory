@@ -4,6 +4,8 @@ serial run whatever the workers and read latency."""
 
 from __future__ import annotations
 
+import base64
+import json
 import random
 import sqlite3
 import threading
@@ -13,10 +15,15 @@ from pathlib import Path
 
 import pytest
 
+from lib.commands.poll import _feeder
 from lib.dispatch.types import BaseCheck
 from lib.feeder import Feeder, FeedReport, inline_fan_out
+from lib.github_actions import GhResult
+from lib.poll_source import LivePollSource
 from lib.queue import SQLiteJobQueue
 from tests.test_feeder import (
+    FACTORY_MD,
+    GITHUB_ORCH,
     REQUIRED_MD,
     FakeGitHub,
     FakeLinear,
@@ -27,6 +34,7 @@ from tests.test_feeder import (
     rows,
 )
 from tests.test_feeder_template import body
+from tests.test_github_quota import limited
 from tests.test_poll_fan_out import source
 
 REPOS = ("owner/app", "owner/lib", "owner/tools", "owner/docs")
@@ -234,3 +242,98 @@ def test_a_failed_read_is_logged_counted_and_the_other_projects_still_feed(
     assert reports[0].errors >= 1
     assert any(entry.startswith(line) for entry in logs)
     assert len({ref.repo.lower() for ref in reports[0].fed}) >= 2
+
+
+SPLIT_PART = {
+    "number": 51,
+    "title": "Part",
+    "state": "closed",
+    "state_reason": "completed",
+    "closed_at": "2100-01-01T00:00:00Z",
+    "body": "Split from #50 (plan https://github.com/owner/app/pull/1#issuecomment-7).\n",
+    "labels": [],
+}
+
+NATURAL_ISSUE = {
+    "repos/owner/app/issues?state=open&labels=idea": [
+        {"number": 1, "labels": [{"name": "idea"}], "title": "rough issue"}
+    ],
+    "repos/owner/app/issues/1/events?": [
+        {"event": "labeled", "label": {"name": "idea"}, "actor": {"login": "maxharris1"}}
+    ],
+    "repos/owner/app/pulls?": [{"number": 50, "state": "open", "head": {"ref": "factory/issue-1"}}],
+}
+
+MERGED_SPLIT = {
+    "repos/owner/app/issues?state=closed": [SPLIT_PART],
+    "repos/owner/app/issues/50?": {"number": 50, "state": "open", "body": "Big ticket.", "labels": []},
+    "search/issues?": {"total_count": 1, "incomplete_results": False, "items": [SPLIT_PART]},
+}
+
+
+def live_feed(
+    tmp_path: Path, workers: int, app: dict[str, object], throttled: str
+) -> tuple[FeedReport, list[str], list[tuple]]:
+    app_project = GITHUB_ORCH.replace("label: factory:ready", "label: factory:ready\n      natural_label: idea")
+    lib_project = app_project[app_project.index("  - repo:"):].replace("owner/app", "owner/lib")
+    config = orch_config(tmp_path, app_project + lib_project)
+
+    def gh(argv: list[str], timeout: float) -> GhResult:
+        route = next((arg for arg in argv if arg.startswith(("repos/", "search/"))), "")
+        if route.startswith(f"repos/owner/lib/{throttled}"):
+            time.sleep(0.05)
+            return limited(429, retry_after="120")
+        value: object = {"id": 1} if "POST" in argv else []
+        if route.endswith("/contents/factory.md"):
+            value = {"encoding": "base64", "content": base64.b64encode(FACTORY_MD.encode()).decode()}
+        for prefix, answer in app.items():
+            if f"{route}?".startswith(prefix):
+                value = answer
+        return GhResult(0, json.dumps(value), "")
+
+    logs: list[str] = []
+    with LivePollSource(config, environ={}, gh_runner=gh, read_workers=workers) as live:
+        queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 10_000.0)
+        feeder = _feeder(config, queue, None, live)
+        feeder.log = logs.append
+        live.begin_cycle()
+        report = feeder.feed_once()
+    with queue.connect() as connection:
+        jobs = [tuple(row) for row in connection.execute("SELECT repo, ticket_id, action FROM jobs")]
+    return report, logs, jobs
+
+
+def logged_before(logs: list[str], line: str, later: str) -> bool:
+    return line in logs and logs.index(line) < next(
+        index for index, entry in enumerate(logs) if entry.startswith(later)
+    )
+
+
+@pytest.mark.parametrize("workers", [1, 6])
+def test_a_later_projects_rate_limited_natural_read_keeps_the_earlier_projects_intake(
+    tmp_path: Path, workers: int
+) -> None:
+    report, logs, jobs = live_feed(
+        tmp_path, workers, NATURAL_ISSUE, throttled="issues?state=open&labels=idea"
+    )
+
+    assert (report.natural_queued, report.errors) == (1, 1)
+    assert jobs == [("owner/app", "50", "intake-clarify")]
+    assert logged_before(
+        logs,
+        "feeder: queued intake-clarify for owner/app#1 (idea)",
+        "feeder: cannot read natural intake for owner/lib: ",
+    )
+
+
+@pytest.mark.parametrize("workers", [1, 6])
+def test_a_later_projects_rate_limited_closed_issues_read_keeps_the_earlier_split_close(
+    tmp_path: Path, workers: int
+) -> None:
+    _, logs, _ = live_feed(tmp_path, workers, MERGED_SPLIT, throttled="issues?state=closed")
+
+    assert logged_before(
+        logs,
+        "feeder: closed split parent owner/app#50 (all parts merged)",
+        "feeder: cannot read closed issues for owner/lib: ",
+    )
