@@ -26,6 +26,7 @@ from lib.dispatch.types import (
     ParentFacts,
     ParentMerged,
     RetargetProof,
+    RouteError,
     TrackedTicket,
 )
 from lib.feeder_gates import path_matches
@@ -282,6 +283,13 @@ class RebaseMixin:
         if row is None:
             return False
         self.feeder.set_pending_retarget(connection, ticket, None)
+        # Restore the saved route first: the fix draw reads the ticket's stored
+        # sample and builder, which an unrouted ticket does not carry (#2605).
+        fix_draw = True
+        try:
+            ticket = self._routed(ticket)
+        except RouteError:
+            fix_draw = False
         onto_from = proof.onto_from
         dedupe_key = f"t-retarget:{_scope(ticket.repo, ticket.ticket_id)}:{onto_from}"
         if connection.execute(
@@ -308,6 +316,7 @@ class RebaseMixin:
             lambda request: self.queue.enqueue_in_transaction(
                 connection, request, dedupe_key=dedupe_key
             ),
+            fix_draw=fix_draw,
         )
         if self.log is not None:
             self.log(
@@ -324,6 +333,8 @@ class RebaseMixin:
         step: RebaseStep,
         source_comment_id: str,
         enqueue: Callable[[JobRequest], object],
+        *,
+        fix_draw: bool = True,
     ) -> None:
         request = JobRequest(
             repo=ticket.repo,
@@ -344,7 +355,7 @@ class RebaseMixin:
                 connection=connection,
             ),
         )
-        enqueue(self._apply_fix_share(ticket, request)[1])
+        enqueue(self._apply_fix_share(ticket, request)[1] if fix_draw else request)
         write_workflow_state(
             connection,
             ticket.repo,

@@ -550,9 +550,7 @@ def _fixed_picks(
         reviewer = _review_pick(ticket, refused, fixer, drawn)
         if reviewer is None:
             return picks, "same-family"
-    planner = picks.planner
-    if planner is not None:
-        planner = _plan_pick(central, base, refused, on=fixer.harness)
+    planner = _plan_pick(central, base, refused, on=fixer.harness)
     return replace(picks, builder=fixer, reviewer=reviewer, planner=planner), None
 
 
