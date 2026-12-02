@@ -111,6 +111,14 @@ def fixture_world(tmp_path: Path) -> World:
     )
 
 
+def hold(label: str, approver: str) -> dict:
+    return {
+        "label": label,
+        "label_hash": hashlib.sha256(label.casefold().encode()).hexdigest()[:16],
+        "approver": approver,
+    }
+
+
 def test_projects_match_merge_handoff_and_approver_fixtures(tmp_path: Path) -> None:
     world = fixture_world(tmp_path)
     world.poll()
@@ -130,14 +138,14 @@ def test_projects_match_merge_handoff_and_approver_fixtures(tmp_path: Path) -> N
             "read_age_seconds": 12,
             "ready": None,
             "hold": (
-                {"label": config.hold.label, "approver": config.hold.approver}
+                hold(config.hold.label, config.hold.approver)
                 if config.configured_hold_applies and config.hold is not None
                 else None
             ),
         }
     assert [item["hold"] for item in projects] == [
         None,
-        {"label": "factory:hold", "approver": "maxharris1"},
+        hold("factory:hold", "maxharris1"),
         None,
     ]
     assert [(item["ship"], item["approver"]) for item in projects] == [
@@ -361,8 +369,8 @@ def hold_text(ship: str, label: str = "factory:hold", approver: str = "max") -> 
 @pytest.mark.parametrize(
     ("ship", "label", "approver", "expected"),
     [
-        ("merge", "factory:hold", "max", {"label": "factory:hold", "approver": "max"}),
-        ("handoff", "ship:wait", "octo", {"label": "ship:wait", "approver": "octo"}),
+        ("merge", "factory:hold", "max", hold("factory:hold", "max")),
+        ("handoff", "ship:wait", "octo", hold("ship:wait", "octo")),
         ("after:tracy-site", "factory:hold", "max", None),
     ],
     ids=["merge", "handoff-custom-label", "after-has-no-hold"],
@@ -395,10 +403,10 @@ def test_hold_is_the_last_read_and_a_failed_read_clears_it(tmp_path: Path) -> No
         {"acme/widgets": hold_text("merge", "first:hold")},
     )
     world.poll()
-    assert world.projects()[0]["hold"] == {"label": "first:hold", "approver": "max"}
+    assert world.projects()[0]["hold"] == hold("first:hold", "max")
     world.gh.fakes["acme/widgets"] = type(world.gh.fakes["acme/widgets"])(hold_text("merge", "second:hold"))
     world.poll()
-    assert world.projects()[0]["hold"] == {"label": "second:hold", "approver": "max"}
+    assert world.projects()[0]["hold"] == hold("second:hold", "max")
     world.gh.fakes["acme/widgets"].fail_factory = True
     world.poll()
     assert world.projects()[0]["status"] == "unknown"
@@ -438,7 +446,7 @@ def test_an_existing_project_rules_table_is_kept_as_it_is(tmp_path: Path) -> Non
     with sqlite3.connect(world.path) as connection:
         after = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'project_rules'").fetchone()
     assert after == before
-    assert world.projects()[0]["hold"] == {"label": "factory:hold", "approver": "max"}
+    assert world.projects()[0]["hold"] == hold("factory:hold", "max")
 
 
 def test_a_database_without_the_holds_table_reads_null_hold(tmp_path: Path) -> None:
