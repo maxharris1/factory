@@ -115,6 +115,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and the s
 | `device-unreachable` | The poller's SSH probe of a device has failed past the health threshold (`detail.reason`). `ticket_id` is `ssh@<device>`, not a ticket. | Tell Max once per wake. Ask him to fix SSH to the device. Never run ssh, read or copy keys, or change Tailscale. |
 | `disk-usage-high` | `/` on the orch host holds more than the alert line (300 GiB, `ORCH_DISK_ALERT_GIB`). `ticket_id` is `disk@<host>`, not a ticket. At most one wake a day. | Tell Max once per wake with `detail.detail`. Never delete files, prune Docker or clean worktrees yourself. |
 | `maint-weekly-failed` | The Sunday WSL VHDX shrink (`deploy/wsl-weekly/weekly.ps1`) failed; `detail.reason` names why, such as the db-backup error. `ticket_id` is `maint-weekly`, not a ticket. One wake per run. | Tell Max once what failed with `detail.detail`. Never run the shrink, `wsl --shutdown` or the keepalive task by hand. |
+| `passed-to-driver` | Max handed a waiting item to the driver from Mission Control. `detail` carries `subject`, `state`, `why`, `comment_id`, `note`, and `by`. | Decide the item using `detail.note` as guidance and act through the ticket's normal handoffs. |
 | `done` | The ticket finished. `detail.outcome` and `follow_up_owner` name what is left; `detail.followup_issue` names the parked follow-up issue. | Run Follow-up triage on `followup_issue`. Act by hand on a `detail.note`, such as an unmoved Linear issue. |
 
 ## Stalled ticket

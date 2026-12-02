@@ -1046,7 +1046,7 @@ class JobsMixin:
             self.qa.job_failed(job)
             return
         if job.request.action in ("stuck", "account-signin", "usage-record", "device-unreachable",
-                                   "disk-usage-high", "maint-weekly-failed"):
+                                   "disk-usage-high", "maint-weekly-failed", "passed-to-driver"):
             self.queue.mark_failure_handled(job.id)
             return
         if job.request.recipient != "grok" and self._finished_identity(
