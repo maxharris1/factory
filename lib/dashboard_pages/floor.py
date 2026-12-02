@@ -153,7 +153,13 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
     meter = shell.px_strip(f"meter-{name}", effect="meter", tint="#f7768e" if down else "#9ece6a",
                            used=device["used"], slots=slots, seed=21 + index, cell=2, height=8,
                            still=down or not device["enabled"])
-    harness = f'<span>{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
+    harness = f'<span class="fl-harnesses">{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
+    idle = 0 if down else _free(device)
+    word = "idle" if device["enabled"] else "off"
+    rail = (
+        f'<span class="fl-rail{"" if device["enabled"] else " off"}"><span class="fl-rail-n">· {idle} {word}</span>'
+        f'<span class="fl-rail-sqs" aria-label="{idle} {word} slots">{"<i></i>" * idle}</span></span>'
+    ) if idle else ""
     tiles = [lanes._slot(row, seed) for seed, row in enumerate(device["jobs"], 1)]
     seed = len(tiles)
     if down:
@@ -175,7 +181,7 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
         f'<div class="fl-dev{"" if device["enabled"] else " disabled"}" data-device="{_e(name)}">'
         f'<div class="fl-dhead"><span class="fl-dname"><b>{_e(name)}</b>{lanes._device_chip(device, down)}'
         f'<span class="fl-meter" aria-hidden="true" style="width:{6 * slots}px">{meter}</span></span>'
-        f'<span>{device["used"]} / {"?" if cap is None else cap} slots</span>{harness}</div>'
+        f'<span>{device["used"]} / {"?" if cap is None else cap} slots</span>{harness}{rail}</div>'
         f'<div class="fl-tgrid">{"".join(tiles)}</div></div>'
     )
 
@@ -322,7 +328,8 @@ def tape(snapshot: dict) -> str:
 
 
 def floor_main(snapshot: dict) -> str:
-    return f'{working_now(snapshot)}<div class="fl-row">{headroom(snapshot)}{tape(snapshot)}</div>'
+    side = f'<div class="fl-side">{headroom(snapshot)}{tape(snapshot)}</div>'
+    return f'<div class="fl-cols">{working_now(snapshot)}{side}</div>'
 
 
 def floor_page(snapshot: dict) -> str:

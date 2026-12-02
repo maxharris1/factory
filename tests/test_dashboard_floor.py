@@ -419,9 +419,11 @@ def test_the_script_shows_a_failed_probe_out_of_reach_too(tmp_path: Path) -> Non
 
 def test_working_now_spans_the_page_on_desktop(tmp_path: Path) -> None:
     snapshot = _fourteen(tmp_path)
-    assert 'class="panel fl-work" id="fl-work"' in render_pages(snapshot)["floor.html"]
+    page = render_pages(snapshot)["floor.html"]
+    assert page.index('<div class="fl-cols"><section class="panel fl-work" id="fl-work"') < \
+        page.index('<div class="fl-side"><section class="panel" id="fl-headroom"')
     css = render_static_assets(snapshot)["app.css"]
-    assert re.search(r"(?:^|[}\s,])#fl-work\{[^}]*grid-column:1/-1", css)
+    assert re.search(r"(?:^|[}\s,])\.fl-cols\{[^}]*grid-column:1/-1", css)
 
 
 def _crowded(tmp_path: Path) -> dict:
@@ -721,8 +723,57 @@ def test_the_script_headroom_and_tape_are_the_server_s(tmp_path: Path, request, 
         assert out[ident] == section[section.index(">") + 1 : section.rindex("<")], ident
 
 
-def test_headroom_and_tape_share_one_full_width_row(seeded: dict) -> None:
-    assert ".fl-row{grid-column:1/-1;" in floor.CSS
+def test_headroom_and_tape_stack_in_the_side_column(seeded: dict) -> None:
     main = render_pages(seeded)["floor.html"]
-    row = main.index('<div class="fl-row"><section class="panel" id="fl-headroom"')
-    assert main.index('id="fl-work"') < row < main.index('id="fl-tape"')
+    side = main.index('<div class="fl-side"><section class="panel" id="fl-headroom"')
+    assert main.index('id="fl-work"') < side < main.index('id="fl-tape"')
+
+
+RAIL = re.compile(r'<span class="fl-rail(?: off)?">.*?</span></span>')
+
+
+def _rails(work: str) -> dict[str, list[str]]:
+    devices = work.split('<div class="fl-dev fl-ci"', 1)[0]
+    parts = re.split(r'<div class="fl-dev(?: disabled)?" data-device="([^"]+)">', devices)[1:]
+    return {name: RAIL.findall(chunk.split('<div class="fl-tgrid">', 1)[0]) for name, chunk in zip(parts[::2], parts[1::2])}
+
+
+def _full(tmp_path: Path) -> dict:
+    snapshot = _fourteen(tmp_path)
+    snapshot["slots"]["devices"][0]["slot_max"] = 2
+    return snapshot
+
+
+def _disabled(tmp_path: Path) -> dict:
+    snapshot = _fourteen(tmp_path)
+    snapshot["slots"]["devices"][0]["enabled"] = False
+    return snapshot
+
+
+def _assert_disabled_rail(work: str) -> None:
+    assert "<b>0</b> idle" in work
+    assert "· 12 idle</span>" not in work and "idle slots" not in work
+    [rail] = _rails(work)["pc"]
+    assert rail.startswith('<span class="fl-rail off">')
+    assert '<span class="fl-rail-n">· 12 off</span>' in rail
+    assert 'aria-label="12 off slots"' in rail and rail.count("<i></i>") == 12
+
+
+def test_a_disabled_device_s_rail_counts_its_slots_off(tmp_path: Path) -> None:
+    _assert_disabled_rail(_work(render_pages(_disabled(tmp_path))["floor.html"]))
+
+
+@needs_node
+def test_the_phone_rail_counts_each_idle_slot(tmp_path: Path) -> None:
+    seen = {}
+    for name, build in (("fourteen", _fourteen), ("down", _down), ("full", _full), ("disabled", _disabled)):
+        snapshot = build(tmp_path / name)
+        server = _work(render_pages(snapshot)["floor.html"])
+        script = _run_page(tmp_path / name / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+        assert _rails(script) == _rails(server), name
+        seen[name] = _rails(server)["pc"]
+    rail = seen["fourteen"][0]
+    assert '<span class="fl-rail-n">· 12 idle</span>' in rail
+    assert 'aria-label="12 idle slots"' in rail and rail.count("<i></i>") == 12
+    assert seen["down"] == [] and seen["full"] == []
+    _assert_disabled_rail(_run_page(tmp_path / "off", _disabled(tmp_path / "off"), "floor", ["fl-work"])["html"]["fl-work"])
