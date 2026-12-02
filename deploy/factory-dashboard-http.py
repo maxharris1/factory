@@ -118,6 +118,20 @@ session, bad CSRF, wrong content type or origin) writes none. Setting the
 audit file without actions is a configuration error, and without it
 /api/act is 404.
 
+POST /api/label {op: "ready", ref: "<owner/repo>#<n>"}, on with /api/act,
+adds a project's ready label to an open GitHub blocker as the approver, so
+the feeder takes it in. The ref must be one a waiting feeder item in the
+served status.json names as open (a blocked_by ticket with no note, matched
+casefolded; else 404 not-in-snapshot); a Linear key is 400 linear-ref. The
+label and the logins allowed to apply it are the project's `ready` (409
+no-ready-label without one), and the signed-in login must be one of them
+exactly, as the feeder compares the label's actor (403 not-trusted). With
+his token it reads the issue (409 pull-request, 409 closed), answers 200
+`already` and writes nothing when the issue carries the label, checks the
+repo has the label (409 no-such-label), then adds it and answers 201
+`labelled`. Every request that reaches the route with a valid session and
+CSRF appends one audit line: time, login, op, ref, label and result.
+
 Account sign-in from the Accounts panel is on only with the settings spool
 and DASHBOARD_SIGNIN_RELAY set: an absolute, existing directory that is not
 a symlink and gives others no access (the group may write: the push login
@@ -1055,7 +1069,8 @@ class GitHubClient:
         self.config = config
 
     def _call(self, method: str, url: str, *, token: str | None = None,
-              form: dict[str, str] | None = None, payload: dict | None = None) -> dict:
+              form: dict[str, str] | None = None, payload: dict | None = None,
+              shape: type = dict):
         headers = {"Accept": "application/json", "User-Agent": "factory-dashboard"}
         data = None
         if form is not None:
@@ -1075,7 +1090,7 @@ class GitHubClient:
             raise GitHubError(exc.code) from None
         except (OSError, ValueError):
             raise GitHubError(0) from None
-        if not isinstance(body, dict):
+        if not isinstance(body, shape):
             raise GitHubError(0)
         return body
 
@@ -1108,6 +1123,17 @@ class GitHubClient:
     def issue_comment(self, token: str, repo: str, comment_id: str) -> dict:
         return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/comments/{comment_id}",
                           token=token)
+
+    def issue(self, token: str, repo: str, number: int) -> dict:
+        return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/{number}", token=token)
+
+    def repo_label(self, token: str, repo: str, name: str) -> dict:
+        return self._call("GET", f"{self.config.api_base}/repos/{repo}/labels/"
+                          f"{urllib.parse.quote(name, safe='')}", token=token)
+
+    def add_label(self, token: str, repo: str, number: int, name: str) -> list:
+        return self._call("POST", f"{self.config.api_base}/repos/{repo}/issues/{number}/labels",
+                          token=token, payload={"labels": [name]}, shape=list)
 
 
 TAILSCALED_UID = 0
@@ -1481,6 +1507,37 @@ class Actions:
                 self.sign_out(session.session_id)
             raise github_failure(exc) from None
 
+    def label_issue(self, session: Session, repo: str, number: int, name: str) -> str:
+        """Add `name` to an open issue as the approver: `labelled`, or
+        `already` with nothing written when the issue carries it."""
+        try:
+            issue = self.github.issue(session.token, repo, number)
+            if "pull_request" in issue:
+                raise ApiError(409, "pull-request")
+            if issue.get("state") != "open":
+                raise ApiError(409, "closed")
+            if name in label_names(issue.get("labels")):
+                return "already"
+            try:
+                self.github.repo_label(session.token, repo, name)
+            except GitHubError as exc:
+                if exc.status == 404:
+                    raise ApiError(409, "no-such-label") from None
+                raise
+            if name not in label_names(self.github.add_label(session.token, repo, number, name)):
+                raise ApiError(502, "github")
+        except GitHubError as exc:
+            if exc.status == 401:
+                self.sign_out(session.session_id)
+            raise github_failure(exc) from None
+        return "labelled"
+
+
+def label_names(labels: object) -> set[str]:
+    return {
+        item["name"] for item in labels if isinstance(item, dict) and isinstance(item.get("name"), str)
+    } if isinstance(labels, list) else set()
+
 
 def _number(value: object) -> int:
     if isinstance(value, bool):
@@ -1790,6 +1847,44 @@ def ticket_row(status: dict, repo: object, ticket_id: object) -> dict:
             ):
                 return row
     raise ApiError(404, "not-in-snapshot")
+
+
+LABEL_REF = re.compile(rf"({REPO.pattern})#({ISSUE_NUMBER.pattern})")
+LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
+
+
+def open_blocker(status: dict, repo: str, number: int) -> bool:
+    """Whether a waiting feeder item in the snapshot names repo#number as an
+    open blocker: a ticket entry with no note (a note marks it unreadable,
+    missing or closed)."""
+    feeder = status.get("feeder")
+    items = feeder.get("items") if isinstance(feeder, dict) else None
+    wanted = f"{repo}#{number}".casefold()
+    return any(
+        isinstance(entry, dict) and entry.get("kind") == "ticket" and entry.get("note") is None
+        and isinstance(entry.get("ref"), str) and entry["ref"].casefold() == wanted
+        for item in (items if isinstance(items, list) else []) if isinstance(item, dict)
+        for entry in (item.get("blocked_by") if isinstance(item.get("blocked_by"), list) else [])
+    )
+
+
+def ready_intake(status: dict, repo: str) -> tuple[str, dict]:
+    """The snapshot's project row for repo, as its own repo name and its
+    `ready`: the label the feeder reads its GitHub intake by and the logins
+    it trusts to apply it."""
+    projects = status.get("projects")
+    for row in projects if isinstance(projects, list) else []:
+        if (
+            isinstance(row, dict) and isinstance(row.get("repo"), str)
+            and REPO.fullmatch(row["repo"]) and row["repo"].casefold() == repo.casefold()
+        ):
+            ready = row.get("ready")
+            if (
+                isinstance(ready, dict) and isinstance(ready.get("label"), str) and ready["label"]
+                and isinstance(ready.get("trusted"), list)
+            ):
+                return row["repo"], ready
+    raise ApiError(409, "no-ready-label")
 
 
 def comment_target(row: dict) -> Target | None:
@@ -2806,6 +2901,41 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         )
         return actions.post_as_approver(session, target, spec.body(facts))
 
+    def _label(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None
+        at = clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {"at": at, "login": session.login, "op": _audit_value(payload.get("op")),
+                 "ref": _audit_value(payload.get("ref")), "label": None}
+        audit: Audit = self.server.audit  # type: ignore[attr-defined]
+        try:
+            result = self._apply_label(actions, session, payload, entry)
+        except ApiError as exc:
+            status = {"github_status": exc.body["github_status"]} if "github_status" in exc.body else {}
+            audit.append({**entry, "result": exc.body["error"], **status})
+            raise
+        audit.append({**entry, "result": result})
+        return (201 if result == "labelled" else 200), {"result": result, "label": entry["label"]}, []
+
+    def _apply_label(self, actions: Actions, session: Session, payload: dict, entry: dict) -> str:
+        require_approver(actions, session)
+        if payload.get("op") != "ready":
+            raise ApiError(400, "bad-op")
+        ref = payload.get("ref")
+        if isinstance(ref, str) and LINEAR_KEY.fullmatch(ref):
+            raise ApiError(400, "linear-ref")
+        match = LABEL_REF.fullmatch(ref) if isinstance(ref, str) else None
+        if match is None:
+            raise ApiError(400, "bad-ref")
+        repo, number = match[1], int(match[2])
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        if not open_blocker(status, repo, number):
+            raise ApiError(404, "not-in-snapshot")
+        repo, ready = ready_intake(status, repo)
+        entry["label"] = ready["label"]
+        if session.login not in ready["trusted"]:
+            raise ApiError(403, "not-trusted")
+        return actions.label_issue(session, repo, number, ready["label"])
+
     def _settings(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
         require_approver(actions, session)
@@ -3087,7 +3217,10 @@ POST_ROUTES = {
     "/api/ok": (SnapshotHandler._ok, True),
 }
 SETTINGS_ROUTES = {"/api/settings": (SnapshotHandler._settings, True)}
-ACT_ROUTES = {"/api/act": (SnapshotHandler._act, True)}
+ACT_ROUTES = {
+    "/api/act": (SnapshotHandler._act, True),
+    "/api/label": (SnapshotHandler._label, True),
+}
 SIGNIN_ROUTES = {
     "/api/accounts/signin": (SnapshotHandler._account_signin, True),
     "/api/accounts/signin/code": (SnapshotHandler._signin_code, True),
