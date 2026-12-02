@@ -3041,6 +3041,7 @@ class LivePollSource:
     ) -> tuple[str, bool]:
         conditional = "--paginate" not in args and not fresh
         cache_key = tuple(args)
+        cached = None
         argv = [*self.gh, "api"]
         if not fresh and not _unconditional:
             argv.extend(("--cache", "60s"))
@@ -3056,7 +3057,7 @@ class LivePollSource:
         if conditional and result.stdout.startswith("HTTP/"):
             included = _included_response(result.stdout)
             if included[0] == 304:
-                return self._not_modified(args, _unconditional, _refetch)
+                return self._not_modified(args, cached, _unconditional, _refetch)
         if result.returncode != 0:
             status = (
                 included[0]
@@ -3073,7 +3074,7 @@ class LivePollSource:
             included if included is not None else _included_response(result.stdout)
         )
         if status == 304:
-            return self._not_modified(args, _unconditional, _refetch)
+            return self._not_modified(args, cached, _unconditional, _refetch)
         has_next = 'rel="next"' in headers.get("link", "")
         etag = headers.get("etag")
         if etag is not None:
@@ -3082,9 +3083,14 @@ class LivePollSource:
         return body, has_next
 
     def _not_modified(
-        self, args: tuple[str, ...], unconditional: bool, refetch: str | None
+        self,
+        args: tuple[str, ...],
+        cached: tuple[str, str, bool] | None,
+        unconditional: bool,
+        refetch: str | None,
     ) -> tuple[str, bool]:
-        """Serve a 304 from the ETag cache, or refetch once when it is empty.
+        """Serve a 304 from the cached response whose ETag the request sent,
+        or refetch once when it sent none.
 
         After a restart the in-memory cache is empty, yet gh's own --cache
         can replay a 304 it stored for the previous process's conditional
@@ -3093,8 +3099,6 @@ class LivePollSource:
         A list refetches its explicit page=1 URL through --cache instead,
         which gh caches under a separate key from the bare endpoint.
         """
-        with self._state_lock:
-            cached = self._etag_cache.get(tuple(args))
         if cached is not None and not unconditional:
             return cached[1], cached[2]
         if unconditional:
