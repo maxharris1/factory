@@ -1338,7 +1338,6 @@ BULK_COMMENT = "https://github.com/acme/app/pull/7#issuecomment-1"
 
 def _bulk_site(answer: int):
     class Bulk(QuietHandler):
-        """Answers the GitHub session and every /api/act the way a signed-in approver's server would."""
 
         def _json(self, status: int, body: dict) -> None:
             data = json.dumps(body).encode()
