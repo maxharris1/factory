@@ -95,6 +95,7 @@ from lib import (
     account_signin,
     dashboard_push,
     heal,
+    item_owner,
     live_settings,
     routing_settings,
     self_deploy,
@@ -105,6 +106,7 @@ from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import load_orch_yml
+from lib.queue import QueueError
 from lib.remote import _UNTRACE, PROBE_TIMEOUT_SECONDS, SSH_UNREACHABLE, ByteTransport, SshTransport, _login
 from lib.role_router import ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.wait import OWNING_BOTS
@@ -206,7 +208,14 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
 
 def parse_request(
     body: bytes, stem: str
-) -> SettingsRequest | AccountRequest | PairRequest | RoutingRequest | RestartRequest:
+) -> (
+    SettingsRequest
+    | AccountRequest
+    | PairRequest
+    | RoutingRequest
+    | RestartRequest
+    | item_owner.OwnerPassRequest
+):
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
     try:
@@ -226,6 +235,11 @@ def parse_request(
             from lib import device_requests
 
             return device_requests.parse(data, stem)
+        if data["target"] == "owner":
+            try:
+                return item_owner.parse_request(data, stem, requested_at_re=REQUESTED_AT)
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
         raise BadRequest("bad-target")
     if set(data) != REQUEST_KEYS:
         raise BadRequest("bad-keys")
@@ -803,10 +817,19 @@ class Applier:
 
     def apply(
         self,
-        request: SettingsRequest | AccountRequest | PairRequest | RoutingRequest | RestartRequest,
+        request: (
+            SettingsRequest
+            | AccountRequest
+            | PairRequest
+            | RoutingRequest
+            | RestartRequest
+            | item_owner.OwnerPassRequest
+        ),
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
             return self._apply_routing(request)
+        if isinstance(request, item_owner.OwnerPassRequest):
+            return self._apply_owner(request)
         from lib import device_requests
 
         if isinstance(request, device_requests.RestartRequest):
@@ -894,6 +917,54 @@ class Applier:
             result=result,
             error=error,
             target="routing",
+        )
+
+    def _apply_owner(self, request: item_owner.OwnerPassRequest) -> AuditEntry:
+        now = self.clock()
+        if self.db is None or not _has_file(self.db):
+            return self._owner_entry(request, now, actor=None, result=REFUSED, error="no-orch-db")
+        try:
+            outcome = item_owner.apply_pass(
+                self.db,
+                request,
+                approver=self.approver,
+                now=now,
+            )
+        except (sqlite3.Error, QueueError):
+            return self._owner_entry(request, now, actor=None, result=FAILED, error="owner-db")
+        return self._owner_entry(
+            request,
+            now,
+            actor=outcome.actor,
+            result=outcome.result,
+            previous=outcome.previous,
+            new=outcome.new,
+            error=outcome.error,
+        )
+
+    def _owner_entry(
+        self,
+        request: item_owner.OwnerPassRequest,
+        now: float,
+        *,
+        actor: str | None,
+        result: str,
+        previous: str | None = None,
+        new: str | None = None,
+        error: str | None = None,
+    ) -> AuditEntry:
+        return AuditEntry(
+            id=request.id,
+            actor=actor,
+            requested_at=request.requested_at,
+            applied_at=heal.stamp(now),
+            device=None,
+            field=request.op,
+            previous=previous,
+            new=new,
+            result=result,
+            error=error,
+            target="owner",
         )
 
     def _entry(self, request: SettingsRequest | AccountRequest | PairRequest, result: str,
@@ -1167,6 +1238,8 @@ def describe(entry: AuditEntry) -> str:
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
     elif entry.target == "routing":
         subject = "routing"
+    elif entry.target == "owner":
+        subject = "owner"
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")
     return text + _describe_tail(entry)
