@@ -396,9 +396,10 @@ class Tokens:
                     self._login = done.stdout.strip()
             return self._login
 
-    def forget_login(self) -> None:
+    def forget_login(self, rejected: str) -> None:
         with self._login_lock:
-            self._login = None
+            if self._login == rejected:
+                self._login = None
 
 
 class GitHubHttp:
@@ -475,7 +476,7 @@ class GitHubHttp:
             return hit, token, True
         response = self._exchange(read, token, deadline)
         if response.status == 401:
-            self._tokens.forget_login()
+            self._tokens.forget_login(token)
             fresh = self._tokens.token(account, deadline)
             if fresh is not None and fresh != token:
                 token = fresh

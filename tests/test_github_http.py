@@ -36,6 +36,8 @@ class Reply:
     close: bool = False
     trickle: bool = False
     drip: bool = False
+    arrived: threading.Event | None = None
+    hold: threading.Event | None = None
 
 
 @dataclass
@@ -79,6 +81,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         state.requests.append((self.path, list(self.headers.items())))
         state.bodies.append((self.command, sent))
         reply = state.next_reply(self.path)
+        if reply.arrived is not None:
+            reply.arrived.set()
+        if reply.hold is not None:
+            assert reply.hold.wait(5), "the held reply was never released"
         body = reply.body.encode() if isinstance(reply.body, str) else reply.body
         self.send_response_only(reply.status)
         for name, value in reply.headers:
@@ -422,6 +428,31 @@ def test_a_401_on_the_login_token_refreshes_it_and_retries_once(server: Server) 
     assert result.returncode == 0
     assert [server.header(i, "Authorization") for i in range(2)] == [["token login-1"], ["token login-2"]]
     assert gh.calls == 2
+
+
+def test_a_401_after_another_worker_refreshed_the_login_keeps_the_fresh_token(server: Server) -> None:
+    arrived, release = threading.Event(), threading.Event()
+    rejected = Reply(401, '{"message":"Bad credentials"}')
+    server.script("/repos/o/a", rejected, Reply())
+    server.script("/repos/o/b", replace(rejected, arrived=arrived, hold=release), Reply())
+    lookups: list[str] = []
+
+    def gh(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        lookups.append("lookup")
+        if len(lookups) > 2:
+            return subprocess.CompletedProcess(argv, 1, "", "gh: not logged in")
+        return subprocess.CompletedProcess(argv, 0, ["old", "new"][len(lookups) - 1] + "\n", "")
+
+    http_client = client(server.port, gh)
+    with ThreadPoolExecutor(1) as pool:
+        held = pool.submit(http_client.run, ["api", "repos/o/b"], None, 5)
+        assert arrived.wait(5), "the held read never reached the server"
+        first = http_client.run(["api", "repos/o/a"], None, 5)
+        release.set()
+        second = held.result(5)
+
+    assert [first.returncode, second.returncode] == [0, 0]
+    assert len(lookups) == 2
 
 
 @pytest.mark.parametrize("status", [200, 304, 401, 403, 404, 500])
