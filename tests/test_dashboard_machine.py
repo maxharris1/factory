@@ -498,7 +498,7 @@ def test_every_machine_page_row_spans_the_full_grid(base: dict, case: str) -> No
     parser = _HudChildren()
     parser.feed(_no_script(render_pages(snapshot)["machine.html"]))
     css = render_static_assets(snapshot)["app.css"]
-    assert [tag for tag, _, _ in parser.children] == ["h1", "nav", "section", "section"]
+    assert [tag for tag, _, _ in parser.children] == ["div", "section", "p", "section", "div"]
     for tag, ident, classes in parser.children:
         assert _grid_column(css, tag, ident, classes) == "1/-1", (tag, ident, sorted(classes))
 
@@ -1162,3 +1162,198 @@ def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_p
     ]
     assert out["html"]["mc-devices"] == server_dev
     assert out["html"]["mc-fix"] == server_fix
+
+
+def _faulty_machine(base: dict) -> dict:
+    snapshot = _rich_snapshot(base)
+    now = snapshot["generated_at_epoch"]
+    long = "orch-checkout-" * 12
+    snapshot["health"]["code_version"] = "abc1234"
+    snapshot["health"]["components"] += [
+        _row("listener", "up", device="pc", stale_code=True, version="old1111",
+             heal={"decision": "skip", "code": "backoff", "reason": f"3 restarts in 30m, backing off {long}",
+                   "until": now + 1800, "decided_age_seconds": 10}),
+        _row("dashboard", "up", device="pc", bot=None),
+        _row("dashboard-push", "up", device="pc", bot=None),
+    ]
+    snapshot["slots"]["devices"][1]["probe"]["error"] = f"exited 124: {long}timed out after 10 seconds"
+    snapshot["ci_pool"]["reads"] = [{"repo": "acme/web", "read_at": now - 90, "age_seconds": 90, "ok": False,
+                                     "error": f"GitHubAdapterError: {long}"}]
+    snapshot["poller"]["log"]["tail"] += [f"ci board: acme/web runners unavailable: GitHubAdapterError: {long}",
+                                          "WARNING memory read mac: /proc/meminfo missing"]
+    snapshot["poller"]["linear_webhook"] = {"last_received_age_seconds": 3600, "last_event": "Issue.update",
+                                            "listener_age_seconds": 7200, "dirty": 0, "warning": None,
+                                            "note": None}
+    snapshot["feeder"] = {"eligible": 4, "fed": 3, "waiting_capacity": 1, "waiting_blocked": 0, "items": []}
+    return snapshot
+
+
+def _section(html: str, ident: str) -> str:
+    match = re.search(rf'<section class="panel" id="{ident}" aria-label="[^"]*">(.*?)</section>', html, flags=re.S)
+    assert match, f"machine.html draws #{ident}"
+    return match.group(1)
+
+
+def _pipes(inner: str) -> list[list[str]]:
+    return [re.findall(r">([^<]+)<", row) for row in re.findall(r'<div class="mc-m-kv">(.*?</span>)</div>', inner)]
+
+
+def test_plumbing_reads_each_row_from_the_snapshot(base: dict) -> None:
+    inner = _section(render_pages(_faulty_machine(base))["machine.html"], "mc-plumb")
+    assert re.match(r'<h2><span>Plumbing</span><span class="count">how tickets get in and out</span></h2>', inner)
+    assert _pipes(inner) == [
+        ["poll", "unknown", "cycle time unknown (live push off)"],
+        ["poll errors", "1", " in the last hour · ", "2", " in 24 h · latest: poll:PollCycleError 30s ago"],
+        ["Linear budget", "ok", "0", " deferrals in the last hour · 0 limit hits · 1,250 req/h, 1,500,000 complexity/h"],
+        ["Linear webhook", "ok", "last received 1h 00m ago (Issue.update) · nothing missed by the last reconcile"],
+        ["feeder", "ok", "3 fed · 4 labelled ready · 1 waiting for a slot · 0 blocked · dirty queue 0"],
+        ["dashboard", "up", "dashboard and dashboard-push are up · the log was written 10s before this snapshot"],
+    ]
+
+
+def test_plumbing_says_what_has_not_run_or_is_down(base: dict) -> None:
+    snapshot = _with_health(base, {"known": True, "error": None, "components": [
+        _row("dashboard", "up", device="pc", bot=None), _row("dashboard-push", "down", device="pc", bot=None)]})
+    snapshot["poller"]["linear_budget"] = None
+    snapshot["poller"]["log"] = {"present": False, "age_seconds": None, "tail": []}
+    snapshot["poller"]["linear_webhook"] = {"last_received_age_seconds": None, "last_event": None,
+                                            "listener_age_seconds": 60, "dirty": 2, "note": None,
+                                            "warning": "Linear webhook missed 1 delivery in 24h"}
+    snapshot["feeder"] = None
+    rows = {row[0]: row[1:] for row in _pipes(_section(render_pages(snapshot)["machine.html"], "mc-plumb"))}
+    assert rows["Linear budget"] == ["unknown", "no Linear budget read"]
+    assert rows["Linear webhook"] == ["missed", "never received · Linear webhook missed 1 delivery in 24h"]
+    assert rows["feeder"] == ["none", "no feeder has run here"]
+    assert rows["dashboard"] == ["down", "dashboard up, dashboard-push down · poller.log is absent"]
+
+
+def test_poller_log_shows_errors_and_warnings_newest_first_behind_show_all(base: dict) -> None:
+    snapshot = _faulty_machine(base)
+    inner = _section(render_pages(snapshot)["machine.html"], "mc-log")
+    flagged, rest = inner.split('<details class="mc-m-all">')
+    assert re.findall(r'<div class="(\w+)">([^<]+)</div>', flagged) == [
+        ("warn", "WARNING memory read mac: /proc/meminfo missing"),
+        ("bad", snapshot["poller"]["log"]["tail"][-2]),
+    ]
+    assert "<summary>Show all 52 lines</summary>" in rest
+    assert re.findall(r"<div(?: class=\"\w+\")?>([^<]+)</div>", rest) == snapshot["poller"]["log"]["tail"][::-1]
+
+
+@pytest.mark.parametrize(("log", "line"), [
+    ({"present": True, "age_seconds": 3, "tail": ["cycle ok"]}, "no errors or warnings in the last 1 line"),
+    ({"present": True, "age_seconds": 3, "tail": []}, "poller.log is empty"),
+    ({"present": False, "age_seconds": None, "tail": []}, "poller.log is absent"),
+])
+def test_a_quiet_or_missing_log_says_so(base: dict, log: dict, line: str) -> None:
+    snapshot = copy.deepcopy(base)
+    snapshot["poller"]["log"] = log
+    assert f'<p class="empty">{line}</p>' in _section(render_pages(snapshot)["machine.html"], "mc-log")
+
+
+def _plumbing_cases(base: dict) -> dict:
+    absent = copy.deepcopy(base)
+    absent["poller"]["log"] = {"present": False, "age_seconds": None, "tail": []}
+    absent["poller"]["linear_budget"] = None
+    return {"faulty": _faulty_machine(base), "base": base, "absent": absent}
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["faulty", "base", "absent"])
+def test_the_script_plumbing_and_log_are_the_server_panels(tmp_path: Path, base: dict, case: str) -> None:
+    snapshot = _plumbing_cases(base)[case]
+    html = render_pages(snapshot)["machine.html"]
+    poll = copy.deepcopy(snapshot)
+    poll["generated_at_epoch"] += 2
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb", "mc-log"], [["poll", poll]])
+    assert out["html"]["mc-plumb"] == _section(html, "mc-plumb")
+    assert out["html"]["mc-log"] == _section(html, "mc-log")
+
+
+ARTBOARD_SAMPLES = ("6450e95", "63a5ee2", "110 fed", "197 labelled", "Aut0", "Nov 26", "slot_max 4 → 6", "14 slots",
+                    "163 to 247", "Attachment.update", "1d 14h", "45756814271", "eb385139", "48d4ddc5e1fb",
+                    "maxharris1/factory", "12 components", "24 slots", "18 components", "3 things")
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["faulty", "healthy"])
+def test_no_artboard_sample_or_placeholder_on_the_machine_page(tmp_path: Path, base: dict, case: str) -> None:
+    snapshot = _faulty_machine(base) if case == "faulty" else _with_health(base, CASES["healthy"])
+    panels = ["mc-fix", "mc-devices", "mc-plumb", "mc-log"]
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      panels, [])
+    page = re.sub(r"<script.*?</script>", "", render_pages(snapshot)["machine.html"], flags=re.S)
+    for name, html in [("server", page), *((f"script #{p}", out["html"][p]) for p in panels)]:
+        text = _text(html)
+        assert not re.search(r"\[[^\]]*\]", text), (name, re.search(r"\[[^\]]*\]", text))
+        assert not re.search(r"\bNEW\b", text), name
+        for sample in ARTBOARD_SAMPLES:
+            assert sample not in text, (name, sample)
+
+
+UNBROKEN_REPO = "north/interdepartmentalnotificationdeliveryconfiguration"
+UNBROKEN_URL = f"https://api.github.com/repos/{UNBROKEN_REPO}/actions/runners/registrationtokenforselfhostedrunners"
+
+
+def _unbroken_machine(base: dict) -> dict:
+    snapshot = _faulty_machine(base)
+    listener = next(row for row in snapshot["health"]["components"] if row["component"] == "listener")
+    listener["heal"]["reason"] = f"backing off {UNBROKEN_URL}"
+    snapshot["slots"]["devices"][1]["probe"]["error"] = f"exited 124: {UNBROKEN_URL}"
+    snapshot["ci_pool"]["reads"][0].update(repo=UNBROKEN_REPO, error=f"GitHubAdapterError: {UNBROKEN_URL}")
+    snapshot["poller"]["errors"]["recent"][0]["error"] = UNBROKEN_URL
+    snapshot["poller"]["log"]["tail"].append(f"ERROR ci board: {UNBROKEN_URL}")
+    snapshot["poller"]["linear_webhook"]["warning"] = f"Linear webhook missed {UNBROKEN_URL}"
+    snapshot["settings"]["results"][-1]["error"] = UNBROKEN_URL
+    return snapshot
+
+
+def test_the_unbroken_machine_draws_each_long_string(base: dict) -> None:
+    text = _text(render_pages(_unbroken_machine(base))["machine.html"])
+    assert text.count(UNBROKEN_URL) >= 7 and UNBROKEN_REPO in text.replace(UNBROKEN_URL, "")
+
+
+FEEDER_COUNTS = {"eligible": " labelled ready", "waiting_capacity": " waiting for a slot",
+                 "waiting_blocked": " blocked"}
+
+
+@needs_node
+@pytest.mark.parametrize("key", FEEDER_COUNTS)
+def test_a_feeder_without_a_count_shows_a_dash(tmp_path: Path, base: dict, key: str) -> None:
+    snapshot = _faulty_machine(base)
+    del snapshot["feeder"][key]
+    plumb = _section(render_pages(snapshot)["machine.html"], "mc-plumb")
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb"], [])
+    assert out["html"]["mc-plumb"] == plumb
+    feeder = {row[0]: row[1:] for row in _pipes(plumb)}["feeder"]
+    assert f"—{FEEDER_COUNTS[key]}" in feeder[1], feeder
+
+
+def _dashboard_pipe(html: str) -> list[str]:
+    return {row[0]: row[1:] for row in _pipes(html)}["dashboard"]
+
+
+@needs_node
+def test_the_dashboard_pipe_ages_with_the_snapshot_as_needs_fixing_does(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_health(base, {"known": True, "error": None, "publish_seconds": 15, "components": [
+        _row("dashboard", "up", device="pc", bot=None, last_seen_age_seconds=5),
+        _row("dashboard-push", "up", device="pc", bot=None, last_seen_age_seconds=5)]})
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb", "mc-fix"], [["advance", 180]])
+    assert "dashboard on pc" in _text(out["html"]["mc-fix"])
+    chip, text = _dashboard_pipe(out["html"]["mc-plumb"])
+    assert chip == "down", (chip, text)
+    assert "are up" not in text
+
+
+@needs_node
+def test_an_unknown_dashboard_component_does_not_hide_a_down_one(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_health(base, {"known": True, "error": None, "components": [
+        _row("dashboard", "down", device="pc", bot=None), _row("dashboard-push", "unknown", device="pc", bot=None)]})
+    server = _section(render_pages(snapshot)["machine.html"], "mc-plumb")
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb"], [])
+    for html in (server, out["html"]["mc-plumb"]):
+        row = re.search(r'<span class="mc-m-k">dashboard</span>(<span class="chip[^"]*">[^<]*</span>)', html)
+        assert row and row.group(1) == '<span class="chip bad">down</span>', row and row.group(1)
