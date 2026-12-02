@@ -10,7 +10,7 @@ from typing import Literal
 
 from lib import job_detail
 from lib.dispatch.constants import REVISE_ROUND_STATES
-from lib.dispatch.decisions import Decision, chosen_words
+from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
 from lib.dispatch.qa import QaFix, failed_column
 from lib.dispatch.helpers import _comment_link, _comment_order, _matching_head, _round_number, _scope
 from lib.dispatch.transitions import write_workflow_state
@@ -168,14 +168,26 @@ def stop_question(
     return "\n\n".join(parts)
 
 
-def _stop_choice(stop: Stop, words: str, default: str) -> str:
-    names = [option.name for option in STOP_OPTIONS[stop]]
-    leading = [name for name in names if words.lower().startswith(name.lower())]
-    named = leading or [name for name in names if name.lower() in words.lower()]
-    name = named[0] if len(named) == 1 else default
+def _starts_with_option(words: str, name: str) -> bool:
+    return words.lower().startswith(name.lower()) and (
+        len(words) == len(name) or not words[len(name)].isalnum()
+    )
+
+
+def _format_choice(name: str, words: str) -> str:
     if not words:
         return name
-    return words if words.lower().startswith(name.lower()) else f"{name}: {words}"
+    if _starts_with_option(words, name):
+        return f"{name}{words[len(name):]}"
+    return f"{name}: {words}"
+
+
+def _stop_choice(stop: Stop, words: str, default: str) -> str:
+    names = [option.name for option in STOP_OPTIONS[stop]]
+    leading = [name for name in names if _starts_with_option(words, name)]
+    named = leading or [name for name in names if name.lower() in words.lower()]
+    name = named[0] if len(named) == 1 else default
+    return _format_choice(name, words)
 
 
 def _stopped_rule(wake: str) -> str:
@@ -356,11 +368,19 @@ class RepeatBlockMixin:
     def _stop_decision(
         self, ticket: TrackedTicket, verdict: Comment, stop: Stop, answer: Comment, default: str
     ) -> Decision:
-        words = chosen_words(answer.body)
+        explicit = explicit_choice(answer.body)
+        if explicit is not None:
+            name = {item.name.lower(): item.name for item in STOP_OPTIONS[stop]}.get(
+                explicit[0].lower(), default
+            )
+            choice = _format_choice(name, explicit[1])
+        else:
+            words = chosen_words(answer.body)
+            choice = _stop_choice(stop, "" if words == "/go" else words, default)
         return Decision(
             self._stop_question(ticket, verdict, stop, self._stop_disputed(ticket, verdict, stop)),
             tuple(option.name for option in STOP_OPTIONS[stop]),
-            _stop_choice(stop, "" if words == "/go" else words, default),
+            choice,
             answer.author,
             answer.created_at,
             answer.url,

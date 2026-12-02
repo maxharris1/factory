@@ -75,10 +75,26 @@ _RESUME_ID = re.compile(
 _SESSION_FROM_URL = re.compile(r"/code/(session_[A-Za-z0-9._-]+)")
 _MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", re.IGNORECASE)
+_URL_IN_TEXT = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*://\S+|\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s'\"]+",
+    re.IGNORECASE,
+)
 _LOCATION_IN_TEXT = re.compile(r"'[^'\n]*/[^'\n]*'|[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+# PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
+_KEY_BLOCK = re.compile(
+    r"-----\s*BEGIN [A-Z0-9 ]{1,60}-----[\s\S]*?(?:-----\s*END [A-Z0-9 ]{1,60}-----|\Z)"
+)
 _SECRET_IN_TEXT = re.compile(
-    r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
+    r"(?:"
+    r"(?:(?:Proxy-)?Authorization|Cookie|Set-Cookie)[\"']?\s*[:=]\s*[^\r\n]+"
+    r"|(?:password|passwd|pwd|passphrase|secret|api[_-]?key|token)[\"']?\s*[:=]\s*"
+    r"(?:\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?|[^\s,;}\]]+)"
+    r"|sk-ant-[A-Za-z0-9_-]+"
+    r"|Bearer\s+\S+"
+    r"|gh[pousr]_[A-Za-z0-9_]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+"
+    r")",
     re.IGNORECASE,
 )
 _USAGE_LIMIT_PATTERNS = (
@@ -297,15 +313,30 @@ def launch_fields(output: str) -> tuple[str | None, str | None, str]:
     return agent_id, view_url, machine
 
 
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    return re.compile(r"\s*".join(re.escape(word) for word in phrase.split()), re.IGNORECASE)
+
+
+# Claude Code's PTY renderer can drop the spaces between words, never the letters inside one.
+_TRUST_PROMPT_MARKERS = (
+    (_phrase_pattern("quick safety check"), _phrase_pattern("trust this folder")),
+    (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),
+    (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
+)
+_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session\s*:", re.IGNORECASE)
+
+
 def _looks_like_trust_prompt(text: str) -> bool:
-    low = _strip_ansi(text).lower()
-    if "quick safety check" in low and ("trust this folder" in low or "project you created" in low):
-        return True
-    return "yes, i trust this folder" in low and "no, exit" in low
+    plain = _strip_ansi(text)
+    if plain.lstrip().startswith("{"):
+        return False
+    before_launch = _CLOUD_SESSION_CREATED.split(plain, maxsplit=1)[0]
+    return any(all(marker.search(before_launch) for marker in group) for group in _TRUST_PROMPT_MARKERS)
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 240) -> str:
     cleaned = _strip_ansi(text.encode("utf-8", errors="replace").decode("utf-8"))
+    cleaned = _KEY_BLOCK.sub("<redacted>", cleaned)
     cleaned = _URL_IN_TEXT.sub("<url>", cleaned)
     cleaned = _SECRET_IN_TEXT.sub("<redacted>", cleaned)
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]

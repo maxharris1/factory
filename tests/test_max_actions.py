@@ -5,16 +5,21 @@ replay the server's bodies through the real dispatcher as maxharris1."""
 
 import ast
 import importlib.util
+import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from lib.dashboard import collect_snapshot
+from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.dispatcher import Dispatcher
 from lib.handoff import parse_comment
 from lib.max_actions import ACTIONS, applicable, may_hand_off, wait_of
 from lib.orch_yml import Approvals
 from lib.queue import SQLiteJobQueue
+from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.test_dispatcher import (
     QUESTIONS,
     RETRY_HEAD,
@@ -32,6 +37,16 @@ from tests.test_dispatcher import (
     ticket,
     ticket_row,
     workflow_state,
+)
+from tests.test_repeat import (
+    MAX,
+    assert_rereviewed,
+    capped_stop,
+    decisions,
+    repeat_stop,
+    stalled_stop,
+    unsat_stop,
+    work,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,13 +68,18 @@ PAUSED_BUILD = {"paused_action": "build"}
     ("waiting-max", False, {"parked_outcome": "waiting-max-size", "question_id": "7"}, PAUSED_BUILD,
      ["approve-plan", "split", "close", "hand-off"]),
     ("waiting-max", False, {"parked_outcome": "waiting-max-repeat"}, {"paused_action": "fix"},
-     ["another-round", "close", "hand-off"]),
+     ["another-round", "overrule", "split-stop", "close", "hand-off"]),
+    ("waiting-max", False, {"parked_outcome": "waiting-max-repeat"}, {"paused_action": "fix", "running": True},
+     ["another-round", "close"]),
     ("waiting-max", False, {"parked_outcome": "waiting-max-unsat"}, {"paused_action": "review"},
-     ["another-round", "close", "hand-off"]),
+     ["another-round", "split-stop", "close", "hand-off"]),
+    ("waiting-max", False, {"parked_outcome": "waiting-max-unsat"}, {"paused_action": "review", "running": True},
+     ["another-round", "close"]),
     ("waiting-max", False, {"question_id": "7"}, PAUSED_BUILD, ["answer", "close", "hand-off"]),
     ("waiting-max", False, {"question_id": "7"}, {"paused_action": "clarify"}, ["answer", "close"]),
     ("waiting-max", False, {"question_id": "7"}, {}, ["answer", "close"]),
-    ("capped", False, {}, {}, ["another-round", "close", "hand-off"]),
+    ("capped", False, {}, {}, ["another-round", "overrule", "split-stop", "close", "hand-off"]),
+    ("capped", False, {}, {"running": True}, ["another-round", "close"]),
     ("blocked", False, {}, {}, ["resume", "close", "hand-off"]),
     ("fixing", True, {"stuck_reason": "job-failed-2"}, {}, ["retry", "close", "hand-off"]),
     ("building", True, {"stuck_reason": "ci-red-3"}, {}, ["retry", "close", "hand-off"]),
@@ -73,8 +93,9 @@ PAUSED_BUILD = {"paused_action": "build"}
     ("building", False, {}, {}, []),
 ])
 def test_each_waiting_state_offers_exactly_its_actions(state, stuck, facts, paused, actions) -> None:
-    hand_off = may_hand_off(state, stuck, paused.get("paused_action"), paused.get("running", False))
-    assert applicable(wait_of(state, stuck, **facts), hand_off=hand_off) == actions
+    running = paused.get("running", False)
+    hand_off = may_hand_off(state, stuck, paused.get("paused_action"), running)
+    assert applicable(wait_of(state, stuck, **facts), hand_off=hand_off, running=running) == actions
 
 
 def test_the_server_knows_exactly_the_action_names() -> None:
@@ -94,10 +115,11 @@ CLOSE = {**ANSWERS, "state": "abandoned"}
 
 def body(action: str, words: str = "Ship it.", *, repo: str = "owner/repo",
          ticket_id: str = "42", number: int = 42, head: str | None = None,
-         plan_comment_id: str | None = None) -> str:
+         plan_comment_id: str | None = None, why: str | None = None) -> str:
+    spec = server.ACTIONS[action]
     facts = server.ActFacts(repo, ticket_id, number, head, plan_comment_id,
-                            server.words_block(words, AT))
-    return server.ACTIONS[action].body(facts)
+                            server.words_block(words, AT), why)
+    return spec.body(facts)
 
 
 @pytest.mark.parametrize("action,fields", [
@@ -105,6 +127,8 @@ def body(action: str, words: str = "Ship it.", *, repo: str = "owner/repo",
     ("approve-plan", GO),
     ("split", CLOSE),
     ("another-round", GO),
+    ("overrule", GO),
+    ("split-stop", CLOSE),
     ("answer", ANSWERS),
     ("retry", {"kind": "retry", "from": "approver", "role": "approver"}),
     ("resume", GO),
@@ -113,6 +137,26 @@ def body(action: str, words: str = "Ship it.", *, repo: str = "owner/repo",
 ])
 def test_each_body_parses_to_its_header(action: str, fields: dict) -> None:
     assert parse_comment(body(action, head=HEAD, plan_comment_id="9")).as_dict() == fields
+
+
+STOP_FOR_WHY = {
+    "repeat-stop": ("repeat",),
+    "capped": ("capped", "stalled"),
+    "unsat": ("unsat",),
+}
+
+
+def test_each_server_option_matches_the_action_label_and_stop_options() -> None:
+    assert {name for name, spec in server.ACTIONS.items() if spec.option is not None} == {
+        "overrule", "split-stop",
+    }
+    for name, spec in server.ACTIONS.items():
+        if spec.option is None:
+            continue
+        assert spec.option == ACTIONS[name].label
+        for why in ACTIONS[name].applies:
+            for stop in STOP_FOR_WHY[why]:
+                assert spec.option in {option.name for option in STOP_OPTIONS[stop]}
 
 
 def test_the_server_reaches_the_dispatcher_database_only_through_direct_mode() -> None:
@@ -207,3 +251,275 @@ def test_max_requeueing_from_the_dashboard_retries_a_failed_job(tmp_path: Path) 
 
     assert handled_outcome(queue, "retry-1") == "queued-retry-fix"
     assert (ticket_row(queue)["stuck"], workflow_state(queue)) == (0, "fixing")
+
+
+@pytest.mark.parametrize(("make", "stopped"), [
+    (repeat_stop, 2),
+    (capped_stop, 3),
+    (stalled_stop, 3),
+], ids=["repeat", "capped", "stalled"])
+@pytest.mark.parametrize("words", [
+    "f-1 is accepted.",
+    "Overrule the finding: f-1 is accepted.",
+], ids=["plain", "prefixed"])
+def test_max_overruling_a_stop_queues_one_review_with_no_round_spent(
+    tmp_path: Path, make, stopped: int, words: str
+) -> None:
+    flow = make(tmp_path)
+    before = work(flow)
+
+    assert_rereviewed(flow, before, stopped, body=body("overrule", words))
+
+    assert decisions(flow)[-1]["choice"] == "Overrule the finding: f-1 is accepted."
+
+
+@pytest.mark.parametrize("make", [repeat_stop, capped_stop, stalled_stop, unsat_stop],
+                         ids=["repeat", "capped", "stalled", "unsat"])
+@pytest.mark.parametrize("words", [
+    "File smaller tickets.",
+    "Split: File smaller tickets.",
+], ids=["plain", "prefixed"])
+def test_max_splitting_a_stop_abandons_and_records_split(tmp_path: Path, make, words: str) -> None:
+    flow = make(tmp_path)
+
+    assert flow.post("split-stop-1", body("split-stop", words), MAX) == "abandoned"
+
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert decisions(flow)[-1]["choice"] == "Split: File smaller tickets."
+
+
+@pytest.mark.parametrize(("make", "outcome", "prefix"), [
+    (repeat_stop, "resumed-fix", "Another round"),
+    (capped_stop, "queued-fix", "Another round"),
+    (unsat_stop, "queued-fix", "Fix round"),
+], ids=["repeat", "capped", "unsat"])
+def test_max_taking_another_round_on_a_stop_records_its_option(
+    tmp_path: Path, make, outcome: str, prefix: str
+) -> None:
+    flow = make(tmp_path)
+
+    assert flow.post("round-1", body("another-round", "Try again."), MAX) == outcome
+
+    assert decisions(flow)[-1]["choice"].startswith(prefix)
+
+
+@pytest.mark.parametrize(("state", "paused_action", "parked", "idle_actions"), [
+    ("waiting-max", "fix", "waiting-max-repeat",
+     ["another-round", "overrule", "split-stop", "close", "hand-off"]),
+    ("capped", None, None,
+     ["another-round", "overrule", "split-stop", "close", "hand-off"]),
+    ("waiting-max", "review", "waiting-max-unsat",
+     ["another-round", "split-stop", "close", "hand-off"]),
+], ids=["repeat-stop", "capped", "unsat"])
+def test_snapshot_omits_overrule_split_and_hand_off_while_a_job_runs(
+    tmp_path: Path, state: str, paused_action: str | None, parked: str | None, idle_actions: list[str]
+) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        for ticket_id in ("1", "2"):
+            add_ticket(connection, "owner/repo", ticket_id, state=state, paused_action=paused_action)
+            if parked is not None:
+                connection.execute(
+                    "UPDATE ticket_state SET paused_question_id = ? WHERE repo = 'owner/repo' AND ticket_id = ?",
+                    (f"revise-{ticket_id}", ticket_id),
+                )
+                connection.execute(
+                    "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+                    ("owner/repo", ticket_id, f"revise-{ticket_id}", parked),
+                )
+        add_job(connection, "run-2", repo="owner/repo", ticket_id="2", state="running")
+        connection.commit()
+
+    rows = {row["ticket_id"]: row["actions"] for row in collect_snapshot(db, log, now=NOW)["tickets"]}
+
+    assert rows["1"] == idle_actions
+    assert rows["2"] == ["another-round", "close"]
+
+
+PASTE_ANOTHER_ROUND = (
+    "Decision notes:\n\n"
+    "**Question**\n"
+    "Is this acceptable?\n"
+    "**Answer**\n"
+    "Another round is unnecessary."
+)
+PASTE_FIX_ROUND = PASTE_ANOTHER_ROUND.replace("Another round", "Fix round")
+PASTE_OVERRULE = PASTE_ANOTHER_ROUND.replace("Another round", "Overrule the finding")
+PASTE_SPLIT = PASTE_ANOTHER_ROUND.replace("Another round", "Split")
+
+
+@pytest.mark.parametrize(("make", "stopped"), [
+    (repeat_stop, 2),
+    (capped_stop, 3),
+    (stalled_stop, 3),
+], ids=["repeat", "capped", "stalled"])
+def test_overrule_button_keeps_its_option_with_pasted_qa_rationale(
+    tmp_path: Path, make, stopped: int
+) -> None:
+    flow = make(tmp_path)
+    before = work(flow)
+
+    assert flow.post("paste", body("overrule", PASTE_ANOTHER_ROUND), MAX) == "overruled-finding"
+
+    assert work(flow) == {**before, "review": before["review"] + 1, "review_round": stopped - 1}
+    assert decisions(flow)[-1]["choice"] == f"Overrule the finding: {PASTE_ANOTHER_ROUND}"
+
+
+@pytest.mark.parametrize(("make", "words"), [
+    (repeat_stop, PASTE_ANOTHER_ROUND),
+    (capped_stop, PASTE_ANOTHER_ROUND),
+    (stalled_stop, PASTE_ANOTHER_ROUND),
+    (unsat_stop, PASTE_FIX_ROUND),
+    (repeat_stop, "Splitting into smaller PRs."),
+], ids=["repeat", "capped", "stalled", "unsat", "splitting-word-prefix"])
+def test_split_stop_button_keeps_its_option_with_pasted_qa_rationale(
+    tmp_path: Path, make, words: str
+) -> None:
+    flow = make(tmp_path)
+
+    assert flow.post("paste", body("split-stop", words), MAX) == "abandoned"
+
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert decisions(flow)[-1]["choice"] == f"Split: {words}"
+
+
+@pytest.mark.parametrize(("make", "outcome", "prefix", "words"), [
+    (repeat_stop, "resumed-fix", "Another round", PASTE_OVERRULE),
+    (capped_stop, "queued-fix", "Another round", "Do not Overrule the finding, fix f-3."),
+    (unsat_stop, "queued-fix", "Fix round", PASTE_SPLIT),
+], ids=["repeat-paste-overrule", "capped-prose-overrule", "unsat-paste-split"])
+def test_another_round_button_keeps_its_option_with_competing_rationale(
+    tmp_path: Path, make, outcome: str, prefix: str, words: str
+) -> None:
+    flow = make(tmp_path)
+    before = work(flow)
+
+    assert flow.post("paste", body("another-round", words), MAX) == outcome
+
+    assert work(flow)["fix"] == before["fix"] + 1
+    assert work(flow)["review"] == before["review"]
+    assert decisions(flow)[-1]["choice"] == f"{prefix}: {words}"
+
+
+def test_overrule_button_ignores_option_header_inside_maxs_words(tmp_path: Path) -> None:
+    flow = repeat_stop(tmp_path)
+    before = work(flow)
+    spoof = "**Option**\nAnother round\nDo not overrule."
+
+    assert flow.post("spoof", body("overrule", spoof), MAX) == "overruled-finding"
+
+    assert work(flow) == {**before, "review": before["review"] + 1, "review_round": 1}
+    assert decisions(flow)[-1]["choice"] == f"Overrule the finding: {spoof}"
+
+
+def _flow_snapshot(tmp_path: Path, flow) -> dict:
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    return collect_snapshot(flow.queue.path, log, now=flow.now[0])
+
+
+def _post_from_snapshot(snapshot: dict, action: str, words: str = "Proceed.") -> str:
+    row = next(item for item in snapshot["tickets"] if item["ticket_id"] == "42")
+    raw = json.dumps(snapshot).encode("utf-8")
+    posted: list[str] = []
+
+    class StaleSource:
+        def read(self, name: str) -> bytes | None:
+            return raw if name == "status.json" else None
+
+    class FakeActions:
+        config = SimpleNamespace(approver=MAX)
+
+        def post_as_approver(self, _session, target, posted_body: str) -> str:
+            posted.append(posted_body)
+            return f"https://github.com/{target.repo}/issues/{target.number}#issuecomment-999"
+
+    handler = SimpleNamespace(server=SimpleNamespace(source=StaleSource()))
+    session = server.Session("sid", MAX, "tok", "csrf", 9_999_999_999.0)
+    payload = {
+        "repo": row["repo"],
+        "ticket_id": row["ticket_id"],
+        "action": action,
+        "expect_state": row["state"],
+        "expect_why": row["wait"]["why"],
+        "words": words,
+    }
+    server.SnapshotHandler._post_act(handler, FakeActions(), session, payload)
+    assert len(posted) == 1
+    return posted[0]
+
+
+def _job_state(flow, job_id: str) -> str:
+    with flow.queue.connect() as connection:
+        return str(connection.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"])
+
+
+@pytest.mark.parametrize(("make", "action", "expected_job", "expected_outcome"), [
+    (repeat_stop, "overrule", "clarify", "rejected-overrule-state"),
+    (capped_stop, "overrule", "capped", "rejected-overrule-state"),
+    (repeat_stop, "split-stop", "clarify", "rejected-split-state"),
+    (capped_stop, "split-stop", "capped", "rejected-split-state"),
+    (unsat_stop, "split-stop", "clarify", "rejected-split-state"),
+    (repeat_stop, "hand-off", "clarify", "rejected-handoff-state"),
+], ids=["repeat-overrule", "capped-overrule", "repeat-split", "capped-split", "unsat-split", "repeat-handoff"])
+def test_stale_snapshot_overrule_and_split_are_refused_while_a_job_runs(
+    tmp_path: Path, make, action: str, expected_job: str, expected_outcome: str
+) -> None:
+    flow = make(tmp_path)
+    with flow.queue.connect() as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) "
+            "VALUES ('owner/repo', '42', 'github', 0)"
+        )
+        connection.commit()
+    before_state = flow.state()["workflow_state"]
+    before_work = work(flow)
+
+    prior = _flow_snapshot(tmp_path, flow)
+    prior_row = next(item for item in prior["tickets"] if item["ticket_id"] == "42")
+    assert action in prior_row["actions"]
+
+    claimed = flow.queue.claim("grok")
+    assert claimed is not None and claimed.request.action == expected_job
+
+    refreshed = _flow_snapshot(tmp_path, flow)
+    refreshed_row = next(item for item in refreshed["tickets"] if item["ticket_id"] == "42")
+    assert action not in refreshed_row["actions"]
+
+    posted = _post_from_snapshot(prior, action, "Acting from prior snapshot.")
+    assert flow.post("stale-act", posted, MAX) == expected_outcome
+
+    assert flow.state()["workflow_state"] == before_state
+    assert work(flow) == before_work
+    assert decisions(flow) == []
+    assert _job_state(flow, claimed.id) == "running"
+
+    flow.queue.finish(claimed.id, owner="grok", handoff_comment_id=None)
+    final_expected = {"overrule": "overruled-finding", "split-stop": "abandoned", "hand-off": "handed-off"}[action]
+    assert flow.post("after-job", posted, MAX) == final_expected
+
+
+def test_slash_go_overrule_is_refused_while_a_job_runs_and_does_not_resume_fix(tmp_path: Path) -> None:
+    flow = repeat_stop(tmp_path)
+    before = work(flow)
+    claimed = flow.queue.claim("grok")
+    assert claimed is not None
+
+    assert flow.post("slash-overrule", "/go\nOverrule the finding: f-1 is accepted.", MAX) == "rejected-overrule-state"
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert work(flow) == before
+    assert decisions(flow) == []
+    assert _job_state(flow, claimed.id) == "running"
+
+
+def test_close_remains_allowed_while_a_job_runs_on_a_stopped_review(tmp_path: Path) -> None:
+    flow = repeat_stop(tmp_path)
+    claimed = flow.queue.claim("grok")
+    assert claimed is not None
+
+    assert flow.post("close-while-running", body("close", "Closing instead."), MAX) == "abandoned"
+    assert flow.state()["workflow_state"] == "abandoned"

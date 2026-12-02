@@ -29,6 +29,12 @@ The brief decides what blocks, what a later round checks, and when a verdict is 
 
 Helpers take their models from the brief's model lines: `interrogate reviewers` for interrogate's adversaries, and the role the skill names for every other helper. Helpers do research only. They read code, and they may run repros in a throwaway copy. They never edit the PR branch, push, or post. Give each helper a distinct question: one criterion group or one risk. You review what they return and you alone write the verdict.
 
+## Caches and scratch
+
+The machine may set `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` to shared caches and `TMPDIR` to a shared temp dir. Keep each one that is set. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path, and never install browsers or packages into a cache of your own: that downloads hundreds of megabytes the shared cache already holds.
+
+When a step needs its own scratch dir, such as a clean archive copy of the head or a throwaway copy for a repro, make it under `${TMPDIR:-/tmp}` and remove it on exit: `scratch=$(mktemp -d "${TMPDIR:-/tmp}/<job>.XXXXXX") && trap 'rm -rf "$scratch"' EXIT`.
+
 ## Unclear intent
 
 When the criteria and the plan still leave the intent unclear, post a `questions` handoff with what you need, then stop. Use your own bot in `from=`:

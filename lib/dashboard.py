@@ -2397,12 +2397,16 @@ def _read_db(
                 stop_comment_id=_comment_id(facts.get("stop_comment_id")),
                 queue_hold_head=facts.get("queue_hold_head"),
             )
+            job_running = facts.get("running") is not None
             acting = {
                 "wait": wait.as_dict() if wait else None,
-                "actions": max_actions.applicable(wait, hand_off=max_actions.may_hand_off(
-                    str(row["workflow_state"]), stuck, row["paused_action"],
-                    facts.get("running") is not None,
-                )),
+                "actions": max_actions.applicable(
+                    wait,
+                    hand_off=max_actions.may_hand_off(
+                        str(row["workflow_state"]), stuck, row["paused_action"], job_running,
+                    ),
+                    running=job_running,
+                ),
             }
             ticket_info[key] = TicketInfo(
                 _enum(row["tracker"], TRACKERS), stuck, state,

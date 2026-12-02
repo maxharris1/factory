@@ -54,7 +54,7 @@ Give input only through the UI at `http://127.0.0.1:8080`. Clicks, typing and na
 
 Drive with the project's verify skill `verify-live`. Find it in your clone with `git ls-files '*/verify-live/SKILL.md'`, read the file it lists, and follow it. Write `"method": "verify-live"` in the result. If the command lists nothing, the skill cannot be found, so use the fallback below.
 
-The fallback. If the second worktree has its own Playwright (a `playwright.config.*` file, or `@playwright/test` in `package.json`), drive with it and write `"method": "fallback-playwright"` in the result. Otherwise use the `control-ui` recipe and write `"method": "fallback-control-ui"`. The `control-ui` recipe has four steps. Open `http://127.0.0.1:8080` in a headless browser by a script. Give input only by clicks and typing. Wait for the network to go idle after each step. Then take a screenshot. Install a browser library in a scratch folder outside both checkouts if the machine has none. Having no skill is never a reason to stop.
+The fallback. If the second worktree has its own Playwright (a `playwright.config.*` file, or `@playwright/test` in `package.json`), drive with it and write `"method": "fallback-playwright"` in the result. Otherwise use the `control-ui` recipe and write `"method": "fallback-control-ui"`. The `control-ui` recipe has four steps. Open `http://127.0.0.1:8080` in a headless browser by a script. Give input only by clicks and typing. Wait for the network to go idle after each step. Then take a screenshot. Install a browser library in a scratch folder outside both checkouts if the machine has none, as the Caches and scratch section says. Having no skill is never a reason to stop.
 
 Database reads and log reads are allowed as read-only diagnostics only, never as input. The read-only diagnostics are:
 
@@ -125,6 +125,9 @@ A scenario that needs a real email, a payment, an SMS, an outside sign-in or a p
 
 ## Evidence
 Save every artifact under `/tmp/swarm-42/worker-2/<flow-id>/`, where the flow id is the scenario id, for example `/tmp/swarm-42/worker-2/s-1/`. Name each file as the scenario's `save` list does. Each scenario saves `after-screenshot.png`, a screenshot of the page after its last step, and `pass-test-output.txt`, the text of what its pass test observed. Wait for the page to settle, with the network idle and no animation running, before a screenshot. Record a video of each scenario that has more than one step. Save a browser trace of each scenario that fails. Never delete evidence during cleanup.
+
+## Caches and scratch
+Keep `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` and `TMPDIR` when the machine sets them. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path. Make a scratch folder that is not evidence under `${TMPDIR:-/tmp}` with `mktemp -d`, and remove it in an EXIT trap. Never delete evidence during cleanup.
 
 ## Result file
 When every scenario is done, write `/tmp/swarm-42/worker-2/result.json` in this shape. Replace each `<...>` with its value. Give a scenario with no failure an empty `findings` list.

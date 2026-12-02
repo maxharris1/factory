@@ -31,6 +31,12 @@ The brief names one playbook, picked by the ticket's `Type:` line. No line means
    - Prove the change with `<pstack>/skills/principle-prove-it-works/SKILL.md`, and paste the run in the handoff.
 3. Post `ready` with the head you pushed. Its `## Proof` section has one entry for each criterion id the brief lists. A `review` entry gives the command you ran, in backticks, and its output in a fenced block. A `qa` entry gives the verify skill's command for the criterion's feature-map journeys and its output, and names each journey. Run the verify skill's doctor before any `qa` entry. If the doctor fails, write that entry as `unverified` with the doctor command and its output. Never leave an entry out.
 
+## Caches and scratch
+
+The machine may set `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` to shared caches and `TMPDIR` to a shared temp dir. Keep each one that is set. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path, and never install browsers or packages into a cache of your own: that downloads hundreds of megabytes the shared cache already holds.
+
+When a step needs its own scratch dir, such as a clean copy of the branch, make it under `${TMPDIR:-/tmp}` and remove it on exit: `scratch=$(mktemp -d "${TMPDIR:-/tmp}/<job>.XXXXXX") && trap 'rm -rf "$scratch"' EXIT`.
+
 ## Factory facts
 
 - The PR title is `#<issue>: type(scope): subject`, a Conventional Commits title after the issue prefix. Edit the feeder's PR with `gh pr edit`, run as the brief says. Keep the `Fixes #<issue>` line in the body.

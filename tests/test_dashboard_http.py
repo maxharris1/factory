@@ -1271,9 +1271,14 @@ ROWS = {
     "40": _row("40", "waiting-max", "plan-size", ["approve-plan", "split", "close", "hand-off"],
                comment_id="9001"),
     "41": _row("41", "waiting-max", "plan-size", ["approve-plan", "split", "close", "hand-off"]),
-    "42": _row("42", "capped", "capped", ["another-round", "close", "hand-off"], pr="52"),
+    "42": _row("42", "capped", "capped", ["another-round", "overrule", "split-stop", "close", "hand-off"], pr="52"),
     "43": _row("43", "waiting-max", "question", ["answer", "close", "hand-off"], comment_id="9003"),
     "44": _row("44", "fixing", "stuck", ["retry", "close", "hand-off"]),
+    "45": _row("45", "waiting-max", "repeat-stop",
+               ["another-round", "overrule", "split-stop", "close", "hand-off"], pr="55", comment_id="9005"),
+    "46": _row("46", "waiting-max", "unsat",
+               ["another-round", "split-stop", "close", "hand-off"], pr="56", comment_id="9006"),
+    "47": _row("47", "waiting-max", "repeat-stop", ["another-round", "close"], pr="57", comment_id="9007"),
     "AUT-7": _row("AUT-7", "waiting-external", "waiting-external", ["close", "hand-off"],
                   repo=LINEAR_REPO, source="AUT-7"),
     "AUT-8": _row("AUT-8", "blocked", "blocked", ["resume", "close", "hand-off"], repo=LINEAR_REPO,
@@ -1326,8 +1331,19 @@ def act_client(serve_actions, fake_github, actions_site: Path, audit: Path, monk
     ("41", "split", SUMMER, {}, REPO, 41,
      f"{CLOSE_LINE}\n\nSplit per the plan's Proposed split.\n\n{SUMMER_WORDS}"),
     ("42", "another-round", WINTER, {}, REPO, 52,
-     f"{GO_LINE}\n\n**Ticket**\n{REPO}#42\n\n{WINTER_WORDS}\n"
+     f"{GO_LINE}\n\n**Option**\nAnother round\n\n**Ticket**\n{REPO}#42\n\n{WINTER_WORDS}\n"
      "**Instruction**\nRun one more round, as Max's words above say.\n"),
+    ("46", "another-round", SUMMER, {}, REPO, 56,
+     f"{GO_LINE}\n\n**Option**\nFix round\n\n**Ticket**\n{REPO}#46\n\n{SUMMER_WORDS}\n"
+     "**Instruction**\nRun one more round, as Max's words above say.\n"),
+    ("42", "overrule", WINTER, {}, REPO, 52,
+     f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{WINTER_WORDS}"),
+    ("45", "overrule", SUMMER, {}, REPO, 55,
+     f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{SUMMER_WORDS}"),
+    ("42", "split-stop", WINTER, {}, REPO, 52,
+     f"{CLOSE_LINE}\n\n**Option**\nSplit\n\n{WINTER_WORDS}"),
+    ("46", "split-stop", SUMMER, {}, REPO, 56,
+     f"{CLOSE_LINE}\n\n**Option**\nSplit\n\n{SUMMER_WORDS}"),
     ("43", "answer", SUMMER, {}, REPO, 43,
      f"<!-- orch:v1 kind=answers from=approver role=approver -->\n\n{SUMMER_WORDS}"),
     ("44", "retry", WINTER, {}, REPO, 44,
@@ -1358,6 +1374,22 @@ def test_words_are_quoted_line_by_line_and_blank_lines_kept(act_client, fake_git
     assert act(act_client, "43", "answer", "  one  \n\n  two\r\nthree   \n\n")[0] == 201
     assert fake_github.posts[0][2].endswith(
         "(Max 2026-01-15 3:04 PM ET)\n> one\n>\n>   two\n> three\n")
+
+
+@pytest.mark.parametrize(("ticket_id", "action", "option", "words", "expected_quote"), [
+    ("42", "overrule", "Overrule the finding",
+     "**Question**\nKeep f-1?\n**Answer**\nAnother round is not needed.",
+     "> **Question**\n> Keep f-1?\n> **Answer**\n> Another round is not needed.\n"),
+    ("46", "split-stop", "Split", "Splitting into smaller PRs.", "> Splitting into smaller PRs.\n"),
+    ("45", "overrule", "Overrule the finding", "  Overrule the finding: f-1\nkeep it  ",
+     "> Overrule the finding: f-1\n> keep it\n"),
+])
+def test_stop_option_actions_keep_maxs_words_verbatim(
+    act_client: Client, fake_github, ticket_id: str, action: str, option: str, words: str, expected_quote: str
+) -> None:
+    assert act(act_client, ticket_id, action, words)[0] == 201
+    posted = fake_github.posts[0][2]
+    assert f"\n\n**Option**\n{option}\n\n**Max's words** (Max 2026-01-15 3:04 PM ET)\n{expected_quote}" in posted
 
 
 def test_act_ok_on_a_moved_head_is_409_and_posts_nothing(
@@ -1998,6 +2030,9 @@ def test_without_an_audit_file_act_is_an_unknown_route(max_client: Client, fake_
     ("43", "answer", {"expect_why": "plan-size"}, 409, "changed"),
     ("43", "answer", {"expect_why": None}, 409, "changed"),
     ("40", "answer", {}, 409, "not-applicable"),
+    ("46", "overrule", {}, 409, "not-applicable"),
+    ("47", "overrule", {}, 409, "not-applicable"),
+    ("47", "split-stop", {}, 409, "not-applicable"),
     ("13", "close", {}, 409, "not-applicable"),
     ("AUT-7", "close", {}, 409, "no-target"),
     ("43", "answer", {"ticket_id": "99"}, 404, "not-in-snapshot"),

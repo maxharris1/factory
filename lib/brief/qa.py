@@ -116,6 +116,7 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _blocking(),
         _undrivable(),
         _evidence(facts),
+        _caches(),
         _result(facts, kind),
         _handover(facts),
         _never(facts),
@@ -299,7 +300,8 @@ def _driving(facts: LaneFacts) -> str:
         '`"method": "fallback-control-ui"`. The `control-ui` recipe has four steps. Open '
         f"{url} in a headless browser by a script. Give input only by clicks and typing. Wait for the "
         "network to go idle after each step. Then take a screenshot. Install a browser library in a scratch "
-        "folder outside both checkouts if the machine has none. Having no skill is never a reason to stop.\n\n"
+        "folder outside both checkouts if the machine has none, as the Caches and scratch section says. "
+        "Having no skill is never a reason to stop.\n\n"
         "Database reads and log reads are allowed as read-only diagnostics only, never as input. "
         "The read-only diagnostics are:\n\n"
         "- reading the app's logs and the boot command's output;\n"
@@ -391,6 +393,16 @@ def _evidence(facts: LaneFacts) -> str:
         "Wait for the page to settle, with the network idle and no animation running, before a screenshot. "
         f"{_VIDEO[facts.evidence.video]} {_TRACE[facts.evidence.trace]} "
         "Never delete evidence during cleanup."
+    )
+
+
+def _caches() -> str:
+    return (
+        "## Caches and scratch\n"
+        "Keep `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` and `TMPDIR` when "
+        "the machine sets them. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path. "
+        "Make a scratch folder that is not evidence under `${TMPDIR:-/tmp}` with `mktemp -d`, and remove it "
+        "in an EXIT trap. Never delete evidence during cleanup."
     )
 
 
