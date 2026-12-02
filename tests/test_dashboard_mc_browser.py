@@ -120,7 +120,8 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
-    panel = {"backlog.html": "#bl-gates-body canvas", "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
+    panel = {"backlog.html": "#bl-gates-body canvas", "tickets.html": ".mc-tk-board canvas",
+             "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
     chrome.run(f"window.__band = document.querySelector('#band canvas');"
                f" window.__panel = document.querySelector('{panel}'); true")
     site.next_snapshot()
@@ -129,14 +130,16 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                     f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "machine.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
+LIVE_CARD = "job-h-review"
+MOVING = {"backlog.html": BOT_GATE, "tickets.html": LIVE_CARD}
 
 
 def _moving(name: str) -> list[str]:
-    return ["band", BOT_GATE] if name == "backlog.html" else ["band"]
+    return ["band", MOVING[name]] if name in MOVING else ["band"]
 
 
 def _motion(tmp_path: Path, name: str, **opts: bool):
@@ -154,6 +157,11 @@ def _strips(site: _Site, name: str) -> set[str]:
     if name == "floor.html":
         work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-", "head-"))}
         assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
+        return keys
+    if name == "tickets.html":
+        cards = keys - {"caret", "band"}
+        assert LIVE_CARD in cards and all(key.startswith(("mc-tk-", "job-")) for key in cards), keys
+        assert len(cards) == render_pages(site.snapshot)[name].count('class="mc-tk-item"'), keys
         return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
     return keys
@@ -797,6 +805,27 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
     assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
     assert not reloaded["marker"], reloaded
     assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+
+
+def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:
+    _rerendered(chrome, site, "tickets.html")
+
+
+def test_card_strips_do_not_restart_across_a_table_round_trip_and_a_hidden_poll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, clock=True) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _pick_view(chrome, "table")
+        _rerendered(chrome, site, "tickets.html")
+        _pick_view(chrome, "board")
+        time.sleep(0.3)
+        _paint_under_a_pinned_clock(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert LIVE_CARD in before and all(strip["lit"] for strip in before.values()), before
+    assert after == before
 
 
 def test_no_horizontal_scroll_on_the_tickets_table_at_390(tmp_path: Path) -> None:

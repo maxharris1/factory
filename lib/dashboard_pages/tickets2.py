@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from lib.dashboard_pages.common import _e, _panel, _span, _ticket, duration, ticket_page_href
-from lib.dashboard_pages.tickets import JOB_CHIPS, WAITING, _EMPTY, _key, board
+from lib.dashboard_pages.shell import px_job_strip, px_strip
+from lib.dashboard_pages.tickets import _WAIT_TINT, JOB_CHIPS, WAITING, _EMPTY, _key, board
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/tickets2.css")
@@ -18,6 +19,7 @@ class TicketsCard(NamedTuple):
     age_prefix: str
     age_seconds: int | None
     tone: str
+    strip: str
 
 
 class TicketsColumn(NamedTuple):
@@ -51,6 +53,20 @@ def _live_status(ticket: dict, live: dict) -> tuple[str, str]:
     return (f"{live['recipient']} · {label}", "muted")
 
 
+def _strip(card: dict) -> str:
+    ticket, live = card["ticket"], card["live"]
+    key = f"mc-tk-{_key(ticket)}"
+    if card["phase"] == "Stop":
+        return px_strip(key, state="stuck", height=8)
+    if ticket["state"] in WAITING or (ticket.get("ci_wait") and not (live or card["queued"])):
+        return px_strip(key, effect="static", tint=_WAIT_TINT, height=8)
+    if card["kind"] == "queued":
+        return px_strip(key, effect="conveyor", tint="bot", bot=card["queued"]["recipient"], still=True, height=8)
+    if live:
+        return px_job_strip(live, height=8)
+    return px_strip(key, state="unknown", height=8)
+
+
 def _card_model(card: dict) -> TicketsCard:
     ticket, live, queued, kind = card["ticket"], card["live"], card["queued"], card["kind"]
     if card["phase"] == "Stop":
@@ -78,6 +94,7 @@ def _card_model(card: dict) -> TicketsCard:
         age_prefix=age_prefix,
         age_seconds=age_seconds,
         tone=tone,
+        strip=_strip(card),
     )
 
 
@@ -111,6 +128,7 @@ def _card_html(card: TicketsCard) -> str:
     return (
         f'<div class="mc-tk-item" data-card="{_e(card.key)}">'
         f'<a class="mc-tk-card mc-tk-{_e(card.tone)}" href="{_e(card.href)}" data-ticket="{_e(card.key)}">'
+        f'<span class="mc-tk-strip" aria-hidden="true">{card.strip}</span>'
         f'<span class="mc-tk-id">{_e(card.label)}</span>'
         f'<span class="mc-tk-meta"><span class="mc-tk-status">{_e(card.status)}</span>{_age_html(card)}</span></a></div>'
     )

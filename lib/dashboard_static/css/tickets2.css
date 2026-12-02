@@ -9,6 +9,7 @@
 .mc-tk-count.mc-tk-stopped{font-weight:600;color:var(--bad)}
 .mc-tk-empty{padding:10px;border:1px dashed var(--line-hi);font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .mc-tk-item{min-width:0}
+.mc-tk-strip{display:block;min-width:0}
 .mc-tk-card{display:flex;flex-direction:column;gap:4px;min-width:0;padding:8px 10px;background:var(--panel-hi);border:1px solid var(--line);border-left:3px solid var(--line-hi);text-decoration:none}
 .mc-tk-card:hover{border-color:var(--line-hi);background:var(--panel)}
 .mc-tk-card:focus-visible{outline:2px solid var(--ok);outline-offset:2px}

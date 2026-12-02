@@ -10,7 +10,7 @@ from lib.dashboard import render_pages, render_static_assets, write_snapshot_pag
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import mc_shell, tickets, tickets2
 from lib.dashboard_pages.common import ticket_page_href
-from lib.dashboard_pages.shell import LIVE_PAGES
+from lib.dashboard_pages.shell import LIVE_PAGES, px_job_strip, px_strip
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import needs_node, run_harness
 from tests.test_dashboard_mc_shell import busy as mc_busy
@@ -89,6 +89,12 @@ def _overflow_snapshot(base: dict) -> dict:
     snap["queued"] = [
         dict(queued, repo="maxharris1/cleffy", ticket_id="3", recipient="grok", age_seconds=120)
     ]
+    return snap
+
+
+def _strips_snapshot(base: dict) -> dict:
+    snap = _overflow_snapshot(base)
+    snap["tickets"].append(dict(snap["tickets"][0], ticket_id="101", stuck=True, state_age_seconds=9000))
     return snap
 
 
@@ -202,11 +208,41 @@ def test_server_renders_board_columns_overflow_and_unavailable(seeded: dict, emp
     assert '<p class="empty">statechart unavailable</p>' in _panel_body(unavail_html)
 
 
+def test_every_board_card_leads_with_one_strip_by_kind_and_table_rows_have_none(seeded: dict) -> None:
+    snap = _strips_snapshot(seeded)
+    board_html, table_html = _panel_body(render_page(snap, "tickets.html")).split("<table", 1)
+    strips = dict(re.findall(
+        r'<div class="mc-tk-item" data-card="maxharris1/cleffy#(\w+)"><a [^>]*>'
+        r'<span class="mc-tk-strip" aria-hidden="true">(<canvas [^>]*></canvas>)</span><span class="mc-tk-id">',
+        board_html,
+    ))
+    assert len(strips) == board_html.count('class="mc-tk-item"') == board_html.count("<canvas") == 11
+    assert board_html.count('<details class="mc-tk-more"') == 1
+    assert "<canvas" not in table_html
+    running = {row["ticket_id"]: row for row in snap["running"]}
+
+    def key(ticket_id: str) -> str:
+        return f"mc-tk-maxharris1/cleffy#{ticket_id}"
+
+    assert strips == {
+        "101": px_strip(key("101"), state="stuck", height=8),
+        "100": px_strip(key("100"), effect="static", tint="#ff9e64", height=8),
+        "99": px_strip(key("99"), effect="static", tint="#ff9e64", height=8),
+        "3": px_strip(key("3"), effect="conveyor", tint="bot", bot="grok", still=True, height=8),
+        "1": px_job_strip(running["1"], height=8),
+        "2": px_job_strip(running["2"], height=8),
+        **{str(i): px_strip(key(str(i)), state="unknown", height=8) for i in range(4, 9)},
+    }
+    assert 'data-px-key="job-' in strips["1"] and 'data-still="true"' in strips["3"]
+
+
 @needs_node
-@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "overflow", "no_chart"])
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "overflow", "strips", "no_chart"])
 def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, seeded: dict, case: str) -> None:
     if case == "overflow":
         snapshot = _overflow_snapshot(seeded)
+    elif case == "strips":
+        snapshot = _strips_snapshot(seeded)
     elif case == "no_chart":
         snapshot = copy.deepcopy(seeded)
         snapshot["statechart"] = None
