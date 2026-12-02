@@ -21,7 +21,8 @@ from lib.dashboard_pages import backlog, mc_shell
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _fourteen
 from tests.test_dashboard_layout import _snapshot
-from tests.test_dashboard_story import RUNNING, _fixture, _query
+from tests.test_dashboard_settings import _snapshot as _settings_snapshot
+from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -652,3 +653,57 @@ def test_the_story_strip_does_not_restart_when_the_story_re_renders(tmp_path: Pa
     assert set(before) == {"story-hero"}
     assert after == before
     assert moved["story-hero"]["frame"] != before["story-hero"]["frame"]
+
+
+SETTINGS_FACTS = r"""
+(() => [...document.querySelectorAll('dl.st-facts')].filter(n => n.checkVisibility()).map(dl => {
+  const s = getComputedStyle(dl);
+  return {display: s.display, margin: s.marginLeft, font: s.fontSize,
+          dots: [...dl.querySelectorAll('dd')].map(dd => getComputedStyle(dd, '::after').content)
+            .filter(c => c !== 'none' && c !== 'normal')};
+}))()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+@pytest.mark.parametrize("name", ["settings.html", "health.html"])
+def test_the_story_css_leaves_the_settings_facts_alone(tmp_path: Path, name: str, width: int) -> None:
+    (tmp_path / "fixture").mkdir()
+    settings = {key: value for key, value in _settings_snapshot(tmp_path / "fixture").items() if key != "tickets"}
+    with _chrome(tmp_path, width=width, overlay=settings) as (chrome, site):
+        _open(chrome, site, name)
+        seen = chrome.run(SETTINGS_FACTS)
+    assert seen, f"{name} shows no device facts"
+    assert all(dl == {"display": "grid", "margin": "0px", "font": "12px", "dots": []} for dl in seen), seen
+
+
+SIDE_FIT = r"""
+(() => {
+  const side = document.querySelector('#storyview .st-side');
+  const lines = n => Math.round(n.getBoundingClientRect().height / parseFloat(getComputedStyle(n).lineHeight));
+  return {
+    width: Math.round(side.getBoundingClientRect().width),
+    tiles: document.querySelectorAll('.st-side .lr-tile').length,
+    jobs: document.querySelectorAll('.st-side .ci-job').length,
+    overflow: [...side.querySelectorAll('*')]
+      .filter(n => n.checkVisibility() && n.clientWidth > 0 && n.scrollWidth > n.clientWidth)
+      .map(n => [n.tagName + '.' + n.className, n.clientWidth, n.scrollWidth]),
+    wrapped: [...side.querySelectorAll('.ci-name, .ci-runner')].filter(n => n.textContent && lines(n) > 1)
+      .map(n => [n.className, n.textContent, Math.round(n.getBoundingClientRect().width), lines(n)]),
+  };
+})()
+"""
+
+
+def test_the_story_side_column_fits_its_widgets_at_1440(tmp_path: Path) -> None:
+    (tmp_path / "fixture").mkdir()
+    snapshot = _with_ci(_fixture(tmp_path / "fixture"), "601")
+    row = next(r for r in snapshot["running"] if f"{r['repo']}#{r['ticket_id']}" == RUNNING)
+    row["telemetry"] = {"tokens_in": 184321, "tokens_cached": 151143, "tokens_out": 6890, "cost_usd": 12.34,
+                        "files_touched": 0, "commands": 0}
+    with _chrome(tmp_path, snapshot=snapshot) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(SIDE_FIT)
+    assert seen["width"] == 380 and seen["tiles"] == 4 and seen["jobs"] == 2, seen
+    assert seen["overflow"] == [], seen
+    assert seen["wrapped"] == [], seen
