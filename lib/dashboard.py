@@ -53,8 +53,9 @@ Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
 An unreadable or not-yet-read factory.md is `unknown` with the reason.
 `ready` is {label, trusted} from orch.yml's intake label and the logins the
-feeder trusts, None for a Linear or label-less project, so it is set even
-when `unknown`. `hold` is {label, approver} when the factory.md hold is
+feeder trusts, None when the feeder reads no GitHub intake for the project
+(Linear in orch.yml or factory.md, or no label). An unread factory.md does
+not clear it. `hold` is {label, approver} when the factory.md hold is
 honoured at ship, else None.
 
 Relay (#535): `relay` is {tracked, threads} for the Activity page. Threads
@@ -257,7 +258,14 @@ from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
-from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, intake_trusted, last_feeder_poll
+from lib.feeder import (
+    FEEDER_TABLE,
+    feeder_counts,
+    feeder_items,
+    github_intake_label,
+    intake_trusted,
+    last_feeder_poll,
+)
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib import heal
 from lib.job_state import (
@@ -1769,11 +1777,11 @@ def _projects(
     projects: list[dict] = []
     for project in orch.projects:
         row = rules.get(project.repo.lower())
-        intake = project.intake
+        label = github_intake_label(project, row["tickets"] if row is not None else None)
         ready = None
-        if intake is not None and intake.label is not None and not project.linear_project_ids:
+        if label is not None:
             ready = {
-                "label": _clean(intake.label),
+                "label": _clean(label),
                 "trusted": [_clean(login) for login in sorted(intake_trusted(orch, project))],
             }
         if row is None or row["reason"] is not None:

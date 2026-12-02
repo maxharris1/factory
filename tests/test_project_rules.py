@@ -19,12 +19,14 @@ from lib import project_rules
 from lib.dashboard import collect_snapshot
 from lib.dispatcher import Dispatcher
 from lib.factory_md import load_factory_md, parse_factory_md
-from lib.feeder import intake_trusted
+from lib.feeder import Feeder, intake_trusted
 from lib.orch_yml import Intake, OrchConfig, Project
 from lib.poll_source import LivePollSource
 from lib.project_rules import FactoryRead
 from lib.queue import SQLiteJobQueue
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions
+from tests.test_feeder import FakeGitHub, FakeLinear, context_for
+from tests.test_feeder import machines as feeder_machines
 from tests.test_live_poll import FACTORY, FakeGh
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -499,6 +501,35 @@ def test_ready_is_the_intake_label_and_who_the_feeder_trusts(
         assert expected["trusted"] == sorted(intake_trusted(world.orch, project))
     world.poll()
     assert world.projects()[0]["ready"] == expected
+
+
+@pytest.mark.parametrize("tickets", ["github", "linear"])
+def test_ready_is_published_exactly_when_the_feeder_reads_github_intake(
+    tmp_path: Path, tickets: str
+) -> None:
+    project = Project(
+        "acme/widgets", factory_ref="main", intake=Intake(label="factory:ready", trusted=frozenset({"alice"}))
+    )
+    text = FACTORY.format(tickets=tickets, ship="merge")
+    world = World(tmp_path, (project,), {"acme/widgets": text})
+    world.poll()
+    entry = world.projects()[0]
+    github = FakeGitHub()
+    feeder = Feeder(
+        world.queue,
+        world.orch,
+        feeder_machines(tmp_path),
+        github=github,
+        linear=FakeLinear(),
+        factory_for=lambda project: context_for(text),
+        head=lambda: None,
+        log=lambda line: None,
+    )
+    _, read, errors = feeder._candidates([(project, context_for(text))])
+    assert errors == 0
+    assert entry["tracker"] == tickets
+    assert (entry["ready"] is not None) == ("acme/widgets" in read)
+    assert entry["ready"] == ({"label": "factory:ready", "trusted": ["alice"]} if tickets == "github" else None)
 
 
 def test_ready_does_not_wait_for_factory_md(tmp_path: Path) -> None:
