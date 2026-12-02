@@ -20,7 +20,7 @@ from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_backlog import PACK
-from tests.test_dashboard_floor import _fourteen, _rooms
+from tests.test_dashboard_floor import _disabled, _fourteen, _rooms
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
@@ -458,6 +458,8 @@ SLOTS = r"""
     columns: new Set([...row.querySelectorAll('.fl-tgrid > .tile')].map(n => n.getBoundingClientRect().left)).size,
     squares: [...row.querySelectorAll('.fl-rail-sqs i')].filter(shown)
       .map(n => [n.getBoundingClientRect().width, n.getBoundingClientRect().height]),
+    look: [...new Set([...row.querySelectorAll('.fl-rail-sqs i')]
+      .map(n => getComputedStyle(n).borderStyle + ' ' + getComputedStyle(n).backgroundColor))],
     railInside: rail.checkVisibility() &&
       rail.getBoundingClientRect().right <= document.getElementById('fl-work').getBoundingClientRect().right,
   };
@@ -485,6 +487,20 @@ def test_floor_phone_shows_running_tiles_and_an_idle_rail(tmp_path: Path) -> Non
     assert "2 / 14 slots · 12 idle" in slots["head"], slots
     assert slots["railInside"], slots
 
+
+
+def test_floor_phone_rail_shows_a_disabled_device_s_slots_off(tmp_path: Path) -> None:
+    looks = {}
+    for name, build in (("idle", _fourteen), ("off", _disabled)):
+        (tmp_path / name).mkdir()
+        with _chrome(tmp_path / name, width=390, snapshot=build(tmp_path / name)) as (chrome, site):
+            _open(chrome, site, "floor.html")
+            looks[name] = chrome.run(SLOTS)
+    off = looks["off"]
+    assert (off["tiles"], off["idle"]) == (2, 0), off
+    assert off["squares"] == [[8, 8]] * 12, off
+    assert "2 / 14 slots · 12 off" in off["head"] and "idle" not in off["head"], off
+    assert len(off["look"]) == 1 and off["look"] != looks["idle"]["look"], looks
 
 FLOOR_LAYOUT = r"""
 (() => {

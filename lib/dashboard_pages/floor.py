@@ -155,9 +155,10 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
                            still=down or not device["enabled"])
     harness = f'<span class="fl-harnesses">{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
     idle = 0 if down else _free(device)
+    word = "idle" if device["enabled"] else "off"
     rail = (
-        f'<span class="fl-rail"><span class="fl-rail-n">· {idle} idle</span>'
-        f'<span class="fl-rail-sqs" aria-label="{idle} idle slots">{"<i></i>" * idle}</span></span>'
+        f'<span class="fl-rail{"" if device["enabled"] else " off"}"><span class="fl-rail-n">· {idle} {word}</span>'
+        f'<span class="fl-rail-sqs" aria-label="{idle} {word} slots">{"<i></i>" * idle}</span></span>'
     ) if idle else ""
     tiles = [lanes._slot(row, seed) for seed, row in enumerate(device["jobs"], 1)]
     seed = len(tiles)
