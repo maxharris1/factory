@@ -1,12 +1,13 @@
 # QA: cloud lane measurements (#780, #781)
 
-Operator task #780 (and the `claude-cloud` half of #781), recorded by Grok Bot (Factory) on 2026-11-25 and extended by Claude Bot the same night and on 2026-11-28. Times below are America/New_York (ET). This file is what #785 (the Claude cloud runner) and #786 (the Cursor cloud runner) should build to. No secret value was read or recorded.
+Operator task #780 and both halves of #781, the `claude-cloud` lane and the `cursor-cloud` lane. Grok Bot (Factory) recorded #780 on 2026-11-25, and Claude Bot extended it the same night and on 2026-11-28. The #781 lanes come from Grok Bot's operator records of 2026-11-28 (`claude-cloud`) and 2026-11-30 (`cursor-cloud`). Times below are America/New_York (ET). This file is what #785 (the Claude cloud runner) and #786 (the Cursor cloud runner) should build to. No secret value was read or recorded.
 
 Sources:
 
 - **Claude, first run:** Claude Bot, on `pc-wsl-claude-bot`, from a clean `maxharris1/factory` `main` checkout at `01a2f63cd7c5a1dead2c82efe0ac40c115080f99`, 8:40 PM to 8:54 PM ET. The temporary checkout was removed afterward. No commits, PRs, or comments were made from that session.
 - **Claude, second run (fresh session for the connector check):** Claude Bot, same host, local CLI `2.1.322`, from a clean `main` checkout at `3789cd3ec3921d37478e4443d289e5b5c1063eb0`, 10:38 PM to 10:43 PM ET. Same cleanup.
 - **Cursor:** the first Cursor data came from Cursor Bot, about 8:39 PM ET on 2026-11-25, through Grok Bot's built-in cloud-agent launcher (a substitute, not the REST API). At 10:44 PM ET that night an unauthenticated probe of `https://api.cursor.com/v1/agents` by Claude Bot returned `401 Invalid User API Key` on every call. Max placed the rotated Cursor API key at 7:41 PM ET on 2026-11-28, and Claude Bot (`claude-bot`) ran the authenticated REST calls at 8:07 PM ET on 2026-11-28. Each call's exact command and captured output is recorded below.
+- **#781 lanes:** Grok Bot's operator records `maxharris1/factory#781#issuecomment-7249793376` (`claude-cloud`, 2026-11-28) and `maxharris1/factory#781#issuecomment-7286204686` (`cursor-cloud`, 2026-11-30). Each lane's section under "Full lane in an allowlist-only environment (#781)" names its host, account and environment.
 
 ## Scripted launch: Claude
 
@@ -409,7 +410,7 @@ What was not verified: whether the launching account has connectors configured i
 
 ### Claude cloud (2026-11-28)
 
-Recorded by Grok Bot (Factory) on 2026-11-28, 9:57–9:58 PM ET (source record: `maxharris1/factory#781#issuecomment-7249793376`) from a scripted `claude --cloud` launch through the factory's `claude-cloud` runner, as `claude-bot` on the PC, with `CLAUDE_CONFIG_DIR=/home/claude-bot/.claude` and the host-local `factory-qa` environment (Limited network access, Allow package managers off). No secret values, signed URLs, or credentials are recorded. The Cursor half of #781 waits on #786.
+Recorded by Grok Bot (Factory) on 2026-11-28, 9:57–9:58 PM ET (source record: `maxharris1/factory#781#issuecomment-7249793376`) from a scripted `claude --cloud` launch through the factory's `claude-cloud` runner, as `claude-bot` on the PC, with `CLAUDE_CONFIG_DIR=/home/claude-bot/.claude` and the host-local `factory-qa` environment (Limited network access, Allow package managers off). No secret values, signed URLs, or credentials are recorded. The Cursor half is recorded below under Cursor cloud (2026-11-30).
 
 #### Allowlist
 
@@ -444,3 +445,43 @@ What this run actually needed and what was denied, as reported in the uploaded `
 - **Lane result:** `PASS`
 
 Notes from the lane: a `git fetch` of the SHA printed a remote access warning, but the commit was already present locally and `HEAD` on the second worktree was verified. Memory and disk figures are VM-wide, not process-only. Earlier attempts the same evening were blocked on (1) the first-run theme picker when `CLAUDE_CONFIG_DIR` was set, and (2) the folder-trust prompt for the runner checkout `/home/claude-bot/.local/share/factory/qa-claude-work/checkouts/maxharris1__factory/main`; both were completed once by Max before this passing run, and fast-fail trust-prompt detection on packed PTY text landed in #2048 (#2049).
+
+### Cursor cloud (2026-11-30)
+
+Recorded by Grok Bot (Factory) on 2026-11-30, 12:16–12:23 PM ET (source record: `maxharris1/factory#781#issuecomment-7286204686`) from a scripted launch through the factory's `cursor-cloud` runner (Cloud Agents API v1), as `factory` on the PC, with `CURSOR_API_KEY` loaded from the mode-0600 `qa-cloud.env` via `lib/qa_env.py` (never sourced, never printed). A fresh personal Cursor environment named `factory-qa` (`c7a732de-ece1-11f1-a83f-1254d1a6b4db`) was created for this run with `egressMode: network_settings_only`. No secret values, signed URLs, or credentials are recorded.
+
+#### Allowlist
+
+Environment `factory-qa` was created as allowlist-only (`network_settings_only`), with only these hosts listed:
+
+- `storage.googleapis.com` — required for the signed upload of `result.json` and `bundle.tar.gz` to bucket `maxharris-factory-qa`
+- `registry.npmjs.org` — listed in case the lane had to install a browser library
+
+GitHub and the Cursor API were not listed (they stay reachable outside the environment allowlist). Playwright browser CDN hosts were not listed; the session used the VM's preinstalled Chrome.
+
+What this run actually needed and what was denied, as reported in the uploaded `result.json`:
+
+- `hosts_needed`: `registry.npmjs.org`, `storage.googleapis.com`
+- `hosts_denied`: `clients2.google.com`, `www.google.com`, `www.gstatic.com`
+
+`registry.npmjs.org` was contacted on this run. The three denied hosts were Chrome background calls; the lane still `PASS`ed, so they were not added to the allowlist. The agent also noted an `update.googleapis.com` lookup that aborted on exit.
+
+#### End to end
+
+- **Commit tested:** `849dd8175ef702d6a7b268cc188b329defb21592` (`maxharris1/factory` `main` at the time of the run)
+- **Runner / API:** `cursor-cloud` / `cursor-api-v1`
+- **Environment:** `factory-qa` (`c7a732de-ece1-11f1-a83f-1254d1a6b4db`); first snapshot build `bld-20261130-68b12f28-3ebf-4392-be4f-72eb69aa493e` reached `SUCCEEDED` in about 52s
+- **Agent:** `bc-d3c96e9b-b3c9-456e-9694-000c158b0184` — https://cursor.com/agents/bc-d3c96e9b-b3c9-456e-9694-000c158b0184
+- **Run:** `run-ecf29a93-5755-4559-b633-3e07cc03e59c` ended `FINISHED`
+- **Launch (`POST /v1/agents` until agent id and URL):** 8.71s (started 12:17:30 PM ET)
+- **End to end (launch start until `result.json` was fetched back):** 336.2s
+- **Boot, uncached (first start of a stdlib fixture server to "ready"):** 0.0351s
+- **Boot, cached (second start in the same worktree):** 0.0389s
+- **Peak memory:** 11502 MiB (peak VM-wide `used` from `free -m` during the browser run)
+- **Peak disk:** 7844 MiB (peak `df` used on `/`)
+- **Drive method:** Playwright, against the preinstalled Chrome (`playwright-system-chrome`); UI file upload ok; video ok (`upload.webm`)
+- **Evidence fetched:** `result.json` (834 bytes), `bundle.tar.gz` (19,116 bytes) containing `after-screenshot.png`, `upload.webm`, `result.json`, and `pass-test-output.txt`
+- **Scratch prefix:** `qa/_scratch/781/20261130T171628Z/` — both objects deleted; list afterward had 0 keys
+- **Lane result:** `PASS`
+
+Notes from the lane: a detached second worktree was created at the target commit. Memory and disk figures are VM-wide, not process-only. Cached boot was not faster than uncached on this tiny stdlib fixture (0.0389s vs 0.0351s).
