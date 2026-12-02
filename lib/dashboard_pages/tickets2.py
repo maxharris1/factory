@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from lib.dashboard_pages.common import _e, _panel, _span, _ticket, duration, ticket_page_href
+from lib.dashboard_pages.backlog import FEEDER_WAITING
+from lib.dashboard_pages.common import _e, _num, _panel, _short, _span, _ticket, duration, ticket_page_href
 from lib.dashboard_pages.shell import px_job_strip, px_strip
 from lib.dashboard_pages.tickets import _WAIT_TINT, JOB_CHIPS, WAITING, _EMPTY, _key, board
 from lib.dashboard_static import read_asset
@@ -31,10 +32,20 @@ class TicketsColumn(NamedTuple):
     empty: str
 
 
+class StateCounts(NamedTuple):
+    backlog: int
+    open: int
+    shipped: int
+    stopped: int
+
+
 class TicketsView(NamedTuple):
     available: bool
     open: int
     columns: tuple[TicketsColumn, ...]
+    total: int
+    projects: tuple[tuple[str, int], ...]
+    counts: StateCounts
 
 
 def _live_status(ticket: dict, live: dict) -> tuple[str, str]:
@@ -111,7 +122,24 @@ def view_model(snapshot: dict, project: str | None = None) -> TicketsView:
         )
         for col in found["columns"]
     )
-    return TicketsView(available=found["available"], open=found["open"], columns=columns)
+    waiting = [
+        item for item in (snapshot.get("feeder") or {}).get("items") or ()
+        if item.get("state") in FEEDER_WAITING and project in (None, item.get("repo"))
+    ]
+    counts = StateCounts(
+        backlog=len(waiting),
+        open=found["open"],
+        shipped=found["shipped"],
+        stopped=sum(col.count for col in columns if col.phase == "Stop"),
+    )
+    return TicketsView(
+        available=found["available"],
+        open=found["open"],
+        columns=columns,
+        total=found["total"],
+        projects=tuple(found["projects"]),
+        counts=counts,
+    )
 
 
 VIEWS = (("board", "Board"), ("table", "Table"))
@@ -178,6 +206,47 @@ def _views_html() -> str:
     return f'<div class="mc-tk-views" id="mc-tk-views" role="group" aria-label="View">{buttons}</div>'
 
 
+SEARCH_HINT = "a ticket id, a PR number, or words from the title"
+STATES = ("open", "shipped", "stopped")
+
+
+def _project_button(text: str, repo: str) -> str:
+    return (
+        f'<button class="mc-tk-btn" type="button" data-tk-project="{_e(repo)}" '
+        f'aria-pressed="{"false" if repo else "true"}">{_e(text)}</button>'
+    )
+
+
+def _projects_html(view: TicketsView) -> str:
+    buttons = _project_button(f"all {_num(view.total)}", "") + "".join(
+        _project_button(f"{_short(repo)} {_num(count)}", repo) for repo, count in view.projects
+    )
+    return f'<div class="mc-tk-projects" id="mc-tk-projects" role="group" aria-label="Project">{buttons}</div>'
+
+
+def _states_html(counts: StateCounts) -> str:
+    states = "".join(
+        f'<span class="mc-tk-btn{" mc-tk-on" if name == "open" else ""}" data-tk-state="{name}">'
+        f"{name} {_num(getattr(counts, name))}</span>"
+        for name in STATES
+    )
+    return (
+        f'<div class="mc-tk-states" id="mc-tk-states" role="group" aria-label="State">'
+        f'<a class="mc-tk-btn" href="backlog.html" data-tk-state="backlog">backlog {_num(counts.backlog)}</a>'
+        f"{states}</div>"
+    )
+
+
+def _filters_html(view: TicketsView) -> str:
+    return (
+        '<div class="mc-tk-filters">'
+        '<label class="mc-tk-find"><span class="mc-tk-find-label">Find any ticket</span>'
+        f'<input class="mc-tk-search" id="mc-tk-search" type="search" placeholder="{SEARCH_HINT}" '
+        'autocomplete="off" spellcheck="false"></label>'
+        f"{_projects_html(view)}{_states_html(view.counts)}</div>"
+    )
+
+
 def render_main(snapshot: dict) -> str:
     view = view_model(snapshot)
     if not view.available:
@@ -186,7 +255,7 @@ def render_main(snapshot: dict) -> str:
         board_html = "".join(_column_html(col) for col in view.columns)
         inner = f'<div class="mc-tk-board" data-pane="board">{board_html}</div>{_table_html(view)}'
     body = f'{_views_html()}<div class="mc-tk-body" id="mc-tk-body" data-view="board">{inner}</div>'
-    return _panel(
+    return _filters_html(view) + _panel(
         "mc-tk-open",
         "Open tickets",
         body,
