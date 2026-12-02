@@ -72,6 +72,10 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             assert (in_flight["shipped"], in_flight["stopped"]) == (None, None)
             assert shipped["shipped"] is not None
             assert stopped["stopped"] is not None
+            with urllib.request.urlopen(url + "evals.json", timeout=5) as response:
+                assert len(json.load(response)["weeks"]) == 5
+            with urllib.request.urlopen(url + "report.html", timeout=5) as response:
+                assert "No weekly report yet." not in response.read().decode()
             with socket.socket() as probe:
                 assert probe.connect_ex(("127.0.0.2", port)) != 0
         finally:
