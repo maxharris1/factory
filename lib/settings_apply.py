@@ -55,6 +55,10 @@ not seen:
   the `feeder_pause` flag in an existing `orch.db`, checked and written in one
   BEGIN IMMEDIATE, with the same exemptions as routing. A replayed request id
   returns the outcome recorded with it.
+* A body with `target: "restart"` asks to restart one service on one device
+  (lib/device_requests.py): its service script runs once, if this account
+  owns it and heal, judging the host as it is just then, would not hold it,
+  with no drain, lock or signal, and the sign-in broker under heal's fence.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -70,6 +74,7 @@ import argparse
 import base64
 import binascii
 import fcntl
+import functools
 import json
 import os
 import pwd
@@ -112,6 +117,7 @@ from lib.wait import OWNING_BOTS
 
 if TYPE_CHECKING:
     from lib.account_settings import AccountRequest, PairRequest
+    from lib.device_requests import Host, RestartRequest
 
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_NAME = "settings-audit.jsonl"
@@ -232,7 +238,8 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
 
 def parse_request(
     body: bytes, stem: str
-) -> SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest:
+) -> (SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest
+      | RestartRequest):
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
     try:
@@ -250,6 +257,10 @@ def parse_request(
             return _parse_routing(data, stem)
         if data["target"] == "intake":
             return _parse_intake(data, stem)
+        if data["target"] == "restart":
+            from lib import device_requests
+
+            return device_requests.parse(data, stem)
         raise BadRequest("bad-target")
     if set(data) != REQUEST_KEYS:
         raise BadRequest("bad-keys")
@@ -662,6 +673,14 @@ def service_name(service: str) -> str:
     return service.replace(":", "-")
 
 
+def restart_service(run: heal.Runner, service: str, deploy: Path, environ: Mapping[str, str],
+                    state_dir: Path) -> int:
+    env = dict(environ)
+    if service == heal.POLLER_SERVICE:
+        env["ORCH_POLL_STOP_WAIT"] = heal.POLLER_STOP_WAIT
+    return run(heal.service_argv(service, deploy), env, heal.service_log(service, state_dir))
+
+
 def services(config_dir: Path, state_dir: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(heal service ids to restart, poller first; names of those this
     account does not own). A service held stopped is neither: a restart
@@ -811,6 +830,7 @@ class Applier:
     transport: ByteTransport = field(default_factory=SshTransport)
     repo: str | None = None
     routing: Path = ROOT / ROUTING_PATH
+    look: Callable[[float], Host] | None = None
 
     @property
     def audit_path(self) -> Path:
@@ -818,12 +838,20 @@ class Applier:
 
     def apply(
         self,
-        request: SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest,
+        request: (SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest
+                  | RestartRequest),
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
             return self._apply_routing(request)
         if isinstance(request, IntakeRequest):
             return self._apply_intake(request)
+        from lib import device_requests
+
+        if isinstance(request, device_requests.RestartRequest):
+            return device_requests.apply_restart(
+                request, look=self.look, approver=self.approver, run=self.run,
+                deploy=self.deploy, environ=self.environ, state_dir=self.state_dir,
+                clock=self.clock)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -1147,11 +1175,7 @@ class Applier:
         done: list[str] = []
         failures: list[str] = []
         for service in self.restart:
-            env = dict(self.environ)
-            if service == heal.POLLER_SERVICE:
-                env["ORCH_POLL_STOP_WAIT"] = heal.POLLER_STOP_WAIT
-            code = self.run(heal.service_argv(service, self.deploy), env,
-                            heal.service_log(service, self.state_dir))
+            code = restart_service(self.run, service, self.deploy, self.environ, self.state_dir)
             done.append(service_name(service))
             if code != 0:
                 failures.append(f"restart {service_name(service)} exited {code}")
@@ -1196,6 +1220,9 @@ def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
 
 
 def describe(entry: AuditEntry) -> str:
+    if entry.target == "restart":
+        text = f"settings: {entry.id} {entry.result} restart {entry.field}@{entry.device}"
+        return text + _describe_tail(entry)
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
@@ -1205,6 +1232,11 @@ def describe(entry: AuditEntry) -> str:
         subject = "intake"
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")
+    return text + _describe_tail(entry)
+
+
+def _describe_tail(entry: AuditEntry) -> str:
+    text = ""
     if entry.error:
         text += f" ({entry.error})"
     if entry.restarted:
@@ -1266,13 +1298,18 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        restart, pending = services(args.config or home / ".config/factory", state_dir)
+        from lib import device_requests
+
+        config_dir = args.config or home / ".config/factory"
+        restart, pending = services(config_dir, state_dir)
         db = Path(environ.get("ORCH_DB") or state_dir / "orch.db")
         applier = Applier(
             machines=args.machines, state_dir=state_dir, deploy=args.deploy,
             approver=settings.approver, environ=scrubbed_env(environ, orch_config),
             restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
             db=db, repo=self_deploy.own_repo(ROOT),
+            look=functools.partial(device_requests.host_for, args.machines, orch_config,
+                                   config_dir, state_dir, db),
         )
         try:
             entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),

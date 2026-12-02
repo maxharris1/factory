@@ -1,5 +1,6 @@
 import base64
 import json
+import threading
 
 import pytest
 
@@ -205,6 +206,41 @@ def test_fresh_headers_at_the_floor_after_a_retry_after_pause_until_the_reset() 
     with pytest.raises(QuotaDeferred, match="at the floor"):
         quota.comments()
     assert quota.source.pacing(30.0, 1, 0.0).reason == "pause"
+
+
+def test_a_response_sent_before_a_retry_after_keeps_its_override() -> None:
+    quota = Quota()
+    sent, observed = threading.Event(), threading.Event()
+    run = quota.run
+
+    def held(argv, timeout):
+        result = run(argv, timeout)
+        if any("/contents/factory.md" in part for part in argv):
+            sent.set()
+            assert observed.wait(5), "the retry-after 403 was never processed"
+        return result
+
+    quota.source.gh_runner = held
+    quota.factory.append(
+        response(
+            200,
+            FACTORY_BODY,
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=1,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    stale = threading.Thread(target=quota.read_factory)
+    stale.start()
+    assert sent.wait(5), "the stale read never went out"
+    quota.hit_checks(limited(X_RateLimit_Reset=int(WALL + 900), Retry_After=30))
+    observed.set()
+    stale.join(5)
+    assert not stale.is_alive()
+
+    quota.mono += 30
+    quota.wall += 30
+    quota.comments()
 
 
 def test_secondary_403_with_core_nearly_full_resumes_within_minutes() -> None:

@@ -210,7 +210,7 @@ import re
 import sqlite3
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,7 +219,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure, maint_weekly
+from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
@@ -2157,6 +2157,60 @@ def _round(value: object) -> str | None:
     return value if isinstance(value, str) and _ROUND.fullmatch(value) else None
 
 
+def _format_pull_wake(row: sqlite3.Row) -> dict:
+    return {
+        "pull_state": _enum(row["pull_state"], PULL_STATES),
+        "claimed_by": _clean(row["claimed_by"], 120) if row["claimed_by"] else None,
+        "claimed_at": epoch.cell(row["claimed_at"]),
+        "finished_at": epoch.cell(row["finished_at"]),
+        "result": _clean(row["result"], 200) if row["result"] else None,
+    }
+
+
+def _pull_wakes_by_job(
+    connection: sqlite3.Connection, tables: set[str], job_ids: Collection[str]
+) -> dict[str, dict]:
+    if "driver_inbox" not in tables or not job_ids:
+        return {}
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(driver_inbox)")}
+    if not _WAKE_COLUMNS <= columns:
+        return {}
+    rows = connection.execute(
+        """
+        SELECT inbox.job_id, inbox.pull_state, inbox.claimed_by, inbox.claimed_at,
+               inbox.finished_at, inbox.result
+        FROM json_each(?) AS ids
+        JOIN driver_inbox AS inbox ON inbox.job_id = ids.value
+        WHERE inbox.pull_state IS NOT NULL
+        """,
+        (json.dumps(sorted(set(job_ids))),),
+    )
+    return {str(row["job_id"]): _format_pull_wake(row) for row in rows}
+
+
+def _item_owners(connection: sqlite3.Connection, tables: set[str]) -> dict[item_owner.Key, dict]:
+    if "item_owner" not in tables:
+        return {}
+    records = item_owner.read_current(connection)
+    if not records:
+        return {}
+    wakes_by_job = _pull_wakes_by_job(
+        connection,
+        tables,
+        [record.wake_job_id for record in records.values() if record.wake_job_id is not None],
+    )
+    return {
+        key: {
+            "who": _enum(record.owner, item_owner.OWNERS),
+            "note": _clean(record.note, item_owner.NOTE_LIMIT),
+            "by": _clean(record.set_by, 120),
+            "at": epoch.cell(record.set_at),
+            "wake": wakes_by_job.get(record.wake_job_id) if record.wake_job_id is not None else None,
+        }
+        for key, record in records.items()
+    }
+
+
 def _driver_wakes(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], dict]:
     if "driver_inbox" not in tables:
         return {}
@@ -2182,13 +2236,7 @@ def _driver_wakes(connection: sqlite3.Connection, tables: set[str]) -> dict[tupl
         """
     )
     return {
-        (str(row["repo"]), str(row["ticket_id"])): {
-            "pull_state": _enum(row["pull_state"], PULL_STATES),
-            "claimed_by": _clean(row["claimed_by"], 120) if row["claimed_by"] else None,
-            "claimed_at": epoch.cell(row["claimed_at"]),
-            "finished_at": epoch.cell(row["finished_at"]),
-            "result": _clean(row["result"], 200) if row["result"] else None,
-        }
+        (str(row["repo"]), str(row["ticket_id"])): _format_pull_wake(row)
         for row in rows
     }
 
@@ -2205,6 +2253,7 @@ def _read_db(
     tables = _tables(connection)
     jobs = "jobs" in tables
     exposures = exposure.read_all(connection)
+    owners = _item_owners(connection, tables)
     qa_rounds = _qa_rounds(connection, tables)
     sources = read_sources(connection)
     if "tracked_tickets" in tables:
@@ -2454,6 +2503,7 @@ def _read_db(
                 None if row["stuck_at"] is None else epoch.read(row["stuck_at"]),
                 epoch.cell(row["closed_at"]),
             )
+            owner = owners.get((*key, item_owner.WAIT_SUBJECT)) if wait is not None else None
             issue = ref["source"].removeprefix("#") if ref.get("source") else str(row["ticket_id"])
             tickets.append(
                 {
@@ -2471,6 +2521,7 @@ def _read_db(
                     **({"external_at": epoch.read(row["external_at"])} if row["external_at"] is not None else {}),
                     **({"linear_state": _clean(row["linear_state"], 64)} if row["linear_state"] else {}),
                     **acting,
+                    **({"owner": owner} if owner is not None else {}),
                 }
             )
             ticket_rows.append((tickets[-1], key))
@@ -2648,11 +2699,19 @@ def _read_db(
             }
             attention_flags.append(flag)
             if len(driver_inbox) < DRIVER_INBOX_LIMIT:
+                flag_owner = owners.get(
+                    (
+                        str(row["repo"]).casefold(),
+                        str(row["ticket_id"]),
+                        item_owner.flag_subject(str(row["reason"])),
+                    )
+                )
                 driver_inbox.append({
                     **flag,
                     "reason": _clean(row["reason"], 64),
                     "raised_at": epoch.cell(row["raised_at"]),
                     "wake": wakes.get((str(row["repo"]).lower(), str(row["ticket_id"]))),
+                    **({"owner": flag_owner} if flag_owner is not None else {}),
                 })
 
     linear_webhook = None
@@ -3076,7 +3135,7 @@ def _machines(
 
 
 def _probe(c: component_health.Component, now: float) -> dict:
-    answered = c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0)
+    answered = not component_health.probe_unanswered(c)
     return {
         "tried_at": c.checked_at,
         "tried_age_seconds": _age(now, c.checked_at),
