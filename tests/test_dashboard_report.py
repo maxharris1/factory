@@ -1,4 +1,4 @@
-"""The Report screen's title row and five question tiles (#2507)."""
+"""The Report screen: its title row and five question tiles (#2507), the rounds and handoffs panels (#2509)."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ MORE = (
 )
 OLDER_DOLLARS = dict(OLDER, **{"productive-cost-usd": 10.004, "wasted-cost-usd": 90.005})
 KEYS = ["week", "four_weeks", "all"]
-IDS = ["mc-rp-week", "mc-rp-windows", "mc-rp-tiles"]
+IDS = ["mc-rp-week", "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship"]
 QUESTIONS = ["Does it ship without me?", "Right the first time?", "How fast?", "What did it cost?",
              "How much was wasted?"]
 
@@ -93,14 +93,24 @@ def _with(snapshot: dict, bundle: dict | None, telemetry: dict | None) -> dict:
     return snap
 
 
+def _shipped(snapshot: dict, *rows: tuple[str, int]) -> dict:
+    snap = copy.deepcopy(snapshot)
+    for ticket, (state, rounds) in zip(snap["tickets"], rows):
+        ticket["state"], ticket["round"] = state, rounds
+    return snap
+
+
+SHIPPED_ROWS = (("merged", 0), ("done", 0), ("handed-off", 1), ("merged", 7), ("review", 2))
+
+
 @pytest.fixture(scope="module")
 def full(seeded: dict) -> dict:
-    return _with(seeded, _bundle(NEWEST, OLDER), TELEMETRY)
+    return _with(_shipped(seeded, *SHIPPED_ROWS), _bundle(NEWEST, OLDER), TELEMETRY)
 
 
 @pytest.fixture(scope="module")
 def five(seeded: dict) -> dict:
-    return _with(seeded, _bundle(NEWEST, OLDER_DOLLARS, *MORE), TELEMETRY)
+    return _with(_shipped(seeded, *SHIPPED_ROWS), _bundle(NEWEST, OLDER_DOLLARS, *MORE), TELEMETRY)
 
 
 def _window(key: str) -> report.Window:
@@ -116,8 +126,16 @@ def _windows_html(html: str) -> str:
 
 
 def _tiles_html(html: str) -> str:
-    match = re.search(r'<div class="mc-rp-tiles" id="mc-rp-tiles">(.*?</div>)</div></div>', html, flags=re.S)
+    match = re.search(r'<div class="mc-rp-tiles" id="mc-rp-tiles">((?:<div class="mc-rp-tile">.*?</div>)*)</div>',
+                      html, flags=re.S)
     assert match, "report renders #mc-rp-tiles"
+    return match.group(1)
+
+
+def _ship_html(html: str) -> str:
+    match = re.search(r'<div class="mc-rp-row" id="mc-rp-ship">(<section class="mc-rp-pan mc-rp-rounds">.*?</section>'
+                      r'<section class="mc-rp-pan mc-rp-hands">.*?</section>)</div>', html, flags=re.S)
+    assert match, "report renders #mc-rp-ship"
     return match.group(1)
 
 
@@ -194,6 +212,7 @@ def test_script_tiles_match_the_server(tmp_path: Path, request, case: str) -> No
     assert out["text"]["mc-rp-week"] == _week_line(server_html)
     assert out["html"]["mc-rp-tiles"] == _tiles_html(server_html)
     assert out["html"]["mc-rp-windows"] == _windows_html(server_html)
+    assert out["html"]["mc-rp-ship"] == _ship_html(server_html)
     assert 'data-window="week" aria-pressed="true"' in out["html"]["mc-rp-windows"]
 
 
@@ -219,6 +238,9 @@ def _server_drawn(server_html: str) -> str:
         "  ['mc-rp-lab', 'mc-rp-big', 'mc-rp-cap'].forEach((cls, i) => {\n"
         "    const span = new Node('span'); span.className = cls; span.textContent = values[i]; tile.appendChild(span); });\n"
         "  ids['mc-rp-tiles'].appendChild(tile);\n"
+        "}\n"
+        "for (const id of ['mc-rp-weekly', 'mc-rp-wakes']) {\n"
+        "  const kept = new Node('div'); kept.setAttribute('id', id); kept.textContent = 'server ' + id;\n"
         "}\n"
     )
     anchor = "if (ids['flow-template'] && status.statechart) {"
@@ -246,6 +268,8 @@ def test_weekly_tiles_keep_the_server_values_until_a_valid_bundle_arrives(
     expected[3] = ("What did it cost?", "$12.50", "last 7 days · 2,210 jobs · claude reports cost")
     assert out["text"]["mc-rp-week"] == "week of 2026-11-23"
     assert _tiles(f'<div class="mc-rp-tiles" id="mc-rp-tiles">{out["html"]["mc-rp-tiles"]}</div></div>') == expected
+    assert '<div id="mc-rp-weekly">server mc-rp-weekly</div>' in out["html"]["mc-rp-ship"]
+    assert '<div id="mc-rp-wakes">server mc-rp-wakes</div>' in out["html"]["mc-rp-ship"]
 
 
 @needs_node
@@ -257,6 +281,7 @@ def test_a_released_bundle_replaces_the_server_values(tmp_path: Path, full: dict
                       evals={**_served(full[EVALS], full["generated_at_epoch"]), "hold": True})
     assert out["text"]["mc-rp-week"] == "week of 2026-11-23"
     assert out["html"]["mc-rp-tiles"] == _tiles_html(render_page(full, "report.html"))
+    assert out["html"]["mc-rp-ship"] == _ship_html(render_page(full, "report.html"))
 
 
 def test_ac9_report_page_and_assets_comply_with_strict_csp(tmp_path: Path, full: dict) -> None:
@@ -385,3 +410,135 @@ def test_a_pressed_window_redraws_and_survives_a_poll(tmp_path: Path, five: dict
     assert out["text"]["mc-rp-week"] == html_lib.unescape(_week_line(server))
     assert out["html"]["mc-rp-tiles"] == _tiles_html(server)
     assert out["html"]["mc-rp-windows"] == _windows_html(server)
+    assert out["html"]["mc-rp-ship"] == _ship_html(server)
+
+
+WEEKLY = {"cap-rate": 0.2, "failed-jobs": 92, "stuck-jobs": 0, "poll-errors": 714, "wasted-wakes": 14}
+WEEKLY_OLDER = {"cap-rate": 0.5, "failed-jobs": 8, "stuck-jobs": 3, "poll-errors": 86, "wasted-wakes": 1}
+
+
+def _facts(html: str) -> list[tuple[str, str]]:
+    return [(html_lib.unescape(k), html_lib.unescape(v)) for k, v in re.findall(
+        r'<div class="mc-rp-kv"(?: id="[^"]*")?><span>([^<]*)</span><b>([^<]*)</b></div>', html)]
+
+
+def test_rounds_and_handoffs_panels_draw_the_snapshot(full: dict, seeded: dict) -> None:
+    snap = _with(full, _bundle(dict(NEWEST, **WEEKLY), dict(OLDER, **WEEKLY_OLDER)), TELEMETRY)
+    html = _ship_html(report.render_main(snap))
+    assert '<span class="mc-rp-sub">4 shipped tickets</span>' in html
+    bars = re.findall(r'<span class="mc-rp-bk">([^<]*)</span><span class="mc-rp-track" aria-hidden="true">'
+                      r'<span class="[^"]*" style="width:([^"]*)"></span></span>'
+                      r'<span class="mc-rp-bn"><b[^>]*>([^<]*)</b> · ([^<]*)</span>', html)
+    assert bars == [("0 rounds", "100.0%", "2", "50%"), ("1 round", "50.0%", "1", "25%"),
+                    ("2 rounds", "0.0%", "0", "0%"), ("3 rounds", "0.0%", "0", "0%"),
+                    ("4 or more", "50.0%", "1", "25%")]
+    savings = full["handoff_savings"]
+    assert _facts(html) == [
+        ("Reviews that hit their round cap · lifetime", "20%"),
+        ("Failed jobs this week", "92"),
+        ("Stuck jobs this week", "0"),
+        ("Poll errors this week", "714"),
+        ("Scripted handoffs", str(savings["scripted"])),
+        ("Bot to bot, through a grok wake", str(savings["bot_to_bot"])),
+        ("Handled by the rule engine", str(savings["engine_handled"])),
+        ("Escalated by the rule engine", str(savings["engine_escalated"])),
+        ("Wakes that were wasted this week", "14"),
+    ]
+    totals = full["queue"]["totals"]
+    ended = totals["done"] + totals["failed"]
+    assert (f'<b class="mc-rp-ok">{totals["done"]}</b> jobs done · <b class="mc-rp-bad">{totals["failed"]}</b>'
+            f' failed · {round(100 * totals["done"] / ended)}% of {ended} finished') in html
+    lit = round(savings["scripted_share"] * 100)
+    assert html.count('<span class="mc-rp-s"></span>') == lit
+    assert html.count("<span></span>") == 100 - lit
+    assert f'<span class="mc-rp-big">{lit}%</span><span class="mc-rp-cap">handed on by a script' in html
+
+    four = dict(_facts(_ship_html(report.render_main(snap, _window("four_weeks")))))
+    assert four["Failed jobs in the last 4 weeks"] == "100"
+    assert four["Poll errors in the last 4 weeks"] == "800"
+    assert four["Wakes that were wasted in the last 4 weeks"] == "15"
+    assert four["Reviews that hit their round cap · lifetime"] == "20%"
+
+
+def test_rounds_and_handoffs_say_so_when_there_is_nothing_yet(empty: dict) -> None:
+    assert empty["handoff_savings"]["scripted_share"] is None
+    html = _ship_html(report.render_main(_with(empty, None, None)))
+    assert '<span class="mc-rp-sub">0 shipped tickets</span></h2><p class="mc-rp-empty">no shipped tickets yet</p>' in html
+    assert "no finished jobs yet" in html
+    assert '<div class="mc-rp-waffle mc-rp-none" aria-hidden="true">' in html
+    assert '<span class="mc-rp-big">—</span><span class="mc-rp-cap">no handoffs yet</span>' in html
+    facts = dict(_facts(html))
+    for label in ("Reviews that hit their round cap · lifetime", "Failed jobs this week",
+                  "Wakes that were wasted this week"):
+        assert facts[label] == "unknown", label
+
+
+ARTBOARD = Path(__file__).resolve().parents[1] / (
+    "docs/design/mission-control/rethink/reference/artboards/Report.dc.html")
+NUMBER = re.compile(r"\$?\d+(?:,\d{3})*(?:\.\d+)?(?:%| h|[BM])?")
+
+
+def _artboard_samples() -> set[str]:
+    source = re.sub(r"#[0-9a-f]{6}\b", "", ARTBOARD.read_text(encoding="utf-8"))
+    markup = re.sub(r"<(script|helmet)\b.*?</\1>", "", source, flags=re.S)
+    arrays = re.findall(r"var \w+ = \[(.*?)\]\.map", source, flags=re.S)
+    assert len(arrays) == 3, "the artboard's rounds, models and ideas arrays"
+    strings = [s for body in arrays for s in re.findall(r"'([^']*)'", body)]
+    phrases = {s for s in strings if re.search(r"\d", s) and s not in report.ROUND_BUCKETS}
+    text = " ".join([html_lib.unescape(re.sub(r"<[^>]+>", " ", markup)), *strings, *arrays])
+    numbers = {n for n in NUMBER.findall(text) if not n.isdigit() or len(n) > 1}
+    return numbers | phrases
+
+
+def _samples_in(html: str) -> set[str]:
+    text = html_lib.unescape(re.sub(r"<[^>]+>", " ", html))
+    return {s for s in _artboard_samples() if re.search(rf"(?<![\w,.$-]){re.escape(s)}(?![\w,.%-])", text)}
+
+
+def _distinct(seeded: dict) -> dict:
+    snap = _shipped(seeded, ("merged", 0), ("done", 0), ("handed-off", 1), ("review", 2), ("building", 0))
+    telemetry = copy.deepcopy(TELEMETRY)
+    telemetry["totals"].update(jobs=1234, cost_usd=812.47)
+    telemetry["by_harness"][0]["cost_usd"] = 812.47
+    snap["handoff_savings"].update(scripted=4412, bot_to_bot=2001, engine_handled=5, engine_escalated=8,
+                                   scripted_share=4412 / 6413)
+    snap["queue"]["totals"].update(done=3050, failed=400)
+    newest = {"max-interventions": 61, "first-pass-approve-rate": 0.57, "cycle-time-p50-hours": 2.66,
+              "cycle-time-p90-hours": 12.18, "productive-cost-usd": 4321.09, "wasted-cost-usd": 56.78,
+              "cap-rate": 0.31, "failed-jobs": 41, "stuck-jobs": 6, "poll-errors": 258, "wasted-wakes": 17}
+    older = dict(newest, **{"max-interventions": 5, "failed-jobs": 3, "stuck-jobs": 1, "poll-errors": 12,
+                            "wasted-wakes": 2, "productive-cost-usd": 100.5, "wasted-cost-usd": 10.25})
+    return _with(snap, _bundle(newest, older), telemetry)
+
+
+def test_ac7_the_scan_finds_artboard_samples(full: dict) -> None:
+    samples = _artboard_samples()
+    for literal in ("193", "$3,111.35", "1,363", "7,323", "535", "39%", "0.9 h", "claude-opus-5-5 · medium"):
+        assert literal in samples, literal
+    assert {"193", "$3,111.35", "38%", "0.9 h"} <= _samples_in(report.render_main(full))
+
+
+def _page_problems(html: str) -> list[str]:
+    text = html_lib.unescape(re.sub(r"<[^>]+>", " ", html))
+    problems = sorted(_samples_in(html))
+    problems += re.findall(r"\[[^\]]*\]", text)
+    problems += [tag for tag in ("+ NEW", "NEW DATA", "NewTag") if tag in html]
+    return problems
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_ac7_server_report_shows_no_artboard_sample_or_placeholder(seeded: dict, key: str) -> None:
+    html = report.render_main(_distinct(seeded), _window(key))
+    assert len(_facts(html)) == 9
+    assert _page_problems(html) == []
+
+
+@needs_node
+@pytest.mark.parametrize("key", KEYS)
+def test_ac7_script_report_shows_no_artboard_sample_or_placeholder(tmp_path: Path, seeded: dict, key: str) -> None:
+    snap = _distinct(seeded)
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS,
+                      [["press", ["data-window", key]]], evals=_served(snap[EVALS], snap["generated_at_epoch"]))
+    drawn = "".join(out["html"][i] for i in IDS)
+    assert "Wakes that were wasted" in drawn and "jobs done" in drawn
+    assert _page_problems(drawn) == []
