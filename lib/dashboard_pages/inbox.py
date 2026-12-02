@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_static import read_asset
+from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.max_actions import ACTIONS, ActionName, Why
 
 
@@ -43,6 +44,9 @@ CHIPS: dict[Why, str] = {
 }
 
 
+_STOP_OPTION = {option.name: option for options in STOP_OPTIONS.values() for option in options}
+
+
 class Option(NamedTuple):
     label: str
     consequence: str
@@ -58,6 +62,8 @@ OPTIONS: dict[ActionName, Option] = {
         "Another round",
         "The builder resumes the fix and the reviewer checks again. At the round cap it also adds one round.",
     ),
+    "overrule": Option(_STOP_OPTION["Overrule the finding"].name, _STOP_OPTION["Overrule the finding"].consequence),
+    "split-stop": Option(_STOP_OPTION["Split"].name, _STOP_OPTION["Split"].consequence),
     "answer": Option("Answer", "Posts your answer on the ticket's PR or issue. The builder continues."),
     "retry": Option("Requeue", "Queues the failed step again."),
     "resume": Option("Resume", "Resumes the blocked review."),

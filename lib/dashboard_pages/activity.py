@@ -351,7 +351,10 @@ def _attention(snapshot: dict) -> str:
     return _panel("attention", "Needs attention", inner, count=label)
 
 
+_INBOX_ONLY = frozenset({"overrule", "split-stop"})
+
+
 SCRIPT = _SCRIPT.replace("__ACT__", json.dumps(
-    {"label": {name: spec.label for name, spec in ACTIONS.items()}, "why": _WHY,
+    {"label": {name: spec.label for name, spec in ACTIONS.items() if name not in _INBOX_ONLY}, "why": _WHY,
      "head": [name for name, spec in ACTIONS.items() if spec.head_bound]},
 ))

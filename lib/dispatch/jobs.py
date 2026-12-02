@@ -31,7 +31,7 @@ from lib.dispatch.constants import (
     STUCK_WAKE_FAILURE_LIMIT,
     _ABANDONED_JOB_DETAIL,
 )
-from lib.dispatch.decisions import record_decisions
+from lib.dispatch.decisions import explicit_choice, record_decisions
 from lib.dispatch.helpers import (
     _HANDOFF_UNREAD,
     _REJECTED_OUTCOMES,
@@ -61,6 +61,7 @@ from lib.dispatch.types import (
     TicketRef,
     TrackedTicket,
 )
+from lib.dispatch.verdict.repeat import _held_kind, _held_row
 from lib.handoff import HandoffError, parse_comment
 from lib.job_state import (
     DEAD,
@@ -159,10 +160,28 @@ class JobsMixin:
             ticket, comment, fields, "grok-bot", role="orchestrator"
         ):
             return "rejected-answers-author"
+        explicit = explicit_choice(comment.body)
+        is_split_stop = explicit is not None and explicit[0].lower() == "split"
         held = self._held_stop(ticket)
+        if is_split_stop and held is None:
+            return "rejected-split-state"
         split = [] if held is None else [self._stop_decision(ticket, held[1], held[0], comment, "Split")]
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if is_split_stop:
+                row = _held_row(connection, ticket)
+                running = connection.execute(
+                    "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
+                    (ticket.repo.lower(), ticket.ticket_id),
+                ).fetchone()
+                if (
+                    running is not None
+                    or row is None
+                    or held is None
+                    or (row["comment_id"], _held_kind(row)) != (held[1].id, held[0])
+                ):
+                    connection.commit()
+                    return "rejected-split-state"
             record_decisions(connection, ticket, None if held is None else held[1].id, split)
             write_workflow_state(
                 connection,
