@@ -52,6 +52,11 @@ self-heal decision for each component (#2331, heal.published).
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
 An unreadable or not-yet-read factory.md is `unknown` with the reason.
+`ready` is {label, trusted} from orch.yml's intake label and the logins the
+feeder trusts, None when the feeder reads no GitHub intake for the project
+(Linear in orch.yml or factory.md, or no label). An unread factory.md does
+not clear it. `hold` is {label, approver} when the factory.md hold is
+honoured at ship, else None.
 
 Relay (#535): `relay` is {tracked, threads} for the Activity page. Threads
 are the RELAY_TICKETS tickets that moved most recently, newest first, with
@@ -253,7 +258,14 @@ from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
-from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
+from lib.feeder import (
+    FEEDER_TABLE,
+    feeder_counts,
+    feeder_items,
+    github_intake_label,
+    intake_trusted,
+    last_feeder_poll,
+)
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib import heal
 from lib.job_state import (
@@ -273,6 +285,8 @@ from lib.load import load_yaml
 from lib.machines_yml import DEFAULT_ORCH_HOST
 from lib.orch_yml import POLL_SECONDS, POLL_SECONDS_ALLOWED, OrchConfig
 from lib.pr_title import SOURCE, read_sources
+from lib.project_rules import Hold
+from lib.project_rules import read_holds as read_project_holds
 from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import qa_id
@@ -977,6 +991,7 @@ def collect_snapshot(
         )
         telemetry = read_telemetry(connection, now)  # issue #93
         rules = read_project_rules(connection)  # issue #152
+        holds = read_project_holds(connection)
         repo_routing = read_project_routing(connection)
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
@@ -1118,7 +1133,7 @@ def collect_snapshot(
         "feeder": db["feeder"],
         "statechart": chart,
         "telemetry": telemetry["rollup"],
-        "projects": _projects(orch, rules, now),
+        "projects": _projects(orch, rules, holds, now),
         "rules": rules_and_limits(chart),
         "usage": usage,
         "accounts": accounts,
@@ -1748,7 +1763,10 @@ def _same_ref(row: dict) -> dict:
 
 
 def _projects(
-    orch: OrchConfig | None, rules: dict[str, sqlite3.Row], now: float
+    orch: OrchConfig | None,
+    rules: dict[str, sqlite3.Row],
+    holds: dict[str, Hold],
+    now: float,
 ) -> list[dict]:
     """Each orch.yml project's tracker, ship mode and round caps, in orch.yml
     order, as the poller last read its factory.md (issue #152). A project
@@ -1759,6 +1777,13 @@ def _projects(
     projects: list[dict] = []
     for project in orch.projects:
         row = rules.get(project.repo.lower())
+        label = github_intake_label(project, row["tickets"] if row is not None else None)
+        ready = None
+        if label is not None:
+            ready = {
+                "label": _clean(label),
+                "trusted": [_clean(login) for login in sorted(intake_trusted(orch, project))],
+            }
         if row is None or row["reason"] is not None:
             projects.append({
                 "repo": project.repo,
@@ -1769,6 +1794,8 @@ def _projects(
                 "rounds": None,
                 "reason": _clean(row["reason"]) if row else "not read by the poller yet",
                 "read_age_seconds": _age(now, row["read_at"]) if row else None,
+                "ready": ready,
+                "hold": None,
             })
             continue
         ship, _, approver = str(row["ship"]).partition(":")
@@ -1780,6 +1807,12 @@ def _projects(
             "approver": _clean(approver) if approver else None,
             "rounds": {"low": int(row["rounds_low"]), "high": int(row["rounds_high"])},
             "read_age_seconds": _age(now, row["read_at"]),
+            "ready": ready,
+            "hold": (
+                {"label": _clean(hold.label), "approver": _clean(hold.approver)}
+                if (hold := holds.get(project.repo.lower()))
+                else None
+            ),
         })
     return projects
 
