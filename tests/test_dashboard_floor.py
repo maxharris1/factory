@@ -964,6 +964,20 @@ def test_a_refusal_shows_the_factory_s_reason(tmp_path: Path, open_: dict) -> No
 
 
 @needs_node
+def test_a_queued_request_keeps_its_place_when_the_toggle_is_clicked_again(tmp_path: Path, open_: dict) -> None:
+    refused = _results(open_, id="req-1", previous=True, new=True, result="refused", error="changed")
+    out = _run_floor(tmp_path, open_, [["click", INTAKE], ["click", CONFIRM], ["snap", "queued"],
+                                       ["click", INTAKE], ["snap", "again"], ["poll", refused], ["snap", "after"]],
+                     replies=[{"status": 202, "body": {"id": "req-1"}}])
+    assert len(out["posts"]) == 1
+    assert re.search(r'<button[^>]*data-intake="toggle"[^>]*disabled', _heading(out["snaps"]["queued"]))
+    assert _status(out["snaps"]["again"]) == QUEUED
+    assert "data-intake=\"confirm\"" not in out["snaps"]["again"]
+    assert _status(out["snaps"]["after"]) == "refused: changed"
+    assert not re.search(r'<button[^>]*data-intake="toggle"[^>]*disabled', _heading(out["snaps"]["after"]))
+
+
+@needs_node
 @pytest.mark.parametrize(("status", "error"), [(403, "not-approver"), (409, "changed"), (404, "not-in-snapshot")])
 def test_a_request_the_server_turns_away_shows_its_reason(tmp_path: Path, open_: dict, status: int,
                                                           error: str) -> None:
