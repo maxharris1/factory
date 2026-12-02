@@ -1304,3 +1304,145 @@ def test_the_driver_tab_wraps_at_390_without_horizontal_scroll(tmp_path: Path) -
     links = [card["link"] for card in cards if card["link"]]
     assert len(links) == 3
     assert all(link["height"] >= 44 for link in links), links
+
+
+BULK = r"""
+(() => {
+  const exact = n => {
+    const r = n.getBoundingClientRect();
+    return [r.left, r.top, r.right, r.bottom];
+  };
+  const shown = n => !!n && n.checkVisibility();
+  const list = document.getElementById('in-list');
+  const card = document.getElementById('in-card');
+  const bar = list.querySelector('.in-bulk');
+  const panel = card.querySelector('.in-bulk-card');
+  const pad = getComputedStyle(card);
+  const [l, t, r, b] = exact(card);
+  return {
+    list: exact(list),
+    bar: shown(bar) ? exact(bar) : null,
+    card: shown(card) ? exact(card) : null,
+    inner: [l + parseFloat(pad.paddingLeft), t + parseFloat(pad.paddingTop),
+            r - parseFloat(pad.paddingRight), b - parseFloat(pad.paddingBottom)],
+    panel: shown(panel) ? exact(panel) : null,
+    taps: [...document.querySelectorAll('#in-list .in-bulk-btn, #in-card :is(a, button)')]
+      .filter(shown).map(n => [n.textContent, n.getBoundingClientRect().height]),
+    results: [...card.querySelectorAll('.in-bulk-res')].map(n => n.textContent),
+    note: shown(card.querySelector('.in-bulk-note')) ? card.querySelector('.in-bulk-note').textContent : null,
+  };
+})()
+"""
+BULK_COMMENT = "https://github.com/acme/app/pull/7#issuecomment-1"
+DEVICE_URI = "https://github.com/login/device"
+
+
+def _bulk_site(answer: int):
+    class Bulk(QuietHandler):
+
+        def _json(self, status: int, body: dict) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/session"):
+                self._json(200, {"signed_in": True, "login": "max", "csrf": "c"})
+            else:
+                super().do_GET()
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path == "/api/signin":
+                self._json(200, {"user_code": "ABCD-1234", "verification_uri": DEVICE_URI, "interval": 600})
+            elif self.path != "/api/act":
+                self._json(404, {"error": "not-found"})
+            elif answer == 201:
+                self._json(201, {"url": BULK_COMMENT})
+            else:
+                self._json(answer, {"error": "no-session"})
+
+    return Bulk
+
+
+def _repeat_rows(snapshot: dict) -> dict:
+    template = snapshot["tickets"][0]
+    snapshot["tickets"] = snapshot["tickets"] + [dict(
+        template, repo="acme/app", ticket_id=ticket_id, state="waiting-max", title=title,
+        state_age_seconds=age, wait={"why": "repeat-stop", "comment_id": None, "detail": None},
+        actions=["another-round", "close", "hand-off"])
+        for ticket_id, title, age in (("201", LONG_TITLE, 7000), ("202", "ticket 202", 6000),
+                                      ("203", "ticket 203", 5000))]
+    return snapshot
+
+
+def _bulk_run(chrome: _Chrome, site: _Site) -> tuple[dict, dict]:
+    _open(chrome, site, "inbox.html")
+    chrome.wait_for("!!document.querySelector('#in-list .in-bulk-btn')", "the bulk button drew once signed in")
+    chrome.run("document.querySelector('#in-list .in-bulk-btn').click(); true")
+    chrome.wait_for("!!document.querySelector('#in-card .in-bulk-card')", "the bulk card opened")
+    opened = chrome.run(BULK)
+    chrome.run("[...document.querySelectorAll('#in-card button')].find(b => b.textContent === 'Send to all 3')"
+               ".click(); true")
+    chrome.wait_for("[...document.querySelectorAll('#in-card button')]"
+                    ".some(b => b.textContent === 'Done' && b.checkVisibility())", "the bulk run finished")
+    return opened, chrome.run(BULK)
+
+
+def _fills(panel: list[float], inner: list[float]) -> bool:
+    return all(abs(a - b) <= 1 for a, b in zip(panel, inner))
+
+
+def test_inbox_bulk_lays_out_at_1440(tmp_path: Path) -> None:
+    with _chrome(tmp_path, snapshot=_repeat_rows(_snapshot(tmp_path)), handler=_bulk_site(201)) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        opened, sent = _bulk_run(chrome, site)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    for page in (opened, sent):
+        bar, list_, card = page["bar"], page["list"], page["card"]
+        assert abs(bar[3] - list_[3]) <= 1 and bar[0] == list_[0] and bar[2] == list_[2], (bar, list_)
+        assert card[0] >= list_[2] and abs(card[1] - list_[1]) <= 1, (card, list_)
+        assert _fills(page["panel"], page["inner"]), (page["panel"], page["inner"])
+    assert sent["results"] == ["posted the comment ↗"] * 3
+
+
+def test_inbox_bulk_puts_the_bar_on_top_and_the_card_first_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=_repeat_rows(_snapshot(tmp_path)),
+                 handler=_bulk_site(201)) as (chrome, site):
+        opened, sent = _bulk_run(chrome, site)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    for page in (opened, sent):
+        bar, list_, card = page["bar"], page["list"], page["card"]
+        assert abs(bar[1] - list_[1]) <= 1 and bar[0] == list_[0] and bar[2] == list_[2], (bar, list_)
+        assert card[3] <= list_[1], (card, list_)
+        assert _fills(page["panel"], page["inner"]), (page["panel"], page["inner"])
+        assert page["taps"] and min(height for _, height in page["taps"]) >= 44, page["taps"]
+    assert {text for text, _ in opened["taps"]} >= {"Another round for all 3 repeats", "Send to all 3", "Cancel"}
+    assert {text for text, _ in sent["taps"]} >= {"Done", "the comment ↗"}
+    assert sent["results"] == ["posted the comment ↗"] * 3
+
+
+def test_inbox_bulk_ended_offers_sign_in_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=_repeat_rows(_snapshot(tmp_path)),
+                 handler=_bulk_site(401)) as (chrome, site):
+        _, ended = _bulk_run(chrome, site)
+        scroll = chrome.run(SCROLL)
+        chrome.run("[...document.querySelectorAll('#in-card button')]"
+                   ".find(b => b.textContent === 'Sign in with GitHub').click(); true")
+        chrome.wait_for("!!document.querySelector('#in-card .in-auth a')", "the device code drew in the card")
+        code = chrome.run(BULK)
+        code_scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert ended["note"] == "Your GitHub sign-in has ended. 3 of 3 tickets were not sent."
+    assert ended["results"] == ["refused: Your GitHub sign-in has ended.", "not sent", "not sent"]
+    assert ended["bar"] is None and ended["card"][3] <= ended["list"][1]
+    assert {text for text, _ in ended["taps"]} == {"Sign in with GitHub", "Done"}
+    assert min(height for _, height in ended["taps"]) >= 44, ended["taps"]
+    assert code_scroll == {"page": 0, "wider": []}
+    assert {text for text, _ in code["taps"]} == {DEVICE_URI, "Done"}
+    assert min(height for _, height in code["taps"]) >= 44, code["taps"]
