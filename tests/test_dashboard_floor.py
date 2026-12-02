@@ -1,20 +1,24 @@
 """The Floor's line bar: how many tickets sit at each stage of the line, and who it waits on (#2451);
-and Working now: every slot of every device as its Lanes tile (#2452)."""
+and Working now: every slot of every device as its Lanes tile (#2452), and the CI lane's runners, runs and
+stalled PRs (#2453)."""
 
 from __future__ import annotations
 
 import copy
 import re
+from html import unescape
 from pathlib import Path
 
 import pytest
 
+from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib import health
 from lib.dashboard_pages import floor, lanes, machine, mc_shell, tickets
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
+from tests.test_dashboard_ci import crowded_snapshot
 from tests.test_dashboard_counts import feeder
 from tests.test_dashboard_lanes import _base, _row, _run_series, _shape, _tiles
 from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
@@ -181,12 +185,14 @@ def test_the_script_line_is_the_server_line(tmp_path: Path, request, case: str) 
 
 def test_floor_loads_only_its_own_assets(seeded: dict) -> None:
     html = render_pages(seeded)["floor.html"]
-    for url in re.findall(r'\b(?:src|href)="([^"]*)"', html):
-        assert not url.startswith(("//", "http:", "https:", "data:")), url
+    loads = re.findall(r'\bsrc="([^"]*)"|<link\b[^>]*\bhref="([^"]*)"|url\(([^)]*)\)', html)
+    for url in ("".join(found) for found in loads):
+        assert not url.strip("'\"").startswith(("//", "http:", "https:", "data:")), url
+    assert '="data:' not in html
     assert "<img" not in html
     outside = re.sub(r'<canvas class="px"[^>]*>', "", html)
     styles = re.findall(r'style="([^"]*)"', outside)
-    assert styles and all(re.fullmatch(r"width:\d+(?:%|px)", style) for style in styles), styles
+    assert styles and all(re.fullmatch(r"width:\d+(?:%|px)|flex:\d+", style) for style in styles), styles
 
 
 def _fourteen(tmp_path: Path) -> dict:
@@ -222,7 +228,8 @@ def _rows(markup: str, row: str, grid: str) -> dict[str, str]:
 
 
 def _floor_tiles(markup: str) -> dict[str, list[str]]:
-    return {name: TILE.findall(grid) for name, grid in _rows(markup, "fl-dev", "fl-tgrid").items()}
+    devices = markup.split('<div class="fl-dev fl-ci"', 1)[0]
+    return {name: TILE.findall(grid) for name, grid in _rows(devices, "fl-dev", "fl-tgrid").items()}
 
 
 def _lanes_tiles(html: str) -> dict[str, list[str]]:
@@ -412,3 +419,122 @@ def test_working_now_spans_the_page_on_desktop(tmp_path: Path) -> None:
     assert 'class="panel fl-work" id="fl-work"' in render_pages(snapshot)["floor.html"]
     css = render_static_assets(snapshot)["app.css"]
     assert re.search(r"(?:^|[}\s,])#fl-work\{[^}]*grid-column:1/-1", css)
+
+
+def _crowded(tmp_path: Path) -> dict:
+    snapshot = crowded_snapshot(tmp_path)
+    (run,) = [r for r in snapshot["ci_runs"]["runs"] if r["ticket_id"] == "855"]
+    hosted = copy.deepcopy(run)
+    hosted.update(ticket_id="857", pr="858")
+    for job in hosted["jobs"]:
+        job.update(runner_kind="github-hosted", runner_name=None)
+    snapshot["ci_runs"]["runs"].append(hosted)
+    waits = {"AUT-7": 60, "5": 4 * 86400}
+    for ticket in snapshot["tickets"]:
+        if str(ticket["ticket_id"]) in waits:
+            ticket["ci_wait"] = {"reason": "ci-pending", "checks": ["pytest"],
+                                 "waiting_seconds": waits[str(ticket["ticket_id"])], "round": 1}
+    snapshot["ci_lane"] = ci_lane(snapshot)
+    return snapshot
+
+
+@pytest.fixture
+def crowded(tmp_path: Path) -> dict:
+    return _crowded(tmp_path)
+
+
+def _block(html: str, start: str) -> str:
+    begin = html.index(start)
+    depth = 0
+    for tag in re.finditer(r"<(/?)div\b[^>]*>", html[begin:]):
+        depth += -1 if tag.group(1) else 1
+        if depth == 0:
+            return html[begin : begin + tag.end()]
+    raise AssertionError(f"unclosed {start}")
+
+
+def _blocks(html: str, start: str) -> list[str]:
+    return [_block(html[at.start():], start) for at in re.finditer(re.escape(start), html)]
+
+
+CI_ROW = '<div class="fl-dev fl-ci" data-device="ci">'
+CI_LANE = '<div class="lane" data-device="ci">'
+
+
+def _ci_keys(row: str) -> tuple[set[str], set[str]]:
+    return set(re.findall(r'data-ci="([^"]*)"', row)), set(re.findall(r'data-runner="([^"]*)"', row))
+
+
+@pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded"])
+def test_the_ci_row_lists_the_live_lane_runs(request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    pages = render_pages(snapshot)
+    row = _block(_work(pages["floor.html"]), CI_ROW)
+    lane = _block(_no_script(pages["index.html"]), CI_LANE)
+    assert _ci_keys(row) == _ci_keys(lane)
+    queued = "".join(_blocks(lane, '<div class="ci-group" data-group="queued">'))
+    live_tiles = [tile for tile in _blocks(lane, '<div class="tile ci ') if tile not in queued]
+    assert _blocks(row, '<div class="tile ci ') == live_tiles
+    assert _blocks(row, '<div class="ci-slot"') == _blocks(lane, '<div class="ci-slot"')
+    assert row.endswith("</div></div>") and _work(pages["floor.html"]).endswith(row)
+
+
+def test_the_crowded_ci_row_draws_every_kind_of_run(crowded: dict) -> None:
+    row = _block(_work(render_pages(crowded)["floor.html"]), CI_ROW)
+    assert re.findall(r'data-group="(\w+)"', row) == ["hosted", "failed"]
+    assert re.findall(r'data-runner="([^"]+)"', row) == ["pc-wsl-bots-1", "pc-wsl-bots-2", "pc-wsl-bots-3"]
+    assert "<b>CI</b>" in row and "2 running · 3 queued" in row and "pool live" in row
+    assert '<span class="chip bad">1 failed in 24 h</span>' in row
+
+
+def _chips(row: str) -> list[str]:
+    return re.findall(r'<a class="chip warn" href="[^"]*" data-ci="([^"]*)">', row)
+
+
+def test_stalled_chips_are_oldest_first_with_their_span(crowded: dict) -> None:
+    row = _block(_work(render_pages(crowded)["floor.html"]), CI_ROW)
+    assert _chips(row) == ["maxharris1/tracy-harris-coaching#5", "aut0-code/aut0#AUT-7", "maxharris1/cleffy#12"]
+    assert '<span class="igroup">3 waiting · no runner yet · 1m 00s to 4d 0h</span>' in row
+    found = floor.stalled(crowded["ci_lane"], crowded)
+    assert [key for key, _ in found.cards] == _chips(row) and found.span == "1m 00s to 4d 0h" and found.notes == []
+
+
+@pytest.fixture
+def noted(crowded: dict) -> dict:
+    crowded["driver_inbox"] = [
+        {"repo": "MaxHarris1/Cleffy", "ticket_id": 12, "detail": "rerun pytest <now>"},
+        {"repo": "maxharris1/tracy-harris-coaching", "ticket_id": "5", "detail": "rerun pytest <now>"},
+        {"repo": "maxharris1/factory", "ticket_id": "855", "detail": "rerun pytest <now>"},
+        {"repo": "aut0-code/aut0", "ticket_id": "AUT-7", "detail": ""},
+    ]
+    return crowded
+
+
+def _notes(row: str) -> list[str]:
+    return [unescape(note) for note in re.findall(r'<p class="fl-cinote">([^<]*)</p>', row)]
+
+
+def test_a_driver_note_names_how_many_stalled_tickets_it_covers(crowded: dict, noted: dict) -> None:
+    assert floor.stalled(crowded["ci_lane"], {**crowded, "driver_inbox": []}).notes == []
+    row = _block(_work(render_pages(noted)["floor.html"]), CI_ROW)
+    assert _notes(row) == ["The driver's note on 2 of them: rerun pytest <now>"]
+    assert floor.stalled(noted["ci_lane"], noted).notes == [("rerun pytest <now>", 2)]
+
+
+def test_no_stalled_row_without_queued_runs(seeded: dict) -> None:
+    row = _block(_work(render_pages(seeded)["floor.html"]), CI_ROW)
+    assert 'class="fl-stalled"' not in row and 'class="chip warn"' not in row
+    assert floor.stalled(seeded["ci_lane"], seeded) == floor.Stalled([], "", [])
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "noted"])
+def test_the_script_ci_row_is_the_server_ci_row(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    server = _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
+    script = _block(_run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
+    assert _shape(script) == _shape(server)
+    assert _ci_keys(script) == _ci_keys(server)
+    assert re.findall(r'href="([^"]*)"', script) == re.findall(r'href="([^"]*)"', server)
+    assert _text(script.split('class="fl-cibody"', 1)[0]) == _text(server.split('class="fl-cibody"', 1)[0])
+    assert _notes(script) == _notes(server)

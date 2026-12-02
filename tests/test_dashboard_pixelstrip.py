@@ -648,7 +648,7 @@ def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
         relay = [key for key in own if key.startswith("relay-now-")]
         line = [f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")]
         gates = [key for key in own if key.startswith(("legend-", "gate-"))]
-        work = [key for key in own if key.startswith(("meter-", "job-", "slot-"))]
+        work = [key for key in own if key.startswith(("meter-", "job-", "slot-", "ci-"))]
         assert own == {"job.html": board, "activity.html": rows + relay, "floor.html": line + work,
                        "backlog.html": gates}.get(name, []), name
         if name == "floor.html":
