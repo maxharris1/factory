@@ -1,9 +1,7 @@
-"""Pausing intake (#2624): a feeder_pause row in orch.db stops new tickets
-entering the factory while work already in flight finishes."""
-
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import intake_pause
@@ -20,7 +18,7 @@ from tests.test_natural_intake import (
     _rough_github_issue,
 )
 
-SINCE = 1_796_205_600.0  # 2026-12-02 10:00 UTC
+SINCE = datetime(2026, 12, 2, 10, tzinfo=timezone.utc).timestamp()
 
 
 def _pause(queue: SQLiteJobQueue, actor: str = "max", now: float = SINCE) -> intake_pause.Pause:
@@ -41,9 +39,6 @@ def _read(queue: SQLiteJobQueue) -> intake_pause.Pause | None:
 def _jobs(queue: SQLiteJobQueue) -> list[tuple[str, str]]:
     with queue.connect() as connection:
         return [tuple(row) for row in connection.execute("SELECT action, state FROM jobs WHERE recipient != 'grok'")]
-
-
-# --- ac-1: the flag ------------------------------------------------------------
 
 
 def test_a_missing_table_reads_as_not_paused() -> None:
@@ -75,9 +70,6 @@ def test_the_feeder_reads_the_flag_each_pass(tmp_path: Path) -> None:
     _pause(queue)
     assert feeder.feed_once().fed == ()
     assert rows(tmp_path / "orch.db")["2"]["state"] == "waiting-blocked"
-
-
-# --- ac-2: nothing new is fed ----------------------------------------------------
 
 
 def test_a_ready_ticket_with_free_capacity_is_not_fed_while_paused(tmp_path: Path) -> None:
@@ -119,9 +111,6 @@ def test_natural_label_intake_is_skipped_while_paused(tmp_path: Path) -> None:
     assert feeder.feed_once().natural_queued == 1
 
 
-# --- ac-3: a begun feed completes -------------------------------------------------
-
-
 def test_a_feed_that_recorded_its_branch_before_the_pause_completes(tmp_path: Path) -> None:
     feeder, queue, github, _ = make_feeder(tmp_path, box=2)
     github.issues[HOME] = [issue(85)]
@@ -133,9 +122,6 @@ def test_a_feed_that_recorded_its_branch_before_the_pause_completes(tmp_path: Pa
     assert [ref.ticket_id for ref in report.fed] == ["501"]
     assert rows(tmp_path / "orch.db")["85"]["state"] == "fed"
     assert len(github.pulls) == 1
-
-
-# --- ac-4: jobs in flight go on ----------------------------------------------------
 
 
 def test_a_running_job_and_a_queued_fix_round_proceed_while_paused(tmp_path: Path) -> None:
@@ -162,9 +148,6 @@ def test_a_running_job_and_a_queued_fix_round_proceed_while_paused(tmp_path: Pat
     assert queue.finish(waiting.id, owner="claude", handoff_comment_id="c2").state == "done"
 
 
-# --- ac-5: no idle alarm ------------------------------------------------------------
-
-
 def test_the_pause_raises_no_idle_flag_and_no_grok_wake(tmp_path: Path) -> None:
     feeder, queue, _, _ = _coo(tmp_path)
     _pause(queue)
@@ -180,9 +163,6 @@ def test_a_stall_flag_from_before_the_pause_clears(tmp_path: Path) -> None:
     _pause(queue)
     feeder.feed_once()
     assert _attention(tmp_path, IDLE) == {}
-
-
-# --- ac-6: resume and restart -------------------------------------------------------
 
 
 def test_clearing_the_flag_lets_the_next_pass_feed(tmp_path: Path) -> None:

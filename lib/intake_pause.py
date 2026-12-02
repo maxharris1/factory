@@ -1,7 +1,3 @@
-"""The intake pause (#2624): one `feeder_pause` row in orch.db names who
-paused intake and since when. Its presence is the pause; no row, or no table,
-means intake is open. The feeder reads it once per pass."""
-
 from __future__ import annotations
 
 import sqlite3

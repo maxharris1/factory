@@ -120,7 +120,7 @@ its jobs, go on.
 
 Pause intake (#2624, lib/intake_pause.py): while a `feeder_pause` row names
 who paused intake and since when, read once per poll, a ticket whose feed has
-not begun is `waiting-blocked` (`intake is paused by max since ...`) and
+not begun is `waiting-blocked` (`intake is paused by <actor> since <time>`) and
 natural-label intake is skipped. A begun feed, queued and running jobs and fix
 rounds go on. A paused project counts as busy, so it raises no idle-and-blocked
 flag and wakes no Grok bot. Deleting the row resumes intake on the next poll.
