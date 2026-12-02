@@ -450,11 +450,16 @@ SLOTS = r"""
 (() => {
   const shown = n => n.checkVisibility() && n.getBoundingClientRect().right <= innerWidth;
   const row = document.querySelector('#fl-work .fl-dev[data-device="pc"]');
+  const rail = row.querySelector('.fl-rail-sqs');
   return {
     tiles: [...row.querySelectorAll('.fl-tgrid > .tile')].filter(shown).length,
     idle: [...row.querySelectorAll('.fl-tgrid > .tile.empty.free')].filter(shown).length,
-    head: row.querySelector('.fl-dhead').textContent,
+    head: row.querySelector('.fl-dhead').innerText.replace(/\s+/g, ' '),
     columns: new Set([...row.querySelectorAll('.fl-tgrid > .tile')].map(n => n.getBoundingClientRect().left)).size,
+    squares: [...row.querySelectorAll('.fl-rail-sqs i')].filter(shown)
+      .map(n => [n.getBoundingClientRect().width, n.getBoundingClientRect().height]),
+    railInside: rail.checkVisibility() &&
+      rail.getBoundingClientRect().right <= document.getElementById('fl-work').getBoundingClientRect().right,
   };
 })()
 """
@@ -465,9 +470,67 @@ def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
     with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
         _open(chrome, site, "floor.html")
         slots = chrome.run(SLOTS)
-    assert (slots["tiles"], slots["idle"]) == (14, 12), slots
-    assert "2 / 14 slots" in slots["head"], slots
+    assert (slots["tiles"], slots["idle"], slots["squares"]) == (14, 12, []), slots
+    assert "2 / 14 slots" in slots["head"] and "idle" not in slots["head"], slots
     assert slots["columns"] >= 4, slots
+
+
+def test_floor_phone_shows_running_tiles_and_an_idle_rail(tmp_path: Path) -> None:
+    (tmp_path / "fourteen").mkdir()
+    with _chrome(tmp_path, width=390, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
+        _open(chrome, site, "floor.html")
+        slots = chrome.run(SLOTS)
+    assert (slots["tiles"], slots["idle"]) == (2, 0), slots
+    assert slots["squares"] == [[8, 8]] * 12, slots
+    assert "2 / 14 slots · 12 idle" in slots["head"], slots
+    assert slots["railInside"], slots
+
+
+FLOOR_LAYOUT = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+  const one = sel => box(document.querySelector(sel));
+  const left = (cell, sel) => Math.round(cell.querySelector(sel).getBoundingClientRect().left);
+  const cells = [...document.querySelectorAll('#fl-line .fl-cell')];
+  return {
+    cells: cells.map(box), waits: one('#fl-line .mc-waits'),
+    columns: cells.map(cell => [cell.querySelector('b').textContent, left(cell, '.fl-lab') - box(cell)[0],
+                                left(cell, 'b') - box(cell)[0], left(cell, '.fl-strip') - box(cell)[0]]),
+    work: one('#fl-work'), side: one('.fl-side'), headroom: one('#fl-headroom'), tape: one('#fl-tape'),
+    tiles: new Set([...document.querySelectorAll('.fl-dev[data-device="pc"] .fl-tgrid > .tile')]
+      .map(n => n.getBoundingClientRect().left)).size,
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_floor_lays_out_as_the_artboard_at_1440_and_wraps_at_390(tmp_path: Path, width: int) -> None:
+    (tmp_path / "fourteen").mkdir()
+    (tmp_path / "rooms").mkdir()
+    rooms = _rooms(tmp_path / "rooms")
+    overlay = {"usage": rooms["usage"], "handoff_savings": rooms["handoff_savings"]}
+    with _chrome(tmp_path, width=width, snapshot=_fourteen(tmp_path / "fourteen"), overlay=overlay) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "floor.html")
+        found = chrome.run(FLOOR_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    work, side, head, tape = found["work"], found["side"], found["headroom"], found["tape"]
+    assert scroll == {"page": 0, "wider": []}, scroll
+    assert head[3] <= tape[1], found
+    if width == 1440:
+        assert len({cell[1] for cell in found["cells"]} | {found["waits"][1]}) == 1, found
+        assert work[0] == 24 and side[2] == 1416 and side[1] == work[1] and work[2] < side[0], found
+        assert work[2] - work[0] > side[2] - side[0], found
+        assert found["tiles"] >= 4, found
+    else:
+        assert len(found["cells"]) == 8, found
+        assert all(above[3] <= below[1] for above, below in zip(found["cells"], found["cells"][1:])), found
+        assert all(column[1:3] == [0, 84] for column in found["columns"]), found
+        assert all(column[3] == 152 for column in found["columns"] if column[0] != "unknown"), found
+        assert any(column[0] == "unknown" and column[3] > 152 for column in found["columns"]), found
+        assert work[3] <= head[1], found
 
 
 HEADROOM = r"""
