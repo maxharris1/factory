@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
 from lib.dashboard_pages.common import _e, duration
-from lib.dashboard_pages.inbox import inbox_main, waiting_rows
+from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
 from lib.dashboard_pages.story import story_main
 from lib.dashboard_pages.tickets import board
@@ -84,13 +84,6 @@ SCRIPT = (
 )
 
 
-def driver_waiting(snapshot: dict) -> int | None:
-    rows = snapshot.get("driver_inbox")
-    if not isinstance(rows, list):
-        return None
-    return len(rows) + ((snapshot.get("attention") or {}).get("driver") or {}).get("more", 0)
-
-
 def _stage(name: str, ages: list[int | None], runner: bool = False) -> Slowest | None:
     known = sorted(age for age in ages if age is not None)
     return Slowest(name, len(ages), known[(len(known) - 1) // 2], runner) if known else None
@@ -108,8 +101,6 @@ def _slowest(snapshot: dict, columns: list[dict]) -> Slowest | None:
 def pulse_model(snapshot: dict) -> Pulse:
     tickets = board(snapshot)
     columns = [col for col in tickets["columns"] if col["phase"] != "Stop"]
-    health = snapshot.get("health") or {}
-    rows = [row for row in health.get("components") or [] if row.get("configured") is not False]
     return Pulse(
         working=len(snapshot["running"]),
         waiting=sum(card["kind"] not in ("live", "stale") for col in columns for card in col["cards"]),
@@ -118,7 +109,7 @@ def pulse_model(snapshot: dict) -> Pulse:
         slowest=_slowest(snapshot, columns),
         you=len(waiting_rows(snapshot)),
         driver=driver_waiting(snapshot),
-        down=sum(row["state"] == "down" for row in rows) if health.get("known") else None,
+        down=machine_down(snapshot),
     )
 
 
