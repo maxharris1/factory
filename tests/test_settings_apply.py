@@ -1539,6 +1539,64 @@ def test_a_stale_intake_request_is_refused_changed(tmp_path: Path, paused: bool)
     box.unchanged()
 
 
+def _crash_then_replay(box: Box, monkeypatch, between=lambda: None) -> settings_apply.AuditEntry:
+    real_append = settings_apply.append_audit
+
+    def fail_once(path, entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(settings_apply, "append_audit", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        box.run()
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+    monkeypatch.setattr(settings_apply, "append_audit", real_append)
+    between()
+    box.applier = dataclasses.replace(box.applier, clock=lambda: NOW + 60)
+    (entry,) = box.run()
+    return entry
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["pause", "resume"])
+def test_an_intake_replay_after_a_crash_keeps_the_applied_outcome_and_time(
+    tmp_path: Path, monkeypatch, paused: bool
+) -> None:
+    box, db = _intake_box(tmp_path, paused=paused)
+    rid = box.intake(paused, not paused)
+
+    entry = _crash_then_replay(box, monkeypatch)
+
+    assert _pause_rows(db) == ([] if paused else [(1, "maxharris1", NOW)])
+    assert box.audit() == [{
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": "paused",
+        "previous": paused, "new": not paused, "result": "applied", "error": None,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "intake", "account": None,
+    }]
+    assert entry.result == "applied"
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["stale-pause", "stale-resume"])
+def test_an_intake_replay_after_a_crash_keeps_the_changed_refusal(
+    tmp_path: Path, monkeypatch, paused: bool
+) -> None:
+    box, db = _intake_box(tmp_path, paused=paused)
+    rid = box.intake(not paused, paused)
+
+    def flip() -> None:
+        with closing(sqlite3.connect(db, isolation_level=None)) as connection:
+            if paused:
+                intake_pause.resume(connection)
+            else:
+                intake_pause.pause(connection, actor="earlier-actor", now=NOW + 30)
+
+    entry = _crash_then_replay(box, monkeypatch, flip)
+
+    assert (entry.id, entry.result, entry.error, entry.previous, entry.new, entry.applied_at) == (
+        rid, "refused", "changed", paused, paused, heal.stamp(NOW))
+    assert _pause_rows(db) == ([] if paused else [(1, "earlier-actor", NOW + 30)])
+
+
 @pytest.mark.parametrize("actor", ["someone-else", "claude-bot", "maxharris1[bot]"])
 def test_an_intake_request_from_another_login_is_refused(tmp_path: Path, actor: str) -> None:
     box, db = _intake_box(tmp_path)

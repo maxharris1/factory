@@ -53,7 +53,8 @@ not seen:
 * A body with `target: "intake"` pauses or resumes the feeder's intake
   (lib/intake_pause.py): from the approver only, when `expect` still equals
   the `feeder_pause` flag in an existing `orch.db`, checked and written in one
-  BEGIN IMMEDIATE, with the same exemptions as routing.
+  BEGIN IMMEDIATE, with the same exemptions as routing. A replayed request id
+  returns the outcome recorded with it.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -883,10 +884,10 @@ class Applier:
     def _apply_intake(self, request: IntakeRequest) -> AuditEntry:
         now = self.clock()
 
-        def entry(result: str, previous: bool | None, error: str | None = None) -> AuditEntry:
+        def entry(result: str, previous: bool | None, error: str | None = None, at: float = now) -> AuditEntry:
             return AuditEntry(
                 id=request.id, actor=_clip(request.actor), requested_at=request.requested_at,
-                applied_at=heal.stamp(now), device=None, field="paused", previous=previous,
+                applied_at=heal.stamp(at), device=None, field="paused", previous=previous,
                 new=request.value, result=result, error=error, target="intake",
             )
 
@@ -894,22 +895,14 @@ class Applier:
             return entry(REFUSED, None, "not-approver")
         if self.db is None or not _has_file(self.db):
             return entry(REFUSED, None, "no-orch-db")
-        paused = None
         try:
-            with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                paused = intake_pause.read(connection) is not None
-                if paused != request.expect:
-                    connection.execute("ROLLBACK")
-                    return entry(REFUSED, paused, "changed")
-                if request.value:
-                    intake_pause.pause(connection, actor=request.actor, now=now)
-                else:
-                    intake_pause.resume(connection)
-                connection.execute("COMMIT")
+            outcome = intake_pause.change(
+                self.db, request_id=request.id, actor=request.actor,
+                expect=request.expect, value=request.value, now=now,
+            )
         except sqlite3.Error:
-            return entry(FAILED, paused, "intake-db")
-        return entry(APPLIED, paused)
+            return entry(FAILED, None, "intake-db")
+        return entry(APPLIED if outcome.error is None else REFUSED, outcome.previous, outcome.error, outcome.at)
 
     def _routing_entry(
         self,
