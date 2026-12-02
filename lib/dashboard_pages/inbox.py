@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_static import read_asset
-from lib.max_actions import ActionName, Why
+from lib.max_actions import ACTIONS, ActionName, Why
 
 
 class Kind(NamedTuple):
@@ -70,7 +70,7 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
 )).replace("__INBOX_OPTIONS__", _script_json(
     {name: option._asdict() for name, option in OPTIONS.items()}
     | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
-))
+)).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound]))
 
 
 def row_key(row: dict) -> str:
