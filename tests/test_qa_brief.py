@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import subprocess
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from lib.brief import BriefError, render_qa_brief
-from lib.brief.qa import LaneFacts, Scenario, pack_ids
+from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane
 from lib.qa_storage import DownloadLink
 from tests.regenerate_brief_snapshots import (
@@ -107,6 +110,81 @@ def test_control_ui_browser_install_follows_the_cache_rules() -> None:
 def test_result_file_says_blocked_when_boot_or_health_check_failed() -> None:
     result = sections(render_qa_brief(QA_FACTS, "claude-cloud"))["Result file"]
     assert "`BLOCKED` when the boot or the health check failed after its one recovery" in result
+    assert "the commit could not be checked out" in result
+
+
+GIT_ENV = {
+    **os.environ,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_AUTHOR_NAME": "QA",
+    "GIT_AUTHOR_EMAIL": "qa@example.invalid",
+    "GIT_COMMITTER_NAME": "QA",
+    "GIT_COMMITTER_EMAIL": "qa@example.invalid",
+}
+
+
+def _git(*args: object, cwd: Path) -> str:
+    proc = subprocess.run(["git", *map(str, args)], cwd=cwd, env=GIT_ENV, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def run_exact_commit(clone: Path, sha: str, worktree: Path, *, timeout: float = 20) -> subprocess.CompletedProcess[str]:
+    block = re.search(
+        r"\n(`{4,})\n(.*?)\n\1", sections(render_qa_brief(replace(QA_FACTS, commit=sha), "claude-cloud"))["Exact commit"], re.S
+    ).group(2)
+    return subprocess.run(
+        ["bash", "-e", "-c", block.replace(WORKTREE, str(worktree))],
+        cwd=clone, env=GIT_ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _clone_without_remotes(tmp_path: Path, *, tag_pr: bool) -> tuple[Path, str]:
+    clone = tmp_path / "clone"
+    _git("init", "-b", "main", clone, cwd=tmp_path)
+    (clone / "README.md").write_text("base\n", encoding="utf-8")
+    _git("add", ".", cwd=clone)
+    _git("commit", "-m", "base", cwd=clone)
+    _git("checkout", "-b", "pr", cwd=clone)
+    (clone / "README.md").write_text("pr\n", encoding="utf-8")
+    _git("commit", "-am", "pr", cwd=clone)
+    sha = _git("rev-parse", "HEAD", cwd=clone)
+    _git("checkout", "main", cwd=clone)
+    if tag_pr:
+        _git("tag", f"factory-qa/{sha}", sha, cwd=clone)
+    _git("branch", "-D", "pr", cwd=clone)
+    if not tag_pr:
+        _git("reflog", "expire", "--expire=now", "--all", cwd=clone)
+        _git("gc", "--prune=now", "--quiet", cwd=clone)
+    assert _git("remote", cwd=clone) == ""
+    return clone, sha
+
+
+def test_exact_commit_checks_out_a_commit_the_clone_already_holds_without_origin(tmp_path: Path) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    worktree = tmp_path / "lane-worktree"
+    proc = run_exact_commit(clone, sha, worktree)
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=worktree) == sha
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=clone) == "main"
+
+
+def test_exact_commit_fails_promptly_when_the_commit_is_missing_and_there_is_no_origin(tmp_path: Path) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=False)
+    worktree = tmp_path / "lane-worktree"
+    proc = run_exact_commit(clone, sha, worktree, timeout=10)
+    assert proc.returncode != 0
+    assert not worktree.exists()
+
+
+def test_exact_commit_never_waits_on_a_human_and_blocks_on_a_failed_checkout() -> None:
+    commit = sections(render_qa_brief(QA_FACTS, "claude-cloud"))["Exact commit"]
+    assert all(phrase in commit for phrase in (
+        "never adds a remote", "never asks to attach a repository", "never waits for a reply",
+        "status `BLOCKED`", "the git output", "Hand-over",
+    ))
 
 
 def test_brief_carries_every_point() -> None:
@@ -118,7 +196,7 @@ def test_brief_carries_every_point() -> None:
         "head commit", "s-1, for ac-1", "s-2, for ac-2", "owns no other scenario",
     ))
     assert all(phrase in brief["Exact commit"] for phrase in (
-        f"Test commit `{HEAD}`", "your clone's `origin`", f"git fetch origin {HEAD}",
+        f"Test commit `{HEAD}`", "already be in your clone", f"git fetch origin {HEAD}",
         f"git worktree add --detach /tmp/lane-worktree {HEAD}", "second worktree", "stays on the base branch",
     ))
     assert all(phrase in brief["Boot"] for phrase in (

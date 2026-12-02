@@ -1040,7 +1040,9 @@ class ClaudeCloudRunner:
         repo_cache = _assert_safe_host_path(cache_root / f"{owner}__{name}.git", home=self._home)
         cache_lock = cache_root / f"{owner}__{name}.lock"
         checkout = self.checkout_path_for(lane.repo, lane.base_ref)
-        temp_ref = f"refs/factory-qa/{_lane_marker_stem(lane.lane_id)}/base"
+        lane_refs = f"refs/factory-qa/{_lane_marker_stem(lane.lane_id)}"
+        temp_ref = f"{lane_refs}/base"
+        commit_refs = [f"{lane_refs}/c{index}" for index in range(len(lane.commits))]
 
         with self._lock(cache_lock):
             if not repo_cache.exists():
@@ -1068,6 +1070,8 @@ class ClaudeCloudRunner:
                 )
                 is_branch = True
             try:
+                for ref, sha in zip(commit_refs, lane.commits):
+                    self._git_ok("fetch", "origin", f"+{sha}:{ref}", cwd=repo_cache)
                 base_sha = self._git_ok("rev-parse", "--verify", f"{temp_ref}^{{commit}}", cwd=repo_cache)
                 if not (checkout / ".git").exists():
                     if checkout.exists() or checkout.is_symlink():
@@ -1090,8 +1094,15 @@ class ClaudeCloudRunner:
                     "fetch", "--force", str(repo_cache), f"+{temp_ref}:refs/remotes/origin/{lane.base_ref}",
                     cwd=checkout,
                 )
+                for tag in self._git_ok(
+                    "for-each-ref", "--format=%(refname)", "refs/tags/factory-qa/", cwd=checkout
+                ).split():
+                    self._git_ok("update-ref", "-d", tag, cwd=checkout)
+                for ref, sha in zip(commit_refs, lane.commits):
+                    self._git_ok("fetch", str(repo_cache), f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout)
             finally:
-                self._git("update-ref", "-d", temp_ref, cwd=repo_cache)
+                for ref in (temp_ref, *commit_refs):
+                    self._git("update-ref", "-d", ref, cwd=repo_cache)
 
         # Clean any local drift (including nested git repos) before checkout so advancing base_ref stays clean.
         if self._git("rev-parse", "--verify", "HEAD", cwd=checkout).returncode == 0:
@@ -1272,6 +1283,7 @@ class ClaudeCloudRunner:
                     work_root=helper.target.work_root,
                     repo_cache=helper.target.repo_cache,
                     lane_id=lane.lane_id,
+                    commits=lane.commits,
                     accounts=tuple(
                         LaunchAccount(target.target.config_dir, target.target.cli_environment) for target in plan.order
                     ),
@@ -1282,7 +1294,7 @@ class ClaudeCloudRunner:
                     git_timeout=float(DEFAULT_GIT_TIMEOUT_SECONDS),
                 ),
                 timeout=max(len(plan.order), 1) * launch_timeout
-                + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS
+                + (_LAUNCH_GIT_STEPS + 2 * len(lane.commits)) * DEFAULT_GIT_TIMEOUT_SECONDS
                 + _SSH_SLACK_SECONDS,
             )
         except _NoEligibleAccount:

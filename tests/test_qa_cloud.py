@@ -246,7 +246,7 @@ class ClaudeCloudCliAdapter:
                 )
             else:
                 raise err
-        launched = self._runner.launch(lane)
+        launched = self._runner.launch(replace(lane, commits=()))
         if not already_launched:
             self.launched.append(lane)
         return launched

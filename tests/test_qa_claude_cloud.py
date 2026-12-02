@@ -70,6 +70,7 @@ from lib.qa_runners.claude_cloud import (
 from lib.remote import ByteTransport, Exchanged, RemoteTarget, ssh_argv
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.qa_support import REPO
+from tests.test_qa_brief import run_exact_commit
 from tests.spec_docs import spec_text
 from tests.test_qa_cloud import SHARED, Lab
 
@@ -327,6 +328,12 @@ def _lane(
     )
 
 
+def _runner_ignoring_synthetic_commits(runner: ClaudeCloudRunner) -> ClaudeCloudRunner:
+    launch = runner.launch
+    runner.launch = lambda lane: launch(replace(lane, commits=()))  # type: ignore[method-assign]
+    return runner
+
+
 def _calls(state_dir: Path) -> list[dict]:
     calls_file = state_dir / "calls.jsonl"
     if not calls_file.exists():
@@ -550,7 +557,7 @@ def test_silent_remote_exit_reclaims_lane_at_timeout_when_stop_sees_already_ende
         environments={"full-stack": "ccpool_full_stack"},
     )
     lab = Lab(tmp_path / "lab", lanes=1, runners=("claude-cloud",))
-    lab.fakes["claude-cloud"] = runner
+    lab.fakes["claude-cloud"] = _runner_ignoring_synthetic_commits(runner)
     lab.worker = lab.new_worker()
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
@@ -2729,7 +2736,7 @@ def test_worker_restarted_into_ssh_mode_times_out_a_locally_launched_lane(
     transport = _CannedOpTransport(SESSION_NOT_FOUND_ON_BOT)
     monkeypatch.setattr(claude_cloud, "SshTransport", lambda: transport)
     lab = Lab(tmp_path / "lab", lanes=1)
-    lab.fakes[RUNNER_NAME] = qa_runners.create(RUNNER_NAME)
+    lab.fakes[RUNNER_NAME] = _runner_ignoring_synthetic_commits(qa_runners.create(RUNNER_NAME))
     lab.worker = lab.new_worker()
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
@@ -3328,7 +3335,7 @@ def _pooled_lab(
     runner, state_dir = _runner(
         tmp_path, environments=environments, account_states=db_account_reader(lab.run.queue, lambda: machines)
     )
-    lab.fakes[RUNNER_NAME] = runner
+    lab.fakes[RUNNER_NAME] = _runner_ignoring_synthetic_commits(runner)
     lab.worker = lab.new_worker()
     lab.worker.serving = serving_accounts_for({RUNNER_NAME: runner})
     base = lab.run.thread.base.factory
@@ -3591,3 +3598,69 @@ def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Pa
 )
 def test_error_text_redacts_supported_repository_urls_and_api_keys(text: str, leak: str) -> None:
     assert leak not in _claude_cloud_exec._sanitize_error_text(text)
+
+
+def _pr_commit(source: Path, branch: str) -> str:
+    _git("checkout", "-q", "-b", branch, "main", cwd=source)
+    (source / f"{branch}.txt").write_text(f"{branch}\n", encoding="utf-8")
+    _git("add", ".", cwd=source)
+    _git("commit", "-q", "-m", branch, cwd=source)
+    sha = _git("rev-parse", "HEAD", cwd=source)
+    _git("checkout", "-q", "main", cwd=source)
+    return sha
+
+
+def _cloud_workspace(checkout: Path, dest: Path) -> Path:
+    bundle = dest.with_suffix(".bundle")
+    _git("bundle", "create", bundle, "--glob=refs/heads/*", "--glob=refs/tags/*", "HEAD", cwd=checkout)
+    _git("clone", "-q", bundle, dest)
+    _git("remote", "remove", "origin", cwd=dest)
+    return dest
+
+
+@pytest.mark.parametrize("mode", ["local", "ssh"])
+def test_cloud_workspace_without_origin_checks_out_the_lane_commit_from_the_brief(tmp_path: Path, mode: str) -> None:
+    source, _ = _source_repo(tmp_path)
+    first, second = _pr_commit(source, "pr-1"), _pr_commit(source, "pr-2")
+    if mode == "local":
+        runner, _ = _runner(tmp_path, source=source)
+        checkout = runner.checkout_path_for("acme/widgets", "main")
+    else:
+        transport, _ = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+        checkout = tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main"
+
+    runner.launch(replace(_lane("lane-1"), commits=(first,)))
+    workspace = _cloud_workspace(checkout, tmp_path / "workspace-1")
+    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree-1")
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-1") == first
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "main"
+
+    runner.launch(replace(_lane("lane-2"), commits=(second,)))
+    assert _git("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa/", cwd=checkout) == (
+        f"refs/tags/factory-qa/{second}"
+    )
+    assert run_exact_commit(_cloud_workspace(checkout, tmp_path / "workspace-2"), first, tmp_path / "wt").returncode
+    proc = run_exact_commit(tmp_path / "workspace-2", second, tmp_path / "lane-worktree-2")
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-2") == second
+
+
+def test_helper_refuses_a_launch_commit_that_is_not_a_full_sha_before_any_git_call(tmp_path: Path) -> None:
+    transport, state = _bot_transport(tmp_path)
+    request = {
+        "op": "launch",
+        "repo": "acme/widgets",
+        "base_ref": "main",
+        "remote_url": str(_source_repo(tmp_path)[0]),
+        "brief": "brief",
+        "work_root": str(tmp_path / "bot-work" / "qa-claude"),
+        "repo_cache": str(tmp_path / "bot-work" / "qa-claude" / "repos"),
+        "lane_id": "lane-1",
+        "commits": ["--upload-pack=touch /tmp/pwned"],
+    }
+    reply = _claude_cloud_exec.dispatch(request, environ=transport.environ, home=transport.home)
+    assert (reply["ok"], reply["kind"]) == (False, "invalid_request")
+    assert not (tmp_path / "bot-work").exists()
+    assert _calls(state) == []
