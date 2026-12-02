@@ -85,8 +85,8 @@ time.sleep(120)
         ["sh", "-c", launch], stdin=subprocess.DEVNULL, capture_output=True, timeout=30
     )
     assert result.returncode == 0, result.stderr
-    wait_until(lambda: marker.exists() and tick.exists(), "the worker and its descendant started")
-    return int(marker.read_text()), int(leaf_pid.read_text())
+    wait_until(tick.exists, "the descendant started")
+    return int(wait_file(marker, seconds=10.0)), int(wait_file(leaf_pid, seconds=10.0))
 
 
 def kill_wrapper(target: remote.RemoteTarget) -> int:
@@ -103,7 +103,7 @@ def kill_leftover(tmp_path: Path) -> None:
     if leaf_pid.exists():
         try:
             os.kill(int(leaf_pid.read_text()), signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, ValueError):
             pass
 
 
@@ -283,7 +283,7 @@ while True:
             lambda: not pid_alive(started, None) or zombie(started), "the worker ended", 10.0
         )
         wait_until(tick.exists, "the orphan started")
-        orphan = int(leaf_pid.read_text())
+        orphan = int(wait_file(leaf_pid, seconds=10.0))
         assert pid_alive(orphan, None)
         assert remote.check_worker(monitor.transport, target) == remote.RUNNING, (
             "an orphan in the start's session keeps the run alive"
@@ -374,8 +374,7 @@ while True:
         wrapper = int(Path(remote.run_file(target, "pid")).read_text().split()[0])
         started = kill_wrapper(target)
         go.touch()
-        wait_until(child_pid.exists, "the worker started its untagged child")
-        orphan = int(child_pid.read_text())
+        orphan = int(wait_file(child_pid, seconds=10.0))
         wait_until(
             lambda: not pid_alive(started, None) or zombie(started), "the start ended", 10.0
         )
@@ -400,7 +399,7 @@ while True:
         if child_pid.exists():
             try:
                 os.kill(int(child_pid.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, ValueError):
                 pass
 
 
@@ -533,8 +532,7 @@ def test_a_concurrent_check_never_erases_a_newer_tree_record(tmp_path: Path) -> 
         )
         wait_until(paused.exists, "the first check scanned and reached its rename")
         go.touch()
-        wait_until(child_pid.exists, "the member started its child after that scan")
-        child = int(child_pid.read_text())
+        child = int(wait_file(child_pid, seconds=10.0))
         second = subprocess.Popen(check)
         try:
             second.wait(timeout=UNLOCKED_WRITE_SECONDS)
@@ -558,7 +556,7 @@ def test_a_concurrent_check_never_erases_a_newer_tree_record(tmp_path: Path) -> 
         if child_pid.exists():
             try:
                 os.kill(int(child_pid.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, ValueError):
                 pass
         member.kill()
         member.wait()
@@ -768,7 +766,7 @@ time.sleep(120)
 subprocess.Popen([sys.executable, '-c', vite % sys.argv[1]], start_new_session=True)
 watchdog = subprocess.Popen(['sh', '-c', 'trap "" TERM; while :; do sleep 1; done'])
 Path(sys.argv[2]).write_text(str(watchdog.pid))
-while not Path(sys.argv[1]).exists() or not Path(sys.argv[4]).exists():
+while not Path(sys.argv[1]).exists() or not Path(sys.argv[1]).read_text().strip() or not Path(sys.argv[4]).exists():
     time.sleep(.02)
 Path(sys.argv[3]).write_text(str(os.getpid()))
 os.kill(os.getpid(), signal.SIGKILL)
@@ -816,7 +814,10 @@ def test_a_harness_killed_by_sigkill_leaves_no_process_once_exit_appears(
         remote.stop_worker(LocalShell(), target, kill=True)
         for path in (vite, watchdog):
             if path.exists():
-                kill_quietly(int(path.read_text()))
+                try:
+                    kill_quietly(int(path.read_text()))
+                except ValueError:
+                    pass
 
 
 @contained_path
@@ -858,7 +859,10 @@ def test_a_contained_harness_killed_by_sigkill_has_its_scopes_cgroup_killed_befo
         box.cleanup()
         for path in (vite, watchdog):
             if path.exists():
-                kill_quietly(int(path.read_text()))
+                try:
+                    kill_quietly(int(path.read_text()))
+                except ValueError:
+                    pass
 
 
 @linux_path
