@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +22,18 @@ TICKETS = (
     ("4", "fixing", 1, None, ("intake", "questions", "building", "review", "fixing")),
     ("5", "merged", 1, None, ("intake", "questions", "building", "review", "ship", "merged")),
     ("6", "stuck", 0, "the build never went green", ("intake", "questions", "building", "stuck")),
+)
+WEEKS = (
+    {"max-interventions": 14, "first-pass-approve-rate": 0.62, "cycle-time-p50-hours": 1.4,
+     "cycle-time-p90-hours": 5.25, "productive-cost-usd": 412.37, "wasted-cost-usd": 38.915},
+    {"max-interventions": 21, "first-pass-approve-rate": 0.6, "cycle-time-p50-hours": 1.9,
+     "cycle-time-p90-hours": 7.1, "productive-cost-usd": 388.004, "wasted-cost-usd": 51.2},
+    {"max-interventions": 9, "first-pass-approve-rate": 0.58, "cycle-time-p50-hours": 2.3,
+     "cycle-time-p90-hours": 9.8, "productive-cost-usd": 290.5, "wasted-cost-usd": 12.125},
+    {"max-interventions": 30, "first-pass-approve-rate": 0.55, "cycle-time-p50-hours": 3.1,
+     "cycle-time-p90-hours": 11.4, "productive-cost-usd": 175.06, "wasted-cost-usd": 64.47},
+    {"max-interventions": 17, "first-pass-approve-rate": 0.51, "cycle-time-p50-hours": 2.6,
+     "cycle-time-p90-hours": 8.2, "productive-cost-usd": 120.0, "wasted-cost-usd": 22.335},
 )
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
@@ -64,12 +77,20 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float) -> None:
     clock[0] = now
 
 
+def write_weeks(evals: Path, today: date) -> None:
+    monday = today - timedelta(days=today.weekday())
+    for i, metrics in enumerate(WEEKS):
+        week = (monday - timedelta(days=7 * i)).isoformat()
+        (evals / f"weekly-{week}.json").write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+
+
 def main() -> int:
     run = Path(os.environ.get("QA_LANE_DIR", "/tmp/factory-qa-lane")) / "run"
     port = int(os.environ.get("QA_LANE_PORT", "8787"))
     shutil.rmtree(run, ignore_errors=True)
     db, site, evals = run / "orch.db", run / "site", run / "evals"
     evals.mkdir(parents=True)
+    write_weeks(evals, date.today())
     now = time.time()
     clock = [now]
     queue = SQLiteJobQueue(db, clock=lambda: clock[0])
