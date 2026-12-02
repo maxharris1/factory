@@ -4,8 +4,10 @@ import hashlib
 import json
 import random
 import re
+import sqlite3
 import threading
 import time
+from contextlib import suppress
 from dataclasses import replace
 
 import pytest
@@ -36,18 +38,20 @@ def project_gh(repo: str) -> FakeGh:
 
 
 class Server:
-    def __init__(self, seed: int | None) -> None:
+    def __init__(self, seed: int | None, slow: str | None = None) -> None:
         self.projects = {repo: project_gh(repo) for repo in REPOS}
         self.rng = random.Random(seed)
+        self.slow = slow
         self.lock = threading.Lock()
         self.live = 0
         self.peak = 0
+        self.remaining = 5000
 
     def __call__(self, argv: list[str], timeout: float) -> GhResult:
         endpoint = next(part for part in argv if part.startswith("repos/"))
         repo = "/".join(endpoint.split("/")[1:3])
         with self.lock:
-            delay = 0.0 if self.rng is None else self.rng.uniform(0, 0.01)
+            delay = 0.05 if repo == self.slow else self.rng.uniform(0, 0.01)
             self.live += 1
             self.peak = max(self.peak, self.live)
         time.sleep(delay)
@@ -58,35 +62,55 @@ class Server:
         result = self.projects[repo](argv, timeout)
         if "--include" not in argv or result.returncode:
             return result
+        with self.lock:
+            self.remaining -= 1
+            quota = (
+                f"X-RateLimit-Limit: 5000\nX-RateLimit-Remaining: {self.remaining}\n"
+                f"X-RateLimit-Reset: {int(WALL) + 600}\n"
+            )
         etag = hashlib.sha1(result.stdout.encode()).hexdigest()
         if f'If-None-Match: "{etag}"' in argv:
-            return GhResult(1, "HTTP/2.0 304 Not Modified\r\n\r\n", "gh: HTTP 304\n")
-        return GhResult(0, f'HTTP/2.0 200 OK\nETag: "{etag}"\n\n{result.stdout}', "")
+            return GhResult(1, f"HTTP/2.0 304 Not Modified\n{quota}\n", "gh: HTTP 304\n")
+        return GhResult(0, f'HTTP/2.0 200 OK\nETag: "{etag}"\n{quota}\n{result.stdout}', "")
 
 
-def multi_project_config():
+def multi_project_config(repos: tuple[str, ...]):
     base = config()
     (project,) = base.projects
     return replace(
         base,
         projects=tuple(
             replace(project, repo=repo, ready_starts_review=n % 2 == 1)
-            for n, repo in enumerate(REPOS)
+            for n, repo in enumerate(repos)
         ),
     )
 
 
-def candidate_cycles(workers: int, seed: int | None, server: Server | None = None) -> tuple[object, ...]:
+def locked_terminal(*_: object) -> None:
+    raise sqlite3.OperationalError("database is locked")
+
+
+def candidate_cycles(
+    workers: int,
+    seed: int | None,
+    server: Server | None = None,
+    terminal_sink=None,
+    repos: tuple[str, ...] = REPOS,
+) -> tuple[object, ...]:
     errors: list[tuple[str, str, str]] = []
     deferrals: list[str] = []
+    server = Server(seed) if server is None else server
+    if terminal_sink is not None:
+        server.projects["acme/repo0"].pull = {"merged": True}
     poller = LivePollSource(
-        multi_project_config(),
-        gh_runner=Server(seed) if server is None else server,
+        multi_project_config(repos),
+        gh_runner=server,
         read_workers=workers,
         wall=lambda: WALL,
         sleep=lambda _: None,
         error_sink=lambda *call: errors.append(call),
         deferral_sink=deferrals.append,
+        terminal_sink=terminal_sink,
     )
     poller._candidate_comments[("acme/repo1", "99")] = ("2026-01-01T00:00:00Z", 1, ())
     cycles = []
@@ -98,13 +122,13 @@ def candidate_cycles(workers: int, seed: int | None, server: Server | None = Non
         with clock.phase("github-candidates"):
             tickets = poller.github_candidates("orch:state/")
         cycle_errors = list(poller._cycle_errors)
-        with pytest.raises(PollCycleError):
+        with suppress(PollCycleError):
             poller.end_cycle()
         cycles.append(
             (
                 [(t.repo, t.ticket_id, t.admitted_by_ready, t.current_head) for t in tickets],
                 cycle_errors,
-                re.sub(r"; core [^;]*", "", clock.end()),
+                clock.end(),
             )
         )
     return (
@@ -123,8 +147,13 @@ def test_projects_are_read_on_read_workers_threads(workers: int) -> None:
     assert (server.peak > 1) == (workers > 1)
 
 
+def without_estimated_core(run: tuple[object, ...]) -> tuple[object, ...]:
+    cycles, *rest = run
+    return ([(tickets, errors, re.sub(r"; core [^;]*", "", line)) for tickets, errors, line in cycles], *rest)
+
+
 def test_candidates_match_one_worker_under_random_latency() -> None:
-    sequential = candidate_cycles(1, None)
+    sequential = without_estimated_core(candidate_cycles(1, None))
     (first, _), *_ = sequential
     assert [repo for repo, *_ in first[0]] == [
         "acme/repo0", "acme/repo1", "acme/repo1", "acme/repo3", "acme/repo3", "acme/repo5", "acme/repo5"
@@ -134,7 +163,31 @@ def test_candidates_match_one_worker_under_random_latency() -> None:
     ]
     assert sequential[4]
     for seed in range(5):
-        assert candidate_cycles(6, seed) == sequential, seed
+        assert without_estimated_core(candidate_cycles(6, seed)) == sequential, seed
+
+
+@pytest.mark.parametrize("workers", [1, 6])
+def test_the_cycle_line_keeps_the_last_quota_github_reported(workers: int) -> None:
+    server = Server(0, slow="acme/repo0")
+    for gh in server.projects.values():
+        gh.issues = []
+    repos = ("acme/repo0", "acme/repo1")
+
+    (first, _), *_ = candidate_cycles(workers, None, server, repos=repos)
+
+    assert first[2].endswith("; core 4996/5000 resets 10m")
+
+
+def test_a_failed_terminal_record_stays_with_its_ticket() -> None:
+    sequential = without_estimated_core(candidate_cycles(1, None, terminal_sink=locked_terminal))
+    (first, _), errors, *_ = sequential
+    tickets, cycle_errors, _ = first
+
+    assert {repo for repo, *_ in tickets} == {"acme/repo1", "acme/repo3", "acme/repo5"}
+    assert ("acme/repo0", "10", "OperationalError: database is locked") in cycle_errors
+    assert errors[: len(cycle_errors)] == cycle_errors
+    for seed in range(3):
+        assert without_estimated_core(candidate_cycles(6, seed, terminal_sink=locked_terminal)) == sequential, seed
 
 
 def test_a_failing_project_is_recorded_and_the_others_still_return() -> None:

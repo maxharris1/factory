@@ -805,6 +805,9 @@ def poller_http(config: OrchConfig, environ: Mapping[str, str]) -> GitHubHttp:
 
 
 class _ReplayedSink:
+    def __init__(self, records_failure: bool = False) -> None:
+        self._records_failure = records_failure
+
     def __set_name__(self, owner: type, name: str) -> None:
         self._name = f"_{name}"
 
@@ -815,7 +818,16 @@ class _ReplayedSink:
         effects = source._effects()
         if sink is None or effects is None:
             return sink
-        return lambda *args: effects.append(lambda: sink(*args))
+        if not self._records_failure:
+            return lambda *args: effects.append(lambda: sink(*args))
+
+        def record(repo: str, ticket_id: str, *rest: Any) -> None:
+            try:
+                sink(repo, ticket_id, *rest)
+            except Exception as exc:
+                source._record(repo, ticket_id, exc)
+
+        return lambda *args: effects.append(lambda: record(*args))
 
     def __set__(self, source: LivePollSource, sink: Any) -> None:
         setattr(source, self._name, sink)
@@ -840,7 +852,7 @@ class _ReplayedClock:
         self._effects.append(lambda: self._clock.add_deferral(reason))
 
     def note_core(self, remaining: int, limit: int, reset_epoch: float) -> None:
-        self._effects.append(lambda: self._clock.note_core(remaining, limit, reset_epoch))
+        self._clock.note_core(remaining, limit, reset_epoch)
 
     @contextmanager
     def source(self, name: str) -> Iterator[None]:
@@ -854,7 +866,7 @@ class _ReplayedClock:
 class LivePollSource:
     error_sink = _ReplayedSink()
     warning_sink = _ReplayedSink()
-    terminal_sink = _ReplayedSink()
+    terminal_sink = _ReplayedSink(records_failure=True)
 
     def __init__(
         self,
