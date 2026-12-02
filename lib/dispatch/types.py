@@ -870,3 +870,47 @@ class RetargetDeltaProbe(Protocol):
 
 class QaDiff(Protocol):
     def __call__(self, repo: str, base: str, since: str | None, head: str) -> HeadDiff: ...
+
+
+class PolledTickets(dict):
+    """The tickets a poll read, keyed by (repo.lower(), ticket id).
+
+    A fix draw (#2605) moves a ticket's route: the drawn builder, the reviewer and
+    planner picked again for it, and sample.fix. Many callers store the ticket they
+    held before the draw back here after enqueueing, so a later comment in the same
+    pass would restore the old route and draw again. The route a fix draw made is
+    remembered, and it is carried into any routed ticket stored here without
+    sample.fix. An unrouted ticket restores its route from the queue, where the fix
+    job already holds it.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self._fix_routes: dict[tuple[str, str], TrackedTicket] = {}
+
+    def remember_fix_route(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        self._fix_routes[key] = ticket
+        if key in self:
+            self[key] = self[key]
+
+    def __setitem__(self, key: tuple[str, str], ticket: TrackedTicket) -> None:
+        routed = self._fix_routes.get(key)
+        if routed is not None and ticket.factory_md is not None and not _has_fix_sample(ticket):
+            ticket = replace(
+                ticket,
+                factory=replace(
+                    ticket.factory,
+                    builder_harness=routed.factory.builder_harness,
+                    builder_model=routed.factory.builder_model,
+                    reviewer_harness=routed.factory.reviewer_harness,
+                    reviewer_model=routed.factory.reviewer_model,
+                ),
+                router_picks=routed.router_picks,
+            )
+        super().__setitem__(key, ticket)
+
+
+def _has_fix_sample(ticket: TrackedTicket) -> bool:
+    picks = ticket.router_picks
+    return picks is not None and picks.sample is not None and picks.sample.fix is not None

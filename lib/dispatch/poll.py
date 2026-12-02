@@ -37,6 +37,7 @@ from lib.dispatch.helpers import _matching_head, own_close_at_head, own_close_ho
 from lib.dispatch.types import (
     AlreadyDeferred,
     PollCycleFailed,
+    PolledTickets,
     PollSource,
     TicketRef,
     TrackedTicket,
@@ -73,7 +74,7 @@ class PollMixin:
             source.cycle_clock = self.cycle_clock
         if begin is not None:
             begin()
-        self._polled = {}
+        self._polled = PolledTickets()
         self._fresh_reads = {}
         self._ci_log_failures = set()
         self._ci_step_failures = set()

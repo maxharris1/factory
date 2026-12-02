@@ -504,26 +504,14 @@ class DetailMixin:
             }
             detail["routing"] = payload
             ticket = replace(ticket, router_picks=picks)
-        self._remember_fix_route(ticket)
+        # Every later store of this ticket in the poll keeps the route the draw made.
+        self._polled.remember_fix_route(ticket)
         request = replace(
             request,
             recipient=picks.builder.harness if merged.fix is not None and merged.fix.picked else request.recipient,
             detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
         )
         return ticket, request
-
-    def _remember_fix_route(self, ticket: TrackedTicket) -> None:
-        """Carry the routed ticket's route into the polled copy, so a later comment
-        in the same pass restores sample.fix and the fix-selected builder."""
-        key = (ticket.repo.lower(), ticket.ticket_id)
-        polled = self._polled.get(key)
-        if polled is not None:
-            self._polled[key] = replace(
-                polled,
-                factory=ticket.factory,
-                factory_md=ticket.factory_md,
-                router_picks=ticket.router_picks,
-            )
 
     def _enqueue_or_flag(
         self,

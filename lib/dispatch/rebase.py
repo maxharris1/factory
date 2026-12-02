@@ -164,7 +164,10 @@ class RebaseMixin:
             if self._stack_parent_closed(ticket.repo, ticket.ticket_id):
                 self.clear_attention(ticket.repo, ticket.ticket_id, STACK_PARENT_CLOSED)
             ticket, queued = self._land_stack_parent(ticket, facts)
-            queued = queued or self._queue_pending_stack_rebase(ticket)
+            if not queued:
+                pending = self._queue_pending_stack_rebase(ticket)
+                if pending is not None:
+                    ticket, queued = pending, True
         except StackUnbounded as exc:
             with self._connect() as connection:
                 self._flag_attention_once(
@@ -225,13 +228,16 @@ class RebaseMixin:
         moved = _on_base(replace(ticket, pr_base=facts.into), facts.into)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            queued = self.feeder.move_stack_base(
-                connection, ticket, facts.into, proof
-            ) and self._stack_rebase_in_transaction(connection, moved, proof)
+            queued = (
+                self._stack_rebase_in_transaction(connection, moved, proof)
+                if self.feeder.move_stack_base(connection, ticket, facts.into, proof)
+                else None
+            )
             connection.commit()
-        return moved, queued
+        return (moved, False) if queued is None else (queued, True)
 
-    def _queue_pending_stack_rebase(self, ticket: TrackedTicket) -> bool:
+    def _queue_pending_stack_rebase(self, ticket: TrackedTicket) -> TrackedTicket | None:
+        """The ticket as its retarget rebase fix was queued, or None when none was."""
         head = ticket.current_head
         with self._connect() as connection:
             proof = self.feeder.pending_retarget(connection, ticket)
@@ -241,7 +247,7 @@ class RebaseMixin:
                 or _base_mismatch(ticket) is not None
                 or self._stack_rebase_row(connection, ticket) is None
             ):
-                return False
+                return None
         if proof.head != head:
             proof = replace(
                 proof, onto_from=self.stack_bounds(ticket.repo, head, proof.parent_heads), head=head
@@ -276,31 +282,40 @@ class RebaseMixin:
 
     def _stack_rebase_in_transaction(
         self, connection: sqlite3.Connection, ticket: TrackedTicket, proof: RetargetProof
-    ) -> bool:
+    ) -> TrackedTicket | None:
+        """Queue the retarget rebase fix. Returns the ticket as it was routed for that
+        fix, with any fix draw applied, or None when nothing was queued."""
         if self.feeder.pending_retarget(connection, ticket) is None:
-            return False
+            return None
         row = self._stack_rebase_row(connection, ticket)
         if row is None:
-            return False
-        self.feeder.set_pending_retarget(connection, ticket, None)
+            return None
         # Restore the saved route first: the fix draw reads the ticket's stored
-        # sample and builder, which an unrouted ticket does not carry (#2605).
-        fix_draw = True
+        # sample and builder, which an unrouted ticket does not carry (#2605). A route
+        # that fails the cross-family rule fails closed as it does everywhere else:
+        # nothing is queued, the retarget stays pending, and the poll that routes the
+        # ticket marks it stuck (route-same-family).
         try:
             ticket = self._routed(ticket)
-        except RouteError:
-            fix_draw = False
+        except RouteError as error:
+            if self.log is not None:
+                self.log(
+                    f"retarget: {ticket.repo}#{ticket.ticket_id} rebase not queued, "
+                    f"its saved route is invalid: {error}"
+                )
+            return None
+        self.feeder.set_pending_retarget(connection, ticket, None)
         onto_from = proof.onto_from
         dedupe_key = f"t-retarget:{_scope(ticket.repo, ticket.ticket_id)}:{onto_from}"
         if connection.execute(
             "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
         ).fetchone() is not None:
-            return False
+            return None
         cleared = {}
         if row["workflow_state"] in LEAVES_MERGE_QUEUE:
             cleared = {name: row[name] for name in APPROVAL}
             self._clear_approval(connection, ticket, "retarget")
-        self._queue_rebase_fix(
+        ticket = self._queue_rebase_fix(
             connection,
             ticket,
             int(row["generation"]),
@@ -316,14 +331,13 @@ class RebaseMixin:
             lambda request: self.queue.enqueue_in_transaction(
                 connection, request, dedupe_key=dedupe_key
             ),
-            fix_draw=fix_draw,
         )
         if self.log is not None:
             self.log(
                 f"retarget: {ticket.repo}#{ticket.ticket_id} rebase --onto "
                 f"origin/{ticket.factory.base_branch} {onto_from[:12]} queued"
             )
-        return True
+        return ticket
 
     def _queue_rebase_fix(
         self,
@@ -333,9 +347,8 @@ class RebaseMixin:
         step: RebaseStep,
         source_comment_id: str,
         enqueue: Callable[[JobRequest], object],
-        *,
-        fix_draw: bool = True,
-    ) -> None:
+    ) -> TrackedTicket:
+        """Queue the rebase fix through the fix draw. Returns the ticket as routed for it."""
         request = JobRequest(
             repo=ticket.repo,
             ticket_id=ticket.ticket_id,
@@ -355,7 +368,8 @@ class RebaseMixin:
                 connection=connection,
             ),
         )
-        enqueue(self._apply_fix_share(ticket, request)[1] if fix_draw else request)
+        ticket, request = self._apply_fix_share(ticket, request)
+        enqueue(request)
         write_workflow_state(
             connection,
             ticket.repo,
@@ -364,6 +378,7 @@ class RebaseMixin:
             source="rebase-queued",
             at=self.queue.now(),
         )
+        return ticket
 
     def _rebase_conflicted(
         self,
@@ -435,13 +450,13 @@ class RebaseMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             outcome, queued = self._rebase_in_transaction(connection, ticket, comment)
-            if queued:
+            if queued is not None:
                 connection.commit()
             else:
                 connection.rollback()
-        if queued:
-            self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
-            self._write_state_label(ticket, "fixing")
+        if queued is not None:
+            self._polled[(ticket.repo.lower(), ticket.ticket_id)] = queued
+            self._write_state_label(queued, "fixing")
         return True, outcome
 
     def _rebase_in_transaction(
@@ -449,15 +464,17 @@ class RebaseMixin:
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
         comment: Comment,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, TrackedTicket | None]:
+        """The outcome, and the ticket as its rebase fix was queued (with any fix draw
+        applied) or None when none was."""
         dedupe_key = f"t-rebase:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}"
         if connection.execute(
             "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
         ).fetchone() is not None:
-            return "queued-rebase", False
+            return "queued-rebase", None
         head = ticket.current_head
         if head is None:
-            return "rejected-rebase-no-pr", False
+            return "rejected-rebase-no-pr", None
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
             """
@@ -469,14 +486,14 @@ class RebaseMixin:
             key,
         ).fetchone()
         if row is None or row["workflow_state"] not in REBASE_FROM:
-            return "rejected-rebase-state", False
+            return "rejected-rebase-state", None
         cleared = {}
         if row["workflow_state"] in LEAVES_MERGE_QUEUE:
             cleared = {name: row[name] for name in APPROVAL}
             self._clear_approval(connection, ticket, "rebase")
         if _harness_job_active(connection, key):
-            return "rejected-rebase-job-active", False
-        self._queue_rebase_fix(
+            return "rejected-rebase-job-active", None
+        routed = self._queue_rebase_fix(
             connection,
             ticket,
             int(row["generation"]),
@@ -503,4 +520,4 @@ class RebaseMixin:
                 )
             ],
         )
-        return "queued-rebase", True
+        return "queued-rebase", routed

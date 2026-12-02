@@ -57,6 +57,7 @@ from lib.dispatch.types import (
     Hook,
     HoldCarry,
     MovedHeadProbe,
+    PolledTickets,
     PoolRunner,
     QaDiff,
     RebaseClassifier,
@@ -161,7 +162,7 @@ class DispatcherBase:
         self.ci_pool = ci_pool
         # #91: the tickets this poll read, so T6 can see a verdict a failed
         # review job already posted. Cleared at the start of each poll.
-        self._polled: dict[tuple[str, str], TrackedTicket] = {}
+        self._polled: PolledTickets = PolledTickets()
         self._fresh_reads: dict[tuple[str, str], TrackedTicket] = {}
         self._read_started: float | None = None
         # #109: tickets whose read the source reported failed, by error.
@@ -535,7 +536,7 @@ class DispatcherBase:
                 SELECT detail, recipient, source_comment_id FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ?
                   AND action IN ('plan', 'build', 'fix') AND attempt = 1
-                ORDER BY created_at DESC, id DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
@@ -546,7 +547,7 @@ class DispatcherBase:
                 """
                 SELECT detail, recipient, source_comment_id FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
-                ORDER BY created_at DESC, id DESC
+                ORDER BY created_at DESC, rowid DESC
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchall()
