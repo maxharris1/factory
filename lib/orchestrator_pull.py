@@ -29,7 +29,14 @@ from lib import telemetry
 from lib.grok_delivery import wake_body
 from lib.orch_yml import DriverInbox
 from lib.pricing import effective_cost_usd
-from lib.queue import Job
+from lib.queue import (
+    STOPPED_BY_APPROVER,
+    Job,
+    _columns,
+    _has_table,
+    cancel_active_stuck_job,
+    stuck_wake_suppressed,
+)
 from lib.wait import (
     BUSY_TIMEOUT_SECONDS,
     GUARDED_SIGNALS,
@@ -142,9 +149,7 @@ def _connect_rw(db_path: Path) -> sqlite3.Connection:
 def ensure_inbox_columns(connection: sqlite3.Connection) -> None:
     """Create driver_inbox if needed and add pull/lease columns idempotently."""
     connection.execute(_DRIVER_INBOX_DDL)
-    present = {
-        str(row[1]) for row in connection.execute("PRAGMA table_info(driver_inbox)")
-    }
+    present = _columns(connection, "driver_inbox")
     for name, ddl in PULL_COLUMNS.items():
         if name in present:
             continue
@@ -156,6 +161,38 @@ def ensure_inbox_columns(connection: sqlite3.Connection) -> None:
     connection.execute(_PULL_STATE_INDEX)
 
 
+def delete_stopped_stuck_wakes(
+    connection: sqlite3.Connection,
+    extra_where: str,
+    params: tuple[object, ...] = (),
+) -> int:
+    if (
+        not _has_table(connection, "jobs")
+        or not _has_table(connection, "ticket_state")
+        or "stuck_reason" not in _columns(connection, "ticket_state")
+    ):
+        return 0
+    cursor = connection.execute(
+        f"""
+        DELETE FROM driver_inbox
+        WHERE {extra_where}
+          AND EXISTS (
+              SELECT 1
+              FROM jobs
+              JOIN ticket_state
+                ON ticket_state.repo = lower(jobs.repo)
+               AND ticket_state.ticket_id = jobs.ticket_id
+              WHERE jobs.id = driver_inbox.job_id
+                AND jobs.action = 'stuck'
+                AND ticket_state.stuck = 1
+                AND ticket_state.stuck_reason = ?
+          )
+        """,
+        (*params, STOPPED_BY_APPROVER),
+    )
+    return cursor.rowcount
+
+
 def enqueue_pull_wake(
     connection: sqlite3.Connection,
     job: Job,
@@ -164,7 +201,10 @@ def enqueue_pull_wake(
     now: float,
     inbox: DriverInbox | None = None,
     body: str = "",
-) -> None:
+) -> bool:
+    if stuck_wake_suppressed(connection, job):
+        cancel_active_stuck_job(connection, job.id, STOPPED_BY_APPROVER, now)
+        return False
     ensure_inbox_columns(connection)
     payload_json = wake_body(job, logical_key).decode("utf-8")
     inbox_repo = inbox.repo if inbox is not None else ""
@@ -195,10 +235,16 @@ def enqueue_pull_wake(
             payload_json,
         ),
     )
+    return True
 
 
 def reclaim_expired(connection: sqlite3.Connection, *, now: float) -> int:
     """Return expired claimed/acked wakes to 'queued' so another orchestrator can pick them up."""
+    delete_stopped_stuck_wakes(
+        connection,
+        "pull_state IN ('claimed', 'acked') AND lease_until IS NOT NULL AND lease_until <= ?",
+        (now,),
+    )
     cursor = connection.execute(
         """
         UPDATE driver_inbox
@@ -235,6 +281,7 @@ def claim_next(
             ensure_inbox_columns(connection)
             ts = float(now())
             reclaim_expired(connection, now=ts)
+            delete_stopped_stuck_wakes(connection, "pull_state = 'queued'")
             row = connection.execute(
                 """
                 SELECT job_id, logical_key, payload, pull_attempts
@@ -419,19 +466,20 @@ def finish_wake(
                 connection.commit()
                 return False
             if release:
-                connection.execute(
-                    """
-                    UPDATE driver_inbox
-                    SET pull_state = 'queued',
-                        claimed_by = NULL,
-                        lease_token_hash = NULL,
-                        claimed_at = NULL,
-                        lease_until = NULL,
-                        result = ?
-                    WHERE job_id = ?
-                    """,
-                    (result, job_id),
-                )
+                if delete_stopped_stuck_wakes(connection, "job_id = ?", (job_id,)) == 0:
+                    connection.execute(
+                        """
+                        UPDATE driver_inbox
+                        SET pull_state = 'queued',
+                            claimed_by = NULL,
+                            lease_token_hash = NULL,
+                            claimed_at = NULL,
+                            lease_until = NULL,
+                            result = ?
+                        WHERE job_id = ?
+                        """,
+                        (result, job_id),
+                    )
             else:
                 connection.execute(
                     """

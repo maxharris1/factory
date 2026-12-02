@@ -107,6 +107,7 @@ from lib.queue import (
     SQLiteJobQueue,
     _job,
     claim_order,
+    refuse_cancelled,
     require_latest_claim,
     require_proof,
     require_proof_while_slot_held,
@@ -887,6 +888,7 @@ class DevicePool:
             (pid, start, token_hash),
             guard=guard,
             proof=proof,
+            refuse_if_cancelled=True,
         )
         return replace(_placement(row), runner_pid=pid, runner_start=start)
 
@@ -939,6 +941,7 @@ class DevicePool:
                 (worker_tag,),
                 guard=checked,
                 proof=proof,
+                refuse_if_cancelled=True,
             )
             return worker_tag
         self._update_slot(
@@ -948,6 +951,7 @@ class DevicePool:
             (pid, start, run_tag, run_scope),
             guard=checked,
             proof=proof,
+            refuse_if_cancelled=True,
         )
         return None
 
@@ -1099,6 +1103,7 @@ class DevicePool:
         *,
         guard: Callable[[sqlite3.Row], None] | None = None,
         proof: Proof | None = None,
+        refuse_if_cancelled: bool = False,
     ) -> sqlite3.Row:
         """Update one slot in its own transaction; returns the row read before the update."""
         if owner not in HARNESSES:
@@ -1117,6 +1122,8 @@ class DevicePool:
                 raise QueueError(
                     f"slot for job {job_id} belongs to {row['harness']}, not {owner}"
                 )
+            if refuse_if_cancelled:
+                refuse_cancelled(connection, job_id)
             if guard is not None:
                 guard(row)
             connection.execute(

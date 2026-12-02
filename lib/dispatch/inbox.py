@@ -9,9 +9,15 @@ from typing import Protocol, runtime_checkable
 from lib.dispatch.errors_text import poll_error_text
 from lib.dispatch.types import IssueComments, ReviewActions, TrackedTicket
 from lib.orch_yml import DriverInbox, Project
-from lib.orchestrator_pull import enqueue_pull_wake
+from lib.orchestrator_pull import delete_stopped_stuck_wakes, enqueue_pull_wake
 from lib.pr_title import SOURCES_TABLE
-from lib.queue import Job, SQLiteJobQueue
+from lib.queue import (
+    STOPPED_BY_APPROVER,
+    Job,
+    SQLiteJobQueue,
+    cancel_active_stuck_job,
+    stuck_wake_suppressed,
+)
 from lib.schema import AUT0_REPO
 
 DRAIN_LIMIT = 10
@@ -55,25 +61,33 @@ class InboxCoordinator:
     def wake_route(self, job: Job) -> Project | None:
         return self.port.wake_routes.get(job.request.repo.lower())
 
-    def queue_post(self, job: Job, inbox: DriverInbox) -> None:
+    def queue_post(self, job: Job, inbox: DriverInbox) -> bool:
         body = self._body(job, inbox)
+        now = self.queue.now()
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if stuck_wake_suppressed(connection, job):
+                cancel_active_stuck_job(connection, job.id, STOPPED_BY_APPROVER, now)
+                connection.commit()
+                return False
             connection.execute(
                 """
                 INSERT OR IGNORE INTO driver_inbox (
                     job_id, inbox_repo, inbox_number, body, status, created_at
                 ) VALUES (?, ?, ?, ?, 'pending', ?)
                 """,
-                (job.id, inbox.repo, inbox.number, body, self.queue.now()),
+                (job.id, inbox.repo, inbox.number, body, now),
             )
+            connection.commit()
+        return True
 
     def queue_pull_wake(
         self, job: Job, logical_key: str, inbox: DriverInbox | None = None
-    ) -> None:
+    ) -> bool:
         body = self._body(job, inbox) if inbox is not None else ""
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            enqueue_pull_wake(
+            queued = enqueue_pull_wake(
                 connection,
                 job,
                 logical_key,
@@ -82,6 +96,7 @@ class InboxCoordinator:
                 body=body,
             )
             connection.commit()
+        return queued
 
     def _body(self, job: Job, inbox: DriverInbox) -> str:
         request = job.request
@@ -140,9 +155,10 @@ class InboxCoordinator:
             try:
                 poster = self._poster(repo)
                 if not _posted_before_a_crash(poster, row):
-                    self._mark(row["job_id"], "sending")
+                    if not self._claim_for_post(str(row["job_id"])):
+                        continue
                     poster.post_issue_comment(repo, number, row["body"])
-                self._mark(row["job_id"], "posted")
+                self._mark_posted(row["job_id"])
             except Exception as exc:
                 with self.connect() as connection:
                     connection.execute(
@@ -152,25 +168,36 @@ class InboxCoordinator:
                 self.port.record_poll_exception(repo, str(number), exc, prefix="driver-inbox:")
                 return
 
-    def _mark(self, job_id: str, status: str) -> None:
+    def _claim_for_post(self, job_id: str) -> bool:
         with self.connect() as connection:
-            if status == "sending":
-                connection.execute(
-                    """
-                    UPDATE driver_inbox SET status = 'sending', attempts = attempts + 1
-                    WHERE job_id = ?
-                    """,
-                    (job_id,),
-                )
-            else:
-                connection.execute(
-                    """
-                    UPDATE driver_inbox
-                    SET status = 'posted', posted_at = ?, last_error = NULL
-                    WHERE job_id = ?
-                    """,
-                    (self.queue.now(), job_id),
-                )
+            connection.execute("BEGIN IMMEDIATE")
+            if delete_stopped_stuck_wakes(
+                connection,
+                "job_id = ? AND status IN ('pending', 'sending')",
+                (job_id,),
+            ):
+                connection.commit()
+                return False
+            claimed = connection.execute(
+                """
+                UPDATE driver_inbox SET status = 'sending', attempts = attempts + 1
+                WHERE job_id = ? AND status IN ('pending', 'sending')
+                """,
+                (job_id,),
+            ).rowcount
+            connection.commit()
+        return claimed == 1
+
+    def _mark_posted(self, job_id: str) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE driver_inbox
+                SET status = 'posted', posted_at = ?, last_error = NULL
+                WHERE job_id = ?
+                """,
+                (self.queue.now(), job_id),
+            )
 
     def _poster(self, repo: str) -> IssueComments:
         actions = self.port.review_actions

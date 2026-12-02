@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from lib import device_monitor, device_pool, process_tree
+from lib import device_monitor, device_pool, process_tree, queue as queue_module
 from lib.device_monitor import DeviceMonitor
+from lib.placed_run import PlacedRun
 from tests.test_remote_start import TAG, FakeTransport, monitor_setup
 
 SCOPE = process_tree.scope_unit(TAG)
@@ -213,3 +214,95 @@ def test_a_recorded_worker_pid_without_its_start_adopts_no_process_it_is_respons
     box.monitor.reconcile(1000.0, 600.0, lambda *_: None)
 
     assert box.signals == []
+
+
+def test_a_cancelled_claim_is_refused_at_every_start_gate(tmp_path: Path) -> None:
+    def subdir(name: str) -> Path:
+        path = tmp_path / name
+        path.mkdir()
+        return path
+
+    q_runner, pool_runner, _cfg_runner, job_runner = monitor_setup(
+        subdir("runner"), "claude", box=True
+    )
+    before_runner = pool_runner.placement(job_runner)
+    assert before_runner is not None
+    assert q_runner.stop(job_runner, actor="max").outcome == "stopped"
+    with pytest.raises(queue_module.JobCancelledError):
+        pool_runner.attach_runner(
+            job_runner, owner="claude", pid=RUNNER, start="r", alive=lambda *_: False
+        )
+    assert pool_runner.placement(job_runner) == before_runner
+
+    q_local, pool_local, _cfg_local, job_local = monitor_setup(
+        subdir("local"), "claude", box=True
+    )
+    pool_local.attach_runner(
+        job_local, owner="claude", pid=RUNNER, start="r", alive=lambda *_: False
+    )
+    before_local = pool_local.placement(job_local)
+    assert before_local is not None
+    assert q_local.stop(job_local, actor="max").outcome == "stopped"
+    with pytest.raises(queue_module.JobCancelledError):
+        pool_local.attach_worker(
+            job_local,
+            owner="claude",
+            pid=WORKER,
+            start="w",
+            run_tag=TAG,
+            run_scope=SCOPE,
+            runner=RUNNER,
+        )
+    assert pool_local.placement(job_local) == before_local
+
+    q_remote, pool_remote, _cfg_remote, job_remote = monitor_setup(
+        subdir("remote"), "claude", box=False
+    )
+    pool_remote.attach_runner(
+        job_remote, owner="claude", pid=RUNNER, start="r", alive=lambda *_: False
+    )
+    before_remote = pool_remote.placement(job_remote)
+    assert before_remote is not None
+    assert q_remote.stop(job_remote, actor="max").outcome == "stopped"
+    with pytest.raises(queue_module.JobCancelledError):
+        pool_remote.attach_worker(
+            job_remote, owner="claude", remote=True, tag=TAG, runner=RUNNER
+        )
+    assert pool_remote.placement(job_remote) == before_remote
+
+    q_gate, pool_gate, cfg_gate, job_gate = monitor_setup(
+        subdir("gate"), "claude", box=True
+    )
+    pool_gate.attach_runner(
+        job_gate, owner="claude", pid=RUNNER, start="r", alive=lambda *_: False
+    )
+    pool_gate.attach_worker(
+        job_gate,
+        owner="claude",
+        pid=WORKER,
+        start="w",
+        run_tag=TAG,
+        run_scope=SCOPE,
+        runner=RUNNER,
+    )
+    before_gate = pool_gate.placement(job_gate)
+    assert before_gate is not None
+    device = cfg_gate.device(before_gate.device)
+    assert device is not None
+    placed = PlacedRun(
+        pool=pool_gate,
+        placement=before_gate,
+        device=device,
+        owner="claude",
+        log=lambda _line: None,
+        transport=FakeTransport(),
+        account="claude-default",
+        account_home=None,
+        runner=RUNNER,
+    )
+    assert q_gate.stop(job_gate, actor="max").outcome == "stopped"
+    called: list[bool] = []
+    with pytest.raises(queue_module.JobCancelledError):
+        placed.open_gate(WORKER, lambda: called.append(True))
+    assert called == []
+    assert pool_gate.placement(job_gate) == before_gate
