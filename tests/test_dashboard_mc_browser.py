@@ -20,9 +20,10 @@ from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_backlog import PACK
-from tests.test_dashboard_floor import _disabled, _fourteen, _rooms
+from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
+from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
@@ -47,6 +48,7 @@ Object.fromEntries([...document.querySelectorAll('canvas.px')].map(c => {
   return [c.getAttribute('data-px-key'), {frame: c.toDataURL(), lit}];
 }))
 """
+SHOWN_FRAMES = FRAMES.replace("('canvas.px')]", "('canvas.px')].filter(c => c.checkVisibility())")
 
 
 INBOX_ROWS = (("101", "waiting-max", "question", 600), ("102", "stuck", "stuck", 9000),
@@ -64,7 +66,7 @@ def _with_inbox(snapshot: dict) -> dict:
 
 
 class _Site:
-    def __init__(self, root: Path, snapshot: dict) -> None:
+    def __init__(self, root: Path, snapshot: dict, handler: type = QuietHandler) -> None:
         self.root = root
         self.snapshot = snapshot
         root.mkdir()
@@ -72,7 +74,7 @@ class _Site:
             (root / name).write_text(html, encoding="utf-8")
         publish_assets(root, snapshot)
         self.publish()
-        handler = functools.partial(QuietHandler, directory=str(root))
+        handler = functools.partial(handler, directory=str(root))
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -90,13 +92,14 @@ class _Site:
 
 @contextlib.contextmanager
 def _chrome(tmp_path: Path, *, width: int = 1440, height: int = 900, reduced: bool = False, clock: bool = False,
-            pack: bool = False, snapshot: dict | None = None, overlay: dict | None = None):
+            pack: bool = False, snapshot: dict | None = None, overlay: dict | None = None,
+            handler: type = QuietHandler):
     snapshot = snapshot or _snapshot(tmp_path)
     if pack:
         snapshot |= json.loads(PACK.read_text())
     if overlay:
         snapshot |= overlay
-    site = _Site(tmp_path / "site", _with_inbox(snapshot))
+    site = _Site(tmp_path / "site", _with_inbox(snapshot), handler)
     chrome = _Chrome(tmp_path / "profile")
     try:
         chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
@@ -121,15 +124,18 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
     chrome.run("document.fonts.ready.then(() => true)")
 
 
+PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
+          "machine.html": ["#mc-plumb .mc-m-kv"],
+          "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
+
+
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
-    panel = {"backlog.html": "#bl-gates-body canvas", "tickets.html": ".mc-tk-board canvas",
-             "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
-    chrome.run(f"window.__band = document.querySelector('#band canvas');"
-               f" window.__panel = document.querySelector('{panel}'); true")
+    panels = ["#band canvas", *PANELS.get(name, [])]
+    chrome.run(f"window.__panels = {json.dumps(panels)}.map(s => document.querySelector(s)); true")
     site.next_snapshot()
-    chrome.wait_for("document.querySelector('#band canvas') !== window.__band", "the band re-rendered by a poll")
-    chrome.wait_for(f"!!window.__panel && document.querySelector('{panel}') !== window.__panel",
-                    f"{panel} re-rendered by a poll")
+    for i, panel in enumerate(panels):
+        chrome.wait_for(f"!!window.__panels[{i}] && document.querySelector('{panel}') !== window.__panels[{i}]",
+                        f"{panel} re-rendered by a poll")
 
 
 MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html"]
@@ -144,10 +150,22 @@ def _moving(name: str) -> list[str]:
     return ["band", MOVING[name]] if name in MOVING else ["band"]
 
 
-def _motion(tmp_path: Path, name: str, **opts: bool):
+def _full_floor(tmp_path: Path) -> dict:
+    snapshot, device, rooms = _crowded(tmp_path / "crowded"), _held(tmp_path / "held", 3), _rooms(tmp_path / "rooms")
+    return snapshot | {"running": snapshot["running"] + device["running"], "slots": device["slots"],
+                       "usage": rooms["usage"], "handoff_savings": rooms["handoff_savings"]}
+
+
+def _motion(tmp_path: Path, name: str, **opts):
+    if name == "floor.html":
+        return _chrome(tmp_path, height=3000, snapshot=_full_floor(tmp_path), **opts)
     if name != "backlog.html":
         return _chrome(tmp_path, **opts)
     return _chrome(tmp_path, height=2400, pack=True, **opts)
+
+
+FLOOR_GROUPS = (("meter-", lambda key: key != "meter-ci"), ("meter-ci", bool), ("job-", bool), ("slot-", bool),
+                ("ci-", lambda key: "#" in key), ("ci-", lambda key: "#" not in key), ("head-", bool))
 
 
 def _strip_keys(site: _Site, name: str) -> set[str]:
@@ -157,8 +175,9 @@ def _strip_keys(site: _Site, name: str) -> set[str]:
 def _strips(site: _Site, name: str) -> set[str]:
     keys = _strip_keys(site, name)
     if name == "floor.html":
-        work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-", "head-"))}
-        assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
+        groups = [{key for key in keys if key.startswith(prefix) and test(key)} for prefix, test in FLOOR_GROUPS]
+        assert STRIPS[name] <= keys and all(groups), groups
+        assert keys == STRIPS[name].union(*groups), keys
         return keys
     if name == "tickets.html":
         cards = keys - {"caret", "band"}
@@ -697,6 +716,46 @@ def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name
     assert after == before
     for key in _moving(name):
         assert moved[key]["frame"] != before[key]["frame"], key
+
+
+def test_floor_phone_strips_hold_still_under_reduced_motion(tmp_path: Path) -> None:
+    with _motion(tmp_path, "floor.html", width=390, reduced=True) as (chrome, site):
+        _open(chrome, site, "floor.html")
+        first = chrome.run(SHOWN_FRAMES)
+        time.sleep(1)
+        later = chrome.run(SHOWN_FRAMES)
+        _rerendered(chrome, site, "floor.html")
+        time.sleep(0.3)
+        after_poll = chrome.run(SHOWN_FRAMES)
+    assert first and all(strip["lit"] for strip in first.values()), first
+    assert later == first
+    assert after_poll == first
+    assert "line-ci" in first, set(first)
+    assert all(any(key.startswith(p) for key in first) for p in ("job-", "ci-", "head-")), set(first)
+
+
+CSP_LOG = ("window.__csp = []; addEventListener('securitypolicyviolation',"
+           " e => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));")
+
+
+def test_floor_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
+    policy = _load_server().SECURITY_HEADERS["Content-Security-Policy"]
+
+    class Strict(QuietHandler):
+        def end_headers(self) -> None:
+            self.send_header("Content-Security-Policy", policy)
+            super().end_headers()
+
+    with _motion(tmp_path, "floor.html", handler=Strict) as (chrome, site):
+        chrome.send("Page.enable", chrome.session)
+        chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=CSP_LOG)
+        _open(chrome, site, "floor.html")
+        _rerendered(chrome, site, "floor.html")
+        seen = chrome.run("fetch(location.href).then(r => ({policy: r.headers.get('content-security-policy'),"
+                          " csp: window.__csp, origin: location.origin,"
+                          " urls: performance.getEntriesByType('resource').map(e => e.name)}))")
+    assert seen["policy"] == policy and seen["csp"] == [], seen
+    assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
 
 
 ROW_UNDER = "!!document.querySelector('section.in-group[aria-label=\"{heading}\"] li[data-key=\"acme/app#{ticket}\"]')"
