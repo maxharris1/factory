@@ -24,7 +24,7 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, Protocol, TypeVar, cast
+from typing import Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import (
     HTTPHandler,
@@ -502,6 +502,52 @@ class _TerminalTicket(RuntimeError):
     pass
 
 
+_DEFERRED: Final = "deferred"
+_TrackedRead = TrackedTicket | None | Literal["deferred"]
+
+
+@dataclass
+class _ReadRound:
+    chunks: dict[str, list[tuple[int, str]]] = field(default_factory=dict)
+    members: list[int] = field(default_factory=list)
+
+
+class _ReadBudget(threading.local):
+    deadline: float | None = None
+    spent: bool = False
+
+
+class _RepoBusyTime:
+    def __init__(self, seconds: float, urgent_seconds: float, clock: Callable[[], float]) -> None:
+        self._seconds = seconds
+        self._urgent_seconds = urgent_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._busy_seconds: dict[str, float] = {}
+        self._in_flight: dict[str, tuple[int, float]] = {}
+
+    def start(self, repo: str, *, urgent: bool = False) -> float | None:
+        with self._lock:
+            running, since = self._in_flight.get(repo, (0, 0.0))
+            busy = self._busy_seconds.get(repo, 0.0)
+            if not running and busy >= self._seconds and not urgent:
+                return None
+            now = self._clock()
+            left = self._seconds - busy - (now - since if running else 0.0)
+            if left <= 0 and not urgent:
+                return None
+            self._in_flight[repo] = (running + 1, since if running else now)
+            return now + (self._urgent_seconds if urgent else left)
+
+    def stop(self, repo: str) -> None:
+        with self._lock:
+            running, since = self._in_flight.pop(repo)
+            if running > 1:
+                self._in_flight[repo] = (running - 1, since)
+            else:
+                self._busy_seconds[repo] = self._busy_seconds.get(repo, 0.0) + self._clock() - since
+
+
 def post_json(
     url: str,
     headers: Mapping[str, str],
@@ -943,8 +989,7 @@ class LivePollSource:
         self._linear_states_cursor: tuple[str, int] | None = None
         self._cycle_errors: list[tuple[str, str, str]] = []
         self._cycle_deferrals: dict[str, int] = {}
-        self._budget_deadline: float | None = None
-        self._budget_spent = False
+        self._read_budget = _ReadBudget()
         self._tracked_turns: dict[tuple[str, str], int] = {}
         self._tracked_turn = 0
         # Linear webhook mode (orch.yml linear_webhook). With no webhook
@@ -1508,7 +1553,6 @@ class LivePollSource:
         self,
         tickets: tuple[TicketRef, ...],
     ) -> tuple[TrackedTicket, ...]:
-        found: list[TrackedTicket] = []
         projects = {project.repo.lower(): project for project in self.config.projects}
         urgent = [
             ref for ref in tickets if ref.closed and _closed_key(ref) not in self._closed_reads
@@ -1539,67 +1583,135 @@ class LivePollSource:
                 key=lambda ref: self._tracked_turns.get((ref.repo.lower(), ref.ticket_id), 0),
             )
         )
-        probes: dict[tuple[str, str], str] = {}
-        probed: set[tuple[str, str]] = set()
-        unprobed: set[str] = set()
-        spent: dict[str, float] = {}
-        for index, ref in enumerate(ordered):
+        known: list[tuple[TicketRef, Project]] = []
+        for ref in ordered:
             project = projects.get(ref.repo.lower())
-            if project is None:
-                if ref.tracker == "linear":
-                    # Its repo left orch.yml: never read, so ack its dirty rows.
-                    self._note_unread(ref.ticket_id)
-                continue
-            repo = ref.repo.lower()
-            first_closed_read = ref in urgent
-            if self.tracked_read_budget_seconds - spent.get(repo, 0.0) > 0 and (
-                repo not in unprobed
-                and self._wants_probe(ref)
-                and (repo, ref.ticket_id) not in probed
-            ):
-                started = self.clock()
+            if project is not None:
+                known.append((ref, project))
+            elif ref.tracker == "linear":
+                # Its repo left orch.yml: never read, so ack its dirty rows.
+                self._note_unread(ref.ticket_id)
+        busy = _RepoBusyTime(self.tracked_read_budget_seconds, self.read_deadline_seconds, self.clock)
+        reads: dict[int, _TrackedRead | Exception] = {}
+        for index, (ref, project) in enumerate(known):
+            if ref.tracker != "github":
+                cursor = self._linear_tracked_cursor
                 try:
-                    probes.update(self._pull_fingerprints(project, ordered[index:], probed))
-                except Exception:
-                    unprobed.add(repo)
-                    self._defer(f"GitHub probe failed for {project.repo}, read in full")
+                    reads[index] = _outcome(
+                        lambda item: self._read_tracked(*item, busy),
+                        (ref, project, ref in urgent, None),
+                    )
                 finally:
-                    spent[repo] = spent.get(repo, 0.0) + self.clock() - started
-            left = self.tracked_read_budget_seconds - spent.get(repo, 0.0)
-            if left <= 0 and not first_closed_read:
-                self._defer(f"tracked-read budget deferred {project.repo}")
+                    if ref in urgent:
+                        self._linear_tracked_cursor = cursor
+        unprobed: set[str] = set()
+        for round_ in self._read_rounds(known):
+            probes = self._probe_chunks(round_.chunks, projects, unprobed, busy)
+
+            def read(index: int) -> _TrackedRead:
+                ref, project = known[index]
+                return self._read_tracked(ref, project, ref in urgent, probes.get(index), busy)
+
+            factory_cached: list[int] = []
+            for index in round_.members:
+                if known[index][0].repo.lower() in self._factory_cache:
+                    factory_cached.append(index)
+                else:
+                    reads[index] = _outcome(read, index)
+            reads.update(zip(factory_cached, self.fan_out(factory_cached, read)))
+        found: list[TrackedTicket] = []
+        for index, (ref, project) in enumerate(known):
+            read = reads[index]
+            if read is _DEFERRED:
                 continue
-            started = self.clock()
-            self._budget_deadline = started + (
-                self.read_deadline_seconds if first_closed_read else left
-            )
-            self._budget_spent = False
-            cursor = self._linear_tracked_cursor
-            try:
-                ticket = self._tracked_ticket(ref, project, probes.get((repo, ref.ticket_id)))
-            except Exception as exc:
-                if not isinstance(exc, _TerminalTicket):
-                    self._record(ref.repo, ref.ticket_id, exc)
+            first_closed_read = ref in urgent
+            if isinstance(read, _TerminalTicket):
+                if first_closed_read:
+                    self._closed_reads.add(_closed_key(ref))
+            elif isinstance(read, Exception):
+                self._record(ref.repo, ref.ticket_id, read)
+            elif read is not None:
+                found.append(read)
+                if not (read.closed or read.merged):
+                    self._closed_reads.discard(_closed_key(ref))
                 elif first_closed_read:
                     self._closed_reads.add(_closed_key(ref))
-            else:
-                if ticket is not None and not self._budget_spent:
-                    found.append(ticket)
-                    if not (ticket.closed or ticket.merged):
-                        self._closed_reads.discard(_closed_key(ref))
-                    elif first_closed_read:
-                        self._closed_reads.add(_closed_key(ref))
-            finally:
-                self._budget_deadline = None
-                spent[repo] = spent.get(repo, 0.0) + self.clock() - started
-                if first_closed_read:
-                    self._linear_tracked_cursor = cursor
-            if self._budget_spent:
-                self._budget_spent = False
-                self._defer(f"tracked-read budget deferred {project.repo}")
             self._tracked_turn += 1
-            self._tracked_turns[(repo, ref.ticket_id)] = self._tracked_turn
+            self._tracked_turns[(ref.repo.lower(), ref.ticket_id)] = self._tracked_turn
         return tuple(found)
+
+    def _read_rounds(self, known: Sequence[tuple[TicketRef, Project]]) -> list[_ReadRound]:
+        rounds: list[_ReadRound] = []
+        wanted: dict[str, int] = {}
+        probed: set[tuple[str, str]] = set()
+        for index, (ref, _) in enumerate(known):
+            if ref.tracker != "github":
+                continue
+            repo = ref.repo.lower()
+            count = wanted.get(repo, 0)
+            probe = (repo, ref.ticket_id) not in probed and self._wants_probe(ref)
+            if probe:
+                probed.add((repo, ref.ticket_id))
+                wanted[repo] = count + 1
+            number = _probe_round(count, probe)
+            while len(rounds) <= number:
+                rounds.append(_ReadRound())
+            if probe:
+                rounds[number].chunks.setdefault(repo, []).append((index, ref.ticket_id))
+            rounds[number].members.append(index)
+        return rounds
+
+    def _probe_chunks(
+        self,
+        chunks: Mapping[str, Sequence[tuple[int, str]]],
+        projects: Mapping[str, Project],
+        unprobed: set[str],
+        busy: _RepoBusyTime,
+    ) -> dict[int, str]:
+        probes: dict[int, str] = {}
+        for repo, chunk in chunks.items():
+            project = projects[repo]
+            if repo in unprobed or busy.start(repo) is None:
+                continue
+            try:
+                found = self.github.pull_fingerprints(project.repo, [number for _, number in chunk])
+            except Exception:
+                unprobed.add(repo)
+                self._defer(f"GitHub probe failed for {project.repo}, read in full")
+                continue
+            finally:
+                busy.stop(repo)
+            probes.update((index, found[number]) for index, number in chunk if number in found)
+        return probes
+
+    def _read_tracked(
+        self,
+        ref: TicketRef,
+        project: Project,
+        first_closed_read: bool,
+        probed: str | None,
+        busy: _RepoBusyTime,
+    ) -> _TrackedRead:
+        repo = ref.repo.lower()
+        deadline = busy.start(repo, urgent=first_closed_read)
+        if deadline is None:
+            self._defer(f"tracked-read budget deferred {project.repo}")
+            return _DEFERRED
+        self._read_budget.deadline = deadline
+        self._read_budget.spent = False
+        try:
+            ticket = self._tracked_ticket(ref, project, probed)
+        except _TerminalTicket:
+            raise
+        except Exception as exc:
+            self._record(ref.repo, ref.ticket_id, exc)
+            ticket = None
+        finally:
+            self._read_budget.deadline = None
+            busy.stop(repo)
+            if self._read_budget.spent:
+                self._defer(f"tracked-read budget deferred {project.repo}")
+        return None if self._read_budget.spent else ticket
 
     def _wants_probe(self, ref: TicketRef) -> bool:
         repo = ref.repo.lower()
@@ -1608,24 +1720,6 @@ class LivePollSource:
             and (repo, ref.ticket_id) in self._last_reads
             and ("github", repo, ref.ticket_id) not in self._ticket_cache
         )
-
-    def _pull_fingerprints(
-        self,
-        project: Project,
-        refs: Sequence[TicketRef],
-        probed: set[tuple[str, str]],
-    ) -> dict[tuple[str, str], str]:
-        repo = project.repo.lower()
-        numbers = [
-            ref.ticket_id
-            for ref in refs
-            if ref.repo.lower() == repo
-            and (repo, ref.ticket_id) not in probed
-            and self._wants_probe(ref)
-        ][:PULL_FINGERPRINT_CHUNK]
-        probed.update((repo, number) for number in numbers)
-        found = self.github.pull_fingerprints(project.repo, numbers)
-        return {(repo, number): fingerprint for number, fingerprint in found.items()}
 
     def closed_pulls(self, refs: tuple[TicketRef, ...]) -> frozenset[tuple[str, str]]:
         projects = {project.repo.lower(): project for project in self.config.projects}
@@ -1772,11 +1866,12 @@ class LivePollSource:
         return LinearStateRead(states, errors)
 
     def _require_budget(self, reserve: float = 0.0) -> float:
-        if self._budget_deadline is None:
+        deadline = self._read_budget.deadline
+        if deadline is None:
             return math.inf
-        left = self._budget_deadline - self.clock()
+        left = deadline - self.clock()
         if left <= reserve:
-            self._budget_spent = True
+            self._read_budget.spent = True
             raise _BudgetSpent("tracked-read budget spent")
         return left
 
@@ -3792,6 +3887,12 @@ def _cycle_error_detail(repo: str, ticket_id: str, reason: str) -> str:
         kept_name(repo) if ticket_id == "-" else f"{kept_name(repo)} ticket {kept_name(ticket_id)}"
     )
     return f"{where} {redacted_fragment(reason)}".rstrip()
+
+
+def _probe_round(probed_before: int, probes: bool) -> int:
+    if probes:
+        return probed_before // PULL_FINGERPRINT_CHUNK
+    return max(0, probed_before - 1) // PULL_FINGERPRINT_CHUNK
 
 
 def _outcome(read: Callable[[_Item], _Read], item: _Item) -> _Read | Exception:

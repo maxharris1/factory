@@ -143,7 +143,7 @@ def test_a_failed_http_attempt_and_a_gh_fork_cannot_outlast_the_tracked_read_bud
 
     forks = Forks(slow_gh)
     source, _ = poller(forks, client(server.port, connect=refused_after(now, 0.4)), clock=lambda: now[0])
-    source._budget_deadline = MONO + 0.6
+    source._read_budget.deadline = MONO + 0.6
 
     with pytest.raises(_BudgetSpent):
         source._gh_call(PULL)
