@@ -48,7 +48,7 @@ GOLDEN = {
     "shell.CSS_PX": "66e50adc3d7ac0f6d3d17fe47305b9b533ebb810d1b8e535fd8c89ff9cd095e0",
     "common.CSS_TAIL": "2294685d9fc46b3e2f656db366bfe1d3e26684e291ceb97d6d04e31a58c42609",
     "usage_chip.CSS": "a2f6910d7943d3e793ed472eb224b59e51237e9a5dc5eb0370fe04557cabf7c9",
-    "inbox.CSS": "ebd6d049e5b6893f44284c6b6698a8002c7f2125669674d2ee90b62cbdf36bbf",
+    "inbox.CSS": "d43cf23f88e4e68a7fc5db2449bb8b96459cd329c4568f271b89d72c1eeceec2",
     "mc_shell.CSS": "219d9be48616c517ac2aca1bd47d852b87181b58fff6bf886a332e6bec849850",
     "machine.CSS": "0797384222ec35a0cef74e07280492954165468267328d6ea776bae5ff90a187",
     "story.CSS": "7a99d2e4996e1446eaadb91ac5cf94e87bf3de3580e1f9c89a684a1fa1fed216",
