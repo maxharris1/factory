@@ -504,13 +504,18 @@ def how_note(snapshot: dict) -> str:
     )
 
 
-def main(snapshot: dict) -> str:
-    current = ' aria-current="page"'
-    links = "".join(f'<a href="{_e(href)}"{current if href == "machine.html" else ""}>{_e(label)}</a>'
+def head(current: str, tag: str | None = None) -> str:
+    mark = ' aria-current="page"'
+    links = "".join(f'<a href="{_e(href)}"{mark if href == current else ""}>{_e(label)}</a>'
                     for label, href in SUB_NAV)
+    tag = f'<span class="mc-m-tag">{_e(tag)}</span>' if tag else ""
+    return (f'<div class="mc-m-head"><h1 class="mc-m-title">Machine</h1><nav class="mc-m-sub" aria-label="Machine">'
+            f"{links}</nav>{tag}</div>")
+
+
+def main(snapshot: dict) -> str:
     return (
-        f'<div class="mc-m-head"><h1 class="mc-m-title">Machine</h1><nav class="mc-m-sub" aria-label="Machine">'
-        f'{links}</nav><span class="mc-m-tag">What is wrong, and a way to fix it from here.</span></div>'
+        head("machine.html", "What is wrong, and a way to fix it from here.")
         + needs_fixing(needs_model(snapshot))
         + how_note(snapshot)
         + devices_panel(devices_model(snapshot))

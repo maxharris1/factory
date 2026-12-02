@@ -1,0 +1,10 @@
+#mc-accounts{grid-column:1/-1}
+#mc-accounts h2{flex-wrap:wrap;gap:4px 12px}
+.mc-a-rules{margin:0;padding:0;list-style:none}
+.mc-a-rule{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:8px 0;border-top:1px solid var(--line);font:13px/1.5 var(--sans);color:var(--text-2)}
+.mc-a-rule:first-child{border-top:0}
+.mc-a-k{flex:0 0 118px;font:12px/1.5 var(--mono);color:var(--muted)}
+.mc-a-v{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+.mc-a-link{display:inline-block;padding:6px 12px;border:1px solid var(--line-hi);background:var(--dim);color:var(--text);font:500 12px/1.4 var(--mono);text-decoration:none}
+.mc-a-link:hover{border-color:var(--ok);color:var(--ok)}
+.mc-a-link:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
