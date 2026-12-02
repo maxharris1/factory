@@ -336,6 +336,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.issues: dict[tuple[str, int], dict] = {}
         self.repo_labels: dict[str, set[str]] = {}
         self.label_writes: list[tuple[str, int, list[str], str]] = []
+        self.cut: str | None = None
 
     @property
     def base(self) -> str:
@@ -346,10 +347,17 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
-    def _reply(self, code: int, payload: dict) -> None:
+    def _reply(self, code: int, payload: dict | list) -> None:
         data = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        fake: FakeGitHub = self.server  # type: ignore[assignment]
+        if fake.cut is not None and re.fullmatch(fake.cut, f"{self.command} {self.path}"):
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n" % len(data) + data[:1])
+            self.close_connection = True
+            return
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -432,21 +440,16 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             else:
                 self._reply(200, self._issue_json(found[1], int(found[2]), issue))
             return True
-        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/labels/([^/]+)", path)
-        wanted = urllib.parse.unquote(found[2]).casefold() if found else None
-        for name in fake.repo_labels.get(found[1], set()) if found else ():
-            if name.casefold() == wanted:
-                self._reply(200, {"name": name})
-                return True
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/labels", path)
+        if found:
+            size, page = int(params.get("per_page", "30")), int(params.get("page", "1"))
+            names = sorted(fake.repo_labels.get(found[1], set()))
+            self._reply_list([{"name": name} for name in names[(page - 1) * size:page * size]])
+            return True
         return False
 
     def _reply_list(self, payload: list) -> None:
-        data = json.dumps(payload).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._reply(200, payload)
 
     def do_POST(self) -> None:
         fake: FakeGitHub = self.server  # type: ignore[assignment]

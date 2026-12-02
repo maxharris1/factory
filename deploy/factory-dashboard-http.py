@@ -125,12 +125,15 @@ served status.json names as open (a blocked_by ticket with no note, matched
 casefolded; else 404 not-in-snapshot); a Linear key is 400 linear-ref. The
 label and the logins allowed to apply it are the project's `ready` (409
 no-ready-label without one), and the signed-in login must be one of them
-exactly, as the feeder compares the label's actor (403 not-trusted). With
-his token it reads the issue (409 pull-request, 409 closed), answers 200
-`already` and writes nothing when the issue carries the label, checks the
-repo has the label (409 no-such-label), then adds it and answers 201
-`labelled`. Every request that reaches the route with a valid session and
-CSRF appends one audit line: time, login, op, ref, label and result.
+exactly, as the feeder compares the label's actor (403 not-trusted). The
+snapshot may show the label redacted, so the server names it by its
+label_hash: with his token it reads the issue (409 pull-request, 409
+closed), answers 200 `already` and writes nothing when one of the issue's
+labels hashes to it, finds the repo label that does in the first 1000 (409
+no-such-label), then adds that exact name and answers 201 `labelled`. Every
+request that reaches the route with a valid session and CSRF appends one
+audit line: time, login, op, ref, the shown label and the result, which is
+`internal` when the handler fails unexpectedly.
 
 Account sign-in from the Accounts panel is on only with the settings spool
 and DASHBOARD_SIGNIN_RELAY set: an absolute, existing directory that is not
@@ -167,6 +170,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import itertools
 import json
@@ -1088,7 +1092,7 @@ class GitHubClient:
                 body = json.loads(response.read(MAX_BYTES))
         except urllib.error.HTTPError as exc:
             raise GitHubError(exc.code) from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             raise GitHubError(0) from None
         if not isinstance(body, shape):
             raise GitHubError(0)
@@ -1127,9 +1131,9 @@ class GitHubClient:
     def issue(self, token: str, repo: str, number: int) -> dict:
         return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/{number}", token=token)
 
-    def repo_label(self, token: str, repo: str, name: str) -> dict:
-        return self._call("GET", f"{self.config.api_base}/repos/{repo}/labels/"
-                          f"{urllib.parse.quote(name, safe='')}", token=token)
+    def repo_labels(self, token: str, repo: str, page: int) -> list:
+        return self._call("GET", f"{self.config.api_base}/repos/{repo}/labels"
+                          f"?per_page={LABEL_PAGE}&page={page}", token=token, shape=list)
 
     def add_label(self, token: str, repo: str, number: int, name: str) -> list:
         return self._call("POST", f"{self.config.api_base}/repos/{repo}/issues/{number}/labels",
@@ -1507,23 +1511,16 @@ class Actions:
                 self.sign_out(session.session_id)
             raise github_failure(exc) from None
 
-    def label_issue(self, session: Session, repo: str, number: int, name: str) -> str:
+    def label_issue(self, session: Session, repo: str, number: int, digest: str) -> str:
         try:
             issue = self.github.issue(session.token, repo, number)
             if "pull_request" in issue:
                 raise ApiError(409, "pull-request")
             if issue.get("state") != "open":
                 raise ApiError(409, "closed")
-            if name in label_names(issue.get("labels")):
+            if label_named(label_names(issue.get("labels")), digest) is not None:
                 return "already"
-            try:
-                found = self.github.repo_label(session.token, repo, name)
-            except GitHubError as exc:
-                if exc.status == 404:
-                    raise ApiError(409, "no-such-label") from None
-                raise
-            if found.get("name") != name:
-                raise ApiError(409, "no-such-label")
+            name = self._repo_label(session, repo, digest)
             if name not in label_names(self.github.add_label(session.token, repo, number, name)):
                 raise ApiError(502, "github")
         except GitHubError as exc:
@@ -1531,6 +1528,24 @@ class Actions:
                 self.sign_out(session.session_id)
             raise github_failure(exc) from None
         return "labelled"
+
+    def _repo_label(self, session: Session, repo: str, digest: str) -> str:
+        for page in range(1, LABEL_PAGES + 1):
+            labels = self.github.repo_labels(session.token, repo, page)
+            name = label_named(label_names(labels), digest)
+            if name is not None:
+                return name
+            if len(labels) < LABEL_PAGE:
+                break
+        raise ApiError(409, "no-such-label")
+
+
+def label_digest(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def label_named(names: set[str], digest: str) -> str | None:
+    return next((name for name in names if label_digest(name) == digest), None)
 
 
 def label_names(labels: object) -> set[str]:
@@ -1851,6 +1866,9 @@ def ticket_row(status: dict, repo: object, ticket_id: object) -> dict:
 
 LABEL_REF = re.compile(rf"({REPO.pattern})#({ISSUE_NUMBER.pattern})")
 LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
+LABEL_HASH = re.compile(r"[0-9a-f]{16}")
+LABEL_PAGE = 100
+LABEL_PAGES = 10
 
 
 def open_blocker(status: dict, repo: str, number: int) -> bool:
@@ -1870,6 +1888,7 @@ def open_blocker(status: dict, repo: str, number: int) -> bool:
 class ReadyIntake(NamedTuple):
     repo: str
     label: str
+    digest: str
     trusted: frozenset[str]
 
 
@@ -1883,10 +1902,11 @@ def ready_intake(status: dict, repo: str) -> ReadyIntake:
             ready = row.get("ready")
             if (
                 isinstance(ready, dict) and isinstance(ready.get("label"), str) and ready["label"]
+                and isinstance(ready.get("label_hash"), str) and LABEL_HASH.fullmatch(ready["label_hash"])
                 and isinstance(ready.get("trusted"), list)
             ):
                 return ReadyIntake(
-                    row["repo"], ready["label"],
+                    row["repo"], ready["label"], ready["label_hash"],
                     frozenset(login for login in ready["trusted"] if isinstance(login, str)),
                 )
     raise ApiError(409, "no-ready-label")
@@ -2912,13 +2932,16 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         entry = {"at": at, "login": session.login, "op": _audit_value(payload.get("op")),
                  "ref": _audit_value(payload.get("ref")), "label": None}
         audit: Audit = self.server.audit  # type: ignore[attr-defined]
+        outcome: dict = {"result": "internal"}
         try:
             result = self._apply_label(actions, session, payload, entry)
+            outcome = {"result": result}
         except ApiError as exc:
             status = {"github_status": exc.body["github_status"]} if "github_status" in exc.body else {}
-            audit.append({**entry, "result": exc.body["error"], **status})
+            outcome = {"result": exc.body["error"], **status}
             raise
-        audit.append({**entry, "result": result})
+        finally:
+            audit.append({**entry, **outcome})
         return (201 if result == "labelled" else 200), {"result": result, "label": entry["label"]}, []
 
     def _apply_label(self, actions: Actions, session: Session, payload: dict, entry: dict) -> str:
@@ -2939,7 +2962,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         entry["label"] = ready.label
         if session.login not in ready.trusted:
             raise ApiError(403, "not-trusted")
-        return actions.label_issue(session, ready.repo, number, ready.label)
+        return actions.label_issue(session, ready.repo, number, ready.digest)
 
     def _settings(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
