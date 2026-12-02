@@ -1643,6 +1643,7 @@ def test_the_fast_pass_matches_the_decoded_pass(tmp_path: Path, monkeypatch) -> 
         assert dashboard._redact_pass(text) == dashboard._decoded_pass(text), text
 
 
+@pytest.mark.serial
 def test_redacting_a_multi_thousand_row_snapshot_is_five_times_faster(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1666,6 +1667,7 @@ def test_redacting_a_multi_thousand_row_snapshot_is_five_times_faster(
     assert slow / fast >= 5, (slow, fast)
 
 
+@pytest.mark.serial
 def test_a_multi_thousand_row_snapshot_builds_five_times_faster(tmp_path: Path, monkeypatch) -> None:
     db, log = _many_rows(tmp_path, 2000)
     cached = dashboard.redact
