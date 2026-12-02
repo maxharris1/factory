@@ -10,7 +10,7 @@ from typing import get_args
 
 import pytest
 
-from lib import cli, job_detail
+from lib import cli, exposure, job_detail
 from lib.factory_md import FactoryConfig, parse_factory_md, trust_front_matter_changed
 from lib.orchestrate import RouteError, RouteRequest, choose_route
 from lib.pstack_pin import ROOT
@@ -609,6 +609,18 @@ def test_the_shipped_gemini_waiter_command_gets_the_routed_model_and_effort(tmp_
     assert routing_argv_for_detail(command, harness="gemini", detail=detail) == [
         *command, "--model", "gemini-4-neon", "--effort", "high",
     ]
+
+
+@pytest.mark.parametrize("pinned", [[], ["--effort", "low"], ["--effort=low"]])
+def test_a_gemini_flash_review_launches_agy_without_effort(tmp_path: Path, pinned: list[str]) -> None:
+    command = [*_shipped_waiter_command(tmp_path, "waiter-gemini-bot.example.yml", "gemini-bot"), *pinned]
+    detail = json.dumps({
+        "action": "review",
+        "routing": {"reviewer": "gemini", "reviewer_model": "gemini-3.8-flash", "reviewer_effort": "medium"},
+    })
+    launched = routing_argv_for_detail(command, harness="gemini", detail=detail)
+    assert launched == [*command[: len(command) - len(pinned)], "--model", "gemini-3.8-flash"]
+    assert exposure.parsed(launched, "gemini") == exposure.Chosen("gemini-3.8-flash", "unknown")
 
 
 @pytest.mark.parametrize("prompt_option", ["-p", "--print", "--prompt"])
