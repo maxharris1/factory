@@ -226,14 +226,19 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "global.fetch = (url, opts) => {",
     "const apiCalls = [];\n"
     "const posts = [];\n"
+    "let actInflight = 0;\n"
+    "let maxInflight = 0;\n"
     "global.fetch = (url, opts) => {\n"
     "  if (String(url).startsWith('/api/')) {\n"
     "    apiCalls.push(url);\n"
     "    if (opts.method === 'POST') posts.push({url, body: JSON.parse(opts.body)});\n"
-    "    const answer = (evalsAnswer || {})[url];\n"
+    "    let answer = (evalsAnswer || {})[url];\n"
+    "    if (Array.isArray(answer)) answer = answer.shift();\n"
     "    if (!answer) return Promise.reject(new Error('offline'));\n"
+    "    const act = url === '/api/act';\n"
+    "    if (act) { actInflight += 1; maxInflight = Math.max(maxInflight, actInflight); }\n"
     "    return Promise.resolve({ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
-    "      json: () => Promise.resolve(answer.body)});\n"
+    "      json: () => { if (act) actInflight -= 1; return Promise.resolve(answer.body); }});\n"
     "  }",
 ).replace(
     "    } else if (kind === 'press') {",
@@ -253,6 +258,15 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      steps.push({force: arg, disabled: !!node.disabled});\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'double') {\n"
+    "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+    "      fire(node, 'click');\n"
+    "      fire(node, 'click');\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'value') {\n"
+    "      steps.push({value: document.activeElement ? document.activeElement.value : null});\n"
+    "    } else if (kind === 'fetches') {\n"
+    "      steps.push({fetches});\n"
     "    } else if (kind === 'timers') {\n"
     "      timers.splice(0).forEach(fn => fn());\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
@@ -261,7 +275,7 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
     "const timers = [];\n"
     "global.setTimeout = (fn, ms) => { (ms === 1500 ? polls : timers).push(fn); return 0; };",
-).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, fetches,")
+).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches,")
 SESSION = {"/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "c"}}}
 SIGNED_OUT = {"/api/session": {"status": 200, "body": {"signed_in": False}}}
 ASK_URL = "/api/ask?repo=acme%2Fapp&id=C1"
@@ -952,7 +966,7 @@ def test_every_kind_of_wait_has_a_chip() -> None:
     assert set(inbox.CHIPS) == {why for kind in inbox.KINDS for why in kind.whys}
 
 
-ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Let the driver decide", "for all",
+ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Let the driver decide", "for all 11",
                     "Claude is on these", "no CI runner", "Change the criterion", "Take it", "factory#796", "AUT-2288",
                     "were not captured", "Claude, the driver", "yours: answer it", "You can take any of them",
                     "factory#782", "factory#797", "factory#798", "owns these 29", "for this mock-up",
@@ -964,7 +978,7 @@ def _main(html: str) -> str:
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted", "driver_alone", "driver_and_yours"])
+@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted", "repeats", "driver_alone", "driver_and_yours"])
 def test_no_artboard_sample_or_placeholder_is_rendered(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     main = _main(render_pages(snapshot)["inbox.html"])
@@ -1004,6 +1018,153 @@ def test_inbox_css_takes_the_artboards_values() -> None:
                  '.in-own[data-owner="machine"]', ".in-opt-does", ".in-facts",
                  ".in-cause{padding:14px 12px}", ".in-cause-link", "margin-left:0", ".in-fk,.in-fv{flex:1 1 100%}"):
         assert rule in phone, rule
+
+
+BULK_NOTE = "Another round from Mission Control."
+OPEN_BULK = ["click", {"cls": "in-bulk-btn"}]
+
+
+def _repeats(template: dict, n: int, actions: tuple[str, ...] = ("another-round", "close", "hand-off")) -> list[dict]:
+    return [_waiting(template, "repeat-stop", comment_id=f"C{k}", ticket_id=f"R-{k}", actions=actions)
+            for k in range(1, n + 1)]
+
+
+@pytest.fixture(scope="module")
+def repeats(seeded: dict) -> dict:
+    return _with_rows(seeded, _repeats(seeded["tickets"][0], 3))
+
+
+def _bulk(tmp_path: Path, snapshot: dict, api: dict, actions: list) -> dict:
+    return run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                       ["in-list", "in-card"], [["settle", None], *actions], evals=api)
+
+
+def _triggers(html: str) -> list[str]:
+    return re.findall(r'<div class="in-bulk"><button class="in-bulk-btn" type="button">([^<]*)</button></div>', html)
+
+
+def _ids(html: str) -> list[str]:
+    return [htmllib.unescape(shown) for shown in re.findall(r'<span class="in-id">([^<]*)</span>', html)]
+
+
+def _results(html: str) -> list[str]:
+    return [htmllib.unescape(re.sub(r"<[^>]*>", "", shown))
+            for shown in re.findall(r'<span class="in-bulk-res">(.*?)</span></li>', html)]
+
+
+@needs_node
+@pytest.mark.parametrize(("offers", "button"), [
+    ((), None),
+    ((True,), None),
+    ((True, True), "Another round for all 2 repeats"),
+    ((True, True, True), "Another round for all 3 repeats"),
+    ((True, False, False), None),
+])
+def test_the_bulk_button_needs_two_actionable_repeat_stops(tmp_path: Path, seeded: dict, offers: tuple[bool, ...],
+                                                           button: str | None) -> None:
+    rows = _repeats(seeded["tickets"][0], len(offers))
+    for row, offered in zip(rows, offers):
+        row["actions"] = ["another-round", "close"] if offered else ["close"]
+    list_html = _bulk(tmp_path, _with_rows(seeded, rows), SESSION, [])["html"]["in-list"]
+    assert _triggers(list_html) == ([button] if button else [])
+    assert ("in-bulk" in list_html) == bool(button)
+
+
+@needs_node
+@pytest.mark.parametrize("session", [SIGNED_OUT, {}])
+def test_signed_out_draws_no_bulk_button(tmp_path: Path, repeats: dict, session: dict) -> None:
+    list_html = _bulk(tmp_path, repeats, session, [])["html"]["in-list"]
+    assert "in-bulk" not in list_html
+    assert list_html == _list(render_pages(repeats)["inbox.html"])
+
+
+@needs_node
+def test_the_bulk_card_lists_the_tickets_and_sends_nothing_until_accepted(tmp_path: Path, seeded: dict,
+                                                                          repeats: dict) -> None:
+    more = _bumped(_with_rows(seeded, _repeats(seeded["tickets"][0], 4)))
+    out = _bulk(tmp_path, repeats, SESSION, [OPEN_BULK, ["settle", None], ["value", None], ["snap", ["in-card"]],
+                                             ["poll", more], ["settle", None], ["snap", ["in-list", "in-card"]],
+                                             ["button", "Cancel"]])
+    opened, polled = [step["snap"] for step in out["steps"] if "snap" in step]
+    listed = _ids(_list(render_pages(repeats)["inbox.html"]))
+    assert len(listed) == 3
+    assert _ids(opened["in-card"]) == listed
+    assert "Another round for 3 tickets" in opened["in-card"]
+    assert {"value": BULK_NOTE} in out["steps"]
+    assert _ids(polled["in-card"]) == listed
+    assert _triggers(polled["in-list"]) == ["Another round for all 4 repeats"]
+    assert out["html"]["in-card"] == EMPTY_CARD
+    assert out["posts"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("words", ["", "   ", "\n\t "])
+def test_bulk_send_is_disabled_with_a_blank_note(tmp_path: Path, repeats: dict, words: str) -> None:
+    api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _bulk(tmp_path, repeats, api, [OPEN_BULK, ["settle", None], ["type", words], ["force", "Send to all 3"]])
+    assert out["steps"][-1] == {"force": "Send to all 3", "disabled": True}
+    assert out["posts"] == []
+
+
+@needs_node
+def test_bulk_sends_one_act_per_ticket_in_order_and_shows_each_result(tmp_path: Path, seeded: dict) -> None:
+    rows = _repeats(seeded["tickets"][0], 5)
+    rows[-1]["wait"]["comment_id"] = None
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}},
+               {"status": 409, "body": {"error": "changed"}},
+               {"status": 409, "body": {"error": "already-answered"}},
+               {"status": 409, "body": {"error": "not-applicable"}},
+               {"status": 502, "body": {"error": "github", "github_status": 502}}]
+    out = _bulk(tmp_path, _with_rows(seeded, rows), SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["button", "Send to all 5"], ["settle", None]])
+    assert out["posts"] == [{"url": ACT_URL, "body": {
+        "repo": "acme/app", "ticket_id": f"R-{k}", "action": "another-round", "expect_state": "waiting-max",
+        "expect_why": "repeat-stop", "expect_comment_id": f"C{k}" if k < 5 else None, "words": BULK_NOTE}}
+        for k in range(1, 6)]
+    assert out["maxInflight"] == 1
+    card = out["html"]["in-card"]
+    assert _results(card) == ["posted the comment ↗", "changed", "already answered", "not applicable",
+                              "refused: GitHub refused the comment (HTTP 502)."]
+    assert f'href="{COMMENT_URL}"' in card
+    for code in ("already-answered", "not-applicable", "error"):
+        assert code not in out["text"]["in-card"], code
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "body"), [
+    (401, {"error": "no-session"}),
+    (403, {"error": "csrf"}),
+    (502, {"error": "github", "github_status": 401}),
+    (403, {"error": "wrong-author"}),
+])
+def test_bulk_reads_an_ended_sign_in_and_goes_on(tmp_path: Path, repeats: dict, status: int, body: dict) -> None:
+    answers = [{"status": status, "body": body}] + [{"status": 201, "body": {"url": COMMENT_URL}}] * 2
+    out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["button", "Send to all 3"], ["settle", None]])
+    assert len(out["posts"]) == 3
+    assert _results(out["html"]["in-card"]) == ["refused: Your GitHub sign-in has ended.",
+                                                "posted the comment ↗", "posted the comment ↗"]
+
+
+@needs_node
+@pytest.mark.parametrize(("errors", "polls"), [(("changed", "already-answered", None), 1), ((None, None, None), 0)])
+def test_bulk_polls_once_on_changed_or_already_answered(tmp_path: Path, repeats: dict,
+                                                        errors: tuple[str | None, ...], polls: int) -> None:
+    answers = [{"status": 409, "body": {"error": error}} if error else {"status": 201, "body": {"url": COMMENT_URL}}
+               for error in errors]
+    out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["fetches", None], ["button", "Send to all 3"], ["settle", None],
+                 ["fetches", None]])
+    before, after = [step["fetches"] for step in out["steps"] if "fetches" in step]
+    assert after - before == polls
+    assert len(out["posts"]) == 3
+
+
+@needs_node
+def test_bulk_double_click_sends_once(tmp_path: Path, repeats: dict) -> None:
+    api = SESSION | {ACT_URL: [{"status": 201, "body": {"url": COMMENT_URL}}] * 6}
+    out = _bulk(tmp_path, repeats, api, [OPEN_BULK, ["settle", None], ["double", "Send to all 3"], ["settle", None]])
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2", "R-3"]
 
 
 PACK = Path(__file__).resolve().parent / "fixtures/dashboard_inbox_driver/status.json"
