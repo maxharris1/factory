@@ -39,6 +39,7 @@ from lib.qa_evidence import (
 from lib.qa_runners import (
     AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
+from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
 
@@ -58,17 +59,8 @@ DEFAULT_MAX_CLOUD_LANES = 10
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
-_LOG_URL = re.compile(r"(?:https?|s3)://\S+", re.IGNORECASE)
-_LOG_SECRET = re.compile(
-    r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
-    re.IGNORECASE,
-)
-
-
 def _safe_log_detail(exc: Exception, *, max_len: int = 240) -> str:
-    text = _LOG_URL.sub("<url>", str(exc))
-    text = _LOG_SECRET.sub("<redacted>", text)
-    return re.sub(r"\s+", " ", text).strip()[:max_len]
+    return _sanitize_error_text(str(exc), max_len=max_len)
 
 
 _WORDS = {

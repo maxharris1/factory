@@ -26,6 +26,7 @@ from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     Decision, LaneRow, QaWorker, Stale, audited, decide, newest, plan_slices, qa_id, render_comment, s_id, save_name,
+    _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
@@ -2512,3 +2513,48 @@ def test_runner_failover_logs_sanitized_cause(tmp_path: Path) -> None:
     assert len(moved) == 1
     assert "NOPE" not in moved[0]
     assert "https://" not in moved[0]
+
+
+@pytest.mark.parametrize(
+    "raw, leaked",
+    [
+        ("Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk", "dXNlcjpmYWtlLXBhc3N3b3Jk"),
+        ("Cookie: session=fake-cookie-value", "fake-cookie-value"),
+        ("Set-Cookie: session=fake-set-cookie-value; HttpOnly", "fake-set-cookie-value"),
+        ("login failed password=fake-password-value", "fake-password-value"),
+        ('{"api_key": "fake-api-key-value"}', "fake-api-key-value"),
+        ('{"token": "fake-json-token-value"}', "fake-json-token-value"),
+        ('{"secret": "fake-json-secret-value"}', "fake-json-secret-value"),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIFakePrivateKeyOnlyForTests\n-----END RSA PRIVATE KEY-----",
+            "MIIFakePrivateKeyOnlyForTests",
+        ),
+        ("auth ghp_FakeGitHubPatValueForTests", "ghp_FakeGitHubPatValueForTests"),
+        ("auth gho_FakeGitHubOauthValueForTests", "gho_FakeGitHubOauthValueForTests"),
+        ("auth github_pat_FakeFineGrainedValue12", "github_pat_FakeFineGrainedValue12"),
+        ("clone ssh://user:fake-ssh-pass@host.example/repo.git", "fake-ssh-pass"),
+        ("fetch ftp://user:fake-ftp-pass@host.example/file", "fake-ftp-pass"),
+    ],
+)
+def test_safe_log_detail_redacts_each_secret_pattern(raw: str, leaked: str) -> None:
+    assert leaked not in _safe_log_detail(Exception(raw))
+
+
+def test_requeue_log_redacts_authorization_and_credential_urls(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        RunnerOutage(
+            "timed out Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk "
+            "ssh://user:fake-ssh-pass@host.example/repo.git"
+        )
+    )
+    job = lab.enqueue(ids=1)
+    lab.tick()
+
+    requeued = [line for line in lines if f"qa job {job}: requeued claude-cloud: RunnerOutage: " in line]
+    assert len(requeued) == 1
+    assert "dXNlcjpmYWtlLXBhc3N3b3Jk" not in requeued[0]
+    assert "fake-ssh-pass" not in requeued[0]

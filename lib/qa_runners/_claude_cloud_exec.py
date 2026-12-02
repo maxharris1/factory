@@ -77,8 +77,21 @@ _MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63}
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
 _URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", re.IGNORECASE)
 _LOCATION_IN_TEXT = re.compile(r"'[^'\n]*/[^'\n]*'|[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+# PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
+_KEY_BLOCK = re.compile(
+    r"-----\s*BEGIN [A-Z0-9 ]{1,60}-----[\s\S]*?(?:-----\s*END [A-Z0-9 ]{1,60}-----|\Z)"
+)
 _SECRET_IN_TEXT = re.compile(
-    r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
+    r"(?:"
+    r"(?:(?:Proxy-)?Authorization|Cookie|Set-Cookie)[\"']?\s*[:=]\s*[^\r\n]+"
+    r"|(?:password|passwd|pwd|passphrase|secret|api[_-]?key|token)[\"']?\s*[:=]\s*"
+    r"(?:\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?|[^\s,;}\]]+)"
+    r"|sk-ant-[A-Za-z0-9_-]+"
+    r"|Bearer\s+\S+"
+    r"|gh[pousr]_[A-Za-z0-9_]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+"
+    r")",
     re.IGNORECASE,
 )
 _USAGE_LIMIT_PATTERNS = (
@@ -320,6 +333,7 @@ def _looks_like_trust_prompt(text: str) -> bool:
 
 def _sanitize_error_text(text: str, *, max_len: int = 240) -> str:
     cleaned = _strip_ansi(text.encode("utf-8", errors="replace").decode("utf-8"))
+    cleaned = _KEY_BLOCK.sub("<redacted>", cleaned)
     cleaned = _URL_IN_TEXT.sub("<url>", cleaned)
     cleaned = _SECRET_IN_TEXT.sub("<redacted>", cleaned)
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]

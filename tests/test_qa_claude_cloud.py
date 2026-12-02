@@ -204,6 +204,18 @@ if "--cloud" in argv:
         sys.stdout.flush()
         time.sleep(30)
         sys.exit(124)
+    if mode.get("trust_prompt") == "split":
+        packed = {PACKED_TRUST_PROMPT!r}.replace({PACKED_WORKSPACE!r}, os.getcwd())
+        esc, rest = packed[0], packed[1:]
+        marker = "Quicksafetycheck"
+        at = rest.index(marker)
+        chunks = [esc, rest[:at], rest[at:at + len(marker) // 2], rest[at + len(marker) // 2:]]
+        for chunk in chunks:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+            time.sleep(0.05)
+        time.sleep(30)
+        sys.exit(124)
     if mode.get("trust_prompt"):
         sys.stdout.write(
             "\\x1b[1mAccessing workspace\\x1b[0m\\n"
@@ -3420,8 +3432,20 @@ def test_remote_exec_detects_packed_trust_prompt_and_fails_fast(tmp_path: Path) 
     transport, bot_state = _bot_transport(tmp_path)
     (bot_state / "mode.json").write_text(json.dumps({"trust_prompt": "packed"}), encoding="utf-8")
 
+    started = time.monotonic()
     with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
         _ssh_runner(tmp_path, transport).launch(_lane("lane-packed-remote"))
+    assert time.monotonic() - started < 10
+
+
+def test_remote_exec_detects_trust_prompt_when_markers_and_ansi_split_across_reads(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    (bot_state / "mode.json").write_text(json.dumps({"trust_prompt": "split"}), encoding="utf-8")
+
+    started = time.monotonic()
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+        _ssh_runner(tmp_path, transport).launch(_lane("lane-split-remote"))
+    assert time.monotonic() - started < 10
 
 
 def test_remote_timeout_includes_sanitized_pty_output_without_leaking_links() -> None:
@@ -3441,3 +3465,71 @@ def test_remote_timeout_includes_sanitized_pty_output_without_leaking_links() ->
     assert "output: Waiting on prompt <url> <redacted>" in message
     assert "TOPSECRET" not in message
     assert "sk-ant-secret123" not in message
+
+
+# Fake values only. Each leaked fragment must be absent from the shared redactor's output.
+_SECRET_PATTERNS = (
+    ("Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk", "dXNlcjpmYWtlLXBhc3N3b3Jk"),
+    ("Cookie: session=fake-cookie-value", "fake-cookie-value"),
+    ("Set-Cookie: session=fake-set-cookie-value; HttpOnly", "fake-set-cookie-value"),
+    ("login failed password=fake-password-value", "fake-password-value"),
+    ('{"api_key": "fake-api-key-value"}', "fake-api-key-value"),
+    ('{"token": "fake-json-token-value"}', "fake-json-token-value"),
+    ('{"secret": "fake-json-secret-value"}', "fake-json-secret-value"),
+    (
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIFakePrivateKeyOnlyForTests\n-----END RSA PRIVATE KEY-----",
+        "MIIFakePrivateKeyOnlyForTests",
+    ),
+    ("auth ghp_FakeGitHubPatValueForTests", "ghp_FakeGitHubPatValueForTests"),
+    ("auth gho_FakeGitHubOauthValueForTests", "gho_FakeGitHubOauthValueForTests"),
+    ("auth github_pat_FakeFineGrainedValue12", "github_pat_FakeFineGrainedValue12"),
+    ("clone ssh://user:fake-ssh-pass@host.example/repo.git", "fake-ssh-pass"),
+    ("fetch ftp://user:fake-ftp-pass@host.example/file", "fake-ftp-pass"),
+)
+
+
+@pytest.mark.parametrize("raw, leaked", _SECRET_PATTERNS)
+def test_shared_sanitize_error_text_redacts_each_secret_pattern(raw: str, leaked: str) -> None:
+    assert leaked not in _claude_cloud_exec._sanitize_error_text(raw)
+    assert leaked not in claude_cloud._sanitize_error_text(raw)
+
+
+def test_remote_timeout_redacts_authorization_and_credential_urls() -> None:
+    reply = _reply(
+        "timeout",
+        error="claude --cloud launch timed out",
+        output="Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk ssh://user:fake-ssh-pass@host.example/repo.git",
+    )
+    helper = _RemoteHelper(BOT_TARGET, _FakeTransport(reply=reply))
+
+    with pytest.raises(RunnerOutage) as exc_info:
+        helper.run(
+            _claude_cloud_exec.VersionRequest(claude_binary="claude", config_dir=None, timeout=5.0),
+            timeout=10.0,
+        )
+    message = str(exc_info.value)
+    assert "dXNlcjpmYWtlLXBhc3N3b3Jk" not in message
+    assert "fake-ssh-pass" not in message
+    assert "output:" in message
+
+
+def test_local_timeout_includes_sanitized_pty_output(tmp_path: Path) -> None:
+    def fake_run_pty(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            argv,
+            1,
+            output=(
+                "Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk "
+                "ssh://user:fake-ssh-pass@host.example/repo.git "
+                "password=fake-password-value"
+            ),
+        )
+
+    runner, _ = _runner(tmp_path, launch_timeout=15, run_pty=fake_run_pty)
+    with pytest.raises(RunnerOutage) as exc_info:
+        runner.launch(_lane())
+    message = str(exc_info.value)
+    assert "dXNlcjpmYWtlLXBhc3N3b3Jk" not in message
+    assert "fake-ssh-pass" not in message
+    assert "fake-password-value" not in message
+    assert "output:" in message
