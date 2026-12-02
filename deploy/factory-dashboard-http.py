@@ -1508,8 +1508,6 @@ class Actions:
             raise github_failure(exc) from None
 
     def label_issue(self, session: Session, repo: str, number: int, name: str) -> str:
-        """Add `name` to an open issue as the approver: `labelled`, or
-        `already` with nothing written when the issue carries it."""
         try:
             issue = self.github.issue(session.token, repo, number)
             if "pull_request" in issue:
@@ -1519,11 +1517,13 @@ class Actions:
             if name in label_names(issue.get("labels")):
                 return "already"
             try:
-                self.github.repo_label(session.token, repo, name)
+                found = self.github.repo_label(session.token, repo, name)
             except GitHubError as exc:
                 if exc.status == 404:
                     raise ApiError(409, "no-such-label") from None
                 raise
+            if found.get("name") != name:
+                raise ApiError(409, "no-such-label")
             if name not in label_names(self.github.add_label(session.token, repo, number, name)):
                 raise ApiError(502, "github")
         except GitHubError as exc:
@@ -1854,9 +1854,8 @@ LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 
 
 def open_blocker(status: dict, repo: str, number: int) -> bool:
-    """Whether a waiting feeder item in the snapshot names repo#number as an
-    open blocker: a ticket entry with no note (a note marks it unreadable,
-    missing or closed)."""
+    """Whether a waiting feeder item names repo#number as a blocker the feeder
+    read as open, which `_blocked_by` writes as a ticket with no note."""
     feeder = status.get("feeder")
     items = feeder.get("items") if isinstance(feeder, dict) else None
     wanted = f"{repo}#{number}".casefold()
@@ -1868,10 +1867,13 @@ def open_blocker(status: dict, repo: str, number: int) -> bool:
     )
 
 
-def ready_intake(status: dict, repo: str) -> tuple[str, dict]:
-    """The snapshot's project row for repo, as its own repo name and its
-    `ready`: the label the feeder reads its GitHub intake by and the logins
-    it trusts to apply it."""
+class ReadyIntake(NamedTuple):
+    repo: str
+    label: str
+    trusted: frozenset[str]
+
+
+def ready_intake(status: dict, repo: str) -> ReadyIntake:
     projects = status.get("projects")
     for row in projects if isinstance(projects, list) else []:
         if (
@@ -1883,7 +1885,10 @@ def ready_intake(status: dict, repo: str) -> tuple[str, dict]:
                 isinstance(ready, dict) and isinstance(ready.get("label"), str) and ready["label"]
                 and isinstance(ready.get("trusted"), list)
             ):
-                return row["repo"], ready
+                return ReadyIntake(
+                    row["repo"], ready["label"],
+                    frozenset(login for login in ready["trusted"] if isinstance(login, str)),
+                )
     raise ApiError(409, "no-ready-label")
 
 
@@ -2930,11 +2935,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         status = read_status(self.server.source)  # type: ignore[attr-defined]
         if not open_blocker(status, repo, number):
             raise ApiError(404, "not-in-snapshot")
-        repo, ready = ready_intake(status, repo)
-        entry["label"] = ready["label"]
-        if session.login not in ready["trusted"]:
+        ready = ready_intake(status, repo)
+        entry["label"] = ready.label
+        if session.login not in ready.trusted:
             raise ApiError(403, "not-trusted")
-        return actions.label_issue(session, repo, number, ready["label"])
+        return actions.label_issue(session, ready.repo, number, ready.label)
 
     def _settings(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None

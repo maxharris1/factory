@@ -1,8 +1,3 @@
-"""POST /api/label (#2608): the approver labels an open GitHub blocker that a
-waiting feeder item names, with his own session, so the feeder picks it up.
-The server runs on loopback against the FakeGitHub of test_dashboard_http,
-and the feeder's own intake read goes to that same fake."""
-
 import json
 import urllib.request
 from pathlib import Path
@@ -34,14 +29,16 @@ from tests.test_dashboard_http import (  # noqa: F401
 READY = "factory:ready"
 WARY = "maxharris1/wary"
 BARE = "maxharris1/bare"
+CASED = "maxharris1/cased"
 LINEAR = "maxharris1/aut0"
-WAITING = "waiting on #7, #8 (status unreadable), #9, #10, #14, AUT-9, maxharris1/wary#3, maxharris1/bare#5"
+WAITING = "waiting on #7, #8 (status unreadable), #9, #10, #14, AUT-9, maxharris1/wary#3, maxharris1/bare#5, maxharris1/cased#6"
 LABEL_SNAPSHOT = {
     **SNAPSHOT,
     "projects": [
         {"repo": REPO, "ready": {"label": READY, "trusted": ["maxharris1"]}},
         {"repo": WARY, "ready": {"label": READY, "trusted": ["someone-else"]}},
         {"repo": BARE, "ready": {"label": READY, "trusted": ["maxharris1"]}},
+        {"repo": CASED, "ready": {"label": READY, "trusted": ["maxharris1"]}},
         {"repo": LINEAR, "ready": None},
     ],
     "feeder": {"items": [
@@ -62,7 +59,8 @@ def open_issue(**extra) -> dict:
 def label_client(serve_actions, fake_github: FakeGitHub, actions_site: Path, audit: Path, monkeypatch):
     (actions_site / "status.json").write_text(json.dumps(LABEL_SNAPSHOT), encoding="utf-8")
     monkeypatch.setattr(server_module, "clock", lambda: WINTER)
-    fake_github.repo_labels = {REPO: {READY, "bug"}, WARY: {READY}, BARE: {"bug"}, LINEAR: {READY}}
+    fake_github.repo_labels = {REPO: {READY, "bug"}, WARY: {READY}, BARE: {"bug"},
+                               CASED: {"Factory:Ready"}, LINEAR: {READY}}
     fake_github.issues = {
         (REPO, 7): open_issue(title="Blocker", body="Fix lib/x.py."),
         (REPO, 9): open_issue(state="closed"),
@@ -70,6 +68,7 @@ def label_client(serve_actions, fake_github: FakeGitHub, actions_site: Path, aud
         (REPO, 14): open_issue(labels=[READY], events=[(READY, "maxharris1")]),
         (WARY, 3): open_issue(),
         (BARE, 5): open_issue(),
+        (CASED, 6): open_issue(),
         (LINEAR, 2): open_issue(),
     }
     client = serve_actions(audit=audit)
@@ -141,6 +140,7 @@ def test_a_label_already_on_the_issue_writes_nothing(
     (f"{REPO}#9", 409, "closed", READY),
     (f"{REPO}#10", 409, "pull-request", READY),
     (f"{BARE}#5", 409, "no-such-label", READY),
+    (f"{CASED}#6", 409, "no-such-label", READY),
     (f"{LINEAR}#2", 409, "no-ready-label", None),
     ("#7", 400, "bad-ref", None),
     (7, 400, "bad-ref", None),

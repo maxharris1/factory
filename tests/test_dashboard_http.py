@@ -433,9 +433,11 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
                 self._reply(200, self._issue_json(found[1], int(found[2]), issue))
             return True
         found = re.fullmatch(r"/repos/([^/]+/[^/]+)/labels/([^/]+)", path)
-        if found and urllib.parse.unquote(found[2]) in fake.repo_labels.get(found[1], set()):
-            self._reply(200, {"name": urllib.parse.unquote(found[2])})
-            return True
+        wanted = urllib.parse.unquote(found[2]).casefold() if found else None
+        for name in fake.repo_labels.get(found[1], set()) if found else ():
+            if name.casefold() == wanted:
+                self._reply(200, {"name": name})
+                return True
         return False
 
     def _reply_list(self, payload: list) -> None:
