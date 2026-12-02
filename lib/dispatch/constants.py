@@ -108,6 +108,7 @@ RETRY_REJECTION_NOTES = {
     "rejected-retry-job-active": (
         "a job is already queued or running for the ticket; nothing to retry"
     ),
+    "rejected-retry-stopped": "the ticket was stopped by an approver; retry cannot clear it",
 }
 REBASE_REJECTION_NOTES = {
     "rejected-rebase-author": (

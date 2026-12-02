@@ -1193,5 +1193,5 @@ def test_activity_script_excludes_inbox_only_stop_actions() -> None:
     match = re.search(r"var ACT = (\{.*?\});", activity.SCRIPT)
     assert match is not None
     act = json.loads(match.group(1))
-    assert {"overrule", "split-stop"} <= set(ACTIONS)
-    assert set(act["label"]) == set(ACTIONS) - {"overrule", "split-stop"}
+    assert {"change-criterion", "overrule", "split-stop"} <= set(ACTIONS)
+    assert set(act["label"]) == set(ACTIONS) - {"change-criterion", "overrule", "split-stop"}

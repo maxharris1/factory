@@ -9,6 +9,7 @@ where a test needs a row the poller cannot produce.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -452,12 +453,17 @@ def test_a_database_without_the_holds_table_reads_null_hold(tmp_path: Path) -> N
     assert entry["hold"] is None
 
 
+def ready(label: str, *trusted: str) -> dict:
+    return {"label": label, "label_hash": hashlib.sha256(label.encode()).hexdigest()[:16],
+            "trusted": list(trusted)}
+
+
 @pytest.mark.parametrize(
     ("project", "expected"),
     [
         (
             Project("acme/widgets", factory_ref="main", intake=Intake(label="factory:ready")),
-            {"label": "factory:ready", "trusted": ["alice", "bob"]},
+            ready("factory:ready", "alice", "bob"),
         ),
         (
             Project(
@@ -465,7 +471,7 @@ def test_a_database_without_the_holds_table_reads_null_hold(tmp_path: Path) -> N
                 factory_ref="main",
                 intake=Intake(label="go", trusted=frozenset({"zed", "carol"})),
             ),
-            {"label": "go", "trusted": ["carol", "zed"]},
+            ready("go", "carol", "zed"),
         ),
         (
             Project(
@@ -473,7 +479,7 @@ def test_a_database_without_the_holds_table_reads_null_hold(tmp_path: Path) -> N
                 factory_ref="main",
                 intake=Intake(label="go", trusted=frozenset()),
             ),
-            {"label": "go", "trusted": []},
+            ready("go"),
         ),
         (
             Project(
@@ -529,7 +535,7 @@ def test_ready_is_published_exactly_when_the_feeder_reads_github_intake(
     assert errors == 0
     assert entry["tracker"] == tickets
     assert (entry["ready"] is not None) == ("acme/widgets" in read)
-    assert entry["ready"] == ({"label": "factory:ready", "trusted": ["alice"]} if tickets == "github" else None)
+    assert entry["ready"] == (ready("factory:ready", "alice") if tickets == "github" else None)
 
 
 def test_ready_does_not_wait_for_factory_md(tmp_path: Path) -> None:
@@ -541,7 +547,7 @@ def test_ready_does_not_wait_for_factory_md(tmp_path: Path) -> None:
     )
     entry = collect_snapshot(path, tmp_path / "poller.log", now=112.0, orch=orch)["projects"][0]
     assert entry["status"] == "unknown"
-    assert entry["ready"] == {"label": "factory:ready", "trusted": ["alice"]}
+    assert entry["ready"] == ready("factory:ready", "alice")
 
 
 SECRET = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"

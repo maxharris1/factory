@@ -23,7 +23,7 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_estimate
-from lib.queue import Job, JobRequest, SQLiteJobQueue
+from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
@@ -343,12 +343,14 @@ class PlanCoordinator:
                     SET stuck = 1, stuck_reason = 'plan-gaps-2',
                         stuck_source_comment_id = ?, timeout_seconds = ?
                     WHERE repo = ? AND ticket_id = ?
+                      AND NOT (stuck = 1 AND stuck_reason IS ?)
                     """,
                     (
                         comment.id,
                         ticket.job_timeout_minutes * 60,
                         ticket.repo.lower(),
                         ticket.ticket_id,
+                        STOPPED_BY_APPROVER,
                     ),
                 )
                 self.port._ensure_stuck_wake_in_transaction(

@@ -351,7 +351,7 @@ def _attention(snapshot: dict) -> str:
     return _panel("attention", "Needs attention", inner, count=label)
 
 
-_INBOX_ONLY = frozenset({"overrule", "split-stop"})
+_INBOX_ONLY = frozenset({"change-criterion", "overrule", "split-stop"})
 
 
 SCRIPT = _SCRIPT.replace("__ACT__", json.dumps(

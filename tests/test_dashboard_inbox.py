@@ -412,12 +412,15 @@ def test_repeat_and_capped_stops_list_another_round_overrule_and_split_in_order(
 
 
 @needs_node
-def test_an_unsat_stop_lists_fix_round_and_split_without_overrule(tmp_path: Path, seeded: dict) -> None:
+def test_an_unsat_stop_lists_change_the_criterion_fix_round_and_split_without_overrule(
+    tmp_path: Path, seeded: dict
+) -> None:
     names = applicable(Wait("unsat"), hand_off=True)
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id=None, actions=tuple(names)))
     out = _card(tmp_path, snapshot, SESSION)
     stop = {option.name: option.consequence for option in STOP_OPTIONS["unsat"]}
     assert out["tiles"] == [
+        ("Change the criterion", stop["Change the criterion"]),
         ("Fix round", inbox.OPTION_FOR_WHY[("another-round", "unsat")].consequence),
         ("Split", stop["Split"]),
         ("Close", inbox.OPTIONS["close"].consequence),
@@ -623,6 +626,7 @@ ACT_URL = "/api/act"
 HEAD = "a" * 40
 POSTED = "Posted. The factory acts on its next poll, usually within 4 minutes."
 ANSWER_LABEL = "Your answer, in your words. It is posted on the PR for the builder."
+CRITERION_LABEL = "The new wording of the criterion. The reviewer checks this head against it at the same round."
 QUESTION = {"kind": "questions", "questions": [{"text": "Which store?", "options": [], "default": None, "tag": None}]}
 
 
@@ -757,6 +761,28 @@ def test_send_is_disabled_with_blank_words(tmp_path: Path, seeded: dict, name: s
     assert out["steps"][-1] == {"force": "Send", "disabled": True}
     assert ACT_URL not in out["api"]
     assert POSTED not in out["text"]["in-card"]
+
+
+@needs_node
+def test_the_change_the_criterion_words_box_asks_for_the_new_wording(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id=None,
+                                      actions=("change-criterion", "another-round")))
+    out = _card(tmp_path, snapshot, SESSION, [["press", ["data-act", "change-criterion"]], ["settle", None]])
+    assert CRITERION_LABEL in out["text"]["in-card"]
+    assert f'aria-label="{CRITERION_LABEL}"' in out["html"]["in-card"]
+
+
+@needs_node
+def test_a_criterion_change_names_the_stop_it_was_opened_for_after_a_poll(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id="101",
+                                      actions=("change-criterion", "another-round")))
+    later = _bumped(snapshot)
+    later["tickets"][0]["wait"]["comment_id"] = "102"
+    api = SESSION | {ACT_URL: {"status": 409, "body": {"error": "already-answered"}}}
+    out = _send(tmp_path, snapshot, api, "change-criterion", "ac-1 allows 10 participants.",
+                [["poll", later], ["settle", None]])
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert (post["body"]["action"], post["body"]["expect_comment_id"]) == ("change-criterion", "101")
 
 
 @needs_node

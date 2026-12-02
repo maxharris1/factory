@@ -52,9 +52,11 @@ self-heal decision for each component (#2331, heal.published).
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
 An unreadable or not-yet-read factory.md is `unknown` with the reason.
-`ready` is {label, trusted} from orch.yml's intake label and the logins the
-feeder trusts, None when the feeder reads no GitHub intake for the project
-(Linear in orch.yml or factory.md, or no label). An unread factory.md does
+`ready` is {label, label_hash, trusted} from orch.yml's intake label and the
+logins the feeder trusts, None when the feeder reads no GitHub intake for the project
+(Linear in orch.yml or factory.md, or no label). `label_hash` is the first 16
+hex of the exact label's sha256 (32 hex would be redacted), so the label
+endpoint names the label `label` may show redacted. An unread factory.md does
 not clear it. `hold` is {label, approver} when the factory.md hold is
 honoured at ship, else None.
 
@@ -203,6 +205,7 @@ job whose ticket is not tracked has no record.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
 import os
@@ -1788,6 +1791,7 @@ def _projects(
         if label is not None:
             ready = {
                 "label": _clean(label),
+                "label_hash": hashlib.sha256(label.encode()).hexdigest()[:16],
                 "trusted": [_clean(login) for login in sorted(intake_trusted(orch, project))],
             }
         if row is None or row["reason"] is not None:
@@ -3149,7 +3153,7 @@ def _audit_value(value: object) -> object:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, list):
-        return [_clean(item, 60) for item in value[:20]]
+        return [_clean(item, 80) for item in value[:20]]
     return _clean(value, 200)
 
 

@@ -13,8 +13,19 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, device_requests, health, heal, settings_apply
+from lib import (
+    account_doctor,
+    dashboard,
+    device_deploy,
+    device_requests,
+    device_sync,
+    health,
+    heal,
+    self_deploy,
+    settings_apply,
+)
 from lib.device_requests import Host
+from lib.queue import SQLiteJobQueue
 from lib.settings_apply import Applier, LocalSpool, run_pass
 from tests.procs import alive
 from tests.test_heal import MACHINES_WITH_ACCOUNTS
@@ -80,7 +91,8 @@ class Restarts:
             return self.box.runner(argv, env, log_path)
         self.applier = dataclasses.replace(self.applier, run=run)
 
-    def cli(self, *flags: str, scripts: dict[str, str]) -> tuple[int, list[list[str]]]:
+    def cli(self, *flags: str, scripts: dict[str, str],
+            orch_db: bool = True) -> tuple[int, list[list[str]]]:
         self.box.deploy.mkdir()
         for name, effect in scripts.items():
             (self.box.deploy / name).write_text(FAKE_SERVICE + effect, encoding="utf-8")
@@ -96,7 +108,8 @@ class Restarts:
              "--machines", str(self.box.machines), "--deploy", str(self.box.deploy),
              "--config", str(config)],
             environ={"HOME": str(self.box.tmp), "PATH": "/usr/bin:/bin",
-                     "SERVICE_LOG": str(service_log), "ORCH_DB": str(self.box.tmp / "orch.db")},
+                     "SERVICE_LOG": str(service_log),
+                     **({"ORCH_DB": str(self.box.tmp / "orch.db")} if orch_db else {})},
             clock=lambda: NOW)
         ran = ([json.loads(line)["argv"][1:] for line in service_log.read_text().splitlines()]
                if service_log.exists() else [])
@@ -247,13 +260,54 @@ def test_an_unowned_waiter_is_pending_and_a_held_one_is_noted(tmp_path: Path) ->
     r.request("waiters")
     assert r.only() == {**r.box.audit()[0], "result": "pending", "error": None,
                         "restarted": ["waiter-claude-bot"],
-                        "pending": ["waiter-codex-bot owned by another account"]}
+                        "pending": ["waiter-codex-bot owned by another account"
+                                    " (no self-heal pass names it)"]}
 
     r = Restarts(tmp_path / "held", held=frozenset({"waiter:claude-bot"}))
     r.request("waiters")
     line = r.only()
     assert (line["result"], line["error"]) == ("applied", "waiter-claude-bot held stopped")
     assert line["restarted"] == ["waiter-codex-bot"]
+
+
+def test_another_accounts_waiter_is_pending_and_named(tmp_path: Path) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"waiter:claude-bot"}),
+                 owners={"waiter:codex-bot": "codex"})
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"], line["error"]) == (
+        "pending", ["waiter-codex-bot owned by codex"], None)
+
+
+def test_a_waiter_no_pass_names_is_pending_for_another_account(tmp_path: Path) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"waiter:claude-bot"}),
+                 owners={"waiter:claude-bot": "claude"})
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"]) == (
+        "pending", ["waiter-codex-bot owned by another account (no self-heal pass names it)"])
+
+
+def test_the_owner_named_comes_from_the_last_self_heal_pass(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    db = r.box.tmp / "orch.db"
+    health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(health.POLLER, "box", pid=1)
+    heal.publish([heal.Decision("waiter", "box", "codex-bot", "waiter:codex-bot", "none", "ok")],
+                 heal.Facts("box", frozenset({"waiter:codex-bot"}), db=db, account="codex"),
+                 NOW - 60, print)
+    r.observe("waiter-autostart-claude-bot")
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"]) == ("pending", ["waiter-codex-bot owned by codex"])
 
 
 @pytest.mark.parametrize(("component", "extra", "error"), [
@@ -431,3 +485,312 @@ def test_a_real_waiter_restart_request_leaves_a_running_job_alive(tmp_path: Path
             job.kill()
             job.wait()
         _cleanup(home)
+
+
+def test_the_running_account_is_never_named_as_another_account(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    db = r.box.tmp / "orch.db"
+    health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(health.POLLER, "box", pid=1)
+    heal.publish([heal.Decision("waiter", "box", "codex-bot", "waiter:codex-bot", "none", "ok")],
+                 heal.Facts("box", frozenset({"waiter:codex-bot"}), db=db, account=heal._login()),
+                 NOW - 60, print)
+    r.observe("waiter-autostart-claude-bot")
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"]) == (
+        "pending", ["waiter-codex-bot owned by another account (no self-heal pass names it)"])
+
+
+@pytest.mark.parametrize("owners", [{}, {"waiter:codex-bot": "a" * 32}])
+def test_the_dashboard_shows_a_pending_restart_whole(tmp_path: Path, owners: dict) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"waiter:claude-bot"}), owners=owners)
+    r.request("waiter:codex-bot")
+    line = r.only()
+
+    (row,) = dashboard._settings_results(r.box.state / settings_apply.AUDIT_NAME, None)
+
+    assert row["pending"] == line["pending"]
+
+
+OLD = "a" * 40
+NEW = "b" * 40
+
+
+class FakeDeploys:
+    def __init__(self, host: self_deploy.Outcome | None = None, remote: object = None):
+        self.host = host
+        self.remote_results = remote
+        self.calls: list[tuple[str, str]] = []
+
+    def orch_host(self, device: str) -> self_deploy.Outcome:
+        self.calls.append(("orch_host", device))
+        return self.host
+
+    def remote(self, device: str) -> list[device_deploy.Result] | None:
+        self.calls.append(("remote", device))
+        if isinstance(self.remote_results, Exception):
+            raise self.remote_results
+        return self.remote_results
+
+
+class Updates(Restarts):
+    def __init__(self, tmp_path: Path, *, host: self_deploy.Outcome | None = None,
+                 remote: object = None, **kwargs: object):
+        super().__init__(tmp_path, **kwargs)
+        self.deploys = FakeDeploys(host, remote)
+        self.applier = dataclasses.replace(self.applier, deploys=device_requests.Deploys(
+            orch_host=self.deploys.orch_host, remote=self.deploys.remote))
+
+    def update(self, device: str = "box", *, actor: str = "maxharris1", at: float = NOW,
+               **extra: object) -> str:
+        self.count += 1
+        rid = f"code-{self.count:04d}-abcdefghij"
+        body = {"id": rid, "actor": actor, "requested_at": heal.stamp(at), "target": "update-code",
+                "device": device, **extra}
+        path = self.box.spool / f"{rid}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        path.chmod(0o644)
+        return rid
+
+
+@pytest.mark.parametrize(("kind", "result", "error", "previous", "new"), [
+    (self_deploy.DEPLOYED, "applied", None, OLD[:12], NEW[:12]),
+    (self_deploy.UP_TO_DATE, "applied", None, OLD[:12], NEW[:12]),
+    (self_deploy.SKIPPED, "pending", "skipped: why", None, None),
+    (self_deploy.REFUSED, "refused", "refused: why", None, None),
+    (self_deploy.CONFLICT, "refused", "conflict: why", None, None),
+    (self_deploy.FETCH_FAILED, "failed", "fetch-failed: why", None, None),
+    (self_deploy.ROLLED_BACK, "failed", "rolled-back: why", None, None),
+    (self_deploy.INSTALL_FAILED, "failed", "install-failed: why", OLD[:12], NEW[:12]),
+    (self_deploy.WOULD_DEPLOY, "failed", "would-deploy: why", None, None),
+])
+def test_updating_the_orch_host_runs_its_deploy_and_reports_the_outcome(
+    tmp_path: Path, kind: str, result: str, error: str | None, previous: str | None, new: str | None
+) -> None:
+    r = Updates(tmp_path, host=self_deploy.Outcome(kind, "why", OLD, NEW))
+    rid = r.update()
+
+    line = r.only()
+
+    assert line == {**line, "id": rid, "target": "update-code", "device": "box", "field": "code",
+                    "result": result, "error": error, "previous": previous, "new": new,
+                    "restarted": [], "pending": []}
+    assert r.deploys.calls == [("orch_host", "box")]
+
+
+def deployed(state: str, bot: str = "claude-bot", detail: str = "",
+             sha: str | None = NEW, reachable: bool = True) -> device_deploy.Result:
+    harness = bot.removesuffix("-bot")
+    return device_deploy.Result(
+        device_deploy.Target("pc", harness, bot, "/srv/factory", None), state, detail, sha,
+        reachable)
+
+
+@pytest.mark.parametrize(("remote", "result", "error", "new"), [
+    ([deployed("synced"), deployed("synced", "codex-bot")], "applied", None, NEW[:12]),
+    ([deployed("synced"), deployed("unreachable", "codex-bot", "ssh failed", OLD, False)],
+     "refused", "pc is out of reach: ssh failed", None),
+    ([deployed("refused", detail="tracked files have local changes", sha=OLD),
+      deployed("synced", "codex-bot")],
+     "refused", "claude-bot: tracked files have local changes", None),
+    ([deployed("lagging", sha=OLD), deployed("deploying", "codex-bot", "busy", OLD)],
+     "pending", "claude-bot lagging; codex-bot deploying: busy", None),
+    (None, "pending", "a device deploy pass is running", None),
+    ([], "refused", "not in the pool", None),
+    (device_deploy.NoCheckout("cannot read the box checkout's HEAD or origin"),
+     "failed", "cannot read the box checkout's HEAD or origin", None),
+])
+def test_updating_a_remote_device_runs_the_device_deploy_for_it_alone(
+    tmp_path: Path, remote: object, result: str, error: str | None, new: str | None
+) -> None:
+    r = Updates(tmp_path, remote=remote)
+    r.update("pc")
+
+    line = r.only()
+
+    assert (line["result"], line["error"], line["previous"], line["new"]) == (
+        result, error, None, new)
+    assert (line["device"], line["field"]) == ("pc", "code")
+    assert r.deploys.calls == [("remote", "pc")]
+
+
+@pytest.mark.parametrize("state", sorted(device_sync.BLOCKS_HARNESS))
+def test_a_remote_device_out_of_reach_is_refused_as_out_of_reach_whatever_its_last_state(
+    tmp_path: Path, state: str
+) -> None:
+    r = Updates(tmp_path, remote=[deployed(state, detail="previous state", sha=OLD,
+                                           reachable=False)])
+    r.update("pc")
+
+    line = r.only()
+
+    assert (line["result"], line["error"], line["new"]) == (
+        "refused", "pc is out of reach: ssh failed", None)
+
+
+@pytest.mark.parametrize(("device", "actor", "at", "reach", "error"), [
+    ("box", "claude-bot", NOW, None, "not-approver"),
+    ("mac", "maxharris1", NOW, None, "unknown-device"),
+    ("box", "maxharris1", NOW - 16 * 60, None, "too-old"),
+    ("pc", "maxharris1", NOW, "pc is out of reach: exited 255", "pc is out of reach: exited 255"),
+])
+def test_an_update_that_may_not_run_is_refused_before_any_deploy(
+    tmp_path: Path, device: str, actor: str, at: float, reach: str | None, error: str
+) -> None:
+    r = Updates(tmp_path, host=self_deploy.Outcome(self_deploy.DEPLOYED, "", OLD, NEW),
+                remote=[deployed("synced")], reach=lambda name: reach)
+    r.update(device, actor=actor, at=at)
+
+    line = r.only()
+
+    assert (line["result"], line["error"]) == ("refused", error)
+    assert r.deploys.calls == []
+
+
+def test_without_deploys_an_update_is_unavailable(tmp_path: Path) -> None:
+    r = Updates(tmp_path)
+    r.applier = dataclasses.replace(r.applier, deploys=None)
+    r.update()
+
+    assert (r.only()["result"], r.box.audit()[0]["error"]) == ("refused", "update-unavailable")
+
+
+@pytest.mark.parametrize(("extra", "error"), [
+    ({"component": "poller"}, "bad-keys"),
+    ({"requested_at": "2026-13-45T10:00:00Z"}, "bad-requested_at"),
+    ({"device": 7}, "bad-device"),
+])
+def test_a_malformed_update_is_refused_by_name(tmp_path: Path, extra: dict, error: str) -> None:
+    r = Updates(tmp_path)
+    r.update(**extra)
+
+    assert (r.only()["error"], r.deploys.calls) == (error, [])
+
+
+def test_updates_apply_after_every_other_request_in_the_pass(tmp_path: Path) -> None:
+    r = Updates(tmp_path, host=self_deploy.Outcome(self_deploy.UP_TO_DATE, "", NEW, NEW))
+    update = r.update()
+    restart = r.request("poller")
+    assert update < restart
+
+    r.run()
+
+    assert [(line["id"], line["result"]) for line in r.box.audit()] == [
+        (restart, "applied"), (update, "applied")]
+
+
+def test_an_update_that_moved_the_orch_host_ends_the_pass(tmp_path: Path) -> None:
+    r = Updates(tmp_path, host=self_deploy.Outcome(self_deploy.DEPLOYED, "", OLD, NEW),
+                remote=[deployed("synced")])
+    here = r.update()
+    there = r.update("pc")
+
+    (entry,) = r.run()
+
+    assert entry.id == here and device_requests.moved_here(entry)
+    assert r.deploys.calls == [("orch_host", "box")]
+    (later,) = r.run()
+    assert (later.id, later.result) == (there, "applied")
+
+
+def test_an_update_that_left_the_orch_host_alone_does_not_end_the_pass(tmp_path: Path) -> None:
+    r = Updates(tmp_path, host=self_deploy.Outcome(self_deploy.UP_TO_DATE, "", NEW, NEW),
+                remote=[deployed("synced")])
+    r.update()
+    r.update("pc")
+
+    assert len(r.run()) == 2
+
+
+def test_an_applied_host_update_describes_the_commits(tmp_path: Path) -> None:
+    r = Updates(tmp_path, host=self_deploy.Outcome(self_deploy.DEPLOYED, "", OLD, NEW))
+    rid = r.update()
+
+    (entry,) = r.run()
+
+    assert settings_apply.describe(entry) == (
+        f"settings: {rid} applied update-code@box {OLD[:12]} -> {NEW[:12]}")
+
+
+def test_a_failed_remote_update_describes_its_error(tmp_path: Path) -> None:
+    r = Updates(tmp_path, remote=[deployed("refused", detail="dirty", sha=OLD)])
+    rid = r.update("pc")
+
+    (entry,) = r.run()
+
+    assert settings_apply.describe(entry) == (
+        f"settings: {rid} refused update-code@pc (claude-bot: dirty)")
+
+
+def test_the_cli_updates_the_orch_host_through_its_deploy(tmp_path: Path, capsys,
+                                                          monkeypatch) -> None:
+    r = Updates(tmp_path)
+    rid = r.update()
+    calls = []
+
+    def deploy(checkout, state_dir, **kwargs):
+        calls.append((checkout, state_dir, kwargs))
+        return self_deploy.Outcome(self_deploy.DEPLOYED, "", OLD, NEW)
+
+    def no_remote(**kwargs):
+        raise AssertionError("the orch host never runs the device deploy")
+
+    monkeypatch.setattr(self_deploy, "deploy", deploy)
+    monkeypatch.setattr(device_deploy, "deploy_devices", no_remote)
+
+    code, ran = r.cli(scripts={})
+
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert f"settings: {rid} applied update-code@box {OLD[:12]} -> {NEW[:12]}" in out.out
+    ((checkout, state_dir, kwargs),) = calls
+    assert (checkout, state_dir, kwargs["device"]) == (self_deploy.ROOT, r.box.state, "box")
+    assert kwargs["environ"]["HOME"] == str(r.box.tmp)
+    assert ran == []
+
+
+def test_the_cli_hands_the_orch_host_deploy_the_database_it_resolved(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    r = Updates(tmp_path)
+    r.update()
+    db = r.box.state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    seen = []
+
+    def deploy(checkout, state_dir, **kwargs):
+        seen.append(kwargs["environ"].get("ORCH_DB"))
+        return self_deploy.Outcome(self_deploy.UP_TO_DATE, "", NEW, NEW)
+
+    monkeypatch.setattr(self_deploy, "deploy", deploy)
+
+    code, _ = r.cli(scripts={}, orch_db=False)
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == [str(db)]
+
+
+def test_the_cli_updates_a_remote_device_through_the_device_deploy(tmp_path: Path, capsys,
+                                                                   monkeypatch) -> None:
+    r = Updates(tmp_path)
+    rid = r.update("pc")
+    calls = []
+
+    def deploy_devices(**kwargs):
+        calls.append(kwargs)
+        return [deployed("synced")]
+
+    monkeypatch.setattr(device_deploy, "deploy_devices", deploy_devices)
+
+    code, _ = r.cli(scripts={})
+
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert f"settings: {rid} applied update-code@pc at {NEW[:12]}" in out.out
+    ((kwargs),) = calls
+    assert (kwargs["only"], kwargs["checkout"], kwargs["state_dir"]) == (
+        "pc", self_deploy.ROOT, r.box.state)
+    assert [d.name for d in kwargs["machines"].devices] == ["box", "pc"]

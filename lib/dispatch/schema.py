@@ -10,6 +10,7 @@ from pathlib import Path
 from lib import attention, item_owner, project_rules
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
+from lib.queue import ensure_ticket_state_table
 
 
 class StateSchema:
@@ -85,43 +86,9 @@ class StateSchema:
                 )
                 """
             )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ticket_state (
-                    repo TEXT NOT NULL,
-                    ticket_id TEXT NOT NULL,
-                    gate_count INTEGER NOT NULL DEFAULT 0,
-                    stuck INTEGER NOT NULL DEFAULT 0,
-                    workflow_state TEXT,
-                    review_round INTEGER NOT NULL DEFAULT 0,
-                    plan_gap_count INTEGER NOT NULL DEFAULT 0,
-                    plan_check_comment_id TEXT,
-                    paused_action TEXT,
-                    paused_recipient TEXT,
-                    paused_head TEXT,
-                    paused_generation INTEGER,
-                    paused_question_id TEXT,
-                    paused_question_text TEXT,
-                    paused_plan_text TEXT,
-                    stuck_reason TEXT,
-                    stuck_source_comment_id TEXT,
-                    stuck_wake_job_id TEXT,
-                    stuck_since REAL,
-                    timeout_seconds INTEGER,
-                    generation INTEGER NOT NULL DEFAULT 1,
-                    cap_extra INTEGER NOT NULL DEFAULT 0,
-                    approved_head TEXT,
-                    approved_at REAL,
-                    approve_comment_id TEXT,
-                    update_failures INTEGER NOT NULL DEFAULT 0,
-                    update_from_head TEXT,
-                    update_failed_job TEXT,
-                    closed_at REAL,
-                    queue_hold_head TEXT,
-                    PRIMARY KEY (repo, ticket_id)
-                )
-                """
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            ensure_ticket_state_table(connection)
+            connection.commit()
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS comment_links (
@@ -187,42 +154,6 @@ class StateSchema:
                 connection,
                 "verdict_heads",
                 {"posted_at": "REAL", "changed_lines": "INTEGER", "verdict": "TEXT"},
-            )
-            _add_missing_columns(
-                connection,
-                "ticket_state",
-                {
-                    "stuck_wake_job_id": "TEXT",
-                    "stuck_since": "REAL",
-                    "workflow_state": "TEXT",
-                    "review_round": "INTEGER NOT NULL DEFAULT 0",
-                    "plan_gap_count": "INTEGER NOT NULL DEFAULT 0",
-                    "plan_check_comment_id": "TEXT",
-                    "plan_estimate": "INTEGER",
-                    "paused_action": "TEXT",
-                    "paused_recipient": "TEXT",
-                    "paused_head": "TEXT",
-                    "paused_generation": "INTEGER",
-                    "paused_question_id": "TEXT",
-                    "paused_question_text": "TEXT",
-                    "paused_plan_text": "TEXT",
-                    "cap_extra": "INTEGER NOT NULL DEFAULT 0",
-                    "approved_head": "TEXT",
-                    "approved_at": "REAL",
-                    "approve_comment_id": "TEXT",
-                    "update_failures": "INTEGER NOT NULL DEFAULT 0",
-                    "update_from_head": "TEXT",
-                    "update_failed_job": "TEXT",
-                    "external_from_state": "TEXT",
-                    "external_from_stuck": "INTEGER",
-                    "external_at": "REAL",
-                    "closed_at": "REAL",
-                    "reopen_hold": "TEXT",
-                    "own_close_head": "TEXT",
-                    "own_close_step": "TEXT",
-                    "own_close_at": "REAL",
-                    "queue_hold_head": "TEXT",
-                },
             )
             connection.execute(
                 """

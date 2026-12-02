@@ -234,8 +234,10 @@ def test_a_failing_install_is_logged_and_escalated_and_the_checkout_stays_new(
 ) -> None:
     write(repo.upstream, "deploy/self-heal.sh", "#!/bin/sh\n")
     new = repo.commit("deploy")
+    old = repo.head()
     outcome, _, posts = run(repo, runs=Runs(code=3))
-    assert outcome.kind == "deployed"
+    assert outcome == self_deploy.Outcome(
+        self_deploy.INSTALL_FAILED, "deploy/install.sh --update exited 3", old, new)
     assert repo.head() == new
     assert [p["summary"] for p in posts.calls] == [
         "deploy @ box: deploy/install.sh --update exited 3"]
@@ -258,8 +260,10 @@ def test_a_failing_install_skills_is_escalated_once_and_the_checkout_stays_new(
 ) -> None:
     write(repo.upstream, "skills/skills.lock", "commit: b\n")
     new = repo.commit("pin")
+    old = repo.head()
     outcome, _, posts = run(repo, runs=Runs(code=3))
-    assert outcome.kind == "deployed"
+    assert outcome == self_deploy.Outcome(
+        self_deploy.INSTALL_FAILED, "orch install-skills exited 3", old, new)
     assert repo.head() == new
     assert [p["summary"] for p in posts.calls] == ["deploy @ box: orch install-skills exited 3"]
 
