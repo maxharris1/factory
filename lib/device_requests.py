@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -55,6 +56,8 @@ class Host:
     busy: Mapping[str, str]
     reach: Callable[[str], str | None]
     state: Path
+    db: Path | None = None
+    machines: Path | None = None
 
 
 class Verdict(StrEnum):
@@ -63,6 +66,7 @@ class Verdict(StrEnum):
     HELD = "held"
     BACKOFF = "backoff"
     BUSY = "busy"
+    AWAY = "away"
 
 
 def _asked(requested_at: str) -> float:
@@ -110,7 +114,7 @@ def host_for(machines: Path, orch_config: OrchConfig | None, config_dir: Path, s
         devices=frozenset(d.name for d in config.devices) if config is not None else frozenset(),
         slots=expected.slots, owned=facts.owned, held=facts.held, busy=busy,
         reach=lambda name: f"{name} is out of reach: {away[name]}" if name in away else None,
-        state=state_dir / heal.STATE_NAME,
+        state=state_dir / heal.STATE_NAME, db=db, machines=machines,
     )
 
 
@@ -167,9 +171,11 @@ def _outcome(verdicts: list[tuple[Verdict, str]], failures: list[str]) -> tuple[
     return REFUSED, "; ".join(notes)
 
 
-def apply_restart(request: RestartRequest, *, host: Host | None, approver: str, run: heal.Runner,
-                  deploy: Path, environ: Mapping[str, str], state_dir: Path,
-                  now: float) -> AuditEntry:
+def apply_restart(request: RestartRequest, *, look: Callable[[float], Host] | None, approver: str,
+                  run: heal.Runner, deploy: Path, environ: Mapping[str, str], state_dir: Path,
+                  clock: Callable[[], float]) -> AuditEntry:
+    now = clock()
+
     def entry(result: str, error: str | None, restarted: tuple[str, ...] = (),
               pending: tuple[str, ...] = ()) -> AuditEntry:
         return AuditEntry(
@@ -178,8 +184,9 @@ def apply_restart(request: RestartRequest, *, host: Host | None, approver: str, 
             field=service_name(request.component), previous=None, new=None, result=result,
             error=error, restarted=restarted, pending=pending, target="restart")
 
-    if host is None:
+    if look is None:
         return entry(REFUSED, "restart-unavailable")
+    host = look(now)
     refusal = _refusal(request, host, approver, now)
     if refusal is not None:
         return entry(REFUSED, refusal)
@@ -190,19 +197,31 @@ def apply_restart(request: RestartRequest, *, host: Host | None, approver: str, 
         return entry(REFUSED, "no-service")
     states = heal.load_state(host.state, lambda line: print(f"settings apply: {line}",
                                                              file=sys.stderr))
-    verdicts = [_judge(service, on[service], host, states, now) for service in chosen]
+    verdicts: list[tuple[Verdict, str]] = []
     restarted: list[str] = []
     failures: list[str] = []
-    for service, (verdict, name) in zip(chosen, verdicts):
-        if verdict is not Verdict.RESTART:
-            continue
-        code = restart_service(run, service, deploy, environ, state_dir)
-        for label in on[service]:
-            heal.count_settings_restart(states.setdefault(label, heal.KeyState()), code, now)
-        heal.save_state(host.state, states)
-        restarted.append(name)
-        if code != 0:
-            failures.append(f"restart {name} exited {code}")
+    for service in chosen:
+        at = clock()
+        host = look(at)
+        away = host.reach(request.device)
+        verdict, name = ((Verdict.AWAY, away) if away is not None
+                         else _judge(service, on[service], host, states, at))
+        if verdict is Verdict.RESTART:
+            fence = (heal.signin_fence(host.db, host.machines, at)
+                     if service == heal.SIGNIN_BROKER_SERVICE else nullcontext(True))
+            with fence as admitted:
+                code = restart_service(run, service, deploy, environ, state_dir) if admitted else None
+            if code is None:
+                verdict, name = Verdict.BUSY, f"{name} {heal.SIGNIN_HELD}"
+            else:
+                done = clock()
+                for label in on[service]:
+                    heal.count_settings_restart(states.setdefault(label, heal.KeyState()), code, done)
+                heal.save_state(host.state, states)
+                restarted.append(name)
+                if code != 0:
+                    failures.append(f"restart {name} exited {code}")
+        verdicts.append((verdict, name))
     result, error = _outcome(verdicts, failures)
     pending = tuple(note for verdict, note in verdicts if verdict is Verdict.PENDING)
     return entry(result, error, tuple(restarted), pending)

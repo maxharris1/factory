@@ -52,7 +52,8 @@ not seen:
   restarting services.
 * A body with `target: "restart"` asks to restart one service on one device
   (lib/device_requests.py): its service script runs once, if this account
-  owns it and heal would not hold it, with no drain, lock or signal.
+  owns it and heal, judging the host as it is just then, would not hold it,
+  with no drain, lock or signal, and the sign-in broker under heal's fence.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -68,6 +69,7 @@ import argparse
 import base64
 import binascii
 import fcntl
+import functools
 import json
 import os
 import pwd
@@ -793,7 +795,7 @@ class Applier:
     transport: ByteTransport = field(default_factory=SshTransport)
     repo: str | None = None
     routing: Path = ROOT / ROUTING_PATH
-    host: Host | None = None
+    look: Callable[[float], Host] | None = None
 
     @property
     def audit_path(self) -> Path:
@@ -809,9 +811,9 @@ class Applier:
 
         if isinstance(request, device_requests.RestartRequest):
             return device_requests.apply_restart(
-                request, host=self.host, approver=self.approver, run=self.run,
+                request, look=self.look, approver=self.approver, run=self.run,
                 deploy=self.deploy, environ=self.environ, state_dir=self.state_dir,
-                now=self.clock())
+                clock=self.clock)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -1238,13 +1240,13 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
         config_dir = args.config or home / ".config/factory"
         restart, pending = services(config_dir, state_dir)
         db = Path(environ.get("ORCH_DB") or state_dir / "orch.db")
-        host = device_requests.host_for(args.machines, orch_config, config_dir, state_dir, db,
-                                        clock())
         applier = Applier(
             machines=args.machines, state_dir=state_dir, deploy=args.deploy,
             approver=settings.approver, environ=scrubbed_env(environ, orch_config),
             restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
-            db=db, repo=self_deploy.own_repo(ROOT), host=host,
+            db=db, repo=self_deploy.own_repo(ROOT),
+            look=functools.partial(device_requests.host_for, args.machines, orch_config,
+                                   config_dir, state_dir, db),
         )
         try:
             entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),

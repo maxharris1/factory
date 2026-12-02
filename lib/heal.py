@@ -728,7 +728,7 @@ def heal(
             if action.service == POLLER_SERVICE:
                 env["ORCH_POLL_STOP_WAIT"] = POLLER_STOP_WAIT
             fenced = action.service == SIGNIN_BROKER_SERVICE and action.state != health.DOWN
-            with (_signin_fence(facts.db, facts.machines, now + clock() - begun) if fenced
+            with (signin_fence(facts.db, facts.machines, now + clock() - begun) if fenced
                   else nullcontext(True)) as admitted:
                 if not admitted:
                     actions[index] = replace(action, kind=DEFER, reason=SIGNIN_HELD)
@@ -777,8 +777,8 @@ def heal(
 
 
 @contextmanager
-def _signin_fence(db: Path | None, machines: Path | None, now: float) -> Iterator[bool]:
-    """Whether the stale broker may restart: no sign-in or sign-out holds a
+def signin_fence(db: Path | None, machines: Path | None, now: float) -> Iterator[bool]:
+    """Whether the broker may restart: no sign-in or sign-out holds a
     pair, and the broker admits none until the restart ends. Fails closed."""
     if db is None or not db.is_file():
         yield True

@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
+import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from lib import device_requests, health, heal, settings_apply
+from lib import account_doctor, device_requests, health, heal, settings_apply
 from lib.device_requests import Host
 from lib.settings_apply import Applier, LocalSpool, run_pass
 from tests.procs import alive
+from tests.test_heal import MACHINES_WITH_ACCOUNTS
 from tests.test_settings_apply import FAKE_SERVICE, NOW, OWNER, Box, _orch_yml, holding
 
 WAITERS = frozenset({"waiter:claude-bot", "waiter:codex-bot"})
@@ -35,7 +40,7 @@ class Restarts:
 
     def use(self, **host: object) -> None:
         self.host = dataclasses.replace(self.host, **host)
-        self.applier = dataclasses.replace(self.applier, host=self.host)
+        self.applier = dataclasses.replace(self.applier, look=lambda now: self.host)
 
     def request(self, component: str, device: str = "box", *, actor: str = "maxharris1",
                 at: float = NOW, **extra: object) -> str:
@@ -58,6 +63,44 @@ class Restarts:
 
     def states(self) -> dict[str, heal.KeyState]:
         return heal.load_state(self.host.state, print)
+
+    def observe(self, *flags: str) -> None:
+        config = self.box.tmp / "config"
+        config.mkdir()
+        for flag in flags:
+            (config / flag).touch()
+        self.applier = dataclasses.replace(self.applier, look=functools.partial(
+            device_requests.host_for, self.box.machines, None, config, self.box.state,
+            self.box.tmp / "orch.db"))
+
+    def during_first_restart(self, effect: Callable[[], object]) -> None:
+        def run(argv, env, log_path) -> int:
+            if not self.box.runner.calls:
+                effect()
+            return self.box.runner(argv, env, log_path)
+        self.applier = dataclasses.replace(self.applier, run=run)
+
+    def cli(self, *flags: str, scripts: dict[str, str]) -> tuple[int, list[list[str]]]:
+        self.box.deploy.mkdir()
+        for name, effect in scripts.items():
+            (self.box.deploy / name).write_text(FAKE_SERVICE + effect, encoding="utf-8")
+            (self.box.deploy / name).chmod(0o755)
+        config = self.box.tmp / "config"
+        config.mkdir()
+        for flag in flags:
+            (config / flag).touch()
+        service_log = self.box.tmp / "services.jsonl"
+        code = settings_apply.main(
+            ["apply", "--state", str(self.box.state),
+             "--orch", str(_orch_yml(self.box.tmp, self.box.spool)),
+             "--machines", str(self.box.machines), "--deploy", str(self.box.deploy),
+             "--config", str(config)],
+            environ={"HOME": str(self.box.tmp), "PATH": "/usr/bin:/bin",
+                     "SERVICE_LOG": str(service_log), "ORCH_DB": str(self.box.tmp / "orch.db")},
+            clock=lambda: NOW)
+        ran = ([json.loads(line)["argv"][1:] for line in service_log.read_text().splitlines()]
+               if service_log.exists() else [])
+        return code, ran
 
 
 def test_an_owned_waiter_restarts_once_and_is_audited(tmp_path: Path) -> None:
@@ -86,13 +129,8 @@ def test_the_poller_restarts_with_its_stop_wait(tmp_path: Path) -> None:
 
 def test_a_waiter_held_stopped_is_refused(tmp_path: Path) -> None:
     r = Restarts(tmp_path)
-    config = tmp_path / "config"
-    config.mkdir()
-    (config / "waiter-autostart-claude-bot").touch()
+    r.observe("waiter-autostart-claude-bot")
     (r.box.state / "waiter-claude-bot.stopped").touch()
-    host = device_requests.host_for(r.box.machines, None, config, r.box.state,
-                                    tmp_path / "orch.db", NOW)
-    r.applier = dataclasses.replace(r.applier, host=host)
     r.request("waiter:claude-bot")
 
     line = r.only()
@@ -233,7 +271,7 @@ def test_a_malformed_restart_is_refused_by_name(tmp_path: Path, component: str, 
 
 def test_without_a_host_a_restart_is_unavailable(tmp_path: Path) -> None:
     r = Restarts(tmp_path)
-    r.applier = dataclasses.replace(r.applier, host=None)
+    r.applier = dataclasses.replace(r.applier, look=None)
     r.request("poller")
 
     (entry,) = r.run()
@@ -245,27 +283,117 @@ def test_without_a_host_a_restart_is_unavailable(tmp_path: Path) -> None:
 
 def test_the_cli_restarts_an_owned_waiter(tmp_path: Path, capsys) -> None:
     r = Restarts(tmp_path)
-    box = r.box
-    box.deploy.mkdir()
-    (box.deploy / "waiter-service.sh").write_text(FAKE_SERVICE, encoding="utf-8")
-    (box.deploy / "waiter-service.sh").chmod(0o755)
-    config = tmp_path / "config"
-    config.mkdir()
-    (config / "waiter-autostart-codex-bot").touch()
     rid = r.request("waiter:codex-bot")
-    service_log = tmp_path / "services.jsonl"
 
-    code = settings_apply.main(
-        ["apply", "--state", str(box.state), "--orch", str(_orch_yml(tmp_path, box.spool)),
-         "--machines", str(box.machines), "--deploy", str(box.deploy), "--config", str(config)],
-        environ={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "SERVICE_LOG": str(service_log),
-                 "ORCH_DB": str(tmp_path / "orch.db")}, clock=lambda: NOW)
+    code, ran = r.cli("waiter-autostart-codex-bot", scripts={"waiter-service.sh": ""})
 
     out = capsys.readouterr()
     assert code == 0, out.err
     assert f"settings: {rid} applied restart waiter-codex-bot@box restarted waiter-codex-bot" in out.out
-    assert [json.loads(line)["argv"][1:] for line in service_log.read_text().splitlines()] == [
-        ["codex-bot", "restart"]]
+    assert ran == [["codex-bot", "restart"]]
+
+
+def test_a_waiter_stopped_during_an_earlier_restart_is_refused(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    r.request("poller")
+    r.request("waiter:codex-bot")
+    marker = r.box.state / "waiter-codex-bot.stopped"
+
+    _, ran = r.cli("poller-autostart", "waiter-autostart-codex-bot", scripts={
+        "poller-service.sh": f"open({str(marker)!r}, 'w').close()\n",
+        "waiter-service.sh": ""})
+
+    assert [(line["result"], line["error"]) for line in r.box.audit()] == [
+        ("applied", None), ("refused", "waiter-codex-bot held stopped")]
+    assert ran == [["restart"]]
+
+
+def test_a_device_lost_during_an_earlier_restart_is_refused(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    db = tmp_path / "orch.db"
+    health.HealthStore(db, devices={"box", "pc"}, clock=lambda: NOW - 60, uptime=lambda: None).beat(
+        health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
+    r.request("poller")
+    r.request("waiter:claude-bot", "pc")
+    lose_pc = (f"sys.path.insert(0, {str(settings_apply.ROOT)!r})\n"
+               "from pathlib import Path\n"
+               "from lib import health\n"
+               f"health.HealthStore(Path({str(db)!r}), devices={{'box', 'pc'}}, clock=lambda: {NOW},\n"
+               "                   uptime=lambda: None).checked(\n"
+               "    health.DEVICE_PROBE, 'pc', pid=7, interval=health.PROBE_SECONDS)\n")
+
+    _, ran = r.cli("poller-autostart", "waiter-autostart-claude-bot", scripts={
+        "poller-service.sh": lose_pc, "waiter-service.sh": ""})
+
+    assert [(line["result"], line["error"]) for line in r.box.audit()] == [
+        ("applied", None), ("refused", "pc is out of reach: unreachable, last reached 1m ago")]
+    assert ran == [["restart"]]
+
+
+def test_a_waiter_stopped_during_its_siblings_restart_is_held(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    r.observe("waiter-autostart-claude-bot", "waiter-autostart-codex-bot")
+    r.during_first_restart((r.box.state / "waiter-codex-bot.stopped").touch)
+    r.request("waiters")
+
+    line = r.only()
+
+    assert (line["result"], line["error"]) == ("applied", "waiter-codex-bot held stopped")
+    assert line["restarted"] == ["waiter-claude-bot"]
+    assert [argv[1] for argv in r.box.runner.argvs] == ["claude-bot"]
+
+
+def test_heal_lets_a_slow_requested_restart_settle(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    clock = [NOW]
+    r.during_first_restart(lambda: clock.__setitem__(0, NOW + heal.SETTLE_SECONDS + 1))
+    r.applier = dataclasses.replace(r.applier, clock=lambda: clock[0])
+    r.request("poller")
+
+    assert r.only()["result"] == "applied"
+
+    report = {"known": True, "components": [{
+        "component": "poller", "bot": "", "device": "box", "state": "down",
+        "reason": "stopped", "label": "poller @ box"}]}
+    actions = heal.decide(report, r.states(), heal.Facts("box", owned=frozenset({"poller"})), clock[0])
+    assert [a for a in actions if a.kind == heal.RESTART] == []
+
+
+def broker(tmp_path: Path, db: Path) -> Restarts:
+    machines = tmp_path / "accounts.yml"
+    machines.write_text(MACHINES_WITH_ACCOUNTS, encoding="utf-8")
+    r = Restarts(tmp_path, owned=frozenset({"signin-broker"}), db=db, machines=machines)
+    r.use(slots=(*r.host.slots, health.Slot(health.SIGNIN_BROKER, ("box",))))
+    r.request("signin-broker")
+    return r
+
+
+def test_every_signin_pair_is_reserved_while_a_requested_broker_restart_runs(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    sqlite3.connect(db).close()
+    r = broker(tmp_path, db)
+    reserved = []
+
+    def reserved_now() -> None:
+        with closing(sqlite3.connect(db, isolation_level=None)) as connection:
+            reserved.append(account_doctor.signing_out(connection, NOW))
+    r.during_first_restart(reserved_now)
+
+    assert r.only()["result"] == "applied"
+    assert reserved == [{("claude-b", "box"), ("claude-b", "pc"), ("codex-b", "pc")}]
+    with closing(sqlite3.connect(db)) as connection:
+        assert account_doctor.signing_out(connection, NOW) == frozenset()
+
+
+def test_a_requested_broker_restart_is_refused_when_the_fence_cannot_be_taken(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"not a database")
+    r = broker(tmp_path, db)
+
+    line = r.only()
+
+    assert (line["result"], line["error"]) == ("refused", f"signin-broker {heal.SIGNIN_HELD}")
+    assert r.box.runner.calls == []
 
 
 def test_a_real_waiter_restart_request_leaves_a_running_job_alive(tmp_path: Path) -> None:
@@ -278,7 +406,7 @@ def test_a_real_waiter_restart_request_leaves_a_running_job_alive(tmp_path: Path
         machines=r.box.machines, state_dir=state, deploy=settings_apply.ROOT / "deploy",
         approver="maxharris1", environ=_env(home), restart=(), pending=(), claims=holding({}),
         run=heal.run_service, clock=lambda: NOW,
-        host=dataclasses.replace(r.host, state=state / heal.STATE_NAME),
+        look=lambda now: dataclasses.replace(r.host, state=state / heal.STATE_NAME),
     )
     job = None
     try:
