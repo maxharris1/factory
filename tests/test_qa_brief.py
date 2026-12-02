@@ -33,6 +33,7 @@ HEADINGS = [
     "Blocking bar",
     "What cannot be driven",
     "Evidence",
+    "Caches and scratch",
     "Result file",
     "Hand-over",
     "What a lane never does",
@@ -59,7 +60,7 @@ def test_one_qa_snapshot_per_case_and_no_strays() -> None:
     assert {path.stem for path in QA_SNAPSHOTS.glob("*.txt")} == set(QA_CASES)
 
 
-def test_brief_has_the_fourteen_sections_in_order() -> None:
+def test_brief_has_the_fifteen_sections_in_order() -> None:
     assert list(sections(render_qa_brief(QA_FACTS, "claude-cloud"))) == HEADINGS
 
 
@@ -86,6 +87,21 @@ def test_lane_without_verify_skill_keeps_only_factory_doctor(case: str) -> None:
     assert "bash scripts/qa/doctor.sh" in health and "curl --fail http://127.0.0.1:8080/health" in health
     assert "verify skill" not in health and "its own doctor" not in health
     assert "report `BLOCKED`" in health
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_lane_keeps_shared_caches_and_cleans_scratch(case: str) -> None:
+    caches = sections(render_qa_snapshot(case))["Caches and scratch"]
+    assert all(phrase in caches for phrase in (
+        "`PLAYWRIGHT_BROWSERS_PATH`", "`npm_config_cache`", "`DENO_DIR`", "`UV_CACHE_DIR`", "`TMPDIR`",
+        "/tmp/*-browsers", "/tmp/*-npm-cache", "`${TMPDIR:-/tmp}`", "`mktemp -d`", "EXIT trap",
+        "Never delete evidence",
+    ))
+
+
+def test_control_ui_browser_install_follows_the_cache_rules() -> None:
+    driving = sections(render_qa_brief(QA_FACTS, "claude-cloud"))["Driving"]
+    assert "Caches and scratch" in driving
 
 
 def test_result_file_says_blocked_when_boot_or_health_check_failed() -> None:
