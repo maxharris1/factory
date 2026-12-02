@@ -96,8 +96,10 @@ request file <id>.json into that directory. The orch host applies it
 anything. A body with target "routing" ({target, op: "save" or "reset",
 expect, value for a save}) is checked only for its shape and that expect is
 still routing_editor.version in status.json; the orch host judges the shares
-and audits. Setting the spool without actions is a configuration error, and
-without it /api/settings is 404.
+and audits. A body with target "intake" ({target, expect, value}, both
+booleans) pauses or resumes the feeder's intake when expect is still
+intake.paused in status.json. Setting the spool without actions is a
+configuration error, and without it /api/settings is 404.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
@@ -1719,6 +1721,14 @@ def _option_body(header: str, option: str) -> Callable[[ActFacts], str]:
     return lambda facts: f"{header}\n\n**Option**\n{option}\n\n{facts.words}"
 
 
+def _change_criterion_body(facts: ActFacts) -> str:
+    return (
+        f"{ANSWERS_HEADER}\n\n**Option**\nChange the criterion\n\n"
+        f"**Stop**\n{GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.plan_comment_id}\n\n"
+        f"{facts.words}"
+    )
+
+
 def _split_body(facts: ActFacts) -> str:
     link = (
         f": {GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.plan_comment_id}"
@@ -1754,6 +1764,7 @@ class ActionSpec(NamedTuple):
     head_bound: bool
     body: Callable[[ActFacts], str]
     option: str | None = None
+    stop_bound: bool = False
 
 
 # Mirrors lib/max_actions.py ACTIONS; tests/test_max_actions.py checks they match.
@@ -1765,6 +1776,7 @@ ACTIONS: dict[str, ActionSpec] = {
     "rerun-qa": ActionSpec(True, _rerun_qa_body),
     "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
     "split": ActionSpec(False, _split_body),
+    "change-criterion": ActionSpec(False, _change_criterion_body, "Change the criterion", stop_bound=True),
     "another-round": ActionSpec(False, _another_round_body),
     "overrule": ActionSpec(False, _option_body(GO_HEADER, "Overrule the finding"), "Overrule the finding"),
     "split-stop": ActionSpec(False, _option_body(CLOSE_HEADER, "Split"), "Split"),
@@ -2779,9 +2791,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             "expect_why"
         ):
             raise ApiError(409, "changed")
-        if "expect_comment_id" in payload:
+        if "expect_comment_id" in payload or spec.stop_bound:
             expected_cid = payload.get("expect_comment_id")
             if expected_cid is not None and not isinstance(expected_cid, str):
+                raise ApiError(400, "bad-comment-id")
+            if spec.stop_bound and not (isinstance(expected_cid, str) and COMMENT_ID.fullmatch(expected_cid)):
                 raise ApiError(400, "bad-comment-id")
             if wait.get("comment_id") != expected_cid:
                 raise ApiError(409, "already-answered")
@@ -2811,6 +2825,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return self._account_settings(session, payload)
         if payload.get("target") == "routing":
             return self._routing_settings(session, payload)
+        if payload.get("target") == "intake":
+            return self._intake_settings(session, payload)
         field = payload.get("field")
         valid = FIELDS.get(field) if isinstance(field, str) else None
         if valid is None:
@@ -2901,6 +2917,27 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))
+        return 202, {"id": request["id"]}, []
+
+    def _intake_settings(self, session: Session, payload: dict):
+        if set(payload) != {"target", "expect", "value"}:
+            raise ApiError(400, "bad-keys")
+        expect, value = payload["expect"], payload["value"]
+        if type(expect) is not bool or type(value) is not bool:
+            raise ApiError(400, "bad-value")
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        shown = status.get("intake")
+        if not isinstance(shown, dict) or type(shown.get("paused")) is not bool:
+            raise ApiError(404, "not-in-snapshot")
+        if shown["paused"] != expect:
+            raise ApiError(409, "changed")
+        request = {
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **payload,
+        }
+        self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
         return 202, {"id": request["id"]}, []
 
     def _account_signin(self, actions: Actions, session: Session | None, payload: dict):

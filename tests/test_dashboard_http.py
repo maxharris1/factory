@@ -302,6 +302,7 @@ SNAPSHOT = {
     ]},
     "settings": {"results": []},
     "routing_editor": {"version": 3},
+    "intake": {"paused": False, "since": None, "by": None},
 }
 IDENTITIES = {
     MAX_TOKEN: (200, {"login": "maxharris1", "type": "User"}),
@@ -1277,7 +1278,7 @@ ROWS = {
     "45": _row("45", "waiting-max", "repeat-stop",
                ["another-round", "overrule", "split-stop", "close", "hand-off"], pr="55", comment_id="9005"),
     "46": _row("46", "waiting-max", "unsat",
-               ["another-round", "split-stop", "close", "hand-off"], pr="56", comment_id="9006"),
+               ["change-criterion", "another-round", "split-stop", "close", "hand-off"], pr="56", comment_id="9006"),
     "47": _row("47", "waiting-max", "repeat-stop", ["another-round", "close"], pr="57", comment_id="9007"),
     "AUT-7": _row("AUT-7", "waiting-external", "waiting-external", ["close", "hand-off"],
                   repo=LINEAR_REPO, source="AUT-7"),
@@ -1290,6 +1291,7 @@ SUMMER = datetime(2026, 7, 15, 13, 5, tzinfo=timezone.utc)
 WINTER_WORDS = "**Max's words** (Max 2026-01-15 3:04 PM ET)\n> first line\n> second line\n"
 SUMMER_WORDS = "**Max's words** (Max 2026-07-15 9:05 AM ET)\n> first line\n> second line\n"
 GO_LINE = "<!-- orch:v1 kind=go from=approver role=approver state=building -->"
+ANSWERS_LINE = "<!-- orch:v1 kind=answers from=approver role=approver -->"
 CLOSE_LINE = "<!-- orch:v1 kind=answers from=approver role=approver state=abandoned -->"
 HANDOFF_LINE = "<!-- orch:v1 kind=answers from=approver role=approver state=handed-off -->"
 
@@ -1336,6 +1338,9 @@ def act_client(serve_actions, fake_github, actions_site: Path, audit: Path, monk
     ("46", "another-round", SUMMER, {}, REPO, 56,
      f"{GO_LINE}\n\n**Option**\nFix round\n\n**Ticket**\n{REPO}#46\n\n{SUMMER_WORDS}\n"
      "**Instruction**\nRun one more round, as Max's words above say.\n"),
+    ("46", "change-criterion", WINTER, {"expect_comment_id": "9006"}, REPO, 56,
+     f"{ANSWERS_LINE}\n\n**Option**\nChange the criterion\n\n"
+     f"**Stop**\nhttps://github.com/{REPO}/issues/56#issuecomment-9006\n\n{WINTER_WORDS}"),
     ("42", "overrule", WINTER, {}, REPO, 52,
      f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{WINTER_WORDS}"),
     ("45", "overrule", SUMMER, {}, REPO, 55,
@@ -2033,6 +2038,14 @@ def test_without_an_audit_file_act_is_an_unknown_route(max_client: Client, fake_
     ("46", "overrule", {}, 409, "not-applicable"),
     ("47", "overrule", {}, 409, "not-applicable"),
     ("47", "split-stop", {}, 409, "not-applicable"),
+    ("45", "change-criterion", {"expect_comment_id": "9005"}, 409, "not-applicable"),
+    ("47", "change-criterion", {"expect_comment_id": "9007"}, 409, "not-applicable"),
+    ("46", "change-criterion", {}, 400, "bad-comment-id"),
+    ("46", "change-criterion", {"expect_comment_id": None}, 400, "bad-comment-id"),
+    ("46", "change-criterion", {"expect_comment_id": "revise-1"}, 400, "bad-comment-id"),
+    ("46", "change-criterion", {"expect_comment_id": "9005"}, 409, "already-answered"),
+    ("46", "change-criterion", {"words": ""}, 400, "bad-words"),
+    ("46", "change-criterion", {"words": " \n\t "}, 400, "bad-words"),
     ("13", "close", {}, 409, "not-applicable"),
     ("AUT-7", "close", {}, 409, "no-target"),
     ("43", "answer", {"ticket_id": "99"}, 404, "not-in-snapshot"),
@@ -2698,6 +2711,103 @@ def test_a_routing_spool_file_holds_no_session_secrets(
     session = settings_client.server.actions.session
     for secret in (MAX_TOKEN, session.session_id, session.csrf, "127.0.0.1", "203.0.113.77"):
         assert secret not in text
+
+
+INTAKE_BYTES = {
+    True: (
+        b'{"actor": "maxharris1", "expect": false, "id": "recordedIntakeId0000000", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "intake", "value": true}\n'
+    ),
+    False: (
+        b'{"actor": "maxharris1", "expect": true, "id": "recordedIntakeId0000000", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "intake", "value": false}\n'
+    ),
+}
+PAUSED = {"paused": True, "since": 1764000000.0, "by": "maxharris1"}
+
+
+def intake(client: Client, **fields):
+    return client.post("/api/settings", {"target": "intake", "expect": False, "value": True,
+                                         **fields})
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_the_approver_queues_exactly_the_intake_request(
+    settings_client: Client, spool: Path, actions_site: Path, monkeypatch, paused: bool
+) -> None:
+    if paused:
+        snapshot = {**SNAPSHOT, "intake": PAUSED}
+        (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: "recordedIntakeId0000000")
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(
+        (2026, 11, 22, 9, 30, 0, 6, 326, 0)))
+    answer = intake(settings_client, expect=paused, value=not paused)
+    assert answer == (202, {"id": "recordedIntakeId0000000"})
+    (path,) = spool.iterdir()
+    assert path.name == "recordedIntakeId0000000.json"
+    assert path.read_bytes() == INTAKE_BYTES[not paused]
+    request = settings_apply.parse_request(path.read_bytes(), "recordedIntakeId0000000")
+    assert request == settings_apply.IntakeRequest(
+        id="recordedIntakeId0000000", actor="maxharris1", requested_at="2026-11-22T09:30:00Z",
+        expect=paused, value=not paused)
+
+
+INTAKE_REFUSED = [
+    ({"expect": True}, 409, "changed"),
+    ({"expect": ...}, 400, "bad-keys"),
+    ({"value": ...}, 400, "bad-keys"),
+    ({"op": "pause"}, 400, "bad-keys"),
+    ({"id": "clientChosenId000000"}, 400, "bad-keys"),
+    ({"actor": "maxharris1"}, 400, "bad-keys"),
+    ({"expect": 0}, 400, "bad-value"),
+    ({"expect": None}, 400, "bad-value"),
+    ({"value": 1}, 400, "bad-value"),
+    ({"value": "true"}, 400, "bad-value"),
+]
+
+
+@pytest.mark.parametrize("fields,status,code", INTAKE_REFUSED)
+def test_a_bad_intake_post_is_refused_and_writes_nothing(
+    settings_client: Client, spool: Path, fields, status, code
+) -> None:
+    body = {"target": "intake", "expect": False, "value": True, **fields}
+    body = {key: value for key, value in body.items() if value is not ...}
+    assert settings_client.post("/api/settings", body) == (status, {"error": code})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("state", [..., None, [], {}, {"paused": "false"}, {"paused": 0}])
+def test_an_intake_post_without_intake_in_the_snapshot_is_404(
+    settings_client: Client, spool: Path, actions_site: Path, state
+) -> None:
+    snapshot = {key: value for key, value in SNAPSHOT.items() if key != "intake"}
+    if state is not ...:
+        snapshot["intake"] = state
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    assert intake(settings_client) == (404, {"error": "not-in-snapshot"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("login", ["someone-else", "claude-bot", "maxharris1[bot]"])
+def test_an_intake_post_from_another_login_is_not_approver(
+    serve_actions, spool: Path, login: str
+) -> None:
+    client = serve_actions(spool=spool)
+    _forge(client, login)
+    assert intake(client) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def test_the_longest_intake_request_fits_the_applier(serve_actions, spool: Path) -> None:
+    login = "m" * 39
+    client = serve_actions(spool=spool, approver=login)
+    _forge(client, login)
+    status, answer = intake(client)
+    assert status == 202
+    body = (spool / f"{answer['id']}.json").read_bytes()
+    assert len(body) < settings_apply.MAX_REQUEST_BYTES
+    request = settings_apply.parse_request(body, answer["id"])
+    assert (request.actor, request.expect, request.value) == (login, False, True)
 
 
 from lib import account_signin  # noqa: E402

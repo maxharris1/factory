@@ -221,7 +221,7 @@ import yaml
 
 from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly
 from lib import health as component_health
-from lib import harness_report, live_settings, report_measures, routing_settings
+from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -997,6 +997,7 @@ def collect_snapshot(
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
         routing_editor = routing_settings.editor(connection, routing_path, now=now)
+        pause = intake_pause.read(connection)
         mix = routing_settings.mix(connection)
         version = "defaults" if mix["version"] is None else mix["version"]
         week, current = harness_report.windowed(
@@ -1139,6 +1140,11 @@ def collect_snapshot(
         "accounts": accounts,
         "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing),
         "routing_editor": routing_editor,
+        "intake": {
+            "paused": pause is not None,
+            "since": None if pause is None else pause.since,
+            "by": None if pause is None else pause.actor,
+        },
         "mix": mix,
         "harness_report": {
             "last_7_days": {
@@ -3143,7 +3149,7 @@ def _audit_value(value: object) -> object:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, list):
-        return [_clean(item, 60) for item in value[:20]]
+        return [_clean(item, 80) for item in value[:20]]
     return _clean(value, 200)
 
 

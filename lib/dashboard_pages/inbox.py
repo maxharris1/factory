@@ -50,6 +50,7 @@ _STOP_OPTION = {option.name: option for options in STOP_OPTIONS.values() for opt
 class Option(NamedTuple):
     label: str
     consequence: str
+    ask: str | None = None
 
 
 OPTIONS: dict[ActionName, Option] = {
@@ -58,6 +59,11 @@ OPTIONS: dict[ActionName, Option] = {
     "rerun-qa": Option("Re-run QA", "Runs visual QA again on this head."),
     "approve-plan": Option("Approve plan as-is", "Approves the plan at its size, and the builder starts."),
     "split": Option("Split", "Ends this ticket so the plan's proposed split can be filed as smaller tickets."),
+    "change-criterion": Option(
+        _STOP_OPTION["Change the criterion"].name,
+        _STOP_OPTION["Change the criterion"].consequence,
+        "The new wording of the criterion. The reviewer checks this head against it at the same round.",
+    ),
     "another-round": Option(
         "Another round",
         "The builder resumes the fix and the reviewer checks again. At the round cap it also adds one round.",
@@ -120,6 +126,7 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
     {name: option._asdict() for name, option in OPTIONS.items()}
     | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
 )).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound])).replace(
+    "__INBOX_STOP__", _script_json([name for name, spec in ACTIONS.items() if spec.stop_bound])).replace(
     "__INBOX_CAUSES__", _script_json([
         {"key": cause.key, "title": cause.title, "reasons": cause.reasons,
          "link": cause.link and {"href": cause.link[0], "label": cause.link[1]},

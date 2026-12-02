@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, device_requests, health, heal, settings_apply
+from lib import account_doctor, dashboard, device_requests, health, heal, settings_apply
 from lib.device_requests import Host
 from lib.settings_apply import Applier, LocalSpool, run_pass
 from tests.procs import alive
@@ -247,13 +247,54 @@ def test_an_unowned_waiter_is_pending_and_a_held_one_is_noted(tmp_path: Path) ->
     r.request("waiters")
     assert r.only() == {**r.box.audit()[0], "result": "pending", "error": None,
                         "restarted": ["waiter-claude-bot"],
-                        "pending": ["waiter-codex-bot owned by another account"]}
+                        "pending": ["waiter-codex-bot owned by another account"
+                                    " (no self-heal pass names it)"]}
 
     r = Restarts(tmp_path / "held", held=frozenset({"waiter:claude-bot"}))
     r.request("waiters")
     line = r.only()
     assert (line["result"], line["error"]) == ("applied", "waiter-claude-bot held stopped")
     assert line["restarted"] == ["waiter-codex-bot"]
+
+
+def test_another_accounts_waiter_is_pending_and_named(tmp_path: Path) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"waiter:claude-bot"}),
+                 owners={"waiter:codex-bot": "codex"})
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"], line["error"]) == (
+        "pending", ["waiter-codex-bot owned by codex"], None)
+
+
+def test_a_waiter_no_pass_names_is_pending_for_another_account(tmp_path: Path) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"waiter:claude-bot"}),
+                 owners={"waiter:claude-bot": "claude"})
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"]) == (
+        "pending", ["waiter-codex-bot owned by another account (no self-heal pass names it)"])
+
+
+def test_the_owner_named_comes_from_the_last_self_heal_pass(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    db = r.box.tmp / "orch.db"
+    health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(health.POLLER, "box", pid=1)
+    heal.publish([heal.Decision("waiter", "box", "codex-bot", "waiter:codex-bot", "none", "ok")],
+                 heal.Facts("box", frozenset({"waiter:codex-bot"}), db=db, account="codex"),
+                 NOW - 60, print)
+    r.observe("waiter-autostart-claude-bot")
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"]) == ("pending", ["waiter-codex-bot owned by codex"])
 
 
 @pytest.mark.parametrize(("component", "extra", "error"), [
@@ -431,3 +472,31 @@ def test_a_real_waiter_restart_request_leaves_a_running_job_alive(tmp_path: Path
             job.kill()
             job.wait()
         _cleanup(home)
+
+
+def test_the_running_account_is_never_named_as_another_account(tmp_path: Path) -> None:
+    r = Restarts(tmp_path)
+    db = r.box.tmp / "orch.db"
+    health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(health.POLLER, "box", pid=1)
+    heal.publish([heal.Decision("waiter", "box", "codex-bot", "waiter:codex-bot", "none", "ok")],
+                 heal.Facts("box", frozenset({"waiter:codex-bot"}), db=db, account=heal._login()),
+                 NOW - 60, print)
+    r.observe("waiter-autostart-claude-bot")
+    r.request("waiter:codex-bot")
+
+    line = r.only()
+
+    assert r.box.runner.calls == []
+    assert (line["result"], line["pending"]) == (
+        "pending", ["waiter-codex-bot owned by another account (no self-heal pass names it)"])
+
+
+@pytest.mark.parametrize("owners", [{}, {"waiter:codex-bot": "a" * 32}])
+def test_the_dashboard_shows_a_pending_restart_whole(tmp_path: Path, owners: dict) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"waiter:claude-bot"}), owners=owners)
+    r.request("waiter:codex-bot")
+    line = r.only()
+
+    (row,) = dashboard._settings_results(r.box.state / settings_apply.AUDIT_NAME, None)
+
+    assert row["pending"] == line["pending"]
