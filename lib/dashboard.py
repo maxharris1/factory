@@ -3037,7 +3037,7 @@ def _machines(
 
 
 def _probe(c: component_health.Component, now: float) -> dict:
-    answered = c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0)
+    answered = not component_health.probe_unanswered(c)
     return {
         "tried_at": c.checked_at,
         "tried_age_seconds": _age(now, c.checked_at),
