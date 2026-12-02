@@ -226,6 +226,7 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "global.fetch = (url, opts) => {",
     "const apiCalls = [];\n"
     "const posts = [];\n"
+    "const held = [];\n"
     "let actInflight = 0;\n"
     "let maxInflight = 0;\n"
     "global.fetch = (url, opts) => {\n"
@@ -237,12 +238,17 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "    if (!answer) return Promise.reject(new Error('offline'));\n"
     "    const act = url === '/api/act';\n"
     "    if (act) { actInflight += 1; maxInflight = Math.max(maxInflight, actInflight); }\n"
-    "    return Promise.resolve({ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
-    "      json: () => { if (act) actInflight -= 1; return Promise.resolve(answer.body); }});\n"
+    "    const response = {ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
+    "      json: () => { if (act) actInflight -= 1; return Promise.resolve(answer.body); }};\n"
+    "    if (answer.hold) return new Promise(resolve => held.push(() => resolve(response)));\n"
+    "    return Promise.resolve(response);\n"
     "  }",
 ).replace(
     "    } else if (kind === 'press') {",
     "    } else if (kind === 'settle') {\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'release') {\n"
+    "      held.shift()();\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'answer') {\n"
     "      Object.assign(evalsAnswer, arg);\n"
@@ -1130,20 +1136,82 @@ def test_bulk_sends_one_act_per_ticket_in_order_and_shows_each_result(tmp_path: 
         assert code not in out["text"]["in-card"], code
 
 
+BULK_POSTED = "posted the comment ↗"
+ENDED_RESULT = "refused: Your GitHub sign-in has ended."
+SIGN_IN = '<button type="button">Sign in with GitHub</button>'
+PICK_REPEAT = ["click", {"attr": {"data-key": "acme/app#R-1"}}]
+HELD_SIGN_OUT = {ASK_URL: {"hold": True, "status": 401, "body": {"error": "no-session"}}}
+
+
+def _notice(html: str) -> str:
+    found = re.findall(r'<p class="in-bulk-note">([^<]*)</p>', html)
+    return htmllib.unescape(found[0]) if found else ""
+
+
+def _shown(html: str, text: str) -> bool:
+    return bool(re.search(rf'<button class="[^"]*" type="button">{re.escape(text)}</button>', html))
+
+
 @needs_node
-@pytest.mark.parametrize(("status", "body"), [
-    (401, {"error": "no-session"}),
-    (403, {"error": "csrf"}),
-    (502, {"error": "github", "github_status": 401}),
-    (403, {"error": "wrong-author"}),
+@pytest.mark.parametrize("ended", [
+    pytest.param({"status": 401, "body": {"error": "no-session"}}, id="401"),
+    pytest.param({"status": 403, "body": {"error": "csrf"}}, id="csrf"),
+    pytest.param({"status": 502, "body": {"error": "github", "github_status": 401}}, id="github-401"),
+    pytest.param({"status": 403, "body": {"error": "wrong-author"}}, id="wrong-author"),
 ])
-def test_bulk_reads_an_ended_sign_in_and_goes_on(tmp_path: Path, repeats: dict, status: int, body: dict) -> None:
-    answers = [{"status": status, "body": body}] + [{"status": 201, "body": {"url": COMMENT_URL}}] * 2
+def test_bulk_stops_at_an_ended_sign_in_and_counts_what_was_not_sent(tmp_path: Path, repeats: dict,
+                                                                     ended: dict) -> None:
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}}, ended, {"status": 201, "body": {"url": COMMENT_URL}}]
     out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
-                [OPEN_BULK, ["settle", None], ["button", "Send to all 3"], ["settle", None]])
-    assert len(out["posts"]) == 3
-    assert _results(out["html"]["in-card"]) == ["refused: Your GitHub sign-in has ended.",
-                                                "posted the comment ↗", "posted the comment ↗"]
+                [OPEN_BULK, ["settle", None], ["button", "Send to all 3"], ["settle", None],
+                 ["snap", ["in-list", "in-card"]], ["poll", _bumped(repeats)], ["settle", None]])
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2"]
+    (ended_snap,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    for card in (ended_snap["in-card"], out["html"]["in-card"]):
+        assert _results(card) == [BULK_POSTED, ENDED_RESULT, "not sent"]
+        assert _notice(card) == "Your GitHub sign-in has ended. 2 of 3 tickets were not sent."
+        assert SIGN_IN in card
+        assert _shown(card, "Done") and not _shown(card, "Send to all 3") and not _shown(card, "Cancel")
+    assert "in-bulk" not in out["html"]["in-list"]
+
+
+@needs_node
+def test_bulk_stops_before_the_next_ticket_once_the_page_signed_out(tmp_path: Path, repeats: dict) -> None:
+    posted = {"status": 201, "body": {"url": COMMENT_URL}}
+    out = _bulk(tmp_path, repeats, SESSION | HELD_SIGN_OUT | {ACT_URL: [posted, posted | {"hold": True}, posted]},
+                [PICK_REPEAT, ["settle", None], OPEN_BULK, ["settle", None], ["button", "Send to all 3"],
+                 ["settle", None], ["release", None], ["release", None], ["poll", _bumped(repeats)],
+                 ["settle", None]])
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2"]
+    card = out["html"]["in-card"]
+    assert _results(card) == [BULK_POSTED, BULK_POSTED, "not sent"]
+    assert _notice(card) == "Your GitHub sign-in has ended. 1 of 3 tickets was not sent."
+    assert SIGN_IN in card and _shown(card, "Done")
+
+
+@needs_node
+def test_bulk_confirm_offers_sign_in_once_the_page_signed_out(tmp_path: Path, repeats: dict) -> None:
+    out = _bulk(tmp_path, repeats, SESSION | HELD_SIGN_OUT,
+                [PICK_REPEAT, ["settle", None], OPEN_BULK, ["settle", None], ["snap", ["in-card"]],
+                 ["release", None], ["force", "Send to all 3"]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert SIGN_IN not in opened["in-card"]
+    assert SIGN_IN in out["html"]["in-card"]
+    assert _notice(out["html"]["in-card"]) == ""
+    assert out["steps"][-1] == {"force": "Send to all 3", "disabled": True}
+    assert out["posts"] == []
+
+
+@needs_node
+def test_bulk_ended_after_a_changed_ticket_still_polls_once(tmp_path: Path, repeats: dict) -> None:
+    answers = [{"status": 409, "body": {"error": "changed"}}, {"status": 401, "body": {"error": "no-session"}}]
+    out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["fetches", None], ["button", "Send to all 3"], ["settle", None],
+                 ["fetches", None]])
+    before, after = [step["fetches"] for step in out["steps"] if "fetches" in step]
+    assert after - before == 1
+    assert len(out["posts"]) == 2
+    assert _results(out["html"]["in-card"]) == ["changed", ENDED_RESULT, "not sent"]
 
 
 @needs_node
