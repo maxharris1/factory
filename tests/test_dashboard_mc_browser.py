@@ -21,6 +21,7 @@ from lib.dashboard_pages import backlog, mc_shell
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _fourteen
 from tests.test_dashboard_layout import _snapshot
+from tests.test_dashboard_story import RUNNING, _fixture, _query
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -549,3 +550,105 @@ def test_the_old_shell_top_row_keeps_the_page_bg(tmp_path: Path) -> None:
     with _chrome(tmp_path) as (chrome, site):
         _open(chrome, site, "activity.html")
         assert chrome.run(PAINT) == {"row": "rgb(26, 27, 38)", "pulse": None}
+
+
+STORY_LAYOUT = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+  const art = document.querySelector('#storyview article.st-page');
+  return {
+    strip: box(art.querySelector('.jd-hero > canvas.px')),
+    tiles: [...art.querySelectorAll('.jd-tiles .jd-tile')].map(box),
+    main: box(art.querySelector('.st-main')), side: box(art.querySelector('.st-side')),
+    panels: [...art.querySelectorAll('.st-cols section[data-sec]')]
+      .map(n => [n.getAttribute('data-sec'), box(n)]).sort((a, b) => a[1][1] - b[1][1] || a[1][0] - b[1][0]),
+    main_secs: [...art.querySelectorAll('.st-main > section')].map(n => n.getAttribute('data-sec')),
+    side_secs: [...art.querySelectorAll('.st-side > section')].map(n => n.getAttribute('data-sec')),
+    tabs: !!document.querySelector('nav.mc-tabs') && document.querySelector('nav.mc-tabs').checkVisibility(),
+  };
+})()
+"""
+
+
+def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING) -> None:
+    chrome.send("Page.navigate", chrome.session, url=site.url("story.html" + _query(address)))
+    chrome.wait_for("location.pathname === '/story.html' && document.readyState === 'complete' && "
+                    "document.getElementById('link-text').textContent === 'LIVE' && "
+                    "!!document.querySelector('#storyview article.st-page')", f"the story of {address}")
+    chrome.run("document.fonts.ready.then(() => true)")
+
+
+def _story_chrome(tmp_path: Path, **opts):
+    (tmp_path / "fixture").mkdir()
+    return _chrome(tmp_path, snapshot=_fixture(tmp_path / "fixture"), **opts)
+
+
+def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(STORY_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert seen["strip"][3] - seen["strip"][1] == 40, seen
+    assert len(seen["tiles"]) == 4 and len({tile[1] for tile in seen["tiles"]}) == 1, seen
+    assert seen["main_secs"] == ["journey", "story"], seen
+    assert seen["side_secs"] == ["liverun", "checks", "next"], seen
+    assert seen["main"][1] == seen["side"][1] and seen["main"][2] + 16 == seen["side"][0], seen
+    assert seen["side"][2] - seen["side"][0] == 380 and seen["side"][2] == seen["strip"][2], seen
+    assert seen["tabs"] is False
+
+
+def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path, width=390) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(STORY_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert seen["strip"][3] - seen["strip"][1] == 24, seen
+    rows = sorted({tile[1] for tile in seen["tiles"]})
+    assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
+    assert [name for name, _ in seen["panels"]] == ["story", "checks", "next", "liverun", "journey"], seen
+    assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
+    assert seen["tabs"] is True
+
+
+def _story_frames(chrome: _Chrome) -> dict:
+    return {key: frame for key, frame in chrome.run(FRAMES).items() if key == "story-hero"}
+
+
+def _story_rerendered(chrome: _Chrome, site: _Site) -> None:
+    chrome.run("window.__article = document.querySelector('#storyview article'); true")
+    site.next_snapshot()
+    chrome.wait_for("document.querySelector('#storyview article') !== window.__article", "the story re-rendered by a poll")
+
+
+def test_the_story_strip_holds_a_still_frame_under_reduced_motion(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path, reduced=True) as (chrome, site):
+        _open_story(chrome, site)
+        first = _story_frames(chrome)
+        time.sleep(1)
+        later = _story_frames(chrome)
+        _story_rerendered(chrome, site)
+        time.sleep(0.3)
+        after_poll = _story_frames(chrome)
+    assert set(first) == {"story-hero"} and first["story-hero"]["lit"], first
+    assert later == first
+    assert after_poll == first
+
+
+def test_the_story_strip_does_not_restart_when_the_story_re_renders(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path, clock=True) as (chrome, site):
+        _open_story(chrome, site)
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = _story_frames(chrome)
+        _story_rerendered(chrome, site)
+        time.sleep(0.3)
+        after = _story_frames(chrome)
+        chrome.run("window.__clock = 9500; true")
+        time.sleep(0.3)
+        moved = _story_frames(chrome)
+    assert set(before) == {"story-hero"}
+    assert after == before
+    assert moved["story-hero"]["frame"] != before["story-hero"]["frame"]
