@@ -397,7 +397,8 @@ def test_no_artboard_sample_or_placeholder_is_rendered(request, case: str) -> No
         assert not re.search(r"\[[^\]]*\]", text), (page.name, re.search(r"\[[^\]]*\]", text))
         assert not re.search(r"\bNEW\b", text), page.name
         for sample in ("maxharris1", "75m", "14s ago", "4d for a runner", "11 no runner", "in 75m", "Pause intake",
-                       "0 can start"):
+                       "0 can start", "Claude Max 2", "Gemini Ultra", "Cursor Ultra", "5d 19h", "took 45 of the last 45",
+                       "factory#2112", "factory#1587", "12m 26s ago", "n/a"):
             assert sample not in text, (page.name, sample)
         if page.pulse:
             numbers = _pulse_numbers(html)
