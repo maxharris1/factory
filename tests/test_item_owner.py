@@ -1730,3 +1730,51 @@ def test_passed_to_driver_failed_job_is_marked_handled_by_t6_without_retry(tmp_p
                 )
             ]
         assert rows == [("passed-to-driver", "failed", 1, 1)]
+
+
+def test_pass_refusal_leaves_older_db_without_item_owner_and_replay_checks_subject(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "legacy.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    refused = item_owner.apply_pass(
+        db,
+        _pass_request("req-legacy-unauth-1", "111", actor="claude-bot"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert refused == item_owner.PassOutcome("refused", "not-approver", None, None, "(other)")
+    with _connect(db) as connection:
+        row = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_owner'"
+        ).fetchone()
+    assert row is None
+
+    db2, _ = _init_db(tmp_path / "replay-subject")
+    with _connect(db2) as connection:
+        _seed_ticket(connection, "112", state="waiting-max", paused_question_id="q-101")
+    first = item_owner.apply_pass(
+        db2,
+        _pass_request("req-subj-0001-abcdef", "112", note="take this"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert first.result == "applied"
+    with _connect(db2) as connection:
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'building', paused_question_id = NULL "
+            "WHERE repo = ? AND ticket_id = '112'",
+            (REPO,),
+        )
+    wrong_subject = item_owner.apply_pass(
+        db2,
+        _pass_request(
+            "req-subj-0001-abcdef",
+            "112",
+            subject=item_owner.flag_subject("ship-failed"),
+        ),
+        approver="maxharris1",
+        now=NOW + 5,
+    )
+    assert wrong_subject == item_owner.PassOutcome("refused", "not-waiting", None, None, "maxharris1")
+    assert len(_pass_jobs(db2)) == 1

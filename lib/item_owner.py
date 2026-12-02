@@ -430,27 +430,31 @@ def _replay_outcome(
     *,
     approver: str,
 ) -> PassOutcome | None:
-    row = connection.execute(
-        """
-        SELECT owner, set_by, wake_job_id
-        FROM item_owner
-        WHERE request_id = ? AND lower(repo) = ? AND ticket_id = ? AND subject = ?
-        LIMIT 1
-        """,
-        (request.id, request.repo.lower(), request.ticket_id, request.subject),
-    ).fetchone()
-    if row is not None:
-        wake_job_id = row["wake_job_id"]
-        return PassOutcome(
-            result="applied",
-            error=None,
-            previous="approver",
-            new=row["owner"],
-            actor=str(row["set_by"]),
-            wake_job_id=None if wake_job_id is None else str(wake_job_id),
-        )
+    if _table_exists(connection, "item_owner"):
+        row = connection.execute(
+            """
+            SELECT owner, set_by, wake_job_id
+            FROM item_owner
+            WHERE request_id = ? AND lower(repo) = ? AND ticket_id = ? AND subject = ?
+              AND owner = 'driver'
+            LIMIT 1
+            """,
+            (request.id, request.repo.lower(), request.ticket_id, request.subject),
+        ).fetchone()
+        if row is not None:
+            wake_job_id = row["wake_job_id"]
+            return PassOutcome(
+                result="applied",
+                error=None,
+                previous="approver",
+                new=row["owner"],
+                actor=str(row["set_by"]),
+                wake_job_id=None if wake_job_id is None else str(wake_job_id),
+            )
+    if not _table_exists(connection, "jobs"):
+        return None
     job_row = connection.execute(
-        "SELECT id, repo, ticket_id FROM jobs WHERE dedupe_key = ?",
+        "SELECT id, repo, ticket_id, detail FROM jobs WHERE dedupe_key = ?",
         (pass_dedupe_key(request.id),),
     ).fetchone()
     if (
@@ -458,12 +462,24 @@ def _replay_outcome(
         and str(job_row["repo"]).lower() == request.repo.lower()
         and str(job_row["ticket_id"]) == request.ticket_id
     ):
+        try:
+            detail = json.loads(job_row["detail"] or "{}")
+        except ValueError:
+            detail = {}
+        if isinstance(detail, dict) and detail.get("subject") not in (None, request.subject):
+            return None
+        recorded_by = detail.get("by") if isinstance(detail, dict) else None
+        actor = (
+            recorded_by
+            if isinstance(recorded_by, str) and recorded_by
+            else (approver if is_approver(request.actor, approver) else _OTHER_ACTOR)
+        )
         return PassOutcome(
             result="applied",
             error=None,
             previous="approver",
             new="driver",
-            actor=approver if is_approver(request.actor, approver) else _OTHER_ACTOR,
+            actor=actor,
             wake_job_id=str(job_row["id"]),
         )
     return None
@@ -488,8 +504,10 @@ def _resolve_wait(
     if row is None:
         return PassOutcome("refused", "not-waiting", None, None, approver)
     canonical_repo = str(row["repo"])
-    workflow_state = str(row["workflow_state"])
     stuck = bool(row["stuck"])
+    if row["workflow_state"] is None and not stuck:
+        return PassOutcome("refused", "not-waiting", None, None, approver)
+    workflow_state = "" if row["workflow_state"] is None else str(row["workflow_state"])
     stuck_reason = None if row["stuck_reason"] is None else str(row["stuck_reason"])
     facts = max_actions.wait_facts(connection).get((canonical_repo.casefold(), request.ticket_id), {})
     wait = max_actions.wait_of(
@@ -566,7 +584,6 @@ def _apply_pass_tx(
     approver: str,
     now: float,
 ) -> PassOutcome:
-    ensure_table(connection)
     replayed = _replay_outcome(connection, request, approver=approver)
     if replayed is not None:
         return replayed
@@ -583,8 +600,8 @@ def _apply_pass_tx(
     )
     if isinstance(resolved, PassOutcome):
         return resolved
+    ensure_table(connection)
     canonical_repo, state, why, comment_id = resolved
-    # Late import avoids a circular import because lib/dashboard.py imports lib/item_owner.py.
     from lib.dashboard import redact
 
     cleaned_note = redact(request.note.strip())[:NOTE_LIMIT]
