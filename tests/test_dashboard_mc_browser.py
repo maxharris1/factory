@@ -1326,7 +1326,7 @@ BULK = r"""
     inner: [l + parseFloat(pad.paddingLeft), t + parseFloat(pad.paddingTop),
             r - parseFloat(pad.paddingRight), b - parseFloat(pad.paddingBottom)],
     panel: shown(panel) ? exact(panel) : null,
-    taps: [...document.querySelectorAll('#in-list .in-bulk-btn, #in-card .in-bulk-card button, .in-bulk-res a')]
+    taps: [...document.querySelectorAll('#in-list .in-bulk-btn, #in-card :is(a, button)')]
       .filter(shown).map(n => [n.textContent, n.getBoundingClientRect().height]),
     results: [...card.querySelectorAll('.in-bulk-res')].map(n => n.textContent),
     note: shown(card.querySelector('.in-bulk-note')) ? card.querySelector('.in-bulk-note').textContent : null,
@@ -1334,6 +1334,7 @@ BULK = r"""
 })()
 """
 BULK_COMMENT = "https://github.com/acme/app/pull/7#issuecomment-1"
+DEVICE_URI = "https://github.com/login/device"
 
 
 def _bulk_site(answer: int):
@@ -1355,7 +1356,9 @@ def _bulk_site(answer: int):
 
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            if self.path != "/api/act":
+            if self.path == "/api/signin":
+                self._json(200, {"user_code": "ABCD-1234", "verification_uri": DEVICE_URI, "interval": 600})
+            elif self.path != "/api/act":
                 self._json(404, {"error": "not-found"})
             elif answer == 201:
                 self._json(201, {"url": BULK_COMMENT})
@@ -1429,9 +1432,17 @@ def test_inbox_bulk_ended_offers_sign_in_at_390(tmp_path: Path) -> None:
                  handler=_bulk_site(401)) as (chrome, site):
         _, ended = _bulk_run(chrome, site)
         scroll = chrome.run(SCROLL)
+        chrome.run("[...document.querySelectorAll('#in-card button')]"
+                   ".find(b => b.textContent === 'Sign in with GitHub').click(); true")
+        chrome.wait_for("!!document.querySelector('#in-card .in-auth a')", "the device code drew in the card")
+        code = chrome.run(BULK)
+        code_scroll = chrome.run(SCROLL)
     assert scroll == {"page": 0, "wider": []}
     assert ended["note"] == "Your GitHub sign-in has ended. 3 of 3 tickets were not sent."
     assert ended["results"] == ["refused: Your GitHub sign-in has ended.", "not sent", "not sent"]
     assert ended["bar"] is None and ended["card"][3] <= ended["list"][1]
     assert {text for text, _ in ended["taps"]} == {"Sign in with GitHub", "Done"}
     assert min(height for _, height in ended["taps"]) >= 44, ended["taps"]
+    assert code_scroll == {"page": 0, "wider": []}
+    assert {text for text, _ in code["taps"]} == {DEVICE_URI, "Done"}
+    assert min(height for _, height in code["taps"]) >= 44, code["taps"]

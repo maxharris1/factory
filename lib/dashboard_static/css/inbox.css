@@ -123,4 +123,4 @@ button.in-opt[aria-expanded="true"]{background:#292e42;box-shadow:inset 0 0 0 1p
 .in-cause{padding:14px 12px}
 .in-cause-link{margin-left:0;max-width:100%;overflow-wrap:anywhere}
 .in-fk,.in-fv{flex:1 1 100%}
-.in-act-send,.in-card-head a,.in-cause-link,.in-bulk-btn,.in-bulk-cancel,.in-auth button,.in-bulk-res a{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center}}
+.in-act-send,.in-card-head a,.in-cause-link,.in-bulk-btn,.in-bulk-cancel,.in-auth :is(a,button),.in-bulk-res a{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center}}
