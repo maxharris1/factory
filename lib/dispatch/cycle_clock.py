@@ -98,10 +98,6 @@ class CycleClock:
     def billed_calls(self) -> int:
         return self._calls.billed.total()
 
-    @property
-    def core(self) -> tuple[int, int, float] | None:
-        return self._calls.core
-
     def start(self) -> str:
         self._rows = []
         self._calls = CallLedger()

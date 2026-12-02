@@ -511,6 +511,20 @@ class _ReadBudget(threading.local):
     spent: bool = False
 
 
+@dataclass
+class _ProbeChunk:
+    numbers: list[str]
+    seconds: float
+    fingerprints: dict[str, str] | None
+
+
+@dataclass
+class _Prewarm:
+    factory_seconds: float
+    factory_error: Exception | None
+    chunks: list[_ProbeChunk]
+
+
 class _RepoBusyTime:
     def __init__(self, seconds: float, urgent_seconds: float, clock: Callable[[], float]) -> None:
         self._seconds = seconds
@@ -520,18 +534,28 @@ class _RepoBusyTime:
         self._busy_seconds: dict[str, float] = {}
         self._in_flight: dict[str, tuple[int, float]] = {}
 
-    def start(self, repo: str, *, urgent: bool = False) -> float | None:
+    def start(self, repo: str, *, urgent: bool = False, carried: float = 0.0) -> float | None:
         with self._lock:
             running, since = self._in_flight.get(repo, (0, 0.0))
-            busy = self._busy_seconds.get(repo, 0.0)
-            if not running and busy >= self._seconds and not urgent:
-                return None
             now = self._clock()
-            left = self._seconds - busy - (now - since if running else 0.0)
+            left = self._left(repo, now)
             if left <= 0 and not urgent:
                 return None
+            self._busy_seconds[repo] = self._busy_seconds.get(repo, 0.0) + carried
             self._in_flight[repo] = (running + 1, since if running else now)
-            return now + (self._urgent_seconds if urgent else left)
+            return now - carried + (self._urgent_seconds if urgent else left)
+
+    def charge(self, repo: str, seconds: float) -> bool:
+        with self._lock:
+            if self._left(repo, self._clock()) <= 0:
+                return False
+            self._busy_seconds[repo] = self._busy_seconds.get(repo, 0.0) + seconds
+            return True
+
+    def _left(self, repo: str, now: float) -> float:
+        running, since = self._in_flight.get(repo, (0, 0.0))
+        busy = self._busy_seconds.get(repo, 0.0)
+        return self._seconds - busy - (now - since if running else 0.0)
 
     def stop(self, repo: str) -> None:
         with self._lock:
@@ -880,15 +904,7 @@ class _ReplayedClock:
         self._effects.append(lambda: self._clock.add_deferral(reason))
 
     def note_core(self, remaining: int, limit: int, reset_epoch: float) -> None:
-        observed = RateWindow(limit, remaining, reset_epoch)
-
-        def keep_newest_window() -> None:
-            core = self._clock.core
-            noted = None if core is None else RateWindow(core[1], core[0], core[2])
-            window = _merged_window(noted, observed)
-            self._clock.note_core(window.remaining, window.limit, window.reset_epoch)
-
-        self._effects.append(keep_newest_window)
+        self._effects.append(lambda: self._clock.note_core(remaining, limit, reset_epoch))
 
     @contextmanager
     def source(self, name: str) -> Iterator[None]:
@@ -904,42 +920,20 @@ class _OrderedReads:
         self._source = source
         self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
         self._free = threading.Semaphore(workers)
-        self._pending: list[tuple[int | None, Future[tuple[Effects, Any]]]] = []
+        self._pending: list[tuple[int, Future[tuple[Effects, Any]]]] = []
         self.outcomes: dict[int, Any] = {}
 
-    def here(self, step: Callable[[], None]) -> None:
+    def submit(self, index: int, read: Callable[[_Item], Any], item: _Item) -> None:
         if self._pool is None:
-            step()
+            self.outcomes[index] = _outcome(read, item)
             return
-        with self._free:
-            done: Future[tuple[Effects, Any]] = Future()
-            done.set_result(self._source._recorded(lambda _: step(), None))
-        self._pending.append((None, done))
-
-    def submit(
-        self,
-        index: int,
-        read: Callable[[threading.Event | None], Any],
-        *,
-        wait_for_factory: bool,
-    ) -> None:
-        if self._pool is None:
-            self.outcomes[index] = _outcome(read, None)
-            return
-        warmed = threading.Event() if wait_for_factory else None
         self._free.acquire()
-        self._pending.append((index, self._pool.submit(self._run, read, warmed)))
-        if warmed is not None:
-            warmed.wait()
+        self._pending.append((index, self._pool.submit(self._run, read, item)))
 
-    def _run(
-        self, read: Callable[[threading.Event | None], Any], warmed: threading.Event | None
-    ) -> tuple[Effects, Any]:
+    def _run(self, read: Callable[[_Item], Any], item: _Item) -> tuple[Effects, Any]:
         try:
-            return self._source._recorded(read, warmed)
+            return self._source._recorded(read, item)
         finally:
-            if warmed is not None:
-                warmed.set()
             self._free.release()
 
     def drain(self) -> None:
@@ -951,8 +945,7 @@ class _OrderedReads:
                     effect()
             except Exception as exc:
                 outcome = exc
-            if index is not None:
-                self.outcomes[index] = outcome
+            self.outcomes[index] = outcome
 
     def close(self) -> None:
         if self._pool is not None:
@@ -1037,6 +1030,8 @@ class LivePollSource:
         self._closed_reads: set[tuple[str, str]] = set()
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
+        # Each account's newest window as a serial walk would have noted it.
+        self._noted_windows: dict[Account, RateWindow] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
         self._read_seq = 0
@@ -1119,7 +1114,7 @@ class LivePollSource:
         walk = self._ordered_reads(len(items))
         try:
             for index, item in enumerate(items):
-                walk.submit(index, lambda _, item=item: read(item), wait_for_factory=False)
+                walk.submit(index, read, item)
             walk.drain()
         finally:
             walk.close()
@@ -1649,10 +1644,9 @@ class LivePollSource:
                 # Its repo left orch.yml: never read, so ack its dirty rows.
                 self._note_unread(ref.ticket_id)
         busy = _RepoBusyTime(self.tracked_read_budget_seconds, self.read_deadline_seconds, self.clock)
+        prewarms = self._prewarm(known)
         walk = self._ordered_reads(len(known))
         probes: dict[tuple[str, str], str] = {}
-        probed: set[tuple[str, str]] = set()
-        unprobed: set[str] = set()
         try:
             for index, (ref, project) in enumerate(known):
                 first_closed_read = ref in urgent
@@ -1661,35 +1655,41 @@ class LivePollSource:
                     cursor = self._linear_tracked_cursor
                     try:
                         walk.outcomes[index] = _outcome(
-                            lambda item: self._read_tracked(*item, busy),
-                            (ref, project, first_closed_read, None),
+                            lambda item: self._read_tracked(*item),
+                            (ref, project, first_closed_read, None, busy),
                         )
                     finally:
                         if first_closed_read:
                             self._linear_tracked_cursor = cursor
                     continue
                 repo = ref.repo.lower()
-                if repo not in unprobed and self._wants_probe(ref) and (repo, ref.ticket_id) not in probed:
-                    chunk = [
-                        later.ticket_id
-                        for later, _ in known[index:]
-                        if later.repo.lower() == repo
-                        and (repo, later.ticket_id) not in probed
-                        and self._wants_probe(later)
-                    ][:PULL_FINGERPRINT_CHUNK]
-                    walk.here(lambda: self._probe(project, chunk, probes, probed, unprobed, busy))
+                warm = prewarms[repo]
+                if warm.chunks and warm.chunks[0].numbers[0] == ref.ticket_id:
+                    chunk = warm.chunks.pop(0)
+                    if not busy.charge(repo, chunk.seconds):
+                        warm.chunks.clear()
+                    elif chunk.fingerprints is None:
+                        warm.chunks.clear()
+                        self._defer(f"GitHub probe failed for {project.repo}, read in full")
+                    else:
+                        probes.update(
+                            ((repo, number), fingerprint)
+                            for number, fingerprint in chunk.fingerprints.items()
+                        )
                 walk.submit(
                     index,
-                    functools.partial(
-                        self._read_tracked,
+                    lambda item: self._read_tracked(*item),
+                    (
                         ref,
                         project,
                         first_closed_read,
                         probes.get((repo, ref.ticket_id)),
                         busy,
+                        warm.factory_seconds,
+                        warm.factory_error,
                     ),
-                    wait_for_factory=repo not in self._factory_cache,
                 )
+                warm.factory_seconds, warm.factory_error = 0.0, None
             walk.drain()
         finally:
             walk.close()
@@ -1714,28 +1714,34 @@ class LivePollSource:
             self._tracked_turns[(ref.repo.lower(), ref.ticket_id)] = self._tracked_turn
         return tuple(found)
 
-    def _probe(
-        self,
-        project: Project,
-        numbers: list[str],
-        probes: dict[tuple[str, str], str],
-        probed: set[tuple[str, str]],
-        unprobed: set[str],
-        busy: _RepoBusyTime,
-    ) -> None:
-        repo = project.repo.lower()
-        if busy.start(repo) is None:
-            return
-        probed.update((repo, number) for number in numbers)
-        try:
-            found = self.github.pull_fingerprints(project.repo, numbers)
-        except Exception:
-            unprobed.add(repo)
-            self._defer(f"GitHub probe failed for {project.repo}, read in full")
-            return
-        finally:
-            busy.stop(repo)
-        probes.update(((repo, number), fingerprint) for number, fingerprint in found.items())
+    def _prewarm(self, known: Sequence[tuple[TicketRef, Project]]) -> dict[str, _Prewarm]:
+        refs: dict[str, tuple[Project, list[TicketRef]]] = {}
+        for ref, project in known:
+            if ref.tracker == "github":
+                refs.setdefault(ref.repo.lower(), (project, []))[1].append(ref)
+        prewarms: dict[str, _Prewarm] = {}
+        for repo, (project, _) in refs.items():
+            started = self.clock()
+            try:
+                self._factory(project)
+                error = None
+            except Exception as exc:
+                error = exc
+            prewarms[repo] = _Prewarm(self.clock() - started, error, [])
+        for repo, (project, repo_refs) in refs.items():
+            wanted = [ref.ticket_id for ref in repo_refs if self._wants_probe(ref)]
+            for at in range(0, len(wanted), PULL_FINGERPRINT_CHUNK):
+                numbers = wanted[at : at + PULL_FINGERPRINT_CHUNK]
+                started = self.clock()
+                found: dict[str, str] | None
+                try:
+                    found = self.github.pull_fingerprints(project.repo, numbers)
+                except Exception:
+                    found = None
+                prewarms[repo].chunks.append(_ProbeChunk(numbers, self.clock() - started, found))
+                if found is None:
+                    break
+        return prewarms
 
     def _read_tracked(
         self,
@@ -1744,22 +1750,21 @@ class LivePollSource:
         first_closed_read: bool,
         probed: str | None,
         busy: _RepoBusyTime,
-        warmed: threading.Event | None = None,
+        carried: float = 0.0,
+        factory_error: Exception | None = None,
     ) -> _TrackedRead:
         repo = ref.repo.lower()
-        deadline = busy.start(repo, urgent=first_closed_read)
+        deadline = busy.start(repo, urgent=first_closed_read, carried=carried)
         if deadline is None:
             self._defer(f"tracked-read budget deferred {project.repo}")
             return _DEFERRED
         self._read_budget.deadline = deadline
         self._read_budget.spent = False
         try:
-            if ref.tracker == "github":
-                try:
-                    self._factory(project)
-                finally:
-                    if warmed is not None:
-                        warmed.set()
+            if factory_error is not None:
+                raise factory_error
+            if carried:
+                self._require_budget()
             ticket = self._tracked_ticket(ref, project, probed)
         except _TerminalTicket:
             raise
@@ -3387,6 +3392,13 @@ class LivePollSource:
             raise subprocess.TimeoutExpired(forked, timeout)
         return self.gh_runner(forked, left)
 
+    def _note_core(self, account: Account, observed: RateWindow) -> None:
+        with self._state_lock:
+            window = _merged_window(self._noted_windows.get(account), observed)
+            self._noted_windows[account] = window
+            if self._cycle_clock is not None:
+                self._cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
+
     def _for_reads(self, argv: list[str], account: Account) -> list[str]:
         if account is LOGIN:
             return list(argv)
@@ -3421,13 +3433,12 @@ class LivePollSource:
         requests = _request_count(argv, result)
         with self._state_lock:
             if own is not None:
-                self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
+                window = _merged_window(self._rate_windows.get(account), own)
+                self._rate_windows[account] = window
                 self._restore_floor(account, seq)
+                self._apply(functools.partial(self._note_core, account, window))
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
-                if own is not None:
-                    window = self._rate_windows[account]
-                    self.cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
             if own is None:
                 self._spend(kind, requests, account)
             if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):

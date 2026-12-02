@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 
@@ -16,6 +16,7 @@ from lib.orch_yml import LinearConfig, OrchConfig, Project
 from lib.poll_source import HTTPResult, LivePollSource, PollCycleError
 from tests.test_live_poll import FACTORY, FakeGh, linear_issue
 from tests.test_poll_tracked_read_cost import (
+    ALIAS,
     REPO,
     GitHub,
     Pull,
@@ -560,3 +561,72 @@ def test_a_shared_source_issue_is_read_once_then_revalidated(read_workers: int) 
     world.cycle(tuple(TicketRef(REPO, number, "github") for number in ("12", "13", "14")))
 
     assert statuses == [200, 304]
+
+
+def two_installations_end_line(read_workers: int) -> str:
+    other = "other/gadgets"
+    world = World(read_workers, seed=2640)
+    world.source.config = replace(
+        world.source.config,
+        poller_reads_app="claude-bot",
+        projects=(Project(REPO, factory_ref="main"), Project(other, factory_ref="main")),
+    )
+
+    def counted(route: Runner, left: int) -> Runner:
+        def read(argv: list[str], timeout: float) -> GhResult:
+            result = route(argv, timeout)
+            if not result.stdout.startswith("HTTP/"):
+                return result
+            status, _, rest = result.stdout.partition("\r\n")
+            headers = (
+                f"x-ratelimit-limit: 5000\r\nx-ratelimit-remaining: {left}\r\n"
+                f"x-ratelimit-reset: {int(WALL) + 3600}\r\n"
+            )
+            return GhResult(result.returncode, f"{status}\r\n{headers}{rest}", result.stderr, False)
+
+        return read
+
+    world.routes[REPO] = counted(world.widgets, 1000)
+    world.routes[other] = counted(Repo(other, pull(30)), 4000)
+    cycle = world.cycle((TicketRef(REPO, "12", "github"), TicketRef(other, "30", "github")))
+    assert [ticket.ticket_id for ticket in cycle["tickets"]] == ["12", "30"]
+    return cycle["end line"]
+
+
+def test_the_cycle_end_line_reports_the_last_read_installations_quota() -> None:
+    serial = two_installations_end_line(1)
+
+    assert "core 4000/5000" in serial
+    assert two_installations_end_line(6) == serial
+
+
+def test_factories_and_every_probe_chunk_run_on_the_main_thread_before_any_ticket_read() -> None:
+    world = World(6, seed=2640)
+    main = threading.get_ident()
+    events: list[tuple[str, int, bool]] = []
+    lock = threading.Lock()
+    world.widgets = Repo(REPO, *(pull(number) for number in range(100, 126)))
+
+    def log(argv: list[str], timeout: float) -> GhResult:
+        on_main = threading.get_ident() == main
+        with lock:
+            if any("contents/factory.md" in part for part in argv):
+                events.append(("factory", 0, on_main))
+            elif "graphql" in argv:
+                events.append(("probe", sum(len(ALIAS.findall(part)) for part in argv), on_main))
+            elif any(part.startswith(f"repos/{REPO}/pulls/") for part in argv):
+                events.append(("pull", 0, on_main))
+        return world.widgets(argv, timeout)
+
+    world.routes[REPO] = log
+    refs = tuple(TicketRef(REPO, str(number), "github") for number in range(100, 126))
+    for number in (1, 2):
+        events.clear()
+        cycle = world.cycle(refs)
+
+        assert len(cycle["tickets"]) == 26, f"cycle {number}"
+        first_pull = next(index for index, event in enumerate(events) if event[0] == "pull")
+        warm = [event for event in events if event[0] != "pull"]
+        assert all(on_main for _, _, on_main in warm), f"cycle {number}: {warm}"
+        assert all(event[0] == "pull" for event in events[first_pull:]), f"cycle {number}: {events}"
+    assert [chunk for kind, chunk, _ in events if kind == "probe"] == [25, 1]
