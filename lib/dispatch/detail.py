@@ -84,15 +84,14 @@ class DetailMixin:
             pull_driver = isinstance(self.grok_delivery, PullDriverDelivery)
             uses_webhook = (not pull_driver) and (inbox is None or route.grok_webhook)
             if uses_webhook and self.queue.now() < getattr(self, "_grok_backoff_until", 0.0):
-                if self._retire_stopped_stuck_wake(job):
-                    continue
-                self.queue.release(job.id, owner="grok")
-                deferred.add(job.id)
+                self._release_grok_job(job, deferred)
                 continue
             try:
                 if pull_driver:
                     logical_key = _grok_logical_key(job)
                     if not self.inbox.queue_pull_wake(job, logical_key, inbox=inbox):
+                        continue
+                    if self._retire_stopped_stuck_wake(job):
                         continue
                     receipt = self.grok_delivery.deliver(job, logical_key=logical_key)
                 elif inbox is not None and not route.grok_webhook:
@@ -100,9 +99,9 @@ class DetailMixin:
                         continue
                     receipt = f"inbox:{_grok_logical_key(job)}"
                 else:
-                    if self._retire_stopped_stuck_wake(job):
-                        continue
                     if inbox is not None:
+                        if self._retire_stopped_stuck_wake(job):
+                            continue
                         try:
                             posted = self.inbox.queue_post(job, inbox)
                         except Exception as exc:
@@ -111,6 +110,8 @@ class DetailMixin:
                             if not posted:
                                 continue
                     logical_key = _grok_logical_key(job)
+                    if self._retire_stopped_stuck_wake(job):
+                        continue
                     receipt = self.grok_delivery.deliver(job, logical_key=logical_key)
                     if self.log is not None:
                         request = job.request
@@ -131,18 +132,19 @@ class DetailMixin:
                         self._grok_backoff_until = self.queue.now() + exc.retry_after
                 else:
                     self._record_job_error(job, exc, prefix="grok-delivery:")
-                if self._is_cancelled_stuck_job(job):
-                    continue
-                try:
-                    self.queue.release(
-                        job.id,
-                        owner="grok",
-                    )
-                    deferred.add(job.id)
-                except Exception as release_exc:
-                    self._record_job_error(
-                        job, release_exc, prefix="grok-delivery-release:"
-                    )
+                self._release_grok_job(job, deferred)
+
+    def _release_grok_job(self, job: Job, deferred: set[str]) -> None:
+        try:
+            released = self.queue.release(job.id, owner="grok")
+        except Exception as exc:
+            if isinstance(exc, QueueError) and self._is_cancelled_stuck_job(job):
+                return
+            self._record_job_error(job, exc, prefix="grok-delivery-release:")
+            deferred.add(job.id)
+        else:
+            if released.state == "queued":
+                deferred.add(job.id)
 
     def _retire_stopped_stuck_wake(self, job: Job) -> bool:
         if job.request.action != "stuck":
