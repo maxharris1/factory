@@ -69,7 +69,7 @@ MORE = (
 )
 OLDER_DOLLARS = dict(OLDER, **{"productive-cost-usd": 10.004, "wasted-cost-usd": 90.005})
 KEYS = ["week", "four_weeks", "all"]
-IDS = ["mc-rp-week", "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship", "mc-rp-usage", "mc-rp-models"]
+IDS = ["mc-rp-week", "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship", "mc-rp-usage", "mc-rp-models", "mc-rp-measures"]
 QUESTIONS = ["Does it ship without me?", "Right the first time?", "How fast?", "What did it cost?",
              "How much was wasted?"]
 
@@ -140,8 +140,8 @@ def _ship_html(html: str) -> str:
 
 
 def _usage_html(html: str) -> str:
-    match = re.search(r'<div class="mc-rp-row" id="mc-rp-usage">(<section class="mc-rp-pan mc-rp-tokens">.*?</section>)</div>',
-                      html, flags=re.S)
+    match = re.search(r'<div class="mc-rp-row" id="mc-rp-usage">(<section class="mc-rp-pan mc-rp-tokens">.*?</section>'
+                      r'<section class="mc-rp-pan mc-rp-shipped">.*?</section>)</div>', html, flags=re.S)
     assert match, "report renders #mc-rp-usage"
     return match.group(1)
 
@@ -149,6 +149,12 @@ def _usage_html(html: str) -> str:
 def _models_html(html: str) -> str:
     match = re.search(r'<section class="mc-rp-pan mc-rp-models" id="mc-rp-models">(.*?)</section>', html, flags=re.S)
     assert match, "report renders #mc-rp-models"
+    return match.group(1)
+
+
+def _measures_html(html: str) -> str:
+    match = re.search(r'<section class="mc-rp-pan mc-rp-measures" id="mc-rp-measures">(.*?)</section>', html, flags=re.S)
+    assert match, "report renders #mc-rp-measures"
     return match.group(1)
 
 
@@ -246,6 +252,7 @@ def test_script_tiles_match_the_server(tmp_path: Path, request, case: str) -> No
     assert out["html"]["mc-rp-ship"] == _ship_html(server_html)
     assert out["html"]["mc-rp-usage"] == _usage_html(server_html)
     assert out["html"]["mc-rp-models"] == _models_html(server_html)
+    assert out["html"]["mc-rp-measures"] == _measures_html(server_html)
     assert 'data-window="week" aria-pressed="true"' in out["html"]["mc-rp-windows"]
 
 
@@ -448,6 +455,7 @@ def test_a_pressed_window_redraws_and_survives_a_poll(tmp_path: Path, five: dict
     assert out["html"]["mc-rp-ship"] == _ship_html(server)
     assert out["html"]["mc-rp-usage"] == _usage_html(server)
     assert out["html"]["mc-rp-models"] == _models_html(server)
+    assert out["html"]["mc-rp-measures"] == _measures_html(server)
 
 
 WEEKLY = {"cap-rate": 0.2, "failed-jobs": 92, "stuck-jobs": 0, "poll-errors": 714, "wasted-wakes": 14}
@@ -521,7 +529,8 @@ def _artboard_samples() -> set[str]:
     arrays = re.findall(r"var \w+ = \[(.*?)\]\.map", source, flags=re.S)
     assert len(arrays) == 3, "the artboard's rounds, models and ideas arrays"
     strings = [s for body in arrays for s in re.findall(r"'([^']*)'", body)]
-    phrases = {s for s in strings if re.search(r"\d", s) and s not in report.ROUND_BUCKETS}
+    labels = {*report.ROUND_BUCKETS, *(metric for _, metric, _ in report.MEASURES)}
+    phrases = {s for s in strings if re.search(r"\d", s) and s not in labels}
     text = " ".join([html_lib.unescape(re.sub(r"<[^>]+>", " ", markup)), *strings, *arrays])
     numbers = {n for n in NUMBER.findall(text) if not n.isdigit() or len(n) > 1}
     return numbers | phrases
@@ -571,6 +580,25 @@ def _hr_row(
     }
 
 
+MEASURES = {
+    "wait_on_approver": {
+        "last_7_days": {"tickets": 6, "p50_seconds": 12000, "p90_seconds": 30000},
+        "last_28_days": {"tickets": 9, "p50_seconds": 4500, "p90_seconds": 100000},
+        "waiting_now": {"count": 3, "oldest_seconds": 200000},
+    },
+    "flow": {
+        "last_7_days": {"tickets": 8, "working_share_p50": 0.42},
+        "last_28_days": {"tickets": 31, "working_share_p50": 0.2749},
+    },
+    "ci": {
+        "last_7_days": {"runner_waits": 17, "runner_wait_p50_seconds": 95, "runner_wait_p90_seconds": 610,
+                        "red_runs": 2},
+        "last_28_days": {"runner_waits": 57, "runner_wait_p50_seconds": 130, "runner_wait_p90_seconds": 905,
+                         "red_runs": 5},
+    },
+}
+
+
 def _distinct(seeded: dict) -> dict:
     snap = _shipped(seeded, ("merged", 0), ("done", 0), ("handed-off", 1), ("review", 2), ("building", 0))
     telemetry = copy.deepcopy(TELEMETRY)
@@ -615,6 +643,7 @@ def _distinct(seeded: dict) -> dict:
               "cap-rate": 0.31, "failed-jobs": 41, "stuck-jobs": 6, "poll-errors": 258, "wasted-wakes": 17}
     older = dict(newest, **{"max-interventions": 5, "failed-jobs": 3, "stuck-jobs": 1, "poll-errors": 12,
                             "wasted-wakes": 2, "productive-cost-usd": 100.5, "wasted-cost-usd": 10.25})
+    snap["measures"] = copy.deepcopy(MEASURES)
     return _with(snap, _bundle(newest, older), telemetry)
 
 
@@ -638,6 +667,7 @@ def test_ac7_server_report_shows_no_artboard_sample_or_placeholder(seeded: dict,
     html = report.render_main(_distinct(seeded), _window(key))
     assert len(_facts(html)) == 9
     assert "Where the tokens went" in html and "Model against model, on the same job" in html
+    assert "Shipped per day" in html and "Worth measuring next" in html
     assert _page_problems(html) == []
 
 
@@ -650,6 +680,7 @@ def test_ac7_script_report_shows_no_artboard_sample_or_placeholder(tmp_path: Pat
     drawn = "".join(out["html"][i] for i in IDS)
     assert "Wakes that were wasted" in drawn and "jobs done" in drawn
     assert "Where the tokens went" in drawn and "Model against model, on the same job" in drawn
+    assert "Shipped per day" in drawn and "Worth measuring next" in drawn
     assert _page_problems(drawn) == []
 
 
@@ -1014,3 +1045,175 @@ def test_empty_telemetry_rollup_shows_known_zero_unknown_cost_jobs(tmp_path: Pat
         missing_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(missing)["app.js"], missing, "report",
                                   IDS, [], evals=_served(missing[EVALS], missing["generated_at_epoch"]))
         assert missing_out["html"]["mc-rp-usage"] == missing_html
+
+
+DAY = 86400
+
+
+def _shipping(snapshot: dict, times: list[float | None]) -> dict:
+    snap = copy.deepcopy(snapshot)
+    template = snap["tickets"][0]
+    for i, at in enumerate(times):
+        row = copy.deepcopy(template)
+        row["id"], row["state"], row["shipped_at"] = f"ship-{i}", "merged", at
+        snap["tickets"].append(row)
+    return snap
+
+
+def _days(html: str) -> list[tuple[str, int, str]]:
+    return [(html_lib.unescape(label), int(n), height) for label, n, height in re.findall(
+        r'<li class="mc-rp-day" aria-label="([^"]*)"><span class="mc-rp-dn">([^<]*)</span>'
+        r'<span class="mc-rp-col" aria-hidden="true"><span class="mc-rp-dfill" style="height:([^"]*)"></span>'
+        r'</span></li>', html)]
+
+
+def test_ac3_fourteen_bars_sum_to_the_shipped_tickets(seeded: dict) -> None:
+    now = seeded["generated_at_epoch"]
+    times = [now, now - 1, now - DAY, now - DAY + 0.5, now - 14 * DAY + 1, now - 14 * DAY, now + 5, None,
+             now - 3.5 * DAY, now - 3.2 * DAY, now - 10 * DAY - 7, now - 13 * DAY - 1]
+    snap = _shipping(seeded, times)
+    html = report.render_main(snap)
+    assert html.count('<li class="mc-rp-day"') == 14
+    days = _days(_usage_html(html))
+    assert len(days) == 14
+    counts = [n for _, n, _ in days]
+    in_window = sum(1 for t in times if t is not None and now - 14 * DAY < t <= now)
+    assert sum(counts) == in_window == 9
+    assert counts == [2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, 1, 3]
+    assert [h for _, _, h in days] == ["66.7%", "0.0%", "0.0%", "33.3%", "0.0%", "0.0%", "0.0%", "0.0%", "0.0%",
+                                       "0.0%", "66.7%", "0.0%", "33.3%", "100.0%"]
+    assert days[13][0] == "3 shipped in the last 24 hours"
+    assert days[12][0] == "1 shipped between 2 and 1 days ago"
+    assert days[0][0] == "2 shipped between 14 and 13 days ago"
+    assert '<span class="mc-rp-sub">9 shipped · last two weeks</span>' in html
+
+    none = _days(_usage_html(report.render_main(seeded)))
+    assert [(n, h) for _, n, h in none] == [(0, "0.0%")] * 14
+
+
+@needs_node
+def test_ac3_script_draws_the_same_shipped_bars(tmp_path: Path, full: dict) -> None:
+    now = full["generated_at_epoch"]
+    snap = _shipping(full, [now, now - DAY, now - 14 * DAY + 1, now - 14 * DAY, now + 5, None, now - 6.5 * DAY])
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS, [],
+                      evals=_served(snap[EVALS], now))
+    server = _usage_html(report.render_main(snap))
+    assert sum(n for _, n, _ in _days(server)) == 4
+    assert out["html"]["mc-rp-usage"] == server
+
+
+def _mfacts(html: str) -> dict[str, str]:
+    return {html_lib.unescape(k): html_lib.unescape(v) for k, v in re.findall(
+        r'<div class="mc-rp-mf"><span>([^<]*)</span><b>([^<]*)</b></div>', _measures_html(html))}
+
+
+SPANS = {"week": "last_7_days", "four_weeks": "last_28_days"}
+LEAVES = [
+    ("wait_on_approver", span, field, label)
+    for span in SPANS.values()
+    for field, label in (("p50_seconds", "median wait"), ("p90_seconds", "90th percentile"),
+                         ("tickets", "tickets timed"))
+] + [
+    ("wait_on_approver", "waiting_now", "count", "waiting on you now"),
+    ("wait_on_approver", "waiting_now", "oldest_seconds", "oldest waiting"),
+] + [
+    ("flow", span, field, label)
+    for span in SPANS.values()
+    for field, label in (("working_share_p50", "median working share"), ("tickets", "shipped tickets timed"))
+] + [
+    ("ci", span, field, label)
+    for span in SPANS.values()
+    for field, label in (("runner_wait_p50_seconds", "runner wait median"),
+                         ("runner_wait_p90_seconds", "runner wait 90th"),
+                         ("runner_waits", "runner waits"), ("red_runs", "red runs"))
+]
+KNOWN = {
+    "week": {"median wait": "3h 20m", "90th percentile": "8h 20m", "tickets timed": "6",
+             "waiting on you now": "3", "oldest waiting": "2d 7h",
+             "median working share": "42%", "shipped tickets timed": "8",
+             "runner wait median": "1m 35s", "runner wait 90th": "10m 10s", "runner waits": "17", "red runs": "2"},
+    "four_weeks": {"median wait": "1h 15m", "90th percentile": "1d 3h", "tickets timed": "9",
+                   "waiting on you now": "3", "oldest waiting": "2d 7h",
+                   "median working share": "27%", "shipped tickets timed": "31",
+                   "runner wait median": "2m 10s", "runner wait 90th": "15m 05s", "runner waits": "57",
+                   "red runs": "5"},
+}
+NOT_MEASURED = ["Is the capacity used?", "Did shipped work hold?"]
+
+
+def _measured(seeded: dict, measures: dict | None) -> dict:
+    snap = copy.deepcopy(seeded)
+    snap.pop("measures", None)
+    if measures is not None:
+        snap["measures"] = measures
+    return snap
+
+
+def test_measures_draw_the_snapshot_values(seeded: dict) -> None:
+    snap = _measured(seeded, MEASURES)
+    for key, expected in KNOWN.items():
+        html = report.render_main(snap, _window(key))
+        assert _mfacts(html) == expected, key
+        sub = {"week": "last 7 days", "four_weeks": "last 28 days"}[key]
+        assert f'Worth measuring next</span><span class="mc-rp-sub">{sub}</span>' in html
+    cards = re.findall(r'<div class="mc-rp-mcard"><span class="mc-rp-lab">([^<]*)</span>'
+                       r'<b class="mc-rp-metric">([^<]*)</b>(<span class="mc-rp-cap">not measured yet</span>)?',
+                       _measures_html(report.render_main(snap)))
+    assert [(q, bool(cap)) for q, _, cap in cards] == [
+        ("How long do I hold things up?", False), ("How much of a ticket is waiting?", False),
+        ("Is the capacity used?", True), ("Does CI slow the line?", False), ("Did shipped work hold?", True)]
+
+
+@pytest.mark.parametrize("block, span, field, label", LEAVES)
+def test_ac5_unknown_measure_is_not_zero(seeded: dict, block: str, span: str, field: str, label: str) -> None:
+    measures = copy.deepcopy(MEASURES)
+    measures[block][span][field] = "unknown"
+    keys = [k for k, s in SPANS.items() if s == span] or list(SPANS)
+    for key in keys:
+        facts = _mfacts(report.render_main(_measured(seeded, measures), _window(key)))
+        assert facts[label] == "unknown", (key, facts)
+        assert facts == dict(KNOWN[key], **{label: "unknown"}), key
+
+
+def test_ac5_known_zero_reads_zero_and_missing_reads_unknown(seeded: dict) -> None:
+    zeros = copy.deepcopy(MEASURES)
+    for block, span, field, _ in LEAVES:
+        zeros[block][span][field] = 0
+    zero = {label: "0" for label in KNOWN["week"]}
+    zero.update({label: "0s" for label in ("median wait", "90th percentile", "oldest waiting",
+                                             "runner wait median", "runner wait 90th")})
+    zero["median working share"] = "0%"
+    for key in SPANS:
+        assert _mfacts(report.render_main(_measured(seeded, zeros), _window(key))) == zero, key
+
+    for key in KEYS:
+        html = report.render_main(_measured(seeded, None), _window(key))
+        assert _mfacts(html) == {label: "unknown" for label in KNOWN["week"]}, key
+        assert _measures_html(html).count('<span class="mc-rp-cap">not measured yet</span>') == 2
+
+    partial = copy.deepcopy(MEASURES)
+    del partial["ci"]
+    partial["flow"]["last_7_days"] = None
+    partial["wait_on_approver"]["last_7_days"]["tickets"] = True
+    facts = _mfacts(report.render_main(_measured(seeded, partial)))
+    for label in ("runner wait median", "runner wait 90th", "runner waits", "red runs", "median working share",
+                  "shipped tickets timed", "tickets timed"):
+        assert facts[label] == "unknown", label
+
+    every = _mfacts(report.render_main(_measured(seeded, MEASURES), _window("all")))
+    windowed = {label: "unknown" for label in KNOWN["week"]}
+    windowed.update({"waiting on you now": "3", "oldest waiting": "2d 7h"})
+    assert every == windowed
+    assert '<span class="mc-rp-sub">no all-time window</span>' in report.render_main(seeded, _window("all"))
+
+
+@needs_node
+@pytest.mark.parametrize("key", KEYS)
+def test_script_measures_match_the_server(tmp_path: Path, five: dict, key: str) -> None:
+    partial = copy.deepcopy(MEASURES)
+    partial["ci"]["last_7_days"]["red_runs"] = "unknown"
+    partial["flow"]["last_28_days"]["working_share_p50"] = 0
+    snap = _measured(five, partial)
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS,
+                      [["press", ["data-window", key]]], evals=_served(snap[EVALS], snap["generated_at_epoch"]))
+    assert out["html"]["mc-rp-measures"] == _measures_html(report.render_main(snap, _window(key)))
