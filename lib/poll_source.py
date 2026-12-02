@@ -928,7 +928,8 @@ class LivePollSource:
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
         self._throttled = False
-        self._floor_lifted: set[Account] = set()
+        self._floor_lifted: dict[Account, int] = {}
+        self._read_seq = 0
         self._secondary_waits: dict[Account, float] = {}
         self._secondary_calm_at: dict[Account, float] = {}
         self._linear_backoff_until = 0.0
@@ -3169,6 +3170,9 @@ class LivePollSource:
             deadline = self.clock() + self.read_deadline_seconds
             attempt = 1
             while True:
+                with self._state_lock:
+                    seq = self._read_seq
+                    self._read_seq += 1
                 left = deadline - self.clock()
                 timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
                 started_wall = self.wall()
@@ -3188,7 +3192,7 @@ class LivePollSource:
                         f"{route} could not run: {type(exc).__name__}"
                     ) from exc
                 else:
-                    self._observe_quota(argv, account, result, started_wall)
+                    self._observe_quota(argv, account, result, started_wall, seq)
                     return result
                 self.sleep(pause)
                 attempt += 1
@@ -3211,7 +3215,7 @@ class LivePollSource:
         return [*self._read_prefix, *argv[argv.index("gh") + 1 :]]
 
     def _observe_quota(
-        self, argv: list[str], account: Account, result: GhResult, started_wall: float
+        self, argv: list[str], account: Account, result: GhResult, started_wall: float, seq: int
     ) -> None:
         route = _call_route(argv)
         status = _status_code(result.stderr)
@@ -3240,7 +3244,7 @@ class LivePollSource:
         with self._state_lock:
             if own is not None:
                 self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
-                self._floor_lifted.discard(account)
+                self._restore_floor(account, seq)
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
                 if own is not None:
@@ -3257,9 +3261,9 @@ class LivePollSource:
         with self._state_lock:
             self._backoffs[account] = max(self._backoffs.get(account, 0.0), self.clock() + seconds)
             if basis == "retry-after":
-                self._floor_lifted.add(account)
+                self._floor_lifted[account] = self._read_seq
             else:
-                self._floor_lifted.discard(account)
+                self._restore_floor(account, seq)
             if self._throttled:
                 return
             self._throttled = True
@@ -3272,6 +3276,11 @@ class LivePollSource:
             f"github throttle: {http}rate limit on {route}{core}; "
             + self._reads_paused(seconds, basis)
         )
+
+    def _restore_floor(self, account: Account, seq: int) -> None:
+        lifted_at = self._floor_lifted.get(account)
+        if lifted_at is not None and seq >= lifted_at:
+            del self._floor_lifted[account]
 
     def _reads_paused(self, seconds: float, basis: str) -> str:
         minutes, secs = divmod(round(seconds), 60)
