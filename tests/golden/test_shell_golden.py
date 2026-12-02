@@ -52,7 +52,7 @@ GOLDEN = {
     "mc_shell.CSS": "8b35c48ef10deff4dfcbb04d740f6f3642c7d6fc7b6fb5a91af6eb5fc4d99ace",
     "machine.CSS": "a5b1fda4e367a2e337f974be515ce5d1a20192f79d7096c9874e046db322ade0",
     "story.CSS": "a5823cf571b137b907ce827bdda7cd95866be092064521d42aea634956de74fc",
-    "floor.CSS": "8fc52f4f4ed47d92511c0d77cdb846d29f8b9cd2dbdfedc46ca2c80145745f5b",
+    "floor.CSS": "99dcf1fe4014f352f55ceb48f5f6ef3bbbb68bd9be2c657dd77f2385ac637576",
     "common.SCRIPT_HEAD": "0d5f06b8a9377b0a8969b5f61b51b085a11b201f3ac381fceb7e9b328f5f91a1",
     "shell.SCRIPT": "57b1ba0452e63699465364da98284e7359acfe37e5845988e67092918bc410f5",
     "usage_chip.SCRIPT": "df931713c1df576a4f065e65488c25bfb98fa2b3e7a43b7ef5030f6cbc1d9aa6",

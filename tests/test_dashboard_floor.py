@@ -596,9 +596,8 @@ def _account(entry: dict, account: str, **fields: object) -> dict:
     return {**copy.deepcopy(entry), "account": account, "label": None, **fields}
 
 
-@pytest.fixture(scope="module")
-def rooms(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    snapshot = _usage_world(tmp_path_factory.mktemp("rooms"))
+def _rooms(tmp_path: Path) -> dict:
+    snapshot = _usage_world(tmp_path)
     claude, codex, cursor = snapshot["usage"]["accounts"]
     stale = {w: {**claude[w], "state": "stale"} for w in ("five_hour", "seven_day")}
     unread = {w: {**cursor[w]} for w in ("five_hour", "seven_day")}
@@ -618,6 +617,11 @@ def rooms(tmp_path_factory: pytest.TempPathFactory) -> dict:
     rows[2].update(state="failed", recipient="claude", source="#7", pr="9")
     snapshot["handoff_savings"]["recent"] = rows
     return snapshot
+
+
+@pytest.fixture(scope="module")
+def rooms(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    return _rooms(tmp_path_factory.mktemp("rooms"))
 
 
 def test_headroom_rows_are_the_usage_accounts(rooms: dict) -> None:
@@ -717,9 +721,8 @@ def test_the_script_headroom_and_tape_are_the_server_s(tmp_path: Path, request, 
         assert out[ident] == section[section.index(">") + 1 : section.rindex("<")], ident
 
 
-def test_headroom_and_tape_sit_side_by_side_on_desktop(seeded: dict) -> None:
-    css = floor.CSS
-    assert "#fl-headroom,#fl-tape{grid-column:span 6}" in css
-    assert re.search(r"@media \(max-width:760px\)\{#fl-headroom,#fl-tape\{grid-column:1/-1\}\}", css)
+def test_headroom_and_tape_share_one_full_width_row(seeded: dict) -> None:
+    assert ".fl-row{grid-column:1/-1;" in floor.CSS
     main = render_pages(seeded)["floor.html"]
-    assert main.index('id="fl-work"') < main.index('id="fl-headroom"') < main.index('id="fl-tape"')
+    row = main.index('<div class="fl-row"><section class="panel" id="fl-headroom"')
+    assert main.index('id="fl-work"') < row < main.index('id="fl-tape"')

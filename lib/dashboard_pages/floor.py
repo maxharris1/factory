@@ -322,7 +322,7 @@ def tape(snapshot: dict) -> str:
 
 
 def floor_main(snapshot: dict) -> str:
-    return working_now(snapshot) + headroom(snapshot) + tape(snapshot)
+    return f'{working_now(snapshot)}<div class="fl-row">{headroom(snapshot)}{tape(snapshot)}</div>'
 
 
 def floor_page(snapshot: dict) -> str:
