@@ -1190,14 +1190,33 @@ def test_bulk_stops_before_the_next_ticket_once_the_page_signed_out(tmp_path: Pa
 
 
 @needs_node
-def test_bulk_confirm_offers_sign_in_once_the_page_signed_out(tmp_path: Path, repeats: dict) -> None:
+def test_bulk_counts_none_unsent_when_the_page_signed_out_during_the_last_ticket(tmp_path: Path,
+                                                                                repeats: dict) -> None:
+    posted = {"status": 201, "body": {"url": COMMENT_URL}}
+    out = _bulk(tmp_path, repeats, SESSION | HELD_SIGN_OUT | {ACT_URL: [posted, posted, posted | {"hold": True}]},
+                [PICK_REPEAT, ["settle", None], OPEN_BULK, ["settle", None], ["button", "Send to all 3"],
+                 ["settle", None], ["release", None], ["release", None], ["poll", _bumped(repeats)],
+                 ["settle", None]])
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2", "R-3"]
+    card = out["html"]["in-card"]
+    assert _results(card) == [BULK_POSTED] * 3
+    assert _notice(card) == "Your GitHub sign-in has ended. 0 of 3 tickets were not sent."
+    assert SIGN_IN in card and _shown(card, "Done")
+
+
+@needs_node
+def test_bulk_confirm_counts_every_ticket_unsent_once_the_page_signed_out(tmp_path: Path, repeats: dict) -> None:
     out = _bulk(tmp_path, repeats, SESSION | HELD_SIGN_OUT,
                 [PICK_REPEAT, ["settle", None], OPEN_BULK, ["settle", None], ["snap", ["in-card"]],
-                 ["release", None], ["force", "Send to all 3"]])
+                 ["release", None], ["poll", _bumped(repeats)], ["settle", None], ["force", "Send to all 3"]])
     (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
-    assert SIGN_IN not in opened["in-card"]
-    assert SIGN_IN in out["html"]["in-card"]
-    assert _notice(out["html"]["in-card"]) == ""
+    assert SIGN_IN not in opened["in-card"] and _notice(opened["in-card"]) == ""
+    card = out["html"]["in-card"]
+    assert SIGN_IN in card
+    assert _notice(card) == "Your GitHub sign-in has ended. 3 of 3 tickets were not sent."
+    assert _results(card) == ["not sent"] * 3
+    assert out["steps"][-1] == {"force": "Send to all 3", "disabled": True}
+    assert out["posts"] == []
     assert out["steps"][-1] == {"force": "Send to all 3", "disabled": True}
     assert out["posts"] == []
 
