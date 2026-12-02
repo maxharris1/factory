@@ -4,12 +4,14 @@ import copy
 import html as html_lib
 import json
 import re
+import sqlite3
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from lib import dashboard_telemetry, harness_report, telemetry as job_telemetry
 from lib.dashboard import EVALS, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_evals import UNRECORDED, evals_json
 from lib.dashboard_page import render_page
@@ -578,9 +580,11 @@ def _distinct(seeded: dict) -> dict:
     )
     telemetry["by_harness"] = [
         {"name": "claude", "jobs": 711, "tokens_in": 2_345_678_901, "tokens_cached": 2_012_345_678,
-         "tokens_out": 23_456_789, "cost_usd": 812.47, "priced_jobs": 711, "unmetered_jobs": 0},
+         "tokens_out": 23_456_789, "cost_usd": 812.47, "priced_jobs": 711, "unmetered_jobs": 0,
+         "effective_cost_usd": 812.47, "estimated_jobs": 0, "cost_unknown_jobs": 0},
         {"name": "codex", "jobs": 523, "tokens_in": 2_777_721_099, "tokens_cached": 2_111_054_322,
-         "tokens_out": 17_773_211, "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 19},
+         "tokens_out": 17_773_211, "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 19,
+         "effective_cost_usd": 126.0, "estimated_jobs": 300, "cost_unknown_jobs": 223},
     ]
     snap["harness_report"] = {
         "last_7_days": {
@@ -656,29 +660,22 @@ def test_ac2_estimated_cost_is_labelled_estimated(tmp_path: Path, seeded: dict) 
         "window_days": 7,
         "totals": {"jobs": 19, "tokens_in": 100_000, "tokens_cached": 15_000, "tokens_out": 10_000,
                    "cost_usd": 25.5, "priced_jobs": 10, "unmetered_jobs": 0},
-        "spend": {"productive_usd": 0.0, "wasted_usd": 0.0, "estimated_total_usd": 0.0},
+        "spend": {"productive_usd": 0.0, "wasted_usd": 0.0, "estimated_total_usd": 34.5},
         "by_harness": [
             {"name": "claude", "jobs": 10, "tokens_in": 50_000, "tokens_cached": 10_000, "tokens_out": 5_000,
-             "cost_usd": 25.5, "priced_jobs": 10, "unmetered_jobs": 0},
+             "cost_usd": 25.5, "priced_jobs": 10, "unmetered_jobs": 0,
+             "effective_cost_usd": 25.5, "estimated_jobs": 0, "cost_unknown_jobs": 0},
             {"name": "codex", "jobs": 6, "tokens_in": 40_000, "tokens_cached": 5_000, "tokens_out": 4_000,
-             "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 0},
+             "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 0,
+             "effective_cost_usd": 9.0, "estimated_jobs": 6, "cost_unknown_jobs": 0},
             {"name": "gemini", "jobs": 3, "tokens_in": 10_000, "tokens_cached": 0, "tokens_out": 1_000,
-             "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 0},
+             "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 0,
+             "effective_cost_usd": None, "estimated_jobs": 0, "cost_unknown_jobs": 3},
         ],
         "by_repo": [],
         "recent": [],
     }
     snap = _with(seeded, _bundle(NEWEST), telemetry)
-    snap["harness_report"] = {
-        "last_7_days": {
-            "since": 1763856000.0,
-            "rows": [
-                _hr_row("build", "codex", jobs=4, cost_usd=(1.25, 4), cost_estimated=True),
-                _hr_row("review", "codex", jobs=2, cost_usd=(2.0, 2), cost_estimated=True),
-            ],
-        },
-        "since_mix": {"version": None, "since": None, "rows": []},
-    }
     server_html = render_page(snap, "report.html")
     rows = _grid_rows(_usage_html(server_html), "mc-rp-g6")
     assert rows == [
@@ -691,21 +688,28 @@ def test_ac2_estimated_cost_is_labelled_estimated(tmp_path: Path, seeded: dict) 
                       evals=_served(snap[EVALS], snap["generated_at_epoch"]))
     assert out["html"]["mc-rp-usage"] == _usage_html(server_html)
 
-    unestimated = copy.deepcopy(snap)
-    unestimated["harness_report"]["last_7_days"]["rows"] = []
-    unestimated_html = render_page(unestimated, "report.html")
-    unestimated_rows = _grid_rows(_usage_html(unestimated_html), "mc-rp-g6")
-    assert unestimated_rows[0][5] == "$25.50"
-    assert unestimated_rows[1][5] == "unknown"
-    assert unestimated_rows[3][5] == "$25.50"
-    assert "estimated" not in _usage_html(unestimated_html)
+    legacy = copy.deepcopy(snap)
+    for row in legacy["telemetry"]["by_harness"]:
+        for key in ("effective_cost_usd", "estimated_jobs", "cost_unknown_jobs"):
+            row.pop(key)
+    legacy_html = render_page(legacy, "report.html")
+    legacy_rows = _grid_rows(_usage_html(legacy_html), "mc-rp-g6")
+    assert legacy_rows[0][5] == "$25.50"
+    assert legacy_rows[1][5] == "unknown"
+    assert legacy_rows[2][5] == "unknown"
+    assert legacy_rows[3][5] == "$25.50"
+    assert "estimated" not in _usage_html(legacy_html)
+    assert _foot_line(_usage_html(legacy_html)) == "9 jobs with unknown cost (codex 6, gemini 3)"
+    legacy_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(legacy)["app.js"], legacy, "report",
+                             IDS, [], evals=_served(legacy[EVALS], legacy["generated_at_epoch"]))
+    assert legacy_out["html"]["mc-rp-usage"] == _usage_html(legacy_html)
 
     zero_snap = copy.deepcopy(snap)
-    zero_snap["telemetry"]["by_harness"][0]["cost_usd"] = 0.0
     zero_snap["telemetry"]["totals"]["cost_usd"] = 0.0
-    zero_snap["harness_report"]["last_7_days"]["rows"] = [
-        _hr_row("build", "codex", jobs=2, cost_usd=(0.0, 2), cost_estimated=False),
-    ]
+    zero_snap["telemetry"]["by_harness"][0].update(cost_usd=0.0, effective_cost_usd=0.0, estimated_jobs=0)
+    zero_snap["telemetry"]["by_harness"][1].update(
+        cost_usd=0.0, priced_jobs=6, effective_cost_usd=0.0, estimated_jobs=0, cost_unknown_jobs=0,
+    )
     zero_html = render_page(zero_snap, "report.html")
     zero_rows = _grid_rows(_usage_html(zero_html), "mc-rp-g6")
     assert zero_rows[0][5] == "$0.00"
@@ -720,19 +724,18 @@ def test_ac2_estimated_cost_is_labelled_estimated(tmp_path: Path, seeded: dict) 
 def test_ac2_unknown_cost_jobs_are_counted(tmp_path: Path, seeded: dict) -> None:
     telemetry = copy.deepcopy(TELEMETRY)
     telemetry["totals"]["unmetered_jobs"] = 3
+    telemetry["by_harness"] = [
+        {"name": "claude", "jobs": 10, "tokens_in": 50_000, "tokens_cached": 0, "tokens_out": 5_000,
+         "cost_usd": 12.0, "priced_jobs": 8, "unmetered_jobs": 1,
+         "effective_cost_usd": 12.0, "estimated_jobs": 0, "cost_unknown_jobs": 2},
+        {"name": "codex", "jobs": 7, "tokens_in": 40_000, "tokens_cached": 0, "tokens_out": 4_000,
+         "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 2,
+         "effective_cost_usd": None, "estimated_jobs": 0, "cost_unknown_jobs": 7},
+        {"name": "gemini", "jobs": 5, "tokens_in": 10_000, "tokens_cached": 0, "tokens_out": 1_000,
+         "cost_usd": 0.0, "priced_jobs": 0, "unmetered_jobs": 0,
+         "effective_cost_usd": None, "estimated_jobs": 0, "cost_unknown_jobs": 5},
+    ]
     snap = _with(seeded, _bundle(NEWEST), telemetry)
-    snap["harness_report"] = {
-        "last_7_days": {
-            "since": 1763856000.0,
-            "rows": [
-                _hr_row("build", "codex", jobs=4, cost_unknown_jobs=4),
-                _hr_row("review", "codex", jobs=3, cost_unknown_jobs=3),
-                _hr_row("review", "gemini", jobs=5, cost_unknown_jobs=5),
-                _hr_row("plan", "claude", jobs=2, cost_unknown_jobs=2),
-            ],
-        },
-        "since_mix": {"version": None, "since": None, "rows": []},
-    }
     server_html = render_page(snap, "report.html")
     assert _foot_line(_usage_html(server_html)) == (
         "14 jobs with unknown cost (codex 7, gemini 5, claude 2) · 3 report no token usage"
@@ -743,7 +746,9 @@ def test_ac2_unknown_cost_jobs_are_counted(tmp_path: Path, seeded: dict) -> None
 
     one = copy.deepcopy(snap)
     one["telemetry"]["totals"]["unmetered_jobs"] = 0
-    one["harness_report"]["last_7_days"]["rows"] = [_hr_row("build", "codex", jobs=1, cost_unknown_jobs=1)]
+    one["telemetry"]["by_harness"][0]["cost_unknown_jobs"] = 0
+    one["telemetry"]["by_harness"][1]["cost_unknown_jobs"] = 1
+    one["telemetry"]["by_harness"][2]["cost_unknown_jobs"] = 0
     one_html = render_page(one, "report.html")
     assert _foot_line(_usage_html(one_html)) == "1 job with unknown cost (codex 1)"
     one_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(one)["app.js"], one, "report", IDS, [],
@@ -751,7 +756,7 @@ def test_ac2_unknown_cost_jobs_are_counted(tmp_path: Path, seeded: dict) -> None
     assert one_out["html"]["mc-rp-usage"] == _usage_html(one_html)
 
     none_unknown = copy.deepcopy(one)
-    none_unknown["harness_report"]["last_7_days"]["rows"] = []
+    none_unknown["telemetry"]["by_harness"][1]["cost_unknown_jobs"] = 0
     none_html = render_page(none_unknown, "report.html")
     assert _foot_line(_usage_html(none_html)) == "0 jobs with unknown cost"
     none_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(none_unknown)["app.js"], none_unknown,
@@ -760,9 +765,14 @@ def test_ac2_unknown_cost_jobs_are_counted(tmp_path: Path, seeded: dict) -> None
 
     no_tele = copy.deepcopy(one)
     no_tele["telemetry"] = None
+    no_tele["harness_report"] = {
+        "last_7_days": {"since": 1763856000.0, "rows": [_hr_row("build", "codex", jobs=1, cost_unknown_jobs=1)]},
+        "since_mix": {"version": None, "since": None, "rows": []},
+    }
     no_tele_html = render_page(no_tele, "report.html")
     assert '<p class="mc-rp-empty">no telemetry</p>' in _usage_html(no_tele_html)
-    assert _foot_line(_usage_html(no_tele_html)) == "1 job with unknown cost (codex 1)"
+    assert _foot_line(_usage_html(no_tele_html)) is None
+    assert "0 jobs with unknown cost" not in _usage_html(no_tele_html)
     no_tele_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(no_tele)["app.js"], no_tele,
                               "report", IDS, [], evals=_served(no_tele[EVALS], no_tele["generated_at_epoch"]))
     assert no_tele_out["html"]["mc-rp-usage"] == _usage_html(no_tele_html)
@@ -849,3 +859,158 @@ def test_ac4_empty_mix_says_no_jobs_yet(tmp_path: Path, seeded: dict) -> None:
         case_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(case_snap)["app.js"], case_snap, "report",
                                IDS, [], evals=_served(case_snap[EVALS], case_snap["generated_at_epoch"]))
         assert case_out["html"]["mc-rp-models"] == case_models
+
+
+def _producer_db() -> sqlite3.Connection:
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute(
+        "CREATE TABLE jobs ("
+        "id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, recipient TEXT, "
+        "state TEXT, created_at REAL, handoff_comment_id TEXT, detail TEXT)"
+    )
+    job_telemetry.ensure_table(con)
+    return con
+
+
+def _insert_producer_job(
+    con: sqlite3.Connection,
+    job_id: str,
+    *,
+    harness: str,
+    state: str,
+    created_at: float,
+    updated_at: float,
+    finished_at: float | None,
+    tokens_in: int = 0,
+    tokens_cached: int = 0,
+    tokens_out: int = 0,
+    cost_usd: float | None = None,
+    tokens_unknown: int = 0,
+) -> None:
+    con.execute(
+        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (job_id, "maxharris1/factory", job_id, "build", harness, state, created_at, None, "{}"),
+    )
+    cols = (
+        "job_id, bot, harness, repo, started_at, updated_at, finished_at, elapsed_seconds, "
+        "events, turns, tool_calls, files_touched, commands, test_runs, "
+        "tokens_in, tokens_cached, tokens_out, cost_usd, steps, tokens_unknown"
+    )
+    con.execute(
+        f"INSERT INTO job_telemetry ({cols}) VALUES ({', '.join('?' * 20)})",
+        (
+            job_id, f"{harness}-bot", harness, "maxharris1/factory",
+            created_at, updated_at, finished_at, 60, 1, 1, "{}", 0, 0, 0,
+            tokens_in, tokens_cached, tokens_out, cost_usd, "[]", tokens_unknown,
+        ),
+    )
+
+
+def _producer_snapshot(seeded: dict, con: sqlite3.Connection, now: float) -> dict:
+    tele = dashboard_telemetry.read_telemetry(con, now)
+    (week,) = harness_report.windowed(con, [harness_report.Window(now - 7 * 86400)])
+    snap = _with(seeded, _bundle(NEWEST), tele["rollup"])
+    snap["harness_report"] = {
+        "last_7_days": {"since": now - 7 * 86400, "rows": [harness_report.as_json(r) for r in week]},
+        "since_mix": {"version": None, "since": None, "rows": []},
+    }
+    return snap
+
+
+@needs_node
+def test_tokens_cost_preserves_reported_spend_and_matches_displayed_population(tmp_path: Path, seeded: dict) -> None:
+    now = 1790000000.0
+    con = _producer_db()
+    _insert_producer_job(
+        con, "j1", harness="claude", state="done",
+        created_at=now - 7 * 86400 - 60, updated_at=now - 7 * 86400 + 60, finished_at=now - 7 * 86400 + 60,
+        cost_usd=12.0,
+    )
+    _insert_producer_job(
+        con, "j2", harness="claude", state="done",
+        created_at=now - 120, updated_at=now - 10, finished_at=now - 10,
+        tokens_in=1_000_000, cost_usd=None,
+    )
+    snap = _producer_snapshot(seeded, con, now)
+    server_html = render_page(snap, "report.html")
+    usage_html = _usage_html(server_html)
+    assert _grid_rows(usage_html, "mc-rp-g6") == [
+        ["claude", "2", "1,000,000", "0", "0", "$15.00 estimated"],
+        ["all", "2", "1M", "", "0", "$15.00 estimated"],
+    ]
+    assert _foot_line(usage_html) == "0 jobs with unknown cost"
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS, [],
+                      evals=_served(snap[EVALS], snap["generated_at_epoch"]))
+    assert out["html"]["mc-rp-usage"] == usage_html
+
+    con2 = _producer_db()
+    _insert_producer_job(
+        con2, "c1", harness="claude", state="done",
+        created_at=now - 300, updated_at=now - 200, finished_at=now - 200,
+        tokens_in=200_000, cost_usd=10.0,
+    )
+    _insert_producer_job(
+        con2, "c2", harness="claude", state="running",
+        created_at=now - 60, updated_at=now - 5, finished_at=None,
+        tokens_unknown=1,
+    )
+    _insert_producer_job(
+        con2, "x1", harness="codex", state="running",
+        created_at=now - 50, updated_at=now - 5, finished_at=None,
+        tokens_unknown=1,
+    )
+    _insert_producer_job(
+        con2, "g1", harness="grok", state="done",
+        created_at=now - 100, updated_at=now - 20, finished_at=now - 20,
+        tokens_in=50_000, cost_usd=None,
+    )
+    snap2 = _producer_snapshot(seeded, con2, now)
+    server_html2 = render_page(snap2, "report.html")
+    usage_html2 = _usage_html(server_html2)
+    assert _grid_rows(usage_html2, "mc-rp-g6") == [
+        ["claude", "2", "200,000", "0", "0", "$10.00"],
+        ["other", "1", "50,000", "0", "0", "unknown"],
+        ["codex", "1", "0", "0", "0", "unknown"],
+        ["all", "4", "250K", "", "0", "$10.00"],
+    ]
+    assert _foot_line(usage_html2) == (
+        "3 jobs with unknown cost (claude 1, codex 1, other 1) · 2 report no token usage"
+    )
+    out2 = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap2)["app.js"], snap2, "report", IDS, [],
+                       evals=_served(snap2[EVALS], snap2["generated_at_epoch"]))
+    assert out2["html"]["mc-rp-usage"] == usage_html2
+
+
+@needs_node
+def test_empty_telemetry_rollup_shows_known_zero_unknown_cost_jobs(tmp_path: Path, seeded: dict) -> None:
+    now = 1790000000.0
+    con = _producer_db()
+    snap = _producer_snapshot(seeded, con, now)
+    assert snap["telemetry"]["state"] == "empty"
+    view = report.tokens_view(snap)
+    assert view.unknown_cost_total == 0
+    assert view.foot == "0 jobs with unknown cost"
+    server_html = render_page(snap, "report.html")
+    usage_html = _usage_html(server_html)
+    assert '<p class="mc-rp-empty">no telemetry</p>' in usage_html
+    assert _foot_line(usage_html) == "0 jobs with unknown cost"
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS, [],
+                      evals=_served(snap[EVALS], snap["generated_at_epoch"]))
+    assert out["html"]["mc-rp-usage"] == usage_html
+
+    for bad_telemetry in (
+        None,
+        dashboard_telemetry._empty_rollup("none"),
+        dashboard_telemetry._empty_rollup("unreadable"),
+    ):
+        missing = _with(seeded, _bundle(NEWEST), bad_telemetry)
+        missing_view = report.tokens_view(missing)
+        assert missing_view.unknown_cost_total is None
+        assert missing_view.foot is None
+        missing_html = _usage_html(render_page(missing, "report.html"))
+        assert '<p class="mc-rp-empty">no telemetry</p>' in missing_html
+        assert "0 jobs with unknown cost" not in missing_html
+        missing_out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(missing)["app.js"], missing, "report",
+                                  IDS, [], evals=_served(missing[EVALS], missing["generated_at_epoch"]))
+        assert missing_out["html"]["mc-rp-usage"] == missing_html

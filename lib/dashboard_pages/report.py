@@ -218,7 +218,7 @@ class Tokens(NamedTuple):
     window_days: int
     rows: list[TokenRow]
     total: TokenRow | None
-    unknown_cost_total: int
+    unknown_cost_total: int | None
     unknown_by_harness: list[tuple[str, int]]
     unmetered: int
     foot: str | None
@@ -258,42 +258,25 @@ def tokens_view(snapshot: dict) -> Tokens:
     rollup = snapshot.get("telemetry")
     has_rollup = bool(rollup and rollup.get("state") in ("ok", "empty"))
     window_days = rollup["window_days"] if has_rollup else 7
-    last_7_rows = ((snapshot.get("harness_report") or {}).get("last_7_days") or {}).get("rows") or []
-
-    unknown_counts: dict[str, int] = {}
-    hr_cost: dict[str, float] = {}
-    hr_has_cost: dict[str, bool] = {}
-    hr_estimated: dict[str, bool] = {}
-    for row in last_7_rows:
-        harness = row["harness"]
-        unknown_jobs = row.get("cost_unknown_jobs") or 0
-        if unknown_jobs > 0:
-            unknown_counts[harness] = unknown_counts.get(harness, 0) + unknown_jobs
-        measure = row.get("cost_usd")
-        if measure is not None and measure.get("value") is not None and (measure.get("of") or 0) > 0:
-            hr_cost[harness] = hr_cost.get(harness, 0.0) + measure["value"] * measure["of"]
-            hr_has_cost[harness] = True
-        if row.get("cost_estimated"):
-            hr_estimated[harness] = True
-
     by_harness = (rollup.get("by_harness") or []) if has_rollup else []
+    unknown_counts: dict[str, int] = {}
     rows: list[TokenRow] = []
     total_cost = 0.0
     has_total_cost = False
     for h in by_harness:
         name = h["name"]
-        if h["jobs"] > 0 and h["priced_jobs"] >= h["jobs"]:
-            cost_val: float | None = h["cost_usd"]
-            estimated = False
-        elif hr_has_cost.get(name):
-            cost_val = hr_cost[name]
-            estimated = bool(hr_estimated.get(name))
+        if "effective_cost_usd" in h:
+            cost_val: float | None = h["effective_cost_usd"]
+            estimated = bool(h.get("estimated_jobs"))
         elif h["priced_jobs"] > 0:
             cost_val = h["cost_usd"]
             estimated = False
         else:
             cost_val = None
             estimated = False
+        unknown_jobs = h["cost_unknown_jobs"] if "cost_unknown_jobs" in h else max(0, h["jobs"] - h["priced_jobs"])
+        if unknown_jobs > 0:
+            unknown_counts[name] = unknown_counts.get(name, 0) + unknown_jobs
         if cost_val is not None:
             total_cost += cost_val
             has_total_cost = True
@@ -324,15 +307,16 @@ def tokens_view(snapshot: dict) -> Tokens:
     )
 
     unknown_by_harness = sorted(unknown_counts.items(), key=lambda pair: (-pair[1], pair[0]))
-    unknown_cost_total = sum(count for _, count in unknown_by_harness)
     unmetered = totals["unmetered_jobs"] if totals is not None else 0
-    if rows or unknown_cost_total > 0 or unmetered > 0:
-        foot = f'{_num(unknown_cost_total)} job{"" if unknown_cost_total == 1 else "s"} with unknown cost'
+    if has_rollup:
+        unknown_cost_total: int | None = sum(count for _, count in unknown_by_harness)
+        foot: str | None = f'{_num(unknown_cost_total)} job{"" if unknown_cost_total == 1 else "s"} with unknown cost'
         if unknown_by_harness:
             foot += f' ({", ".join(f"{name} {_num(n)}" for name, n in unknown_by_harness)})'
         if unmetered > 0:
             foot += f' · {_num(unmetered)}{TEXT["no_token_usage"]}'
     else:
+        unknown_cost_total = None
         foot = None
 
     return Tokens(window_days, rows, total, unknown_cost_total, unknown_by_harness, unmetered, foot)
