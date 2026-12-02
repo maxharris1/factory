@@ -67,7 +67,9 @@ One pass, in order; the first guard that fails ends it:
    into its own home before each claim (lib/waiter.py). An
    up-to-date pass makes the same check, so a failed install is rerun once
    its cause is gone; that install takes the same `deploying` mark as step
-   6, and a failure is `install-failed`, never `up-to-date`.
+   6, and a failure is `install-failed`, never `up-to-date`. A deploy whose
+   install fails also returns `install-failed`, with the HEAD it moved, and
+   logs and escalates as a deployed pass.
 
 Escalation goes through lib/heal.py's webhook POST (URL and auth from the
 environment, never logged), once per reason: self-deploy.state.json keeps
@@ -801,6 +803,8 @@ def deploy(
             log(f"escalate deploy @ {device} ({action.reason}) {result}")
             state["escalated"] = key
         save_state(state_path, state)
+        if outcome.kind == DEPLOYED and key is not None:
+            return Outcome(INSTALL_FAILED, escalation or "", outcome.old, outcome.new)
         return outcome
 
 

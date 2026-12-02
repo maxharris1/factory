@@ -59,6 +59,13 @@ not seen:
   (lib/device_requests.py): its service script runs once, if this account
   owns it and heal, judging the host as it is just then, would not hold it,
   with no drain, lock or signal, and the sign-in broker under heal's fence.
+* A body with `target: "update-code"` asks to bring one device's checkout up
+  to date (lib/device_requests.py), under the same approver, device, age and
+  reach checks: the orch host runs its own deploy (lib/self_deploy.py), a
+  remote device the device deploy for its checkouts alone
+  (lib/device_deploy.py). These apply after every other request in the
+  pass, and one that moved the orch host's HEAD ends the pass, so the rest
+  wait for the new code.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -117,7 +124,7 @@ from lib.wait import OWNING_BOTS
 
 if TYPE_CHECKING:
     from lib.account_settings import AccountRequest, PairRequest
-    from lib.device_requests import Host, RestartRequest
+    from lib.device_requests import Deploys, Host, RestartRequest, UpdateCodeRequest
 
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_NAME = "settings-audit.jsonl"
@@ -239,7 +246,7 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
 def parse_request(
     body: bytes, stem: str
 ) -> (SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest
-      | RestartRequest):
+      | RestartRequest | UpdateCodeRequest):
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
     try:
@@ -257,7 +264,7 @@ def parse_request(
             return _parse_routing(data, stem)
         if data["target"] == "intake":
             return _parse_intake(data, stem)
-        if data["target"] == "restart":
+        if data["target"] in ("restart", "update-code"):
             from lib import device_requests
 
             return device_requests.parse(data, stem)
@@ -831,6 +838,7 @@ class Applier:
     repo: str | None = None
     routing: Path = ROOT / ROUTING_PATH
     look: Callable[[float], Host] | None = None
+    deploys: Deploys | None = None
 
     @property
     def audit_path(self) -> Path:
@@ -839,7 +847,7 @@ class Applier:
     def apply(
         self,
         request: (SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest
-                  | RestartRequest),
+                  | RestartRequest | UpdateCodeRequest),
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
             return self._apply_routing(request)
@@ -851,6 +859,10 @@ class Applier:
             return device_requests.apply_restart(
                 request, look=self.look, approver=self.approver, run=self.run,
                 deploy=self.deploy, environ=self.environ, state_dir=self.state_dir,
+                clock=self.clock)
+        if isinstance(request, device_requests.UpdateCodeRequest):
+            return device_requests.apply_update(
+                request, look=self.look, deploys=self.deploys, approver=self.approver,
                 clock=self.clock)
         from lib.account_settings import PairRequest
 
@@ -1196,32 +1208,51 @@ def _signin(connection: sqlite3.Connection, request: PairRequest) -> str | None:
 
 
 def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
-    """Apply each request in the spool whose id is not in the audit log."""
+    """Apply each request in the spool whose id is not in the audit log,
+    code updates last; one that moved this checkout leaves the rest for the
+    next pass, which runs the new code."""
+    from lib import device_requests
+
     done = audited_ids(applier.audit_path)
     listing = spool.read()
-    entries = []
+    parsed = []
     for item in listing.files:
         stem = item.name[: -len(".json")]
         if stem in done or is_broker_request(item.body):
             continue
-        reason = untrusted(listing, item, owner)
+        request, reason = None, untrusted(listing, item, owner)
         if reason is None:
             try:
-                entry = applier.apply(parse_request(item.body, stem))
+                request = parse_request(item.body, stem)
+            except BadRequest as exc:
+                reason = str(exc)
+        parsed.append((stem, request, reason))
+    parsed.sort(key=lambda found: isinstance(found[1], device_requests.UpdateCodeRequest))
+    entries = []
+    for stem, request, reason in parsed:
+        if request is not None:
+            try:
+                entry = applier.apply(request)
             except BadRequest as exc:
                 reason = str(exc)
         if reason is not None:
             entry = AuditEntry(stem, None, None, heal.stamp(applier.clock()), None, None,
                                None, None, REFUSED, reason)
         append_audit(applier.audit_path, entry)
-        done.add(stem)
         entries.append(entry)
+        if device_requests.moved_here(entry):
+            break
     return entries
 
 
 def describe(entry: AuditEntry) -> str:
     if entry.target == "restart":
         text = f"settings: {entry.id} {entry.result} restart {entry.field}@{entry.device}"
+        return text + _describe_tail(entry)
+    if entry.target == "update-code":
+        text = f"settings: {entry.id} {entry.result} update-code@{entry.device}"
+        if entry.new:
+            text += f" {entry.previous} -> {entry.new}" if entry.previous else f" at {entry.new}"
         return text + _describe_tail(entry)
     subject = entry.device
     if entry.target == "account":
@@ -1269,6 +1300,7 @@ def _refresh_observed(db: Path, now: float) -> None:
 def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
          clock: Callable[[], float] = time.time) -> int:
     environ = os.environ if environ is None else environ
+    raw = dict(environ)
     if argv[:1] != ["apply"]:
         print(USAGE, end="", file=sys.stderr)
         return 2
@@ -1310,6 +1342,8 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
             db=db, repo=self_deploy.own_repo(ROOT),
             look=functools.partial(device_requests.host_for, args.machines, orch_config,
                                    config_dir, state_dir, db),
+            deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
+                                                clock),
         )
         try:
             entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),
