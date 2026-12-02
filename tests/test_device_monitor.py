@@ -306,3 +306,107 @@ def test_a_cancelled_claim_is_refused_at_every_start_gate(tmp_path: Path) -> Non
         placed.open_gate(WORKER, lambda: called.append(True))
     assert called == []
     assert pool_gate.placement(job_gate) == before_gate
+
+
+def test_a_stopped_box_job_keeps_its_slot_while_its_runner_lives_then_is_killed_and_released(
+    tmp_path: Path,
+) -> None:
+    box = Box(tmp_path, finished=False, stubborn=True)
+    runner_alive = True
+    box.monitor.alive = lambda pid, _start: runner_alive and pid == RUNNER
+    assert box.queue.stop(box.job_id, actor="max").outcome == "stopped"
+
+    while_runner_lives = box.reconcile()
+    assert box.signals == []
+    assert box.scans == 0
+    assert while_runner_lives.stopped == () and while_runner_lives.released == ()
+    assert box.pool.placement(box.job_id) is not None
+
+    runner_alive = False
+    while_child_stubborn = box.reconcile()
+    assert box.signals == [(CHILD, signal.SIGSTOP, "1"), (CHILD, signal.SIGKILL, "1")]
+    assert box.kill_file.read_text() == "1"
+    assert while_child_stubborn.stopped == (box.job_id,)
+    assert while_child_stubborn.released == ()
+    assert box.pool.placement(box.job_id) is not None
+
+    box.stubborn = False
+    box.signals.clear()
+    after_child_dies = box.reconcile()
+    assert after_child_dies.released == (box.job_id,)
+    assert box.pool.placement(box.job_id) is None
+
+
+def test_a_stopped_remote_job_gets_sigterm_then_sigkill_after_60s_and_keeps_its_slot_until_gone(
+    tmp_path: Path,
+) -> None:
+    queue, pool, config, job_id = monitor_setup(tmp_path, "codex", box=False)
+    pool.attach_runner(job_id, owner="codex", pid=RUNNER, start="r", alive=lambda *_: False)
+    pool.attach_worker(job_id, owner="codex", remote=True, tag=TAG, runner=RUNNER)
+    assert queue.stop(job_id, actor="max").outcome == "stopped"
+    transport = FakeTransport(check=1)
+    runner_alive = True
+    monitor = DeviceMonitor(
+        pool,
+        config,
+        transport,
+        alive=lambda pid, _start: runner_alive and pid == RUNNER,
+    )
+    lost: list[tuple[str, str, str]] = []
+
+    def on_lost(lost_job: str, device: str, reason: str) -> None:
+        lost.append((lost_job, device, reason))
+
+    first = monitor.reconcile(990.0, 600.0, on_lost)
+    assert first.stopped == () and first.released == ()
+    assert transport.signals == []
+    assert all(kind != "stop" for kind, _, _ in transport.calls)
+    assert pool.placement(job_id) is not None
+
+    runner_alive = False
+    transport.calls.clear()
+
+    at_1000 = monitor.reconcile(1000.0, 600.0, on_lost)
+    assert at_1000.stopped == (job_id,) and at_1000.released == ()
+    assert transport.signals == ["TERM"]
+    assert pool.placement(job_id) is not None
+
+    at_1030 = monitor.reconcile(1030.0, 600.0, on_lost)
+    assert at_1030.stopped == (job_id,) and at_1030.released == ()
+    assert transport.signals == ["TERM", "TERM"]
+    assert pool.placement(job_id) is not None
+
+    at_1061 = monitor.reconcile(1061.0, 600.0, on_lost)
+    assert at_1061.stopped == (job_id,) and at_1061.released == ()
+    assert transport.signals == ["TERM", "TERM", "KILL"]
+    assert pool.placement(job_id) is not None
+
+    transport.check = 255
+    at_1062 = monitor.reconcile(1062.0, 600.0, on_lost)
+    assert at_1062.stopped == () and at_1062.released == ()
+    assert transport.signals == ["TERM", "TERM", "KILL"]
+    assert pool.placement(job_id) is not None
+    assert monitor._stop_signaled == {job_id: 1000.0}
+
+    transport.check = 0
+    at_1063 = monitor.reconcile(1063.0, 600.0, on_lost)
+    assert at_1063.released == (job_id,)
+    assert pool.placement(job_id) is None
+    assert monitor._stop_signaled == {}
+    assert lost == []
+
+
+def test_stop_signaled_is_pruned_when_a_slot_is_released_externally(tmp_path: Path) -> None:
+    queue, pool, config, job_id = monitor_setup(tmp_path, "codex", box=False)
+    pool.attach_runner(job_id, owner="codex", pid=RUNNER, start="r", alive=lambda *_: False)
+    pool.attach_worker(job_id, owner="codex", remote=True, tag=TAG, runner=RUNNER)
+    assert queue.stop(job_id, actor="max").outcome == "stopped"
+    transport = FakeTransport(check=1)
+    monitor = DeviceMonitor(pool, config, transport, alive=lambda *_: False)
+
+    monitor.reconcile(1000.0, 600.0, lambda *_: None)
+    assert job_id in monitor._stop_signaled
+
+    assert pool.release(job_id, owner="codex")
+    monitor.reconcile(1010.0, 600.0, lambda *_: None)
+    assert monitor._stop_signaled == {}
