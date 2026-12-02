@@ -771,7 +771,7 @@ def _searched(tmp_path: Path, snapshot: dict, query: str) -> tuple[list[str], li
     "query",
     [
         "maxharris1/cleffy#2575", "cleffy#2575", "2575", "CLEFFY#2575",
-        "2437", "#2437",
+        "2437", "#2437", "cleffy#2437", "maxharris1/cleffy#2437", "MaxHarris1/Cleffy#2437",
         "4120", "#4120", "PR 4120", "pr#4120",
         "board search", "Project CHIPS", "chips",
     ],
@@ -786,6 +786,35 @@ def test_ac4_search_finds_a_ticket_by_id_pr_number_or_title_words(
     on_board, in_table, states = _searched(tmp_path, snap, query)
     assert on_board == in_table == ["maxharris1/cleffy#2575"], query
     assert _shown_counts(states) == _shown_counts(_group(render_page(snap, "tickets.html"), "mc-tk-states"))
+
+
+def _pr_collision(counted: dict) -> dict:
+    snap = copy.deepcopy(counted)
+    for row in snap["tickets"]:
+        if f"{row['repo']}#{row['ticket_id']}" == TITLED:
+            row.update(ticket_id="2575", source="#2437", pr="4120")
+            other = copy.deepcopy(row)
+    other.update(repo="other/widget", ticket_id="4120", source=None, pr=None, title=None)
+    snap["tickets"].append(other)
+    return snap
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        ("PR 4120", ["maxharris1/cleffy#2575"]),
+        ("pr#4120", ["maxharris1/cleffy#2575"]),
+        ("PR 2437", []),
+        ("PR 2575", []),
+        ("4120", ["maxharris1/cleffy#2575", "other/widget#4120"]),
+        ("widget#4120", ["other/widget#4120"]),
+    ],
+)
+def test_ac4_a_pr_qualified_query_matches_only_that_pr(
+    tmp_path: Path, counted: dict, query: str, found: list[str]
+) -> None:
+    assert _searched(tmp_path, _pr_collision(counted), query)[:2] == (found, found)
 
 
 @needs_node
@@ -812,3 +841,47 @@ def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_p
     )
     assert [step["focused"] for step in out["steps"] if "focused" in step] == [["div", "mc-tk-search"]]
     assert out["html"]["mc-tk-body"] == _panel_body(render_page(counted, "tickets.html"))
+
+
+HELD_HARNESS = POLL_HARNESS.replace(
+    "  return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
+    "  const res = {ok: true, status: 200, json: () => Promise.resolve(status)};\n"
+    "  return new Promise(resolve => held.push(() => resolve(res))); };\n"
+    "const held = [];",
+).replace(
+    "eval(script);",
+    "for (const [repo, pressed, text] of JSON.parse(actionsText)[0][1]) {\n"
+    "  const b = new Node('button'); b.className = 'mc-tk-btn'; b.attrs.type = 'button';\n"
+    "  b.attrs['data-tk-project'] = repo; b.attrs['aria-pressed'] = pressed; b._text = text;\n"
+    "  ids['mc-tk-projects'].appendChild(b);\n"
+    "}\n"
+    "eval(script);",
+).replace(
+    "    } else if (kind === 'poll') {",
+    "    } else if (kind === 'release') {\n"
+    "      steps.push({pressed: ids['mc-tk-projects'].children\n"
+    "        .filter(b => b.attrs['aria-pressed'] === 'true').map(b => b.attrs['data-tk-project'])});\n"
+    "      held.splice(0).forEach(fn => fn());\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'poll') {",
+)
+
+
+@needs_node
+def test_a_project_chip_clicked_before_the_first_poll_answers_still_filters(tmp_path: Path, counted: dict) -> None:
+    project = "maxharris1/cleffy"
+    served = _group(render_page(counted, "tickets.html"), "mc-tk-projects")
+    chips = re.findall(r'data-tk-project="([^"]*)" aria-pressed="(\w+)">([^<]*)<', served)
+    assert len(chips) == 5
+    out = run_harness(
+        tmp_path, HELD_HARNESS, render_static_assets(counted)["app.js"], counted, "tickets",
+        ["mc-tk-count", "mc-tk-projects", "mc-tk-states", "mc-tk-body"],
+        [["seed", chips], ["press", ["data-tk-project", project]], ["release", None]],
+    )
+    assert out["fetches"] == 1
+    assert out["steps"] == [{"pressed": [project]}]
+    pressed = re.findall(r'data-tk-project="([^"]*)" aria-pressed="true"', out["html"]["mc-tk-projects"])
+    assert pressed == [project]
+    shown = set(re.findall(r'data-card="([^"]*)"', out["html"]["mc-tk-body"]))
+    assert shown and all(key.startswith(project + "#") for key in shown)
+    assert _shown_counts(out["html"]["mc-tk-states"]) == _file_counts(_written(tmp_path, counted), project)
