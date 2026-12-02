@@ -67,6 +67,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -292,6 +293,7 @@ class GitHubReviewActions:
         self.warning_sink: Callable[[str], None] | None = None
         self._contradictions_logged: set[tuple[str, str, int | str]] = set()
         self._completed_run_annotations: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._memo_lock = threading.Lock()
 
     def set_state(self, ticket: TrackedTicket, state: str) -> None:
         if state not in STATES:
@@ -980,15 +982,17 @@ class GitHubReviewActions:
         if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
             return texts
         key = (repo.lower(), run_id)
-        annotations = self._completed_run_annotations.get(key)
+        with self._memo_lock:
+            annotations = self._completed_run_annotations.get(key)
         if annotations is None:
             annotations = self._read_failure_annotations(repo, run_id)
             if annotations is None:
                 return texts
             if run.get("status") == "completed":
-                if len(self._completed_run_annotations) >= ANNOTATION_MEMO:
-                    del self._completed_run_annotations[next(iter(self._completed_run_annotations))]
-                self._completed_run_annotations[key] = annotations
+                with self._memo_lock:
+                    if len(self._completed_run_annotations) >= ANNOTATION_MEMO:
+                        del self._completed_run_annotations[next(iter(self._completed_run_annotations))]
+                    self._completed_run_annotations[key] = annotations
         return [*texts, *annotations]
 
     def _head_workflow_runs(
@@ -1059,10 +1063,14 @@ class GitHubReviewActions:
     ) -> None:
         run_id = run.get("id")
         key = (repo, head, run_id if isinstance(run_id, int) else name)
-        if self.warning_sink is None or key in self._contradictions_logged:
+        sink = self.warning_sink
+        if sink is None:
             return
-        self._contradictions_logged.add(key)
-        self.warning_sink(
+        with self._memo_lock:
+            if key in self._contradictions_logged:
+                return
+            self._contradictions_logged.add(key)
+        sink(
             f"check run {name} reports status={status} with conclusion={conclusion}; using the conclusion"
         )
 

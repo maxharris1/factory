@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ import pytest
 from lib import github_actions
 from lib.github_actions import rate_limited
 from lib.github_app_token import Stored, token_path, write_token
-from lib.github_http import ApiRead, GitHubHttp, Tokens, parse_api_read
+from lib.github_http import ApiRead, GitHubHttp, Tokens, _Deadline, parse_api_read
 from lib.poll_source import _included_response, _status_code
 
 JSON = "application/json; charset=utf-8"
@@ -875,3 +876,48 @@ def test_a_refreshed_token_carries_to_later_pages(server: Server) -> None:
         ["token login-1"], ["token login-2"], ["token login-2"]
     ]
     assert gh.calls == 2
+
+
+def test_concurrent_reads_reuse_pooled_connections(server: Server) -> None:
+    together = threading.Barrier(8, timeout=5)
+    opened: list[http.client.HTTPConnection] = []
+    closed: list[http.client.HTTPConnection] = []
+
+    class Counted(http.client.HTTPConnection):
+        def close(self) -> None:
+            closed.append(self)
+            super().close()
+
+    def connect(timeout: float) -> http.client.HTTPConnection:
+        connection = Counted("127.0.0.1", server.port, timeout=timeout)
+        opened.append(connection)
+        if len(opened) <= 8:
+            together.wait()
+        return connection
+
+    http_client = client(server.port, connect=connect)
+
+    def read(n: int) -> int:
+        return http_client.run(["api", f"repos/o/r/{n}"], None, 5).returncode
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(read, range(8))) == [0] * 8
+        assert list(pool.map(read, range(8, 16))) == [0] * 8
+
+    assert len(opened) == 8
+    assert closed == []
+    http_client.close()
+
+
+def test_concurrent_logins_run_the_login_command_once() -> None:
+    gh = FakeGh(delay=0.05)
+    tokens = Tokens(("gh",), None, run=gh, now=lambda: NOW)
+    together = threading.Barrier(8, timeout=5)
+
+    def token(_: int) -> str | None:
+        together.wait()
+        return tokens.token(None, _Deadline(5))
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(token, range(8))) == ["login-1"] * 8
+    assert gh.calls == 1

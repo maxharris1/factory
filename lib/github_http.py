@@ -25,6 +25,7 @@ from lib.github_app_token import select_token
 HOST = "api.github.com"
 USER_AGENT = "GitHub CLI (factory)"
 LOGIN_SECONDS = 10.0
+MAX_READ_WORKERS = 8
 _PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
 _HOP_BY_HOP = frozenset({"connection", "keep-alive", "transfer-encoding"})
 _DECODED = _HOP_BY_HOP | {"content-encoding", "content-length"}
@@ -370,28 +371,33 @@ class Tokens:
         self._run = run
         self._now = now
         self._login: str | None = None
+        self._login_lock = threading.Lock()
 
     def token(self, account: str | None, deadline: _Deadline) -> str | None:
         if account is not None and self._app_dir is not None:
             app = select_token(self._app_dir, account, self._now())
             if app is not None:
                 return app
-        if self._login is None:
-            argv = [*self._gh, "auth", "token", "--hostname", "github.com"]
-            timeout = min(LOGIN_SECONDS, deadline.remaining())
-            try:
-                done = self._run(argv, capture_output=True, text=True, timeout=timeout, check=False)
-            except subprocess.TimeoutExpired:
-                deadline.remaining()
-                return None
-            except OSError:
-                return None
-            if done.returncode == 0 and done.stdout.strip():
-                self._login = done.stdout.strip()
-        return self._login
+        if self._login is not None:
+            return self._login
+        with self._login_lock:
+            if self._login is None:
+                argv = [*self._gh, "auth", "token", "--hostname", "github.com"]
+                timeout = min(LOGIN_SECONDS, deadline.remaining())
+                try:
+                    done = self._run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+                except subprocess.TimeoutExpired:
+                    deadline.remaining()
+                    return None
+                except OSError:
+                    return None
+                if done.returncode == 0 and done.stdout.strip():
+                    self._login = done.stdout.strip()
+            return self._login
 
     def forget_login(self) -> None:
-        self._login = None
+        with self._login_lock:
+            self._login = None
 
 
 class GitHubHttp:
@@ -402,7 +408,7 @@ class GitHubHttp:
         *,
         connect: Connect | None = None,
         clock: Callable[[], float] = time.monotonic,
-        pool_size: int = 4,
+        pool_size: int = MAX_READ_WORKERS,
     ) -> None:
         if connect is None:
             context = ssl.create_default_context()
