@@ -27,6 +27,7 @@ from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _r
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
+from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
@@ -40,6 +41,7 @@ STRIPS = {
     "floor.html": {"caret", "band"} | LINE,
     "inbox.html": {"caret", "band"},
     "machine.html": {"caret", "band"},
+    "report.html": {"caret", "band"},
     "accounts.html": {"caret", "band"} | {
         f"head-{a['harness']}-{a['id']}"
         for a in json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))["accounts"]
@@ -140,6 +142,7 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
           "machine.html": ["#mc-plumb .mc-m-kv"],
           "accounts.html": ["#mc-accounts h2", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
+          "report.html": ["#mc-rp-usage .mc-rp-shipped"],
           "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
@@ -154,7 +157,7 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                         f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html", "report.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
@@ -164,6 +167,16 @@ MOVING = {"backlog.html": BOT_GATE, "tickets.html": LIVE_CARD}
 
 def _moving(name: str) -> list[str]:
     return ["band", MOVING[name]] if name in MOVING else ["band"]
+
+
+LONG_MODEL = "claude_sonnet_4_6_" * 8
+
+
+def _rich_report(tmp_path: Path) -> dict:
+    snapshot = _distinct(_snapshot(tmp_path))
+    snapshot["harness_report"]["since_mix"]["rows"][0]["model"] = LONG_MODEL
+    now = snapshot["generated_at_epoch"]
+    return _shipping(snapshot, [now - 60, now - 86400 - 60, now - 5 * 86400])
 
 
 def _full_floor(tmp_path: Path) -> dict:
@@ -177,6 +190,8 @@ def _motion(tmp_path: Path, name: str, **opts):
         return _chrome(tmp_path, height=3000, snapshot=_full_floor(tmp_path), **opts)
     if name == "accounts.html":
         return _chrome(tmp_path, overlay=json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8")), **opts)
+    if name == "report.html":
+        return _chrome(tmp_path, height=2400, snapshot=_rich_report(tmp_path), **opts)
     if name != "backlog.html":
         return _chrome(tmp_path, **opts)
     return _chrome(tmp_path, height=2400, pack=True, **opts)
@@ -2203,3 +2218,104 @@ def test_accounts_rate_limit_label_and_max_length_device_do_not_overlap_or_overf
         assert row["cellOverlaps"] == [], row
         assert row["overRow"] == [], row
         assert row["overViewport"] == [], row
+
+
+REPORT = r"""
+(() => {
+  const box = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const one = s => box(document.querySelector(s));
+  return {
+    tiles: [...document.querySelectorAll('#mc-rp-tiles .mc-rp-tile')].map(box),
+    rows: ['#mc-rp-tiles', '#mc-rp-ship', '#mc-rp-usage', '#mc-rp-models', '#mc-rp-measures'].map(one),
+    panels: ['#mc-rp-tiles', '.mc-rp-rounds', '.mc-rp-hands', '.mc-rp-tokens', '.mc-rp-shipped', '#mc-rp-models',
+             '#mc-rp-measures'].map(one),
+    table: [...document.querySelectorAll('.mc-rp-tr')].map(row => {
+      const cells = [...row.children].filter(c => c.checkVisibility()).map(c => c.getBoundingClientRect());
+      return {box: box(row), stacked: cells.every((c, i) => !i || c.top >= cells[i - 1].bottom - 0.5)};
+    }),
+    model: [...document.querySelectorAll('#mc-rp-models .mc-rp-v')].some(n => n.textContent === LONG_MODEL),
+  };
+})()
+"""
+
+
+def _report(chrome: _Chrome) -> dict:
+    return chrome.run(REPORT.replace("LONG_MODEL", json.dumps(LONG_MODEL)))
+
+
+def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _chrome(tmp_path, snapshot=_rich_report(tmp_path)) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "report.html")
+        page = _report(chrome)
+        scroll = chrome.run(SCROLL)
+    tiles, rows, panels = page["tiles"], page["rows"], page["panels"]
+    tile_strip, rounds, hands, tokens, shipped, models, measures = panels
+    assert scroll == {"page": 0, "wider": []}
+    assert page["model"] and len(page["table"]) == 3 + 2, page["table"]
+    assert len(tiles) == 5 and len({tile[1] for tile in tiles}) == 1, tiles
+    assert tiles[0][0] == 24 and tiles[-1][2] == 1440 - 24, tiles
+    assert all(abs(left[2] + 12 - right[0]) <= 1 for left, right in zip(tiles, tiles[1:])), tiles
+    assert all(row[0] == 24 and row[2] == 1440 - 24 for row in rows), rows
+    assert all(abs(above[3] + 16 - below[1]) <= 1 for above, below in zip(rows, rows[1:])), rows
+    for left, right, (grow_l, basis_l), (grow_r, basis_r) in (
+            (rounds, hands, (3, 520), (2, 440)), (tokens, shipped, (3, 560), (2, 400))):
+        free = (1440 - 48 - 16) - (basis_l + basis_r)
+        assert left[0] == 24 and left[1] == right[1] and abs(left[2] + 16 - right[0]) <= 1, (left, right)
+        assert right[2] == 1440 - 24, right
+        assert abs((left[2] - left[0]) - (basis_l + free * grow_l / 5)) <= 1, left
+        assert abs((right[2] - right[0]) - (basis_r + free * grow_r / 5)) <= 1, right
+    assert models[0] == measures[0] == tile_strip[0] == 24 and models[2] == measures[2] == 1440 - 24
+
+
+def test_report_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=_rich_report(tmp_path)) as (chrome, site):
+        _open(chrome, site, "report.html")
+        page = _report(chrome)
+        scroll = chrome.run(SCROLL)
+    panels, table = page["panels"], page["table"]
+    assert scroll == {"page": 0, "wider": []}
+    assert all(panel[0] == 12 and panel[2] == 390 - 12 for panel in panels), panels
+    assert all(above[3] <= below[1] for above, below in zip(panels, panels[1:])), panels
+    assert page["model"] and len(table) == 3 + 2, table
+    assert all(row["stacked"] and row["box"][2] <= 390 - 12 for row in table), table
+
+
+SHIPPED_SUB = "document.querySelector('#mc-rp-usage .mc-rp-shipped .mc-rp-sub').textContent"
+
+
+def _reshipped(chrome: _Chrome, site: _Site) -> None:
+    before = chrome.run(SHIPPED_SUB)
+    now = site.snapshot["generated_at_epoch"]
+    site.snapshot = _shipping(site.snapshot, [now - 120, now - 2 * 86400])
+    site.next_snapshot()
+    want = f"{int(before.split()[0]) + 2} shipped"
+    chrome.wait_for(f"{SHIPPED_SUB}.startsWith({json.dumps(want)})", "the shipped panel redrew the new count")
+
+
+def test_redrawing_the_report_does_not_restart_a_strip(tmp_path: Path) -> None:
+    with _motion(tmp_path, "report.html", clock=True) as (chrome, site):
+        _open(chrome, site, "report.html")
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _reshipped(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert set(before) == {"caret", "band"}
+    assert after == before
+
+
+def test_redrawing_the_report_keeps_still_frames_under_reduced_motion(tmp_path: Path) -> None:
+    with _motion(tmp_path, "report.html", reduced=True) as (chrome, site):
+        _open(chrome, site, "report.html")
+        first = chrome.run(FRAMES)
+        _reshipped(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert set(first) == {"caret", "band"}
+    assert all(strip["lit"] for strip in first.values()), first
+    assert after == first
