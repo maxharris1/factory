@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from lib.dashboard_pages.common import _e, _num
+from lib.dashboard_pages.common import _e, _num, duration
 from lib.dashboard_pages.efficiency import ROUND_BUCKETS, SHIPPED, _tenths
 from lib.dashboard_pages.evals import EVAL_ROWS, KINDS, _format, _half_up, _value
 from lib.dashboard_static import read_asset
@@ -59,6 +59,16 @@ TEXT = {
     "models_note": "Each row counts only the jobs that model did on that role since the mix was saved, so two models are compared on like work.",
     "tracked_defaults": "tracked defaults",
     "no_mix_jobs": "No jobs under the current mix yet.",
+    "shipped_per_day": "Shipped per day",
+    "shipped_sub": " shipped · last two weeks",
+    "two_weeks_ago": "two weeks ago",
+    "now": "now",
+    "last_day": " shipped in the last 24 hours",
+    "between": " shipped between ",
+    "and": " and ",
+    "days_ago": " days ago",
+    "measures": "Worth measuring next",
+    "not_measured": "not measured yet",
 }
 HARNESS_TINTS = frozenset({"claude", "codex", "cursor", "gemini", "grok"})
 TOKEN_COLS = ("harness", "jobs", "tokens in", "cached", "tokens out", "cost")
@@ -71,12 +81,14 @@ class Window(NamedTuple):
     label: str
     weeks: int | None
     per: str
+    measures: str | None
+    measures_sub: str
 
 
 WINDOWS = (
-    Window("week", "week", 1, "this week"),
-    Window("four_weeks", "last 4 weeks", 4, "in the last 4 weeks"),
-    Window("all", "all time", None, "in every week on record"),
+    Window("week", "week", 1, "this week", "last_7_days", "last 7 days"),
+    Window("four_weeks", "last 4 weeks", 4, "in the last 4 weeks", "last_28_days", "last 28 days"),
+    Window("all", "all time", None, "in every week on record", None, "no all-time window"),
 )
 
 
@@ -243,6 +255,106 @@ class Models(NamedTuple):
     sub: str
     rows: list[ModelRow]
     empty: str
+
+
+class Day(NamedTuple):
+    n: int
+    height: str
+    label: str
+
+
+class Shipped(NamedTuple):
+    total: int
+    days: list[Day]
+
+
+DAYS = 14
+DAY_SECONDS = 86400
+
+
+class FactSpec(NamedTuple):
+    label: str
+    block: str
+    span: str | None
+    field: str
+    format: str
+
+
+MEASURES: tuple[tuple[str, str, tuple[FactSpec, ...] | None], ...] = (
+    ("How long do I hold things up?", "Time a ticket waits on you", (
+        FactSpec("median wait", "wait_on_approver", None, "p50_seconds", "duration"),
+        FactSpec("90th percentile", "wait_on_approver", None, "p90_seconds", "duration"),
+        FactSpec("tickets timed", "wait_on_approver", None, "tickets", "count"),
+        FactSpec("waiting on you now", "wait_on_approver", "waiting_now", "count", "count"),
+        FactSpec("oldest waiting", "wait_on_approver", "waiting_now", "oldest_seconds", "duration"),
+    )),
+    ("How much of a ticket is waiting?", "Working time against total time", (
+        FactSpec("median working share", "flow", None, "working_share_p50", "share"),
+        FactSpec("shipped tickets timed", "flow", None, "tickets", "count"),
+    )),
+    ("Is the capacity used?", "Share of slots busy", None),
+    ("Does CI slow the line?", "Wait for a runner, and red runs", (
+        FactSpec("runner wait median", "ci", None, "runner_wait_p50_seconds", "duration"),
+        FactSpec("runner wait 90th", "ci", None, "runner_wait_p90_seconds", "duration"),
+        FactSpec("runner waits", "ci", None, "runner_waits", "count"),
+        FactSpec("red runs", "ci", None, "red_runs", "count"),
+    )),
+    ("Did shipped work hold?", "Fixes or reverts within 7 days of ship", None),
+)
+FORMATS: dict[str, Callable[[float], str]] = {
+    "count": _num,
+    "duration": duration,
+    "share": lambda v: f"{math.floor(v * 100 + 0.5)}%",
+}
+
+
+class Measure(NamedTuple):
+    question: str
+    metric: str
+    facts: list[Fact] | None
+
+
+def _known(value: object) -> float | None:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def shipped_view(snapshot: dict) -> Shipped:
+    now, counts = snapshot["generated_at_epoch"], [0] * DAYS
+    for row in snapshot["tickets"]:
+        at = _known(row.get("shipped_at"))
+        age = None if at is None else now - at
+        if age is not None and 0 <= age < DAYS * DAY_SECONDS:
+            counts[DAYS - 1 - math.floor(age / DAY_SECONDS)] += 1
+    top = max(counts)
+    days = []
+    for i, n in enumerate(counts):
+        ago = DAYS - 1 - i
+        label = (f'{_num(n)}{TEXT["last_day"]}' if not ago
+                 else f'{_num(n)}{TEXT["between"]}{ago + 1}{TEXT["and"]}{ago}{TEXT["days_ago"]}')
+        days.append(Day(n, f"{_tenths((2000 * n + top) // (2 * top)) if top else '0.0'}%", label))
+    return Shipped(sum(counts), days)
+
+
+def _leaf(snapshot: dict, window: Window, block: str, span: str | None, field: str) -> float | None:
+    node = snapshot.get("measures")
+    for key in (block, span or window.measures, field):
+        if key is None or not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return _known(node)
+
+
+def measures_view(snapshot: dict, window: Window = WINDOWS[0]) -> list[Measure]:
+    measures = []
+    for question, metric, specs in MEASURES:
+        facts = None
+        if specs is not None:
+            facts = []
+            for spec in specs:
+                value = _leaf(snapshot, window, spec.block, spec.span, spec.field)
+                facts.append(Fact(spec.label, None if value is None else FORMATS[spec.format](value)))
+        measures.append(Measure(question, metric, facts))
+    return measures
 
 
 def _utc(ts: float) -> str:
@@ -528,6 +640,35 @@ def _models_inner_html(view: Models) -> str:
     return f'{_h2(TEXT["models"], view.sub)}{body}<p class="mc-rp-note">{_e(TEXT["models_note"])}</p>'
 
 
+def _shipped_html(view: Shipped) -> str:
+    days = "".join(
+        f'<li class="mc-rp-day" aria-label="{_e(day.label)}"><span class="mc-rp-dn">{_num(day.n)}</span>'
+        f'<span class="mc-rp-col" aria-hidden="true"><span class="mc-rp-dfill" style="height:{day.height}">'
+        "</span></span></li>"
+        for day in view.days
+    )
+    return (
+        f'<section class="mc-rp-pan mc-rp-shipped">{_h2(TEXT["shipped_per_day"], _num(view.total) + TEXT["shipped_sub"])}'
+        f'<ol class="mc-rp-days">{days}</ol><div class="mc-rp-axis"><span>{_e(TEXT["two_weeks_ago"])}</span>'
+        f'<span>{_e(TEXT["now"])}</span></div></section>'
+    )
+
+
+def _measure_html(measure: Measure) -> str:
+    if measure.facts is None:
+        body = f'<span class="mc-rp-cap">{_e(TEXT["not_measured"])}</span>'
+    else:
+        body = "".join(f'<div class="mc-rp-mf"><span>{_e(fact.label)}</span>'
+                       f'<b>{_e(fact.value or TEXT["unknown"])}</b></div>' for fact in measure.facts)
+    return (f'<div class="mc-rp-mcard"><span class="mc-rp-lab">{_e(measure.question)}</span>'
+            f'<b class="mc-rp-metric">{_e(measure.metric)}</b>{body}</div>')
+
+
+def _measures_html(measures: list[Measure], window: Window) -> str:
+    cards = "".join(_measure_html(m) for m in measures)
+    return f'{_h2(TEXT["measures"], window.measures_sub)}<div class="mc-rp-mgrid">{cards}</div>'
+
+
 def _tile_html(tile: Tile) -> str:
     return (
         f'<div class="mc-rp-tile"><span class="mc-rp-lab">{_e(tile.question)}</span>'
@@ -552,9 +693,12 @@ def render_main(snapshot: dict, window: Window = WINDOWS[0]) -> str:
         f'<div class="mc-rp-tiles" id="mc-rp-tiles">{cells}</div>'
         f'<div class="mc-rp-row" id="mc-rp-ship">{_rounds_html(rounds_view(snapshot, window))}'
         f'{_handoffs_html(handoffs_view(snapshot, window))}</div>'
-        f'<div class="mc-rp-row" id="mc-rp-usage">{_tokens_html(tokens_view(snapshot))}</div>'
+        f'<div class="mc-rp-row" id="mc-rp-usage">{_tokens_html(tokens_view(snapshot))}'
+        f'{_shipped_html(shipped_view(snapshot))}</div>'
         f'<section class="mc-rp-pan mc-rp-models" id="mc-rp-models">'
-        f'{_models_inner_html(models_view(snapshot))}</section></div>'
+        f'{_models_inner_html(models_view(snapshot))}</section>'
+        f'<section class="mc-rp-pan mc-rp-measures" id="mc-rp-measures">'
+        f'{_measures_html(measures_view(snapshot, window), window)}</section></div>'
     )
 
 
@@ -567,6 +711,8 @@ SCRIPT = read_asset("js/report.js").replace("__REPORT__", json.dumps(
         "token_cols": list(TOKEN_COLS),
         "model_cols": list(MODEL_COLS),
         "harnesses": sorted(HARNESS_TINTS),
+        "measures": MEASURES,
+        "days": DAYS,
     },
     separators=(",", ":"),
 ))

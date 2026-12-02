@@ -39,7 +39,19 @@
 .mc-rp-none span{background:var(--line-hi)}
 .mc-rp-said{display:flex;flex-direction:column}
 .mc-rp-tokens{flex:3 1 560px}
-.mc-rp-models{width:100%}
+.mc-rp-shipped{flex:2 1 400px}
+.mc-rp-days{display:flex;gap:4px;margin:0;padding:0;list-style:none}
+.mc-rp-day{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;gap:4px;font:11px/1.3 var(--mono);color:var(--text-2);font-variant-numeric:tabular-nums}
+.mc-rp-dn{max-width:100%;overflow-wrap:anywhere;text-align:center}
+.mc-rp-col{display:flex;align-items:flex-end;width:100%;height:96px;background:var(--bg)}
+.mc-rp-dfill{display:block;width:100%;background:var(--ok)}
+.mc-rp-axis{display:flex;justify-content:space-between;gap:12px;margin-top:6px;font:11px/1.4 var(--mono);color:var(--muted)}
+.mc-rp-models,.mc-rp-measures{width:100%}
+.mc-rp-mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:8px}
+.mc-rp-mcard{min-width:0;display:flex;flex-direction:column;gap:3px;padding:10px 12px 12px;background:var(--bg);box-shadow:var(--elev)}
+.mc-rp-metric{font-size:15px;color:var(--text);overflow-wrap:anywhere}
+.mc-rp-mf{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);color:var(--text-2)}
+.mc-rp-mf>b{color:var(--text);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-g6{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,.7fr) minmax(0,1.5fr) minmax(0,1.5fr) minmax(0,1.3fr) minmax(0,1.9fr);gap:0 12px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-g9{display:grid;grid-template-columns:minmax(0,.6fr) minmax(0,.7fr) minmax(0,1.8fr) minmax(0,.7fr) minmax(0,.5fr) minmax(0,.5fr) minmax(0,.8fr) minmax(0,.7fr) minmax(0,1.2fr);gap:0 12px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-th{border-top:0;color:var(--muted)}
@@ -55,7 +67,7 @@
 .mc-rp-h-gemini{color:var(--text-2)}
 .mc-rp-h-grok{color:var(--grok)}
 @media (max-width:600px){
-.mc-rp-rounds,.mc-rp-hands,.mc-rp-tokens{flex:1 1 100%}
+.mc-rp-rounds,.mc-rp-hands,.mc-rp-tokens,.mc-rp-shipped{flex:1 1 100%}
 .mc-rp-th{display:none}
 .mc-rp-g6.mc-rp-tr,.mc-rp-g9.mc-rp-tr{display:flex;flex-direction:column;gap:4px;margin-top:8px;padding:10px 12px;border-top:0;background:var(--bg);box-shadow:var(--elev);text-align:left}
 .mc-rp-td{display:flex;justify-content:space-between;align-items:baseline;gap:12px;text-align:right}
