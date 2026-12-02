@@ -98,8 +98,8 @@ expect, value for a save}) is checked only for its shape and that expect is
 still routing_editor.version in status.json; the orch host judges the shares
 and audits. A body with target "intake" ({target, expect, value}, both
 booleans) pauses or resumes the feeder's intake when expect is still
-intake.paused in status.json. Setting the spool without actions is a configuration error, and
-without it /api/settings is 404.
+intake.paused in status.json. Setting the spool without actions is a
+configuration error, and without it /api/settings is 404.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
