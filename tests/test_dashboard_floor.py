@@ -726,3 +726,33 @@ def test_headroom_and_tape_share_one_full_width_row(seeded: dict) -> None:
     main = render_pages(seeded)["floor.html"]
     row = main.index('<div class="fl-row"><section class="panel" id="fl-headroom"')
     assert main.index('id="fl-work"') < row < main.index('id="fl-tape"')
+
+
+
+RAIL = re.compile(r'<span class="fl-rail">.*?</span></span>')
+
+
+def _rails(work: str) -> dict[str, list[str]]:
+    parts = re.split(r'<div class="fl-dev(?: disabled)?" data-device="([^"]+)">', work.split('<div class="fl-dev fl-ci"')[0])
+    return {name: RAIL.findall(chunk.split('<div class="fl-tgrid">', 1)[0]) for name, chunk in zip(parts[1::2], parts[2::2])}
+
+
+def _full(tmp_path: Path) -> dict:
+    snapshot = _fourteen(tmp_path)
+    snapshot["slots"]["devices"][0]["slot_max"] = 2
+    return snapshot
+
+
+@needs_node
+def test_the_phone_rail_counts_each_idle_slot(tmp_path: Path) -> None:
+    seen = {}
+    for name, build in (("fourteen", _fourteen), ("down", _down), ("full", _full)):
+        snapshot = build(tmp_path / name)
+        server = _work(render_pages(snapshot)["floor.html"])
+        script = _run_page(tmp_path / name / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+        assert _rails(script) == _rails(server), name
+        seen[name] = _rails(server)["pc"]
+    rail = seen["fourteen"][0]
+    assert '<span class="fl-rail-n">· 12 idle</span>' in rail
+    assert 'aria-label="12 idle slots"' in rail and rail.count("<i></i>") == 12
+    assert seen["down"] == [] and seen["full"] == []
