@@ -648,7 +648,11 @@ def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
         relay = [key for key in own if key.startswith("relay-now-")]
         line = [f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")]
         gates = [key for key in own if key.startswith(("legend-", "gate-"))]
-        assert own == {"job.html": board, "activity.html": rows + relay, "floor.html": line, "backlog.html": gates}.get(name, []), name
+        work = [key for key in own if key.startswith(("meter-", "job-", "slot-"))]
+        assert own == {"job.html": board, "activity.html": rows + relay, "floor.html": line + work,
+                       "backlog.html": gates}.get(name, []), name
+        if name == "floor.html":
+            assert work[0] == "meter-box" and any(key.startswith("job-") for key in work), work
         assert len(relay) == (html.count('class="rl-now ') - html.count('class="rl-now queued ') if name == "activity.html" else 0), name
         assert len(rows) == (html.count('class="at-row"') if name == "activity.html" else 0), name
         assert 'class="px-held"' not in html, name
