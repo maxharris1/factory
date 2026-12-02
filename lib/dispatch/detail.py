@@ -32,7 +32,17 @@ from lib.dispatch.types import CIResult, Comment, TrackedTicket
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
-from lib.queue import LOCAL_GATE_PASSED, Job, JobRequest, job_from_row, passed_head
+from lib.queue import (
+    LOCAL_GATE_PASSED,
+    STOPPED_BY_APPROVER,
+    Job,
+    JobRequest,
+    QueueError,
+    cancel_active_stuck_job,
+    job_from_row,
+    passed_head,
+    stuck_wake_suppressed,
+)
 from lib.queue import plan_round as _plan_round
 from lib.role_router import sample_json
 from lib.ticket_type import ticket_type_of
@@ -74,23 +84,32 @@ class DetailMixin:
             pull_driver = isinstance(self.grok_delivery, PullDriverDelivery)
             uses_webhook = (not pull_driver) and (inbox is None or route.grok_webhook)
             if uses_webhook and self.queue.now() < getattr(self, "_grok_backoff_until", 0.0):
+                if self._retire_stopped_stuck_wake(job):
+                    continue
                 self.queue.release(job.id, owner="grok")
                 deferred.add(job.id)
                 continue
             try:
                 if pull_driver:
                     logical_key = _grok_logical_key(job)
-                    self.inbox.queue_pull_wake(job, logical_key, inbox=inbox)
+                    if not self.inbox.queue_pull_wake(job, logical_key, inbox=inbox):
+                        continue
                     receipt = self.grok_delivery.deliver(job, logical_key=logical_key)
                 elif inbox is not None and not route.grok_webhook:
-                    self.inbox.queue_post(job, inbox)
+                    if not self.inbox.queue_post(job, inbox):
+                        continue
                     receipt = f"inbox:{_grok_logical_key(job)}"
                 else:
+                    if self._retire_stopped_stuck_wake(job):
+                        continue
                     if inbox is not None:
                         try:
-                            self.inbox.queue_post(job, inbox)
+                            posted = self.inbox.queue_post(job, inbox)
                         except Exception as exc:
                             self._record_job_error(job, exc, prefix="driver-inbox:")
+                        else:
+                            if not posted:
+                                continue
                     logical_key = _grok_logical_key(job)
                     receipt = self.grok_delivery.deliver(job, logical_key=logical_key)
                     if self.log is not None:
@@ -103,11 +122,7 @@ class DetailMixin:
                         )
                 if not isinstance(receipt, str) or not receipt:
                     raise ValueError("Grok delivery receipt must be a non-empty string")
-                self.queue.finish(
-                    job.id,
-                    owner="grok",
-                    handoff_comment_id=receipt,
-                )
+                self._finish_grok_job(job, receipt)
             except Exception as exc:
                 if isinstance(exc, GrokDeliveryError):
                     self._record_job_error(job, f"{type(exc).__name__}:{exc.detail}",
@@ -116,6 +131,8 @@ class DetailMixin:
                         self._grok_backoff_until = self.queue.now() + exc.retry_after
                 else:
                     self._record_job_error(job, exc, prefix="grok-delivery:")
+                if self._is_cancelled_stuck_job(job):
+                    continue
                 try:
                     self.queue.release(
                         job.id,
@@ -126,6 +143,41 @@ class DetailMixin:
                     self._record_job_error(
                         job, release_exc, prefix="grok-delivery-release:"
                     )
+
+    def _retire_stopped_stuck_wake(self, job: Job) -> bool:
+        if job.request.action != "stuck":
+            return False
+        now = self.queue.now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not stuck_wake_suppressed(connection, job):
+                connection.commit()
+                return False
+            cancel_active_stuck_job(connection, job.id, STOPPED_BY_APPROVER, now)
+            connection.commit()
+        return True
+
+    def _is_cancelled_stuck_job(self, job: Job) -> bool:
+        if job.request.action != "stuck":
+            return False
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT state FROM jobs WHERE id = ?",
+                (job.id,),
+            ).fetchone()
+        return row is not None and row["state"] == "cancelled"
+
+    def _finish_grok_job(self, job: Job, receipt: str) -> None:
+        try:
+            self.queue.finish(
+                job.id,
+                owner="grok",
+                handoff_comment_id=receipt,
+            )
+        except QueueError:
+            if self._is_cancelled_stuck_job(job):
+                return
+            raise
 
     def _backstop_driver_wakes(self) -> None:
         with self._connect() as connection:

@@ -1382,15 +1382,16 @@ def test_release_retires_in_flight_stuck_wake_after_stop(tmp_path: Path) -> None
     queue = make_queue(path, now)
     _dispatcher(path, queue)
 
-    wake = queue.enqueue(request(action="stuck", recipient="grok"), dedupe_key="inflight-stuck")
-    claimed_wake = queue.claim("grok")
-    assert claimed_wake is not None and claimed_wake.id == wake.id
     build = queue.enqueue(request(action="build", recipient="claude"), dedupe_key="inflight-build")
     claimed_build = queue.claim("claude")
     assert claimed_build is not None and claimed_build.id == build.id
 
     now[0] = 50.0
     assert queue.stop(build.id, actor="max").outcome == "stopped"
+    wake = queue.enqueue(request(action="stuck", recipient="grok"), dedupe_key="inflight-stuck")
+    claimed_wake = queue.claim("grok")
+    assert claimed_wake is not None and claimed_wake.id == wake.id
+
     now[0] = 60.0
     released = queue.release(wake.id, owner="grok")
 
@@ -1402,3 +1403,32 @@ def test_release_retires_in_flight_stuck_wake_after_stop(tmp_path: Path) -> None
             (wake.id,),
         ).fetchall()
     assert [tuple(row) for row in events] == [("cancelled", queue_module.STOPPED_BY_APPROVER)]
+
+
+def test_stop_cancels_running_stuck_wake_immediately(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    now = [10.0]
+    queue = make_queue(path, now)
+    _dispatcher(path, queue)
+
+    wake = queue.enqueue(request(action="stuck", recipient="grok"), dedupe_key="running-stuck")
+    claimed_wake = queue.claim("grok")
+    assert claimed_wake is not None and claimed_wake.id == wake.id
+    build = queue.enqueue(request(action="build", recipient="claude"), dedupe_key="running-build")
+    claimed_build = queue.claim("claude")
+    assert claimed_build is not None and claimed_build.id == build.id
+
+    now[0] = 50.0
+    assert queue.stop(build.id, actor="max").outcome == "stopped"
+
+    with queue.connect() as connection:
+        wake_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (wake.id,),
+        ).fetchone()[0]
+        events = connection.execute(
+            "SELECT event, detail FROM job_events WHERE job_id = ?",
+            (wake.id,),
+        ).fetchall()
+    assert wake_state == "cancelled"
+    assert [tuple(row) for row in events] == [("cancelled", "stopped-by-approver: max")]
