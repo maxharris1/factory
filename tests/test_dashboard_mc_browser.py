@@ -2246,12 +2246,27 @@ def _report(chrome: _Chrome) -> dict:
     return chrome.run(REPORT.replace("LONG_MODEL", json.dumps(LONG_MODEL)))
 
 
-def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
-    with _chrome(tmp_path, snapshot=_rich_report(tmp_path)) as (chrome, site):
+ARTBOARD_PAN_PAD = 16 + 16
+ARTBOARD_TILE_PAD = 14 + 14
+
+
+def _artboard_row(width: int, *boxes: tuple[int, int, int]) -> list[float]:
+    outer = [basis + pad for _, basis, pad in boxes]
+    free = width - 16 * (len(boxes) - 1) - sum(outer)
+    grows = sum(grow for grow, _, _ in boxes)
+    return [size + free * grow / grows for size, (grow, _, _) in zip(outer, boxes)]
+
+
+def _report_at(tmp_path: Path, width: int) -> dict:
+    with _chrome(tmp_path, width=width, snapshot=_rich_report(tmp_path)) as (chrome, site):
         chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
         _open(chrome, site, "report.html")
-        page = _report(chrome)
-        scroll = chrome.run(SCROLL)
+        return _report(chrome) | {"scroll": chrome.run(SCROLL)}
+
+
+def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    page = _report_at(tmp_path, 1440)
+    scroll = page["scroll"]
     tiles, rows, panels = page["tiles"], page["rows"], page["panels"]
     tile_strip, rounds, hands, tokens, shipped, models, measures = panels
     assert scroll == {"page": 0, "wider": []}
@@ -2261,14 +2276,21 @@ def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert all(abs(left[2] + 12 - right[0]) <= 1 for left, right in zip(tiles, tiles[1:])), tiles
     assert all(row[0] == 24 and row[2] == 1440 - 24 for row in rows), rows
     assert all(abs(above[3] + 16 - below[1]) <= 1 for above, below in zip(rows, rows[1:])), rows
-    for left, right, (grow_l, basis_l), (grow_r, basis_r) in (
-            (rounds, hands, (3, 520), (2, 440)), (tokens, shipped, (3, 560), (2, 400))):
-        free = (1440 - 48 - 16) - (basis_l + basis_r)
+    usage = _artboard_row(1440 - 48, (3, 520, ARTBOARD_PAN_PAD), (2, 440, ARTBOARD_PAN_PAD))
+    spend = _artboard_row(1440 - 48, (3, 560, ARTBOARD_PAN_PAD), (2, 400, ARTBOARD_PAN_PAD))
+    assert usage + spend == pytest.approx([763.2, 612.8, 803.2, 572.8])
+    for left, right, want in ((rounds, hands, usage), (tokens, shipped, spend)):
         assert left[0] == 24 and left[1] == right[1] and abs(left[2] + 16 - right[0]) <= 1, (left, right)
         assert right[2] == 1440 - 24, right
-        assert abs((left[2] - left[0]) - (basis_l + free * grow_l / 5)) <= 1, left
-        assert abs((right[2] - right[0]) - (basis_r + free * grow_r / 5)) <= 1, right
+        assert abs(left[0] + want[0] - left[2]) <= 1 and abs(right[2] - want[1] - right[0]) <= 1, (left, right, want)
     assert models[0] == measures[0] == tile_strip[0] == 24 and models[2] == measures[2] == 1440 - 24
+
+
+def test_report_wraps_its_tiles_where_the_artboard_does_at_1280(tmp_path: Path) -> None:
+    tiles = _report_at(tmp_path, 1280)["tiles"]
+    assert 4 * (220 + ARTBOARD_TILE_PAD) + 3 * 12 <= 1280 - 48 < 5 * (220 + ARTBOARD_TILE_PAD) + 4 * 12
+    assert [tile[1] for tile in tiles].count(tiles[0][1]) == 4, tiles
+    assert tiles[-1][0] == 24 and tiles[-1][2] == 1280 - 24, tiles
 
 
 def test_report_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
