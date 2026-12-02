@@ -1,13 +1,15 @@
 """floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
-and Working now, every slot of every device as its Lanes tile."""
+and Working now, every slot of every device as its Lanes tile, then the CI lane's runners and runs with the
+PRs that wait for a runner folded into chips."""
 
 from __future__ import annotations
 
 import json
 from typing import NamedTuple
 
-from lib.dashboard_pages import lanes, machine, mc_shell, shell, tickets
-from lib.dashboard_pages.common import _chip, _e, _panel, duration
+from lib.ci_lane import ci_lane
+from lib.dashboard_pages import ci, lanes, machine, mc_shell, shell, tickets
+from lib.dashboard_pages.common import _chip, _e, _panel, _span, _tile_label, duration, ticket_page_href
 from lib.dashboard_static import read_asset
 
 
@@ -18,6 +20,12 @@ class Stage(NamedTuple):
     href: str
     effect: str
     tint: str
+
+
+class Stalled(NamedTuple):
+    cards: list[tuple[str, dict]]
+    span: str
+    notes: list[tuple[str, int]]
 
 
 class Cell(NamedTuple):
@@ -44,11 +52,13 @@ STAGES = (
     Stage("shipped", "Shipped", None, "tickets.html#phase=shipped", "off", "#9ece6a"),
 )
 CI_COUNTED = ("running", "queued")
+RUNNER_PENDING = "Running · runner not known yet"
 FLOOR = next(page for page in mc_shell.MC_PAGES if page.name == "floor.html")
 
 CSS = read_asset("css/floor.css")
 SCRIPT = read_asset("js/floor.js").replace("__FLOOR__", json.dumps(
-    {"stages": [stage._asdict() for stage in STAGES], "ci_counted": CI_COUNTED}, separators=(",", ":"),
+    {"stages": [stage._asdict() for stage in STAGES], "ci_counted": CI_COUNTED, "runner_pending": RUNNER_PENDING},
+    separators=(",", ":"),
 ))
 
 
@@ -154,6 +164,73 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
     )
 
 
+def _waited(card: dict) -> int | None:
+    return card["wait"]["waiting_seconds"] if card["wait"] else None
+
+
+def stalled(lane: dict, snapshot: dict) -> Stalled:
+    keys = next((group["cards"] for group in lane["groups"] if group["name"] == "queued"), [])
+    cards = sorted(((key, lane["cards"][key]) for key in keys if lane["cards"][key]["status"] == "queued"),
+                   key=lambda item: (_waited(item[1]) is None, -(_waited(item[1]) or 0)))
+    waits = [wait for _, card in cards if (wait := _waited(card)) is not None]
+    span = ""
+    if waits:
+        lo, hi = duration(min(waits)), duration(max(waits))
+        span = lo if lo == hi else f"{lo} to {hi}"
+    mine = {(str(card["repo"]).casefold(), str(card["ticket_id"])) for _, card in cards}
+    named: dict[str, set[tuple[str, str]]] = {}
+    for row in snapshot.get("driver_inbox") or []:
+        ticket = (str(row.get("repo")).casefold(), str(row.get("ticket_id")))
+        if row.get("detail") and ticket in mine:
+            named.setdefault(row["detail"], set()).add(ticket)
+    return Stalled(cards, span, [(detail, len(found)) for detail, found in named.items()])
+
+
+def _stalled_html(found: Stalled) -> str:
+    if not found.cards:
+        return ""
+    label = f"{len(found.cards)} waiting · no runner yet" + (f" · {found.span}" if found.span else "")
+    chips = "".join(
+        f'<a class="chip warn" href="{_e(ticket_page_href(card))}" data-ci="{_e(key)}">{_e(_tile_label(card))}</a>'
+        for key, card in found.cards
+    )
+    notes = "".join('<p class="fl-cinote">' + _e(f"The driver's note on {n} of them: {detail}") + "</p>"
+                    for detail, n in found.notes)
+    return f'<div class="fl-stalled">{_span("igroup", label)}<span class="fl-chips">{chips}</span>{notes}</div>'
+
+
+def ci_row(snapshot: dict) -> str:
+    lane = ci_lane(snapshot)
+    slots = lane["slots"]
+    used = sum(slot["state"] in ("lead", "cont", "busy") for slot in slots)
+    meter = shell.px_strip("meter-ci", effect="meter", tint="#9ece6a", used=used, slots=max(1, len(slots)), seed=30,
+                           cell=2, height=8, still=not slots)
+    failed = _chip(f"{lane['failed_24h']} failed in 24 h", "bad") if lane["failed_24h"] else ""
+    held = _chip(f"base red {lane['base_red']}", "warn") if lane["base_red"] else ""
+    stale = _chip(f"stale {lane['stale']}", "bad") if lane["stale"] else ""
+    seed = len(slots)
+    groups = []
+    for group in lane["groups"]:
+        pending = group["name"] == "queued"
+        cards = "".join(ci._card(key, lane["cards"][key], seed + n) for n, key in enumerate(group["cards"], 1)
+                        if not pending or lane["cards"][key]["status"] == "running")
+        if cards:
+            name, label = ("pending", RUNNER_PENDING) if pending else (group["name"], ci.GROUP_LABEL[group["name"]])
+            groups.append(
+                f'<div class="ci-group" data-group="{name}">{_span("igroup", label)}'
+                f'<div class="tiles">{cards}</div></div>'
+            )
+        seed += len(group["cards"])
+    return (
+        f'<div class="fl-dev fl-ci" data-device="ci"><div class="fl-dhead"><span class="fl-dname"><b>CI</b>'
+        f'{failed}{held}{stale}<span class="fl-meter" aria-hidden="true" style="width:{6 * max(1, len(slots))}px">'
+        f'{meter}</span></span><span>{lane["running"]} running · {lane["queued"]} queued</span>'
+        f'<span>{_e(ci._pool_text(lane["pool"]))}</span></div>'
+        f'<div class="fl-cibody"><div class="tiles">{"".join(ci._slot(s, lane, i + 1) for i, s in enumerate(slots))}'
+        f'</div>{"".join(groups)}{_stalled_html(stalled(lane, snapshot))}</div></div>'
+    )
+
+
 def working_now(snapshot: dict) -> str:
     devices, wakes = lanes.lane_devices(snapshot)
     rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
@@ -163,6 +240,7 @@ def working_now(snapshot: dict) -> str:
             f'<b>grok wakes</b>{_chip("BOT-TO-BOT", "accent")}</span></div>'
             f'<div class="fl-tgrid">{"".join(lanes._slot(row, i) for i, row in enumerate(wakes, 1))}</div></div>'
         )
+    rows.append(ci_row(snapshot))
     held = sum(device["used"] - len(device["jobs"]) for device in devices)
     idle = sum(_free(device) for device in devices
                if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
