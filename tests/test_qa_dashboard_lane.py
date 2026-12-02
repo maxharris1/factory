@@ -7,6 +7,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from lib.dashboard_pages import backlog
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
 
@@ -84,7 +86,9 @@ def test_the_lane_serves_a_pack_when_asked(tmp_path: Path) -> None:
         url = ready_url(process)
         with urllib.request.urlopen(url + "backlog.html", timeout=5) as response:
             assert response.status == 200
-            assert response.read().decode().count('<li class="gate"') == 14
+            page = response.read().decode()
+            assert page.count('<li class="gate"') == backlog.GATE_LIMIT == 10
+            assert 'data-action="show-all"' in page
         with urllib.request.urlopen(url + "status.json", timeout=5) as response:
             assert json.load(response)["feeder"]["waiting_blocked"] == 14
     finally:
