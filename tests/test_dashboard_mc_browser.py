@@ -22,6 +22,8 @@ from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _disabled, _fourteen, _rooms
 from tests.test_dashboard_layout import _snapshot
+from tests.test_dashboard_settings import _snapshot as _settings_snapshot
+from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -120,7 +122,8 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
-    panel = {"backlog.html": "#bl-gates-body canvas", "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
+    panel = {"backlog.html": "#bl-gates-body canvas", "tickets.html": ".mc-tk-board canvas",
+             "machine.html": "#mc-plumb .mc-m-kv"}.get(name, "#band canvas")
     chrome.run(f"window.__band = document.querySelector('#band canvas');"
                f" window.__panel = document.querySelector('{panel}'); true")
     site.next_snapshot()
@@ -129,14 +132,16 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                     f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "machine.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
+LIVE_CARD = "job-h-review"
+MOVING = {"backlog.html": BOT_GATE, "tickets.html": LIVE_CARD}
 
 
 def _moving(name: str) -> list[str]:
-    return ["band", BOT_GATE] if name == "backlog.html" else ["band"]
+    return ["band", MOVING[name]] if name in MOVING else ["band"]
 
 
 def _motion(tmp_path: Path, name: str, **opts: bool):
@@ -154,6 +159,11 @@ def _strips(site: _Site, name: str) -> set[str]:
     if name == "floor.html":
         work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-", "head-"))}
         assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
+        return keys
+    if name == "tickets.html":
+        cards = keys - {"caret", "band"}
+        assert LIVE_CARD in cards and all(key.startswith(("mc-tk-", "job-")) for key in cards), keys
+        assert len(cards) == render_pages(site.snapshot)[name].count('class="mc-tk-item"'), keys
         return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
     return keys
@@ -759,6 +769,118 @@ def test_the_old_shell_top_row_keeps_the_page_bg(tmp_path: Path) -> None:
         assert chrome.run(PAINT) == {"row": "rgb(26, 27, 38)", "pulse": None}
 
 
+STORY_LAYOUT = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+  const art = document.querySelector('#storyview article.st-page');
+  return {
+    strip: box(art.querySelector('.jd-hero > canvas.px')),
+    tiles: [...art.querySelectorAll('.jd-tiles .jd-tile')].map(box),
+    main: box(art.querySelector('.st-main')), side: box(art.querySelector('.st-side')),
+    panels: [...art.querySelectorAll('.st-cols section[data-sec]')]
+      .map(n => [n.getAttribute('data-sec'), box(n)]).sort((a, b) => a[1][1] - b[1][1] || a[1][0] - b[1][0]),
+    main_secs: [...art.querySelectorAll('.st-main > section')].map(n => n.getAttribute('data-sec')),
+    side_secs: [...art.querySelectorAll('.st-side > section')].map(n => n.getAttribute('data-sec')),
+    tabs: !!document.querySelector('nav.mc-tabs') && document.querySelector('nav.mc-tabs').checkVisibility(),
+  };
+})()
+"""
+
+
+def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING) -> None:
+    chrome.send("Page.navigate", chrome.session, url=site.url("story.html" + _query(address)))
+    chrome.wait_for("location.pathname === '/story.html' && document.readyState === 'complete' && "
+                    "document.getElementById('link-text').textContent === 'LIVE' && "
+                    "!!document.querySelector('#storyview article.st-page')", f"the story of {address}")
+    chrome.run("document.fonts.ready.then(() => true)")
+
+
+def _story_chrome(tmp_path: Path, **opts):
+    (tmp_path / "fixture").mkdir()
+    return _chrome(tmp_path, snapshot=_fixture(tmp_path / "fixture"), **opts)
+
+
+def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(STORY_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert seen["strip"][3] - seen["strip"][1] == 40, seen
+    assert len(seen["tiles"]) == 4 and len({tile[1] for tile in seen["tiles"]}) == 1, seen
+    assert seen["main_secs"] == ["journey", "story"], seen
+    assert seen["side_secs"] == ["liverun", "checks", "next"], seen
+    assert seen["main"][1] == seen["side"][1] and seen["main"][2] + 16 == seen["side"][0], seen
+    assert seen["side"][2] - seen["side"][0] == 380 and seen["side"][2] == seen["strip"][2], seen
+    assert seen["tabs"] is False
+
+
+def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path, width=390) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(STORY_LAYOUT)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    assert seen["strip"][3] - seen["strip"][1] == 24, seen
+    rows = sorted({tile[1] for tile in seen["tiles"]})
+    assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
+    assert [name for name, _ in seen["panels"]] == ["story", "checks", "next", "liverun", "journey"], seen
+    assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
+    assert seen["tabs"] is True
+
+
+def _story_frames(chrome: _Chrome) -> dict:
+    return {key: frame for key, frame in chrome.run(FRAMES).items() if key == "story-hero"}
+
+
+def _story_rerendered(chrome: _Chrome, site: _Site) -> None:
+    chrome.run("window.__article = document.querySelector('#storyview article'); true")
+    site.next_snapshot()
+    chrome.wait_for("document.querySelector('#storyview article') !== window.__article", "the story re-rendered by a poll")
+
+
+def test_the_story_strip_holds_a_still_frame_under_reduced_motion(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path, reduced=True) as (chrome, site):
+        _open_story(chrome, site)
+        first = _story_frames(chrome)
+        time.sleep(1)
+        later = _story_frames(chrome)
+        _story_rerendered(chrome, site)
+        time.sleep(0.3)
+        after_poll = _story_frames(chrome)
+    assert set(first) == {"story-hero"} and first["story-hero"]["lit"], first
+    assert later == first
+    assert after_poll == first
+
+
+def test_the_story_strip_does_not_restart_when_the_story_re_renders(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path, clock=True) as (chrome, site):
+        _open_story(chrome, site)
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = _story_frames(chrome)
+        _story_rerendered(chrome, site)
+        time.sleep(0.3)
+        after = _story_frames(chrome)
+        chrome.run("window.__clock = 9500; true")
+        time.sleep(0.3)
+        moved = _story_frames(chrome)
+    assert set(before) == {"story-hero"}
+    assert after == before
+    assert moved["story-hero"]["frame"] != before["story-hero"]["frame"]
+
+
+SETTINGS_FACTS = r"""
+(() => [...document.querySelectorAll('dl.st-facts')].filter(n => n.checkVisibility()).map(dl => {
+  const s = getComputedStyle(dl);
+  return {display: s.display, margin: s.marginLeft, font: s.fontSize,
+          dots: [...dl.querySelectorAll('dd')].map(dd => getComputedStyle(dd, '::after').content)
+            .filter(c => c !== 'none' && c !== 'normal')};
+}))()
+"""
+
+
 TICKET_VIEWS = r"""
 (() => ({
   board: document.querySelector('.mc-tk-board').checkVisibility(),
@@ -770,6 +892,50 @@ TICKET_VIEWS = r"""
   navigations: performance.getEntriesByType('navigation').length,
 }))()
 """
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+@pytest.mark.parametrize("name", ["settings.html", "health.html"])
+def test_the_story_css_leaves_the_settings_facts_alone(tmp_path: Path, name: str, width: int) -> None:
+    (tmp_path / "fixture").mkdir()
+    settings = {key: value for key, value in _settings_snapshot(tmp_path / "fixture").items() if key != "tickets"}
+    with _chrome(tmp_path, width=width, overlay=settings) as (chrome, site):
+        _open(chrome, site, name)
+        seen = chrome.run(SETTINGS_FACTS)
+    assert seen, f"{name} shows no device facts"
+    assert all(dl == {"display": "grid", "margin": "0px", "font": "12px", "dots": []} for dl in seen), seen
+
+
+SIDE_FIT = r"""
+(() => {
+  const side = document.querySelector('#storyview .st-side');
+  const lines = n => Math.round(n.getBoundingClientRect().height / parseFloat(getComputedStyle(n).lineHeight));
+  return {
+    width: Math.round(side.getBoundingClientRect().width),
+    tiles: document.querySelectorAll('.st-side .lr-tile').length,
+    jobs: document.querySelectorAll('.st-side .ci-job').length,
+    overflow: [...side.querySelectorAll('*')]
+      .filter(n => n.checkVisibility() && n.clientWidth > 0 && n.scrollWidth > n.clientWidth)
+      .map(n => [n.tagName + '.' + n.className, n.clientWidth, n.scrollWidth]),
+    wrapped: [...side.querySelectorAll('.ci-name, .ci-runner')].filter(n => n.textContent && lines(n) > 1)
+      .map(n => [n.className, n.textContent, Math.round(n.getBoundingClientRect().width), lines(n)]),
+  };
+})()
+"""
+
+
+def test_the_story_side_column_fits_its_widgets_at_1440(tmp_path: Path) -> None:
+    (tmp_path / "fixture").mkdir()
+    snapshot = _with_ci(_fixture(tmp_path / "fixture"), "601")
+    row = next(r for r in snapshot["running"] if f"{r['repo']}#{r['ticket_id']}" == RUNNING)
+    row["telemetry"] = {"tokens_in": 184321, "tokens_cached": 151143, "tokens_out": 6890, "cost_usd": 12.34,
+                        "files_touched": 0, "commands": 0}
+    with _chrome(tmp_path, snapshot=snapshot) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(SIDE_FIT)
+    assert seen["width"] == 380 and seen["tiles"] == 4 and seen["jobs"] == 2, seen
+    assert seen["overflow"] == [], seen
+    assert seen["wrapped"] == [], seen
 
 
 def _pick_view(chrome: _Chrome, view: str) -> dict:
@@ -797,6 +963,27 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
     assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
     assert not reloaded["marker"], reloaded
     assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+
+
+def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:
+    _rerendered(chrome, site, "tickets.html")
+
+
+def test_card_strips_do_not_restart_across_a_table_round_trip_and_a_hidden_poll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, clock=True) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _pick_view(chrome, "table")
+        _rerendered(chrome, site, "tickets.html")
+        _pick_view(chrome, "board")
+        time.sleep(0.3)
+        _paint_under_a_pinned_clock(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert LIVE_CARD in before and all(strip["lit"] for strip in before.values()), before
+    assert after == before
 
 
 def test_no_horizontal_scroll_on_the_tickets_table_at_390(tmp_path: Path) -> None:
