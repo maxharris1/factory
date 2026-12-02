@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import NamedTuple
 
 from lib.dashboard_pages.common import _e, _num
 from lib.dashboard_pages.efficiency import ROUND_BUCKETS, SHIPPED, _tenths
 from lib.dashboard_pages.evals import EVAL_ROWS, KINDS, _format, _half_up, _value
 from lib.dashboard_static import read_asset
-from lib.dashboard_telemetry import _usd
+from lib.dashboard_telemetry import _compact, _usd
 
 TEXT = {
     "unknown": "unknown",
@@ -48,7 +49,20 @@ TEXT = {
     "engine_handled": "Handled by the rule engine",
     "engine_escalated": "Escalated by the rule engine",
     "wakes": "Wakes that were wasted ",
+    "tokens": "Where the tokens went",
+    "tokens_sub_prefix": "last ",
+    "tokens_sub_suffix": " days, as each harness reports it",
+    "all": "all",
+    "estimated": " estimated",
+    "no_token_usage": " report no token usage",
+    "models": "Model against model, on the same job",
+    "models_note": "Each row counts only the jobs that model did on that role since the mix was saved, so two models are compared on like work.",
+    "tracked_defaults": "tracked defaults",
+    "no_mix_jobs": "No jobs under the current mix yet.",
 }
+HARNESS_TINTS = frozenset({"claude", "codex", "cursor", "gemini", "grok"})
+TOKEN_COLS = ("harness", "jobs", "tokens in", "cached", "tokens out", "cost")
+MODEL_COLS = ("role", "harness", "model", "risk band", "share", "jobs", "rounds to approve", "fix rounds", "cost per job")
 _ROWS = {row.metric: row for row in EVAL_ROWS}
 
 
@@ -189,6 +203,164 @@ class Handoffs(NamedTuple):
     wakes: Fact
 
 
+class TokenRow(NamedTuple):
+    name: str
+    jobs: str
+    tokens_in: str
+    tokens_cached: str
+    tokens_out: str
+    cost: str | None
+    estimated: bool
+    is_total: bool = False
+
+
+class Tokens(NamedTuple):
+    window_days: int
+    rows: list[TokenRow]
+    total: TokenRow | None
+    unknown_cost_total: int | None
+    unknown_by_harness: list[tuple[str, int]]
+    unmetered: int
+    foot: str | None
+
+
+class ModelRow(NamedTuple):
+    role: str
+    harness: str
+    model: str | None
+    risk: str | None
+    share: str | None
+    jobs: str
+    rounds_to_approve: str | None
+    fix_rounds: str | None
+    cost: str | None
+    estimated: bool
+
+
+class Models(NamedTuple):
+    version: int | None
+    since: float | None
+    sub: str
+    rows: list[ModelRow]
+    empty: str
+
+
+def _utc(ts: float) -> str:
+    return datetime.fromtimestamp(math.floor(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _measure_value(row: dict, key: str) -> float | None:
+    measure = row.get(key)
+    return None if measure is None else measure.get("value")
+
+
+def tokens_view(snapshot: dict) -> Tokens:
+    rollup = snapshot.get("telemetry")
+    has_rollup = bool(rollup and rollup.get("state") in ("ok", "empty"))
+    window_days = rollup["window_days"] if has_rollup else 7
+    by_harness = (rollup.get("by_harness") or []) if has_rollup else []
+    unknown_counts: dict[str, int] = {}
+    rows: list[TokenRow] = []
+    total_cost = 0.0
+    has_total_cost = False
+    for h in by_harness:
+        name = h["name"]
+        if "effective_cost_usd" in h:
+            cost_val: float | None = h["effective_cost_usd"]
+            estimated = bool(h.get("estimated_jobs"))
+        elif h["priced_jobs"] > 0:
+            cost_val = h["cost_usd"]
+            estimated = False
+        else:
+            cost_val = None
+            estimated = False
+        unknown_jobs = h["cost_unknown_jobs"] if "cost_unknown_jobs" in h else max(0, h["jobs"] - h["priced_jobs"])
+        if unknown_jobs > 0:
+            unknown_counts[name] = unknown_counts.get(name, 0) + unknown_jobs
+        if cost_val is not None:
+            total_cost += cost_val
+            has_total_cost = True
+        rows.append(TokenRow(
+            name,
+            _num(h["jobs"]),
+            _num(h["tokens_in"]),
+            _num(h["tokens_cached"]),
+            _num(h["tokens_out"]),
+            None if cost_val is None else _usd(cost_val),
+            estimated,
+        ))
+
+    totals = rollup.get("totals") if has_rollup else None
+    total = (
+        TokenRow(
+            TEXT["all"],
+            _num(totals["jobs"]),
+            _compact(totals["tokens_in"]),
+            "",
+            _compact(totals["tokens_out"]),
+            _usd(total_cost) if has_total_cost else None,
+            any(r.estimated for r in rows),
+            True,
+        )
+        if rows and totals is not None
+        else None
+    )
+
+    unknown_by_harness = sorted(unknown_counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    unmetered = totals["unmetered_jobs"] if totals is not None else 0
+    if has_rollup:
+        unknown_cost_total: int | None = sum(count for _, count in unknown_by_harness)
+        foot: str | None = f'{_num(unknown_cost_total)} job{"" if unknown_cost_total == 1 else "s"} with unknown cost'
+        if unknown_by_harness:
+            foot += f' ({", ".join(f"{name} {_num(n)}" for name, n in unknown_by_harness)})'
+        if unmetered > 0:
+            foot += f' · {_num(unmetered)}{TEXT["no_token_usage"]}'
+    else:
+        unknown_cost_total = None
+        foot = None
+
+    return Tokens(window_days, rows, total, unknown_cost_total, unknown_by_harness, unmetered, foot)
+
+
+def models_view(snapshot: dict) -> Models:
+    since_mix = (snapshot.get("harness_report") or {}).get("since_mix") or {}
+    version = since_mix.get("version")
+    since = since_mix.get("since")
+    saved = None if since is None else _utc(since)
+    if version is not None and saved is not None:
+        sub = f"mix version {version} · saved {saved}"
+        empty = f'{TEXT["no_mix_jobs"]} Mix version {version}, saved {saved}.'
+    elif version is not None:
+        sub = f"mix version {version}"
+        empty = f'{TEXT["no_mix_jobs"]} Mix version {version}.'
+    elif saved is not None:
+        sub = f'{TEXT["tracked_defaults"]} · saved {saved}'
+        empty = f'{TEXT["no_mix_jobs"]} Tracked defaults, saved {saved}.'
+    else:
+        sub = TEXT["tracked_defaults"]
+        empty = f'{TEXT["no_mix_jobs"]} Tracked defaults (not saved yet).'
+
+    rows: list[ModelRow] = []
+    for row in since_mix.get("rows") or []:
+        share_v = _measure_value(row, "share")
+        rounds_v = _measure_value(row, "rounds_to_approve")
+        fix_v = _measure_value(row, "fix_rounds")
+        cost_v = _measure_value(row, "cost_usd")
+        rows.append(ModelRow(
+            str(row["role"]),
+            str(row["harness"]),
+            row.get("model"),
+            row.get("risk"),
+            None if share_v is None else f"{math.floor(share_v * 100 + 0.5)}%",
+            _num(row["jobs"]),
+            None if rounds_v is None else _tenths(math.floor(rounds_v * 10 + 0.5)),
+            None if fix_v is None else _tenths(math.floor(fix_v * 10 + 0.5)),
+            None if cost_v is None else _usd(cost_v),
+            bool(row.get("cost_estimated")),
+        ))
+    return Models(version, since, sub, rows, empty)
+
+
 def _count(snapshot: dict, window: Window, metric: str) -> str | None:
     return _shown("count", _total(_weeks(snapshot, window), metric, "count"))
 
@@ -273,6 +445,89 @@ def _handoffs_html(view: Handoffs) -> str:
     )
 
 
+def _harness_tint(name: str) -> str:
+    return f"mc-rp-h-{name}" if name in HARNESS_TINTS else ""
+
+
+def _cost_text(cost: str | None, estimated: bool) -> str | None:
+    if cost is None:
+        return None
+    return cost + TEXT["estimated"] if estimated else cost
+
+
+def _cell(label: str, value: str | None, *, left: bool = False, cls: str = "", bold: bool = False) -> str:
+    td = "mc-rp-td mc-rp-l" if left else "mc-rp-td"
+    if value is None:
+        inner = f'<span class="mc-rp-v mc-rp-muted">{_e(TEXT["unknown"])}</span>'
+    else:
+        tag = "b" if bold else "span"
+        vcls = f"mc-rp-v {cls}" if cls else "mc-rp-v"
+        inner = f'<{tag} class="{vcls}">{_e(value)}</{tag}>'
+    return f'<span class="{td}"><span class="mc-rp-cl">{_e(label)}</span>{inner}</span>'
+
+
+def _tokens_row_html(row: TokenRow) -> str:
+    cached = (
+        '<span class="mc-rp-td mc-rp-empty-cell"></span>'
+        if row.is_total
+        else _cell(TOKEN_COLS[3], row.tokens_cached)
+    )
+    return (
+        '<div class="mc-rp-g6 mc-rp-tr">'
+        f'{_cell(TOKEN_COLS[0], row.name, left=True, cls=_harness_tint(row.name))}'
+        f'{_cell(TOKEN_COLS[1], row.jobs)}'
+        f'{_cell(TOKEN_COLS[2], row.tokens_in)}'
+        f'{cached}'
+        f'{_cell(TOKEN_COLS[4], row.tokens_out)}'
+        f'{_cell(TOKEN_COLS[5], _cost_text(row.cost, row.estimated), bold=True)}'
+        "</div>"
+    )
+
+
+def _tokens_html(view: Tokens) -> str:
+    sub = f'{TEXT["tokens_sub_prefix"]}{view.window_days}{TEXT["tokens_sub_suffix"]}'
+    if view.rows:
+        head = '<div class="mc-rp-g6 mc-rp-th">' + "".join(
+            f'<span class="mc-rp-td{" mc-rp-l" if i == 0 else ""}">{_e(col)}</span>'
+            for i, col in enumerate(TOKEN_COLS)
+        ) + "</div>"
+        body = head + "".join(_tokens_row_html(r) for r in view.rows)
+        if view.total is not None:
+            body += _tokens_row_html(view.total)
+    else:
+        body = f'<p class="mc-rp-empty">{_e(TEXT["no_telemetry"])}</p>'
+    foot = f'<p class="mc-rp-foot">{_e(view.foot)}</p>' if view.foot is not None else ""
+    return f'<section class="mc-rp-pan mc-rp-tokens">{_h2(TEXT["tokens"], sub)}{body}{foot}</section>'
+
+
+def _model_row_html(row: ModelRow) -> str:
+    return (
+        '<div class="mc-rp-g9 mc-rp-tr">'
+        f'{_cell(MODEL_COLS[0], row.role, left=True, bold=True)}'
+        f'{_cell(MODEL_COLS[1], row.harness, left=True, cls=_harness_tint(row.harness))}'
+        f'{_cell(MODEL_COLS[2], row.model, left=True)}'
+        f'{_cell(MODEL_COLS[3], row.risk, left=True)}'
+        f'{_cell(MODEL_COLS[4], row.share)}'
+        f'{_cell(MODEL_COLS[5], row.jobs)}'
+        f'{_cell(MODEL_COLS[6], row.rounds_to_approve)}'
+        f'{_cell(MODEL_COLS[7], row.fix_rounds)}'
+        f'{_cell(MODEL_COLS[8], _cost_text(row.cost, row.estimated), bold=True)}'
+        "</div>"
+    )
+
+
+def _models_inner_html(view: Models) -> str:
+    if view.rows:
+        head = '<div class="mc-rp-g9 mc-rp-th">' + "".join(
+            f'<span class="mc-rp-td{" mc-rp-l" if i < 4 else ""}">{_e(col)}</span>'
+            for i, col in enumerate(MODEL_COLS)
+        ) + "</div>"
+        body = head + "".join(_model_row_html(r) for r in view.rows)
+    else:
+        body = f'<p class="mc-rp-empty">{_e(view.empty)}</p>'
+    return f'{_h2(TEXT["models"], view.sub)}{body}<p class="mc-rp-note">{_e(TEXT["models_note"])}</p>'
+
+
 def _tile_html(tile: Tile) -> str:
     return (
         f'<div class="mc-rp-tile"><span class="mc-rp-lab">{_e(tile.question)}</span>'
@@ -296,12 +551,22 @@ def render_main(snapshot: dict, window: Window = WINDOWS[0]) -> str:
         f'<div class="mc-rp-windows" id="mc-rp-windows" role="group" aria-label="Window">{buttons}</div></div>'
         f'<div class="mc-rp-tiles" id="mc-rp-tiles">{cells}</div>'
         f'<div class="mc-rp-row" id="mc-rp-ship">{_rounds_html(rounds_view(snapshot, window))}'
-        f'{_handoffs_html(handoffs_view(snapshot, window))}</div></div>'
+        f'{_handoffs_html(handoffs_view(snapshot, window))}</div>'
+        f'<div class="mc-rp-row" id="mc-rp-usage">{_tokens_html(tokens_view(snapshot))}</div>'
+        f'<section class="mc-rp-pan mc-rp-models" id="mc-rp-models">'
+        f'{_models_inner_html(models_view(snapshot))}</section></div>'
     )
 
 
 CSS = read_asset("css/report.css")
 SCRIPT = read_asset("js/report.js").replace("__REPORT__", json.dumps(
-    {"questions": [question for question, _ in TILES], "text": TEXT, "windows": [w._asdict() for w in WINDOWS]},
+    {
+        "questions": [question for question, _ in TILES],
+        "text": TEXT,
+        "windows": [w._asdict() for w in WINDOWS],
+        "token_cols": list(TOKEN_COLS),
+        "model_cols": list(MODEL_COLS),
+        "harnesses": sorted(HARNESS_TINTS),
+    },
     separators=(",", ":"),
 ))

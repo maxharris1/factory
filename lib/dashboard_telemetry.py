@@ -60,7 +60,7 @@ from lib.telemetry import (
     SUBAGENTS,
     TABLE,
     TASK_TEXT_LIMIT,
-    effective_cost_usd,
+    estimate_cost_usd,
 )
 from lib import epoch
 from lib.dashboard_static import read_asset
@@ -291,6 +291,30 @@ def _bucket(key: str | None) -> dict:
     return item if key is None else {"name": key, **item}
 
 
+def _harness_bucket(name: str) -> dict:
+    return {
+        **_bucket(name),
+        "effective_cost_usd": None,
+        "estimated_jobs": 0,
+        "cost_unknown_jobs": 0,
+    }
+
+
+def _row_cost(row: sqlite3.Row) -> tuple[float | None, bool]:
+    reported = _money(row["cost_usd"])
+    if reported is not None:
+        return reported, False
+    if not _tokens_known(row):
+        return None, False
+    estimate = estimate_cost_usd(
+        str(row["harness"] or ""),
+        tokens_in=_count(row["tokens_in"]),
+        tokens_cached=_count(row["tokens_cached"]),
+        tokens_out=_count(row["tokens_out"]),
+    )
+    return estimate, estimate is not None
+
+
 def _add(bucket: dict, row: sqlite3.Row) -> None:
     bucket["jobs"] += 1
     if not _tokens_known(row):
@@ -348,17 +372,15 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
             total_rows += 1
             _add(totals, row)
             name = _harness(row["harness"])
-            _add(harness.setdefault(name, _bucket(name)), row)
+            h_bucket = harness.setdefault(name, _harness_bucket(name))
+            _add(h_bucket, row)
             place = _text(row["repo"], 100)
             _add(repo.setdefault(place, _bucket(place)), row)
-            eff = effective_cost_usd(
-                str(row["harness"] or ""),
-                _money(row["cost_usd"]),
-                tokens_in=_count(row["tokens_in"]),
-                tokens_cached=_count(row["tokens_cached"]),
-                tokens_out=_count(row["tokens_out"]),
-            )
+            eff, estimated = _row_cost(row)
             if eff is not None:
+                h_bucket["effective_cost_usd"] = (h_bucket["effective_cost_usd"] or 0.0) + eff
+                if estimated:
+                    h_bucket["estimated_jobs"] += 1
                 estimated_total_usd += eff
                 jstate = row["job_state"]
                 if jstate in ("failed", "cancelled") or (
@@ -367,6 +389,11 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
                     wasted_usd += eff
                 else:
                     productive_usd += eff
+            else:
+                h_bucket["cost_unknown_jobs"] += 1
+        for h_bucket in harness.values():
+            if h_bucket["effective_cost_usd"] is not None:
+                h_bucket["effective_cost_usd"] = round(h_bucket["effective_cost_usd"], 4)
         col_list = ", ".join([*(f"t.{c}" for c in _COLUMNS), *live])
         detail_rows = connection.execute(
             f"SELECT {col_list} FROM {TABLE} t WHERE {updated_at} >= ? "
