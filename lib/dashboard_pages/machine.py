@@ -1,15 +1,33 @@
-"""The Machine page (#2458): its frame and the Needs fixing panel."""
-
 from __future__ import annotations
 
+import json
 from typing import Callable, NamedTuple
 
 from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
 from lib.dashboard_pages.system import _matrix_key, broken_items
 from lib.dashboard_static import read_asset
 
+QUEUED = "Queued. Applies within about 2 minutes."
+READ_ONLY = "read-only: sign-in is not available here"
+WAITING = "waiting for the poller's next cycle"
+NO_CHANGES = "no changes yet"
+LOCAL_FILE = "machines.local.yml"
+_COMP_TONE = {"up": "ok", "stale": "warn", "down": "bad"}
+
 CSS = read_asset("css/machine.css")
-SCRIPT = read_asset("js/machine.js")
+SCRIPT = read_asset("js/machine.js").replace("__MC_MACHINE__", json.dumps({
+    "queued": QUEUED,
+    "readOnly": READ_ONLY,
+    "waiting": WAITING,
+    "noChanges": NO_CHANGES,
+    "localFile": LOCAL_FILE,
+}, separators=(",", ":")).replace("<", "\\u003c"))
+
+
+class Lever(NamedTuple):
+    field: str
+    value: object
+    locked: str | None
 
 
 class Fault(NamedTuple):
@@ -18,6 +36,8 @@ class Fault(NamedTuple):
     facts: tuple[tuple[str, str], ...]
     chips: tuple[str, ...]
     count: int
+    device: str | None = None
+    disable: Lever | None = None
 
 
 class Needs(NamedTuple):
@@ -26,8 +46,34 @@ class Needs(NamedTuple):
     faults: tuple[Fault, ...]
 
 
+class Card(NamedTuple):
+    name: str
+    role: str
+    reach: str
+    reach_tone: str
+    held: str
+    enabled: bool
+    drain: bool
+    drain_chip: tuple[str, str] | None
+    slot_max: int | None
+    comps: tuple[tuple[str, str], ...]
+    note: str
+    levers: tuple[Lever, ...]
+
+
+class Devices(NamedTuple):
+    cards: tuple[Card, ...]
+    total_slots: int
+    total_comps: int
+    machines_yml: str
+
+
 def _plural(n: int, noun: str) -> str:
     return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _lock(device: dict, field: str) -> str | None:
+    return f"{field} is set in {LOCAL_FILE}" if field in (device.get("local_overrides") or ()) else None
 
 
 def _out_of_reach(snapshot: dict) -> list[dict]:
@@ -48,7 +94,7 @@ def _unreachable(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
                    for item in items)
         chips = ((f"{_plural(down, 'component')} down",) if down else ()) + (
             (f"{_plural(slot_max, 'slot')} out of the pool",)
-            if device.get("enabled") and isinstance(slot_max, int) else ())
+            if device.get("enabled") and isinstance(slot_max, int) and not isinstance(slot_max, bool) else ())
         interval = intervals.get(name)
         answered_at = probe.get("answered_at")
         facts = (
@@ -57,7 +103,9 @@ def _unreachable(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
             ("Answered", probe.get("error") or "no answer recorded"),
             ("Last answered", "never" if answered_at is None else f"{duration(now - answered_at)} ago"),
         )
-        faults.append(Fault("unreachable", f"{name} cannot be reached", facts, chips, 1))
+        disable = Lever("enabled", True, _lock(device, "enabled")) if device.get("enabled") else None
+        faults.append(Fault("unreachable", f"{name} cannot be reached", facts, chips, 1,
+                            device=name, disable=disable))
     return tuple(faults)
 
 
@@ -124,10 +172,109 @@ def needs_model(snapshot: dict) -> Needs:
     return Needs(bool(health.get("known")), health.get("error") or None, faults)
 
 
+def _reach(probe: dict | None) -> tuple[str, str]:
+    if not probe:
+        return "not probed", "muted"
+    if probe.get("answered") is True:
+        return "reachable", "ok"
+    if probe.get("answered") is False and probe.get("tried_at") is not None:
+        return "out of reach", "bad"
+    return "not probed", "muted"
+
+
+def _value(value: object) -> str:
+    if value is None:
+        return "—"
+    return json.dumps(value) if isinstance(value, bool) else str(value)
+
+
+def _device_result(snapshot: dict, name: str) -> dict | None:
+    rows = (snapshot.get("settings") or {}).get("results") or []
+    for row in reversed(rows):
+        if row.get("device") == name and row.get("target") not in ("account", "routing"):
+            return row
+    return None
+
+
+def _result_suffix(row: dict) -> str | None:
+    if row.get("result") == "superseded":
+        return f"superseded by {row['superseded_by']}" if row.get("superseded_by") else None
+    if row.get("result") != "pending":
+        return None
+    if row.get("waiting"):
+        return WAITING
+    pending = row.get("pending") or []
+    return "restart pending: " + ", ".join(pending) if pending else None
+
+
+def _result_summary(row: dict | None) -> str:
+    if row is None:
+        return NO_CHANGES
+    field = row.get("field") or "—"
+    parts = [f"last change {row['result']}: {field} {_value(row.get('previous'))} → {_value(row.get('new'))}"]
+    when = row.get("applied_at") or row.get("requested_at")
+    if when:
+        parts.append(str(when))
+    if row.get("error"):
+        parts.append(str(row["error"]))
+    suffix = _result_suffix(row)
+    if suffix:
+        parts.append(suffix)
+    return " · ".join(parts)
+
+
+def _levers(device: dict) -> tuple[Lever, ...]:
+    return (
+        Lever("slot_max", device.get("slot_max"), _lock(device, "slot_max")),
+        Lever("drain", bool(device.get("drain")), _lock(device, "drain")),
+        Lever("enabled", bool(device.get("enabled")), _lock(device, "enabled")),
+    )
+
+
+def devices_model(snapshot: dict) -> Devices:
+    slots = snapshot.get("slots") or {}
+    health = snapshot.get("health") or {}
+    known = bool(health.get("known"))
+    comp_rows = [row for row in (health.get("components") or []) if row.get("configured") is not False] if known else []
+    cards = []
+    for device in slots.get("devices") or []:
+        name = device["name"]
+        role = "local · orch host" if device.get("local") else "remote"
+        reach, reach_tone = _reach(device.get("probe"))
+        slot_max = device.get("slot_max")
+        held_n = device.get("held") or 0
+        held = f"{held_n} of {'—' if slot_max is None else slot_max} slots held"
+        enabled = bool(device.get("enabled"))
+        drain = bool(device.get("drain"))
+        drain_chip = (("draining", "warn") if held_n else ("drained", "ok")) if drain else None
+        comps = tuple(
+            (_matrix_key(row), _COMP_TONE.get(row["state"], "muted"))
+            for row in comp_rows if row["device"] == name
+        )
+        up = sum(tone == "ok" for _, tone in comps)
+        comp_summary = f"{up} of {len(comps)} up" if comps else ("no components" if known else "health unknown")
+        note = f"{comp_summary} · {_result_summary(_device_result(snapshot, name))}"
+        cards.append(Card(name, role, reach, reach_tone, held, enabled, drain, drain_chip,
+                          slot_max, comps, note, _levers(device)))
+    total_slots = sum(c.slot_max for c in cards if isinstance(c.slot_max, int) and not isinstance(c.slot_max, bool))
+    total_comps = sum(len(c.comps) for c in cards)
+    return Devices(tuple(cards), total_slots, total_comps, slots.get("machines_yml") or "absent")
+
+
 def _fault(fault: Fault) -> str:
     facts = "".join(f"<li>{_span('mc-m-what', what)}{_span('mc-m-why', why)}</li>" for what, why in fault.facts)
     chips = f'<p class="mc-m-chips">{"".join(_chip(text, "bad") for text in fault.chips)}</p>' if fault.chips else ""
-    return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3>{chips}<ul class="mc-m-facts">{facts}</ul></div>'
+    act = ""
+    if fault.disable is not None and fault.device is not None:
+        locked = fault.disable.locked
+        lock = f'<span class="mc-m-lock" data-locked="enabled">{_e(locked)}</span>' if locked else ""
+        act = (
+            '<p class="mc-m-act">'
+            f'<button class="mc-m-btn mc-m-warn" type="button" data-device="{_e(fault.device)}" '
+            f'data-field="enabled" disabled="">Take {_e(fault.device)} out of the pool</button>'
+            f'{lock}<span class="mc-m-out" role="status"></span></p>'
+        )
+    return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3>{chips}<ul class="mc-m-facts">{facts}</ul>{act}</div>'
 
 
 def needs_fixing(needs: Needs) -> str:
@@ -140,6 +287,67 @@ def needs_fixing(needs: Needs) -> str:
     return _panel("mc-fix", "Needs fixing", "".join(map(_fault, needs.faults)), count=count, count_cls="count bad")
 
 
+def _card(card: Card) -> str:
+    head = (
+        f'<div class="mc-m-card-head"><h3>{_e(card.name)}</h3>'
+        f'{_chip(card.role, "muted")}{_chip(card.reach, card.reach_tone)}'
+        f'{_chip("disabled", "warn") if not card.enabled else ""}'
+        f'{_chip(card.drain_chip[0], card.drain_chip[1]) if card.drain_chip else ""}'
+        f'<span class="mc-m-held">{_e(card.held)}</span></div>'
+    )
+    comps = (
+        '<div class="mc-m-comps">'
+        + "".join(
+            f'<span class="mc-m-comp {tone}"><span class="mc-m-sq" aria-hidden="true"></span>{_e(label)}</span>'
+            for label, tone in card.comps
+        )
+        + "</div>"
+        if card.comps else ""
+    )
+    slot_val = "" if card.slot_max is None else str(card.slot_max)
+    levers = (
+        '<div class="mc-m-levers">'
+        f'<label class="mc-m-slots">slots<input class="mc-m-in" type="number" min="1" max="64" '
+        f'data-field="slot_max" aria-label="slot_max for {_e(card.name)}" value="{_e(slot_val)}" disabled=""></label>'
+        '<button class="mc-m-btn" type="button" data-field="apply" disabled="">Apply</button>'
+        f'<button class="mc-m-btn" type="button" data-field="drain" '
+        f'aria-pressed="{"true" if card.drain else "false"}" disabled="">'
+        f'{"Stop draining" if card.drain else "Drain"}</button>'
+        f'<button class="mc-m-btn" type="button" data-field="enabled" '
+        f'aria-pressed="{"true" if card.enabled else "false"}" disabled="">'
+        f'{"Disable" if card.enabled else "Enable"}</button>'
+        '</div>'
+    )
+    locked = [lever for lever in card.levers if lever.locked]
+    locks = (
+        '<div class="mc-m-locks">'
+        + "".join(f'<p class="mc-m-lock" data-locked="{_e(lever.field)}">{_e(lever.locked)}</p>' for lever in locked)
+        + "</div>"
+        if locked else ""
+    )
+    cls = "mc-m-card bad" if card.reach == "out of reach" else "mc-m-card"
+    return (
+        f'<article class="{cls}" data-device="{_e(card.name)}">'
+        f'{head}{comps}<p class="mc-m-card-note">{_e(card.note)}</p>'
+        f'<div class="mc-m-ctl">{levers}{locks}<div class="mc-m-out" role="status"></div></div>'
+        "</article>"
+    )
+
+
+def devices_panel(devices: Devices) -> str:
+    count = (
+        f"{_plural(len(devices.cards), 'device')} · {_plural(devices.total_slots, 'slot')} · "
+        f"{_plural(devices.total_comps, 'component')}"
+        if devices.cards else "0 devices"
+    )
+    inner = f'<p class="mc-m-note">{_e(READ_ONLY)}</p>'
+    if devices.cards:
+        inner += '<div class="mc-m-cards">' + "".join(_card(card) for card in devices.cards) + "</div>"
+    else:
+        inner += f'<p class="empty">no devices: machines.yml {_e(devices.machines_yml)}</p>'
+    return _panel("mc-devices", "Devices", inner, count=count)
+
+
 def main(snapshot: dict) -> str:
     current = ' aria-current="page"'
     links = "".join(f'<a href="{_e(href)}"{current if href == "machine.html" else ""}>{_e(label)}</a>'
@@ -147,4 +355,5 @@ def main(snapshot: dict) -> str:
     return (
         f'<h1 class="mc-m-title">Machine</h1><nav class="mc-m-sub" aria-label="Machine">{links}</nav>'
         + needs_fixing(needs_model(snapshot))
+        + devices_panel(devices_model(snapshot))
     )
