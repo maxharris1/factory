@@ -302,6 +302,7 @@ SNAPSHOT = {
     ]},
     "settings": {"results": []},
     "routing_editor": {"version": 3},
+    "intake": {"paused": False, "since": None, "by": None},
 }
 IDENTITIES = {
     MAX_TOKEN: (200, {"login": "maxharris1", "type": "User"}),
@@ -2698,6 +2699,103 @@ def test_a_routing_spool_file_holds_no_session_secrets(
     session = settings_client.server.actions.session
     for secret in (MAX_TOKEN, session.session_id, session.csrf, "127.0.0.1", "203.0.113.77"):
         assert secret not in text
+
+
+INTAKE_BYTES = {
+    True: (
+        b'{"actor": "maxharris1", "expect": false, "id": "recordedIntakeId0000000", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "intake", "value": true}\n'
+    ),
+    False: (
+        b'{"actor": "maxharris1", "expect": true, "id": "recordedIntakeId0000000", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "intake", "value": false}\n'
+    ),
+}
+PAUSED = {"paused": True, "since": 1764000000.0, "by": "maxharris1"}
+
+
+def intake(client: Client, **fields):
+    return client.post("/api/settings", {"target": "intake", "expect": False, "value": True,
+                                         **fields})
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_the_approver_queues_exactly_the_intake_request(
+    settings_client: Client, spool: Path, actions_site: Path, monkeypatch, paused: bool
+) -> None:
+    if paused:
+        snapshot = {**SNAPSHOT, "intake": PAUSED}
+        (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: "recordedIntakeId0000000")
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(
+        (2026, 11, 22, 9, 30, 0, 6, 326, 0)))
+    answer = intake(settings_client, expect=paused, value=not paused)
+    assert answer == (202, {"id": "recordedIntakeId0000000"})
+    (path,) = spool.iterdir()
+    assert path.name == "recordedIntakeId0000000.json"
+    assert path.read_bytes() == INTAKE_BYTES[not paused]
+    request = settings_apply.parse_request(path.read_bytes(), "recordedIntakeId0000000")
+    assert request == settings_apply.IntakeRequest(
+        id="recordedIntakeId0000000", actor="maxharris1", requested_at="2026-11-22T09:30:00Z",
+        expect=paused, value=not paused)
+
+
+INTAKE_REFUSED = [
+    ({"expect": True}, 409, "changed"),
+    ({"expect": ...}, 400, "bad-keys"),
+    ({"value": ...}, 400, "bad-keys"),
+    ({"op": "pause"}, 400, "bad-keys"),
+    ({"id": "clientChosenId000000"}, 400, "bad-keys"),
+    ({"actor": "maxharris1"}, 400, "bad-keys"),
+    ({"expect": 0}, 400, "bad-value"),
+    ({"expect": None}, 400, "bad-value"),
+    ({"value": 1}, 400, "bad-value"),
+    ({"value": "true"}, 400, "bad-value"),
+]
+
+
+@pytest.mark.parametrize("fields,status,code", INTAKE_REFUSED)
+def test_a_bad_intake_post_is_refused_and_writes_nothing(
+    settings_client: Client, spool: Path, fields, status, code
+) -> None:
+    body = {"target": "intake", "expect": False, "value": True, **fields}
+    body = {key: value for key, value in body.items() if value is not ...}
+    assert settings_client.post("/api/settings", body) == (status, {"error": code})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("state", [..., None, [], {}, {"paused": "false"}, {"paused": 0}])
+def test_an_intake_post_without_intake_in_the_snapshot_is_404(
+    settings_client: Client, spool: Path, actions_site: Path, state
+) -> None:
+    snapshot = {key: value for key, value in SNAPSHOT.items() if key != "intake"}
+    if state is not ...:
+        snapshot["intake"] = state
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    assert intake(settings_client) == (404, {"error": "not-in-snapshot"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("login", ["someone-else", "claude-bot", "maxharris1[bot]"])
+def test_an_intake_post_from_another_login_is_not_approver(
+    serve_actions, spool: Path, login: str
+) -> None:
+    client = serve_actions(spool=spool)
+    _forge(client, login)
+    assert intake(client) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def test_the_longest_intake_request_fits_the_applier(serve_actions, spool: Path) -> None:
+    login = "m" * 39
+    client = serve_actions(spool=spool, approver=login)
+    _forge(client, login)
+    status, answer = intake(client)
+    assert status == 202
+    body = (spool / f"{answer['id']}.json").read_bytes()
+    assert len(body) < settings_apply.MAX_REQUEST_BYTES
+    request = settings_apply.parse_request(body, answer["id"])
+    assert (request.actor, request.expect, request.value) == (login, False, True)
 
 
 from lib import account_signin  # noqa: E402

@@ -96,8 +96,10 @@ request file <id>.json into that directory. The orch host applies it
 anything. A body with target "routing" ({target, op: "save" or "reset",
 expect, value for a save}) is checked only for its shape and that expect is
 still routing_editor.version in status.json; the orch host judges the shares
-and audits. Setting the spool without actions is a configuration error, and
-without it /api/settings is 404.
+and audits. A body with target "intake" ({target, expect, value}, both
+booleans) pauses or resumes the feeder's intake when expect is still
+intake.paused in status.json. Setting the spool without actions is a
+configuration error, and without it /api/settings is 404.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
@@ -2811,6 +2813,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return self._account_settings(session, payload)
         if payload.get("target") == "routing":
             return self._routing_settings(session, payload)
+        if payload.get("target") == "intake":
+            return self._intake_settings(session, payload)
         field = payload.get("field")
         valid = FIELDS.get(field) if isinstance(field, str) else None
         if valid is None:
@@ -2901,6 +2905,27 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))
+        return 202, {"id": request["id"]}, []
+
+    def _intake_settings(self, session: Session, payload: dict):
+        if set(payload) != {"target", "expect", "value"}:
+            raise ApiError(400, "bad-keys")
+        expect, value = payload["expect"], payload["value"]
+        if type(expect) is not bool or type(value) is not bool:
+            raise ApiError(400, "bad-value")
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        shown = status.get("intake")
+        if not isinstance(shown, dict) or type(shown.get("paused")) is not bool:
+            raise ApiError(404, "not-in-snapshot")
+        if shown["paused"] != expect:
+            raise ApiError(409, "changed")
+        request = {
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **payload,
+        }
+        self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
         return 202, {"id": request["id"]}, []
 
     def _account_signin(self, actions: Actions, session: Session | None, payload: dict):

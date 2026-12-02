@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,6 +57,18 @@ def test_pause_stores_who_and_since_and_keeps_the_first_pause() -> None:
     assert intake_pause.read(connection) == first
     intake_pause.resume(connection)
     assert intake_pause.read(connection) is None
+
+
+def test_change_records_each_request_and_replays_it(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    applied = intake_pause.change(db, request_id="a", actor="max", expect=False, value=True, now=SINCE)
+    assert applied == intake_pause.Outcome(previous=False, error=None, at=SINCE)
+    with closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        assert intake_pause.read(connection) == intake_pause.Pause(actor="max", since=SINCE)
+        intake_pause.resume(connection)
+    assert intake_pause.change(db, request_id="a", actor="max", expect=False, value=True, now=SINCE + 60) == applied
+    stale = intake_pause.change(db, request_id="b", actor="max", expect=True, value=False, now=SINCE + 60)
+    assert stale == intake_pause.Outcome(previous=False, error="changed", at=SINCE + 60)
 
 
 def test_the_feeder_reads_the_flag_each_pass(tmp_path: Path) -> None:
