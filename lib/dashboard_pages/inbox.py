@@ -77,20 +77,35 @@ OPTION_FOR_WHY: dict[tuple[ActionName, Why], Option] = {
 }
 
 
+class Need(NamedTuple):
+    label: str
+    tone: str
+
+
+MAY_NEED_YOU = Need("may need you", "wait")
+NO_CALL = Need("no call from you", "calm")
+
+
 class Cause(NamedTuple):
     key: str
     title: str
     reasons: tuple[str, ...]
     link: tuple[str, str] | None
+    why: str
+    need: Need
 
 
 CAUSES = (
     Cause("gate", "A ticket that others wait on is not in the factory", ("critical-path-blocker",),
-          ("backlog.html", "See them in the backlog →")),
-    Cause("ci", "CI never started on a pushed head", ("ci-silent",), ("floor.html#fl-ci", "See the CI lane →")),
+          ("backlog.html", "See them in the backlog →"),
+          "Tickets behind it can never start until it is fed or closed.", MAY_NEED_YOU),
+    Cause("ci", "CI never started on a pushed head", ("ci-silent",), ("floor.html#fl-ci", "See the CI lane →"),
+          "The PR sits in Build with checks pending.", NO_CALL),
     Cause("cap", "A review went past its round cap",
-          ("ready-after-cap", "changes-requested-after-cap", "unannounced-head-after-cap"), None),
-    Cause("intake", "The feeder refused a ticket's body", ("intake-refused",), ("backlog.html", "See them in the backlog →")),
+          ("ready-after-cap", "changes-requested-after-cap", "unannounced-head-after-cap"), None,
+          "The ticket cannot move until a round is granted or it ends.", MAY_NEED_YOU),
+    Cause("intake", "The feeder refused a ticket's body", ("intake-refused",), ("backlog.html", "See them in the backlog →"),
+          "The ticket will not be fed until its body is fixed.", MAY_NEED_YOU),
 )
 
 
@@ -107,7 +122,8 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
 )).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound])).replace(
     "__INBOX_CAUSES__", _script_json([
         {"key": cause.key, "title": cause.title, "reasons": cause.reasons,
-         "link": cause.link and {"href": cause.link[0], "label": cause.link[1]}} for cause in CAUSES]))
+         "link": cause.link and {"href": cause.link[0], "label": cause.link[1]},
+         "why": cause.why, "need": cause.need._asdict()} for cause in CAUSES]))
 
 
 def row_key(row: dict) -> str:

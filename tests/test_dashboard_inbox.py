@@ -1027,8 +1027,19 @@ def _causes(panel: str) -> list[dict]:
         found.append({"key": htmllib.unescape(key), "label": htmllib.unescape(label), "n": int(head.group(1)),
                       "title": htmllib.unescape(head.group(2)),
                       "links": re.findall(r'<a class="in-cause-link" href="([^"]*)">([^<]*)</a>', head.group(3)),
-                      "what": [htmllib.unescape(w) for w in re.findall(r'<span class="in-what">([^<]*)</span>', body)]})
+                      "what": [htmllib.unescape(w) for w in re.findall(r'<span class="in-what">([^<]*)</span>', body)],
+                      "chips": re.findall(r'<span class="in-chip ([a-z]+)">([^<]*)</span>', head.group(3)),
+                      "facts": _facts(body)})
     return found
+
+
+def _facts(body: str) -> dict[str, list[str]]:
+    facts = {}
+    for label, value in re.findall(
+            r'<div class="in-fact"><span class="in-fk">([^<]*)</span><span class="in-fv">(.*?)</span></div>', body):
+        lines = re.findall(r'<span class="in-(?:what|who)">([^<]*)</span>', value) or [value]
+        facts[label] = [htmllib.unescape(line) for line in lines]
+    return facts
 
 
 def _drawn(tmp_path: Path, snapshot: dict, after: list | None = None) -> dict:
@@ -1123,3 +1134,84 @@ def test_the_yours_tab_shows_the_list_again(tmp_path: Path, driver: dict) -> Non
 def test_the_driver_panel_links_only_to_dashboard_pages(tmp_path: Path, driver: dict) -> None:
     hrefs = set(re.findall(r'href="([^"]*)"', _drawn(tmp_path, driver)["html"]["in-driver"]))
     assert hrefs == {"backlog.html", "floor.html#fl-ci"}
+
+
+SPEC = Path(__file__).resolve().parents[1] / "docs/design/mission-control/rethink/SPEC.md"
+
+
+def test_each_why_is_the_specs_sentence_word_for_word() -> None:
+    spec = SPEC.read_text()
+    table = spec[spec.index("### 6.3 Driver causes"):spec.index("## 7.")]
+    rows = [cells[2].strip() for cells in (line.split("|") for line in table.splitlines() if line.startswith("| "))]
+    for cause in inbox.CAUSES:
+        assert cause.why.endswith(".") and cause.why[:-1] in rows, cause.key
+    assert {cause.key: cause.need for cause in inbox.CAUSES} == {
+        "gate": inbox.MAY_NEED_YOU, "ci": inbox.NO_CALL, "cap": inbox.MAY_NEED_YOU, "intake": inbox.MAY_NEED_YOU}
+
+
+@needs_node
+def test_each_table_cause_says_why_it_matters_and_what_it_needs(tmp_path: Path, driver: dict) -> None:
+    groups = {g["key"]: g for g in _causes(_drawn(tmp_path, driver)["html"]["in-driver"])}
+    for cause in inbox.CAUSES:
+        group = groups[cause.key]
+        assert group["chips"] == [(cause.need.tone, cause.need.label)], cause.key
+        assert list(group["facts"]) == ["what happened", "why it matters", "who has it"], cause.key
+        assert group["facts"]["why it matters"] == [cause.why], cause.key
+    assert groups["ci"]["chips"] == [("calm", "no call from you")]
+    assert groups["gate"]["chips"] == [("wait", "may need you")]
+
+
+@needs_node
+def test_who_has_it_names_the_claimer_and_time_or_not_picked_up_yet(tmp_path: Path, driver: dict) -> None:
+    who = {g["key"]: g["facts"]["who has it"] for g in _causes(_drawn(tmp_path, driver)["html"]["in-driver"])}
+    assert who == {
+        "gate": ["not picked up yet"],
+        "ci": ["app#304 · picked up by orchestrator@pc, Dec 1, 9:05 AM ET · asked for a CI rerun",
+               "1 not picked up yet"],
+        "cap": ["not picked up yet"],
+        "intake": ["not picked up yet"],
+        "slow-cycle": ["not picked up yet"],
+    }
+
+
+@needs_node
+def test_who_has_it_lists_a_ticket_once_and_drops_what_the_wake_lacks(tmp_path: Path, driver: dict) -> None:
+    claimed = driver["driver_inbox"][3]
+    bare = dict(claimed, ticket_id="310", source="#310", pr="310",
+                wake=dict(claimed["wake"], claimed_at=None, result=None, finished_at=None, pull_state="claimed"))
+    flags = [claimed, dict(claimed, detail="again"), bare]
+    who = _causes(_drawn(tmp_path, _with_flags(driver, flags))["html"]["in-driver"])[0]["facts"]["who has it"]
+    assert who == ["app#304 · picked up by orchestrator@pc, Dec 1, 9:05 AM ET · asked for a CI rerun",
+                   "app#310 · picked up by orchestrator@pc"]
+
+
+@needs_node
+def test_a_reason_with_no_table_entry_shows_its_code_and_detail_only(tmp_path: Path, driver: dict) -> None:
+    groups = _causes(_drawn(tmp_path, driver)["html"]["in-driver"])
+    other = [g for g in groups if g["key"] == "slow-cycle"]
+    assert [(g["title"], g["what"], g["chips"], g["links"]) for g in other] == [
+        ("slow-cycle", ["app#309 · poll cycle took 412 s"], [], [])]
+    assert list(other[0]["facts"]) == ["what happened", "who has it"]
+    section = re.search(r'<section class="in-cause" data-cause="slow-cycle".*?</section>',
+                        _drawn(tmp_path, driver)["html"]["in-driver"], flags=re.S).group(0)
+    for cause in inbox.CAUSES:
+        assert cause.why not in htmllib.unescape(section)
+        assert cause.need.label not in section
+
+
+HOSTILE_CLAIMER = '<img src=x onerror="claim()">'
+HOSTILE_RESULT = "</span></div><script>result()</script>"
+HOSTILE_DETAIL = "<b>bold</b> & \"quoted\" 'it'"
+
+
+@needs_node
+@pytest.mark.parametrize("reason", ["ci-silent", "<i>made-up</i>"])
+def test_hostile_claimer_result_and_detail_render_as_text(tmp_path: Path, driver: dict, reason: str) -> None:
+    flag = dict(driver["driver_inbox"][3], reason=reason, detail=HOSTILE_DETAIL,
+                wake=dict(driver["driver_inbox"][3]["wake"], claimed_by=HOSTILE_CLAIMER, result=HOSTILE_RESULT))
+    panel = _drawn(tmp_path, _with_flags(driver, [flag]))["html"]["in-driver"]
+    assert "<img" not in panel and "<script" not in panel and "<b>" not in panel and "<i>" not in panel
+    group = _causes(panel)[0]
+    assert group["what"] == [f"app#304 · {HOSTILE_DETAIL}"]
+    assert group["facts"]["who has it"] == [
+        f"app#304 · picked up by {HOSTILE_CLAIMER}, Dec 1, 9:05 AM ET · {HOSTILE_RESULT}"]
