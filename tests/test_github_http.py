@@ -543,6 +543,20 @@ def test_success_exits_zero_with_the_body_only(server: Server) -> None:
     assert (result.returncode, result.stdout, result.stderr, result.replayed) == (0, '{"id":1}', "", False)
 
 
+def test_a_read_without_include_still_hands_back_the_rate_limit_headers(server: Server) -> None:
+    rate = (("X-RateLimit-Limit", "5000"), ("X-RateLimit-Remaining", "4321"), ("X-RateLimit-Reset", "1800000000"))
+    server.script("/repos/acme/widgets/pulls/1", Reply(body='{"id":1}', headers=(("Content-Type", JSON), *rate)))
+
+    result = client(server.port).run(["api", "repos/acme/widgets/pulls/1"], None, 5)
+
+    assert result.stdout == '{"id":1}'
+    assert result.rate_headers == {
+        "x-ratelimit-limit": "5000",
+        "x-ratelimit-remaining": "4321",
+        "x-ratelimit-reset": "1800000000",
+    }
+
+
 def test_connection_refused_is_left_to_gh() -> None:
     assert client(0, connect=local(closed_port())).run(["api", "repos/o/r"], None, 5) is None
 

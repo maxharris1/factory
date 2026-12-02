@@ -3250,7 +3250,7 @@ class LivePollSource:
     ) -> None:
         route = _call_route(argv)
         status = _status_code(result.stderr)
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(result.rate_headers or {})
         if result.stdout.startswith("HTTP/"):
             try:
                 status, headers, _ = _included_response(result.stdout)
@@ -3276,11 +3276,9 @@ class LivePollSource:
             if own is not None:
                 self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
                 self._restore_floor(account, seq)
+                self._note_core()
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
-                if own is not None:
-                    window = self._rate_windows[account]
-                    self.cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
             if own is None:
                 self._spend(kind, requests, account)
             if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
@@ -3372,6 +3370,14 @@ class LivePollSource:
                 self._rate_windows[account] = replace(
                     window, remaining=max(window.remaining - requests, 0)
                 )
+                self._note_core()
+
+    def _note_core(self) -> None:
+        windows = [w for w in map(self._live_window, self._rate_windows) if w is not None]
+        if self.cycle_clock is None or not windows:
+            return
+        window = min(windows, key=lambda w: (w.remaining, w.reset_epoch))
+        self.cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
 
     def pacing(self, base_interval: float, recent_billed: int, cycle_seconds: float) -> Pacing:
         with self._state_lock:
@@ -3416,6 +3422,7 @@ class LivePollSource:
         if window is not None:
             with self._state_lock:
                 self._rate_windows[account] = _merged_window(self._rate_windows.get(account), window)
+                self._note_core()
 
     def _timed(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.source(name)

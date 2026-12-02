@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-import re
 import sqlite3
 import threading
 import time
@@ -15,7 +14,7 @@ import pytest
 from lib.dispatch.cycle_clock import CycleClock
 from lib.github_actions import GhResult
 from lib.poll_source import LivePollSource, PollCycleError
-from tests.test_live_poll import FACTORY, FakeGh, config, ready_comment
+from tests.test_live_poll import FACTORY, FakeGh, config, open_pull, ready_comment
 
 WALL = 1_800_000_000.0
 REPOS = tuple(f"acme/repo{n}" for n in range(6))
@@ -46,30 +45,37 @@ class Server:
         self.live = 0
         self.peak = 0
         self.remaining = 5000
+        self.slow_seconds = 0.05
+        self.rate_on_plain_reads = True
 
     def __call__(self, argv: list[str], timeout: float) -> GhResult:
         endpoint = next(part for part in argv if part.startswith("repos/"))
         repo = "/".join(endpoint.split("/")[1:3])
         with self.lock:
-            delay = 0.05 if repo == self.slow else self.rng.uniform(0, 0.01)
+            delay = self.slow_seconds if repo == self.slow else self.rng.uniform(0, 0.01)
             self.live += 1
             self.peak = max(self.peak, self.live)
         time.sleep(delay)
         with self.lock:
             self.live -= 1
         if repo == LIST_FAILS and "/issues?state=open" in endpoint:
-            return GhResult(1, "", "gh: Server Error (HTTP 500)")
-        result = self.projects[repo](argv, timeout)
-        if "--include" not in argv or result.returncode:
-            return result
-        with self.lock:
-            self.remaining -= 1
-            quota = (
-                f"X-RateLimit-Limit: 5000\nX-RateLimit-Remaining: {self.remaining}\n"
-                f"X-RateLimit-Reset: {int(WALL) + 600}\n"
-            )
+            result = GhResult(1, "", "gh: Server Error (HTTP 500)")
+        else:
+            result = self.projects[repo](argv, timeout)
         etag = hashlib.sha1(result.stdout.encode()).hexdigest()
-        if f'If-None-Match: "{etag}"' in argv:
+        not_modified = result.returncode == 0 and f'If-None-Match: "{etag}"' in argv
+        with self.lock:
+            if not not_modified:
+                self.remaining -= 1
+            rate = {
+                "x-ratelimit-limit": "5000",
+                "x-ratelimit-remaining": str(self.remaining),
+                "x-ratelimit-reset": str(int(WALL) + 600),
+            }
+        quota = "".join(f"{name}: {value}\n" for name, value in rate.items())
+        if "--include" not in argv or result.returncode:
+            return replace(result, rate_headers=rate) if self.rate_on_plain_reads else result
+        if not_modified:
             return GhResult(1, f"HTTP/2.0 304 Not Modified\n{quota}\n", "gh: HTTP 304\n")
         return GhResult(0, f'HTTP/2.0 200 OK\nETag: "{etag}"\n{quota}\n{result.stdout}', "")
 
@@ -147,13 +153,8 @@ def test_projects_are_read_on_read_workers_threads(workers: int) -> None:
     assert (server.peak > 1) == (workers > 1)
 
 
-def without_estimated_core(run: tuple[object, ...]) -> tuple[object, ...]:
-    cycles, *rest = run
-    return ([(tickets, errors, re.sub(r"; core [^;]*", "", line)) for tickets, errors, line in cycles], *rest)
-
-
 def test_candidates_match_one_worker_under_random_latency() -> None:
-    sequential = without_estimated_core(candidate_cycles(1, None))
+    sequential = candidate_cycles(1, None)
     (first, _), *_ = sequential
     assert [repo for repo, *_ in first[0]] == [
         "acme/repo0", "acme/repo1", "acme/repo1", "acme/repo3", "acme/repo3", "acme/repo5", "acme/repo5"
@@ -163,23 +164,36 @@ def test_candidates_match_one_worker_under_random_latency() -> None:
     ]
     assert sequential[4]
     for seed in range(5):
-        assert without_estimated_core(candidate_cycles(6, seed)) == sequential, seed
+        assert candidate_cycles(6, seed) == sequential, seed
+
+
+def mixed_reads_cycle(workers: int) -> tuple[object, ...]:
+    server = Server(0, slow="acme/slow")
+    server.slow_seconds = 0.1
+    server.rate_on_plain_reads = False
+    server.projects = {
+        repo: FakeGh(FACTORY.format(tickets="github", ship="merge")) for repo in ("acme/slow", "acme/fast")
+    }
+    server.projects["acme/fast"].issues = [open_pull(1, labels=("orch:state/intake",))]
+    (first, _), errors, deferrals, *_ = candidate_cycles(
+        workers, None, server, repos=("acme/slow", "acme/fast")
+    )
+    return first, errors, deferrals
 
 
 @pytest.mark.parametrize("workers", [1, 6])
-def test_the_cycle_line_keeps_the_last_quota_github_reported(workers: int) -> None:
-    server = Server(0, slow="acme/repo0")
-    for gh in server.projects.values():
-        gh.issues = []
-    repos = ("acme/repo0", "acme/repo1")
+def test_the_cycle_line_reports_the_quota_left_after_mixed_reads(workers: int) -> None:
+    first, errors, deferrals = mixed_reads_cycle(workers)
+    tickets, cycle_errors, line = first
 
-    (first, _), *_ = candidate_cycles(workers, None, server, repos=repos)
-
-    assert first[2].endswith("; core 4996/5000 resets 10m")
+    assert [(repo, ticket) for repo, ticket, *_ in tickets] == [("acme/fast", "1")]
+    assert (cycle_errors, errors, deferrals) == ([], [], [])
+    assert line == mixed_reads_cycle(1)[0][2]
+    assert line.endswith("; core 4991/5000 resets 10m")
 
 
 def test_a_failed_terminal_record_stays_with_its_ticket() -> None:
-    sequential = without_estimated_core(candidate_cycles(1, None, terminal_sink=locked_terminal))
+    sequential = candidate_cycles(1, None, terminal_sink=locked_terminal)
     (first, _), errors, *_ = sequential
     tickets, cycle_errors, _ = first
 
@@ -187,7 +201,7 @@ def test_a_failed_terminal_record_stays_with_its_ticket() -> None:
     assert ("acme/repo0", "10", "OperationalError: database is locked") in cycle_errors
     assert errors[: len(cycle_errors)] == cycle_errors
     for seed in range(3):
-        assert without_estimated_core(candidate_cycles(6, seed, terminal_sink=locked_terminal)) == sequential, seed
+        assert candidate_cycles(6, seed, terminal_sink=locked_terminal) == sequential, seed
 
 
 def test_a_failing_project_is_recorded_and_the_others_still_return() -> None:

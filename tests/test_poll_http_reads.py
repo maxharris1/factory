@@ -115,6 +115,16 @@ def test_rest_reads_and_the_rate_probe_are_served_without_forking_gh(server: Ser
     assert forks.calls == []
 
 
+def test_a_read_without_include_sets_the_end_lines_core_from_githubs_headers(server: Server) -> None:
+    rate = (("X-RateLimit-Limit", "5000"), ("X-RateLimit-Remaining", "4321"), ("X-RateLimit-Reset", str(RESET)))
+    server.script(f"/{PULL}", Reply(body=PULL_BODY, headers=(("Content-Type", JSON), *rate)))
+    source, _ = poller(Forks(), client(server.port))
+
+    assert source.github.pull_head(REPO, "12") == SHA
+
+    assert source.cycle_clock.end().endswith("; core 4321/5000 resets 15m")
+
+
 def refused_after(now: list[float], seconds: float):
     def connect(timeout: float):
         now[0] += seconds
@@ -341,13 +351,14 @@ class Case:
 
 def http_case(status: int, body: str, stderr: str, *headers: tuple[str, str], content_type: str = JSON) -> Case:
     sent = (("Content-Type", content_type), *headers)
+    rate = {name.lower(): value for name, value in headers if name.lower().startswith("x-ratelimit-")} or None
 
     def prints(argv: list[str], timeout: float) -> GhResult:
         head = ""
         if "--include" in argv:
             lines = "".join(f"{name}: {value}\r\n" for name, value in sent)
             head = f"HTTP/2.0 {status} {REASONS[status]}\r\n{lines}\r\n"
-        return GhResult(1, head + body, stderr)
+        return GhResult(1, head + body, stderr, rate_headers=rate)
 
     return Case(Reply(status, body, sent), prints)
 
