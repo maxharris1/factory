@@ -1,0 +1,9 @@
+.mc-rp{grid-column:1/-1;display:flex;flex-direction:column;gap:16px;min-width:0}
+.mc-rp-title{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px}
+.mc-rp-name{font:600 20px/1.3 var(--mono);letter-spacing:-.02em;color:var(--text)}
+.mc-rp-week{font-size:13px;color:var(--text-2);overflow-wrap:anywhere}
+.mc-rp-tiles{display:flex;flex-wrap:wrap;gap:12px}
+.mc-rp-tile{flex:1 1 220px;min-width:0;display:flex;flex-direction:column;gap:2px;padding:12px 14px 14px;background:var(--panel);box-shadow:var(--elev)}
+.mc-rp-lab{font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.mc-rp-big{font:600 30px/1.15 var(--mono);letter-spacing:-.03em;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.mc-rp-cap{font:12px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
