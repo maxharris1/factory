@@ -47,6 +47,10 @@ class Server:
         self.remaining = 5000
         self.slow_seconds = 0.05
         self.rate_on_plain_reads = True
+        self.held: str | None = None
+        self.held_for_slow_charges = 0
+        self.slow_charges = 0
+        self.charged = threading.Condition(self.lock)
 
     def __call__(self, argv: list[str], timeout: float) -> GhResult:
         endpoint = next(part for part in argv if part.startswith("repos/"))
@@ -64,7 +68,7 @@ class Server:
             result = self.projects[repo](argv, timeout)
         etag = hashlib.sha1(result.stdout.encode()).hexdigest()
         not_modified = result.returncode == 0 and f'If-None-Match: "{etag}"' in argv
-        with self.lock:
+        with self.charged:
             if not not_modified:
                 self.remaining -= 1
             rate = {
@@ -72,6 +76,12 @@ class Server:
                 "x-ratelimit-remaining": str(self.remaining),
                 "x-ratelimit-reset": str(int(WALL) + 600),
             }
+            if repo == self.slow:
+                self.slow_charges += 1
+                self.charged.notify_all()
+            if repo == self.held and "--include" not in argv:
+                released_at = self.slow_charges + self.held_for_slow_charges
+                self.charged.wait_for(lambda: self.slow_charges >= released_at, timeout=0.3)
         quota = "".join(f"{name}: {value}\n" for name, value in rate.items())
         if "--include" not in argv or result.returncode:
             return replace(result, rate_headers=rate) if self.rate_on_plain_reads else result
@@ -167,10 +177,12 @@ def test_candidates_match_one_worker_under_random_latency() -> None:
         assert candidate_cycles(6, seed) == sequential, seed
 
 
-def mixed_reads_cycle(workers: int) -> tuple[object, ...]:
+def mixed_reads_cycle(workers: int, held_for_slow_charges: int = 0) -> tuple[object, ...]:
     server = Server(0, slow="acme/slow")
     server.slow_seconds = 0.1
     server.rate_on_plain_reads = False
+    server.held = "acme/fast"
+    server.held_for_slow_charges = held_for_slow_charges
     server.projects = {
         repo: FakeGh(FACTORY.format(tickets="github", ship="merge")) for repo in ("acme/slow", "acme/fast")
     }
@@ -184,6 +196,20 @@ def mixed_reads_cycle(workers: int) -> tuple[object, ...]:
 @pytest.mark.parametrize("workers", [1, 6])
 def test_the_cycle_line_reports_the_quota_left_after_mixed_reads(workers: int) -> None:
     first, errors, deferrals = mixed_reads_cycle(workers)
+    tickets, cycle_errors, line = first
+
+    assert [(repo, ticket) for repo, ticket, *_ in tickets] == [("acme/fast", "1")]
+    assert (cycle_errors, errors, deferrals) == ([], [], [])
+    assert line == mixed_reads_cycle(1)[0][2]
+    assert line.endswith("; core 4991/5000 resets 10m")
+
+
+@pytest.mark.parametrize("held_for_slow_charges", [1, 2, 9])
+@pytest.mark.parametrize("workers", [1, 6])
+def test_a_headerless_read_answered_after_newer_headers_is_charged_once(
+    workers: int, held_for_slow_charges: int
+) -> None:
+    first, errors, deferrals = mixed_reads_cycle(workers, held_for_slow_charges)
     tickets, cycle_errors, line = first
 
     assert [(repo, ticket) for repo, ticket, *_ in tickets] == [("acme/fast", "1")]

@@ -940,6 +940,7 @@ class LivePollSource:
         self._closed_reads: set[tuple[str, str]] = set()
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
+        self._reported: dict[Account, tuple[RateWindow, int]] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
         self._read_seq = 0
@@ -3145,6 +3146,7 @@ class LivePollSource:
         call = list(argv)
         name = _gh_source(call)
         began = self.clock()
+        sent_at = self._next_seq()
         try:
             result = self.gh_runner(call, timeout)
         except subprocess.TimeoutExpired:
@@ -3155,7 +3157,7 @@ class LivePollSource:
                 self.cycle_clock.add_source(name, self.clock() - began)
         route = _call_route(call)
         kind = "graphql" if route.endswith(" graphql") else "billed"
-        self._spend(kind, 1, LOGIN)
+        self._spend(kind, 1, LOGIN, sent_at)
         if self.cycle_clock is not None:
             self.cycle_clock.add_call(route, kind)
         return result
@@ -3224,6 +3226,10 @@ class LivePollSource:
                     f"shedding {clock.open_phase} reads: GitHub core "
                     f"{window.remaining}/{window.limit} left"
                 )
+            return self._next_seq()
+
+    def _next_seq(self) -> int:
+        with self._state_lock:
             seq = self._read_seq
             self._read_seq += 1
             return seq
@@ -3265,22 +3271,23 @@ class LivePollSource:
             )
         else:
             replayed = result.replayed
-        own = _rate_window(
-            headers.get("x-ratelimit-limit"),
-            headers.get("x-ratelimit-remaining"),
-            headers.get("x-ratelimit-reset"),
-        )
+        own = None
+        if headers.get("x-ratelimit-resource", "core") == "core":
+            own = _rate_window(
+                headers.get("x-ratelimit-limit"),
+                headers.get("x-ratelimit-remaining"),
+                headers.get("x-ratelimit-reset"),
+            )
         kind = _call_kind(route, status, replayed)
         requests = _request_count(argv, result)
         with self._state_lock:
             if own is not None:
-                self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
+                self._report(account, own, seq)
                 self._restore_floor(account, seq)
-                self._note_core()
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
             if own is None:
-                self._spend(kind, requests, account)
+                self._spend(kind, requests, account, seq)
             if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
                 self._throttled = False
                 return
@@ -3363,14 +3370,26 @@ class LivePollSource:
             self._secondary_calm_at[account] = now + wait + SECONDARY_BACKOFF_MAX_SECONDS
         return wait, "secondary"
 
-    def _spend(self, kind: CallKind, requests: int, account: Account) -> None:
+    def _report(self, account: Account, window: RateWindow, sent_at: int) -> None:
+        reported = self._reported.get(account)
+        if reported is None or _newer_window(reported[0], window):
+            self._reported[account] = (window, sent_at)
+            self._rate_windows[account] = window
+            self._note_core()
+
+    def _spend(self, kind: CallKind, requests: int, account: Account, sent_at: int) -> None:
+        """Charge a read GitHub reported no quota for, unless the newest
+        report came from a request sent after it. GitHub counts a request when
+        it arrives, so that report already includes this one."""
         with self._state_lock:
             window = self._live_window(account)
-            if kind == "billed" and window is not None:
-                self._rate_windows[account] = replace(
-                    window, remaining=max(window.remaining - requests, 0)
-                )
-                self._note_core()
+            reported = self._reported.get(account)
+            if kind != "billed" or window is None or (reported is not None and sent_at < reported[1]):
+                return
+            self._rate_windows[account] = replace(
+                window, remaining=max(window.remaining - requests, 0)
+            )
+            self._note_core()
 
     def _note_core(self) -> None:
         windows = [w for w in map(self._live_window, self._rate_windows) if w is not None]
@@ -3403,6 +3422,7 @@ class LivePollSource:
     def _probe_rate_window(self, account: Account) -> None:
         read = [*self.gh, "api", "rate_limit"]
         forked = self._for_reads(read, account)
+        sent_at = self._next_seq()
         if account is not LOGIN:
             # rate_limit names no owner, so the helper takes it from GH_REPO.
             forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
@@ -3421,8 +3441,7 @@ class LivePollSource:
         window = _rate_window(core.get("limit"), core.get("remaining"), core.get("reset"))
         if window is not None:
             with self._state_lock:
-                self._rate_windows[account] = _merged_window(self._rate_windows.get(account), window)
-                self._note_core()
+                self._report(account, window, sent_at)
 
     def _timed(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.source(name)
@@ -3656,14 +3675,10 @@ def _rate_window(limit: object, remaining: object, reset: object) -> RateWindow 
         return None
 
 
-def _merged_window(old: RateWindow | None, new: RateWindow) -> RateWindow:
-    if (
-        old is None
-        or new.reset_epoch > old.reset_epoch
-        or (new.reset_epoch == old.reset_epoch and new.remaining < old.remaining)
-    ):
-        return new
-    return old
+def _newer_window(old: RateWindow, new: RateWindow) -> bool:
+    return new.reset_epoch > old.reset_epoch or (
+        new.reset_epoch == old.reset_epoch and new.remaining < old.remaining
+    )
 
 
 def _included_response(text: str) -> tuple[int, dict[str, str], str]:

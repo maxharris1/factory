@@ -125,6 +125,22 @@ def test_a_read_without_include_sets_the_end_lines_core_from_githubs_headers(ser
     assert source.cycle_clock.end().endswith("; core 4321/5000 resets 15m")
 
 
+def test_a_graphql_quota_leaves_the_core_quota_alone(server: Server) -> None:
+    rate = (("X-RateLimit-Limit", "5000"), ("X-RateLimit-Reset", str(RESET)))
+    core = (("Content-Type", JSON), ("X-RateLimit-Resource", "core"), ("X-RateLimit-Remaining", "3999"), *rate)
+    graphql = (("Content-Type", JSON), ("X-RateLimit-Resource", "graphql"), ("X-RateLimit-Remaining", "40"), *rate)
+    server.script(f"/{PULL}", Reply(body=PULL_BODY, headers=core))
+    server.script("/graphql", Reply(body='{"data":{"repository":{"p12":{"state":"OPEN"}}}}', headers=graphql))
+    source, _ = poller(Forks(), client(server.port))
+
+    source._gh_call(PULL)
+    assert source.github.pull_states(REPO, ["12"]) == {"12": "OPEN"}
+    assert json.loads(source._gh_call(PULL, fresh=True)) == {"head": {"sha": SHA}}
+
+    assert server.paths() == [f"/{PULL}", "/graphql", f"/{PULL}"]
+    assert source.cycle_clock.end().endswith("; core 3999/5000 resets 15m")
+
+
 def refused_after(now: list[float], seconds: float):
     def connect(timeout: float):
         now[0] += seconds
