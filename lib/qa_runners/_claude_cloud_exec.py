@@ -1036,6 +1036,10 @@ def _prepare_checkout(
             _raise_git_error(_git_subcommand(args), proc)
         return proc.stdout.decode("utf-8", errors="replace").strip()
 
+    def drop_export_tags(repo: Path) -> None:
+        for tag in git_ok("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=repo).split():
+            git_ok("update-ref", "-d", tag, cwd=repo)
+
     with _file_lock(cache_lock):
         cache_st = _lstat_if_exists(repo_cache)
         head_st = (
@@ -1054,6 +1058,7 @@ def _prepare_checkout(
             git_ok("clone", "--bare", "--", req.remote_url, str(repo_cache))
         else:
             git_ok("remote", "set-url", "origin", "--", req.remote_url, cwd=repo_cache)
+            drop_export_tags(repo_cache)
 
         if _SHA.fullmatch(req.base_ref):
             branch_ref = f"refs/heads/{req.base_ref}"
@@ -1097,6 +1102,7 @@ def _prepare_checkout(
                 staging.rename(checkout)
             git_ok("config", "remote.origin.url", req.remote_url, cwd=checkout)
             git_ok("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=checkout)
+            drop_export_tags(checkout)
             git_ok(
                 "fetch",
                 "--force",
@@ -1105,12 +1111,11 @@ def _prepare_checkout(
                 f"+{temp_ref}:refs/remotes/origin/{req.base_ref}",
                 cwd=checkout,
             )
-            for tag in git_ok("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa/", cwd=checkout).split():
-                git_ok("update-ref", "-d", tag, cwd=checkout)
+            drop_export_tags(checkout)
             for ref, sha in zip(commit_refs, req.commits):
                 git_ok(
-                    "fetch", "--no-recurse-submodules", str(repo_cache), f"+{ref}:refs/tags/factory-qa/{sha}",
-                    cwd=checkout,
+                    "fetch", "--no-tags", "--no-recurse-submodules", str(repo_cache),
+                    f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout,
                 )
         finally:
             for ref in (temp_ref, *commit_refs):

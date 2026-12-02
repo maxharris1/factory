@@ -3647,6 +3647,39 @@ def test_cloud_workspace_without_origin_checks_out_the_lane_commit_from_the_brie
     assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-2") == second
 
 
+@pytest.mark.parametrize("mode", ["local", "ssh"])
+def test_project_tags_in_the_factory_qa_namespace_never_block_or_leak_into_the_export(
+    tmp_path: Path, mode: str
+) -> None:
+    source, _ = _source_repo(tmp_path)
+    first, second = _pr_commit(source, "pr-1"), _pr_commit(source, "pr-2")
+    if mode == "local":
+        runner, _ = _runner(tmp_path, source=source)
+        checkout = runner.checkout_path_for("acme/widgets", "main")
+    else:
+        transport, _ = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+        checkout = tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main"
+
+    def export_tags() -> str:
+        return _git("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=checkout)
+
+    runner.launch(replace(_lane("lane-1"), commits=(first,)))
+    _git("tag", "factory-qa", "main", cwd=source)
+    runner.launch(replace(_lane("lane-2"), commits=(second,)))
+    assert export_tags() == f"refs/tags/factory-qa/{second}"
+
+    _git("tag", "-d", "factory-qa", cwd=source)
+    _git("tag", "factory-qa/old-tag", "main", cwd=source)
+    _git("tag", "factory-qa/pr-tag", first, cwd=source)
+    runner.launch(replace(_lane("lane-3"), commits=(first,)))
+    assert export_tags() == f"refs/tags/factory-qa/{first}"
+    workspace = _cloud_workspace(checkout, tmp_path / "workspace")
+    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree")
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree") == first
+
+
 def test_helper_refuses_a_launch_commit_that_is_not_a_full_sha_before_any_git_call(tmp_path: Path) -> None:
     transport, state = _bot_transport(tmp_path)
     request = {

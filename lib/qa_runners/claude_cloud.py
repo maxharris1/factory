@@ -1034,6 +1034,10 @@ class ClaudeCloudRunner:
             self._raise_git_failure(args[0], proc)
         return (proc.stdout or "").strip()
 
+    def _drop_export_tags(self, repo: Path) -> None:
+        for tag in self._git_ok("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=repo).split():
+            self._git_ok("update-ref", "-d", tag, cwd=repo)
+
     def _prepare_checkout(self, lane: Lane, remote_url: str) -> Path:
         owner, name = lane.repo.split("/", 1)
         cache_root = self._repo_cache_root()
@@ -1050,6 +1054,7 @@ class ClaudeCloudRunner:
                 self._git_ok("clone", "--bare", "--", remote_url, str(repo_cache))
             else:
                 self._git_ok("remote", "set-url", "origin", remote_url, cwd=repo_cache)
+                self._drop_export_tags(repo_cache)
 
             if _SHA.fullmatch(lane.base_ref):
                 branch_ref = f"refs/heads/{lane.base_ref}"
@@ -1090,16 +1095,16 @@ class ClaudeCloudRunner:
                     staging.rename(checkout)
                 self._git_ok("config", "remote.origin.url", remote_url, cwd=checkout)
                 self._git_ok("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=checkout)
+                self._drop_export_tags(checkout)
                 self._git_ok(
                     "fetch", "--force", str(repo_cache), f"+{temp_ref}:refs/remotes/origin/{lane.base_ref}",
                     cwd=checkout,
                 )
-                for tag in self._git_ok(
-                    "for-each-ref", "--format=%(refname)", "refs/tags/factory-qa/", cwd=checkout
-                ).split():
-                    self._git_ok("update-ref", "-d", tag, cwd=checkout)
+                self._drop_export_tags(checkout)
                 for ref, sha in zip(commit_refs, lane.commits):
-                    self._git_ok("fetch", str(repo_cache), f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout)
+                    self._git_ok(
+                        "fetch", "--no-tags", str(repo_cache), f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout
+                    )
             finally:
                 for ref in (temp_ref, *commit_refs):
                     self._git("update-ref", "-d", ref, cwd=repo_cache)
