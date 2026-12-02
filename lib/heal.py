@@ -484,7 +484,8 @@ def publish(rows: Sequence[Decision], facts: Facts, now: float,
                 connection.execute(f"ALTER TABLE {health.HEAL_TABLE} ADD COLUMN account TEXT")
             connection.execute(
                 f"DELETE FROM {health.HEAL_TABLE} WHERE device = ? "
-                f"AND service IN ({', '.join('?' * len(owned))})", (facts.device, *owned))
+                f"AND (service IN ({', '.join('?' * len(owned))}) OR account = ?)",
+                (facts.device, *owned, facts.account))
             connection.executemany(
                 f"INSERT INTO {health.HEAL_TABLE} ({columns}) "
                 f"VALUES ({', '.join('?' * (len(_COLUMNS) + 1))})",

@@ -116,7 +116,8 @@ def host_for(machines: Path, orch_config: OrchConfig | None, config_dir: Path, s
         slots=expected.slots, owned=facts.owned, held=facts.held, busy=busy,
         reach=lambda name: f"{name} is out of reach: {away[name]}" if name in away else None,
         state=state_dir / heal.STATE_NAME, db=db, machines=machines,
-        owners=heal.owners(db, device),
+        owners={service: account for service, account in heal.owners(db, device).items()
+                if account != facts.account},
     )
 
 

@@ -268,3 +268,17 @@ def test_owners_maps_service_to_account(tmp_path: Path) -> None:
     with closing(sqlite3.connect(health.health_path(old))) as connection, connection:
         connection.execute(OLD_SCHEMA)
     assert heal.owners(old, "box") == {}
+
+
+def test_an_account_that_stops_owning_a_service_clears_its_row(tmp_path: Path) -> None:
+    db = health_db(tmp_path)
+    other = heal.Decision("waiter", "box", "claude-bot", "waiter:claude-bot", "none", "ok")
+    heal.publish([other], facts(db=db, owned=frozenset({"waiter:claude-bot"}), account="claude"),
+                 NOW - 60, print)
+    run_heal(tmp_path, report(DOWN), host=facts(db=db, account="gemini"))
+    assert accounts(tmp_path) == {"waiter:codex-bot": "gemini", "waiter:claude-bot": "claude"}
+
+    run_heal(tmp_path, report(), now=NOW + 3600,
+             host=facts(db=db, owned=frozenset({"poller"}), account="gemini"))
+    assert accounts(tmp_path) == {"waiter:claude-bot": "claude"}
+    assert heal.owners(db, "box") == {"waiter:claude-bot": "claude"}
