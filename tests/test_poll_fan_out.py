@@ -70,7 +70,6 @@ def test_simulated_rtt_speedup() -> None:
         source(workers).fan_out(range(24), lambda _: time.sleep(0.05))
         return time.monotonic() - began
 
-    # The bound is the 50ms sleep standing in for a GitHub round trip, not CPU.
     assert timed(6) <= 0.4 * timed(1)
 
 
@@ -194,9 +193,11 @@ def etag_run(workers: int) -> tuple[object, ...]:
     clock.start()
     with clock.phase("tracked-read"):
         results = poller.fan_out(range(6), read)
-    # The core figure is each item's last sighting, so it depends on which reads overlapped.
-    ledger = re.sub(r"; core [^;]*", "", clock.end())
-    return results, dict(poller._etag_cache), ledger, dict(poller._rate_windows)
+    return results, dict(poller._etag_cache), without_core_sighting(clock.end()), dict(poller._rate_windows)
+
+
+def without_core_sighting(line: str) -> str:
+    return re.sub(r"; core [^;]*", "", line)
 
 
 def test_etag_cache_and_counters_survive_concurrent_reads() -> None:

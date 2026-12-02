@@ -803,9 +803,7 @@ def poller_http(config: OrchConfig, environ: Mapping[str, str]) -> GitHubHttp:
     return GitHubHttp(Tokens(gh, app_dir), environ)
 
 
-class _ItemSink:
-    """A sink that, inside a fan_out item, records each call for the main thread to replay."""
-
+class _ReplayedSink:
     def __set_name__(self, owner: type, name: str) -> None:
         self._name = f"_{name}"
 
@@ -822,7 +820,7 @@ class _ItemSink:
         setattr(source, self._name, sink)
 
 
-class _ItemClock:
+class _ReplayedClock:
     def __init__(self, clock: CycleClock, effects: Effects) -> None:
         self._clock = clock
         self._effects = effects
@@ -853,9 +851,9 @@ class _ItemClock:
 
 
 class LivePollSource:
-    error_sink = _ItemSink()
-    warning_sink = _ItemSink()
-    terminal_sink = _ItemSink()
+    error_sink = _ReplayedSink()
+    warning_sink = _ReplayedSink()
+    terminal_sink = _ReplayedSink()
 
     def __init__(
         self,
@@ -993,10 +991,10 @@ class LivePollSource:
                 raise PollSourceError(f"poller_reads_app {bot}: {exc}") from None
 
     @property
-    def cycle_clock(self) -> CycleClock | _ItemClock | None:
+    def cycle_clock(self) -> CycleClock | _ReplayedClock | None:
         clock = self._cycle_clock
         effects = self._effects()
-        return clock if clock is None or effects is None else _ItemClock(clock, effects)
+        return clock if clock is None or effects is None else _ReplayedClock(clock, effects)
 
     @cycle_clock.setter
     def cycle_clock(self, clock: CycleClock | None) -> None:
@@ -1008,7 +1006,6 @@ class LivePollSource:
             sink(line)
 
     def fan_out(self, items: Sequence[_Item], read: Callable[[_Item], _Read]) -> list[_Read | Exception]:
-        """Read each item on the pool, then replay each item's side effects in input order."""
         if self.read_workers == 1 or len(items) <= 1 or self._effects() is not None:
             return [_outcome(read, item) for item in items]
         outcomes: list[_Read | Exception] = []

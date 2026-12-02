@@ -378,8 +378,9 @@ class Tokens:
             app = select_token(self._app_dir, account, self._now())
             if app is not None:
                 return app
-        if self._login is not None:
-            return self._login
+        login = self._login
+        if login is not None:
+            return login
         with self._login_lock:
             if self._login is None:
                 argv = [*self._gh, "auth", "token", "--hostname", "github.com"]
