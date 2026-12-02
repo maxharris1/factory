@@ -673,6 +673,15 @@ class StateSchema:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ci_pool_backoff (
+                    repo TEXT PRIMARY KEY,
+                    retry_at REAL NOT NULL,
+                    failures INTEGER NOT NULL
+                )
+                """
+            )
             # #83/#84: tickets that need a person (a ship that failed and
             # will not be retried, a job dedupe dropped). Shown by orch
             # status and the dashboard; cleared when the ticket moves on.

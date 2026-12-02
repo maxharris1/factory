@@ -17,6 +17,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -84,7 +85,7 @@ from lib.github_actions import (
     run_gh,
 )
 from lib.github_app_token import BrokerError, owner_from_args, plain_bot, reads_prefix, token_root_of
-from lib.github_http import GitHubHttp, Tokens
+from lib.github_http import MAX_READ_WORKERS, GitHubHttp, Tokens
 from lib.handoff import HandoffError, parse_comment
 from lib.hold import FACTORY_MD, glob_matches
 from lib.intake_risk import INTAKE_RISK_SCHEMA, INTAKE_RISK_TABLE, stored_risk
@@ -192,6 +193,7 @@ READ_DEADLINE_SECONDS = 30.0
 TRACKED_READ_BUDGET_SECONDS = 120.0
 CYCLE_ERROR_DETAILS = 5
 HANG_STRIKES = 2
+POLL_READ_WORKERS = 6
 LINEAR_CUTOFF_MARGIN_SECONDS = 1.0
 LINEAR_REQUESTS_PER_HOUR = 2_500
 LINEAR_COMPLEXITY_PER_HOUR = 3_000_000
@@ -220,6 +222,9 @@ _HTTP_STATUS = re.compile(r"(?:\(|\b)HTTP\s+([0-9]{3})\)?")
 
 LinearLane = Literal["discovery", "tracked", "other"]
 _Method = TypeVar("_Method", bound=Callable[..., Any])
+_Item = TypeVar("_Item")
+_Read = TypeVar("_Read")
+Effects = list[Callable[[], None]]
 
 
 def _in_linear_lane(lane: LinearLane) -> Callable[[_Method], _Method]:
@@ -300,6 +305,7 @@ class RateWindow:
 
 Account = str | None
 LOGIN: Account = None
+LOGIN_ONLY_READ_ROUTES: frozenset[str] = frozenset({"GET actions/runners"})
 PacingReason = Literal["normal", "stretch", "shed", "pause"]
 QuotaState = Literal["normal", "shed", "pause"]
 
@@ -539,22 +545,38 @@ def post_json(
     return result
 
 
+def _locked(method: _Method) -> _Method:
+    @functools.wraps(method)
+    def run(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return cast(_Method, run)
+
+
 class IntakeRisks:
     """#195: each ticket's stored risk. Written once from intake and only
     ever raised to high, in the dispatcher database so a restart keeps it."""
 
     def __init__(self, path: Path | None = None):
         self._connection = sqlite3.connect(
-            ":memory:" if path is None else str(path), timeout=30, isolation_level=None
+            ":memory:" if path is None else str(path),
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=False,
         )
+        self._lock = threading.RLock()
         self._connection.execute(INTAKE_RISK_SCHEMA)
 
+    @_locked
     def close(self) -> None:
         self._connection.close()
 
+    @_locked
     def get(self, repo: str, ticket_id: str) -> str | None:
         return stored_risk(self._connection, repo, ticket_id)
 
+    @_locked
     def keep(self, repo: str, ticket_id: str, risk: str) -> str:
         self._connection.execute(
             f"""
@@ -570,18 +592,26 @@ class IntakeRisks:
 class FedPulls:
     def __init__(self, path: Path | None = None):
         self._connection = sqlite3.connect(
-            ":memory:" if path is None else str(path), timeout=30, isolation_level=None
+            ":memory:" if path is None else str(path),
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=False,
         )
+        self._lock = threading.RLock()
 
+    @_locked
     def close(self) -> None:
         self._connection.close()
 
+    @_locked
     def get(self, repo: str, identifier: str) -> str | None:
         return self._read("pr_number", repo, identifier)
 
+    @_locked
     def base(self, repo: str, identifier: str) -> str | None:
         return self._read("base_branch", repo, identifier)
 
+    @_locked
     def ticket_base(self, repo: str, ticket_id: str) -> str | None:
         columns = {row[1] for row in self._connection.execute(f"PRAGMA table_info({FEEDER_TABLE})")}
         if "target_source" not in columns:
@@ -593,6 +623,7 @@ class FedPulls:
         ).fetchone()
         return None if row is None or row[0] is None else str(row[0])
 
+    @_locked
     def stack_parent(self, repo: str, ticket_id: str) -> tuple[int, str] | None:
         if not {"stack_parent_pr", "stack_parent_branch"} <= self._columns():
             return None
@@ -602,6 +633,7 @@ class FedPulls:
         ).fetchone()
         return None if row is None or None in row else (int(row[0]), str(row[1]))
 
+    @_locked
     def retarget_at(self, repo: str, ticket_id: str) -> float | None:
         if "retarget_at" not in self._columns():
             return None
@@ -627,21 +659,28 @@ class FedPulls:
 class GhCacheExpiries:
     def __init__(self, path: Path | None = None):
         self._connection = sqlite3.connect(
-            ":memory:" if path is None else str(path), timeout=30, isolation_level=None
+            ":memory:" if path is None else str(path),
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=False,
         )
+        self._lock = threading.RLock()
         self._connection.execute(
             "CREATE TABLE IF NOT EXISTS gh_cache_expiry (key TEXT PRIMARY KEY, expiry REAL NOT NULL)"
         )
 
+    @_locked
     def close(self) -> None:
         self._connection.close()
 
+    @_locked
     def replays(self, key: tuple[str, ...], now: float) -> bool:
         row = self._connection.execute(
             "SELECT expiry FROM gh_cache_expiry WHERE key = ?", (json.dumps(key),)
         ).fetchone()
         return row is not None and row[0] > now
 
+    @_locked
     def keep(self, key: tuple[str, ...], expiry: float, now: float) -> None:
         self._connection.execute("DELETE FROM gh_cache_expiry WHERE expiry <= ?", (now,))
         self._connection.execute(
@@ -667,8 +706,12 @@ def _dated(
 class RequiredGlobs:
     def __init__(self, path: Path | None = None):
         self._connection = sqlite3.connect(
-            ":memory:" if path is None else str(path), timeout=30, isolation_level=None
+            ":memory:" if path is None else str(path),
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=False,
         )
+        self._lock = threading.RLock()
         self._connection.execute(
             "CREATE TABLE IF NOT EXISTS ci_required_bases (repo TEXT, base TEXT, PRIMARY KEY (repo, base))"
         )
@@ -677,9 +720,11 @@ class RequiredGlobs:
             "(repo TEXT, base TEXT, glob TEXT, added_at REAL, PRIMARY KEY (repo, base, glob))"
         )
 
+    @_locked
     def close(self) -> None:
         self._connection.close()
 
+    @_locked
     def observe(
         self, repo: str, base: str, globs: Sequence[str], now: float
     ) -> tuple[CIChange, ...]:
@@ -759,7 +804,58 @@ def poller_http(config: OrchConfig, environ: Mapping[str, str]) -> GitHubHttp:
     return GitHubHttp(Tokens(gh, app_dir), environ)
 
 
+class _ReplayedSink:
+    def __set_name__(self, owner: type, name: str) -> None:
+        self._name = f"_{name}"
+
+    def __get__(self, source: LivePollSource | None, owner: type | None = None) -> Any:
+        if source is None:
+            return self
+        sink = getattr(source, self._name)
+        effects = source._effects()
+        if sink is None or effects is None:
+            return sink
+        return lambda *args: effects.append(lambda: sink(*args))
+
+    def __set__(self, source: LivePollSource, sink: Any) -> None:
+        setattr(source, self._name, sink)
+
+
+class _ReplayedClock:
+    def __init__(self, clock: CycleClock, effects: Effects) -> None:
+        self._clock = clock
+        self._effects = effects
+
+    @property
+    def open_phase(self) -> str | None:
+        return self._clock.open_phase
+
+    def add_call(self, route: str, kind: CallKind, count: int = 1) -> None:
+        self._effects.append(lambda: self._clock.add_call(route, kind, count))
+
+    def add_source(self, name: str, seconds: float) -> None:
+        self._effects.append(lambda: self._clock.add_source(name, seconds))
+
+    def add_deferral(self, reason: str) -> None:
+        self._effects.append(lambda: self._clock.add_deferral(reason))
+
+    def note_core(self, remaining: int, limit: int, reset_epoch: float) -> None:
+        self._effects.append(lambda: self._clock.note_core(remaining, limit, reset_epoch))
+
+    @contextmanager
+    def source(self, name: str) -> Iterator[None]:
+        began = self._clock.wall()
+        try:
+            yield
+        finally:
+            self.add_source(name, self._clock.wall() - began)
+
+
 class LivePollSource:
+    error_sink = _ReplayedSink()
+    warning_sink = _ReplayedSink()
+    terminal_sink = _ReplayedSink()
+
     def __init__(
         self,
         config: OrchConfig,
@@ -782,8 +878,12 @@ class LivePollSource:
         gh_cache: GhCacheExpiries | None = None,
         required_globs: RequiredGlobs | None = None,
         github_http: GitHubHttp | None = None,
+        read_workers: int = POLL_READ_WORKERS,
     ):
         self.config = config
+        self.read_workers = min(max(read_workers, 1), MAX_READ_WORKERS)
+        self._item_effects = threading.local()
+        self._state_lock = threading.RLock()
         self.github_http = github_http
         self.risks = IntakeRisks() if risks is None else risks
         self.fed_pulls = FedPulls() if fed_pulls is None else fed_pulls
@@ -829,7 +929,8 @@ class LivePollSource:
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
         self._throttled = False
-        self._floor_lifted: set[Account] = set()
+        self._floor_lifted: dict[Account, int] = {}
+        self._read_seq = 0
         self._secondary_waits: dict[Account, float] = {}
         self._secondary_calm_at: dict[Account, float] = {}
         self._linear_backoff_until = 0.0
@@ -890,6 +991,59 @@ class LivePollSource:
                 self._read_prefix = reads_prefix(self.gh[:-1], bot, environ)
             except BrokerError as exc:
                 raise PollSourceError(f"poller_reads_app {bot}: {exc}") from None
+
+    @property
+    def cycle_clock(self) -> CycleClock | _ReplayedClock | None:
+        clock = self._cycle_clock
+        effects = self._effects()
+        return clock if clock is None or effects is None else _ReplayedClock(clock, effects)
+
+    @cycle_clock.setter
+    def cycle_clock(self, clock: CycleClock | None) -> None:
+        self._cycle_clock = clock
+
+    def warn(self, line: str) -> None:
+        sink = self.warning_sink
+        if sink is not None:
+            sink(line)
+
+    def fan_out(self, items: Sequence[_Item], read: Callable[[_Item], _Read]) -> list[_Read | Exception]:
+        if self.read_workers == 1 or len(items) <= 1 or self._effects() is not None:
+            return [_outcome(read, item) for item in items]
+        outcomes: list[_Read | Exception] = []
+        with ThreadPoolExecutor(max_workers=min(len(items), self.read_workers)) as pool:
+            futures = [pool.submit(self._recorded, read, item) for item in items]
+            try:
+                for future in futures:
+                    effects, outcome = future.result()
+                    try:
+                        for effect in effects:
+                            effect()
+                    except Exception as exc:
+                        outcome = exc
+                    outcomes.append(outcome)
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                raise
+        return outcomes
+
+    def _recorded(self, read: Callable[[_Item], _Read], item: _Item) -> tuple[Effects, _Read | Exception]:
+        effects: Effects = []
+        self._item_effects.effects = effects
+        try:
+            return effects, _outcome(read, item)
+        finally:
+            self._item_effects.effects = None
+
+    def _effects(self) -> Effects | None:
+        return getattr(self._item_effects, "effects", None)
+
+    def _apply(self, effect: Callable[[], None]) -> None:
+        effects = self._effects()
+        if effects is None:
+            effect()
+        else:
+            effects.append(effect)
 
     def close(self) -> None:
         if self.github_http is not None:
@@ -2326,9 +2480,13 @@ class LivePollSource:
             if row.run_id is None or not row.gates:
                 return row
             key = (repo.lower(), row.run_id)
-            if key not in self._run_created:
-                self._run_created[key] = self.github.run_created_at(repo, row.run_id)
-            return replace(row, run_created_at=self._run_created[key])
+            with self._state_lock:
+                created_at = self._run_created.get(key)
+            if created_at is None:
+                fetched = self.github.run_created_at(repo, row.run_id)
+                with self._state_lock:
+                    created_at = self._run_created.setdefault(key, fetched)
+            return replace(row, run_created_at=created_at)
 
         return replace(ci, checks=tuple(map(created, ci.checks)))
 
@@ -2884,12 +3042,14 @@ class LivePollSource:
     ) -> tuple[str, bool]:
         conditional = "--paginate" not in args and not fresh
         cache_key = tuple(args)
+        cached = None
         argv = [*self.gh, "api"]
         if not fresh and not _unconditional:
             argv.extend(("--cache", "60s"))
         if conditional:
             argv.append("--include")
-            cached = self._etag_cache.get(cache_key)
+            with self._state_lock:
+                cached = self._etag_cache.get(cache_key)
             if cached is not None and not _unconditional:
                 argv.extend(("-H", f"If-None-Match: {cached[0]}"))
         argv.extend(args)
@@ -2898,7 +3058,7 @@ class LivePollSource:
         if conditional and result.stdout.startswith("HTTP/"):
             included = _included_response(result.stdout)
             if included[0] == 304:
-                return self._not_modified(args, _unconditional, _refetch)
+                return self._not_modified(args, cached, _unconditional, _refetch)
         if result.returncode != 0:
             status = (
                 included[0]
@@ -2915,17 +3075,23 @@ class LivePollSource:
             included if included is not None else _included_response(result.stdout)
         )
         if status == 304:
-            return self._not_modified(args, _unconditional, _refetch)
+            return self._not_modified(args, cached, _unconditional, _refetch)
         has_next = 'rel="next"' in headers.get("link", "")
         etag = headers.get("etag")
         if etag is not None:
-            self._etag_cache[cache_key] = (etag, body, has_next)
+            with self._state_lock:
+                self._etag_cache[cache_key] = (etag, body, has_next)
         return body, has_next
 
     def _not_modified(
-        self, args: tuple[str, ...], unconditional: bool, refetch: str | None
+        self,
+        args: tuple[str, ...],
+        cached: tuple[str, str, bool] | None,
+        unconditional: bool,
+        refetch: str | None,
     ) -> tuple[str, bool]:
-        """Serve a 304 from the ETag cache, or refetch once when it is empty.
+        """Serve a 304 from the cached response whose ETag the request sent,
+        or refetch once when it sent none.
 
         After a restart the in-memory cache is empty, yet gh's own --cache
         can replay a 304 it stored for the previous process's conditional
@@ -2934,7 +3100,6 @@ class LivePollSource:
         A list refetches its explicit page=1 URL through --cache instead,
         which gh caches under a separate key from the bare endpoint.
         """
-        cached = self._etag_cache.get(tuple(args))
         if cached is not None and not unconditional:
             return cached[1], cached[2]
         if unconditional:
@@ -2942,9 +3107,10 @@ class LivePollSource:
         if refetch is None:
             return self._gh_response(*args, _unconditional=True)
         response = self._gh_response(refetch)
-        stored = self._etag_cache.pop((refetch,), None)
-        if stored is not None:
-            self._etag_cache[tuple(args)] = stored
+        with self._state_lock:
+            stored = self._etag_cache.pop((refetch,), None)
+            if stored is not None:
+                self._etag_cache[tuple(args)] = stored
         return response
 
     def _adapter_runner(self, argv: Sequence[str], timeout: float) -> GhResult:
@@ -2973,35 +3139,14 @@ class LivePollSource:
         return result
 
     def _account(self, argv: list[str]) -> Account:
-        if self.config.poller_reads_app is None:
+        if self.config.poller_reads_app is None or _call_route(argv) in LOGIN_ONLY_READ_ROUTES:
             return LOGIN
         owner = owner_from_args(argv[argv.index("gh") + 1 :])
         return LOGIN if owner is None else owner.casefold()
 
     def _run_gh_read(self, argv: list[str]) -> GhResult:
         account = self._account(argv)
-        left = self._backoffs.get(account, 0.0) - self.clock()
-        if left > 0:
-            raise QuotaDeferred(f"GitHub rate-limit backoff is active ({left:.0f}s left)")
-        window = self._gate_window(account)
-        state = quota_state(window, self.wall())
-        if state == "pause":
-            if not self._throttled:
-                self._throttled = True
-                if self.warning_sink is not None:
-                    self.warning_sink(
-                        f"github throttle: core {window.remaining}/{window.limit} left; "
-                        + self._reads_paused(window.reset_epoch - self.wall(), "reset")
-                    )
-            raise QuotaDeferred(
-                f"GitHub core quota at the floor ({window.remaining}/{window.limit} left)"
-            )
-        clock = self.cycle_clock
-        if state == "shed" and clock is not None and clock.open_phase in LOW_PRIORITY_PHASES:
-            raise QuotaDeferred(
-                f"shedding {clock.open_phase} reads: GitHub core "
-                f"{window.remaining}/{window.limit} left"
-            )
+        seq = self._admit(account)
         self._check_hangs("github")
         route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
         with self._timed(_gh_source(argv)):
@@ -3027,10 +3172,39 @@ class LivePollSource:
                         f"{route} could not run: {type(exc).__name__}"
                     ) from exc
                 else:
-                    self._observe_quota(argv, account, result, started_wall)
+                    self._observe_quota(argv, account, result, started_wall, seq)
                     return result
                 self.sleep(pause)
                 attempt += 1
+                seq = self._admit(account)
+
+    def _admit(self, account: Account) -> int:
+        with self._state_lock:
+            left = self._backoffs.get(account, 0.0) - self.clock()
+            if left > 0:
+                raise QuotaDeferred(f"GitHub rate-limit backoff is active ({left:.0f}s left)")
+            window = self._gate_window(account)
+            state = quota_state(window, self.wall())
+            if state == "pause":
+                if not self._throttled:
+                    self._throttled = True
+                    if self.warning_sink is not None:
+                        self.warning_sink(
+                            f"github throttle: core {window.remaining}/{window.limit} left; "
+                            + self._reads_paused(window.reset_epoch - self.wall(), "reset")
+                        )
+                raise QuotaDeferred(
+                    f"GitHub core quota at the floor ({window.remaining}/{window.limit} left)"
+                )
+            clock = self.cycle_clock
+            if state == "shed" and clock is not None and clock.open_phase in LOW_PRIORITY_PHASES:
+                raise QuotaDeferred(
+                    f"shedding {clock.open_phase} reads: GitHub core "
+                    f"{window.remaining}/{window.limit} left"
+                )
+            seq = self._read_seq
+            self._read_seq += 1
+            return seq
 
     def _read(self, read: list[str], forked: list[str], account: Account, timeout: float) -> GhResult:
         if self.github_http is None:
@@ -3050,7 +3224,7 @@ class LivePollSource:
         return [*self._read_prefix, *argv[argv.index("gh") + 1 :]]
 
     def _observe_quota(
-        self, argv: list[str], account: Account, result: GhResult, started_wall: float
+        self, argv: list[str], account: Account, result: GhResult, started_wall: float, seq: int
     ) -> None:
         route = _call_route(argv)
         status = _status_code(result.stderr)
@@ -3076,39 +3250,46 @@ class LivePollSource:
         )
         kind = _call_kind(route, status, replayed)
         requests = _request_count(argv, result)
-        if own is not None:
-            self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
-            self._floor_lifted.discard(account)
-        if self.cycle_clock is not None:
-            self.cycle_clock.add_call(route, kind, requests)
+        with self._state_lock:
             if own is not None:
-                window = self._rate_windows[account]
-                self.cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
-        if own is None:
-            self._spend(kind, requests, account)
-        if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
-            self._throttled = False
-            return
+                self._rate_windows[account] = _merged_window(self._rate_windows.get(account), own)
+                self._restore_floor(account, seq)
+            if self.cycle_clock is not None:
+                self.cycle_clock.add_call(route, kind, requests)
+                if own is not None:
+                    window = self._rate_windows[account]
+                    self.cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
+            if own is None:
+                self._spend(kind, requests, account)
+            if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
+                self._throttled = False
+                return
         seconds, basis = self._quota_wait(
             headers.get("retry-after"), account, f"{result.stdout}\n{result.stderr}"
         )
-        self._backoffs[account] = max(self._backoffs.get(account, 0.0), self.clock() + seconds)
-        if basis == "retry-after":
-            self._floor_lifted.add(account)
-        else:
-            self._floor_lifted.discard(account)
-        if self._throttled:
-            return
-        self._throttled = True
+        with self._state_lock:
+            self._backoffs[account] = max(self._backoffs.get(account, 0.0), self.clock() + seconds)
+            if basis == "retry-after":
+                self._floor_lifted[account] = self._read_seq
+            else:
+                self._restore_floor(account, seq)
+            if self._throttled:
+                return
+            self._throttled = True
+            window = self._live_window(account)
         if self.warning_sink is None:
             return
-        window = self._live_window(account)
         core = "" if window is None else f"; core {window.remaining}/{window.limit} left"
         http = "" if status is None else f"HTTP {status} "
         self.warning_sink(
             f"github throttle: {http}rate limit on {route}{core}; "
             + self._reads_paused(seconds, basis)
         )
+
+    def _restore_floor(self, account: Account, seq: int) -> None:
+        lifted_at = self._floor_lifted.get(account)
+        if lifted_at is not None and seq >= lifted_at:
+            del self._floor_lifted[account]
 
     def _reads_paused(self, seconds: float, basis: str) -> str:
         minutes, secs = divmod(round(seconds), 60)
@@ -3140,33 +3321,39 @@ class LivePollSource:
         if 0 <= seconds < math.inf:
             return seconds, "retry-after"
         basis = "reset"
-        window = self._live_window(account)
+        with self._state_lock:
+            window = self._live_window(account)
         if window is None:
             self._probe_rate_window(account)
             basis = "probe"
-            window = self._live_window(account)
+            with self._state_lock:
+                window = self._live_window(account)
         if window is not None and window.remaining <= RATE_PAUSE_REMAINING:
             return window.reset_epoch - self.wall() + RATE_RESET_GRACE_SECONDS, basis
-        if window is None and "secondary rate limit" not in text.lower():
+        lower = text.lower()
+        if window is None and "secondary rate limit" not in lower and "abuse detection" not in lower:
             return BACKOFF_SECONDS, "default"
-        now = self.clock()
-        if now < self._secondary_calm_at.get(account, 0.0):
-            wait = min(2 * self._secondary_waits[account], SECONDARY_BACKOFF_MAX_SECONDS)
-        else:
-            wait = SECONDARY_BACKOFF_SECONDS
-        self._secondary_waits[account] = wait
-        self._secondary_calm_at[account] = now + wait + SECONDARY_BACKOFF_MAX_SECONDS
+        with self._state_lock:
+            now = self.clock()
+            if now < self._secondary_calm_at.get(account, 0.0):
+                wait = min(2 * self._secondary_waits[account], SECONDARY_BACKOFF_MAX_SECONDS)
+            else:
+                wait = SECONDARY_BACKOFF_SECONDS
+            self._secondary_waits[account] = wait
+            self._secondary_calm_at[account] = now + wait + SECONDARY_BACKOFF_MAX_SECONDS
         return wait, "secondary"
 
     def _spend(self, kind: CallKind, requests: int, account: Account) -> None:
-        window = self._live_window(account)
-        if kind == "billed" and window is not None:
-            self._rate_windows[account] = replace(
-                window, remaining=max(window.remaining - requests, 0)
-            )
+        with self._state_lock:
+            window = self._live_window(account)
+            if kind == "billed" and window is not None:
+                self._rate_windows[account] = replace(
+                    window, remaining=max(window.remaining - requests, 0)
+                )
 
     def pacing(self, base_interval: float, recent_billed: int, cycle_seconds: float) -> Pacing:
-        windows = [self._gate_window(account) for account in self._rate_windows] or [None]
+        with self._state_lock:
+            windows = [self._gate_window(account) for account in self._rate_windows] or [None]
         paces = [
             pace(window, self.wall(), base_interval, recent_billed, cycle_seconds)
             for window in windows
@@ -3205,19 +3392,23 @@ class LivePollSource:
             return
         window = _rate_window(core.get("limit"), core.get("remaining"), core.get("reset"))
         if window is not None:
-            self._rate_windows[account] = _merged_window(self._rate_windows.get(account), window)
+            with self._state_lock:
+                self._rate_windows[account] = _merged_window(self._rate_windows.get(account), window)
 
     def _timed(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.source(name)
 
     def _check_hangs(self, service: str) -> None:
-        if self._hangs.get(service, 0) >= HANG_STRIKES:
+        with self._state_lock:
+            hung = self._hangs.get(service, 0) >= HANG_STRIKES
+        if hung:
             self._defer(f"{service} hang-skip")
             raise HangSkipped(service)
 
     def _hung(self, service: str) -> None:
-        self._hangs[service] = self._hangs.get(service, 0) + 1
-        if self._hangs[service] != HANG_STRIKES:
+        with self._state_lock:
+            self._hangs[service] = strikes = self._hangs.get(service, 0) + 1
+        if strikes != HANG_STRIKES:
             return
         self._error(service, "-", HangSkipped(service))
         if self.warning_sink is not None:
@@ -3227,9 +3418,12 @@ class LivePollSource:
             )
 
     def _defer(self, reason: str) -> None:
-        self._cycle_deferrals[reason] = self._cycle_deferrals.get(reason, 0) + 1
-        if self.cycle_clock is not None:
-            self.cycle_clock.add_deferral(reason)
+        def count() -> None:
+            self._cycle_deferrals[reason] = self._cycle_deferrals.get(reason, 0) + 1
+            if self.cycle_clock is not None:
+                self.cycle_clock.add_deferral(reason)
+
+        self._apply(count)
 
     def _record(self, repo: str, ticket_id: str, exc: Exception) -> None:
         if isinstance(exc, (_BudgetSpent, HangSkipped)):
@@ -3245,9 +3439,13 @@ class LivePollSource:
             value = self.environ.get(name)
             if value:
                 reason = reason.replace(value, "<secret>")
-        self._cycle_errors.append((repo, ticket_id, reason))
-        if self.error_sink is not None:
-            self.error_sink(repo, ticket_id, reason)
+
+        def record() -> None:
+            self._cycle_errors.append((repo, ticket_id, reason))
+            if self.error_sink is not None:
+                self.error_sink(repo, ticket_id, reason)
+
+        self._apply(record)
 
 
 class _Abandoning:
@@ -3594,6 +3792,13 @@ def _cycle_error_detail(repo: str, ticket_id: str, reason: str) -> str:
         kept_name(repo) if ticket_id == "-" else f"{kept_name(repo)} ticket {kept_name(ticket_id)}"
     )
     return f"{where} {redacted_fragment(reason)}".rstrip()
+
+
+def _outcome(read: Callable[[_Item], _Read], item: _Item) -> _Read | Exception:
+    try:
+        return read(item)
+    except Exception as exc:
+        return exc
 
 
 def _safe_reason(exc: Exception) -> str:

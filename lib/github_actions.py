@@ -67,6 +67,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -82,6 +83,7 @@ from lib.dispatch.types import (
     Cause,
     CheckRow,
     CIJobStatus,
+    HttpAdapterError,
     PoolRunner,
     PullReview,
     RerunOutcome,
@@ -136,6 +138,7 @@ _ISO_8601 = re.compile(
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
+_INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
 _GRAPHQL_ERROR_TYPE = re.compile(r'"type"\s*:\s*"([A-Z][A-Z_]{0,39})"')
 _NODE_ID = re.compile(r"[A-Za-z0-9_=+/-]{4,128}")
 _ROUTE_PART = re.compile(r"[A-Za-z0-9_.-]{1,100}")
@@ -171,7 +174,7 @@ LINEAR_NOT_REOPENED_NOTE = (
 )
 
 
-class GitHubAdapterError(ShipError):
+class GitHubAdapterError(ShipError, HttpAdapterError):
     """safe_detail defaults to the message, so a message must never hold
     gh's stdout or stderr; a wrapper passes on the inner safe_detail."""
 
@@ -292,6 +295,7 @@ class GitHubReviewActions:
         self.warning_sink: Callable[[str], None] | None = None
         self._contradictions_logged: set[tuple[str, str, int | str]] = set()
         self._completed_run_annotations: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._memo_lock = threading.Lock()
 
     def set_state(self, ticket: TrackedTicket, state: str) -> None:
         if state not in STATES:
@@ -980,15 +984,17 @@ class GitHubReviewActions:
         if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
             return texts
         key = (repo.lower(), run_id)
-        annotations = self._completed_run_annotations.get(key)
+        with self._memo_lock:
+            annotations = self._completed_run_annotations.get(key)
         if annotations is None:
             annotations = self._read_failure_annotations(repo, run_id)
             if annotations is None:
                 return texts
             if run.get("status") == "completed":
-                if len(self._completed_run_annotations) >= ANNOTATION_MEMO:
-                    del self._completed_run_annotations[next(iter(self._completed_run_annotations))]
-                self._completed_run_annotations[key] = annotations
+                with self._memo_lock:
+                    if len(self._completed_run_annotations) >= ANNOTATION_MEMO:
+                        del self._completed_run_annotations[next(iter(self._completed_run_annotations))]
+                    self._completed_run_annotations[key] = annotations
         return [*texts, *annotations]
 
     def _head_workflow_runs(
@@ -1059,10 +1065,14 @@ class GitHubReviewActions:
     ) -> None:
         run_id = run.get("id")
         key = (repo, head, run_id if isinstance(run_id, int) else name)
-        if self.warning_sink is None or key in self._contradictions_logged:
+        sink = self.warning_sink
+        if sink is None:
             return
-        self._contradictions_logged.add(key)
-        self.warning_sink(
+        with self._memo_lock:
+            if key in self._contradictions_logged:
+                return
+            self._contradictions_logged.add(key)
+        sink(
             f"check run {name} reports status={status} with conclusion={conclusion}; using the conclusion"
         )
 
@@ -1092,7 +1102,9 @@ class GitHubReviewActions:
 
     def list_runners(self, repo: str) -> tuple[PoolRunner, ...]:
         page = _object(
-            self._json(f"{_repo_path(repo)}/actions/runners?per_page=100", cache_ttl="60s")
+            self._json(
+                "--include", f"{_repo_path(repo)}/actions/runners?per_page=100", cache_ttl="60s"
+            )
         )
         runners = page.get("runners")
         if not isinstance(runners, list):
@@ -1233,12 +1245,15 @@ class GitHubReviewActions:
             ) from exc
         if result.returncode != 0 and partial_graphql and _has_graphql_data(result.stdout):
             return result.stdout
-        body = _without_headers(result.stdout) if "--include" in args else result.stdout
+        included = "--include" in args or "-i" in args
+        body = _without_headers(result.stdout) if included else result.stdout
         if result.returncode != 0:
             detail = " ".join(f"{result.stderr} {body}".split())[:500]
             safe = f"{route} exited {result.returncode}"
             found = _HTTP_STATUS.search(result.stderr)
             status = int(found.group(1)) if found is not None else None
+            if status is None and included:
+                status = _included_status(result.stdout)
             if status is not None:
                 safe += f" (HTTP {status})"
             graphql = _graphql_detail(body)
@@ -1875,11 +1890,25 @@ def rate_limited(status: int | None, stdout: str, stderr: str) -> bool:
     if status != 403:
         return False
     text = f"{stdout}\n{stderr}".lower()
+    headers = _header_block(stdout)
     return (
         "rate limit" in text
-        or re.search(r"(?im)^x-ratelimit-remaining:\s*0\s*$", stdout) is not None
-        or re.search(r"(?im)^retry-after:", stdout) is not None
+        or "abuse detection" in text
+        or re.search(r"(?im)^x-ratelimit-remaining:\s*0\s*$", headers) is not None
+        or re.search(r"(?im)^retry-after:", headers) is not None
     )
+
+
+def _included_status(stdout: str) -> int | None:
+    found = _INCLUDED_STATUS.match(stdout)
+    return int(found.group(1)) if found is not None else None
+
+
+def _header_block(stdout: str) -> str:
+    if not stdout.startswith("HTTP/"):
+        return stdout
+    found = re.search(r"\r?\n\r?\n", stdout)
+    return stdout[: found.start()] if found is not None else stdout
 
 
 def _without_headers(stdout: str) -> str:

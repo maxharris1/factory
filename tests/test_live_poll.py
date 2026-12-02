@@ -3734,22 +3734,23 @@ def test_each_page_of_a_paginated_read_counts_as_one_billed_call(
 
 
 @pytest.mark.parametrize(
-    ("read", "route", "pages"),
+    ("read", "route", "pages", "include"),
     [
-        (lambda source: source.github.list_runners("acme/widgets"), "GET actions/runners", 1),
+        (lambda source: source.github.list_runners("acme/widgets"), "GET actions/runners", 1, True),
         (
             lambda source: source._gh_pages("repos/acme/widgets/pulls/12/files?per_page=100"),
             "GET pulls/<value>/files",
             2,
+            False,
         ),
     ],
 )
-def test_a_read_gh_replays_from_its_cache_counts_as_cached(read, route, pages) -> None:
+def test_a_read_gh_replays_from_its_cache_counts_as_cached(read, route, pages, include) -> None:
     now = [1_800_000_000.0]
     body = "\n".join(['{"runners":[]}'] * pages)
 
     def runner(argv, timeout):
-        assert "--cache" in argv and "--include" not in argv
+        assert "--cache" in argv and ("--include" in argv) is include
         return GhResult(0, body, "")
 
     source = LivePollSource(config(), gh_runner=runner, wall=lambda: now[0])
@@ -4098,3 +4099,51 @@ def test_poller_reads_app_probes_and_backs_off_the_rate_limited_installation(
         source._gh_call("repos/other/r/pulls")
     source._gh_call("repos/acme/r/issues")
     assert reached == ["repos/other/r/issues", "repos/acme/r/issues"]
+
+
+def test_poller_reads_app_routes_list_runners_through_login_and_bills_login_quota(
+    tmp_path: Path,
+) -> None:
+    environ, _, _ = _reads_app_world(tmp_path)
+    calls: list[list[str]] = []
+
+    def runner(argv, timeout):
+        del timeout
+        call = list(argv)
+        calls.append(call)
+        if any("/actions/runners" in part for part in call):
+            return GhResult(
+                0,
+                json.dumps(
+                    {
+                        "runners": [
+                            {
+                                "name": "box-1",
+                                "os": "Linux",
+                                "status": "online",
+                                "busy": False,
+                                "labels": [{"name": "self-hosted"}],
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return _quota_reply(RATE_PAUSE_REMAINING + 1)
+
+    source = _app_reads_source(environ, runner)
+    source._gh_call("user")
+    source._gh_call("repos/acme/widgets/issues")
+    runners = source.github.list_runners("acme/widgets")
+
+    assert [item.name for item in runners] == ["box-1"]
+    assert tuple(calls[2][: len(source.gh) + 1]) == (*source.gh, "api")
+    assert not any("github_app_token" in part for part in calls[2])
+    assert any("github_app_token" in part for part in calls[1])
+
+    with pytest.raises(QuotaDeferred):
+        source.github.list_runners("acme/widgets")
+
+    source._gh_call("repos/acme/widgets/pulls")
+    assert len(calls) == 4
+    assert any("github_app_token" in part for part in calls[3])
