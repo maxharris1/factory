@@ -288,9 +288,8 @@ def _remote_outcome(device: str, results: list[device_deploy.Result] | None
         by_state.setdefault(result.state, []).append(result)
     if set(by_state) == {device_sync.SYNCED}:
         return APPLIED, None, (results[0].sha or "")[:12] or None
-    if device_sync.UNREACHABLE in by_state:
-        away = by_state[device_sync.UNREACHABLE][0]
-        return REFUSED, f"{device} is out of reach: {away.detail}", None
+    if not all(result.reachable for result in results):
+        return REFUSED, f"{device} is out of reach: {device_deploy.SSH_FAILED}", None
     if device_sync.REFUSED in by_state:
         return REFUSED, "; ".join(f"{r.target.bot}: {r.detail}"
                                   for r in by_state[device_sync.REFUSED]), None
@@ -332,13 +331,14 @@ def moved_here(entry: AuditEntry) -> bool:
 def deploys_for(machines: Path, orch: Path, state_dir: Path, db: Path, environ: Mapping[str, str],
                 clock: Callable[[], float]) -> Deploys:
     def on_orch_host(device: str) -> self_deploy.Outcome:
-        return self_deploy.deploy(self_deploy.ROOT, state_dir, device=device, environ=environ,
+        return self_deploy.deploy(self_deploy.ROOT, state_dir, device=device,
+                                  environ={**environ, "ORCH_DB": str(db)},
                                   webhook=heal._webhook(orch), now=clock())
 
     def remote(device: str) -> list[device_deploy.Result] | None:
         return device_deploy.deploy_devices(
             state_dir=state_dir, db=db, checkout=self_deploy.ROOT,
             machines=health.load_machines(machines), orch=orch, clock=clock,
-            transport=SshTransport(), only=device)
+            transport=SshTransport(), environ=environ, only=device)
 
     return Deploys(orch_host=on_orch_host, remote=remote)

@@ -95,6 +95,7 @@ STATE_NAME = "device-deploy.state.json"
 LOCK_NAME = "device-deploy.lock"
 PROBE_JOB = "device-sync"
 SYNC_MARK = "orch-sync:"
+SSH_FAILED = "ssh failed"
 _HARNESS_BOT = {harness: bot for bot, harness in OWNING_BOTS.items()}
 
 _CHECKOUT = (
@@ -257,6 +258,7 @@ class Result:
     state: str
     detail: str
     sha: str | None
+    reachable: bool = True
 
 
 def run_pass(
@@ -328,9 +330,9 @@ def run_pass(
 
 def _last_known(target: Target, known: device_sync.Row | None) -> Result:
     if known is not None and known.state in device_sync.BLOCKS_HARNESS:
-        return Result(target, known.state, known.detail, known.sha)
+        return Result(target, known.state, known.detail, known.sha, reachable=False)
     sha = None if known is None else known.sha
-    return Result(target, device_sync.UNREACHABLE, "ssh failed", sha)
+    return Result(target, device_sync.UNREACHABLE, SSH_FAILED, sha, reachable=False)
 
 
 def _write(connection: sqlite3.Connection, result: Result, sha: str, now: float) -> None:
@@ -412,6 +414,7 @@ def deploy_devices(
     orch: Path,
     clock: Callable[[], float],
     transport: CaptureTransport,
+    environ: Mapping[str, str],
     only: str | None = None,
     dry_run: bool = False,
 ) -> list[Result] | None:
@@ -437,20 +440,22 @@ def deploy_devices(
         if sha is None or repo is None:
             raise NoCheckout("cannot read the box checkout's HEAD or origin")
         webhook = _webhook(orch)
-        environ = dict(os.environ)
-        for name in (*TOKEN_NAMES, *webhook.secret_names):
-            os.environ.pop(name, None)
-        results = run_pass(
-            SQLiteJobQueue(db, clock=clock),
-            machines,
-            sha=sha,
-            url=url_template(None).format(repo=repo),
-            pinned=pinned_files(checkout),
-            transport=transport,
-            now=clock,
-            dry_run=dry_run,
-            only=only,
-        )
+        hidden = {name: os.environ.pop(name) for name in (*TOKEN_NAMES, *webhook.secret_names)
+                  if name in os.environ}
+        try:
+            results = run_pass(
+                SQLiteJobQueue(db, clock=clock),
+                machines,
+                sha=sha,
+                url=url_template(None).format(repo=repo),
+                pinned=pinned_files(checkout),
+                transport=transport,
+                now=clock,
+                dry_run=dry_run,
+                only=only,
+            )
+        finally:
+            os.environ.update(hidden)
         report(results, state_dir, sha=sha, device=orch_host(machines),
                webhook=webhook, environ=environ, now=clock(), dry_run=dry_run)
     return results
@@ -487,6 +492,7 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
             orch=args.orch if args.orch is not None else checkout / "orch.yml",
             clock=clock,
             transport=transport if transport is not None else SshTransport(),
+            environ=dict(os.environ),
             dry_run=args.dry_run,
         )
     except NoCheckout as exc:

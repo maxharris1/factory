@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -18,7 +19,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
-from lib import device_deploy, device_sync, job_token, skill_preflight
+from lib import device_deploy, device_sync, heal, job_token, skill_preflight
 from lib.device_pool import DevicePool
 from lib.heal import Webhook
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
@@ -704,12 +705,30 @@ def test_a_pass_for_one_device_moves_only_its_checkout_and_keeps_every_other_row
                              ("mac", "claude-bot"): "synced"}
 
 
+@pytest.mark.parametrize("state", sorted(device_sync.BLOCKS_HARNESS))
+def test_a_device_out_of_reach_keeps_its_blocking_row_and_reports_it_was_not_reached(
+    tmp_path: Path, fleet, state: str
+) -> None:
+    origin, transport, config, queue, _home = fleet
+    with queue.connect() as connection:
+        device_sync.upsert(connection, device="mac", bot="claude-bot", harness="claude",
+                           checkout="/srv/factory", target="a" * 40, sha="a" * 40,
+                           state=state, detail="previous state", now=1)
+        connection.commit()
+    transport.offline.add("mac-claude-bot")
+
+    (result,) = run(origin, transport, config, queue, only="mac")
+
+    assert (result.state, result.reachable) == (state, False)
+    assert states(queue)[("mac", "claude-bot")] == state
+
+
 def deploy_devices(tmp_path: Path, fleet, **kwargs):
     origin, transport, config, queue, _home = fleet
     return device_deploy.deploy_devices(
         state_dir=tmp_path / "dd-state", db=queue.path, checkout=kwargs.pop("checkout", origin.work),
         machines=config, orch=tmp_path / "absent-orch.yml", clock=lambda: 100.0,
-        transport=transport, **kwargs)
+        transport=transport, environ=kwargs.pop("environ", {}), **kwargs)
 
 
 def test_deploying_a_device_with_no_target_touches_nothing(tmp_path: Path, fleet) -> None:
@@ -743,3 +762,34 @@ def test_deploying_without_a_readable_box_checkout_raises(tmp_path: Path, fleet)
     with pytest.raises(device_deploy.NoCheckout,
                        match="cannot read the box checkout's HEAD or origin"):
         deploy_devices(tmp_path, fleet, only="mac", checkout=not_git)
+
+
+def test_each_device_deploy_in_one_process_escalates_its_refusal_and_leaves_the_environment(
+    tmp_path: Path, fleet, monkeypatch
+) -> None:
+    monkeypatch.setenv("FACTORY_WEBHOOK_URL", "https://hooks.invalid/escalate")
+    monkeypatch.setenv("FACTORY_WEBHOOK_KEY", "synthetic-key")
+    monkeypatch.setenv("GH_TOKEN", "synthetic-token")
+    posted = []
+
+    def post(url, authorization, body, timeout):
+        posted.append(json.loads(body)["summary"])
+        return SimpleNamespace(status=200)
+
+    def refused(queue, config, *, only, **kwargs):
+        assert not {"FACTORY_WEBHOOK_URL", "GH_TOKEN"} & set(os.environ)
+        return [device_deploy.Result(t, device_sync.REFUSED, "dirty", None)
+                for t in device_deploy.targets(config) if t.device == only]
+
+    monkeypatch.setattr(device_deploy, "escalate",
+                        lambda actions, **kwargs: heal.escalate(actions, **{**kwargs, "post": post}))
+    monkeypatch.setattr(device_deploy, "run_pass", refused)
+    monkeypatch.setattr(device_deploy, "own_repo", lambda checkout: "owner/factory")
+    monkeypatch.setattr(device_deploy, "pinned_files", lambda checkout: Pinned("x", {}, {}))
+
+    for name in ("mac", "lab"):
+        deploy_devices(tmp_path, fleet, only=name, environ=os.environ)
+
+    assert posted == ["device deploy mac claude-bot: dirty", "device deploy lab claude-bot: dirty"]
+    assert (os.environ["FACTORY_WEBHOOK_URL"], os.environ["GH_TOKEN"]) == (
+        "https://hooks.invalid/escalate", "synthetic-token")

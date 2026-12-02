@@ -18,12 +18,14 @@ from lib import (
     dashboard,
     device_deploy,
     device_requests,
+    device_sync,
     health,
     heal,
     self_deploy,
     settings_apply,
 )
 from lib.device_requests import Host
+from lib.queue import SQLiteJobQueue
 from lib.settings_apply import Applier, LocalSpool, run_pass
 from tests.procs import alive
 from tests.test_heal import MACHINES_WITH_ACCOUNTS
@@ -89,7 +91,8 @@ class Restarts:
             return self.box.runner(argv, env, log_path)
         self.applier = dataclasses.replace(self.applier, run=run)
 
-    def cli(self, *flags: str, scripts: dict[str, str]) -> tuple[int, list[list[str]]]:
+    def cli(self, *flags: str, scripts: dict[str, str],
+            orch_db: bool = True) -> tuple[int, list[list[str]]]:
         self.box.deploy.mkdir()
         for name, effect in scripts.items():
             (self.box.deploy / name).write_text(FAKE_SERVICE + effect, encoding="utf-8")
@@ -105,7 +108,8 @@ class Restarts:
              "--machines", str(self.box.machines), "--deploy", str(self.box.deploy),
              "--config", str(config)],
             environ={"HOME": str(self.box.tmp), "PATH": "/usr/bin:/bin",
-                     "SERVICE_LOG": str(service_log), "ORCH_DB": str(self.box.tmp / "orch.db")},
+                     "SERVICE_LOG": str(service_log),
+                     **({"ORCH_DB": str(self.box.tmp / "orch.db")} if orch_db else {})},
             clock=lambda: NOW)
         ran = ([json.loads(line)["argv"][1:] for line in service_log.read_text().splitlines()]
                if service_log.exists() else [])
@@ -578,15 +582,16 @@ def test_updating_the_orch_host_runs_its_deploy_and_reports_the_outcome(
 
 
 def deployed(state: str, bot: str = "claude-bot", detail: str = "",
-             sha: str | None = NEW) -> device_deploy.Result:
+             sha: str | None = NEW, reachable: bool = True) -> device_deploy.Result:
     harness = bot.removesuffix("-bot")
     return device_deploy.Result(
-        device_deploy.Target("pc", harness, bot, "/srv/factory", None), state, detail, sha)
+        device_deploy.Target("pc", harness, bot, "/srv/factory", None), state, detail, sha,
+        reachable)
 
 
 @pytest.mark.parametrize(("remote", "result", "error", "new"), [
     ([deployed("synced"), deployed("synced", "codex-bot")], "applied", None, NEW[:12]),
-    ([deployed("synced"), deployed("unreachable", "codex-bot", "ssh failed", OLD)],
+    ([deployed("synced"), deployed("unreachable", "codex-bot", "ssh failed", OLD, False)],
      "refused", "pc is out of reach: ssh failed", None),
     ([deployed("refused", detail="tracked files have local changes", sha=OLD),
       deployed("synced", "codex-bot")],
@@ -610,6 +615,20 @@ def test_updating_a_remote_device_runs_the_device_deploy_for_it_alone(
         result, error, None, new)
     assert (line["device"], line["field"]) == ("pc", "code")
     assert r.deploys.calls == [("remote", "pc")]
+
+
+@pytest.mark.parametrize("state", sorted(device_sync.BLOCKS_HARNESS))
+def test_a_remote_device_out_of_reach_is_refused_as_out_of_reach_whatever_its_last_state(
+    tmp_path: Path, state: str
+) -> None:
+    r = Updates(tmp_path, remote=[deployed(state, detail="previous state", sha=OLD,
+                                           reachable=False)])
+    r.update("pc")
+
+    line = r.only()
+
+    assert (line["result"], line["error"], line["new"]) == (
+        "refused", "pc is out of reach: ssh failed", None)
 
 
 @pytest.mark.parametrize(("device", "actor", "at", "reach", "error"), [
@@ -731,6 +750,27 @@ def test_the_cli_updates_the_orch_host_through_its_deploy(tmp_path: Path, capsys
     assert (checkout, state_dir, kwargs["device"]) == (self_deploy.ROOT, r.box.state, "box")
     assert kwargs["environ"]["HOME"] == str(r.box.tmp)
     assert ran == []
+
+
+def test_the_cli_hands_the_orch_host_deploy_the_database_it_resolved(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    r = Updates(tmp_path)
+    r.update()
+    db = r.box.state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    seen = []
+
+    def deploy(checkout, state_dir, **kwargs):
+        seen.append(kwargs["environ"].get("ORCH_DB"))
+        return self_deploy.Outcome(self_deploy.UP_TO_DATE, "", NEW, NEW)
+
+    monkeypatch.setattr(self_deploy, "deploy", deploy)
+
+    code, _ = r.cli(scripts={}, orch_db=False)
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == [str(db)]
 
 
 def test_the_cli_updates_a_remote_device_through_the_device_deploy(tmp_path: Path, capsys,
