@@ -475,7 +475,6 @@ HEADROOM = r"""
   const box = n => n.getBoundingClientRect();
   const head = box(document.getElementById('fl-headroom')), tape = box(document.getElementById('fl-tape'));
   return {
-    beside: Math.round(head.top) === Math.round(tape.top) && head.right <= tape.left,
     stacked: head.bottom <= tape.top,
     rows: [...document.querySelectorAll('#fl-headroom .fl-room')].map(row => {
       const left = row.querySelector('.fl-left');
@@ -494,7 +493,7 @@ def test_headroom_labels_read_on_one_line_and_meters_line_up(tmp_path: Path, wid
     with _chrome(tmp_path, width=width, overlay={"usage": rooms["usage"]}) as (chrome, site):
         _open(chrome, site, "floor.html")
         found = chrome.run(HEADROOM)
-    assert found["beside"] if width == 1440 else found["stacked"], found
+    assert found["stacked"], found
     assert any(row["limit"] for row in found["rows"]) and {"unknown", "59%"} <= {row["text"] for row in found["rows"]}
     assert all(row["lines"] == 1 for row in found["rows"]), found
     assert len({row["meter"] for row in found["rows"] if not row["limit"]}) == 1, found

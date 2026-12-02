@@ -419,9 +419,11 @@ def test_the_script_shows_a_failed_probe_out_of_reach_too(tmp_path: Path) -> Non
 
 def test_working_now_spans_the_page_on_desktop(tmp_path: Path) -> None:
     snapshot = _fourteen(tmp_path)
-    assert 'class="panel fl-work" id="fl-work"' in render_pages(snapshot)["floor.html"]
+    page = render_pages(snapshot)["floor.html"]
+    assert page.index('<div class="fl-cols"><section class="panel fl-work" id="fl-work"') < \
+        page.index('<div class="fl-side"><section class="panel" id="fl-headroom"')
     css = render_static_assets(snapshot)["app.css"]
-    assert re.search(r"(?:^|[}\s,])#fl-work\{[^}]*grid-column:1/-1", css)
+    assert re.search(r"(?:^|[}\s,])\.fl-cols\{[^}]*grid-column:1/-1", css)
 
 
 def _crowded(tmp_path: Path) -> dict:
@@ -721,20 +723,19 @@ def test_the_script_headroom_and_tape_are_the_server_s(tmp_path: Path, request, 
         assert out[ident] == section[section.index(">") + 1 : section.rindex("<")], ident
 
 
-def test_headroom_and_tape_share_one_full_width_row(seeded: dict) -> None:
-    assert ".fl-row{grid-column:1/-1;" in floor.CSS
+def test_headroom_and_tape_stack_in_the_side_column(seeded: dict) -> None:
     main = render_pages(seeded)["floor.html"]
-    row = main.index('<div class="fl-row"><section class="panel" id="fl-headroom"')
-    assert main.index('id="fl-work"') < row < main.index('id="fl-tape"')
-
+    side = main.index('<div class="fl-side"><section class="panel" id="fl-headroom"')
+    assert main.index('id="fl-work"') < side < main.index('id="fl-tape"')
 
 
 RAIL = re.compile(r'<span class="fl-rail">.*?</span></span>')
 
 
 def _rails(work: str) -> dict[str, list[str]]:
-    parts = re.split(r'<div class="fl-dev(?: disabled)?" data-device="([^"]+)">', work.split('<div class="fl-dev fl-ci"')[0])
-    return {name: RAIL.findall(chunk.split('<div class="fl-tgrid">', 1)[0]) for name, chunk in zip(parts[1::2], parts[2::2])}
+    devices = work.split('<div class="fl-dev fl-ci"', 1)[0]
+    parts = re.split(r'<div class="fl-dev(?: disabled)?" data-device="([^"]+)">', devices)[1:]
+    return {name: RAIL.findall(chunk.split('<div class="fl-tgrid">', 1)[0]) for name, chunk in zip(parts[::2], parts[1::2])}
 
 
 def _full(tmp_path: Path) -> dict:
