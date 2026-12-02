@@ -549,3 +549,52 @@ def test_the_old_shell_top_row_keeps_the_page_bg(tmp_path: Path) -> None:
     with _chrome(tmp_path) as (chrome, site):
         _open(chrome, site, "activity.html")
         assert chrome.run(PAINT) == {"row": "rgb(26, 27, 38)", "pulse": None}
+
+
+TICKET_VIEWS = r"""
+(() => ({
+  board: document.querySelector('.mc-tk-board').checkVisibility(),
+  table: document.querySelector('.mc-tk-table').checkVisibility(),
+  pressed: [...document.querySelectorAll('#mc-tk-views button')]
+    .map(b => [b.getAttribute('data-tk-view'), b.getAttribute('aria-pressed')]),
+  rows: document.querySelectorAll('.mc-tk-table tbody tr[data-row]').length,
+  marker: window.__marker === 1,
+  navigations: performance.getEntriesByType('navigation').length,
+}))()
+"""
+
+
+def _pick_view(chrome: _Chrome, view: str) -> dict:
+    chrome.run(f"document.querySelector('#mc-tk-views [data-tk-view={view}]').click(); true")
+    return chrome.run(TICKET_VIEWS)
+
+
+def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Path) -> None:
+    board_pressed = [["board", "true"], ["table", "false"]]
+    table_pressed = [["board", "false"], ["table", "true"]]
+    with _chrome(tmp_path) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        chrome.run("window.__marker = 1; true")
+        start = chrome.run(TICKET_VIEWS)
+        picked = _pick_view(chrome, "table")
+        _open(chrome, site, "tickets.html")
+        reloaded = chrome.run(TICKET_VIEWS)
+        _pick_view(chrome, "board")
+        _open(chrome, site, "tickets.html")
+        back = chrome.run(TICKET_VIEWS)
+    assert (start["board"], start["table"], start["pressed"]) == (True, False, board_pressed), start
+    assert start["rows"] > 0, start
+    assert (picked["board"], picked["table"], picked["pressed"]) == (False, True, table_pressed), picked
+    assert (picked["marker"], picked["navigations"]) == (True, 1), picked
+    assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
+    assert not reloaded["marker"], reloaded
+    assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+
+
+def test_no_horizontal_scroll_on_the_tickets_table_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        shown = _pick_view(chrome, "table")
+        scroll = chrome.run(SCROLL)
+    assert shown["table"] and shown["rows"] > 0, shown
+    assert scroll == {"page": 0, "wider": []}
