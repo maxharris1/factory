@@ -104,6 +104,7 @@ from lib.queue import (
     QA_RECIPIENT,
     RECIPIENTS,
     SLOTS_TABLE,
+    STOPPED_BY_APPROVER,
     Job,
     JobRequest,
     _job,
@@ -1916,6 +1917,7 @@ class JobsMixin:
             state is None
             or not bool(state["stuck"])
             or state["workflow_state"] == "abandoned"
+            or state["stuck_reason"] == STOPPED_BY_APPROVER
         ):
             return
         wake_job_id = state["stuck_wake_job_id"]

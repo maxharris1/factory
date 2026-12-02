@@ -37,7 +37,7 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
 from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
 from lib.state_backup import (
@@ -81,7 +81,9 @@ ACTIONS = (
     "disk-usage-high",
     "maint-weekly-failed",
 )
+HARNESS_ACTIONS = ("plan", "build", "review", "fix", "update-from-main")
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
+STOPPED_BY_APPROVER = "stopped-by-approver"
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
 STATES = ("queued", "running", "done", "failed", "cancelled")
@@ -125,6 +127,16 @@ class QueueError(ValueError):
 
 class ClaimProofError(QueueError):
     """A write to a running job whose current claim the caller cannot prove (#127)."""
+
+
+class JobCancelledError(QueueError):
+    """The job was cancelled under its worker (an approver's stop)."""
+
+
+@dataclass(frozen=True)
+class StopResult:
+    outcome: Literal["stopped", "too-late", "not-stoppable", "unknown-job"]
+    previous: str | None
 
 
 @dataclass(frozen=True)
@@ -466,7 +478,7 @@ class SQLiteJobQueue:
             ).rowcount
             if changed != 1:
                 current = connection.execute(
-                    "SELECT recipient FROM jobs WHERE id = ?",
+                    "SELECT recipient, state FROM jobs WHERE id = ?",
                     (job_id,),
                 ).fetchone()
                 if current is None:
@@ -475,6 +487,8 @@ class SQLiteJobQueue:
                     raise QueueError(
                         f"job {job_id} belongs to {current['recipient']}, not {owner}"
                     )
+                if current["state"] == "cancelled":
+                    raise JobCancelledError(f"job {job_id} was cancelled")
                 raise QueueError("heartbeat requires a running job")
             row = connection.execute(
                 "SELECT * FROM jobs WHERE id = ?",
@@ -710,6 +724,84 @@ class SQLiteJobQueue:
         self, connection: sqlite3.Connection, job_id: str, reason: str
     ) -> Job:
         return cancel_queued(connection, job_id, reason, self.now())
+
+    def stop(self, job_id: str, *, actor: str) -> StopResult:
+        """Cancel a queued or running harness job and park its ticket."""
+        actor = actor.strip()
+        if not actor:
+            raise QueueError("stop needs an actor")
+        now = self.now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return StopResult(outcome="unknown-job", previous=None)
+            previous = str(row["state"])
+            if row["action"] not in HARNESS_ACTIONS:
+                connection.rollback()
+                return StopResult(outcome="not-stoppable", previous=previous)
+            if previous not in ("queued", "running"):
+                connection.rollback()
+                return StopResult(outcome="too-late", previous=previous)
+            changed = connection.execute(
+                """
+                UPDATE jobs
+                SET state = 'cancelled', finished_at = ?, last_activity_at = ?
+                WHERE id = ? AND state IN ('queued', 'running')
+                """,
+                (now, now, job_id),
+            ).rowcount
+            assert changed == 1
+            repo = str(row["repo"]).lower()
+            if _has_table(connection, "job_events"):
+                connection.execute(
+                    """
+                    INSERT INTO job_events (
+                        job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, 'cancelled', ?, ?)
+                    """,
+                    (
+                        job_id,
+                        repo,
+                        row["ticket_id"],
+                        row["action"],
+                        row["recipient"],
+                        f"{STOPPED_BY_APPROVER}: {actor}",
+                        now,
+                    ),
+                )
+            if _has_table(connection, "ticket_state"):
+                connection.execute(
+                    """
+                    INSERT INTO ticket_state (
+                        repo, ticket_id, gate_count, stuck, stuck_reason,
+                        stuck_source_comment_id, stuck_wake_job_id, stuck_since,
+                        timeout_seconds, generation
+                    ) VALUES (?, ?, 0, 1, ?, ?, NULL, ?, ?, 1)
+                    ON CONFLICT(repo, ticket_id) DO UPDATE SET
+                        stuck = 1,
+                        stuck_reason = excluded.stuck_reason,
+                        stuck_source_comment_id = excluded.stuck_source_comment_id,
+                        stuck_wake_job_id = NULL,
+                        stuck_since = excluded.stuck_since,
+                        timeout_seconds = excluded.timeout_seconds
+                    WHERE ticket_state.workflow_state IS NULL
+                       OR ticket_state.workflow_state NOT IN ('merged', 'done')
+                    """,
+                    (
+                        repo,
+                        row["ticket_id"],
+                        STOPPED_BY_APPROVER,
+                        f"stop:{job_id[:8]}",
+                        now,
+                        row["timeout_seconds"],
+                    ),
+                )
+            connection.commit()
+        return StopResult(outcome="stopped", previous=previous)
 
     def requeue(
         self, job_id: str, reason: str, *, connection: sqlite3.Connection
@@ -1213,6 +1305,14 @@ def _ensure_job_events(connection: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def refuse_cancelled(connection: sqlite3.Connection, job_id: str) -> None:
+    row = connection.execute(
+        "SELECT state FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    if row is not None and row["state"] == "cancelled":
+        raise JobCancelledError(f"job {job_id} was cancelled")
 
 
 def require_proof(connection: sqlite3.Connection, job_id: str, proof: Proof | None) -> None:

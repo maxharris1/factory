@@ -18,7 +18,7 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
 from lib.handoff import parse_comment
 from lib.job_state import requeue_link_drop
-from lib.queue import SLOTS_TABLE, Job, JobRequest, SQLiteJobQueue, _job
+from lib.queue import HARNESS_ACTIONS, SLOTS_TABLE, Job, JobRequest, SQLiteJobQueue, _job
 
 if TYPE_CHECKING:
     from lib.dispatch.holds import HoldCoordinator
@@ -41,7 +41,6 @@ _STEP_BY_STATE: Mapping[str, RetryStep] = {
     "review": "replay",
     "updating": "update",
 }
-_HARNESS_ACTIONS = ("plan", "build", "review", "fix", "update-from-main")
 _REPLAY_STATE: Mapping[str, str] = {"plan": "planning", "review": "review"}
 
 
@@ -95,11 +94,11 @@ def _newest_harness_job(
         f"""
         SELECT * FROM jobs
         WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
-          AND action IN ({", ".join("?" for _ in _HARNESS_ACTIONS)})
+          AND action IN ({", ".join("?" for _ in HARNESS_ACTIONS)})
         ORDER BY created_at DESC, rowid DESC
         LIMIT 1
         """,
-        (*key, *_HARNESS_ACTIONS),
+        (*key, *HARNESS_ACTIONS),
     ).fetchone()
     return None if row is None else _job(row, connection)
 
@@ -422,12 +421,12 @@ class RetryCoordinator:
             JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
             LEFT JOIN {HEALTH_TABLE} AS health ON health.device = slots.device
             WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.{HARNESS_WORK}
-              AND jobs.action IN ({", ".join("?" for _ in _HARNESS_ACTIONS)})
+              AND jobs.action IN ({", ".join("?" for _ in HARNESS_ACTIONS)})
               AND jobs.state = 'running'
             ORDER BY jobs.created_at, jobs.rowid
             LIMIT 1
             """,
-            (*key, *_HARNESS_ACTIONS),
+            (*key, *HARNESS_ACTIONS),
         ).fetchone()
         device = None if row is None else config.device(str(row["device"]))
         if device is None or device.local:
