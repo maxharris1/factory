@@ -207,6 +207,34 @@ def test_machine_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_pa
     assert plumb[0] == log[0] and plumb[3] <= log[1], (plumb, log)
 
 
+TITLES = r"""
+(() => Object.fromEntries(['mc-fix', 'mc-devices', 'mc-plumb', 'mc-log'].map(id => {
+  const span = document.querySelector('#' + id + ' h2 > span:first-child');
+  const range = document.createRange();
+  range.selectNodeContents(span.firstChild);
+  const box = span.getBoundingClientRect();
+  const text = range.getBoundingClientRect();
+  return [id, Math.abs(box.top - text.top) <= 1 && Math.abs(box.bottom - text.bottom) <= 1];
+})))()
+"""
+
+
+def test_machine_panel_titles_sit_on_one_line_with_their_square_at_390(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
+        _open(chrome, site, "machine.html")
+        titles = chrome.run(TITLES)
+    assert titles == {"mc-fix": True, "mc-devices": True, "mc-plumb": True, "mc-log": True}
+
+
+def test_machine_unbroken_snapshot_text_does_not_scroll_at_390(tmp_path: Path) -> None:
+    snapshot = machine_test._unbroken_machine(_snapshot(tmp_path))
+    with _chrome(tmp_path, width=390, snapshot=snapshot) as (chrome, site):
+        _open(chrome, site, "machine.html")
+        chrome.run("document.querySelector('#mc-log summary').click(); true")
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+
+
 LOG = r"""
 (() => {
   const all = document.querySelector('#mc-log details.mc-m-all');

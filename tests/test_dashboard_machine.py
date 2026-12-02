@@ -1289,3 +1289,71 @@ def test_no_artboard_sample_or_placeholder_on_the_machine_page(tmp_path: Path, b
         assert not re.search(r"\bNEW\b", text), name
         for sample in ARTBOARD_SAMPLES:
             assert sample not in text, (name, sample)
+
+
+UNBROKEN_REPO = "north/interdepartmentalnotificationdeliveryconfiguration"
+UNBROKEN_URL = f"https://api.github.com/repos/{UNBROKEN_REPO}/actions/runners/registrationtokenforselfhostedrunners"
+
+
+def _unbroken_machine(base: dict) -> dict:
+    snapshot = _faulty_machine(base)
+    listener = next(row for row in snapshot["health"]["components"] if row["component"] == "listener")
+    listener["heal"]["reason"] = f"backing off {UNBROKEN_URL}"
+    snapshot["slots"]["devices"][1]["probe"]["error"] = f"exited 124: {UNBROKEN_URL}"
+    snapshot["ci_pool"]["reads"][0].update(repo=UNBROKEN_REPO, error=f"GitHubAdapterError: {UNBROKEN_URL}")
+    snapshot["poller"]["errors"]["recent"][0]["error"] = UNBROKEN_URL
+    snapshot["poller"]["log"]["tail"].append(f"ERROR ci board: {UNBROKEN_URL}")
+    snapshot["poller"]["linear_webhook"]["warning"] = f"Linear webhook missed {UNBROKEN_URL}"
+    snapshot["settings"]["results"][-1]["error"] = UNBROKEN_URL
+    return snapshot
+
+
+def test_the_unbroken_machine_draws_each_long_string(base: dict) -> None:
+    text = _text(render_pages(_unbroken_machine(base))["machine.html"])
+    assert text.count(UNBROKEN_URL) >= 7 and UNBROKEN_REPO in text.replace(UNBROKEN_URL, "")
+
+
+FEEDER_COUNTS = {"eligible": " labelled ready", "waiting_capacity": " waiting for a slot",
+                 "waiting_blocked": " blocked"}
+
+
+@needs_node
+@pytest.mark.parametrize("key", FEEDER_COUNTS)
+def test_a_feeder_without_a_count_shows_a_dash(tmp_path: Path, base: dict, key: str) -> None:
+    snapshot = _faulty_machine(base)
+    del snapshot["feeder"][key]
+    plumb = _section(render_pages(snapshot)["machine.html"], "mc-plumb")
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb"], [])
+    assert out["html"]["mc-plumb"] == plumb
+    feeder = {row[0]: row[1:] for row in _pipes(plumb)}["feeder"]
+    assert f"—{FEEDER_COUNTS[key]}" in feeder[1], feeder
+
+
+def _dashboard_pipe(html: str) -> list[str]:
+    return {row[0]: row[1:] for row in _pipes(html)}["dashboard"]
+
+
+@needs_node
+def test_the_dashboard_pipe_ages_with_the_snapshot_as_needs_fixing_does(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_health(base, {"known": True, "error": None, "publish_seconds": 15, "components": [
+        _row("dashboard", "up", device="pc", bot=None, last_seen_age_seconds=5),
+        _row("dashboard-push", "up", device="pc", bot=None, last_seen_age_seconds=5)]})
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb", "mc-fix"], [["advance", 180]])
+    assert "dashboard on pc" in _text(out["html"]["mc-fix"])
+    chip, text = _dashboard_pipe(out["html"]["mc-plumb"])
+    assert chip == "down", (chip, text)
+    assert "are up" not in text
+
+
+@needs_node
+def test_an_unknown_dashboard_component_does_not_hide_a_down_one(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_health(base, {"known": True, "error": None, "components": [
+        _row("dashboard", "down", device="pc", bot=None), _row("dashboard-push", "unknown", device="pc", bot=None)]})
+    server = _section(render_pages(snapshot)["machine.html"], "mc-plumb")
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                      ["mc-plumb"], [])
+    for html in (server, out["html"]["mc-plumb"]):
+        row = re.search(r'<span class="mc-m-k">dashboard</span>(<span class="chip[^"]*">[^<]*</span>)', html)
+        assert row and row.group(1) == '<span class="chip bad">down</span>', row and row.group(1)

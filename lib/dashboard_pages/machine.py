@@ -363,7 +363,7 @@ def devices_panel(devices: Devices) -> str:
 
 _POLL_TONE = {"ok": "ok", "late": "warn", "stale": "bad"}
 _BUDGET_TONE = {"ok": "ok", "deferring": "warn", "exhausted": "bad", "rate_limited": "bad"}
-_STATE_RANK = {"down": 0, "stale": 1, "up": 2}
+_STATE_RANK = {"down": 0, "stale": 1, "unknown": 2, "up": 3}
 
 
 def _poll(snapshot: dict) -> Pipe:
@@ -420,8 +420,9 @@ def _feeder(snapshot: dict) -> Pipe:
     if not feeder:
         return Pipe("feeder", ("none", "muted"), (("no feeder has run here", None),))
     failed = sum(item.get("state") == "error" for item in feeder.get("items") or [])
-    text = (f"{_num(feeder['fed'])} fed · {_num(feeder['eligible'])} labelled ready · "
-            f"{_num(feeder['waiting_capacity'])} waiting for a slot · {_num(feeder['waiting_blocked'])} blocked")
+    text = (f"{_num(feeder.get('fed'))} fed · {_num(feeder.get('eligible'))} labelled ready · "
+            f"{_num(feeder.get('waiting_capacity'))} waiting for a slot · "
+            f"{_num(feeder.get('waiting_blocked'))} blocked")
     if failed:
         text += f" · {_num(failed)} failed"
     hook = snapshot["poller"].get("linear_webhook")
@@ -439,7 +440,7 @@ def _dashboard(snapshot: dict) -> Pipe:
                else "poller.log is absent")
     if not health.get("known") or not rows:
         return Pipe("dashboard", ("unknown", "muted"), ((f"no dashboard component reported · {written}", None),))
-    worst = min((row["state"] for row in rows), key=lambda state: _STATE_RANK.get(state, -1))
+    worst = min((row["state"] for row in rows), key=lambda state: _STATE_RANK.get(state, 2))
     if all(row["state"] == "up" for row in rows):
         names = " and ".join(row["component"] for row in rows)
         status = f"{names} {'is' if len(rows) == 1 else 'are'} up"
