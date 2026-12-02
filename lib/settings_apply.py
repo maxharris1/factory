@@ -50,6 +50,10 @@ not seen:
   through `lib/routing_settings.py` against `config/routing.yml` and `orch.db`
   without reading or writing `machines.yml`, taking the claim lock, or
   restarting services.
+* A body with `target: "intake"` pauses or resumes the feeder's intake
+  (lib/intake_pause.py): from the approver only, when `expect` still equals
+  the `feeder_pause` flag in an existing `orch.db`, checked and written in one
+  BEGIN IMMEDIATE, with the same exemptions as routing.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -90,6 +94,7 @@ from lib import (
     account_signin,
     dashboard_push,
     heal,
+    intake_pause,
     live_settings,
     routing_settings,
     self_deploy,
@@ -128,6 +133,7 @@ ROUTING_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "expect
 ROUTING_OP_KEYS: Mapping[routing_settings.Action, frozenset[str]] = MappingProxyType(
     {op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS}
 )
+INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
 PREPARE_PROG = "orch accounts prepare"
 
 
@@ -167,8 +173,33 @@ class RoutingRequest:
     value: object = None
 
 
+@dataclass(frozen=True)
+class IntakeRequest:
+    id: str
+    actor: str
+    requested_at: str
+    expect: bool
+    value: bool
+
+
 class BadRequest(ValueError):
     pass
+
+
+def _parse_intake(data: dict, stem: str) -> IntakeRequest:
+    if frozenset(data) != INTAKE_KEYS:
+        raise BadRequest("bad-keys")
+    for key in ("id", "actor", "requested_at"):
+        if not isinstance(data[key], str):
+            raise BadRequest(f"bad-{key}")
+    if data["id"] != stem:
+        raise BadRequest("id-not-file-name")
+    if REQUESTED_AT.fullmatch(data["requested_at"]) is None:
+        raise BadRequest("bad-requested_at")
+    if type(data["expect"]) is not bool or type(data["value"]) is not bool:
+        raise BadRequest("bad-value")
+    return IntakeRequest(id=data["id"], actor=data["actor"], requested_at=data["requested_at"],
+                         expect=data["expect"], value=data["value"])
 
 
 def _parse_routing(data: dict, stem: str) -> RoutingRequest:
@@ -200,7 +231,7 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
 
 def parse_request(
     body: bytes, stem: str
-) -> SettingsRequest | AccountRequest | PairRequest | RoutingRequest:
+) -> SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest:
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
     try:
@@ -216,6 +247,8 @@ def parse_request(
             return account_settings.parse(data, stem)
         if data["target"] == "routing":
             return _parse_routing(data, stem)
+        if data["target"] == "intake":
+            return _parse_intake(data, stem)
         raise BadRequest("bad-target")
     if set(data) != REQUEST_KEYS:
         raise BadRequest("bad-keys")
@@ -783,10 +816,13 @@ class Applier:
         return self.state_dir / AUDIT_NAME
 
     def apply(
-        self, request: SettingsRequest | AccountRequest | PairRequest | RoutingRequest
+        self,
+        request: SettingsRequest | AccountRequest | PairRequest | RoutingRequest | IntakeRequest,
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
             return self._apply_routing(request)
+        if isinstance(request, IntakeRequest):
+            return self._apply_intake(request)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -843,6 +879,37 @@ class Applier:
             new=routing_settings.label(outcome.new),
             error=outcome.error,
         )
+
+    def _apply_intake(self, request: IntakeRequest) -> AuditEntry:
+        now = self.clock()
+
+        def entry(result: str, previous: bool | None, error: str | None = None) -> AuditEntry:
+            return AuditEntry(
+                id=request.id, actor=_clip(request.actor), requested_at=request.requested_at,
+                applied_at=heal.stamp(now), device=None, field="paused", previous=previous,
+                new=request.value, result=result, error=error, target="intake",
+            )
+
+        if not is_approver(request.actor, self.approver):
+            return entry(REFUSED, None, "not-approver")
+        if self.db is None or not _has_file(self.db):
+            return entry(REFUSED, None, "no-orch-db")
+        paused = None
+        try:
+            with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                paused = intake_pause.read(connection) is not None
+                if paused != request.expect:
+                    connection.execute("ROLLBACK")
+                    return entry(REFUSED, paused, "changed")
+                if request.value:
+                    intake_pause.pause(connection, actor=request.actor, now=now)
+                else:
+                    intake_pause.resume(connection)
+                connection.execute("COMMIT")
+        except sqlite3.Error:
+            return entry(FAILED, paused, "intake-db")
+        return entry(APPLIED, paused)
 
     def _routing_entry(
         self,
@@ -1141,6 +1208,8 @@ def describe(entry: AuditEntry) -> str:
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
     elif entry.target == "routing":
         subject = "routing"
+    elif entry.target == "intake":
+        subject = "intake"
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")
     if entry.error:

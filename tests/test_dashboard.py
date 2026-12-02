@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard as dashboard
-from lib import dashboard_flow, feeder
+from lib import dashboard_flow, feeder, intake_pause
 from lib.branch_stack import stack_wait
 from lib.dashboard import (
     REFRESH_DEFAULT,
@@ -372,6 +372,26 @@ def snapshot_for(tmp_path: Path, **kwargs) -> dict:
     return collect_snapshot(db, log, now=NOW, **kwargs)
 
 
+def test_snapshot_reads_intake_not_paused_without_the_table(tmp_path: Path) -> None:
+    assert snapshot_for(tmp_path)["intake"] == {"paused": False, "since": None, "by": None}
+
+
+@pytest.mark.parametrize("actor", [
+    "maxharris1",
+    "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8",
+    "max@example.com",
+])
+def test_snapshot_publishes_the_intake_pause_redacted(tmp_path: Path, actor: str) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        intake_pause.pause(connection, actor=actor, now=NOW - 30)
+
+    shown = collect_snapshot(db, log, now=NOW)["intake"]
+
+    assert shown == {"paused": True, "since": NOW - 30, "by": dashboard.redact(actor)}
+    assert (shown["by"] == actor) == (actor == "maxharris1")
+
+
 RETRIES_TABLE = """
 CREATE TABLE IF NOT EXISTS ticket_retries (
     repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL,
@@ -653,6 +673,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "accounts",
         "routing",
         "routing_editor",
+        "intake",
         "mix",
         "harness_report",
         "measures",
