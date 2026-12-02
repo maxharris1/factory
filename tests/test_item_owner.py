@@ -12,6 +12,13 @@ from lib.dispatch.schema import StateSchema
 from lib.dispatch.transitions import write_workflow_state
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake, finish_wake
 from lib.queue import Job, JobRequest, SQLiteJobQueue
+from tests.test_ship_hold import (
+    HEAD as HOLD_HEAD,
+    NEW_HEAD as HOLD_NEW_HEAD,
+    approve as hold_approve,
+    setup as ship_hold_setup,
+    snapshot as ship_snapshot,
+)
 
 REPO = "maxharris1/factory"
 MIXED_REPO = "MaxHarris1/Factory"
@@ -20,11 +27,16 @@ SECRET = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
 
 WAIT_UPDATE_TRIGGER = (
     "CREATE TRIGGER item_owner_clear_wait_update\n"
-    "AFTER UPDATE OF workflow_state, stuck, queue_hold_head, paused_question_id ON ticket_state\n"
+    "AFTER UPDATE OF workflow_state, stuck, queue_hold_head, paused_question_id,\n"
+    "    stuck_source_comment_id, stuck_reason ON ticket_state\n"
     "WHEN NEW.workflow_state IS NOT OLD.workflow_state\n"
     "  OR NEW.stuck IS NOT OLD.stuck\n"
     "  OR NEW.queue_hold_head IS NOT OLD.queue_hold_head\n"
     "  OR NEW.paused_question_id IS NOT OLD.paused_question_id\n"
+    "  OR (NEW.stuck != 0 AND (\n"
+    "      NEW.stuck_source_comment_id IS NOT OLD.stuck_source_comment_id\n"
+    "      OR NEW.stuck_reason IS NOT OLD.stuck_reason\n"
+    "  ))\n"
     "BEGIN\n"
     "DELETE FROM item_owner\n"
     "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
@@ -38,6 +50,93 @@ WAIT_DELETE_TRIGGER = (
     "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
     "END"
 )
+HOLD_INSERT_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_hold_insert\n"
+    "AFTER INSERT ON ship_holds\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(NEW.repo) AND ticket_id = NEW.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+HOLD_UPDATE_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_hold_update\n"
+    "AFTER UPDATE OF head, approver, reasons, approve_comment_id ON ship_holds\n"
+    "WHEN NEW.head IS NOT OLD.head\n"
+    "  OR NEW.approver IS NOT OLD.approver\n"
+    "  OR NEW.reasons IS NOT OLD.reasons\n"
+    "  OR NEW.approve_comment_id IS NOT OLD.approve_comment_id\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+HOLD_DELETE_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_hold_delete\n"
+    "AFTER DELETE ON ship_holds\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+PLAN_EVENT_INSERT_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_plan_event_insert\n"
+    "AFTER INSERT ON plan_events\n"
+    "WHEN NEW.outcome = 'waiting-max-size'\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(NEW.repo) AND ticket_id = NEW.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+PLAN_EVENT_UPDATE_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_plan_event_update\n"
+    "AFTER UPDATE OF comment_id, outcome ON plan_events\n"
+    "WHEN (NEW.comment_id IS NOT OLD.comment_id OR NEW.outcome IS NOT OLD.outcome)\n"
+    "  AND (NEW.outcome = 'waiting-max-size' OR OLD.outcome = 'waiting-max-size')\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+PLAN_EVENT_DELETE_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_plan_event_delete\n"
+    "AFTER DELETE ON plan_events\n"
+    "WHEN OLD.outcome = 'waiting-max-size'\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+REVIEW_EVENT_INSERT_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_review_event_insert\n"
+    "AFTER INSERT ON review_events\n"
+    "WHEN NEW.outcome IN ('waiting-max-repeat', 'waiting-max-unsat', 'capped-review', 'blocked-review')\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(NEW.repo) AND ticket_id = NEW.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+REVIEW_EVENT_UPDATE_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_review_event_update\n"
+    "AFTER UPDATE OF comment_id, outcome ON review_events\n"
+    "WHEN (NEW.comment_id IS NOT OLD.comment_id OR NEW.outcome IS NOT OLD.outcome)\n"
+    "  AND (\n"
+    "      NEW.outcome IN ('waiting-max-repeat', 'waiting-max-unsat', 'capped-review', 'blocked-review')\n"
+    "      OR OLD.outcome IN ('waiting-max-repeat', 'waiting-max-unsat', 'capped-review', 'blocked-review')\n"
+    "  )\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
+    "END"
+)
+REVIEW_EVENT_DELETE_TRIGGER = (
+    "CREATE TRIGGER item_owner_clear_wait_review_event_delete\n"
+    "AFTER DELETE ON review_events\n"
+    "WHEN OLD.outcome IN ('waiting-max-repeat', 'waiting-max-unsat', 'capped-review', 'blocked-review')\n"
+    "BEGIN\n"
+    "DELETE FROM item_owner\n"
+    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
+    "END"
+)
 FLAG_DELETE_TRIGGER = (
     "CREATE TRIGGER item_owner_clear_flag_delete\n"
     "AFTER DELETE ON needs_attention\n"
@@ -46,6 +145,21 @@ FLAG_DELETE_TRIGGER = (
     "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'flag:' || OLD.reason;\n"
     "END"
 )
+
+EXPECTED_TRIGGERS = [
+    ("item_owner_clear_flag_delete", FLAG_DELETE_TRIGGER),
+    ("item_owner_clear_wait_delete", WAIT_DELETE_TRIGGER),
+    ("item_owner_clear_wait_hold_delete", HOLD_DELETE_TRIGGER),
+    ("item_owner_clear_wait_hold_insert", HOLD_INSERT_TRIGGER),
+    ("item_owner_clear_wait_hold_update", HOLD_UPDATE_TRIGGER),
+    ("item_owner_clear_wait_plan_event_delete", PLAN_EVENT_DELETE_TRIGGER),
+    ("item_owner_clear_wait_plan_event_insert", PLAN_EVENT_INSERT_TRIGGER),
+    ("item_owner_clear_wait_plan_event_update", PLAN_EVENT_UPDATE_TRIGGER),
+    ("item_owner_clear_wait_review_event_delete", REVIEW_EVENT_DELETE_TRIGGER),
+    ("item_owner_clear_wait_review_event_insert", REVIEW_EVENT_INSERT_TRIGGER),
+    ("item_owner_clear_wait_review_event_update", REVIEW_EVENT_UPDATE_TRIGGER),
+    ("item_owner_clear_wait_update", WAIT_UPDATE_TRIGGER),
+]
 
 
 def _connect(db: Path) -> sqlite3.Connection:
@@ -71,6 +185,8 @@ def _seed_ticket(
     queue_hold_head: str | None = None,
     paused_question_id: str | None = None,
     stuck_reason: str | None = None,
+    stuck_source_comment_id: str | None = None,
+    approve_comment_id: str | None = None,
 ) -> None:
     connection.execute(
         "INSERT OR REPLACE INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
@@ -80,10 +196,21 @@ def _seed_ticket(
         """
         INSERT OR REPLACE INTO ticket_state (
             repo, ticket_id, gate_count, stuck, workflow_state,
-            queue_hold_head, paused_question_id, stuck_reason
-        ) VALUES (?, ?, 0, ?, ?, ?, ?, ?)
+            queue_hold_head, paused_question_id, stuck_reason,
+            stuck_source_comment_id, approve_comment_id
+        ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (repo, ticket_id, stuck, state, queue_hold_head, paused_question_id, stuck_reason),
+        (
+            repo,
+            ticket_id,
+            stuck,
+            state,
+            queue_hold_head,
+            paused_question_id,
+            stuck_reason,
+            stuck_source_comment_id,
+            approve_comment_id,
+        ),
     )
 
 
@@ -193,12 +320,7 @@ def test_schema_creates_table_and_pins_triggers_idempotently(tmp_path: Path) -> 
     db, _ = _init_db(tmp_path)
     StateSchema(state_path=db, connect=lambda: _connect(db)).initialize()
 
-    expected = [
-        ("item_owner_clear_flag_delete", FLAG_DELETE_TRIGGER),
-        ("item_owner_clear_wait_delete", WAIT_DELETE_TRIGGER),
-        ("item_owner_clear_wait_update", WAIT_UPDATE_TRIGGER),
-    ]
-    assert _item_owner_triggers(db) == expected, (
+    assert _item_owner_triggers(db) == EXPECTED_TRIGGERS, (
         "the item_owner triggers changed. CREATE TRIGGER IF NOT EXISTS means an existing orch.db keeps "
         "the old trigger, so rename the trigger and drop the old name in the same change, "
         "then update this pin"
@@ -718,19 +840,403 @@ def test_legacy_db_without_item_owner_table_reads_cleanly(tmp_path: Path) -> Non
     with _connect(db) as connection:
         _seed_ticket(connection, "50", state="waiting-max")
         attention.raise_flag(connection, (REPO, "50", "ship-failed"), "boom", NOW - 30)
-        for name in (
-            "item_owner_clear_wait_update",
-            "item_owner_clear_wait_delete",
-            "item_owner_clear_flag_delete",
-        ):
+        for name, _ in EXPECTED_TRIGGERS:
             connection.execute(f"DROP TRIGGER IF EXISTS {name}")
         connection.execute("DROP TABLE item_owner")
 
         assert item_owner.read_current(connection) == {}
         assert item_owner.current_owner(connection, REPO, "50", item_owner.WAIT_SUBJECT) is None
 
+    assert _item_owner_triggers(db) == []
     snapshot = _snapshot(tmp_path, db)
     tickets = {row["ticket_id"]: row for row in snapshot["tickets"]}
     assert "owner" not in tickets["50"]
     inbox = {(row["ticket_id"], row["reason"]): row for row in snapshot["driver_inbox"]}
     assert "owner" not in inbox[("50", "ship-failed")]
+
+
+def test_holds_gate_clears_wait_owner_when_hold_head_or_reasons_change(tmp_path: Path) -> None:
+    dispatcher, _queue, _actions = ship_hold_setup(tmp_path)
+    db = tmp_path / "d.db"
+    with _connect(db) as connection:
+        _seed_ticket(connection, "42", repo="owner/repo", state="review")
+
+    first_approve = hold_approve(HOLD_HEAD, "101")
+    dispatcher.holds.gate(
+        ship_snapshot(first_approve, head=HOLD_HEAD, files=("src/view/Board.tsx",)),
+        first_approve,
+        HOLD_HEAD,
+    )
+    with _connect(db) as connection:
+        keep = _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-hold-1")
+
+    snap = _snapshot(tmp_path, db)
+    ticket = {row["ticket_id"]: row for row in snap["tickets"]}["42"]
+    assert ticket["wait"] == {"why": "awaiting-ok", "comment_id": "101", "detail": None}
+    assert ticket["owner"]["who"] == "approver"
+
+    dispatcher.holds.gate(
+        ship_snapshot(first_approve, head=HOLD_HEAD, files=("src/view/Board.tsx",)),
+        first_approve,
+        HOLD_HEAD,
+    )
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) == keep
+
+    second_approve = hold_approve(HOLD_NEW_HEAD, "102")
+    dispatcher.holds.gate(
+        ship_snapshot(second_approve, head=HOLD_NEW_HEAD, files=("src/view/Board.tsx",)),
+        second_approve,
+        HOLD_NEW_HEAD,
+    )
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+    snap_new_head = _snapshot(tmp_path, db)
+    ticket_new_head = {row["ticket_id"]: row for row in snap_new_head["tickets"]}["42"]
+    assert ticket_new_head["wait"] == {"why": "awaiting-ok", "comment_id": "102", "detail": None}
+    assert "owner" not in ticket_new_head
+
+    with _connect(db) as connection:
+        _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-hold-2")
+    dispatcher.holds.gate(
+        ship_snapshot(
+            second_approve,
+            head=HOLD_NEW_HEAD,
+            labels=("factory:hold",),
+            files=("src/view/Board.tsx",),
+        ),
+        second_approve,
+        HOLD_NEW_HEAD,
+    )
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+    snap_reasons = _snapshot(tmp_path, db)
+    ticket_reasons = {row["ticket_id"]: row for row in snap_reasons["tickets"]}["42"]
+    assert ticket_reasons["wait"] == {"why": "awaiting-ok", "comment_id": "102", "detail": None}
+    assert "owner" not in ticket_reasons
+
+
+def test_set_stuck_in_transaction_clears_wait_owner_when_stuck_identity_changes(tmp_path: Path) -> None:
+    dispatcher, _queue, _actions = ship_hold_setup(tmp_path)
+    db = tmp_path / "d.db"
+    with _connect(db) as connection:
+        _seed_ticket(connection, "42", repo="owner/repo", state="building")
+        dispatcher._set_stuck_in_transaction(
+            connection,
+            repo="owner/repo",
+            ticket_id="42",
+            source_comment_id="101",
+            timeout_seconds=300,
+            reason="device-lagging",
+        )
+        keep = _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-stuck-1")
+
+    snap = _snapshot(tmp_path, db)
+    ticket = {row["ticket_id"]: row for row in snap["tickets"]}["42"]
+    assert ticket["wait"] == {"why": "stuck", "comment_id": "101", "detail": "device-lagging"}
+    assert ticket["owner"]["who"] == "approver"
+
+    with _connect(db) as connection:
+        dispatcher._set_stuck_in_transaction(
+            connection,
+            repo="owner/repo",
+            ticket_id="42",
+            source_comment_id="101",
+            timeout_seconds=600,
+            reason="device-lagging",
+        )
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) == keep
+
+        dispatcher._set_stuck_in_transaction(
+            connection,
+            repo="owner/repo",
+            ticket_id="42",
+            source_comment_id="102",
+            timeout_seconds=300,
+            reason="route-same-family",
+        )
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+
+    snap_both = _snapshot(tmp_path, db)
+    ticket_both = {row["ticket_id"]: row for row in snap_both["tickets"]}["42"]
+    assert ticket_both["wait"] == {"why": "stuck", "comment_id": "102", "detail": "route-same-family"}
+    assert "owner" not in ticket_both
+
+    with _connect(db) as connection:
+        _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-stuck-2")
+        dispatcher._set_stuck_in_transaction(
+            connection,
+            repo="owner/repo",
+            ticket_id="42",
+            source_comment_id="103",
+            timeout_seconds=300,
+            reason="route-same-family",
+        )
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-stuck-3")
+        dispatcher._set_stuck_in_transaction(
+            connection,
+            repo="owner/repo",
+            ticket_id="42",
+            source_comment_id="103",
+            timeout_seconds=300,
+            reason="fresh-reason",
+        )
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+
+
+def test_record_queue_hold_keeps_owner_on_repeat_poll_and_clears_on_new_approval(tmp_path: Path) -> None:
+    dispatcher, _queue, _actions = ship_hold_setup(tmp_path)
+    db = tmp_path / "d.db"
+    first_approve = hold_approve(HOLD_HEAD, "101")
+    ticket = ship_snapshot(first_approve, head=HOLD_HEAD, files=("src/view/Board.tsx",))
+    decision = dispatcher.holds.decision(ticket, HOLD_HEAD)
+
+    with _connect(db) as connection:
+        _seed_ticket(connection, "42", repo="owner/repo", state="merge-queue", approve_comment_id="101")
+        row = connection.execute(
+            "SELECT * FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+    assert row is not None
+
+    dispatcher._record_queue_hold(ticket, row, HOLD_HEAD, decision)
+    with _connect(db) as connection:
+        keep = _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-qhold-1")
+
+    snap = _snapshot(tmp_path, db)
+    snap_ticket = {item["ticket_id"]: item for item in snap["tickets"]}["42"]
+    assert snap_ticket["wait"] == {"why": "awaiting-ok", "comment_id": "101", "detail": None}
+    assert snap_ticket["owner"]["who"] == "approver"
+
+    dispatcher._record_queue_hold(ticket, row, HOLD_HEAD, decision)
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) == keep
+
+    second_approve = hold_approve(HOLD_HEAD, "102")
+    ticket_next = ship_snapshot(second_approve, head=HOLD_HEAD, files=("src/view/Board.tsx",))
+    with _connect(db) as connection:
+        connection.execute(
+            "UPDATE ticket_state SET approve_comment_id = '102' WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        )
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) == keep
+        row_next = connection.execute(
+            "SELECT * FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+    assert row_next is not None
+
+    dispatcher._record_queue_hold(ticket_next, row_next, HOLD_HEAD, decision)
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+    snap_after = _snapshot(tmp_path, db)
+    snap_ticket_after = {item["ticket_id"]: item for item in snap_after["tickets"]}["42"]
+    assert snap_ticket_after["wait"] == {"why": "awaiting-ok", "comment_id": "102", "detail": None}
+    assert "owner" not in snap_ticket_after
+
+
+def test_ship_holds_sql_triggers_clear_only_on_identity_changes(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "60", state="awaiting-ok")
+        _seed_ticket(connection, "61", state="awaiting-ok")
+        attention.raise_flag(connection, (REPO, "60", "ship-failed"), "boom", NOW - 30)
+        _record_wait(connection, "60", owner="approver", request_id="r-sh-ins")
+        keep_61 = _record_wait(connection, "61", owner="approver", request_id="r-sh-61")
+        keep_flag = _record_flag(connection, "60", "ship-failed", owner="approver", request_id="r-sh-flag")
+
+        connection.execute(
+            """
+            INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at)
+            VALUES (?, '60', ?, 'max-login', 'paths', '201', ?)
+            """,
+            (MIXED_REPO, HOLD_HEAD, NOW - 20),
+        )
+        assert item_owner.current_owner(connection, REPO, "60", item_owner.WAIT_SUBJECT) is None
+        assert item_owner.current_owner(connection, REPO, "61", item_owner.WAIT_SUBJECT) == keep_61
+        assert item_owner.current_owner(connection, REPO, "60", item_owner.flag_subject("ship-failed")) == keep_flag
+
+        keep_60 = _record_wait(connection, "60", owner="approver", request_id="r-sh-held-at")
+        connection.execute(
+            "UPDATE ship_holds SET held_at = ? WHERE repo = ? AND ticket_id = '60'",
+            (NOW - 5, MIXED_REPO),
+        )
+        assert item_owner.current_owner(connection, REPO, "60", item_owner.WAIT_SUBJECT) == keep_60
+
+        for idx, (column, value) in enumerate(
+            [
+                ("head", HOLD_NEW_HEAD),
+                ("approver", "other-approver"),
+                ("reasons", "visual-qa-review"),
+                ("approve_comment_id", "202"),
+            ],
+            start=1,
+        ):
+            _record_wait(connection, "60", owner="approver", request_id=f"r-sh-upd-{idx}")
+            connection.execute(
+                f"UPDATE ship_holds SET {column} = ? WHERE repo = ? AND ticket_id = '60'",
+                (value, MIXED_REPO),
+            )
+            assert item_owner.current_owner(connection, REPO, "60", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "60", owner="approver", request_id="r-sh-del")
+        connection.execute("DELETE FROM ship_holds WHERE repo = ? AND ticket_id = '60'", (MIXED_REPO,))
+        assert item_owner.current_owner(connection, REPO, "60", item_owner.WAIT_SUBJECT) is None
+        assert item_owner.current_owner(connection, REPO, "61", item_owner.WAIT_SUBJECT) == keep_61
+        assert item_owner.current_owner(connection, REPO, "60", item_owner.flag_subject("ship-failed")) == keep_flag
+
+        _seed_ticket(connection, "62", state="awaiting-ok")
+        connection.execute(
+            """
+            INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at)
+            VALUES (?, '62', ?, 'max-login', 'paths', '210', ?)
+            """,
+            (REPO, HOLD_HEAD, NOW - 20),
+        )
+        _record_wait(connection, "62", owner="approver", request_id="r-sh-vqa")
+        connection.execute(
+            "UPDATE ship_holds SET reasons = 'paths,visual-qa-review' WHERE repo = ? AND ticket_id = '62'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "62", item_owner.WAIT_SUBJECT) is None
+
+    snap = _snapshot(tmp_path, db)
+    ticket_62 = {row["ticket_id"]: row for row in snap["tickets"]}["62"]
+    assert ticket_62["wait"] == {"why": "visual-qa-review", "comment_id": "210", "detail": "visual-qa-review"}
+    assert "owner" not in ticket_62
+
+
+@pytest.mark.parametrize(
+    ("outcome", "state", "expected_why"),
+    [
+        ("capped-review", "capped", "capped"),
+        ("blocked-review", "blocked", "blocked"),
+        ("waiting-max-repeat", "waiting-max", "repeat-stop"),
+        ("waiting-max-unsat", "waiting-max", "unsat"),
+    ],
+)
+def test_review_events_sql_triggers_clear_wait_owner_and_keep_unrelated(
+    tmp_path: Path, outcome: str, state: str, expected_why: str
+) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "70", state=state, paused_question_id="301")
+        _record_wait(connection, "70", owner="approver", request_id="r-re-ins")
+
+        connection.execute(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, '70', '301', ?)",
+            (REPO, outcome),
+        )
+        assert item_owner.current_owner(connection, REPO, "70", item_owner.WAIT_SUBJECT) is None
+
+    snap = _snapshot(tmp_path, db)
+    ticket = {row["ticket_id"]: row for row in snap["tickets"]}["70"]
+    assert ticket["wait"] == {"why": expected_why, "comment_id": "301", "detail": None}
+    assert "owner" not in ticket
+
+    with _connect(db) as connection:
+        keep = _record_wait(connection, "70", owner="approver", request_id="r-re-keep")
+        connection.execute(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, '70', '300', 'queued-review-fix')",
+            (REPO,),
+        )
+        connection.execute(
+            "UPDATE review_events SET comment_id = '300b' WHERE repo = ? AND ticket_id = '70' AND comment_id = '300'",
+            (REPO,),
+        )
+        connection.execute(
+            "DELETE FROM review_events WHERE repo = ? AND ticket_id = '70' AND comment_id = '300b'",
+            (REPO,),
+        )
+        connection.execute(
+            "UPDATE review_events SET qa_failed = '[]' WHERE repo = ? AND ticket_id = '70' AND comment_id = '301'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "70", item_owner.WAIT_SUBJECT) == keep
+
+        connection.execute(
+            "UPDATE review_events SET comment_id = '302' WHERE repo = ? AND ticket_id = '70' AND comment_id = '301'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "70", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "70", owner="approver", request_id="r-re-out")
+        connection.execute(
+            "UPDATE review_events SET outcome = 'queued-review-fix' WHERE repo = ? AND ticket_id = '70' AND comment_id = '302'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "70", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "70", owner="approver", request_id="r-re-in")
+        connection.execute(
+            "UPDATE review_events SET outcome = ? WHERE repo = ? AND ticket_id = '70' AND comment_id = '302'",
+            (outcome, REPO),
+        )
+        assert item_owner.current_owner(connection, REPO, "70", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "70", owner="approver", request_id="r-re-del")
+        connection.execute(
+            "DELETE FROM review_events WHERE repo = ? AND ticket_id = '70' AND comment_id = '302'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "70", item_owner.WAIT_SUBJECT) is None
+
+
+def test_plan_events_sql_triggers_clear_waiting_max_size_and_keep_unrelated(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "80", state="waiting-max", paused_question_id="401")
+        keep = _record_wait(connection, "80", owner="approver", request_id="r-pe-keep")
+
+        connection.execute(
+            "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, '80', '400', 'auto-split')",
+            (REPO,),
+        )
+        connection.execute(
+            "UPDATE plan_events SET comment_id = '400b' WHERE repo = ? AND ticket_id = '80' AND comment_id = '400'",
+            (REPO,),
+        )
+        connection.execute(
+            "DELETE FROM plan_events WHERE repo = ? AND ticket_id = '80' AND comment_id = '400b'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) == keep
+
+        connection.execute(
+            "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, '80', '401', 'waiting-max-size')",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) is None
+
+    snap = _snapshot(tmp_path, db)
+    ticket = {row["ticket_id"]: row for row in snap["tickets"]}["80"]
+    assert ticket["wait"] == {"why": "plan-size", "comment_id": "401", "detail": None}
+    assert "owner" not in ticket
+
+    with _connect(db) as connection:
+        _record_wait(connection, "80", owner="approver", request_id="r-pe-upd-id")
+        connection.execute(
+            "UPDATE plan_events SET comment_id = '402' WHERE repo = ? AND ticket_id = '80' AND comment_id = '401'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "80", owner="approver", request_id="r-pe-upd-out")
+        connection.execute(
+            "UPDATE plan_events SET outcome = 'auto-split' WHERE repo = ? AND ticket_id = '80' AND comment_id = '402'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "80", owner="approver", request_id="r-pe-upd-in")
+        connection.execute(
+            "UPDATE plan_events SET outcome = 'waiting-max-size' WHERE repo = ? AND ticket_id = '80' AND comment_id = '402'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) is None
+
+        _record_wait(connection, "80", owner="approver", request_id="r-pe-del")
+        connection.execute(
+            "DELETE FROM plan_events WHERE repo = ? AND ticket_id = '80' AND comment_id = '402'",
+            (REPO,),
+        )
+        assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) is None

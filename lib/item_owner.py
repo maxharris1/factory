@@ -32,34 +32,139 @@ class OwnerRecord:
     wake_job_id: str | None
 
 
-_WAIT_UPDATE_TRIGGER = (
-    "CREATE TRIGGER IF NOT EXISTS item_owner_clear_wait_update\n"
-    "AFTER UPDATE OF workflow_state, stuck, queue_hold_head, paused_question_id ON ticket_state\n"
-    "WHEN NEW.workflow_state IS NOT OLD.workflow_state\n"
-    "  OR NEW.stuck IS NOT OLD.stuck\n"
-    "  OR NEW.queue_hold_head IS NOT OLD.queue_hold_head\n"
-    "  OR NEW.paused_question_id IS NOT OLD.paused_question_id\n"
-    "BEGIN\n"
-    "DELETE FROM item_owner\n"
-    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
-    "END"
+@dataclass(frozen=True)
+class _TriggerSpec:
+    table: str
+    name: str
+    event: str
+    ref: Literal["OLD", "NEW"] = "OLD"
+    when: str | None = None
+    subject_sql: str = "'wait'"
+
+
+_PLAN_WAIT_OUTCOME = "'waiting-max-size'"
+_REVIEW_WAIT_OUTCOMES = "('waiting-max-repeat', 'waiting-max-unsat', 'capped-review', 'blocked-review')"
+
+_TRIGGERS: tuple[_TriggerSpec, ...] = (
+    _TriggerSpec(
+        table="ticket_state",
+        name="item_owner_clear_wait_update",
+        event=(
+            "AFTER UPDATE OF workflow_state, stuck, queue_hold_head, paused_question_id,\n"
+            "    stuck_source_comment_id, stuck_reason"
+        ),
+        when=(
+            "NEW.workflow_state IS NOT OLD.workflow_state\n"
+            "  OR NEW.stuck IS NOT OLD.stuck\n"
+            "  OR NEW.queue_hold_head IS NOT OLD.queue_hold_head\n"
+            "  OR NEW.paused_question_id IS NOT OLD.paused_question_id\n"
+            "  OR (NEW.stuck != 0 AND (\n"
+            "      NEW.stuck_source_comment_id IS NOT OLD.stuck_source_comment_id\n"
+            "      OR NEW.stuck_reason IS NOT OLD.stuck_reason\n"
+            "  ))"
+        ),
+    ),
+    _TriggerSpec(
+        table="ticket_state",
+        name="item_owner_clear_wait_delete",
+        event="AFTER DELETE",
+    ),
+    _TriggerSpec(
+        table="ship_holds",
+        name="item_owner_clear_wait_hold_insert",
+        event="AFTER INSERT",
+        ref="NEW",
+    ),
+    _TriggerSpec(
+        table="ship_holds",
+        name="item_owner_clear_wait_hold_update",
+        event="AFTER UPDATE OF head, approver, reasons, approve_comment_id",
+        when=(
+            "NEW.head IS NOT OLD.head\n"
+            "  OR NEW.approver IS NOT OLD.approver\n"
+            "  OR NEW.reasons IS NOT OLD.reasons\n"
+            "  OR NEW.approve_comment_id IS NOT OLD.approve_comment_id"
+        ),
+    ),
+    _TriggerSpec(
+        table="ship_holds",
+        name="item_owner_clear_wait_hold_delete",
+        event="AFTER DELETE",
+    ),
+    _TriggerSpec(
+        table="plan_events",
+        name="item_owner_clear_wait_plan_event_insert",
+        event="AFTER INSERT",
+        ref="NEW",
+        when=f"NEW.outcome = {_PLAN_WAIT_OUTCOME}",
+    ),
+    _TriggerSpec(
+        table="plan_events",
+        name="item_owner_clear_wait_plan_event_update",
+        event="AFTER UPDATE OF comment_id, outcome",
+        when=(
+            "(NEW.comment_id IS NOT OLD.comment_id OR NEW.outcome IS NOT OLD.outcome)\n"
+            f"  AND (NEW.outcome = {_PLAN_WAIT_OUTCOME} OR OLD.outcome = {_PLAN_WAIT_OUTCOME})"
+        ),
+    ),
+    _TriggerSpec(
+        table="plan_events",
+        name="item_owner_clear_wait_plan_event_delete",
+        event="AFTER DELETE",
+        when=f"OLD.outcome = {_PLAN_WAIT_OUTCOME}",
+    ),
+    _TriggerSpec(
+        table="review_events",
+        name="item_owner_clear_wait_review_event_insert",
+        event="AFTER INSERT",
+        ref="NEW",
+        when=f"NEW.outcome IN {_REVIEW_WAIT_OUTCOMES}",
+    ),
+    _TriggerSpec(
+        table="review_events",
+        name="item_owner_clear_wait_review_event_update",
+        event="AFTER UPDATE OF comment_id, outcome",
+        when=(
+            "(NEW.comment_id IS NOT OLD.comment_id OR NEW.outcome IS NOT OLD.outcome)\n"
+            "  AND (\n"
+            f"      NEW.outcome IN {_REVIEW_WAIT_OUTCOMES}\n"
+            f"      OR OLD.outcome IN {_REVIEW_WAIT_OUTCOMES}\n"
+            "  )"
+        ),
+    ),
+    _TriggerSpec(
+        table="review_events",
+        name="item_owner_clear_wait_review_event_delete",
+        event="AFTER DELETE",
+        when=f"OLD.outcome IN {_REVIEW_WAIT_OUTCOMES}",
+    ),
+    _TriggerSpec(
+        table="needs_attention",
+        name="item_owner_clear_flag_delete",
+        event="AFTER DELETE",
+        subject_sql="'flag:' || OLD.reason",
+    ),
 )
-_WAIT_DELETE_TRIGGER = (
-    "CREATE TRIGGER IF NOT EXISTS item_owner_clear_wait_delete\n"
-    "AFTER DELETE ON ticket_state\n"
-    "BEGIN\n"
-    "DELETE FROM item_owner\n"
-    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'wait';\n"
-    "END"
-)
-_FLAG_DELETE_TRIGGER = (
-    "CREATE TRIGGER IF NOT EXISTS item_owner_clear_flag_delete\n"
-    "AFTER DELETE ON needs_attention\n"
-    "BEGIN\n"
-    "DELETE FROM item_owner\n"
-    "WHERE lower(repo) = lower(OLD.repo) AND ticket_id = OLD.ticket_id AND subject = 'flag:' || OLD.reason;\n"
-    "END"
-)
+
+
+def _render_trigger(spec: _TriggerSpec) -> str:
+    lines = [
+        f"CREATE TRIGGER IF NOT EXISTS {spec.name}",
+        f"{spec.event} ON {spec.table}",
+    ]
+    if spec.when is not None:
+        lines.append(f"WHEN {spec.when}")
+    lines.extend(
+        (
+            "BEGIN",
+            "DELETE FROM item_owner",
+            f"WHERE lower(repo) = lower({spec.ref}.repo) "
+            f"AND ticket_id = {spec.ref}.ticket_id "
+            f"AND subject = {spec.subject_sql};",
+            "END",
+        )
+    )
+    return "\n".join(lines)
 
 
 def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
@@ -113,11 +218,12 @@ def ensure_table(connection: sqlite3.Connection) -> None:
         ON item_owner (repo, ticket_id, subject, seq)
         """
     )
-    if _table_exists(connection, "ticket_state"):
-        connection.execute(_WAIT_UPDATE_TRIGGER)
-        connection.execute(_WAIT_DELETE_TRIGGER)
-    if _table_exists(connection, "needs_attention"):
-        connection.execute(_FLAG_DELETE_TRIGGER)
+    existing: dict[str, bool] = {}
+    for spec in _TRIGGERS:
+        if spec.table not in existing:
+            existing[spec.table] = _table_exists(connection, spec.table)
+        if existing[spec.table]:
+            connection.execute(_render_trigger(spec))
 
 
 def record_owner(
