@@ -1,13 +1,3 @@
-"""Restart requests for `orch settings apply` (#2613).
-
-A spool body `{id, actor, requested_at, target: "restart", device, component}`
-names a heal service (`poller`, `linear-webhook`, `signin-broker`,
-`waiter:<bot>`) or `waiters`, every waiter serving the device. Each one this
-account owns runs its service script once, unless heal would hold it (held
-stopped, in backoff, busy). The script leaves running jobs alive, and the
-restart counts toward heal's backoff in self-heal.state.json.
-"""
-
 from __future__ import annotations
 
 import calendar
@@ -124,9 +114,7 @@ def host_for(machines: Path, orch_config: OrchConfig | None, config_dir: Path, s
     )
 
 
-def services_on(host: Host, device: str) -> dict[str, tuple[str, ...]]:
-    """Each service with a process serving `device` -> the health labels its
-    restarts count against: every device of every slot it runs."""
+def budget_labels_by_service(host: Host, device: str) -> dict[str, tuple[str, ...]]:
     labels: dict[str, list[str]] = {}
     serving: set[str] = set()
     for slot in host.slots:
@@ -195,7 +183,7 @@ def apply_restart(request: RestartRequest, *, host: Host | None, approver: str, 
     refusal = _refusal(request, host, approver, now)
     if refusal is not None:
         return entry(REFUSED, refusal)
-    on = services_on(host, request.device)
+    on = budget_labels_by_service(host, request.device)
     chosen = ([s for s in on if s.startswith("waiter:")] if request.component == WAITERS
               else [s for s in on if s == request.component])
     if not chosen:
@@ -210,7 +198,7 @@ def apply_restart(request: RestartRequest, *, host: Host | None, approver: str, 
             continue
         code = restart_service(run, service, deploy, environ, state_dir)
         for label in on[service]:
-            heal.record_requested(states.setdefault(label, heal.KeyState()), code, now)
+            heal.count_settings_restart(states.setdefault(label, heal.KeyState()), code, now)
         heal.save_state(host.state, states)
         restarted.append(name)
         if code != 0:

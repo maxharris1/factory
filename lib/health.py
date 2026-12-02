@@ -1236,7 +1236,6 @@ class Component:
 
 
 def probe_unanswered(c: Component) -> bool:
-    """A device probe whose newest try got no answer."""
     return not (c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0))
 
 

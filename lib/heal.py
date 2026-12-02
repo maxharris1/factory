@@ -395,8 +395,7 @@ def _record_restart(key: KeyState, action: Action, version: str, code: int, now:
     key.attempts = _recent(key.attempts, now) + [now]
 
 
-def record_requested(key: KeyState, code: int, now: float) -> None:
-    """Count a Settings restart toward the backoff whatever its exit code, so heal settles after it."""
+def count_settings_restart(key: KeyState, code: int, now: float) -> None:
     key.attempts = _recent(key.attempts, now) + [now]
     if code != 0:
         key.failures = _recent(key.failures, now) + [now]

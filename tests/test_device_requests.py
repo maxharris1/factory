@@ -1,5 +1,3 @@
-"""Restart requests (#2613): `orch settings apply` runs a component's service script."""
-
 from __future__ import annotations
 
 import dataclasses
