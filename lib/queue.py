@@ -83,6 +83,7 @@ ACTIONS = (
     "passed-to-driver",
 )
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
+PRESERVE_DEDUPE_DROPPED_ACTIONS = frozenset({"passed-to-driver"})
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
 STATES = ("queued", "running", "done", "failed", "cancelled")
@@ -331,6 +332,7 @@ class SQLiteJobQueue:
             job_detail.write(job_detail.root(connection), job_id, spill)
         if (
             row["id"] == job_id
+            and request.action not in PRESERVE_DEDUPE_DROPPED_ACTIONS
             and _has_table(connection, "needs_attention")
         ):
             connection.execute(

@@ -12,10 +12,14 @@ from lib.dispatch.schema import StateSchema
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatcher import Dispatcher
 from lib.grok_delivery import PullDriverDelivery
+from lib.orch_yml import DriverInbox, Project
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake, finish_wake
+from lib.pr_title import SOURCES_TABLE
 from lib.queue import ACTIONS, Job, JobRequest, SQLiteJobQueue
+from lib.schema import AUT0_REPO
 from tests.test_account_doctor import poller
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeReviewActions, RaisingGrokDelivery
+from tests.test_driver_inbox import InboxIssue
 from tests.test_ship_hold import (
     HEAD as HOLD_HEAD,
     NEW_HEAD as HOLD_NEW_HEAD,
@@ -1319,13 +1323,14 @@ def test_pass_sets_driver_and_queues_one_wake(tmp_path: Path) -> None:
     assert job_row["source_comment_id"] == item_owner.pass_dedupe_key(req.id)
     assert job_row["timeout_seconds"] == item_owner.WAKE_TIMEOUT_SECONDS
     detail = json.loads(job_row["detail"])
-    assert set(detail) == {"subject", "state", "why", "comment_id", "note", "by", "detail"}
+    assert set(detail) == {"subject", "state", "why", "comment_id", "note", "by", "detail", "link"}
     assert detail["subject"] == "wait"
     assert detail["state"] == "waiting-max"
     assert detail["why"] == "question"
     assert detail["comment_id"] == "q-101"
     assert detail["note"] == "use the simpler default"
     assert detail["by"] == "maxharris1"
+    assert detail["link"] == f"https://github.com/{MIXED_REPO}/pull/101"
     for phrase in ("maxharris1", MIXED_REPO, "101", "question", "q-101", "use the simpler default", "normal handoffs"):
         assert phrase in detail["detail"]
 
@@ -1778,3 +1783,353 @@ def test_pass_refusal_leaves_older_db_without_item_owner_and_replay_checks_subje
     )
     assert wrong_subject == item_owner.PassOutcome("refused", "not-waiting", None, None, "maxharris1")
     assert len(_pass_jobs(db2)) == 1
+
+
+def test_pass_dedupe_dropped_flag_preserves_flag_history_and_refuses_repeat(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "120", state="building")
+        attention.raise_flag(connection, (REPO, "120", attention.DEDUPE_DROPPED), "dropped", NOW - 30)
+        taken = _record_flag(
+            connection,
+            "120",
+            attention.DEDUPE_DROPPED,
+            owner="approver",
+            note="checking dropped job",
+            set_by="maxharris1",
+            set_at=NOW - 10,
+            request_id="req-take-dd-0001",
+        )
+
+    subject = item_owner.flag_subject(attention.DEDUPE_DROPPED)
+    first = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-dd-0001",
+            "120",
+            subject=subject,
+            expect={"reason": attention.DEDUPE_DROPPED},
+            note="requeue the dropped step",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    second = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-dd-0002",
+            "120",
+            subject=subject,
+            expect={"reason": attention.DEDUPE_DROPPED},
+            note="second tab",
+        ),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+
+    assert first.result == "applied"
+    assert first.error is None
+    assert first.wake_job_id is not None
+    assert second == item_owner.PassOutcome(
+        result="refused",
+        error="already-passed",
+        previous="driver",
+        new="driver",
+        actor="maxharris1",
+        wake_job_id=None,
+    )
+    assert len(_pass_jobs(db)) == 1
+    with _connect(db) as connection:
+        flags = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT repo, ticket_id, reason FROM needs_attention ORDER BY reason"
+            ).fetchall()
+        ]
+        history = [
+            (row["owner"], row["request_id"], row["wake_job_id"])
+            for row in connection.execute(
+                "SELECT owner, request_id, wake_job_id FROM item_owner "
+                "WHERE lower(repo) = ? AND ticket_id = '120' AND subject = ? ORDER BY seq",
+                (REPO, subject),
+            ).fetchall()
+        ]
+    assert flags == [(REPO, "120", attention.DEDUPE_DROPPED)]
+    assert history == [
+        ("approver", taken.request_id, None),
+        ("driver", "req-pass-dd-0001", first.wake_job_id),
+    ]
+
+
+def test_pass_wait_and_other_flag_preserve_unrelated_dedupe_dropped_flag(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "121", state="waiting-max", paused_question_id="q-121")
+        attention.raise_flag(connection, (REPO, "121", attention.DEDUPE_DROPPED), "dropped", NOW - 40)
+        attention.raise_flag(connection, (REPO, "121", "ship-failed"), "merge failed", NOW - 30)
+        dd_owner = _record_flag(
+            connection,
+            "121",
+            attention.DEDUPE_DROPPED,
+            owner="approver",
+            set_by="maxharris1",
+            set_at=NOW - 20,
+            request_id="req-take-dd-121",
+        )
+        _record_flag(
+            connection,
+            "121",
+            "ship-failed",
+            owner="approver",
+            set_by="maxharris1",
+            set_at=NOW - 15,
+            request_id="req-take-sf-121",
+        )
+
+    wait_pass = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-wait-121",
+            "121",
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-121"},
+            note="answer the question",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    flag_pass = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-sf-121",
+            "121",
+            subject=item_owner.flag_subject("ship-failed"),
+            expect={"reason": "ship-failed"},
+            note="retry ship",
+        ),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+
+    assert wait_pass.result == "applied"
+    assert flag_pass.result == "applied"
+    with _connect(db) as connection:
+        reasons = [
+            row["reason"]
+            for row in connection.execute(
+                "SELECT reason FROM needs_attention WHERE repo = ? AND ticket_id = '121' ORDER BY reason",
+                (REPO,),
+            ).fetchall()
+        ]
+        current_dd = item_owner.current_owner(
+            connection, REPO, "121", item_owner.flag_subject(attention.DEDUPE_DROPPED)
+        )
+    assert reasons == [attention.DEDUPE_DROPPED, "ship-failed"]
+    assert current_dd == dd_owner
+
+
+def test_pass_wait_wake_carries_remembered_cause_link_for_pull_and_cross_repo_inbox(
+    tmp_path: Path,
+) -> None:
+    ask_url = "https://github.com/other/repo/pull/42#issuecomment-42"
+    db_pull, queue_pull = _init_db(tmp_path / "pull")
+    with _connect(db_pull) as connection:
+        _seed_ticket(connection, "42", repo="other/repo", state="waiting-max", paused_question_id="q-42")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            ("other/repo", "42", "q-42", ask_url),
+        )
+
+    outcome = item_owner.apply_pass(
+        db_pull,
+        _pass_request(
+            "req-pass-link-pull-1",
+            "42",
+            repo="other/repo",
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-42"},
+            note="take default",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert outcome.result == "applied"
+
+    pull_dispatcher = Dispatcher(
+        db_pull,
+        queue_pull,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=PullDriverDelivery(),
+    )
+    pull_dispatcher.reconcile_jobs()
+
+    claimed = claim_next(db_pull, claimer="driver-orch", now=lambda: NOW + 5)
+    assert claimed is not None
+    claimed_detail = json.loads(claimed.wake["detail"])
+    assert claimed_detail["comment_id"] == "q-42"
+    assert claimed_detail["note"] == "take default"
+    assert claimed_detail["link"] == ask_url
+
+    db_inbox, queue_inbox = _init_db(tmp_path / "inbox")
+    aut0_ask_url = "https://linear.app/aut0/issue/AUT-42/jane-roe-intake#comment-42"
+    with _connect(db_inbox) as connection:
+        _seed_ticket(connection, "42", repo="other/repo", state="waiting-max", paused_question_id="q-42")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            ("other/repo", "42", "q-42", ask_url),
+        )
+        _seed_ticket(connection, "AUT-42", repo=AUT0_REPO, state="waiting-max", paused_question_id="q-aut-42")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-42", "q-aut-42", aut0_ask_url),
+        )
+        connection.execute(
+            f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-42", "AUT-42", "99"),
+        )
+
+    other_outcome = item_owner.apply_pass(
+        db_inbox,
+        _pass_request(
+            "req-pass-link-inb-01",
+            "42",
+            repo="other/repo",
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-42"},
+            note="take default",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    aut0_outcome = item_owner.apply_pass(
+        db_inbox,
+        _pass_request(
+            "req-pass-link-inb-02",
+            "AUT-42",
+            repo=AUT0_REPO,
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-aut-42"},
+            note="take default",
+        ),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+    assert other_outcome.result == "applied"
+    assert aut0_outcome.result == "applied"
+
+    inbox_issue = InboxIssue()
+    inbox = DriverInbox("owner/inbox", 7)
+    inbox_dispatcher = Dispatcher(
+        db_inbox,
+        queue_inbox,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions={"owner/inbox": inbox_issue},
+        grok_delivery=RaisingGrokDelivery(AssertionError("inbox-only project must not use grok_delivery")),
+        projects=(
+            Project("other/repo", driver_inbox=inbox, grok_webhook=False),
+            Project(AUT0_REPO, driver_inbox=inbox, grok_webhook=False),
+        ),
+    )
+    inbox_dispatcher.reconcile_jobs()
+
+    assert len(inbox_issue.posts) == 2
+    by_header = {body.splitlines()[0]: body.splitlines() for _, _, body in inbox_issue.posts}
+    assert by_header["**Wake: passed-to-driver** on other/repo 42"][:4] == [
+        "**Wake: passed-to-driver** on other/repo 42",
+        "PR: https://github.com/other/repo/pull/42",
+        f"Cause: {ask_url}",
+        "Detail: (left out: wake from another repo)",
+    ]
+    assert by_header[f"**Wake: passed-to-driver** on {AUT0_REPO} AUT-42"][:4] == [
+        f"**Wake: passed-to-driver** on {AUT0_REPO} AUT-42",
+        f"PR: https://github.com/{AUT0_REPO}/pull/99",
+        "Cause: https://linear.app/aut0/issue/AUT-42#comment-42",
+        "Detail: (left out: Aut0 wakes carry IDs and links only)",
+    ]
+    assert "jane" not in "\n".join(by_header[f"**Wake: passed-to-driver** on {AUT0_REPO} AUT-42"]).lower()
+
+
+def test_pass_wake_falls_back_to_ticket_url_when_cause_comment_link_absent(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "201", state="waiting-max", paused_question_id="q-201")
+        _seed_ticket(connection, "202", state="building")
+        attention.raise_flag(connection, (REPO, "202", attention.DEDUPE_DROPPED), "dropped", NOW - 30)
+        _record_flag(connection, "202", attention.DEDUPE_DROPPED, owner="approver", request_id="t-202")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            (REPO, "202", "go-1", f"https://github.com/{REPO}/pull/202#issuecomment-1"),
+        )
+        _seed_ticket(connection, "AUT-203", repo=AUT0_REPO, state="building")
+        attention.raise_flag(connection, (AUT0_REPO, "AUT-203", "ship-failed"), "boom", NOW - 30)
+        _record_flag(connection, "AUT-203", "ship-failed", repo=AUT0_REPO, owner="approver", request_id="t-203")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-203", "go-2", "https://linear.app/aut0/issue/AUT-203/title#comment-2"),
+        )
+        _seed_ticket(connection, "AUT-204", repo=AUT0_REPO, state="building")
+        attention.raise_flag(connection, (AUT0_REPO, "AUT-204", "ship-failed"), "boom", NOW - 30)
+        _record_flag(connection, "AUT-204", "ship-failed", repo=AUT0_REPO, owner="approver", request_id="t-204")
+        connection.execute(
+            f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-204", "AUT-204", "204"),
+        )
+        _seed_ticket(connection, "AUT-205", repo=AUT0_REPO, state="building")
+        attention.raise_flag(connection, (AUT0_REPO, "AUT-205", "ship-failed"), "boom", NOW - 30)
+        _record_flag(connection, "AUT-205", "ship-failed", repo=AUT0_REPO, owner="approver", request_id="t-205")
+
+    cases = [
+        (
+            _pass_request(
+                "req-pass-fb-0201",
+                "201",
+                expect={"state": "waiting-max", "why": "question", "comment_id": "q-201"},
+            ),
+            f"https://github.com/{REPO}/pull/201",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0202",
+                "202",
+                subject=item_owner.flag_subject(attention.DEDUPE_DROPPED),
+                expect={"reason": attention.DEDUPE_DROPPED},
+            ),
+            f"https://github.com/{REPO}/pull/202",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0203",
+                "AUT-203",
+                repo=AUT0_REPO,
+                subject=item_owner.flag_subject("ship-failed"),
+                expect={"reason": "ship-failed"},
+            ),
+            "https://linear.app/aut0/issue/AUT-203/title",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0204",
+                "AUT-204",
+                repo=AUT0_REPO,
+                subject=item_owner.flag_subject("ship-failed"),
+                expect={"reason": "ship-failed"},
+            ),
+            f"https://github.com/{AUT0_REPO}/pull/204",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0205",
+                "AUT-205",
+                repo=AUT0_REPO,
+                subject=item_owner.flag_subject("ship-failed"),
+                expect={"reason": "ship-failed"},
+            ),
+            f"comment:{item_owner.pass_dedupe_key('req-pass-fb-0205')}",
+        ),
+    ]
+    for req, expected_link in cases:
+        outcome = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW)
+        assert outcome.result == "applied"
+        with _connect(db) as connection:
+            row = connection.execute(
+                "SELECT detail FROM jobs WHERE id = ?", (outcome.wake_job_id,)
+            ).fetchone()
+        assert row is not None
+        assert json.loads(row["detail"])["link"] == expected_link

@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib import heal, item_owner, live_settings, role_router, routing_settings, settings_apply
+from lib import attention, heal, item_owner, live_settings, role_router, routing_settings, settings_apply
 from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -1759,3 +1759,68 @@ def test_owner_pass_parse_errors_are_refused_cleanly(
     box.unchanged()
     assert (entry.id, entry.result, entry.error) == (rid, "refused", expected_error)
     assert _owner_pass_jobs(db) == []
+
+
+def test_owner_pass_dedupe_dropped_spool_preserves_flag_and_refuses_second_tab(
+    tmp_path: Path,
+) -> None:
+    db = _owner_db(tmp_path)
+    subject = item_owner.flag_subject(attention.DEDUPE_DROPPED)
+    with closing(sqlite3.connect(db)) as connection:
+        attention.raise_flag(
+            connection, ("maxharris1/factory", "42", attention.DEDUPE_DROPPED), "dropped", NOW - 20
+        )
+        item_owner.record_owner(
+            connection,
+            repo="maxharris1/factory",
+            ticket_id="42",
+            subject=subject,
+            owner="approver",
+            note="taking flag",
+            set_by="maxharris1",
+            set_at=NOW - 10,
+            request_id="req-take-dedupe-0001",
+        )
+        connection.commit()
+
+    box = Box(tmp_path, db=db)
+    rid1 = box.owner(
+        "pass",
+        subject=subject,
+        expect={"reason": attention.DEDUPE_DROPPED},
+        note="requeue dropped job",
+    )
+    rid2 = box.owner(
+        "pass",
+        subject=subject,
+        expect={"reason": attention.DEDUPE_DROPPED},
+        note="second tab",
+    )
+
+    first, second = box.run()
+
+    box.unchanged()
+    assert (first.id, first.result, first.error, first.previous, first.new) == (
+        rid1,
+        "applied",
+        None,
+        "approver",
+        "driver",
+    )
+    assert (second.id, second.result, second.error, second.previous, second.new) == (
+        rid2,
+        "refused",
+        "already-passed",
+        "driver",
+        "driver",
+    )
+    assert len(_owner_pass_jobs(db)) == 1
+    with closing(sqlite3.connect(db)) as connection:
+        flags = connection.execute(
+            "SELECT reason FROM needs_attention WHERE repo = 'maxharris1/factory' AND ticket_id = '42'"
+        ).fetchall()
+        current = item_owner.current_owner(connection, "maxharris1/factory", "42", subject)
+    assert flags == [(attention.DEDUPE_DROPPED,)]
+    assert current is not None
+    assert current.owner == "driver"
+    assert current.request_id == rid1

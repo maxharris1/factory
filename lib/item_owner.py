@@ -11,6 +11,7 @@ from typing import ClassVar, Literal
 
 from lib import max_actions
 from lib.dashboard_config import is_approver
+from lib.pr_title import SOURCES_TABLE
 from lib.queue import JobRequest, SQLiteJobQueue
 
 Owner = Literal["approver", "driver"]
@@ -22,6 +23,7 @@ NOTE_LIMIT = 500
 PASS_DEDUPE_PREFIX = "owner-pass:"
 WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 _OTHER_ACTOR = "(other)"
+_URL = re.compile(r"https://[^\s<>()\[\]`]+")
 _PASS_REQUIRED_KEYS = frozenset(
     {"id", "actor", "requested_at", "target", "op", "repo", "ticket_id", "subject", "expect"}
 )
@@ -358,14 +360,10 @@ def parse_request(
     requested_at_re: re.Pattern[str],
 ) -> OwnerPassRequest:
     keys = frozenset(data)
-    op = data.get("op")
-    valid_keys = _PASS_REQUIRED_KEYS <= keys <= _PASS_ALLOWED_KEYS
-    if isinstance(op, str) and op in OWNER_OPS:
-        if not valid_keys:
-            raise ValueError("bad-keys")
-    elif not valid_keys:
+    if not (_PASS_REQUIRED_KEYS <= keys <= _PASS_ALLOWED_KEYS):
         raise ValueError("bad-keys")
-    else:
+    op = data.get("op")
+    if not isinstance(op, str) or op not in OWNER_OPS:
         raise ValueError("bad-op")
     for key in ("id", "actor", "requested_at", "repo", "ticket_id", "subject"):
         if not isinstance(data[key], str):
@@ -576,6 +574,47 @@ def _resolve_flag(
     return canonical_repo, state, reason, None
 
 
+def _wake_link(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    comment_id: str | None,
+    *,
+    fallback_id: str,
+) -> str:
+    if _table_exists(connection, "comment_links"):
+        if comment_id is not None:
+            row = connection.execute(
+                "SELECT link FROM comment_links "
+                "WHERE lower(repo) = ? AND ticket_id = ? AND comment_id = ?",
+                (repo.lower(), ticket_id, comment_id),
+            ).fetchone()
+            if row is not None and isinstance(row["link"], str) and row["link"].strip():
+                return row["link"].strip()
+        row = connection.execute(
+            "SELECT link FROM comment_links "
+            "WHERE lower(repo) = ? AND ticket_id = ? AND link LIKE 'https://%' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (repo.lower(), ticket_id),
+        ).fetchone()
+        if row is not None and isinstance(row["link"], str):
+            base = row["link"].split("#", 1)[0].strip()
+            if _URL.fullmatch(base):
+                return base
+    if ticket_id.isdigit():
+        return f"https://github.com/{repo}/pull/{ticket_id}"
+    if _table_exists(connection, SOURCES_TABLE):
+        row = connection.execute(
+            f"SELECT pr_number FROM {SOURCES_TABLE} WHERE lower(repo) = ? AND ticket_id = ?",
+            (repo.lower(), ticket_id),
+        ).fetchone()
+        if row is not None and row["pr_number"] is not None:
+            pr_number = str(row["pr_number"])
+            if pr_number.isdigit():
+                return f"https://github.com/{repo}/pull/{pr_number}"
+    return f"comment:{comment_id or fallback_id}"
+
+
 def _apply_pass_tx(
     queue: SQLiteJobQueue,
     connection: sqlite3.Connection,
@@ -621,6 +660,7 @@ def _apply_pass_tx(
         "note": cleaned_note,
         "by": approver,
         "detail": summary_text,
+        "link": _wake_link(connection, canonical_repo, request.ticket_id, comment_id, fallback_id=dedupe),
     }
     job_request = JobRequest(
         repo=canonical_repo,
