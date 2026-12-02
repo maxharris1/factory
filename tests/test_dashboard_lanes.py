@@ -720,10 +720,10 @@ def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: 
     script = page_script(snapshots[0].get("statechart"))
     harness = HARNESS.replace(
         "const status = JSON.parse(statusText);",
-        "const series = JSON.parse(statusText); let status = series[0];",
+        "const series = JSON.parse(statusText); let status = series[0]; let polled = 0;",
     ).replace(
         "return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
-        "const s = series[Math.min(fetches - 1, series.length - 1)]; status = s;"
+        "const s = series[Math.min(polled++, series.length - 1)]; status = s;"
         " return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(s)}); };",
     ).replace("}, 200);\n", "}, 2500 * " + str(len(snapshots)) + ");\n").replace(
         "  createElement: (tag) => new Node(tag),",

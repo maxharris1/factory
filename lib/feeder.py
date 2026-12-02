@@ -181,7 +181,7 @@ import sys
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from typing import Literal, NamedTuple, Protocol
+from typing import Literal, NamedTuple, Protocol, TypeVar
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -278,6 +278,9 @@ from lib.queue import (
 )
 from lib.split_parent import close_split_parent, split_evidence
 from lib.ticket_type import TICKET_TYPES
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 FEEDER_TABLE = "feeder_items"
 POLL_TABLE = "feeder_poll"  # one row: when the feeder last read intake
@@ -800,6 +803,23 @@ class LinearIntake(Protocol):
     def post_linear_comment(self, issue_id: str, body: str) -> str: ...
 
 
+class FanOut(Protocol):
+    """Runs read over items, maybe in parallel. Results come back in input
+    order; an Exception a read raises is that item's result."""
+
+    def __call__(self, items: Sequence[_T], read: Callable[[_T], _R]) -> list[_R | Exception]: ...
+
+
+def inline_fan_out(items: Sequence[_T], read: Callable[[_T], _R]) -> list[_R | Exception]:
+    outcomes: list[_R | Exception] = []
+    for item in items:
+        try:
+            outcomes.append(read(item))
+        except Exception as exc:
+            outcomes.append(exc)
+    return outcomes
+
+
 @dataclass(frozen=True)
 class FeedReport:
     fed: tuple[TicketRef, ...] = ()
@@ -1194,6 +1214,7 @@ class Feeder:
         factory_for: Callable[[Project], FactoryContext],
         head: Callable[[], str | None],
         log: Log | None = None,
+        fan_out: FanOut = inline_fan_out,
     ):
         self.queue = queue
         self.config = config
@@ -1202,6 +1223,7 @@ class Feeder:
         self.github = github
         self.linear = linear
         self.factory_for = factory_for
+        self.fan_out = fan_out
         self.log = log or (lambda line: None)
         self._base_notes: set[tuple[str, int, str, str, str]] = set()
         self.ledger: LockLedger | None = None
@@ -1440,12 +1462,13 @@ class Feeder:
     def _contexts(self) -> tuple[list[tuple[Project, FactoryContext]], int]:
         found: list[tuple[Project, FactoryContext]] = []
         errors = 0
-        for project in self.projects:
-            try:
-                found.append((project, self.factory_for(project)))
-            except Exception as exc:
+        projects = self.projects
+        for project, context in zip(projects, self.fan_out(projects, self.factory_for)):
+            if isinstance(context, Exception):
                 errors += 1
-                self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(exc)}")
+                self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(context)}")
+                continue
+            found.append((project, context))
         return found, errors
 
     def _close_split_parents(
@@ -1493,12 +1516,12 @@ class Feeder:
                 triggers.setdefault(parent, []).append(record)
         noted: list[int] = []
         merged_parents: set[int] = set()
-        for issue in sorted(self._merged_issues(repo, unnoted=True)):
-            try:
-                record = self.github.issue_record(repo, issue)
-            except Exception as exc:
+        unnoted = sorted(self._merged_issues(repo, unnoted=True))
+        records = self.fan_out(unnoted, lambda issue: self.github.issue_record(repo, issue))
+        for issue, record in zip(unnoted, records):
+            if isinstance(record, Exception):
                 errors += 1
-                self.log(f"feeder: cannot read merged part {repo}#{issue}: {safe_ship_error(exc)}")
+                self.log(f"feeder: cannot read merged part {repo}#{issue}: {safe_ship_error(record)}")
                 continue
             noted.append(issue)
             parent = split_parent(record.body)
@@ -1556,24 +1579,34 @@ class Feeder:
         errors = 0
         started = self._started()
         rows = self._main_fix_rows()
-        for project, context in contexts:
+        labels = {
+            index: label
+            for index, (project, context) in enumerate(contexts)
+            if not project.linear_project_ids
+            and (label := github_intake_label(project, context.config.tickets)) is not None
+        }
+        reads = [(contexts[index][0].repo, label) for index, label in labels.items()]
+        github = dict(zip(labels, self.fan_out(reads, lambda read: self.github.github_intake(*read))))
+        for index, (project, context) in enumerate(contexts):
             intake = project.intake
             assert intake is not None
-            try:
-                if project.linear_project_ids:
-                    if self.linear is None or intake.linear_state is None:
-                        continue
+            issues: Sequence[IntakeIssue] | Exception
+            if project.linear_project_ids:
+                if self.linear is None or intake.linear_state is None:
+                    continue
+                try:
                     issues = self.linear.linear_intake(
                         project.linear_project_ids, intake.linear_state, intake.linear_assignees
                     )
-                else:
-                    label = github_intake_label(project, context.config.tickets)
-                    if label is None:
-                        continue
-                    issues = self.github.github_intake(project.repo, label)
-            except Exception as exc:
+                except Exception as exc:
+                    issues = exc
+            elif index in github:
+                issues = github[index]
+            else:
+                continue
+            if isinstance(issues, Exception):
                 errors += 1
-                self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(exc)}")
+                self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(issues)}")
                 continue
             read.add(project.repo.lower())
             trusted = intake_trusted(self.config, project)
@@ -1891,8 +1924,7 @@ class Feeder:
     def _main_reads(
         self, contexts: Sequence[tuple[Project, FactoryContext]]
     ) -> tuple[dict[tuple[str, str], _MainLine], int]:
-        lines: dict[tuple[str, str], _MainLine] = {}
-        errors = 0
+        eligible: list[tuple[Project, str, str, tuple[str, ...]]] = []
         for project, context in contexts:
             intake = project.intake
             assert intake is not None
@@ -1901,17 +1933,25 @@ class Feeder:
             if label is None or intake.base_branches or not config.required_checks:
                 continue
             base = project.base_for(None) or config.base_branch
-            try:
-                red = main_red(self.github.base_checks(project.repo, base), config.required_checks)
-                read = MainRead(red, False)
-            except Exception as exc:
+            eligible.append((project, label, base, tuple(config.required_checks)))
+        reds = self.fan_out(
+            [(project.repo, base, required) for project, _, base, required in eligible], self._base_red
+        )
+        lines: dict[tuple[str, str], _MainLine] = {}
+        errors = 0
+        for (project, label, base, required), red in zip(eligible, reds):
+            if isinstance(red, Exception):
                 errors += 1
-                self.log(f"feeder: cannot read main CI for {project.repo}@{base}: {safe_ship_error(exc)}")
+                self.log(f"feeder: cannot read main CI for {project.repo}@{base}: {safe_ship_error(red)}")
                 read = MainRead(None, True)
-            lines[(project.repo.lower(), base)] = _MainLine(
-                project, label, tuple(config.required_checks), read
-            )
+            else:
+                read = MainRead(red, False)
+            lines[(project.repo.lower(), base)] = _MainLine(project, label, required, read)
         return lines, errors
+
+    def _base_red(self, line: tuple[str, str, Sequence[str]]) -> MainRed | None:
+        repo, base, required = line
+        return main_red(self.github.base_checks(repo, base), required)
 
     def _file_main_fixes(self, lines: Mapping[tuple[str, str], _MainLine], now: float) -> int:
         errors = 0
@@ -2167,7 +2207,7 @@ class Feeder:
                 stops[key] = Wait(f"main CI unreadable for {key[1]}")
             else:
                 stops[key] = None if main.read.red is None else main.read.red.wait
-        errors = 0
+        reads: dict[tuple[str, str | None], tuple[str, str, Sequence[str]]] = {}
         for candidate in candidates:
             required = candidate.context.config.required_checks
             base = candidate.base
@@ -2175,18 +2215,22 @@ class Feeder:
                 base is None
                 or not required
                 or candidate.line in stops
+                or candidate.line in reads
                 or candidate.ref in begun
                 or candidate.ref in refused
             ):
                 continue
-            repo = candidate.project.repo
-            try:
-                red = main_red(self.github.base_checks(repo, base), required)
-                stops[candidate.line] = None if red is None else red.wait
-            except Exception as exc:
+            reads[candidate.line] = (candidate.project.repo, base, required)
+        errors = 0
+        for (line, (repo, base, _)), red in zip(
+            reads.items(), self.fan_out(list(reads.values()), self._base_red)
+        ):
+            if isinstance(red, Exception):
                 errors += 1
-                self.log(f"feeder: cannot read main CI for {repo}@{base}: {safe_ship_error(exc)}")
-                stops[candidate.line] = Wait(f"main CI unreadable for {base}")
+                self.log(f"feeder: cannot read main CI for {repo}@{base}: {safe_ship_error(red)}")
+                stops[line] = Wait(f"main CI unreadable for {base}")
+            else:
+                stops[line] = None if red is None else red.wait
         return stops, errors
 
     def _target_holds(
@@ -2200,17 +2244,22 @@ class Feeder:
         holds: dict[Ref, Wait] = {}
         unread: list[Ref] = []
         errors = 0
+        targets: list[tuple[_Candidate, str]] = []
         for candidate in candidates:
             target = candidate.template.target_branch
             if target is None or candidate.ref in begun or candidate.ref in refused:
                 continue
+            targets.append((candidate, target))
+        shas = self.fan_out(
+            [(candidate.project.repo, target) for candidate, target in targets],
+            lambda read: self.github.branch_sha(*read),
+        )
+        for (candidate, target), sha in zip(targets, shas):
             repo = candidate.project.repo
-            try:
-                sha = self.github.branch_sha(repo, target)
-            except Exception as exc:
+            if isinstance(sha, Exception):
                 errors += 1
                 unread.append(candidate.ref)
-                self.log(f"feeder: cannot read target branch {repo}@{target}: {safe_ship_error(exc)}")
+                self.log(f"feeder: cannot read target branch {repo}@{target}: {safe_ship_error(sha)}")
                 holds[candidate.ref] = Wait(f"target branch {target} was not read")
                 continue
             if sha is not None:

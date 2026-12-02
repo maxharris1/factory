@@ -73,3 +73,8 @@
 .fl-feed .ticket{color:var(--text)}
 .fl-feed .what{color:var(--muted)}
 .fl-feed .when{margin-left:auto;color:var(--muted)}
+.fl-intake-btn{min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
+.fl-paused{flex-basis:100%;margin:0;font:12px/1.5 var(--mono);color:var(--warn)}
+.fl-intake{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font:12px/1.5 var(--mono);color:var(--muted)}
+.fl-intake-out.ok{color:var(--ok)}
+.fl-intake-out.bad{color:var(--bad)}

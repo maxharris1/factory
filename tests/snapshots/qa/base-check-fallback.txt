@@ -11,14 +11,14 @@ This lane runs its scenarios at the base commit to show how the base behaves bef
 This lane owns no other scenario.
 
 ## Exact commit
-Test commit `9b8a7c6d5e4f3021fedcba9876543210abcdef01`. It is the base commit of pull request #42, not its head. Fetch it from your clone's `origin` and check it out into a second worktree:
+Test commit `9b8a7c6d5e4f3021fedcba9876543210abcdef01`. It is the base commit of pull request #42, not its head. The commit may already be in your clone. Fetch it from `origin` only when it is missing. Check it out into a second worktree:
 
 ````
-git fetch origin 9b8a7c6d5e4f3021fedcba9876543210abcdef01
+git cat-file -e 9b8a7c6d5e4f3021fedcba9876543210abcdef01^{commit} 2>/dev/null || git fetch origin 9b8a7c6d5e4f3021fedcba9876543210abcdef01
 git worktree add --detach /tmp/lane-worktree 9b8a7c6d5e4f3021fedcba9876543210abcdef01
 ````
 
-Confirm that `git -C /tmp/lane-worktree rev-parse HEAD` prints `9b8a7c6d5e4f3021fedcba9876543210abcdef01`. The clone you started in stays on the base branch. Your rules and commands come from it. You run the app from the second worktree.
+Confirm that `git -C /tmp/lane-worktree rev-parse HEAD` prints `9b8a7c6d5e4f3021fedcba9876543210abcdef01`. A lane never adds a remote, never asks to attach a repository, and never waits for a reply. If the commit still cannot be checked out, write `result.json` with status `BLOCKED` and the git output. Then go straight to Hand-over. The clone you started in stays on the base branch. Your rules and commands come from it. You run the app from the second worktree.
 
 ## Boot
 Run the boot command, from factory.md on the base branch, in the second worktree:
@@ -219,7 +219,7 @@ When every scenario is done, write `/tmp/swarm-42/worker-3/result.json` in this 
 }
 ````
 
-`status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, and `ISSUES` otherwise.
+`status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` otherwise.
 
 ## Hand-over
 Pack the worker folder into one bundle outside it. Post the bundle, then post `result.json`. Each goes through its own signed form. Run these commands in this order:

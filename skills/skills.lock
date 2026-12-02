@@ -578,7 +578,7 @@ files:
   skills/why/references/synthesizer-prompt.md: 11c62671aa7b7a6e3d36929ffe2b59bf95e6ca664eee4d93e6ee527dd3390ddb
 factory:
   factory-builder/SKILL.md: 7810e2528d376f199123d42288f57938e4d9686e869d125b5d777be63a2e75c1
-  factory-qa/SKILL.md: 9824f5b02b7730f17d81248e9d2b9ab562f09598773299a19314183bb9501d2a
+  factory-qa/SKILL.md: 2be9237302e97b7124ab6b86446d95bdcfa269a890364d18df97ab073847a85a
   factory-reviewer/SKILL.md: 4c7c4e5ef0cc8685f0800ad46808316ad5f806a365baae11d01584cbf954ab8c
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: a6000aaafb0cd92f192e8a57f89b3e96a54718af5d51f65741f8ed020f63f7b9

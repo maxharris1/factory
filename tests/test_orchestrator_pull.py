@@ -466,3 +466,77 @@ def test_orchestrator_skill_pinned_and_matches_full_wake_table() -> None:
     unit_text = unit.read_text(encoding="utf-8")
     assert "orch wait orchestrator" in unit_text
     assert "Restart=always" in unit_text
+
+
+def test_stopped_ticket_claimed_stuck_wake_not_reclaimed_after_expiry_or_release(
+    tmp_path: Path,
+) -> None:
+    db, queue, clock = _make_db(tmp_path, now_val=2000.0)
+
+    build_expiry = queue.enqueue(
+        JobRequest(
+            repo=REPO,
+            ticket_id="42",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-42",
+            timeout_seconds=300,
+        ),
+        dedupe_key="build:42",
+    )
+    running_expiry = queue.claim("claude")
+    assert running_expiry is not None and running_expiry.id == build_expiry.id
+    stuck_expiry = _make_job(queue, action="stuck", ticket_id="42", source_comment_id="stuck-42")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, stuck_expiry, "lk-stuck-42", now=clock[0])
+        conn.commit()
+    claimed_expiry = claim_next(db, claimer="orch-a", lease_seconds=30, now=lambda: clock[0])
+    assert claimed_expiry is not None and claimed_expiry.job_id == stuck_expiry.id
+
+    assert queue.stop(running_expiry.id, actor="max").outcome == "stopped"
+    clock[0] += 60.0
+    assert claim_next(db, claimer="orch-b", lease_seconds=30, now=lambda: clock[0]) is None
+    with sqlite3.connect(db) as conn:
+        remaining = conn.execute(
+            "SELECT job_id FROM driver_inbox WHERE job_id = ?",
+            (stuck_expiry.id,),
+        ).fetchall()
+    assert remaining == []
+
+    build_release = queue.enqueue(
+        JobRequest(
+            repo=REPO,
+            ticket_id="43",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-43",
+            timeout_seconds=300,
+        ),
+        dedupe_key="build:43",
+    )
+    running_release = queue.claim("claude")
+    assert running_release is not None and running_release.id == build_release.id
+    stuck_release = _make_job(queue, action="stuck", ticket_id="43", source_comment_id="stuck-43")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, stuck_release, "lk-stuck-43", now=clock[0])
+        conn.commit()
+    claimed_release = claim_next(db, claimer="orch-a", lease_seconds=30, now=lambda: clock[0])
+    assert claimed_release is not None and claimed_release.job_id == stuck_release.id
+
+    assert queue.stop(running_release.id, actor="max").outcome == "stopped"
+    assert (
+        release_wake(
+            db,
+            claimed_release.job_id,
+            lease_token=claimed_release.lease_token,
+            now=lambda: clock[0],
+        )
+        is True
+    )
+    assert claim_next(db, claimer="orch-b", lease_seconds=30, now=lambda: clock[0]) is None
+    with sqlite3.connect(db) as conn:
+        remaining = conn.execute(
+            "SELECT job_id FROM driver_inbox WHERE job_id = ?",
+            (stuck_release.id,),
+        ).fetchall()
+    assert remaining == []

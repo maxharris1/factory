@@ -222,9 +222,14 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
     return (
         "## Exact commit\n"
         f"Test commit `{sha}`. It is {kind.commit_label.format(pr=facts.pr)}. "
-        "Fetch it from your clone's `origin` and check it out into a second worktree:\n\n"
-        + fenced(f"git fetch origin {sha}\ngit worktree add --detach {WORKTREE} {sha}")
+        "The commit may already be in your clone. Fetch it from `origin` only when it is missing. "
+        "Check it out into a second worktree:\n\n"
+        + fenced(f"git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch origin {sha}\n"
+                 f"git worktree add --detach {WORKTREE} {sha}")
         + f"\n\nConfirm that `git -C {WORKTREE} rev-parse HEAD` prints `{sha}`. "
+        "A lane never adds a remote, never asks to attach a repository, and never waits for a reply. "
+        f"If the commit still cannot be checked out, write `{RESULT}` with status `BLOCKED` and the git output. "
+        "Then go straight to Hand-over. "
         "The clone you started in stays on the base branch. Your rules and commands come from it. "
         "You run the app from the second worktree."
     )
@@ -449,7 +454,8 @@ def _result(facts: LaneFacts, kind: _Kind) -> str:
         "with its value. Give a scenario with no failure an empty `findings` list.\n\n"
         + fenced(json.dumps(skeleton, indent=2, ensure_ascii=False))
         + "\n\n`status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or "
-        "the health check failed after its one recovery, and `ISSUES` otherwise."
+        "the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` "
+        "otherwise."
     )
 
 

@@ -13,6 +13,7 @@ from lib.dashboard_pages import ci, efficiency, lanes, machine, mc_shell, shell,
 from lib.dashboard_pages.common import (
     _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, ticket_page_href,
 )
+from lib.dashboard_pages.report import _utc
 from lib.dashboard_static import read_asset
 
 
@@ -271,7 +272,10 @@ def working_now(snapshot: dict) -> str:
         f'<b class="ok">{len(snapshot["running"])}</b> running · <b{warn}>{held}</b> held · '
         f"<b>{idle}</b> idle · <b>{len(snapshot['queued'])}</b> queued"
     )
-    return _panel("fl-work", "Working now", "".join(rows), count_html=count, extra="fl-work")
+    intake = snapshot.get("intake") or {}
+    paused = (f'<p class="fl-paused">Intake paused since {_utc(intake["since"])} by {_e(intake["by"])}. '
+              "Tickets in flight keep going.</p>") if intake.get("paused") else ""
+    return _panel("fl-work", "Working now", paused + "".join(rows), count_html=count, extra="fl-work")
 
 
 def _room(entry: dict, now: float) -> Room:

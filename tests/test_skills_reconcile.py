@@ -84,7 +84,7 @@ def test_a_failed_install_skills_is_retried_once_the_checkout_is_current(
               owner=lambda _: True, install=installer)
 
     first = self_deploy.deploy(box, tmp_path / "state", **kw)
-    assert first.kind == self_deploy.DEPLOYED
+    assert (first.kind, first.detail) == (self_deploy.INSTALL_FAILED, "orch install-skills exited 1")
     assert git(box, "rev-parse", "HEAD") == git(upstream, "rev-parse", "HEAD")
     assert codes == [1]
     log = (tmp_path / "state" / self_deploy.INSTALL_LOG).read_text(encoding="utf-8")
@@ -451,7 +451,7 @@ def test_an_install_skills_retry_runs_while_the_box_runs_a_job(
     kw = dict(device="box", environ=environ, webhook=Webhook(), now=1000,
               owner=lambda _: True, install=installer)
     first = self_deploy.deploy(box, tmp_path / "state", **kw)
-    assert first.kind == self_deploy.DEPLOYED
+    assert (first.kind, first.detail) == (self_deploy.INSTALL_FAILED, "orch install-skills exited 1")
     assert calls == [({}, 1)]
     shutil.rmtree(conflict)
     enqueue(queue, "1")

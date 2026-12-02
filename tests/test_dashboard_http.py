@@ -269,6 +269,7 @@ import errno
 import json
 import re
 import sys
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(ROOT))
@@ -332,6 +333,10 @@ class FakeGitHub(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.comment_hold: threading.Event | None = None
         self.comment_held = threading.Event()
+        self.issues: dict[tuple[str, int], dict] = {}
+        self.repo_labels: dict[str, set[str]] = {}
+        self.label_writes: list[tuple[str, int, list[str], str]] = []
+        self.cut: str | None = None
 
     @property
     def base(self) -> str:
@@ -342,10 +347,17 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
-    def _reply(self, code: int, payload: dict) -> None:
+    def _reply(self, code: int, payload: dict | list) -> None:
         data = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        fake: FakeGitHub = self.server  # type: ignore[assignment]
+        if fake.cut is not None and re.fullmatch(fake.cut, f"{self.command} {self.path}"):
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n" % len(data) + data[:1])
+            self.close_connection = True
+            return
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -392,7 +404,52 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
                 assert hold.wait(5)
             self._reply(200, payload)
             return
+        if self._token() in IDENTITIES and self._issues_get(fake):
+            return
         self._reply(404, {"message": "Not Found"})
+
+    def _issue_json(self, repo: str, number: int, issue: dict) -> dict:
+        found = {
+            "number": number, "state": issue["state"], "title": issue.get("title", ""),
+            "body": issue.get("body", ""), "created_at": "2026-11-12T20:00:00Z",
+            "updated_at": f"2026-11-12T20:{len(issue['events']):02d}:00Z",
+            "html_url": f"https://github.com/{repo}/issues/{number}",
+            "labels": [{"name": name} for name in issue["labels"]],
+        }
+        return {**found, "pull_request": {}} if issue.get("pull") else found
+
+    def _issues_get(self, fake: FakeGitHub) -> bool:
+        path, _, query = self.path.partition("?")
+        params = dict(item.partition("=")[::2] for item in query.split("&") if item)
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues", path)
+        if found:
+            label = urllib.parse.unquote(params.get("labels", ""))
+            self._reply_list([
+                self._issue_json(repo, number, issue)
+                for (repo, number), issue in sorted(fake.issues.items())
+                if repo == found[1] and issue["state"] == params.get("state")
+                and label in issue["labels"]
+            ])
+            return True
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)(/events)?", path)
+        if found and (found[1], int(found[2])) in fake.issues:
+            issue = fake.issues[(found[1], int(found[2]))]
+            if found[3]:
+                self._reply_list([{"event": "labeled", "label": {"name": name}, "actor": {"login": actor}}
+                                  for name, actor in issue["events"]])
+            else:
+                self._reply(200, self._issue_json(found[1], int(found[2]), issue))
+            return True
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/labels", path)
+        if found:
+            size, page = int(params.get("per_page", "30")), int(params.get("page", "1"))
+            names = sorted(fake.repo_labels.get(found[1], set()))
+            self._reply_list([{"name": name} for name in names[(page - 1) * size:page * size]])
+            return True
+        return False
+
+    def _reply_list(self, payload: list) -> None:
+        self._reply(200, payload)
 
     def do_POST(self) -> None:
         fake: FakeGitHub = self.server  # type: ignore[assignment]
@@ -429,6 +486,19 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
                 "html_url": f"https://github.com/{found[1]}/issues/{found[2]}#issuecomment-{number}",
                 "user": {"login": login}, "performed_via_github_app": app,
             })
+            return
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)/labels", self.path)
+        if found and token in IDENTITIES and IDENTITIES[token][0] == 200:
+            login = IDENTITIES[token][1]["login"]
+            names = json.loads(raw)["labels"]
+            with fake.lock:
+                issue = fake.issues[(found[1], int(found[2]))]
+                fake.label_writes.append((found[1], int(found[2]), names, login))
+                for name in names:
+                    if name not in issue["labels"]:
+                        issue["labels"].append(name)
+                        issue["events"].append((name, login))
+                self._reply_list([{"name": name} for name in issue["labels"]])
             return
         self._reply(401, {"message": "Bad credentials"})
 

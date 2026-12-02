@@ -2818,6 +2818,22 @@ The server posts the comment as Max; no bot posts on his behalf.
    or the error code) and the comment URL. The words, token, cookie and
    CSRF are never written. Requests refused before that (no session, a bad
    CSRF, origin or content type) write no line.
+5. `POST /api/label` `{op: "ready", ref: "<owner/repo>#<n>"}` is on
+   whenever `/api/act` is. It adds the project's ready label (the exact
+   name whose sha256 starts with `projects[].ready.label_hash` in
+   `status.json`, since `label` may be shown redacted) to an open GitHub blocker
+   with Max's token, so the feeder takes the issue in. It refuses, writing
+   nothing, a ref no waiting feeder item names as an open blocker (404
+   `not-in-snapshot`), a Linear key (400 `linear-ref`), a session that is
+   not the approver (403 `not-approver`), a project with no ready label
+   (409 `no-ready-label`), a login the project's intake does not trust
+   (403 `not-trusted`), a pull request (409 `pull-request`), a closed issue
+   (409 `closed`) and a label the repo does not have (409
+   `no-such-label`). An issue that already carries the label answers 200
+   `already` and writes nothing; a write answers 201 `labelled`. Each
+   request that reaches the route with a valid session and CSRF appends one
+   audit line: time, login, op, ref, the shown label and the result
+   (`internal` when the handler fails unexpectedly).
 
 ## Local config overlay
 

@@ -942,7 +942,7 @@ def _skip_reason(role: DrawRole, guards: GuardFacts, tracked: HarnessShares | No
         return None
     if _low_headroom(guards, tracked):
         return "low-headroom"
-    if role == "build" and guards.builds_in_flight >= tracked.max_builds_in_flight:
+    if role == "build" and 0 < tracked.max_builds_in_flight <= guards.builds_in_flight:
         return "builds-in-flight"
     return None
 

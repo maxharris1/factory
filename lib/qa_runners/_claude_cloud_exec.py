@@ -248,6 +248,7 @@ class LaunchRequest:
     repo_cache: str
     lane_id: str
     accounts: tuple[LaunchAccount, ...] = (LaunchAccount(),)
+    commits: tuple[str, ...] = ()
     model: str | None = None
     claude_binary: str = DEFAULT_CLAUDE_BINARY
     git_binary: str = DEFAULT_GIT_BINARY
@@ -1022,7 +1023,9 @@ def _prepare_checkout(
     env: Mapping[str, str],
     home: Path,
 ) -> Path:
-    temp_ref = f"refs/factory-qa/{_lane_stem(req.lane_id)}/base"
+    lane_refs = f"refs/factory-qa/{_lane_stem(req.lane_id)}"
+    temp_ref = f"{lane_refs}/base"
+    commit_refs = [f"{lane_refs}/c{index}" for index in range(len(req.commits))]
 
     def git(*args: str | bytes, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
         return _run_git_bytes(req.git_binary, args, cwd=cwd, env=env, timeout=req.git_timeout)
@@ -1032,6 +1035,10 @@ def _prepare_checkout(
         if proc.returncode != 0:
             _raise_git_error(_git_subcommand(args), proc)
         return proc.stdout.decode("utf-8", errors="replace").strip()
+
+    def drop_export_tags(repo: Path) -> None:
+        for tag in git_ok("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=repo).split():
+            git_ok("update-ref", "-d", tag, cwd=repo)
 
     with _file_lock(cache_lock):
         cache_st = _lstat_if_exists(repo_cache)
@@ -1051,6 +1058,7 @@ def _prepare_checkout(
             git_ok("clone", "--bare", "--", req.remote_url, str(repo_cache))
         else:
             git_ok("remote", "set-url", "origin", "--", req.remote_url, cwd=repo_cache)
+            drop_export_tags(repo_cache)
 
         if _SHA.fullmatch(req.base_ref):
             branch_ref = f"refs/heads/{req.base_ref}"
@@ -1070,6 +1078,8 @@ def _prepare_checkout(
             is_branch = True
 
         try:
+            for ref, sha in zip(commit_refs, req.commits):
+                git_ok("fetch", "origin", f"+{sha}:{ref}", cwd=repo_cache)
             base_sha = git_ok("rev-parse", "--verify", f"{temp_ref}^{{commit}}", cwd=repo_cache)
             checkout_st = _lstat_if_exists(checkout)
             git_dir_st = (
@@ -1092,6 +1102,7 @@ def _prepare_checkout(
                 staging.rename(checkout)
             git_ok("config", "remote.origin.url", req.remote_url, cwd=checkout)
             git_ok("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=checkout)
+            drop_export_tags(checkout)
             git_ok(
                 "fetch",
                 "--force",
@@ -1100,11 +1111,18 @@ def _prepare_checkout(
                 f"+{temp_ref}:refs/remotes/origin/{req.base_ref}",
                 cwd=checkout,
             )
+            drop_export_tags(checkout)
+            for ref, sha in zip(commit_refs, req.commits):
+                git_ok(
+                    "fetch", "--no-tags", "--no-recurse-submodules", str(repo_cache),
+                    f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout,
+                )
         finally:
-            try:
-                git("update-ref", "-d", temp_ref, cwd=repo_cache)
-            except _ExecError:
-                pass
+            for ref in (temp_ref, *commit_refs):
+                try:
+                    git("update-ref", "-d", ref, cwd=repo_cache)
+                except _ExecError:
+                    pass
 
     _clear_checkout_git_state(checkout)
     _unset_local_git_config(checkout, git, "core.worktree")
@@ -1172,12 +1190,19 @@ def _parse_launch_request(raw: Mapping[str, object]) -> LaunchRequest:
         repo_cache=_validate_single_line_str(raw.get("repo_cache"), "repo_cache"),
         lane_id=_validate_single_line_str(raw.get("lane_id"), "lane_id"),
         accounts=_parse_launch_accounts(raw.get("accounts", [{}])),
+        commits=_parse_commits(raw.get("commits", [])),
         model=model,
         claude_binary=_str_or_default(raw, "claude_binary", DEFAULT_CLAUDE_BINARY),
         git_binary=_str_or_default(raw, "git_binary", DEFAULT_GIT_BINARY),
         timeout=_validate_timeout(raw.get("timeout"), "timeout", DEFAULT_LAUNCH_TIMEOUT),
         git_timeout=_validate_timeout(raw.get("git_timeout"), "git_timeout", DEFAULT_GIT_TIMEOUT),
     )
+
+
+def _parse_commits(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(sha, str) and _SHA.fullmatch(sha) for sha in raw):
+        raise _ExecError("invalid_request", "commits must be a list of 40-character lowercase hex shas")
+    return tuple(raw)
 
 
 def _parse_launch_accounts(raw: object) -> tuple[LaunchAccount, ...]:

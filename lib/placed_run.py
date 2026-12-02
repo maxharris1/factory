@@ -94,7 +94,14 @@ from lib.job_state import (
 )
 from lib.machines_yml import Device, MachinesConfig
 from lib.process_tree import run_tag, scope_of, scope_unit
-from lib.queue import SLOTS_TABLE, Proof, QueueError, SQLiteJobQueue, require_proof
+from lib.queue import (
+    SLOTS_TABLE,
+    Proof,
+    QueueError,
+    SQLiteJobQueue,
+    refuse_cancelled,
+    require_proof,
+)
 from lib.remote import (
     ENV_FILE,
     GONE,
@@ -381,6 +388,7 @@ class PlacedRun:
             with self.pool.queue.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 require_proof(connection, job_id, self.proof)
+                refuse_cancelled(connection, job_id)
                 slot = connection.execute(
                     f"SELECT runner_pid, worker_pid FROM {SLOTS_TABLE} WHERE job_id = ?",
                     (job_id,),

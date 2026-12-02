@@ -290,9 +290,9 @@ once() {
     before="$(head_sha)"
     with_webhook_env "$ORCH" heal deploy --state "$STATE" >>"$LOG" 2>&1 8>&- </dev/null ||
         say "orch heal deploy exited $?; healing anyway" >>"$LOG"
-    after="$(head_sha)"
-    "$ORCH" settings apply --state "$STATE" >>"$LOG" 2>&1 8>&- </dev/null ||
+    with_webhook_env "$ORCH" settings apply --state "$STATE" >>"$LOG" 2>&1 8>&- </dev/null ||
         say "orch settings apply exited $?; healing anyway" >>"$LOG"
+    after="$(head_sha)"
     "$ORCH" health --json 2>>"$LOG" 8>&- | with_webhook_env "$ORCH" heal --health-json - --state "$STATE" 8>&-
     statuses=("${PIPESTATUS[@]}")
     factory_detach "$ORCH" heal devices --state "$STATE" >>"$LOG" 2>&1 </dev/null 8>&- 9>&-
