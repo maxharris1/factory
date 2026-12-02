@@ -588,3 +588,19 @@ def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(
     sent = out["steps"][-1]
     assert [post["body"]["body"] for post in sent["posts"]] == ["looks good"]
     assert sent["draft"] == "unsent follow-up"
+
+
+TICKET_SAMPLES = ("factory#2045", "#2045", "#2129", "3f715b63", "6450e951", "$2.21", "Pool claude-cloud", "14m 59s",
+                  "19s ago", "claude-opus-5-5", "3.8M", "Stop this job", "Hold at ship", "696eb5ac")
+
+
+@needs_node
+@pytest.mark.parametrize("kind", list(TRACKED))
+def test_the_story_shows_real_snapshot_data_only(tmp_path: Path, kind: str) -> None:
+    snapshot = _with_ci(_fixture(tmp_path), "601")
+    markup = _story(tmp_path, snapshot, _query(TRACKED[kind]))
+    assert "st-page" in markup
+    text = _text(markup)
+    assert not re.search(r"\[[^\]]*\]", text), re.search(r"\[[^\]]*\]", text)
+    assert not re.search(r"\bNEW\b", text)
+    assert [sample for sample in TICKET_SAMPLES if sample in text] == []
