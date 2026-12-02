@@ -1488,11 +1488,22 @@ def test_this_repo_turns_the_rule_engine_on() -> None:
 
 
 def test_this_repo_runs_live_app_qa_in_report_mode() -> None:
+    from lib.feeder_gates import path_matches
+
     config, findings = parse_factory_md(ROOT_FACTORY_MD)
     assert findings == []
     qa = config.qa
     assert (qa.gate, qa.visual_hold) == ("report", False)
-    assert [(runner.name, runner.environment) for runner in qa.runners] == [("claude-cloud", "factory-qa")]
+    assert [(runner.name, runner.environment) for runner in qa.runners] == [
+        ("claude-cloud", "factory-qa"),
+        ("cursor-cloud", "factory-qa"),
+    ]
+    assert qa.paths
+    assert path_matches(qa.paths, "lib/dashboard_pages/floor.py")
+    assert path_matches(qa.paths, "lib/dashboard_static/js/inbox.js")
+    assert path_matches(qa.paths, "deploy/factory-dashboard-http.py")
+    assert not path_matches(qa.paths, "lib/qa_cloud.py")
+    assert not path_matches(qa.paths, "docs/SPEC.md")
     assert qa.lane.base_url.startswith("http://127.0.0.1:")
 
 

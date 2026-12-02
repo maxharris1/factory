@@ -33,10 +33,18 @@ qa:
   enabled: true
   gate: report
   visual_hold: false
-  runners: [claude-cloud]
+  runners: [claude-cloud, cursor-cloud]
   claude_cloud:
     environment: factory-qa
+  cursor_cloud:
+    environment: factory-qa
   profile: none
+  paths:
+    - deploy/factory-dashboard-http.py
+    - deploy/qa-dashboard-lane.py
+    - lib/dashboard*.py
+    - lib/dashboard_pages/**
+    - lib/dashboard_static/**
   lanes: 1
   lane:
     boot: python3 -m pip install -q --target /tmp/factory-qa-lane/pkgs -r requirements.txt && PYTHONPATH=/tmp/factory-qa-lane/pkgs python3 deploy/qa-dashboard-lane.py
@@ -63,7 +71,7 @@ One reviewer from a different model family than the builder (Codex Bot) gives th
 The blocking bar is `review.block_on: user-impact` (issue #490). A reviewer REVISEs only for an unmet acceptance criterion, a failed gate (a test, check or build that fails on this head), a bug a user or the factory would hit in normal operation on a path this PR changed, or a shipped doc this PR made wrong. Every other finding is `[follow-up]` from round 1. From round 2, a round checks the fix. The poller parks a trusted verdict's `[follow-up]` findings on one unlabelled issue per PR (issue #492), blocked by the PR. Later rounds add a comment to that issue while it is open and has no intake label. The `done` wake names it, so Grok Bot, the orchestrator, triages it. `review.followup_from_round: 4` still decides when a variant of a rule an earlier round raised stops blocking. From round 4, such a variant is `[follow-up]`. In rounds 2 and 3, the brief still tells the reviewer that a blocker breaking an earlier blocker's rule sets `repeat=`. Review goes on while the open blocking findings shrink to a new low, and one flat round (no new low) may still continue. Two flat rounds in a row, or a flat round that carries a blocker from the round before, stop the review; a `repeat=` that names an older round does not stop it alone.
 
 ## Ship
-`ship: handoff`, `finish_line: merge`. Nothing ships before CI is green on the approved head, even though the review may start before CI finishes. An APPROVE on red CI queues a CI fix instead, and that fix is a gate retry, not a review round. On APPROVE of the covered head with green CI, the poller marks a draft PR ready and labels it `orch:state/merge-queue`. It then keeps watching the PR until it merges or closes. When the PR conflicts with `main`, the poller queues a Claude `update-from-main` job; an update that only takes one side of each conflict (or both sides, in a `shared_paths` file) keeps the approval, and any other update goes back to Codex for review. The poller squash-merges approved PRs one at a time, oldest approval first, and wakes Grok Bot (Factory) with a `done` wake once a PR is merged. Do not merge these PRs by hand. Two failed updates mark the ticket stuck (`update-failed-2`) and ask Max. Live App QA runs in report mode on the claude-cloud runner, posts its result, and does not gate a ship or hold a PR for visual review.
+`ship: handoff`, `finish_line: merge`. Nothing ships before CI is green on the approved head, even though the review may start before CI finishes. An APPROVE on red CI queues a CI fix instead, and that fix is a gate retry, not a review round. On APPROVE of the covered head with green CI, the poller marks a draft PR ready and labels it `orch:state/merge-queue`. It then keeps watching the PR until it merges or closes. When the PR conflicts with `main`, the poller queues a Claude `update-from-main` job; an update that only takes one side of each conflict (or both sides, in a `shared_paths` file) keeps the approval, and any other update goes back to Codex for review. The poller squash-merges approved PRs one at a time, oldest approval first, and wakes Grok Bot (Factory) with a `done` wake once a PR is merged. Do not merge these PRs by hand. Two failed updates mark the ticket stuck (`update-failed-2`) and ask Max. Live App QA runs in report mode on the `claude-cloud` and `cursor-cloud` runners for diffs touching `qa.paths` (the Mission Control dashboard surface), posts its result, and does not gate a ship or hold a PR for visual review.
 
 ## Context
 - PRs target `main`. Tickets enter the queue like any other project's: the feeder picks up an issue labelled `factory:ready`, opens its PR on `factory/issue-<n>`, Grok Bot posts the `brief` and `go`, and the build, review and fix jobs go through `orch wait`.
