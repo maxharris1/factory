@@ -2,11 +2,16 @@
 
 Each class in `CLASSES` sweeps one kind of leftover under its own caps:
 
-- job-checkouts: `orch cleanup run --backlog` (lib/job_cleanup.py, #928) on
-  every target in machines.yml. Finished jobs past a 6 h grace lose their
-  checkout; their logs and handoffs move to `jobs-kept/<id>/`, and
-  `jobs-kept/` keeps each bot's newest 15 archives, none older than 1 d; the
-  pruned archives count in the class. Live, retry-held and recent jobs stay.
+- job-checkouts: lib/job_cleanup.py's backlog sweep (#928) over every bot
+  login and work root of every target in machines.yml (harnesses sharing
+  both are swept once), each running
+  `orch prune device --jobs-root ROOT` with the owner guard, so a bot locks
+  and prunes only the job dirs it owns; logins sharing a root run one after
+  another, and a `not-owner` another login on that root removed or kept is
+  not reported. Finished jobs past a 6 h grace lose their checkout; their
+  logs and handoffs move to `jobs-kept/<id>/`, and `jobs-kept/` keeps each
+  bot's newest 15 archives, none older than 1 d; the pruned archives count in
+  the class. Live, retry-held and recent jobs stay.
 - db-copies: unlabelled orch.db copies (`orch.db.bak-*`, `orch.db.pre-*`,
   `pre-*`) beside orch.db and beside the rolling backup
   (lib/state_backup.py `prune_unlabelled`). The newest 5 per directory and
@@ -21,6 +26,13 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   lanes, sessions and repos) is aged and removed under that lock, which the
   prune creates when missing as the producer does; an entry whose lock is
   held stays.
+- tmp: this user's top-level `/tmp` entries untouched 6 h. System entries
+  (`.*-unix`, `systemd-private-*`, `ssh-*`, `tmux-*`, `orch-ssh-*`,
+  `snap-private-tmp`, `wsl*`, `.wsl*`), a tree holding a socket, a name
+  containing a queued or running job id, and a tree with another user's file
+  stay; an entry that is, holds or sits inside a qa-scratch root, lock files
+  and other users' entries are not listed. Active job ids come from orch.db
+  once per run; when it cannot be read the class fails and removes nothing.
 - npm: `~/.npm/_cacache` while over 1 GiB; `_npx/*` untouched 7 d.
 - playwright: `~/.cache/ms-playwright/<browser>-<rev>` untouched 7 d, except
   each browser's newest rev.
@@ -38,15 +50,17 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   `unreadable`; both leave the other homes swept.
 - bot-homes (#2286): each bot login on the orch host (`device_deploy.targets`
   on machines.yml's `orch_host`), reached over its ssh login as
-  `orch cleanup` does. There `orch prune device [--dry-run]`, from the bot's
-  own checkout, sweeps the bot's own trees and prints one `orch-prune:` JSON
-  line with each device class's result:
+  `orch cleanup` does. There `orch prune device [--dry-run] [--active IDS]`,
+  from the bot's own checkout, sweeps the bot's own trees and prints one
+  `orch-prune:` JSON line with each device class's result:
   - qa-claude: `~/factory-work/qa-claude/checkouts/*/*` untouched 72 h under
     its checkout lock, then `qa-claude/repos/*.git` untouched 14 d under its
     cache lock while none of that repo's checkouts is left (lock paths from
     lib/qa_runners/_claude_cloud_exec.py). `launches/` is never a candidate.
     An interrupted `.<name>.init` staging is aged under its checkout's lock
     too. A directory named `*.lock` is a repo or checkout, not a lock file.
+  - tmp: the bot's own `/tmp` entries under the tmp rules above, with the
+    host's active job ids; without them (orch.db unreadable) it fails.
   - npm, playwright, deno: the bot's caches under the caps above.
   Before a class lists anything, each fixed directory from `$HOME` down to
   its root (`factory-work`, `qa-claude`, `checkouts`, `repos`; `.npm`,
@@ -60,13 +74,14 @@ An entry is aged after its locks are taken, and kept `unreadable` when any
 part of its tree cannot be read.
 
 The host classes delete through `_remove`, which refuses a symlinked root, a
-root another user owns, an entry that escapes the root, is a symlink or
-reaches another filesystem, and an entry a process of this user holds open
-(`job_cleanup.jobs_held_open` on the entry's parent); a failed hold scan
-keeps everything. The open-file scan and then the runner-worker scan run for
-each entry before its tree is opened, and again after it is opened and
-immediately before rmtree. A held entry keeps its permissions: a tree held
-only once opened gets its directory modes back.
+root another user owns unless it is sticky and the entry is this user's, an
+entry that escapes the root, is a symlink or reaches another filesystem, and
+an entry a process of this user holds open (`job_cleanup.jobs_held_open` on
+the entry's parent); a failed hold scan keeps everything. The open-file scan
+and then the runner-worker scan run for each entry before its tree is opened,
+and again after it is opened and immediately before rmtree. A held entry
+keeps its permissions: a tree held only once opened gets its directory modes
+back.
 
 The run holds `wsl-prune.lock` beside orch.db; when another prune holds it,
 the run ends at once with exit 75. It prints `/` used before and after and
@@ -80,20 +95,22 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import fnmatch
 import functools
 import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -108,6 +125,9 @@ LOCK = "wsl-prune.lock"
 DEVICE_MARK = "orch-prune:"
 QA_CLAUDE = Path("factory-work") / "qa-claude"
 TMP = Path("/tmp")
+TMP_AGE = 6 * 3600
+TMP_SYSTEM = (".*-unix", "systemd-private-*", "ssh-*", "tmux-*", "orch-ssh-*", "snap-private-tmp",
+              "wsl*", ".wsl*")
 GIB = 2**30
 DAY = 86400
 
@@ -139,9 +159,10 @@ RUNNER_WORKER = "Runner.Worker"
 class Context:
     now: float
     dry_run: bool
+    active: frozenset[str] | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class HostContext(Context):
     db: Path
     machines: Path | None
@@ -198,10 +219,26 @@ class RunReport:
     classes: dict[str, ClassResult]
 
 
+def jobs_script(target: Target, owner_guard: bool) -> str:
+    body = PICK_PYTHON + ('cd -- "$1" || exit 3; '
+                          'exec "$py" ./bin/orch prune device --jobs-root "$2"')
+    return _login(body, "orch-prune", (target.checkout, target.remote.workdir_root))
+
+
 def _job_checkouts(ctx: HostContext) -> ClassResult:
-    outcomes = job_cleanup.run(ctx.db, health.load_machines(ctx.machines), ctx.transport,
-                               now=ctx.now, grace_hours=job_cleanup.DEFAULT_GRACE_HOURS,
-                               dry_run=ctx.dry_run)
+    config = health.load_machines(ctx.machines)
+    logins: dict[tuple[str, str, str], Target] = {}
+    for target in targets(config):
+        logins.setdefault((target.device, target.remote.user, target.remote.workdir_root), target)
+    outcomes = job_cleanup.run(ctx.db, config, ctx.transport, now=ctx.now,
+                               grace_hours=job_cleanup.DEFAULT_GRACE_HOURS, dry_run=ctx.dry_run,
+                               sweep=list(logins.values()), script=jobs_script)
+    claimed: dict[tuple[str, str], set[str]] = {}
+    for target, outcome in outcomes:
+        if not isinstance(outcome, str):
+            claimed.setdefault((target.device, target.remote.workdir_root), set()).update(
+                outcome.removed, (job_id for job_id, reason in outcome.kept.items()
+                                  if reason != job_cleanup.NOT_OWNER))
     removed: dict[str, int] = {}
     kept: dict[str, str] = {}
     errors = []
@@ -212,10 +249,12 @@ def _job_checkouts(ctx: HostContext) -> ClassResult:
             continue
         if outcome.failed:
             errors.append(f"{label}: {outcome.failed}")
+        others = claimed[(target.device, target.remote.workdir_root)]
         removed.update({f"{label}: {job_id}": size for job_id, size in outcome.removed.items()})
         removed.update({f"{label}: {job_leftovers.KEPT_ROOT}/{job_id}": size
                         for job_id, size in outcome.pruned.items()})
-        kept.update({f"{label}: {job_id}": reason for job_id, reason in outcome.kept.items()})
+        kept.update({f"{label}: {job_id}": reason for job_id, reason in outcome.kept.items()
+                     if reason != job_cleanup.NOT_OWNER or job_id not in others})
     return ClassResult.of(removed, kept, ctx.dry_run, errors)
 
 
@@ -233,19 +272,40 @@ def _raise(error: OSError) -> None:
     raise error
 
 
+def _tree(entry: Path) -> Iterator[os.stat_result]:
+    info = os.lstat(entry)
+    yield info
+    if stat.S_ISDIR(info.st_mode):
+        for here, directories, files in os.walk(entry, onerror=_raise):
+            for name in (*directories, *files):
+                yield os.lstat(os.path.join(here, name))
+
+
 def _young(entry: Path, now: float, seconds: float) -> str | None:
     try:
-        info = os.lstat(entry)
-        newest = info.st_mtime
-        if stat.S_ISDIR(info.st_mode):
-            for here, directories, files in os.walk(entry, onerror=_raise):
-                for name in (*directories, *files):
-                    newest = max(newest, os.lstat(os.path.join(here, name)).st_mtime)
+        newest = max(info.st_mtime for info in _tree(entry))
     except FileNotFoundError:
         return "young"
     except OSError:
         return "unreadable"
     return "young" if now - newest < seconds else None
+
+
+def _tmp_reason(entry: Path, now: float) -> str | None:
+    me = os.getuid()
+    socket = foreign = False
+    newest = 0.0
+    try:
+        for info in _tree(entry):
+            socket |= stat.S_ISSOCK(info.st_mode)
+            foreign |= info.st_uid != me
+            newest = max(newest, info.st_mtime)
+    except FileNotFoundError:
+        return "young"
+    except OSError:
+        return "unreadable"
+    return ("socket" if socket else "not-owner" if foreign
+            else "young" if now - newest < TMP_AGE else None)
 
 
 def _take_lock(stack: ExitStack, lock: Path, *, create: bool) -> bool:
@@ -315,9 +375,20 @@ def _is_lock(entry: Path) -> bool:
         return False
 
 
+def _mine(path: Path) -> bool:
+    try:
+        return os.lstat(path).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def _docker_root() -> Path:
+    return Path(os.environ.get("ORCH_QA_DOCKER_WORK_ROOT") or TMP / "factory-qa-lanes")
+
+
 def _qa_scratch(ctx: Context) -> ClassResult:
-    docker_root = Path(os.environ.get("ORCH_QA_DOCKER_WORK_ROOT") or TMP / "factory-qa-lanes")
-    roots = {TMP / name: locks for name, locks in QA_LOCKS.items()} | {docker_root: {"*": _no_lock}}
+    roots = ({TMP / name: locks for name, locks in QA_LOCKS.items()}
+             | {_docker_root(): {"*": _no_lock}})
     candidates = []
     for root, locks in roots.items():
         if not os.path.lexists(root):
@@ -332,6 +403,22 @@ def _qa_scratch(ctx: Context) -> ClassResult:
             for pattern, locks_of in locks.items() for entry in sorted(root.glob(pattern))
             if not _is_lock(entry)]
     return _settle(ctx, candidates)
+
+
+def _tmp(ctx: Context) -> ClassResult:
+    if ctx.active is None:
+        return ClassResult.of({}, {str(TMP): "error: active jobs unknown"}, ctx.dry_run, [])
+    scratch = {path for root in (*(TMP / name for name in QA_LOCKS), _docker_root())
+               for path in (root, Path(os.path.realpath(root)))}
+    return _settle(ctx, [
+        Candidate(TMP, entry.name,
+                  "system" if any(fnmatch.fnmatchcase(entry.name, name) for name in TMP_SYSTEM)
+                  else "active-job" if any(job_id in entry.name for job_id in ctx.active)
+                  else None,
+                  under_lock=(functools.partial(_tmp_reason, entry, ctx.now),))
+        for entry in _children(TMP) if _mine(entry) and not any(
+            root.is_relative_to(path) or path.is_relative_to(root)
+            for root in scratch for path in (entry, Path(os.path.realpath(entry))))])
 
 
 def _npm(ctx: Context) -> ClassResult:
@@ -541,23 +628,27 @@ def _qa_claude(ctx: Context) -> ClassResult:
 
 DEVICE_CLASSES: tuple[DeviceClass, ...] = (
     DeviceClass("qa-claude", _qa_claude),
+    DeviceClass("tmp", _tmp),
     DeviceClass("npm", _npm),
     DeviceClass("playwright", _playwright),
     DeviceClass("deno", _deno),
 )
 
 
-def device_script(checkout: str, *, dry_run: bool) -> str:
+def device_script(checkout: str, *, dry_run: bool, active: frozenset[str] | None) -> str:
     body = PICK_PYTHON + 'cd -- "$1" || exit 3; exec "$py" ./bin/orch prune device'
-    return _login(body + (" --dry-run" if dry_run else ""), "orch-prune", (checkout,))
+    body += " --dry-run" if dry_run else ""
+    if active is None:
+        return _login(body, "orch-prune", (checkout,))
+    return _login(body + ' --active "$2"', "orch-prune", (checkout, ",".join(sorted(active))))
 
 
-def _login_result(transport: CaptureTransport, target: Target,
-                  dry_run: bool) -> dict[str, ClassResult] | str:
+def _login_result(ctx: HostContext, target: Target) -> dict[str, ClassResult] | str:
     try:
-        result = transport.call(ssh_argv(target.remote, device_script(target.checkout,
-                                                                      dry_run=dry_run)),
-                                timeout=job_cleanup.TIMEOUT_SECONDS)
+        result = ctx.transport.call(
+            ssh_argv(target.remote, device_script(target.checkout, dry_run=ctx.dry_run,
+                                                  active=ctx.active)),
+            timeout=job_cleanup.TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"ssh did not finish ({type(exc).__name__})"
     if result.code == SSH_UNREACHABLE:
@@ -569,7 +660,7 @@ def _login_result(transport: CaptureTransport, target: Target,
     try:
         return {name: ClassResult({key: int(size) for key, size in found["removed"].items()},
                                   {key: str(reason) for key, reason in found["kept"].items()},
-                                  dry_run, found["error"] and str(found["error"]))
+                                  ctx.dry_run, found["error"] and str(found["error"]))
                 for name, found in json.loads(said).items()}
     except (ValueError, KeyError, TypeError, AttributeError):
         return "device step printed an unreadable report"
@@ -585,7 +676,7 @@ def _bot_homes(ctx: HostContext) -> ClassResult:
         if target.device != host:
             continue
         label = f"{target.remote.user}@{target.device}"
-        outcome = _login_result(ctx.transport, target, ctx.dry_run)
+        outcome = _login_result(ctx, target)
         if isinstance(outcome, str):
             errors.append(f"{label}: {outcome}")
             continue
@@ -601,6 +692,7 @@ CLASSES: tuple[PruneClass, ...] = (
     PruneClass("job-checkouts", _job_checkouts),
     PruneClass("db-copies", _db_copies),
     PruneClass("qa-scratch", _qa_scratch),
+    PruneClass("tmp", _tmp),
     PruneClass("npm", _npm),
     PruneClass("playwright", _playwright),
     PruneClass("deno", _deno),
@@ -648,9 +740,9 @@ def _remove(root: Path, relative: str, *, dry_run: bool,
     if root.is_symlink():
         return "root-symlink"
     info = root.lstat()
-    if info.st_uid != os.getuid():
-        return "not-owner"
     entry = root / relative
+    if info.st_uid != os.getuid() and not (info.st_mode & stat.S_ISVTX and _mine(entry)):
+        return "not-owner"
     if os.path.isabs(relative) or not os.path.realpath(entry).startswith(
             os.path.realpath(root) + os.sep):
         return "escapes-root"
@@ -744,8 +836,30 @@ def report_lines(report: RunReport, *, verbose: bool) -> list[str]:
 
 USAGE = """\
 orch prune run [--dry-run] [--only CLASS]... [-v] [--db PATH] [--machines PATH]
-orch prune device [--dry-run]  (run over a bot's ssh login by the bot-homes class)
+orch prune device [--dry-run] [--active IDS]  (run over a bot's ssh login by bot-homes)
+orch prune device --jobs-root DIR [--dry-run]  (job-checkouts; reads the host's plan as JSON on stdin)
 """
+
+
+def _device_jobs(root: Path, dry_run: bool) -> int:
+    try:
+        plan = job_cleanup.Plan.parse(sys.stdin.read())
+        plan = replace(plan, dry_run=plan.dry_run or dry_run)
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"orch prune device: bad plan: {exc}", file=sys.stderr)
+        return 2
+    report = (job_cleanup.device_step(root, plan, owner_guard=True) if (root / "jobs").is_dir()
+              else job_cleanup.Report({}, {}, plan.dry_run))
+    print(job_cleanup.MARK, report.to_json(), flush=True)
+    return 0
+
+
+def _active_jobs(db: Path) -> frozenset[str] | None:
+    try:
+        return frozenset(row.id for row in job_cleanup.read_jobs(db)
+                         if row.state in job_cleanup.ACTIVE)
+    except (sqlite3.Error, OSError):
+        return None
 
 
 def main(argv: list[str], *, clock: Callable[[], float] = time.time,
@@ -761,12 +875,17 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
     host.add_argument("--machines", type=Path)
     device = commands.add_parser("device", prog="orch prune device")
     device.add_argument("--dry-run", action="store_true")
+    device.add_argument("--active")
+    device.add_argument("--jobs-root", type=Path)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
     if args.command == "device":
-        print(DEVICE_MARK, device_step(Context(clock(), args.dry_run)), flush=True)
+        if args.jobs_root is not None:
+            return _device_jobs(args.jobs_root, args.dry_run)
+        active = None if args.active is None else frozenset(filter(None, args.active.split(",")))
+        print(DEVICE_MARK, device_step(Context(clock(), args.dry_run, active)), flush=True)
         return 0
     db = args.db or Path(os.environ.get("ORCH_DB")
                          or Path.home() / ".local/state/factory/orch.db")
@@ -780,9 +899,11 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         except BlockingIOError:
             print(f"wsl-prune: another prune holds {lock_path}", flush=True)
             return ALREADY_RUNNING
-        ctx = HostContext(clock(), args.dry_run, db, args.machines,
-                          transport if transport is not None else SshTransport())
-        report = run(ctx, args.only or [c.name for c in CLASSES], statvfs=statvfs)
+        names = args.only or [c.name for c in CLASSES]
+        active = _active_jobs(db) if {"tmp", "bot-homes"} & set(names) else None
+        ctx = HostContext(clock(), args.dry_run, active, db=db, machines=args.machines,
+                          transport=transport if transport is not None else SshTransport())
+        report = run(ctx, names, statvfs=statvfs)
     for line in report_lines(report, verbose=args.verbose):
         print(line, flush=True)
     return 1 if any(result.error for result in report.classes.values()) else 0

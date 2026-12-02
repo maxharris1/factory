@@ -1201,6 +1201,11 @@ def _never(component: str) -> str:
     return "never reached" if component in (DEVICE_PROBE, TUNNEL) else "never seen"
 
 
+def label(component: str, bot: str, device: str) -> str:
+    who = f"{component} {bot}" if bot else component
+    return f"{who} @ {device}"
+
+
 @dataclass(frozen=True)
 class Component:
     component: str
@@ -1222,13 +1227,16 @@ class Component:
 
     @property
     def label(self) -> str:
-        who = f"{self.component} {self.bot}" if self.bot else self.component
-        return f"{who} @ {self.device}"
+        return label(self.component, self.bot, self.device)
 
     @property
     def anchor(self) -> str:
         parts = [self.component, self.bot, self.device]
         return "health-" + "-".join(_slug(part) for part in parts if part)
+
+
+def probe_unanswered(c: Component) -> bool:
+    return not (c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0))
 
 
 @dataclass(frozen=True)

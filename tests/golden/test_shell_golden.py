@@ -56,7 +56,7 @@ GOLDEN = {
     "common.SCRIPT_HEAD": "0d5f06b8a9377b0a8969b5f61b51b085a11b201f3ac381fceb7e9b328f5f91a1",
     "shell.SCRIPT": "57b1ba0452e63699465364da98284e7359acfe37e5845988e67092918bc410f5",
     "usage_chip.SCRIPT": "df931713c1df576a4f065e65488c25bfb98fa2b3e7a43b7ef5030f6cbc1d9aa6",
-    "inbox.SCRIPT": "818c9a64c4b4abff4d84915447cac5249dc8fcedf008ed3b1e2316eafba07928",
+    "inbox.SCRIPT": "efc1c2650f9b9e8334b62280c1018d7fd4ebfbb55094d4fc3f5f8da54420d1ef",
     "mc_shell.SCRIPT": "deab29642a413db34ed2f8856afd8bdebea1f45190893ca861b4b8e27ec8ab77",
     "machine.SCRIPT": "8c75f7b98ae61a59f0213ed4394b274b76f16d60f181a4ec06cedd6c9ec570bc",
     "story.SCRIPT": "ce436ca009f07817c8b4bf8bc4efc5d61b5d4bb62a50711dacb858500741fe66",

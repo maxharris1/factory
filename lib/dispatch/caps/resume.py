@@ -6,7 +6,7 @@ from typing import Literal
 
 from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
-from lib.dispatch.decisions import record_decisions
+from lib.dispatch.decisions import explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _scope, grant_open, red_checks
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, RoundGrant, TrackedTicket
@@ -21,29 +21,41 @@ class ResumeMixin:
         ticket: TrackedTicket,
         comment: Comment,
     ) -> tuple[bool, str] | None:
+        explicit = explicit_choice(comment.body)
+        is_explicit_overrule = explicit is not None and explicit[0].lower() == OVERRULE.name.lower()
         key = (ticket.repo.lower(), ticket.ticket_id)
         ticket = self._fresh_issue(ticket)
         with self._connect() as connection:
             replayed, state = _overrule_state(connection, key, comment)
         if replayed:
-            stopped = int(state["review_round"]) + 1
+            stopped: int | Literal["rejected-overrule-state"] | None = int(state["review_round"]) + 1
         else:
             held = self._held_stop(ticket)
-            if held is None or held[0] == "unsat" or not self.holds.may_lift_cap(comment.author):
+            if held is None or held[0] == "unsat":
+                if is_explicit_overrule and self.holds.may_lift_cap(comment.author):
+                    return True, "rejected-overrule-state"
+                return None
+            if not self.holds.may_lift_cap(comment.author):
                 return None
             stop, verdict = held
             decision = self._stop_decision(ticket, verdict, stop, comment, "Another round")
             if not decision.choice.lower().startswith(OVERRULE.name.lower()):
                 return None
 
-            def overrule(connection: sqlite3.Connection) -> int | None:
+            def overrule(connection: sqlite3.Connection) -> int | Literal["rejected-overrule-state"] | None:
                 replayed, state = _overrule_state(connection, key, comment)
                 if replayed:
                     return int(state["review_round"]) + 1
-                round_number = int(state["review_round"])
                 row = _held_row(connection, ticket)
                 if row is None or (row["comment_id"], _held_kind(row)) != (verdict.id, stop):
-                    return None
+                    return "rejected-overrule-state" if is_explicit_overrule else None
+                running = connection.execute(
+                    "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
+                    key,
+                ).fetchone()
+                if running is not None:
+                    return "rejected-overrule-state"
+                round_number = int(state["review_round"])
                 record_decisions(connection, ticket, verdict.id, [decision])
                 connection.execute(
                     """
@@ -95,6 +107,8 @@ class ResumeMixin:
                 return round_number
 
             stopped = locked_write(self._connect, overrule, site="_overrule_stop", ledger=self.lock_ledger)
+            if stopped == "rejected-overrule-state":
+                return True, "rejected-overrule-state"
             if stopped is None:
                 return None
         self._write_state_label(ticket, "review")

@@ -52,6 +52,11 @@ self-heal decision for each component (#2331, heal.published).
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
 and round caps as the poller last read its factory.md (lib/project_rules.py).
 An unreadable or not-yet-read factory.md is `unknown` with the reason.
+`ready` is {label, trusted} from orch.yml's intake label and the logins the
+feeder trusts, None when the feeder reads no GitHub intake for the project
+(Linear in orch.yml or factory.md, or no label). An unread factory.md does
+not clear it. `hold` is {label, approver} when the factory.md hold is
+honoured at ship, else None.
 
 Relay (#535): `relay` is {tracked, threads} for the Activity page. Threads
 are the RELAY_TICKETS tickets that moved most recently, newest first, with
@@ -205,7 +210,7 @@ import re
 import sqlite3
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -214,7 +219,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure, maint_weekly
+from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly
 from lib import health as component_health
 from lib import harness_report, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
@@ -253,7 +258,14 @@ from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
 from lib.feeder_gates import ATTENTION_REASONS as FEEDER_ATTENTION_REASONS
-from lib.feeder import FEEDER_TABLE, feeder_counts, feeder_items, last_feeder_poll
+from lib.feeder import (
+    FEEDER_TABLE,
+    feeder_counts,
+    feeder_items,
+    github_intake_label,
+    intake_trusted,
+    last_feeder_poll,
+)
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib import heal
 from lib.job_state import (
@@ -273,6 +285,8 @@ from lib.load import load_yaml
 from lib.machines_yml import DEFAULT_ORCH_HOST
 from lib.orch_yml import POLL_SECONDS, POLL_SECONDS_ALLOWED, OrchConfig
 from lib.pr_title import SOURCE, read_sources
+from lib.project_rules import Hold
+from lib.project_rules import read_holds as read_project_holds
 from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import qa_id
@@ -977,6 +991,7 @@ def collect_snapshot(
         )
         telemetry = read_telemetry(connection, now)  # issue #93
         rules = read_project_rules(connection)  # issue #152
+        holds = read_project_holds(connection)
         repo_routing = read_project_routing(connection)
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
@@ -1118,7 +1133,7 @@ def collect_snapshot(
         "feeder": db["feeder"],
         "statechart": chart,
         "telemetry": telemetry["rollup"],
-        "projects": _projects(orch, rules, now),
+        "projects": _projects(orch, rules, holds, now),
         "rules": rules_and_limits(chart),
         "usage": usage,
         "accounts": accounts,
@@ -1748,7 +1763,10 @@ def _same_ref(row: dict) -> dict:
 
 
 def _projects(
-    orch: OrchConfig | None, rules: dict[str, sqlite3.Row], now: float
+    orch: OrchConfig | None,
+    rules: dict[str, sqlite3.Row],
+    holds: dict[str, Hold],
+    now: float,
 ) -> list[dict]:
     """Each orch.yml project's tracker, ship mode and round caps, in orch.yml
     order, as the poller last read its factory.md (issue #152). A project
@@ -1759,6 +1777,13 @@ def _projects(
     projects: list[dict] = []
     for project in orch.projects:
         row = rules.get(project.repo.lower())
+        label = github_intake_label(project, row["tickets"] if row is not None else None)
+        ready = None
+        if label is not None:
+            ready = {
+                "label": _clean(label),
+                "trusted": [_clean(login) for login in sorted(intake_trusted(orch, project))],
+            }
         if row is None or row["reason"] is not None:
             projects.append({
                 "repo": project.repo,
@@ -1769,6 +1794,8 @@ def _projects(
                 "rounds": None,
                 "reason": _clean(row["reason"]) if row else "not read by the poller yet",
                 "read_age_seconds": _age(now, row["read_at"]) if row else None,
+                "ready": ready,
+                "hold": None,
             })
             continue
         ship, _, approver = str(row["ship"]).partition(":")
@@ -1780,6 +1807,12 @@ def _projects(
             "approver": _clean(approver) if approver else None,
             "rounds": {"low": int(row["rounds_low"]), "high": int(row["rounds_high"])},
             "read_age_seconds": _age(now, row["read_at"]),
+            "ready": ready,
+            "hold": (
+                {"label": _clean(hold.label), "approver": _clean(hold.approver)}
+                if (hold := holds.get(project.repo.lower()))
+                else None
+            ),
         })
     return projects
 
@@ -2118,6 +2151,60 @@ def _round(value: object) -> str | None:
     return value if isinstance(value, str) and _ROUND.fullmatch(value) else None
 
 
+def _format_pull_wake(row: sqlite3.Row) -> dict:
+    return {
+        "pull_state": _enum(row["pull_state"], PULL_STATES),
+        "claimed_by": _clean(row["claimed_by"], 120) if row["claimed_by"] else None,
+        "claimed_at": epoch.cell(row["claimed_at"]),
+        "finished_at": epoch.cell(row["finished_at"]),
+        "result": _clean(row["result"], 200) if row["result"] else None,
+    }
+
+
+def _pull_wakes_by_job(
+    connection: sqlite3.Connection, tables: set[str], job_ids: Collection[str]
+) -> dict[str, dict]:
+    if "driver_inbox" not in tables or not job_ids:
+        return {}
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(driver_inbox)")}
+    if not _WAKE_COLUMNS <= columns:
+        return {}
+    rows = connection.execute(
+        """
+        SELECT inbox.job_id, inbox.pull_state, inbox.claimed_by, inbox.claimed_at,
+               inbox.finished_at, inbox.result
+        FROM json_each(?) AS ids
+        JOIN driver_inbox AS inbox ON inbox.job_id = ids.value
+        WHERE inbox.pull_state IS NOT NULL
+        """,
+        (json.dumps(sorted(set(job_ids))),),
+    )
+    return {str(row["job_id"]): _format_pull_wake(row) for row in rows}
+
+
+def _item_owners(connection: sqlite3.Connection, tables: set[str]) -> dict[item_owner.Key, dict]:
+    if "item_owner" not in tables:
+        return {}
+    records = item_owner.read_current(connection)
+    if not records:
+        return {}
+    wakes_by_job = _pull_wakes_by_job(
+        connection,
+        tables,
+        [record.wake_job_id for record in records.values() if record.wake_job_id is not None],
+    )
+    return {
+        key: {
+            "who": _enum(record.owner, item_owner.OWNERS),
+            "note": _clean(record.note, item_owner.NOTE_LIMIT),
+            "by": _clean(record.set_by, 120),
+            "at": epoch.cell(record.set_at),
+            "wake": wakes_by_job.get(record.wake_job_id) if record.wake_job_id is not None else None,
+        }
+        for key, record in records.items()
+    }
+
+
 def _driver_wakes(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], dict]:
     if "driver_inbox" not in tables:
         return {}
@@ -2143,13 +2230,7 @@ def _driver_wakes(connection: sqlite3.Connection, tables: set[str]) -> dict[tupl
         """
     )
     return {
-        (str(row["repo"]), str(row["ticket_id"])): {
-            "pull_state": _enum(row["pull_state"], PULL_STATES),
-            "claimed_by": _clean(row["claimed_by"], 120) if row["claimed_by"] else None,
-            "claimed_at": epoch.cell(row["claimed_at"]),
-            "finished_at": epoch.cell(row["finished_at"]),
-            "result": _clean(row["result"], 200) if row["result"] else None,
-        }
+        (str(row["repo"]), str(row["ticket_id"])): _format_pull_wake(row)
         for row in rows
     }
 
@@ -2166,6 +2247,7 @@ def _read_db(
     tables = _tables(connection)
     jobs = "jobs" in tables
     exposures = exposure.read_all(connection)
+    owners = _item_owners(connection, tables)
     qa_rounds = _qa_rounds(connection, tables)
     sources = read_sources(connection)
     if "tracked_tickets" in tables:
@@ -2397,12 +2479,16 @@ def _read_db(
                 stop_comment_id=_comment_id(facts.get("stop_comment_id")),
                 queue_hold_head=facts.get("queue_hold_head"),
             )
+            job_running = facts.get("running") is not None
             acting = {
                 "wait": wait.as_dict() if wait else None,
-                "actions": max_actions.applicable(wait, hand_off=max_actions.may_hand_off(
-                    str(row["workflow_state"]), stuck, row["paused_action"],
-                    facts.get("running") is not None,
-                )),
+                "actions": max_actions.applicable(
+                    wait,
+                    hand_off=max_actions.may_hand_off(
+                        str(row["workflow_state"]), stuck, row["paused_action"], job_running,
+                    ),
+                    running=job_running,
+                ),
             }
             ticket_info[key] = TicketInfo(
                 _enum(row["tracker"], TRACKERS), stuck, state,
@@ -2411,6 +2497,7 @@ def _read_db(
                 None if row["stuck_at"] is None else epoch.read(row["stuck_at"]),
                 epoch.cell(row["closed_at"]),
             )
+            owner = owners.get((*key, item_owner.WAIT_SUBJECT)) if wait is not None else None
             issue = ref["source"].removeprefix("#") if ref.get("source") else str(row["ticket_id"])
             tickets.append(
                 {
@@ -2428,6 +2515,7 @@ def _read_db(
                     **({"external_at": epoch.read(row["external_at"])} if row["external_at"] is not None else {}),
                     **({"linear_state": _clean(row["linear_state"], 64)} if row["linear_state"] else {}),
                     **acting,
+                    **({"owner": owner} if owner is not None else {}),
                 }
             )
             ticket_rows.append((tickets[-1], key))
@@ -2605,11 +2693,19 @@ def _read_db(
             }
             attention_flags.append(flag)
             if len(driver_inbox) < DRIVER_INBOX_LIMIT:
+                flag_owner = owners.get(
+                    (
+                        str(row["repo"]).casefold(),
+                        str(row["ticket_id"]),
+                        item_owner.flag_subject(str(row["reason"])),
+                    )
+                )
                 driver_inbox.append({
                     **flag,
                     "reason": _clean(row["reason"], 64),
                     "raised_at": epoch.cell(row["raised_at"]),
                     "wake": wakes.get((str(row["repo"]).lower(), str(row["ticket_id"]))),
+                    **({"owner": flag_owner} if flag_owner is not None else {}),
                 })
 
     linear_webhook = None
@@ -3033,7 +3129,7 @@ def _machines(
 
 
 def _probe(c: component_health.Component, now: float) -> dict:
-    answered = c.last_seen is not None and c.last_seen >= (c.checked_at or 0.0)
+    answered = not component_health.probe_unanswered(c)
     return {
         "tried_at": c.checked_at,
         "tried_age_seconds": _age(now, c.checked_at),

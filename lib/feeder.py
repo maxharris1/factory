@@ -118,6 +118,13 @@ its state, a failed first attempt included) is `waiting-blocked` with the red
 checks and head, unless it is labelled `factory:main-fix`. A begun feed, and
 its jobs, go on.
 
+Pause intake (#2624, lib/intake_pause.py): while a `feeder_pause` row names
+who paused intake and since when, read once per poll, a ticket whose feed has
+not begun is `waiting-blocked` (`intake is paused by <actor> since <time>`) and
+natural-label intake is skipped. A begun feed, queued and running jobs and fix
+rounds go on. A paused project counts as busy, so it raises no idle-and-blocked
+flag and wakes no Grok bot. Deleting the row resumes intake on the next poll.
+
 Main-fix filing (#1061, lib/main_fix.py): the first red read of a streak files
 one issue labelled with the intake label and `factory:main-fix`, carrying the
 red checks and their log tails, and the same poll feeds it as `building`. A
@@ -179,7 +186,7 @@ from typing import Literal, NamedTuple, Protocol
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
-from lib import attention, epoch, lane_limit, live_settings
+from lib import attention, epoch, intake_pause, lane_limit, live_settings
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.brief_comment import FACTORY_MD_HEADING
 from lib.device_pool import account_loads, choose_pair, free_slots, placement_blocked, slots_in_use
@@ -955,6 +962,15 @@ def intake_trusted(config: OrchConfig, project: Project) -> frozenset[str]:
     return frozenset(config.trusted_logins)
 
 
+def github_intake_label(project: Project, tickets: str | None) -> str | None:
+    """The label the feeder reads a project's GitHub intake by, or None when it
+    reads none. `tickets` is factory.md's tracker, None while it is unread."""
+    intake = project.intake
+    if intake is None or project.linear_project_ids or tickets not in (None, "github"):
+        return None
+    return intake.label
+
+
 def assignee_allowed(project: Project, issue: IntakeIssue) -> bool:
     allowlists = project.intake.linear_assignees if project.intake is not None else {}
     if not allowlists:
@@ -1212,6 +1228,8 @@ class Feeder:
             self.log("feeder: intake not recorded, orch.db is locked; feeding next poll")
             return FeedReport(eligible=len(candidates), errors=read_errors + 1)
         self._mark_done()
+        with self.queue.connect() as connection:
+            paused = intake_pause.read(connection)
         states = {candidate.ref: self._state(candidate) for candidate in candidates}
         begun = {c.ref for c in candidates if self._row(c)["branch"] is not None}
         split = {c.ref for c in candidates if states[c.ref] == "split-parent"}
@@ -1256,7 +1274,7 @@ class Feeder:
         waiting = 0
         blocked = 0
         blocked_on: list[tuple[_Candidate, Wait]] = []
-        busy: set[str] = set()
+        busy = {candidate.ref.repo for candidate in candidates} if paused else set()
         errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + (0 if gate_read else 1)
         order = sorted(candidates, key=lambda item: (states[item.ref] not in IN_FLIGHT, *item.order()))
         while order:
@@ -1294,6 +1312,10 @@ class Feeder:
                 writes.append(_state_write(candidate, "waiting-blocked", reason=reason))
                 blocked += 1
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
+                continue
+            if paused and candidate.ref not in begun:
+                writes.append(_state_write(candidate, "waiting-blocked", reason=paused.reason))
+                blocked += 1
                 continue
             if room.get(candidate.harness, 0) <= 0:
                 if state not in IN_FLIGHT:
@@ -1352,7 +1374,7 @@ class Feeder:
         self._set_states(writes)
         if gate_read:
             self._sync_idle(blocked_on, busy, read_repos, now)
-        natural_queued, natural_errors = self._feed_natural_intake(contexts)
+        natural_queued, natural_errors = (0, 0) if paused else self._feed_natural_intake(contexts)
         errors += natural_errors
         return FeedReport(
             fed=tuple(fed),
@@ -1431,11 +1453,10 @@ class Feeder:
     ) -> int:
         errors = 0
         for project, context in contexts:
-            intake = project.intake
-            assert intake is not None
-            if project.linear_project_ids or intake.label is None or context.config.tickets != "github":
+            label = github_intake_label(project, context.config.tickets)
+            if label is None:
                 continue
-            errors += self._close_repo_split_parents(project.repo, intake.label, now)
+            errors += self._close_repo_split_parents(project.repo, label, now)
         return errors
 
     def _close_repo_split_parents(self, repo: str, label: str, now: float) -> int:
@@ -1546,9 +1567,10 @@ class Feeder:
                         project.linear_project_ids, intake.linear_state, intake.linear_assignees
                     )
                 else:
-                    if context.config.tickets != "github" or intake.label is None:
+                    label = github_intake_label(project, context.config.tickets)
+                    if label is None:
                         continue
-                    issues = self.github.github_intake(project.repo, intake.label)
+                    issues = self.github.github_intake(project.repo, label)
             except Exception as exc:
                 errors += 1
                 self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(exc)}")
@@ -1875,13 +1897,8 @@ class Feeder:
             intake = project.intake
             assert intake is not None
             config = context.config
-            if (
-                project.linear_project_ids
-                or intake.label is None
-                or intake.base_branches
-                or config.tickets != "github"
-                or not config.required_checks
-            ):
+            label = github_intake_label(project, config.tickets)
+            if label is None or intake.base_branches or not config.required_checks:
                 continue
             base = project.base_for(None) or config.base_branch
             try:
@@ -1892,7 +1909,7 @@ class Feeder:
                 self.log(f"feeder: cannot read main CI for {project.repo}@{base}: {safe_ship_error(exc)}")
                 read = MainRead(None, True)
             lines[(project.repo.lower(), base)] = _MainLine(
-                project, intake.label, tuple(config.required_checks), read
+                project, label, tuple(config.required_checks), read
             )
         return lines, errors
 

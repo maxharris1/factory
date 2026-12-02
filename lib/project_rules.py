@@ -17,12 +17,19 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from lib.factory_md import FactoryConfig
 from lib.role_router import RepoRouting
 
 TABLE = "project_rules"
 ROUTING_TABLE = "project_routing"
+HOLDS_TABLE = "project_holds"
+
+
+class Hold(NamedTuple):
+    label: str
+    approver: str
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,10 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(
         f"CREATE TABLE IF NOT EXISTS {ROUTING_TABLE} (repo TEXT PRIMARY KEY, routing TEXT NOT NULL)"
     )
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {HOLDS_TABLE} "
+        "(repo TEXT PRIMARY KEY, label TEXT NOT NULL, approver TEXT NOT NULL)"
+    )
 
 
 def record_reads(
@@ -94,6 +105,15 @@ def record_reads(
         f"INSERT INTO {ROUTING_TABLE} (repo, routing) VALUES (?, ?)",
         [(read.repo, RepoRouting.of(read.config).to_json()) for read in reads if read.config is not None],
     )
+    connection.execute(f"DELETE FROM {HOLDS_TABLE}")
+    connection.executemany(
+        f"INSERT INTO {HOLDS_TABLE} (repo, label, approver) VALUES (?, ?, ?)",
+        [
+            (read.repo.lower(), read.config.hold.label, read.config.hold.approver)
+            for read in reads
+            if read.config is not None and read.config.configured_hold_applies and read.config.hold is not None
+        ],
+    )
 
 
 def read_rows(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]:
@@ -121,3 +141,13 @@ def read_routing(connection: sqlite3.Connection) -> dict[str, RepoRouting]:
         return {}
     rows = connection.execute(f"SELECT repo, routing FROM {ROUTING_TABLE} ORDER BY repo").fetchall()
     return {str(repo): RepoRouting.from_json(text) for repo, text in rows}
+
+
+def read_holds(connection: sqlite3.Connection) -> dict[str, Hold]:
+    present = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (HOLDS_TABLE,)
+    ).fetchone()
+    if not present:
+        return {}
+    rows = connection.execute(f"SELECT repo, label, approver FROM {HOLDS_TABLE}").fetchall()
+    return {str(repo): Hold(str(label), str(approver)) for repo, label, approver in rows}

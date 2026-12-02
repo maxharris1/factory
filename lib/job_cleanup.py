@@ -37,10 +37,10 @@ to. It archives the siblings and deletes `.claimed` only while the host
 still names the job finished, nothing claimed it since and no later
 `<job-id>` or `<job-id>.cleanup` checkout exists; otherwise it finishes
 only the `.gone` tree and leaves the siblings to the later run and its own
-guards. A device that cannot scan for processes of this user with a cwd or
-open file in a folder removes nothing. A process of this user whose cwd or
-open files the scan cannot read (a non-dumpable one: ssh, an agent, a
-sandboxed shell) could be in any job folder. So while one lives, every
+guards. A device that cannot scan for processes of this user with a cwd,
+executable, open file or mapped file in a folder removes nothing. A process
+of this user whose cwd or open files the scan cannot read (a non-dumpable
+one: ssh, an agent, a sandboxed shell) could be in any job folder. So while one lives, every
 folder is kept as held-open.
 
 The runner's checkout and start claim the job first under `flock` on
@@ -222,6 +222,10 @@ class Plan:
     owned: frozenset[str] | None = None
     bots: tuple[frozenset[str], ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.dry_run and self.step == FINISH:
+            raise ValueError(f"a {FINISH} step cannot be a dry run")
+
     def own_finish(self, job_id: str) -> float:
         return self.finished_at.get(job_id, self.cutoff)
 
@@ -358,7 +362,7 @@ def _started_by_another_user(process: Path) -> bool:
 
 def _process_paths(process: Path) -> list[str] | None:
     try:
-        links = [process / "cwd", *(process / "fd").iterdir()]
+        links = [process / "cwd", process / "exe", *(process / "fd").iterdir()]
     except (FileNotFoundError, ProcessLookupError):
         return []
     except OSError:
@@ -371,6 +375,16 @@ def _process_paths(process: Path) -> list[str] | None:
             continue
         except OSError:
             return None
+    try:
+        maps = (process / "maps").read_text(errors="surrogateescape").splitlines()
+    except (FileNotFoundError, ProcessLookupError):
+        maps = []
+    except OSError:
+        return None
+    for line in maps:
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and fields[5].startswith("/"):
+            paths.append(fields[5].removesuffix(" (deleted)"))
     return paths
 
 
@@ -848,12 +862,15 @@ def device_script(checkout: str, workdir_root: str, *, owner_guard: bool = False
     return _login(body, "orch-cleanup", (checkout, workdir_root))
 
 
-def _device_call(transport: CaptureTransport, target: Target, plan: Plan,
-                 owner_guard: bool) -> Report | str:
+def cleanup_script(target: Target, owner_guard: bool) -> str:
+    return device_script(target.checkout, target.remote.workdir_root, owner_guard=owner_guard)
+
+
+def _device_call(transport: CaptureTransport, target: Target, plan: Plan, owner_guard: bool,
+                 script: Callable[[Target, bool], str] = cleanup_script) -> Report | str:
     try:
         result = transport.call(
-            ssh_argv(target.remote, device_script(target.checkout, target.remote.workdir_root,
-                                                  owner_guard=owner_guard)),
+            ssh_argv(target.remote, script(target, owner_guard)),
             timeout=TIMEOUT_SECONDS,
             input=plan.to_json().encode(),
         )
@@ -879,8 +896,9 @@ def _set_aside_only(hold: Report, held: Report, cause: str) -> Report:
 
 
 def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Plan,
-                 reasons: Mapping[str, str | None], owner_guard: bool = False) -> Report | str:
-    hold = _device_call(transport, target, plan, owner_guard)
+                 reasons: Mapping[str, str | None], owner_guard: bool = False,
+                 script: Callable[[Target, bool], str] = cleanup_script) -> Report | str:
+    hold = _device_call(transport, target, plan, owner_guard, script)
     if isinstance(hold, str):
         return hold
     held = label_unnamed(hold, reasons)
@@ -893,7 +911,8 @@ def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Pl
     confirmed = frozenset(i for i in hold.held if i in reread and reread[i] is None)
     finish = _device_call(transport, target, replace(
         plan, finished=confirmed, step=FINISH,
-        finished_at={i: at for i, at in plan.finished_at.items() if i in confirmed}), owner_guard)
+        finished_at={i: at for i, at in plan.finished_at.items() if i in confirmed}), owner_guard,
+        script)
     if isinstance(finish, str):
         return _set_aside_only(hold, held, finish)
     taken_back = {i: reread.get(i) or RECENT for i in hold.held if i not in finish.removed}
@@ -949,7 +968,8 @@ def root_targets(machines, spec: str) -> list[Target]:
 
 def run(db: Path, machines, transport: CaptureTransport, *, now: float, grace_hours: float,
         dry_run: bool, bot: str | None = None,
-        sweep: list[Target] | None = None) -> list[tuple[Target, Report | str]]:
+        sweep: list[Target] | None = None, script: Callable[[Target, bool], str] = cleanup_script,
+        ) -> list[tuple[Target, Report | str]]:
     cutoff = now - grace_hours * 3600
     rows = read_jobs(db)
     reasons = keep_reasons(rows, cutoff)
@@ -975,7 +995,8 @@ def run(db: Path, machines, transport: CaptureTransport, *, now: float, grace_ho
         by_root.setdefault((target.device, target.remote.workdir_root), []).append(target)
     with ThreadPoolExecutor(max_workers=len(by_root)) as pool:
         done = pool.map(lambda group: [
-            (t, clean_target(transport, t, db, plan, reasons, sweep is not None)) for t in group],
+            (t, clean_target(transport, t, db, plan, reasons, sweep is not None, script))
+            for t in group],
             by_root.values())
         return [pair for group in done for pair in group]
 

@@ -13,6 +13,7 @@ import pytest
 from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import inbox, mc_shell
 from lib.dashboard_static import read_asset
+from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.max_actions import ACTIONS, WHYS, Wait, applicable
 from tests import test_dashboard_machine as machine_test
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
@@ -370,6 +371,56 @@ def test_an_unsat_row_without_comment_options_reads_the_fix_round_wording(tmp_pa
     out = _card(tmp_path, snapshot, SESSION)
     fix = inbox.OPTION_FOR_WHY[("another-round", "unsat")]
     assert out["tiles"] == [(fix.label, fix.consequence)]
+
+
+@needs_node
+@pytest.mark.parametrize("why", ["repeat-stop", "capped"])
+def test_repeat_and_capped_stops_list_another_round_overrule_and_split_in_order(
+    tmp_path: Path, seeded: dict, why: str
+) -> None:
+    names = applicable(Wait(why), hand_off=True)
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=tuple(names)))
+    out = _card(tmp_path, snapshot, SESSION)
+    stop = {option.name: option.consequence for option in STOP_OPTIONS["repeat" if why == "repeat-stop" else "capped"]}
+    assert out["tiles"] == [
+        ("Another round", inbox.OPTIONS["another-round"].consequence),
+        ("Overrule the finding", stop["Overrule the finding"]),
+        ("Split", stop["Split"]),
+        ("Close", inbox.OPTIONS["close"].consequence),
+        ("Hand off", inbox.OPTIONS["hand-off"].consequence),
+    ]
+
+
+@needs_node
+def test_an_unsat_stop_lists_fix_round_and_split_without_overrule(tmp_path: Path, seeded: dict) -> None:
+    names = applicable(Wait("unsat"), hand_off=True)
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id=None, actions=tuple(names)))
+    out = _card(tmp_path, snapshot, SESSION)
+    stop = {option.name: option.consequence for option in STOP_OPTIONS["unsat"]}
+    assert out["tiles"] == [
+        ("Fix round", inbox.OPTION_FOR_WHY[("another-round", "unsat")].consequence),
+        ("Split", stop["Split"]),
+        ("Close", inbox.OPTIONS["close"].consequence),
+        ("Hand off", inbox.OPTIONS["hand-off"].consequence),
+    ]
+    assert "Overrule" not in out["text"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize(("why", "first"), [
+    ("repeat-stop", "Another round"),
+    ("capped", "Another round"),
+    ("unsat", "Fix round"),
+])
+def test_a_running_stop_omits_overrule_split_and_hand_off(
+    tmp_path: Path, seeded: dict, why: str, first: str
+) -> None:
+    names = applicable(Wait(why), hand_off=False, running=True)
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=tuple(names)))
+    out = _card(tmp_path, snapshot, SESSION)
+    assert [name for name, _ in out["tiles"]] == [first, "Close"]
+    assert "Overrule" not in out["text"]["in-card"]
+    assert "Split" not in out["text"]["in-card"]
 
 
 @needs_node
@@ -901,7 +952,7 @@ def test_every_kind_of_wait_has_a_chip() -> None:
     assert set(inbox.CHIPS) == {why for kind in inbox.KINDS for why in kind.whys}
 
 
-ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Overrule", "Let the driver decide", "for all",
+ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Let the driver decide", "for all",
                     "Claude is on these", "no CI runner", "Change the criterion", "Take it", "factory#796", "AUT-2288",
                     "were not captured", "Claude, the driver", "yours: answer it", "You can take any of them",
                     "factory#782", "factory#797", "factory#798", "owns these 29", "for this mock-up",

@@ -45,8 +45,8 @@ WHYS: tuple[Why, ...] = (
 )
 
 ActionName = Literal[
-    "ok", "request-changes", "rerun-qa", "approve-plan", "split", "another-round", "answer", "retry", "resume", "close",
-    "hand-off",
+    "ok", "request-changes", "rerun-qa", "approve-plan", "split", "another-round", "overrule", "split-stop",
+    "answer", "retry", "resume", "close", "hand-off",
 ]
 
 
@@ -55,6 +55,7 @@ class ActionSpec:
     label: str
     applies: frozenset[Why]
     head_bound: bool = False
+    idle: bool = False
 
 
 ACTIONS: dict[ActionName, ActionSpec] = {
@@ -64,6 +65,8 @@ ACTIONS: dict[ActionName, ActionSpec] = {
     "approve-plan": ActionSpec("Approve plan as-is", frozenset({"plan-size"})),
     "split": ActionSpec("Split", frozenset({"plan-size"})),
     "another-round": ActionSpec("Another round", frozenset({"capped", "repeat-stop", "unsat"})),
+    "overrule": ActionSpec("Overrule the finding", frozenset({"repeat-stop", "capped"}), idle=True),
+    "split-stop": ActionSpec("Split", frozenset({"repeat-stop", "capped", "unsat"}), idle=True),
     "answer": ActionSpec("Answer", frozenset({"question"})),
     "retry": ActionSpec("Requeue", frozenset({"stuck"})),
     "resume": ActionSpec("Resume", frozenset({"blocked"})),
@@ -108,12 +111,14 @@ def may_hand_off(
     return stuck and state not in TERMINAL_STATES and state not in ("handed-off", HANDED_OFF_EXTERNALLY)
 
 
-def applicable(wait: Wait | None, *, hand_off: bool) -> list[ActionName]:
+def applicable(wait: Wait | None, *, hand_off: bool, running: bool = False) -> list[ActionName]:
     if wait is None:
         return []
     return [
         name for name, spec in ACTIONS.items()
-        if wait.why in spec.applies and (hand_off or name != "hand-off")
+        if wait.why in spec.applies
+        and (hand_off or name != "hand-off")
+        and not (running and spec.idle)
     ]
 
 
