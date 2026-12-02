@@ -258,3 +258,16 @@ def test_without_the_audit_file_label_is_an_unknown_route(serve_actions, fake_gi
     client = serve_actions()
     assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
     assert label(client, f"{REPO}#7") == (404, {"error": "not-found"})
+
+
+def test_the_ready_label_is_found_past_the_tenth_page_of_repo_labels(
+    label_client: Client, fake_github: FakeGitHub, audit: Path, tmp_path: Path
+) -> None:
+    fake_github.repo_labels[REPO] = {READY, *(f"area {n:04}" for n in range(1000))}
+    candidates = intake_feeder(tmp_path, fake_github)
+
+    assert label(label_client, f"{REPO}#7") == (201, {"result": "labelled", "label": READY})
+
+    assert fake_github.label_writes == [(REPO, 7, [READY], "maxharris1")]
+    assert ("7", "maxharris1") in candidates()
+    assert audit_lines(audit) == [audit_line(f"{REPO}#7", READY, "labelled")]

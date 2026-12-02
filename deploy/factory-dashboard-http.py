@@ -1530,7 +1530,7 @@ class Actions:
         return "labelled"
 
     def _repo_label(self, session: Session, repo: str, digest: str) -> str:
-        for page in range(1, LABEL_PAGES + 1):
+        for page in itertools.count(1):
             labels = self.github.repo_labels(session.token, repo, page)
             name = label_named(label_names(labels), digest)
             if name is not None:
@@ -1868,7 +1868,6 @@ LABEL_REF = re.compile(rf"({REPO.pattern})#({ISSUE_NUMBER.pattern})")
 LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 LABEL_HASH = re.compile(r"[0-9a-f]{16}")
 LABEL_PAGE = 100
-LABEL_PAGES = 10
 
 
 def open_blocker(status: dict, repo: str, number: int) -> bool:
