@@ -238,7 +238,7 @@ class ClaudeCloudCliAdapter:
                 )
             elif isinstance(err, RunnerOutage):
                 (self._state / "next_launch_err").write_text(
-                    "Error: 503 Service Unavailable - connection reset by peer\n", encoding="utf-8"
+                    f"Error: 503 Service Unavailable - connection reset by peer: {err}\n", encoding="utf-8"
                 )
             elif isinstance(err, LaunchFailed):
                 (self._state / "next_launch_err").write_text(
@@ -2558,3 +2558,49 @@ def test_requeue_log_redacts_authorization_and_credential_urls(tmp_path: Path) -
     assert len(requeued) == 1
     assert "dXNlcjpmYWtlLXBhc3N3b3Jk" not in requeued[0]
     assert "fake-ssh-pass" not in requeued[0]
+
+
+SSH_REPO_DIAGNOSTIC = (
+    "fatal: could not read ssh://git@git.example.test/acme/widgets.git "
+    "or git@git.example.test:acme/widgets.git; x-api-key: dummy-api-key-0000"
+)
+
+
+def _assert_log_redacted(line: str) -> None:
+    assert "<url>" in line
+    assert "<redacted>" in line
+    for leak in ("git.example.test", "acme/widgets", "dummy-api-key-0000"):
+        assert leak not in line
+
+
+def test_worker_logs_redact_ssh_repository_urls_and_api_keys(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage(SSH_REPO_DIAGNOSTIC))
+    job = lab.enqueue(ids=1)
+    lab.tick()
+    requeued = [line for line in lines if f"qa job {job}: requeued claude-cloud" in line]
+    assert len(requeued) == 1
+    _assert_log_redacted(requeued[0])
+
+    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed(SSH_REPO_DIAGNOSTIC))
+    lab.tick(11)
+    failed = [line for line in lines if "launch failed on claude-cloud: LaunchFailed: " in line]
+    assert len(failed) == 1
+    _assert_log_redacted(failed[0])
+
+
+def test_failover_log_redacts_ssh_repository_urls_and_api_keys(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage(SSH_REPO_DIAGNOSTIC))
+    lab.enqueue(ids=1)
+    lab.tick()
+
+    moved = [line for line in lines if "; moving to cursor-cloud" in line]
+    assert len(moved) == 1
+    _assert_log_redacted(moved[0])

@@ -199,6 +199,11 @@ if "--cloud" in argv:
             sys.exit(1)
     if mode.get("launch_delay"):
         time.sleep(float(mode["launch_delay"]))
+    if mode.get("stall_output"):
+        sys.stdout.write(mode["stall_output"])
+        sys.stdout.flush()
+        time.sleep(30)
+        sys.exit(124)
     if mode.get("trust_prompt") == "packed":
         sys.stdout.write({PACKED_TRUST_PROMPT!r}.replace({PACKED_WORKSPACE!r}, os.getcwd()))
         sys.stdout.flush()
@@ -2179,6 +2184,7 @@ def _ssh_runner(
     target: BotSshTarget | None = None,
     config_dir: Path | None = None,
     environments: EnvironmentMap | None = None,
+    launch_timeout: int = 240,
 ) -> ClaudeCloudRunner:
     source, _ = _source_repo(tmp_path)
     bot = target or _bot_target(tmp_path)
@@ -2188,6 +2194,7 @@ def _ssh_runner(
         repo_cache_root=tmp_path / "repos",
         repo_url_template=str(source),
         environments={"qa-prod": "ccpool_qa_prod_01"} if environments is None else environments,
+        launch_timeout_seconds=launch_timeout,
     )
     return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ={}, remote=lambda: bot, transport=transport)
 
@@ -3533,3 +3540,54 @@ def test_local_timeout_includes_sanitized_pty_output(tmp_path: Path) -> None:
     assert "fake-ssh-pass" not in message
     assert "fake-password-value" not in message
     assert "output:" in message
+
+
+STALLED_DIAGNOSTIC = (
+    "Fetching ssh://git@git.example.test/acme/widgets.git and git@git.example.test:acme/widgets.git\n"
+    "x-api-key: dummy-api-key-0000\n"
+    "Authorization: Basic ZHVtbXk6ZHVtbXk=\n"
+)
+STALLED_LEAKS = ("git.example.test", "acme/widgets", "dummy-api-key-0000", "ZHVtbXk6ZHVtbXk=")
+
+
+def _assert_redacted(message: str) -> None:
+    assert "output: Fetching <url> and <url>" in message
+    assert "<redacted>" in message
+    for leak in STALLED_LEAKS:
+        assert leak not in message
+
+
+def test_local_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path, launch_timeout=1)
+    (state_dir / "mode.json").write_text(json.dumps({"stall_output": STALLED_DIAGNOSTIC}), encoding="utf-8")
+
+    with pytest.raises(RunnerOutage, match="launch timed out") as exc_info:
+        runner.launch(_lane("lane-stalled-local"))
+    _assert_redacted(str(exc_info.value))
+
+
+def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    (bot_state / "mode.json").write_text(json.dumps({"stall_output": STALLED_DIAGNOSTIC}), encoding="utf-8")
+
+    with pytest.raises(RunnerOutage, match="timeout") as exc_info:
+        _ssh_runner(tmp_path, transport, launch_timeout=1).launch(_lane("lane-stalled-remote"))
+    _assert_redacted(str(exc_info.value))
+
+
+@pytest.mark.parametrize(
+    ("text", "leak"),
+    [
+        ("fatal: could not read ssh://git@git.example.test/acme/widgets.git", "git.example.test"),
+        ("fatal: could not read git+ssh://git.example.test/acme/widgets.git", "git.example.test"),
+        ("fatal: could not read git://git.example.test/acme/widgets.git", "git.example.test"),
+        ("fatal: could not read file:///srv/git/acme/widgets.git", "/srv/git/acme"),
+        ("ERROR: Repository not found: git@git.example.test:acme/widgets.git", "git.example.test"),
+        ("request failed x-api-key: dummy-api-key-0000", "dummy-api-key-0000"),
+        ('request failed {"x-api-key": "dummy-api-key-0000"}', "dummy-api-key-0000"),
+        ("env ANTHROPIC_API_KEY=dummy-api-key-0000", "dummy-api-key-0000"),
+        ("Authorization: Bearer dummy-api-key-0000", "dummy-api-key-0000"),
+    ],
+)
+def test_error_text_redacts_supported_repository_urls_and_api_keys(text: str, leak: str) -> None:
+    assert leak not in _claude_cloud_exec._sanitize_error_text(text)

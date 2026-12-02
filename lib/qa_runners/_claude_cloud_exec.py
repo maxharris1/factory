@@ -75,7 +75,10 @@ _RESUME_ID = re.compile(
 _SESSION_FROM_URL = re.compile(r"/code/(session_[A-Za-z0-9._-]+)")
 _MACHINE_LINE = re.compile(r"(?:^|\n)Machine:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", re.IGNORECASE)
+_URL_IN_TEXT = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*://\S+|\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s'\"]+",
+    re.IGNORECASE,
+)
 _LOCATION_IN_TEXT = re.compile(r"'[^'\n]*/[^'\n]*'|[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
 # PEM/OpenSSH/PGP armor. A block without its END runs to the end of the text.
 _KEY_BLOCK = re.compile(
