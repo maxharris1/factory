@@ -8,7 +8,7 @@ import pytest
 
 from lib.dashboard import render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import render_page
-from lib.dashboard_pages import mc_shell, tickets2
+from lib.dashboard_pages import mc_shell, tickets, tickets2
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages.shell import LIVE_PAGES
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
@@ -36,6 +36,27 @@ FOCUS_HARNESS = POLL_HARNESS.replace(
     "      steps.push({focusedMore: node && node.isConnected ? "
     "[node.tagName, node.parentNode && node.parentNode.attrs['data-more'], node.textContent] : 'BODY'});\n"
     "    } else if (kind === 'focused') {",
+)
+
+
+VIEW_HARNESS = POLL_HARNESS.replace(
+    "eval(script);",
+    "const seeded = JSON.parse(actionsText).find(([kind]) => kind === 'store');\n"
+    "const stored = {};\n"
+    "if (seeded && seeded[1] !== null) stored['mc-tickets-view'] = seeded[1];\n"
+    "const saves = [];\n"
+    "const broken = !!seeded && seeded[1] === '!throw';\n"
+    "global.localStorage = {\n"
+    "  getItem: k => { if (broken) throw new Error('denied'); return k in stored ? stored[k] : null; },\n"
+    "  setItem: (k, v) => { if (broken) throw new Error('denied'); saves.push([k, String(v)]); stored[k] = String(v); }};\n"
+    "eval(script);",
+).replace(
+    "    } else if (kind === 'poll') {",
+    "    } else if (kind === 'view') {\n"
+    "      const views = ids['mc-tk-views'];\n"
+    "      steps.push({view: ids['mc-tk-body'].attrs['data-view'], fetches, saves: saves.slice(),\n"
+    "        pressed: views.children.map(b => [b.attrs['data-tk-view'], b.attrs['aria-pressed']])});\n"
+    "    } else if (kind === 'poll') {",
 )
 
 
@@ -78,6 +99,17 @@ def _panel_body(html: str) -> str:
         flags=re.S,
     )
     assert match, "tickets.html renders #mc-tk-body inside #mc-tk-open"
+    return match.group(1)
+
+
+def _panel_views(html: str) -> str:
+    match = re.search(
+        r'<div class="mc-tk-views" id="mc-tk-views" role="group" aria-label="View">(.*?)</div>'
+        r'<div class="mc-tk-body"',
+        html,
+        flags=re.S,
+    )
+    assert match, "tickets.html renders #mc-tk-views before #mc-tk-body"
     return match.group(1)
 
 
@@ -159,7 +191,9 @@ def test_server_renders_board_columns_overflow_and_unavailable(seeded: dict, emp
 
     empty_html = render_pages(empty)["tickets.html"]
     assert _panel_count(empty_html) == "0 open"
-    assert empty_html.count('class="mc-tk-empty"') == 6
+    empty_board, empty_table = _panel_body(empty_html).split("<table", 1)
+    assert empty_board.count('class="mc-tk-empty"') == 6
+    assert empty_table.count('class="mc-tk-empty"') == 1
 
     no_chart = copy.deepcopy(seeded)
     no_chart["statechart"] = None
@@ -180,9 +214,12 @@ def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, 
         snapshot = request.getfixturevalue(case)
 
     script = render_static_assets(snapshot)["app.js"]
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "tickets", ["mc-tk-count", "mc-tk-body"], [])
+    out = run_harness(
+        tmp_path, POLL_HARNESS, script, snapshot, "tickets", ["mc-tk-count", "mc-tk-views", "mc-tk-body"], []
+    )
     server_html = render_page(snapshot, "tickets.html")
     assert out["text"]["mc-tk-count"] == _panel_count(server_html)
+    assert out["html"]["mc-tk-views"] == _panel_views(server_html)
     assert out["html"]["mc-tk-body"] == _panel_body(server_html)
 
 
@@ -442,6 +479,99 @@ def test_status_distinguishes_running_from_dead_claimed_stale_overdue_and_unknow
         tmp_path, POLL_HARNESS, script, empty, "tickets", ["mc-tk-count", "mc-tk-body"], [["poll", snap]]
     )
     assert polled["html"]["mc-tk-body"] == server_body
+
+
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "overflow"])
+def test_ac1_each_open_ticket_appears_once_on_the_board_and_once_in_the_table(
+    request, seeded: dict, case: str
+) -> None:
+    snapshot = _overflow_snapshot(seeded) if case == "overflow" else request.getfixturevalue(case)
+    expected = sorted(
+        tickets._key(card["ticket"]) for col in tickets.board(snapshot)["columns"] for card in col["cards"]
+    )
+    assert len(expected) == len(set(expected))
+    body = _panel_body(render_page(snapshot, "tickets.html"))
+    board_match = re.search(r'<div class="mc-tk-board" data-pane="board">(.*?)<table', body, flags=re.S)
+    table_match = re.search(r'<table class="mc-tk-table" data-pane="table">(.*?)</table>', body, flags=re.S)
+    assert board_match and table_match, body
+    on_board = sorted(re.findall(r'data-ticket="([^"]*)"', board_match.group(1)))
+    in_table = sorted(re.findall(r'data-ticket="([^"]*)"', table_match.group(1)))
+    assert on_board == expected
+    assert in_table == expected
+    assert sorted(re.findall(r'data-row="([^"]*)"', table_match.group(1))) == expected
+    if not expected:
+        assert '<tr><td class="mc-tk-empty" colspan="4">no open tickets</td></tr>' in table_match.group(1)
+
+
+def test_server_renders_the_view_toggle_with_board_pressed(seeded: dict) -> None:
+    for snapshot in (seeded, dict(copy.deepcopy(seeded), statechart=None)):
+        html = render_pages(snapshot)["tickets.html"]
+        assert _panel_views(html) == (
+            '<button class="mc-tk-view" type="button" data-tk-view="board" aria-pressed="true">Board</button>'
+            '<button class="mc-tk-view" type="button" data-tk-view="table" aria-pressed="false">Table</button>'
+        )
+
+
+def _views(out: dict) -> list[dict]:
+    return [step for step in out["steps"] if "view" in step]
+
+
+@needs_node
+def test_ac2_toggle_switches_views_in_page_and_the_choice_survives_a_poll(tmp_path: Path, seeded: dict) -> None:
+    later = copy.deepcopy(seeded)
+    later["generated_at_epoch"] = seeded["generated_at_epoch"] + 5
+    script = render_static_assets(seeded)["app.js"]
+    out = run_harness(
+        tmp_path,
+        VIEW_HARNESS,
+        script,
+        seeded,
+        "tickets",
+        ["mc-tk-count", "mc-tk-views", "mc-tk-body"],
+        [
+            ["store", None],
+            ["view", None],
+            ["click", {"attr": {"data-tk-view": "table"}}],
+            ["view", None],
+            ["poll", later],
+            ["view", None],
+            ["click", {"attr": {"data-tk-view": "board"}}],
+            ["view", None],
+        ],
+    )
+    board_pressed = [["board", "true"], ["table", "false"]]
+    table_pressed = [["board", "false"], ["table", "true"]]
+    start, clicked, polled, back = _views(out)
+    assert (start["view"], start["pressed"], start["saves"]) == ("board", board_pressed, [])
+    assert (clicked["view"], clicked["pressed"]) == ("table", table_pressed)
+    assert clicked["saves"] == [["mc-tickets-view", "table"]]
+    assert clicked["fetches"] == start["fetches"]
+    assert (polled["view"], polled["pressed"]) == ("table", table_pressed)
+    assert polled["fetches"] > clicked["fetches"]
+    assert (back["view"], back["pressed"]) == ("board", board_pressed)
+    assert back["saves"][-1] == ["mc-tickets-view", "board"]
+    assert out["html"]["mc-tk-body"] == _panel_body(render_page(later, "tickets.html"))
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("stored", "view"), [("table", "table"), ("board", "board"), ("sideways", "board"), ("!throw", "board")]
+)
+def test_ac2_saved_view_is_restored_on_load(tmp_path: Path, seeded: dict, stored: str, view: str) -> None:
+    script = render_static_assets(seeded)["app.js"]
+    out = run_harness(
+        tmp_path,
+        VIEW_HARNESS,
+        script,
+        seeded,
+        "tickets",
+        ["mc-tk-count", "mc-tk-views", "mc-tk-body"],
+        [["store", stored], ["view", None], ["click", {"attr": {"data-tk-view": "table"}}], ["view", None]],
+    )
+    start, clicked = _views(out)
+    assert start["view"] == view
+    assert dict(start["pressed"])[view] == "true"
+    assert clicked["view"] == "table"
 
 
 def test_dashboard_pages_readme_maps_every_built_mc_screen_to_its_owner() -> None:
