@@ -305,6 +305,7 @@ class RateWindow:
 
 Account = str | None
 LOGIN: Account = None
+LOGIN_ONLY_READ_ROUTES: frozenset[str] = frozenset({"GET actions/runners"})
 PacingReason = Literal["normal", "stretch", "shed", "pause"]
 QuotaState = Literal["normal", "shed", "pause"]
 
@@ -3138,7 +3139,7 @@ class LivePollSource:
         return result
 
     def _account(self, argv: list[str]) -> Account:
-        if self.config.poller_reads_app is None:
+        if self.config.poller_reads_app is None or _call_route(argv) in LOGIN_ONLY_READ_ROUTES:
             return LOGIN
         owner = owner_from_args(argv[argv.index("gh") + 1 :])
         return LOGIN if owner is None else owner.casefold()
@@ -3329,7 +3330,8 @@ class LivePollSource:
                 window = self._live_window(account)
         if window is not None and window.remaining <= RATE_PAUSE_REMAINING:
             return window.reset_epoch - self.wall() + RATE_RESET_GRACE_SECONDS, basis
-        if window is None and "secondary rate limit" not in text.lower():
+        lower = text.lower()
+        if window is None and "secondary rate limit" not in lower and "abuse detection" not in lower:
             return BACKOFF_SECONDS, "default"
         with self._state_lock:
             now = self.clock()

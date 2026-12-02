@@ -13,10 +13,20 @@ import pytest
 
 from lib import cli
 from lib.commands import qa as qa_command
+from lib.dispatch import ci_board
 from lib.dispatch.cycle_clock import CycleClock
+from lib.dispatch.schema import StateSchema
 from lib.github_actions import GhResult, GitHubAdapterError
 from lib.github_http import GitHubHttp
-from lib.poll_source import GhCacheExpiries, LivePollSource, RateWindow, RetryablePollSourceError, _BudgetSpent
+from lib.poll_source import (
+    SECONDARY_BACKOFF_SECONDS,
+    GhCacheExpiries,
+    LivePollSource,
+    RateWindow,
+    RetryablePollSourceError,
+    _BudgetSpent,
+)
+from lib.queue import SQLiteJobQueue
 from tests.test_github_actions import pr
 from tests.test_github_http import (
     JSON,
@@ -569,3 +579,165 @@ def test_partial_graphql_data_over_http_still_yields_the_resolved_pulls(server: 
     source, _ = poller(Forks(), client(server.port))
 
     assert source.github.pull_states(REPO, ["12", "13"]) == {"12": "OPEN"}
+
+
+def test_poller_reads_app_over_http_sends_login_token_for_list_runners_and_bills_login_window(
+    server: Server, tmp_path: Path
+) -> None:
+    environ, token_root, _ = _reads_app_world(tmp_path)
+    server.script(f"/{RUNNERS}", Reply(body='{"runners":[]}'))
+    server.script(f"/{PULL}", Reply(body=PULL_BODY))
+    forks = Forks()
+    http = client(server.port, FakeGh([SENTINEL]), token_root / "claude-bot")
+    source, _ = poller(
+        forks,
+        http,
+        source_config=replace(config(), poller_reads_app="claude-bot"),
+        environ=environ,
+    )
+    source._rate_windows[None] = RateWindow(5000, 4000, RESET)
+    source._rate_windows["acme"] = RateWindow(5000, 3000, RESET)
+
+    assert source.github.list_runners(REPO) == ()
+    assert source._rate_windows == {
+        None: RateWindow(5000, 3999, RESET),
+        "acme": RateWindow(5000, 3000, RESET),
+    }
+
+    assert source.github.pull_head(REPO, "12") == SHA
+    assert source._rate_windows == {
+        None: RateWindow(5000, 3999, RESET),
+        "acme": RateWindow(5000, 2999, RESET),
+    }
+    assert forks.calls == []
+    assert server.paths() == [f"/{RUNNERS}", f"/{PULL}"]
+    assert server.header(0, "Authorization") == [f"token {SENTINEL}"]
+    assert server.header(1, "Authorization") == [f"token {TOKEN_SENTINEL}"]
+
+
+ABUSE_BODY = json.dumps(
+    {"message": "You have triggered an abuse detection mechanism. Please wait a few minutes before you try again."}
+)
+
+
+def _pool_db(tmp_path: Path, clock: Callable[[], float]) -> SQLiteJobQueue:
+    db_path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(db_path, clock=clock)
+    StateSchema(state_path=db_path, connect=queue.connect).initialize()
+    return queue
+
+
+def _pool_state(queue: SQLiteJobQueue) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    with queue.connect() as connection:
+        reads = [
+            dict(row)
+            for row in connection.execute("SELECT repo, read_at, ok, error FROM ci_pool_reads ORDER BY repo")
+        ]
+        backoffs = [
+            dict(row)
+            for row in connection.execute("SELECT repo, retry_at, failures FROM ci_pool_backoff ORDER BY repo")
+        ]
+    return reads, backoffs
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "expected_backoff", "retry_at"),
+    [
+        ((("Retry-After", "1"),), ABUSE_BODY, 1001.0, 1030.0),
+        ((("Retry-After", "1"),), '{"message":"Forbidden"}', 1001.0, 1030.0),
+        (
+            (("X-Ratelimit-Limit", "5000"), ("X-Ratelimit-Remaining", "0"), ("X-Ratelimit-Reset", "1010")),
+            '{"message":"Forbidden"}',
+            1015.0,
+            1030.0,
+        ),
+        (
+            (("X-Ratelimit-Remaining", "4999"),),
+            ABUSE_BODY,
+            1000.0 + SECONDARY_BACKOFF_SECONDS,
+            1060.0,
+        ),
+    ],
+    ids=[
+        "abuse-retry-after",
+        "generic-403-retry-after",
+        "generic-403-remaining-zero",
+        "abuse-without-retry-after",
+    ],
+)
+def test_rate_limited_403_runner_reads_over_http_never_enter_permission_backoff(
+    server: Server,
+    tmp_path: Path,
+    headers: tuple[tuple[str, str], ...],
+    body: str,
+    expected_backoff: float,
+    retry_at: float,
+) -> None:
+    now = [1000.0]
+    server.script(
+        f"/{RUNNERS}",
+        Reply(403, body, (("Content-Type", JSON), *headers)),
+        Reply(200, '{"runners":[]}'),
+    )
+    forks = Forks()
+    http = client(server.port, clock=lambda: now[0])
+    source, _ = poller(forks, http, wall=lambda: now[0], clock=lambda: now[0])
+    queue = _pool_db(tmp_path, lambda: now[0])
+    logs: list[str] = []
+
+    ci_board.read_pool(queue.connect, [REPO], source.github.list_runners, now[0], logs.append)
+
+    reads, backoffs = _pool_state(queue)
+    assert [path for path in server.paths() if path == f"/{RUNNERS}"] == [f"/{RUNNERS}"]
+    assert forks.calls == []
+    assert backoffs == []
+    assert len(reads) == 1
+    assert reads[0]["ok"] == 0
+    assert "missing administration:read" not in str(reads[0]["error"])
+    assert source._backoffs == {None: expected_backoff}
+
+    now[0] = retry_at
+    ci_board.read_pool(queue.connect, [REPO], source.github.list_runners, now[0], logs.append)
+
+    reads, backoffs = _pool_state(queue)
+    assert [path for path in server.paths() if path == f"/{RUNNERS}"] == [f"/{RUNNERS}", f"/{RUNNERS}"]
+    assert backoffs == []
+    assert reads == [{"repo": REPO, "read_at": retry_at, "ok": 1, "error": None}]
+
+
+def test_permission_403_runner_read_over_http_records_missing_permission_and_backs_off(
+    server: Server, tmp_path: Path
+) -> None:
+    now = [1000.0]
+    server.script(
+        f"/{RUNNERS}",
+        Reply(
+            403,
+            '{"message":"Must have admin rights to Repository."}',
+            (("Content-Type", JSON), ("X-Ratelimit-Remaining", "4999")),
+        ),
+    )
+    forks = Forks()
+    http = client(server.port, clock=lambda: now[0])
+    source, _ = poller(forks, http, wall=lambda: now[0], clock=lambda: now[0])
+    queue = _pool_db(tmp_path, lambda: now[0])
+    logs: list[str] = []
+
+    ci_board.read_pool(queue.connect, [REPO], source.github.list_runners, now[0], logs.append)
+
+    reads, backoffs = _pool_state(queue)
+    assert server.paths() == [f"/{RUNNERS}"]
+    assert forks.calls == []
+    assert source._backoffs == {}
+    assert backoffs == [{"repo": REPO, "retry_at": 1900.0, "failures": 1}]
+    assert reads == [
+        {
+            "repo": REPO,
+            "read_at": 1000.0,
+            "ok": 0,
+            "error": (
+                "HTTP 403: missing administration:read permission for actions/runners "
+                "(Must have admin rights to Repository.)"
+            ),
+        }
+    ]
