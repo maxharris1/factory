@@ -712,10 +712,10 @@ def test_server_render_equals_script_render(tmp_path: Path, panel: str, build) -
     assert _shape(out["html"][panel]) == _shape(inner)
 
 
-def _run_series(tmp_path: Path, snapshots: list[dict]) -> list[dict]:
+def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None) -> list[dict]:
     """The page script fed one snapshot per poll; the strips' state after each."""
     from lib.dashboard_page import page_script
-    html = render_pages(snapshots[0])["index.html"]
+    html = render_pages(snapshots[0])["index.html" if page == "main" else f"{page}.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshots[0].get("statechart"))
     harness = HARNESS.replace(
@@ -744,8 +744,8 @@ def _run_series(tmp_path: Path, snapshots: list[dict]) -> list[dict]:
         "process.stdout.write(JSON.stringify({fetches, steps, seen,",
     )
     script = script.replace("    PX.bind();\n", "    PX.bind();\n    if (global.__snap) global.__snap();\n")
-    ids = BAR + ["hud", "lanes", "just-happened", "intake"]
-    return run_harness(tmp_path, harness, script, snapshots, "main", ids, [])["seen"]
+    ids = ids or BAR + ["hud", "lanes", "just-happened", "intake"]
+    return run_harness(tmp_path, harness, script, snapshots, page, ids, [])["seen"]
 
 
 @needs_node
