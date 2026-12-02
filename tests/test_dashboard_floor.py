@@ -1,4 +1,5 @@
-"""The Floor's line bar: how many tickets sit at each stage of the line, and who it waits on (#2451)."""
+"""The Floor's line bar: how many tickets sit at each stage of the line, and who it waits on (#2451);
+and Working now: every slot of every device as its Lanes tile (#2452)."""
 
 from __future__ import annotations
 
@@ -9,12 +10,16 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
-from lib.dashboard_pages import floor, mc_shell, tickets
+from lib import health
+from lib.dashboard_pages import floor, lanes, machine, mc_shell, tickets
+from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_counts import feeder
-from tests.test_dashboard_layout import _snapshot, needs_node, run_harness
+from tests.test_dashboard_lanes import _base, _row, _run_series, _shape, _tiles
+from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_mc_shell import _with
+from tests.test_dashboard_pixelstrip import _node as _pixel_node
 
 LABELS = ["Backlog", "Queue", "Plan", "Build", "CI", "Review", "Ship", "Shipped"]
 PHASES = {"queue": "Ask", "plan": "Plan", "build": "Build", "review": "Review", "ship": "Ship"}
@@ -180,4 +185,230 @@ def test_floor_loads_only_its_own_assets(seeded: dict) -> None:
         assert not url.startswith(("//", "http:", "https:", "data:")), url
     assert "<img" not in html
     outside = re.sub(r'<canvas class="px"[^>]*>', "", html)
-    assert "style=" not in outside
+    styles = re.findall(r'style="([^"]*)"', outside)
+    assert styles and all(re.fullmatch(r"width:\d+(?:%|px)", style) for style in styles), styles
+
+
+def _fourteen(tmp_path: Path) -> dict:
+    snapshot = _base(tmp_path)
+    template = snapshot["running"][0]
+    snapshot["running"] = [_row(template, name, device="pc", job=f"pc-{name}") for name in ("build", "review")]
+    snapshot["slots"]["devices"] = [{"name": "pc", "slot_max": 14, "held": 0, "enabled": True, "placeholder": False,
+                                     "harnesses": ["claude", "codex"]}]
+    return snapshot
+
+
+@pytest.fixture
+def fourteen(tmp_path: Path) -> dict:
+    return _fourteen(tmp_path)
+
+
+@pytest.fixture
+def tiles(tmp_path: Path) -> dict:
+    return _tiles(tmp_path)
+
+
+def _work(html: str) -> str:
+    section = _section(_no_script(html), "fl-work")
+    return section[section.index(">") + 1 : section.rindex("<")]
+
+
+TILE = re.compile(r'<a class="tile .*?</a>|<div class="tile empty.*?<div class="lbl">[^<]*</div></div>')
+
+
+def _rows(markup: str, row: str, grid: str) -> dict[str, str]:
+    parts = re.split(rf'<div class="{row}(?: disabled)?" data-device="([^"]+)">', markup)[1:]
+    return {name: chunk.split(f'<div class="{grid}">', 1)[1] for name, chunk in zip(parts[::2], parts[1::2])}
+
+
+def _floor_tiles(markup: str) -> dict[str, list[str]]:
+    return {name: TILE.findall(grid) for name, grid in _rows(markup, "fl-dev", "fl-tgrid").items()}
+
+
+def _lanes_tiles(html: str) -> dict[str, list[str]]:
+    lanes = _section(_no_script(html), "lanes")
+    rows = _rows(lanes, "lane", "tiles")
+    return {name: TILE.findall(grid) for name, grid in rows.items() if name not in ("queue", "qa", "ci")}
+
+
+def _assert_fourteen(work: str) -> None:
+    tiles = _floor_tiles(work)["pc"]
+    assert len(tiles) == 14
+    assert sum(tile.startswith('<a class="tile ') for tile in tiles) == 2
+    assert sum(tile.startswith('<div class="tile empty free">') for tile in tiles) == 12
+    assert re.search(r'data-device="pc"><div class="fl-dhead">.*?<span>2 / 14 slots</span>', work)
+
+
+def test_a_14_slot_device_with_2_running_draws_14_tiles(tmp_path: Path) -> None:
+    _assert_fourteen(_work(render_pages(_fourteen(tmp_path))["floor.html"]))
+
+
+@needs_node
+def test_the_script_draws_14_tiles_too(tmp_path: Path) -> None:
+    _assert_fourteen(_run_page(tmp_path, _fourteen(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
+
+
+def _hrefs(tiles: dict[str, list[str]]) -> dict[str, list[str | None]]:
+    return {name: [(re.match(r'<a class="tile [^"]*" href="([^"]*)"', t) or [None, None])[1] for t in row]
+            for name, row in tiles.items()}
+
+
+@needs_node
+@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles"])
+def test_the_script_draws_the_same_slots(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    server = _work(render_pages(snapshot)["floor.html"])
+    script = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    assert _shape(script) == _shape(server)
+    assert _hrefs(_floor_tiles(script)) == _hrefs(_floor_tiles(server))
+    assert _text(script.split("</h2>", 1)[0]) == _text(server.split("</h2>", 1)[0])
+
+
+@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles"])
+def test_a_floor_tile_is_the_lanes_tile(tmp_path: Path, request, case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    pages = render_pages(snapshot)
+    floor_tiles, lanes_tiles = _floor_tiles(_work(pages["floor.html"])), _lanes_tiles(pages["index.html"])
+    assert floor_tiles and floor_tiles == lanes_tiles
+    floor_count = _work(pages["floor.html"]).split("</h2>", 1)[0].split('<span class="count">', 1)[1]
+    assert floor_count in _section(pages["index.html"], "lanes")
+
+
+@needs_node
+def test_the_script_tile_is_the_lanes_script_tile(tmp_path: Path) -> None:
+    snapshot = _tiles(tmp_path)
+    floor_html = _run_page(tmp_path / "floor", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    lanes_html = _run_page(tmp_path / "main", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
+    rows = {name: TILE.findall(grid) for name, grid in _rows(lanes_html, "lane", "tiles").items()
+            if name not in ("queue", "qa", "ci")}
+    assert {k: [_shape(t) for t in v] for k, v in _floor_tiles(floor_html).items()} == \
+        {k: [_shape(t) for t in v] for k, v in rows.items()}
+
+
+def _down(tmp_path: Path) -> dict:
+    snapshot = _fourteen(tmp_path)
+    snapshot["health"] = {"components": [{"component": "device-probe", "device": "pc", "state": "down"}]}
+    return snapshot
+
+
+def _assert_out_of_reach(work: str) -> None:
+    grid = _rows(work, "fl-dev", "fl-tgrid")["pc"]
+    assert grid.count('<a class="tile') == 2
+    assert 'class="tile empty' not in grid
+    assert grid.count("<i></i>", grid.index('class="fl-sqs"')) == 12
+    assert "12 slots out of reach" in _text(grid)
+    assert 'href="machine.html"' in grid
+    assert ">PROBE DOWN<" in work
+
+
+def test_an_unreachable_device_shows_out_of_reach_slots_and_a_machine_link(tmp_path: Path) -> None:
+    _assert_out_of_reach(_work(render_pages(_down(tmp_path))["floor.html"]))
+
+
+@needs_node
+def test_the_script_shows_an_unreachable_device_the_same_way(tmp_path: Path) -> None:
+    _assert_out_of_reach(_run_page(tmp_path, _down(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
+
+
+def test_grok_wakes_get_a_row(tmp_path: Path) -> None:
+    snapshot = _fourteen(tmp_path)
+    snapshot["running"].append(dict(snapshot["running"][0], device=None, job="wake-1"))
+    tiles = _floor_tiles(_work(render_pages(snapshot)["floor.html"]))
+    assert len(tiles["grok-wakes"]) == 1 and len(tiles["pc"]) == 14
+
+
+@needs_node
+def test_a_floor_tile_beats_only_on_a_real_heartbeat_drop(tmp_path: Path) -> None:
+    first = _tiles(tmp_path)
+    first["running"][1]["heartbeat_age_seconds"] = 40
+    second = copy.deepcopy(first)
+    second["running"][1]["heartbeat_age_seconds"] = 45
+    third = copy.deepcopy(second)
+    third["running"][1]["heartbeat_age_seconds"] = 3
+    second["generated_at_epoch"] = first["generated_at_epoch"] + 1
+    third["generated_at_epoch"] = first["generated_at_epoch"] + 2
+    seen = _run_series(tmp_path, [first, second, third], "floor", ["fl-line", "fl-work"])
+    assert len(seen) >= 3, seen
+    assert seen[0]["job-t-build"]["beats"] == 0 and seen[1]["job-t-build"]["beats"] == 0
+    assert seen[-1]["job-t-build"]["beats"] == 1
+    assert seen[-1]["job-t-plan"]["beats"] == 0
+
+
+METER = re.compile(r'<span class="fl-meter" aria-hidden="true" style="width:(\d+)px"><canvas ([^>]*)>')
+METER_DRAW = r"""
+const s = new PX.Strip(canvas(opts.attrs, opts.width, 8));
+const row = [];
+const val = s._val;
+s._val = function (effect, f, c, r) { const v = val.call(this, effect, f, c, r); if (r === 0) row[c] = v; return v; };
+s._draw(0);
+out.row = row;
+"""
+
+
+def _meter_blocks(tmp_path: Path, work: str) -> tuple[int, int]:
+    width, attrs = METER.search(work).groups()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', attrs))
+    row = _pixel_node(tmp_path, METER_DRAW, width=int(width), attrs=attrs)["row"]
+    blocks = [run for run in "".join("." if not v else "u" if v > 0.5 else "i" for v in row).split(".") if run]
+    return sum(run[0] == "u" for run in blocks), sum(run[0] == "i" for run in blocks)
+
+
+def _held(tmp_path: Path, held: int) -> dict:
+    snapshot = _fourteen(tmp_path)
+    snapshot["slots"]["devices"][0]["held"] = held
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize(("held", "used"), [(0, 2), (11, 11), (14, 14)])
+def test_the_meter_draws_every_slot_and_agrees_with_the_count(tmp_path: Path, held: int, used: int) -> None:
+    snapshot = _held(tmp_path, held)
+    server = _work(render_pages(snapshot)["floor.html"])
+    script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    for work in (server, script):
+        assert f"<span>{used} / 14 slots</span>" in work
+        assert _meter_blocks(tmp_path / "px", work) == (used, 14 - used)
+
+
+def _unreached(tmp_path: Path) -> dict:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(TARGET_MACHINES_YML.replace("    enabled: false\n", ""), encoding="utf-8")
+    clock = [NOW - 30]
+    store = health.HealthStore(db, devices={"pc", "box", "mac"}, clock=lambda: clock[0], uptime=lambda: None)
+    for name in ("pc", "box", "mac"):
+        store.beat(health.DEVICE_PROBE, name, pid=7, interval=60)
+    clock[0] = NOW - 10
+    store.checked(health.DEVICE_PROBE, "mac", pid=7, interval=60)
+    return collect_snapshot(db, tmp_path / "unused.log", now=NOW, machines_path=machines)
+
+
+def _assert_mac_out_of_reach(snapshot: dict, work: str) -> None:
+    devices, _ = lanes.lane_devices(snapshot)
+    idle = sum(floor._free(device) for device in devices if device["enabled"] and device["name"] != "mac")
+    assert f"<b>{idle}</b> idle" in work.split("</h2>", 1)[0]
+    grid = _rows(work, "fl-dev", "fl-tgrid")["mac"]
+    assert 'class="tile empty' not in grid
+    assert 'class="fl-reach"' in grid and 'href="machine.html"' in grid
+    assert ">PROBE DOWN<" in work.split('data-device="mac"', 1)[1].split('class="fl-tgrid"', 1)[0]
+
+
+def test_a_device_whose_last_probe_failed_is_out_of_reach(tmp_path: Path) -> None:
+    snapshot = _unreached(tmp_path)
+    assert [device["name"] for device in machine._out_of_reach(snapshot)] == ["mac"]
+    _assert_mac_out_of_reach(snapshot, _work(render_pages(snapshot)["floor.html"]))
+
+
+@needs_node
+def test_the_script_shows_a_failed_probe_out_of_reach_too(tmp_path: Path) -> None:
+    snapshot = _unreached(tmp_path)
+    _assert_mac_out_of_reach(snapshot, _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"])
+
+
+def test_working_now_spans_the_page_on_desktop(tmp_path: Path) -> None:
+    snapshot = _fourteen(tmp_path)
+    assert 'class="panel fl-work" id="fl-work"' in render_pages(snapshot)["floor.html"]
+    css = render_static_assets(snapshot)["app.css"]
+    assert re.search(r"(?:^|[}\s,])#fl-work\{[^}]*grid-column:1/-1", css)

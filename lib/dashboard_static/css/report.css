@@ -7,3 +7,6 @@
 .mc-rp-lab{font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .mc-rp-big{font:600 30px/1.15 var(--mono);letter-spacing:-.03em;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .mc-rp-cap{font:12px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.mc-rp-windows{display:flex;flex-wrap:wrap;min-width:0;max-width:100%}
+.mc-rp-win{max-width:100%;margin:0 -1px -1px 0;padding:6px 12px;border:1px solid var(--line-hi);background:var(--dim);color:var(--text);font:500 12px/1.4 var(--mono);cursor:pointer;overflow-wrap:anywhere}
+.mc-rp-win:hover,.mc-rp-win[aria-pressed="true"]{position:relative;z-index:1;border-color:var(--ok);color:var(--ok)}

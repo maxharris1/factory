@@ -19,6 +19,7 @@ import pytest
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests.test_dashboard_backlog import PACK
+from tests.test_dashboard_floor import _fourteen
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
@@ -86,8 +87,8 @@ class _Site:
 
 @contextlib.contextmanager
 def _chrome(tmp_path: Path, *, width: int = 1440, height: int = 900, reduced: bool = False, clock: bool = False,
-            pack: bool = False, overlay: dict | None = None):
-    snapshot = _snapshot(tmp_path)
+            pack: bool = False, snapshot: dict | None = None, overlay: dict | None = None):
+    snapshot = snapshot or _snapshot(tmp_path)
     if pack:
         snapshot |= json.loads(PACK.read_text())
     if overlay:
@@ -149,6 +150,10 @@ def _strip_keys(site: _Site, name: str) -> set[str]:
 
 def _strips(site: _Site, name: str) -> set[str]:
     keys = _strip_keys(site, name)
+    if name == "floor.html":
+        work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-"))}
+        assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
+        return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
     return keys
 
@@ -329,15 +334,40 @@ def test_backlog_wraps_long_unbroken_repo_names_at_390(tmp_path: Path) -> None:
         assert chrome.run(SCROLL) == {"page": 0, "wider": []}
 
 
-def test_backlog_loads_only_same_origin_resources(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["backlog.html", "floor.html"])
+def test_backlog_loads_only_same_origin_resources(tmp_path: Path, name: str) -> None:
     with _chrome(tmp_path, pack=True) as (chrome, site):
-        _open(chrome, site, "backlog.html")
+        _open(chrome, site, name)
         seen = chrome.run(
             "({origin: location.origin, urls: [...performance.getEntriesByType('resource').map(e => e.name),"
             " ...[...document.querySelectorAll('link[href], script[src], img[src]')].map(n => n.href || n.src)]})"
         )
     assert seen["urls"], seen
     assert all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
+
+
+SLOTS = r"""
+(() => {
+  const shown = n => n.checkVisibility() && n.getBoundingClientRect().right <= innerWidth;
+  const row = document.querySelector('#fl-work .fl-dev[data-device="pc"]');
+  return {
+    tiles: [...row.querySelectorAll('.fl-tgrid > .tile')].filter(shown).length,
+    idle: [...row.querySelectorAll('.fl-tgrid > .tile.empty.free')].filter(shown).length,
+    head: row.querySelector('.fl-dhead').textContent,
+    columns: new Set([...row.querySelectorAll('.fl-tgrid > .tile')].map(n => n.getBoundingClientRect().left)).size,
+  };
+})()
+"""
+
+
+def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
+    (tmp_path / "fourteen").mkdir()
+    with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
+        _open(chrome, site, "floor.html")
+        slots = chrome.run(SLOTS)
+    assert (slots["tiles"], slots["idle"]) == (14, 12), slots
+    assert "2 / 14 slots" in slots["head"], slots
+    assert slots["columns"] >= 4, slots
 
 
 ERRORS = "window.__errors = []; console.error = (...args) => window.__errors.push(args.map(String).join(' '));"
