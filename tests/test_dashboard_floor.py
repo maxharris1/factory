@@ -729,6 +729,22 @@ def test_headroom_and_tape_stack_in_the_side_column(seeded: dict) -> None:
     assert main.index('id="fl-work"') < side < main.index('id="fl-tape"')
 
 
+FLOOR_SAMPLES = ("factory#2125", "factory#2045", "PR #2131", "PR #2124", "PR #2127", "PR #2129", "4 of 9 passed",
+                 "14 of 19 passed", "claude is fixing it now", "AUT-2287", "AUT-2545", "3d 23h", "4d 4h",
+                 "All eleven are Aut0", "resets in 4d 19h", "no fresh reading", "38 open · 4 being worked",
+                 "device never reached", "2 / 8 slots", "20 idle", "self-hosted pool unread", "12m 20s ago",
+                 "5m 27s ago", "7m 03s ago", "1m 05s ago")
+
+
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "crowded", "noted", "rooms", "fourteen", "pending"])
+def test_no_floor_sample_or_placeholder_is_rendered(request, case: str) -> None:
+    page = render_pages(request.getfixturevalue(case))["floor.html"]
+    text = " ".join(unescape(_text(_no_script(page).split("</head>", 1)[1])).split())
+    assert not re.search(r"\[[^\]]*\]", text), re.search(r"\[[^\]]*\]", text)
+    assert not re.search(r"\bNEW\b", text)
+    assert [sample for sample in FLOOR_SAMPLES if sample in text] == []
+
+
 RAIL = re.compile(r'<span class="fl-rail(?: off)?">.*?</span></span>')
 
 
