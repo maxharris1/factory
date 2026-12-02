@@ -30,6 +30,17 @@ KINDS = (
     Kind("A plan to approve", ("plan-size",), "wait"),
 )
 _KIND_OF = {why: kind for kind in KINDS for why in kind.whys}
+CHIPS: dict[Why, str] = {
+    "repeat-stop": "repeated finding",
+    "question": "question",
+    "unsat": "criterion disputed",
+    "stuck": "stuck",
+    "capped": "capped",
+    "blocked": "blocked",
+    "awaiting-ok": "awaiting your OK",
+    "visual-qa-review": "visual QA",
+    "plan-size": "plan over size",
+}
 
 
 class Option(NamedTuple):
@@ -67,7 +78,7 @@ def _script_json(value: object) -> str:
 CSS = read_asset("css/inbox.css")
 SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
     [{"heading": kind.heading, "whys": kind.whys, "tone": kind.tone} for kind in KINDS],
-)).replace("__INBOX_OPTIONS__", _script_json(
+)).replace("__INBOX_CHIPS__", _script_json(CHIPS)).replace("__INBOX_OPTIONS__", _script_json(
     {name: option._asdict() for name, option in OPTIONS.items()}
     | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
 )).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound]))
@@ -119,11 +130,66 @@ def _group(kind: Kind, rows: list[dict]) -> str:
     )
 
 
+def driver_waiting(snapshot: dict) -> int | None:
+    rows = snapshot.get("driver_inbox")
+    if not isinstance(rows, list):
+        return None
+    return len(rows) + ((snapshot.get("attention") or {}).get("driver") or {}).get("more", 0)
+
+
+def machine_down(snapshot: dict) -> int | None:
+    health = snapshot.get("health") or {}
+    if not health.get("known"):
+        return None
+    return sum(row.get("configured") is not False and row["state"] == "down" for row in health.get("components") or [])
+
+
+def gated(snapshot: dict) -> int | None:
+    feeder = snapshot.get("feeder")
+    if feeder is None:
+        return None
+    return sum(item.get("state") == "waiting-blocked" for item in feeder.get("items") or [])
+
+
+class Owner(NamedTuple):
+    key: str
+    label: str
+    count: int | None
+    note: str
+    href: str | None
+    hot: bool
+
+
+def owners(snapshot: dict) -> list[Owner]:
+    you = len(waiting_rows(snapshot))
+    down = machine_down(snapshot)
+    machine = {None: "its state is unknown →", 0: "nothing is down →"}.get(down, "out of reach: fix it there →")
+    return [
+        Owner("yours", "Yours", you, "a call only you can make", None, you > 0),
+        Owner("driver", "The driver's", driver_waiting(snapshot), "flagged for the driver", None, False),
+        Owner("another", "On another ticket", gated(snapshot), "see what each one waits for →", "backlog.html", False),
+        Owner("machine", "The machine", down, machine, "machine.html", bool(down)),
+    ]
+
+
+def _owner(owner: Owner) -> str:
+    tag, href = ("a", f' href="{owner.href}"') if owner.href else ("div", "")
+    hot = " hot" if owner.hot else ""
+    count = "unknown" if owner.count is None else owner.count
+    return (
+        f'<{tag} class="in-own"{href} data-owner="{owner.key}"><span class="in-own-n{hot}">{count}</span>'
+        f'<b>{_e(owner.label)}</b><span class="in-own-note">{_e(owner.note)}</span></{tag}>'
+    )
+
+
 def inbox_main(snapshot: dict) -> str:
     found = groups(snapshot)
     body = "".join(_group(kind, rows) for kind, rows in found) or '<p class="empty">Nothing is waiting on you.</p>'
     return (
-        '<h1 class="vh">Inbox</h1><div class="in-yours">'
+        '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
+        'by who has to act. Pick one to see exactly what is asked.</span></div>'
+        f'<div class="in-owners" id="in-owners">{"".join(_owner(owner) for owner in owners(snapshot))}</div>'
+        '<div class="in-yours">'
         f'<section class="in-list" id="in-list" aria-label="Decisions waiting on you">{body}</section>'
         '<section class="in-card" id="in-card" aria-label="The decision">'
         '<p class="empty">Pick a row to see exactly what is asked.</p></section></div>'
