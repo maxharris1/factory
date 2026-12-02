@@ -19,7 +19,7 @@ import pytest
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests.test_dashboard_backlog import PACK
-from tests.test_dashboard_floor import _fourteen
+from tests.test_dashboard_floor import _fourteen, _rooms
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
@@ -153,7 +153,7 @@ def _strip_keys(site: _Site, name: str) -> set[str]:
 def _strips(site: _Site, name: str) -> set[str]:
     keys = _strip_keys(site, name)
     if name == "floor.html":
-        work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-"))}
+        work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-", "ci-", "head-"))}
         assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
         return keys
     assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
@@ -370,6 +370,36 @@ def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
     assert (slots["tiles"], slots["idle"]) == (14, 12), slots
     assert "2 / 14 slots" in slots["head"], slots
     assert slots["columns"] >= 4, slots
+
+
+HEADROOM = r"""
+(() => {
+  const box = n => n.getBoundingClientRect();
+  const head = box(document.getElementById('fl-headroom')), tape = box(document.getElementById('fl-tape'));
+  return {
+    beside: Math.round(head.top) === Math.round(tape.top) && head.right <= tape.left,
+    stacked: head.bottom <= tape.top,
+    rows: [...document.querySelectorAll('#fl-headroom .fl-room')].map(row => {
+      const left = row.querySelector('.fl-left');
+      return {text: left.textContent, lines: Math.round(box(left).height / parseFloat(getComputedStyle(left).lineHeight)),
+              meter: Math.round(box(row.querySelector('.fl-hmeter')).left), limit: left.textContent.includes('limit')};
+    }),
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_headroom_labels_read_on_one_line_and_meters_line_up(tmp_path: Path, width: int) -> None:
+    (tmp_path / "rooms").mkdir()
+    rooms = _rooms(tmp_path / "rooms")
+    with _chrome(tmp_path, width=width, overlay={"usage": rooms["usage"]}) as (chrome, site):
+        _open(chrome, site, "floor.html")
+        found = chrome.run(HEADROOM)
+    assert found["beside"] if width == 1440 else found["stacked"], found
+    assert any(row["limit"] for row in found["rows"]) and {"unknown", "59%"} <= {row["text"] for row in found["rows"]}
+    assert all(row["lines"] == 1 for row in found["rows"]), found
+    assert len({row["meter"] for row in found["rows"] if not row["limit"]}) == 1, found
 
 
 ERRORS = "window.__errors = []; console.error = (...args) => window.__errors.push(args.map(String).join(' '));"
