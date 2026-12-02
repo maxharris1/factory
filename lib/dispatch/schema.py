@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from lib import attention, project_rules
+from lib import attention, item_owner, project_rules
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
 
@@ -677,6 +677,7 @@ class StateSchema:
             # will not be retried, a job dedupe dropped). Shown by orch
             # status and the dashboard; cleared when the ticket moves on.
             attention.ensure_table(connection)
+            item_owner.ensure_table(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_silence (
