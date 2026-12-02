@@ -13,6 +13,7 @@ from lib.ci_lane import ci_lane
 from lib.dashboard import _ci_pool, _ci_runs, _tables, collect_snapshot
 from lib.dashboard_pages.ci import ci_popup
 from lib.dashboard_pages.machine import needs_model
+from lib.dispatch.ci_board import _forbidden_backoff_seconds
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatch.types import (
     CheckRow,
@@ -1422,3 +1423,64 @@ def test_orphan_backoff_row_is_pruned_when_pool_read_ages_out(tmp_path: Path) ->
 
     assert board.pool()["reads"] == []
     assert _backoff_rows(board) == []
+
+
+def test_forbidden_backoff_seconds_is_bounded_for_large_failure_counts() -> None:
+    assert _forbidden_backoff_seconds(1024) == 3600.0
+    assert _forbidden_backoff_seconds(1025) == 3600.0
+    assert _forbidden_backoff_seconds(10_000) == 3600.0
+    assert _forbidden_backoff_seconds(1) == 900.0
+    assert _forbidden_backoff_seconds(0) == 900.0
+
+
+def test_sustained_403_backoff_stays_bounded_and_isolates_healthy_repos(tmp_path: Path) -> None:
+    denied = "aaa/denied"
+    healthy = "zzz/healthy"
+    board = Board(tmp_path)
+    board.github.pool[denied] = _forbidden_403()
+    board.github.pool[healthy] = POOL
+
+    board.pool_cycle(project(denied), project(healthy))
+    assert board.github.pool_reads == [denied, healthy]
+    assert _backoff_rows(board) == [{"repo": denied, "retry_at": 1900.0, "failures": 1}]
+    assert sum("missing administration:read" in line for line in board.lines) == 1
+
+    with board.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ci_pool_backoff SET retry_at = 2000.0, failures = 1024 WHERE repo = ?",
+            (denied,),
+        )
+
+    board.github.pool_reads.clear()
+    board.now[0] = 2000.0
+    board.pool_cycle(project(denied), project(healthy))
+
+    with board.queue.connect() as connection:
+        errors = connection.execute("SELECT repo, error FROM poll_errors").fetchall()
+    assert errors == []
+    assert board.github.pool_reads == [denied, healthy]
+    assert _backoff_rows(board) == [{"repo": denied, "retry_at": 5600.0, "failures": 1025}]
+    pool = board.pool()
+    assert pool["state"] == "live" and pool["age_seconds"] == 0
+    assert [runner["repo"] for runner in pool["runners"]] == [healthy] * len(POOL)
+
+    board.github.pool_reads.clear()
+    board.now[0] = 2030.0
+    board.pool_cycle(project(denied), project(healthy))
+    assert board.github.pool_reads == [healthy]
+    pool = board.pool()
+    assert pool["state"] == "live" and pool["age_seconds"] == 0
+    assert [runner["repo"] for runner in pool["runners"]] == [healthy] * len(POOL)
+
+    board.github.pool_reads.clear()
+    board.now[0] = 5600.0
+    board.pool_cycle(project(denied), project(healthy))
+    with board.queue.connect() as connection:
+        errors = connection.execute("SELECT repo, error FROM poll_errors").fetchall()
+    assert errors == []
+    assert board.github.pool_reads == [denied, healthy]
+    assert _backoff_rows(board) == [{"repo": denied, "retry_at": 9200.0, "failures": 1026}]
+    pool = board.pool()
+    assert pool["state"] == "live" and pool["age_seconds"] == 0
+    assert [runner["repo"] for runner in pool["runners"]] == [healthy] * len(POOL)
+    assert sum("missing administration:read" in line for line in board.lines) == 1

@@ -365,7 +365,14 @@ def _forbidden_error(exc: HttpAdapterError) -> str:
 
 
 def _forbidden_backoff_seconds(failures: int) -> float:
-    return min(FORBIDDEN_BACKOFF_BASE_SECONDS * 2 ** (failures - 1), FORBIDDEN_BACKOFF_MAX_SECONDS)
+    wait = min(FORBIDDEN_BACKOFF_BASE_SECONDS, FORBIDDEN_BACKOFF_MAX_SECONDS)
+    if wait <= 0:
+        return wait
+    for _ in range(max(failures - 1, 0)):
+        if wait >= FORBIDDEN_BACKOFF_MAX_SECONDS:
+            return FORBIDDEN_BACKOFF_MAX_SECONDS
+        wait = min(wait * 2.0, FORBIDDEN_BACKOFF_MAX_SECONDS)
+    return wait
 
 
 def _error(exc: Exception) -> str:
