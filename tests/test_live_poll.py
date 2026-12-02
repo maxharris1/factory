@@ -3734,22 +3734,23 @@ def test_each_page_of_a_paginated_read_counts_as_one_billed_call(
 
 
 @pytest.mark.parametrize(
-    ("read", "route", "pages"),
+    ("read", "route", "pages", "include"),
     [
-        (lambda source: source.github.list_runners("acme/widgets"), "GET actions/runners", 1),
+        (lambda source: source.github.list_runners("acme/widgets"), "GET actions/runners", 1, True),
         (
             lambda source: source._gh_pages("repos/acme/widgets/pulls/12/files?per_page=100"),
             "GET pulls/<value>/files",
             2,
+            False,
         ),
     ],
 )
-def test_a_read_gh_replays_from_its_cache_counts_as_cached(read, route, pages) -> None:
+def test_a_read_gh_replays_from_its_cache_counts_as_cached(read, route, pages, include) -> None:
     now = [1_800_000_000.0]
     body = "\n".join(['{"runners":[]}'] * pages)
 
     def runner(argv, timeout):
-        assert "--cache" in argv and "--include" not in argv
+        assert "--cache" in argv and ("--include" in argv) is include
         return GhResult(0, body, "")
 
     source = LivePollSource(config(), gh_runner=runner, wall=lambda: now[0])

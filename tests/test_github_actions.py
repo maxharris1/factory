@@ -32,6 +32,7 @@ from lib.github_actions import (
     HeadMismatchError,
     LinearReviewActions,
     NotFastForwardError,
+    rate_limited,
 )
 from lib.evidence.ci import base_red, ci_evidence
 from lib.hook_t7 import T7Hook
@@ -1895,7 +1896,7 @@ def test_run_jobs_refuses_a_page_without_a_jobs_list() -> None:
         actions.run_jobs("owner/repo", "123456")
 
 
-RUNNERS = ("--cache", "60s", f"{REPO}/actions/runners?per_page=100")
+RUNNERS = ("--cache", "60s", "--include", f"{REPO}/actions/runners?per_page=100")
 
 
 def test_list_runners_reads_the_repos_self_hosted_pool_in_one_cached_read() -> None:
@@ -2961,3 +2962,46 @@ def test_base_checks_has_no_evidence_for_a_workflow_with_no_completed_run() -> N
 
     assert checks == {"lint": BaseCheck("lint", "success", "700", "7000", "sha700")}
     assert not base_red([FailedCheck("test", job_id="pr1")], {}, checks, {})
+
+
+def test_rate_limited_recognizes_abuse_detection_and_scopes_header_checks_to_headers() -> None:
+    assert rate_limited(
+        403,
+        '{"message":"You have triggered an abuse detection mechanism."}',
+        "gh: You have triggered an abuse detection mechanism. (HTTP 403)\n",
+    )
+    assert rate_limited(
+        403,
+        "HTTP/1.1 403 Forbidden\nRetry-After: 5\r\n\r\n{\"message\":\"Forbidden\"}",
+        "gh: Forbidden (HTTP 403)\n",
+    )
+    assert rate_limited(
+        403,
+        "HTTP/1.1 403 Forbidden\nX-Ratelimit-Remaining: 0\r\n\r\n{\"message\":\"Forbidden\"}",
+        "gh: Forbidden (HTTP 403)\n",
+    )
+    assert not rate_limited(
+        403,
+        "HTTP/1.1 403 Forbidden\nX-Ratelimit-Remaining: 4999\r\n\r\nretry-after: 5\nx-ratelimit-remaining: 0\n",
+        "gh: Forbidden (HTTP 403)\n",
+    )
+    assert rate_limited(403, "X-Ratelimit-Remaining: 0\n", "")
+
+
+@pytest.mark.parametrize("flag", ["--include", "-i"])
+def test_gh_parses_http_status_from_included_headers_when_stderr_omits_it(flag: str) -> None:
+    def runner(argv: Sequence[str], timeout: float) -> GhResult:
+        return GhResult(
+            1,
+            'HTTP/2.0 403 Forbidden\r\nRetry-After: 10\r\n\r\n{"message":"Forbidden"}',
+            "gh: Forbidden\n",
+        )
+
+    actions = GitHubReviewActions(runner)
+    with pytest.raises(GitHubAdapterError) as caught:
+        actions._gh(("api", flag, f"{REPO}/actions/runners"), route="gh api GET actions/runners")
+
+    assert caught.value.http_status == 403
+    assert caught.value.rate_limited is True
+    assert caught.value.api_message == "Forbidden"
+    assert "(HTTP 403)" in caught.value.safe_detail

@@ -3330,7 +3330,8 @@ class LivePollSource:
                 window = self._live_window(account)
         if window is not None and window.remaining <= RATE_PAUSE_REMAINING:
             return window.reset_epoch - self.wall() + RATE_RESET_GRACE_SECONDS, basis
-        if window is None and "secondary rate limit" not in text.lower():
+        lower = text.lower()
+        if window is None and "secondary rate limit" not in lower and "abuse detection" not in lower:
             return BACKOFF_SECONDS, "default"
         with self._state_lock:
             now = self.clock()
