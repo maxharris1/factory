@@ -97,6 +97,38 @@ PRIORITY_TABLE = "ticket_priority"
 _PRIORITY_COLUMNS = (
     ("tier", "INTEGER"), ("unblocks", "INTEGER NOT NULL DEFAULT 0"), ("own_tier", "INTEGER")
 )
+_TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("stuck_wake_job_id", "TEXT"),
+    ("stuck_since", "REAL"),
+    ("workflow_state", "TEXT"),
+    ("review_round", "INTEGER NOT NULL DEFAULT 0"),
+    ("plan_gap_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("plan_check_comment_id", "TEXT"),
+    ("plan_estimate", "INTEGER"),
+    ("paused_action", "TEXT"),
+    ("paused_recipient", "TEXT"),
+    ("paused_head", "TEXT"),
+    ("paused_generation", "INTEGER"),
+    ("paused_question_id", "TEXT"),
+    ("paused_question_text", "TEXT"),
+    ("paused_plan_text", "TEXT"),
+    ("cap_extra", "INTEGER NOT NULL DEFAULT 0"),
+    ("approved_head", "TEXT"),
+    ("approved_at", "REAL"),
+    ("approve_comment_id", "TEXT"),
+    ("update_failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("update_from_head", "TEXT"),
+    ("update_failed_job", "TEXT"),
+    ("external_from_state", "TEXT"),
+    ("external_from_stuck", "INTEGER"),
+    ("external_at", "REAL"),
+    ("closed_at", "REAL"),
+    ("reopen_hold", "TEXT"),
+    ("own_close_head", "TEXT"),
+    ("own_close_step", "TEXT"),
+    ("own_close_at", "REAL"),
+    ("queue_hold_head", "TEXT"),
+)
 SUBMITTED_INVALID = "submitted-invalid"
 PRE_READY_FAILED = "pre-ready-failed"
 PRE_READY_PASSED = "pre-ready-passed"
@@ -746,6 +778,8 @@ class SQLiteJobQueue:
             if previous not in ("queued", "running"):
                 connection.rollback()
                 return StopResult(outcome="too-late", previous=previous)
+            _ensure_job_events(connection)
+            ensure_ticket_state_table(connection)
             changed = connection.execute(
                 """
                 UPDATE jobs
@@ -756,50 +790,52 @@ class SQLiteJobQueue:
             ).rowcount
             assert changed == 1
             repo = str(row["repo"]).lower()
-            if _has_table(connection, "job_events"):
-                connection.execute(
-                    """
-                    INSERT INTO job_events (
-                        job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, 'cancelled', ?, ?)
-                    """,
-                    (
-                        job_id,
-                        repo,
-                        row["ticket_id"],
-                        row["action"],
-                        row["recipient"],
-                        f"{STOPPED_BY_APPROVER}: {actor}",
-                        now,
-                    ),
-                )
-            if _has_table(connection, "ticket_state"):
-                connection.execute(
-                    """
-                    INSERT INTO ticket_state (
-                        repo, ticket_id, gate_count, stuck, stuck_reason,
-                        stuck_source_comment_id, stuck_wake_job_id, stuck_since,
-                        timeout_seconds, generation
-                    ) VALUES (?, ?, 0, 1, ?, ?, NULL, ?, ?, 1)
-                    ON CONFLICT(repo, ticket_id) DO UPDATE SET
-                        stuck = 1,
-                        stuck_reason = excluded.stuck_reason,
-                        stuck_source_comment_id = excluded.stuck_source_comment_id,
-                        stuck_wake_job_id = NULL,
-                        stuck_since = excluded.stuck_since,
-                        timeout_seconds = excluded.timeout_seconds
-                    WHERE ticket_state.workflow_state IS NULL
-                       OR ticket_state.workflow_state NOT IN ('merged', 'done')
-                    """,
-                    (
-                        repo,
-                        row["ticket_id"],
-                        STOPPED_BY_APPROVER,
-                        f"stop:{job_id[:8]}",
-                        now,
-                        row["timeout_seconds"],
-                    ),
-                )
+            ticket_id = str(row["ticket_id"])
+            detail = f"{STOPPED_BY_APPROVER}: {actor}"
+            connection.execute(
+                """
+                INSERT INTO job_events (
+                    job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, 'cancelled', ?, ?)
+                """,
+                (
+                    job_id,
+                    repo,
+                    ticket_id,
+                    row["action"],
+                    row["recipient"],
+                    detail,
+                    now,
+                ),
+            )
+            parked = connection.execute(
+                """
+                INSERT INTO ticket_state (
+                    repo, ticket_id, gate_count, stuck, stuck_reason,
+                    stuck_source_comment_id, stuck_wake_job_id, stuck_since,
+                    timeout_seconds, generation
+                ) VALUES (?, ?, 0, 1, ?, ?, NULL, ?, ?, 1)
+                ON CONFLICT(repo, ticket_id) DO UPDATE SET
+                    stuck = 1,
+                    stuck_reason = excluded.stuck_reason,
+                    stuck_source_comment_id = excluded.stuck_source_comment_id,
+                    stuck_wake_job_id = NULL,
+                    stuck_since = excluded.stuck_since,
+                    timeout_seconds = excluded.timeout_seconds
+                WHERE ticket_state.workflow_state IS NULL
+                   OR ticket_state.workflow_state NOT IN ('merged', 'done')
+                """,
+                (
+                    repo,
+                    ticket_id,
+                    STOPPED_BY_APPROVER,
+                    f"stop:{job_id[:8]}",
+                    now,
+                    row["timeout_seconds"],
+                ),
+            ).rowcount
+            if parked:
+                _retire_pending_stuck_wakes(connection, repo, ticket_id, detail, now)
             connection.commit()
         return StopResult(outcome="stopped", previous=previous)
 
@@ -1247,6 +1283,25 @@ def retire_requeued(
         f"SELECT 1 FROM jobs WHERE {harness}", (job_id,)
     ).fetchone() is not None and restored_claim(connection, job_id):
         detail = RESTORED
+    elif (
+        "stuck_reason" in _columns(connection, "ticket_state")
+        and connection.execute(
+            """
+            SELECT 1 FROM jobs
+            WHERE id = ? AND state = 'queued' AND action = 'stuck'
+              AND EXISTS (
+                SELECT 1 FROM ticket_state
+                WHERE ticket_state.repo = lower(jobs.repo)
+                  AND ticket_state.ticket_id = jobs.ticket_id
+                  AND ticket_state.stuck = 1
+                  AND ticket_state.stuck_reason = ?
+              )
+            """,
+            (job_id, STOPPED_BY_APPROVER),
+        ).fetchone()
+        is not None
+    ):
+        detail = STOPPED_BY_APPROVER
     else:
         return None
     connection.execute(
@@ -1285,6 +1340,85 @@ def restored_claim(connection: sqlite3.Connection, job_id: str) -> bool:
         """,
         (job_id, RESTORED_CLAIM, RESTORED),
     ).fetchone() is not None
+
+
+def ensure_ticket_state_table(connection: sqlite3.Connection) -> None:
+    """Create ticket_state and add any missing columns, inside the caller's transaction."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ticket_state (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            gate_count INTEGER NOT NULL DEFAULT 0,
+            stuck INTEGER NOT NULL DEFAULT 0,
+            workflow_state TEXT,
+            review_round INTEGER NOT NULL DEFAULT 0,
+            plan_gap_count INTEGER NOT NULL DEFAULT 0,
+            plan_check_comment_id TEXT,
+            paused_action TEXT,
+            paused_recipient TEXT,
+            paused_head TEXT,
+            paused_generation INTEGER,
+            paused_question_id TEXT,
+            paused_question_text TEXT,
+            paused_plan_text TEXT,
+            stuck_reason TEXT,
+            stuck_source_comment_id TEXT,
+            stuck_wake_job_id TEXT,
+            stuck_since REAL,
+            timeout_seconds INTEGER,
+            generation INTEGER NOT NULL DEFAULT 1,
+            cap_extra INTEGER NOT NULL DEFAULT 0,
+            approved_head TEXT,
+            approved_at REAL,
+            approve_comment_id TEXT,
+            update_failures INTEGER NOT NULL DEFAULT 0,
+            update_from_head TEXT,
+            update_failed_job TEXT,
+            closed_at REAL,
+            queue_hold_head TEXT,
+            PRIMARY KEY (repo, ticket_id)
+        )
+        """
+    )
+    present = _columns(connection, "ticket_state")
+    for name, declaration in _TICKET_STATE_EXTRA_COLUMNS:
+        if name not in present:
+            connection.execute(f"ALTER TABLE ticket_state ADD COLUMN {name} {declaration}")
+
+
+def _retire_pending_stuck_wakes(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    detail: str,
+    now: float,
+) -> None:
+    for wake in connection.execute(
+        """
+        SELECT id FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND action = 'stuck' AND state = 'queued'
+        """,
+        (repo, ticket_id),
+    ).fetchall():
+        cancel_queued(connection, str(wake["id"]), detail, now)
+    if _has_table(connection, "driver_inbox"):
+        undelivered = (
+            "(status != 'posted' OR pull_state = 'queued')"
+            if "pull_state" in _columns(connection, "driver_inbox")
+            else "status != 'posted'"
+        )
+        connection.execute(
+            f"""
+            DELETE FROM driver_inbox
+            WHERE {undelivered}
+              AND job_id IN (
+                SELECT id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'stuck'
+              )
+            """,
+            (repo, ticket_id),
+        )
 
 
 def _ensure_job_events(connection: sqlite3.Connection) -> None:

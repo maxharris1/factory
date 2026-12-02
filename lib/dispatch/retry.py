@@ -18,7 +18,15 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
 from lib.handoff import parse_comment
 from lib.job_state import requeue_link_drop
-from lib.queue import HARNESS_ACTIONS, SLOTS_TABLE, Job, JobRequest, SQLiteJobQueue, _job
+from lib.queue import (
+    HARNESS_ACTIONS,
+    SLOTS_TABLE,
+    STOPPED_BY_APPROVER,
+    Job,
+    JobRequest,
+    SQLiteJobQueue,
+    _job,
+)
 
 if TYPE_CHECKING:
     from lib.dispatch.holds import HoldCoordinator
@@ -274,6 +282,10 @@ class RetryCoordinator:
             return outcome, row["workflow_state"]
         reason = None if row is None else row["stuck_reason"]
         now = self.queue.now()
+        if row is not None and row["stuck"] and reason == STOPPED_BY_APPROVER:
+            return record_retry(
+                connection, ticket, comment, reason, None, "rejected-retry-stopped", at=now
+            ), None
         lost = self._lose_stranded_job(connection, key, now)
         if lost is not None:
             job, detail = lost

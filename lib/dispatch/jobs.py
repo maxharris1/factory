@@ -1835,8 +1835,9 @@ class JobsMixin:
                 stuck_reason = excluded.stuck_reason,
                 stuck_source_comment_id = excluded.stuck_source_comment_id,
                 timeout_seconds = excluded.timeout_seconds
-            WHERE ticket_state.workflow_state IS NULL
-               OR ticket_state.workflow_state NOT IN ('merged', 'done')
+            WHERE (ticket_state.workflow_state IS NULL
+                OR ticket_state.workflow_state NOT IN ('merged', 'done'))
+              AND NOT (ticket_state.stuck = 1 AND ticket_state.stuck_reason IS ?)
             """,
             (
                 repo.lower(),
@@ -1844,6 +1845,7 @@ class JobsMixin:
                 reason,
                 source_comment_id,
                 timeout_seconds,
+                STOPPED_BY_APPROVER,
             ),
         )
 

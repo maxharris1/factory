@@ -1278,3 +1278,127 @@ def test_reconcile_jobs_queues_no_retry_or_stuck_wake_for_a_stopped_job(tmp_path
     assert [tuple(row) for row in jobs] == [(running.id, "build", "cancelled")]
     assert tuple(state) == (1, queue_module.STOPPED_BY_APPROVER, None)
     dispatcher.grok_delivery.deliver.assert_not_called()
+
+
+def test_stop_creates_ticket_state_and_job_events_on_queue_only_db(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    now = [10.0]
+    queue = make_queue(path, now)
+    job = queue.enqueue(request(action="build", recipient="claude"), dedupe_key="queue-only-stop")
+
+    now[0] = 50.0
+    result = queue.stop(job.id, actor="max")
+    _dispatcher(path, queue)
+
+    assert result == queue_module.StopResult(outcome="stopped", previous="queued")
+    with queue.connect() as connection:
+        job_row = connection.execute(
+            "SELECT state, finished_at, last_activity_at FROM jobs WHERE id = ?",
+            (job.id,),
+        ).fetchone()
+        states = connection.execute(
+            "SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_wake_job_id, stuck_since "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchall()
+        events = connection.execute(
+            "SELECT event, detail, recorded_at FROM job_events WHERE job_id = ?",
+            (job.id,),
+        ).fetchall()
+
+    assert tuple(job_row) == ("cancelled", 50.0, 50.0)
+    assert [tuple(row) for row in states] == [
+        (1, queue_module.STOPPED_BY_APPROVER, f"stop:{job.id[:8]}", None, 50.0)
+    ]
+    assert [tuple(row) for row in events] == [("cancelled", "stopped-by-approver: max", 50.0)]
+
+
+def test_stop_rolls_back_atomically_when_ticket_state_write_fails(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    now = [10.0]
+    queue = make_queue(path, now)
+    _dispatcher(path, queue)
+    job = queue.enqueue(request(action="build", recipient="claude"), dedupe_key="atomic-stop")
+
+    with queue.connect() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER abort_ticket_state_insert
+            BEFORE INSERT ON ticket_state
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated park failure');
+            END
+            """
+        )
+
+    now[0] = 50.0
+    with pytest.raises(sqlite3.DatabaseError, match="simulated park failure"):
+        queue.stop(job.id, actor="max")
+
+    with queue.connect() as connection:
+        job_row = connection.execute(
+            "SELECT state, finished_at, last_activity_at FROM jobs WHERE id = ?",
+            (job.id,),
+        ).fetchone()
+        event_count = connection.execute("SELECT COUNT(*) FROM job_events").fetchone()[0]
+        state_count = connection.execute("SELECT COUNT(*) FROM ticket_state").fetchone()[0]
+
+    assert tuple(job_row) == ("queued", None, 10.0)
+    assert event_count == 0
+    assert state_count == 0
+
+
+def test_stop_noop_outcomes_leave_queue_only_db_untouched(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    now = [10.0]
+    queue = make_queue(path, now)
+    done_job = queue.enqueue(request(action="build", recipient="claude"), dedupe_key="noop-done")
+    assert queue.claim("claude") is not None
+    now[0] = 20.0
+    queue.finish(done_job.id, owner="claude", handoff_comment_id="c-done")
+    wake_job = queue.enqueue(request(action="stuck", recipient="grok"), dedupe_key="noop-wake")
+
+    now[0] = 30.0
+    assert queue.stop(done_job.id, actor="max") == queue_module.StopResult(
+        outcome="too-late", previous="done"
+    )
+    assert queue.stop(wake_job.id, actor="max") == queue_module.StopResult(
+        outcome="not-stoppable", previous="queued"
+    )
+
+    with queue.connect() as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    assert "ticket_state" not in tables
+    assert "job_events" not in tables
+
+
+def test_release_retires_in_flight_stuck_wake_after_stop(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    now = [10.0]
+    queue = make_queue(path, now)
+    _dispatcher(path, queue)
+
+    wake = queue.enqueue(request(action="stuck", recipient="grok"), dedupe_key="inflight-stuck")
+    claimed_wake = queue.claim("grok")
+    assert claimed_wake is not None and claimed_wake.id == wake.id
+    build = queue.enqueue(request(action="build", recipient="claude"), dedupe_key="inflight-build")
+    claimed_build = queue.claim("claude")
+    assert claimed_build is not None and claimed_build.id == build.id
+
+    now[0] = 50.0
+    assert queue.stop(build.id, actor="max").outcome == "stopped"
+    now[0] = 60.0
+    released = queue.release(wake.id, owner="grok")
+
+    assert released.state == "cancelled"
+    assert queue.claim("grok") is None
+    with queue.connect() as connection:
+        events = connection.execute(
+            "SELECT event, detail FROM job_events WHERE job_id = ?",
+            (wake.id,),
+        ).fetchall()
+    assert [tuple(row) for row in events] == [("cancelled", queue_module.STOPPED_BY_APPROVER)]
