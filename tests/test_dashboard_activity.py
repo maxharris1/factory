@@ -1184,3 +1184,14 @@ def test_a_phone_thread_is_a_block_of_four_steps_newest_last_in_a_browser(snapsh
         assert row["more"] == [] and row["whens"] == [*ages, "queued 1m 30s"]
     finally:
         browser.close()
+
+
+def test_activity_script_excludes_inbox_only_stop_actions() -> None:
+    from lib.dashboard_pages import activity
+    from lib.max_actions import ACTIONS
+
+    match = re.search(r"var ACT = (\{.*?\});", activity.SCRIPT)
+    assert match is not None
+    act = json.loads(match.group(1))
+    assert {"overrule", "split-stop"} <= set(ACTIONS)
+    assert set(act["label"]) == set(ACTIONS) - {"overrule", "split-stop"}

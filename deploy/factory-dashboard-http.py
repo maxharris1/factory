@@ -1693,13 +1693,16 @@ def clock() -> datetime:
     return datetime.now(EASTERN)
 
 
-def words_block(words: str, at: datetime) -> str:
+def words_block(words: str, at: datetime, option: str | None = None) -> str:
     """Max's words, each line quoted and any HTML comment marker escaped, so
     nothing he types can be a comment's first line or close a header."""
     at = at.astimezone(EASTERN)
     stamp = f"{at:%Y-%m-%d} {at.hour % 12 or 12}:{at:%M %p} ET"
+    text = words.strip()
+    if option and not text.lower().startswith(option.lower()):
+        text = f"{option}: {text}"
     quoted = []
-    for line in words.strip().splitlines():
+    for line in text.splitlines():
         line = line.rstrip().replace("<!--", "&lt;!--").replace("-->", "--&gt;")
         quoted.append(f"> {line}" if line else ">")
     return f"**Max's words** (Max {stamp})\n" + "\n".join(quoted) + "\n"
@@ -1747,6 +1750,7 @@ def _rerun_qa_body(facts: ActFacts) -> str:
 class ActionSpec(NamedTuple):
     head_bound: bool
     body: Callable[[ActFacts], str]
+    option: str | None = None
 
 
 # Mirrors lib/max_actions.py ACTIONS; tests/test_max_actions.py checks they match.
@@ -1759,6 +1763,8 @@ ACTIONS: dict[str, ActionSpec] = {
     "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
     "split": ActionSpec(False, _split_body),
     "another-round": ActionSpec(False, _another_round_body),
+    "overrule": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}", "Overrule the finding"),
+    "split-stop": ActionSpec(False, lambda facts: f"{CLOSE_HEADER}\n\n{facts.words}", "Split"),
     "answer": ActionSpec(False, lambda facts: f"{ANSWERS_HEADER}\n\n{facts.words}"),
     "retry": ActionSpec(False, lambda facts: f"{RETRY_HEADER}\n\n{facts.words}"),
     "resume": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
@@ -2790,7 +2796,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         facts = ActFacts(
             target.repo, row["ticket_id"], target.number, head,
             plan if isinstance(plan, str) and COMMENT_ID.fullmatch(plan) else None,
-            words_block(words, clock()),
+            words_block(words, clock(), spec.option),
         )
         return actions.post_as_approver(session, target, spec.body(facts))
 
