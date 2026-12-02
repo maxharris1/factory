@@ -398,6 +398,19 @@ def test_a_won_gemini_fix_draw_marks_the_fix_sampled_and_a_lost_one_default(db: 
     assert marks == {"gemini": "sampled", "claude": "default"}
 
 
+def test_a_lost_fix_draw_is_default_even_when_the_build_draw_won_on_that_harness(db: Db) -> None:
+    routing = _routing(build=_draw("build", "gemini", True), fix=_draw("fix", "gemini", False))
+    db.job("fix", "1", "fix", "gemini", routing=routing)
+
+    assert harness_report.rows(db.path)[0].mark == "default"
+
+
+def test_a_fix_with_no_fix_draw_falls_back_to_the_build_draw(db: Db) -> None:
+    db.job("fix", "1", "fix", "gemini", routing=_routing(build=_draw("build", "gemini", True)))
+
+    assert harness_report.rows(db.path)[0].mark == "sampled"
+
+
 def test_mark_is_default_when_the_draw_did_not_pick(db: Db) -> None:
     db.job("build", "1", "build", "gemini", routing=_routing(build=_draw("build", "gemini", False)))
 

@@ -317,9 +317,13 @@ def _risk(job: _Job) -> str | None:
 def _mark(job: _Job, role: Role, sample: Sample | None) -> Mark:
     if sample is None:
         return "default"
-    # A fix is sampled when its own draw or the build draw sent it to this harness.
-    draws = (sample.review,) if role == "review" else (sample.fix, sample.build) if job.action == "fix" else (sample.build,)
-    sampled = any(d is not None and d.picked and job.recipient == d.harness for d in draws)
+    # A fix follows its own draw. The build draw stands in only when no fix draw was taken.
+    draw = (
+        sample.review
+        if role == "review"
+        else sample.fix if job.action == "fix" and sample.fix is not None else sample.build
+    )
+    sampled = draw is not None and draw.picked and job.recipient == draw.harness
     return "sampled" if sampled else "default"
 
 
