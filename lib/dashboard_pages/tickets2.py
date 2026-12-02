@@ -97,16 +97,22 @@ def view_model(snapshot: dict, project: str | None = None) -> TicketsView:
     return TicketsView(available=found["available"], open=found["open"], columns=columns)
 
 
+VIEWS = (("board", "Board"), ("table", "Table"))
+NO_ROWS = '<tr><td class="mc-tk-empty" colspan="4">no open tickets</td></tr>'
+
+
+def _age_html(card: TicketsCard) -> str:
+    if card.age_seconds is None:
+        return ""
+    return _span("mc-tk-age", f"{card.age_prefix}{duration(card.age_seconds)}")
+
+
 def _card_html(card: TicketsCard) -> str:
-    age_html = (
-        _span("mc-tk-age", f"{card.age_prefix}{duration(card.age_seconds)}")
-        if card.age_seconds is not None else ""
-    )
     return (
         f'<div class="mc-tk-item" data-card="{_e(card.key)}">'
         f'<a class="mc-tk-card mc-tk-{_e(card.tone)}" href="{_e(card.href)}" data-ticket="{_e(card.key)}">'
         f'<span class="mc-tk-id">{_e(card.label)}</span>'
-        f'<span class="mc-tk-meta"><span class="mc-tk-status">{_e(card.status)}</span>{age_html}</span></a></div>'
+        f'<span class="mc-tk-meta"><span class="mc-tk-status">{_e(card.status)}</span>{_age_html(card)}</span></a></div>'
     )
 
 
@@ -128,13 +134,40 @@ def _column_html(col: TicketsColumn) -> str:
     )
 
 
+def _row_html(col: TicketsColumn, card: TicketsCard) -> str:
+    return (
+        f'<tr class="mc-tk-row mc-tk-{_e(card.tone)}" data-row="{_e(card.key)}">'
+        f'<td><a class="mc-tk-link" href="{_e(card.href)}" data-ticket="{_e(card.key)}">{_e(card.label)}</a></td>'
+        f'<td>{_e(col.name)}</td><td class="mc-tk-status">{_e(card.status)}</td><td>{_age_html(card)}</td></tr>'
+    )
+
+
+def _table_html(view: TicketsView) -> str:
+    rows = "".join(_row_html(col, card) for col in view.columns for card in (*col.shown, *col.more))
+    head = "".join(f'<th scope="col">{name}</th>' for name in ("Ticket", "Phase", "Status", "Age"))
+    return (
+        f'<table class="mc-tk-table" data-pane="table"><thead><tr>{head}</tr></thead>'
+        f"<tbody>{rows or NO_ROWS}</tbody></table>"
+    )
+
+
+def _views_html() -> str:
+    buttons = "".join(
+        f'<button class="mc-tk-view" type="button" data-tk-view="{view}" '
+        f'aria-pressed="{"true" if view == "board" else "false"}">{label}</button>'
+        for view, label in VIEWS
+    )
+    return f'<div class="mc-tk-views" id="mc-tk-views" role="group" aria-label="View">{buttons}</div>'
+
+
 def render_main(snapshot: dict) -> str:
     view = view_model(snapshot)
     if not view.available:
         inner = '<p class="empty">statechart unavailable</p>'
     else:
-        inner = f'<div class="mc-tk-board" data-pane="board">{"".join(_column_html(col) for col in view.columns)}</div>'
-    body = f'<div class="mc-tk-body" id="mc-tk-body" data-view="board">{inner}</div>'
+        board_html = "".join(_column_html(col) for col in view.columns)
+        inner = f'<div class="mc-tk-board" data-pane="board">{board_html}</div>{_table_html(view)}'
+    body = f'{_views_html()}<div class="mc-tk-body" id="mc-tk-body" data-view="board">{inner}</div>'
     return _panel(
         "mc-tk-open",
         "Open tickets",

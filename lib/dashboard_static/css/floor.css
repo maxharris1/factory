@@ -33,3 +33,10 @@
 .fl-sqs i{width:8px;height:8px;background:var(--line)}
 .fl-reach a{color:var(--bad)}
 @media (max-width:600px){.fl-dhead{flex-basis:100%}.fl-tgrid{flex-basis:100%;grid-template-columns:1fr}}
+.fl-cibody{flex:999 1 420px;min-width:0;display:flex;flex-direction:column;gap:8px}
+.fl-cibody .tiles{flex:none}
+.fl-stalled{display:flex;flex-direction:column;gap:6px}
+.fl-stalled .igroup{margin:6px 0 0}
+.fl-chips{display:flex;flex-wrap:wrap;gap:4px}
+.fl-cinote{margin:0;font:12px/1.5 var(--mono);color:var(--muted)}
+@media (max-width:600px){.fl-cibody{flex-basis:100%}}
