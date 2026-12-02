@@ -8,6 +8,7 @@ import pytest
 
 from lib import cli
 from lib.dispatcher import LINEAR_HANDOFF_QUERY, TicketRef
+from lib.feeder import inline_fan_out
 from lib.intake_live import LinearIntakeClient
 from lib.linear_webhook import WebhookApp
 from lib.orch_yml import load_orch_yml
@@ -241,9 +242,18 @@ def test_cli_maps_every_linear_id_to_its_repo(tmp_path: Path) -> None:
     assert orch is not None, findings
 
     source = type(
-        "Source", (), {"factory_context": None, "_adapter_runner": None, "_gh_list": None}
+        "Source",
+        (),
+        {
+            "factory_context": None,
+            "_adapter_runner": None,
+            "_gh_list": None,
+            "fan_out": staticmethod(inline_fan_out),
+        },
     )()
     feeder = cli._feeder(orch, SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: NOW), None, source)
+
+    assert feeder.fan_out is inline_fan_out
 
     assert feeder.linear.repo_for_project == {
         "proj-a": "acme/app",
