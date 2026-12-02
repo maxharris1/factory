@@ -462,7 +462,7 @@ def _blocks(html: str, start: str) -> list[str]:
     return [_block(html[at.start():], start) for at in re.finditer(re.escape(start), html)]
 
 
-CI_ROW = '<div class="fl-dev fl-ci" data-device="ci">'
+CI_ROW = '<div class="fl-dev fl-ci" id="fl-ci" data-device="ci">'
 CI_LANE = '<div class="lane" data-device="ci">'
 
 
