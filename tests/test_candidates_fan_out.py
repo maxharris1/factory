@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+import threading
+import time
+from dataclasses import replace
+
+import pytest
+
+from lib.dispatch.cycle_clock import CycleClock
+from lib.github_actions import GhResult
+from lib.poll_source import LivePollSource, PollCycleError
+from tests.test_live_poll import FACTORY, FakeGh, config, ready_comment
+
+WALL = 1_800_000_000.0
+REPOS = tuple(f"acme/repo{n}" for n in range(6))
+FACTORY_FAILS = "acme/repo2"
+LIST_FAILS = "acme/repo4"
+
+
+def project_gh(repo: str) -> FakeGh:
+    gh = FakeGh(FACTORY.format(tickets="github", ship="merge"))
+    gh.fail_factory = repo == FACTORY_FAILS
+    gh.comments = [ready_comment(9, gh.head)]
+    number = int(repo[-1])
+    gh.issues = [
+        {"number": 10 + number, "pull_request": {}, "labels": [{"name": "orch:state/intake"}]},
+        {"number": 20 + number, "pull_request": {}, "labels": [], "comments": 1, "updated_at": "2026-11-11T12:00:00Z"},
+        {"number": 30 + number, "labels": []},
+        {"number": "bad", "pull_request": {}, "labels": [{"name": "orch:state/intake"}]},
+    ]
+    return gh
+
+
+class Server:
+    def __init__(self, seed: int | None) -> None:
+        self.projects = {repo: project_gh(repo) for repo in REPOS}
+        self.rng = random.Random(seed)
+        self.lock = threading.Lock()
+        self.live = 0
+        self.peak = 0
+
+    def __call__(self, argv: list[str], timeout: float) -> GhResult:
+        endpoint = next(part for part in argv if part.startswith("repos/"))
+        repo = "/".join(endpoint.split("/")[1:3])
+        with self.lock:
+            delay = 0.0 if self.rng is None else self.rng.uniform(0, 0.01)
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+        time.sleep(delay)
+        with self.lock:
+            self.live -= 1
+        if repo == LIST_FAILS and "/issues?state=open" in endpoint:
+            return GhResult(1, "", "gh: Server Error (HTTP 500)")
+        result = self.projects[repo](argv, timeout)
+        if "--include" not in argv or result.returncode:
+            return result
+        etag = hashlib.sha1(result.stdout.encode()).hexdigest()
+        if f'If-None-Match: "{etag}"' in argv:
+            return GhResult(1, "HTTP/2.0 304 Not Modified\r\n\r\n", "gh: HTTP 304\n")
+        return GhResult(0, f'HTTP/2.0 200 OK\nETag: "{etag}"\n\n{result.stdout}', "")
+
+
+def multi_project_config():
+    base = config()
+    (project,) = base.projects
+    return replace(
+        base,
+        projects=tuple(
+            replace(project, repo=repo, ready_starts_review=n % 2 == 1)
+            for n, repo in enumerate(REPOS)
+        ),
+    )
+
+
+def candidate_cycles(workers: int, seed: int | None, server: Server | None = None) -> tuple[object, ...]:
+    errors: list[tuple[str, str, str]] = []
+    deferrals: list[str] = []
+    poller = LivePollSource(
+        multi_project_config(),
+        gh_runner=Server(seed) if server is None else server,
+        read_workers=workers,
+        wall=lambda: WALL,
+        sleep=lambda _: None,
+        error_sink=lambda *call: errors.append(call),
+        deferral_sink=deferrals.append,
+    )
+    poller._candidate_comments[("acme/repo1", "99")] = ("2026-01-01T00:00:00Z", 1, ())
+    cycles = []
+    for _ in range(2):
+        clock = CycleClock(wall=lambda: WALL, monotonic=lambda: 0.0)
+        poller.cycle_clock = clock
+        clock.start()
+        poller.begin_cycle()
+        with clock.phase("github-candidates"):
+            tickets = poller.github_candidates("orch:state/")
+        cycle_errors = list(poller._cycle_errors)
+        with pytest.raises(PollCycleError):
+            poller.end_cycle()
+        cycles.append(
+            (
+                [(t.repo, t.ticket_id, t.admitted_by_ready, t.current_head) for t in tickets],
+                cycle_errors,
+                re.sub(r"; core [^;]*", "", clock.end()),
+            )
+        )
+    return (
+        cycles,
+        errors,
+        deferrals,
+        dict(poller._candidate_comments),
+        dict(poller._etag_cache),
+    )
+
+
+@pytest.mark.parametrize("workers", [1, 6])
+def test_projects_are_read_on_read_workers_threads(workers: int) -> None:
+    server = Server(0)
+    candidate_cycles(workers, None, server)
+    assert (server.peak > 1) == (workers > 1)
+
+
+def test_candidates_match_one_worker_under_random_latency() -> None:
+    sequential = candidate_cycles(1, None)
+    (first, _), *_ = sequential
+    assert [repo for repo, *_ in first[0]] == [
+        "acme/repo0", "acme/repo1", "acme/repo1", "acme/repo3", "acme/repo3", "acme/repo5", "acme/repo5"
+    ]
+    assert sorted(key for key in sequential[3]) == [
+        ("acme/repo1", "21"), ("acme/repo3", "23"), ("acme/repo5", "25")
+    ]
+    assert sequential[4]
+    for seed in range(5):
+        assert candidate_cycles(6, seed) == sequential, seed
+
+
+def test_a_failing_project_is_recorded_and_the_others_still_return() -> None:
+    (first, _), errors, *_ = candidate_cycles(6, 0)
+    tickets, cycle_errors, _ = first
+
+    assert {repo for repo, *_ in tickets} == {"acme/repo0", "acme/repo1", "acme/repo3", "acme/repo5"}
+    failed = [(repo, ticket) for repo, ticket, _ in cycle_errors if ticket == "-"]
+    assert failed == [(FACTORY_FAILS, "-"), (LIST_FAILS, "-")]
+    assert "HTTP 404" in dict(((r, t), why) for r, t, why in cycle_errors)[(FACTORY_FAILS, "-")]
+    assert errors[: len(cycle_errors)] == cycle_errors
