@@ -31,12 +31,13 @@ from lib.device_pool import DevicePool
 from lib.evidence.criteria import canonical_brief
 from lib.factory_md import FactoryConfig, FactoryRouting
 from lib.github_actions import GhResult, GitHubReviewActions
+from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery
 from lib.handoff import parse_comment
 from lib.job_state import LAGGING_BACKOFF_SECONDS, LAGGING_WAIT_SECONDS, fail_lagging
 from lib.machines_yml import Device, MachinesConfig
-from lib.orch_yml import Approvals, load_orch_yml
+from lib.orch_yml import Approvals, DriverInbox, Project, load_orch_yml
 from lib.poll_source import IntakeRisks
-from lib.queue import Job, JobRequest, QueueError, SQLiteJobQueue
+from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, QueueError, SQLiteJobQueue
 from tests.test_hooks import DECLINE, VerdictTemplate, approve, in_review, say
 from tests.test_hooks import skip_facts
 from tests.test_hooks import setup as setup_with_hooks
@@ -9183,3 +9184,648 @@ def test_repick_uses_recorded_builder_model(
         "claude-opus-4-6",
         "codex",
     )
+
+
+def test_stop_park_survives_route_same_family_without_stuck_wake(tmp_path: Path) -> None:
+    grok = FakeGrokDelivery()
+    dispatcher, queue = setup(tmp_path, grok_delivery=grok)
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+    assert queue.stop(running.id, actor="max").outcome == "stopped"
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        jobs = connection.execute(
+            "SELECT action, state FROM jobs ORDER BY created_at, rowid"
+        ).fetchall()
+        state = connection.execute(
+            "SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_wake_job_id "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+
+    assert [tuple(row) for row in jobs] == [("build", "cancelled")]
+    assert tuple(state) == (1, STOPPED_BY_APPROVER, f"stop:{running.id[:8]}", None)
+    assert grok.jobs == []
+
+
+def test_stop_retires_prior_stuck_wake_and_pending_driver_inbox_row(tmp_path: Path) -> None:
+    grok = FakeGrokDelivery()
+    dispatcher, queue = setup(tmp_path, grok_delivery=grok)
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (queued_wake,) = jobs_of(queue, "stuck")
+    assert queued_wake["state"] == "queued"
+
+    inbox_wake = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="stuck",
+            recipient="grok",
+            source_comment_id="prior-stuck",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="prior-stuck-inbox",
+    )
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET state = 'done', finished_at = 100.0 WHERE id = ?",
+            (inbox_wake.id,),
+        )
+        connection.execute(
+            """
+            INSERT INTO driver_inbox (
+                job_id, inbox_repo, inbox_number, body, status, created_at, pull_state
+            ) VALUES (?, 'owner/repo', 1, 'stuck wake', 'pending', 100.0, 'queued')
+            """,
+            (inbox_wake.id,),
+        )
+
+    assert queue.stop(running.id, actor="max").outcome == "stopped"
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        wake_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (queued_wake["id"],),
+        ).fetchone()[0]
+        inbox_rows = connection.execute(
+            "SELECT job_id FROM driver_inbox WHERE job_id = ?",
+            (inbox_wake.id,),
+        ).fetchall()
+        state = connection.execute(
+            "SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_wake_job_id "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+
+    assert wake_state == "cancelled"
+    assert inbox_rows == []
+    assert tuple(state) == (1, STOPPED_BY_APPROVER, f"stop:{running.id[:8]}", None)
+    assert grok.jobs == []
+
+
+def test_mark_stuck_and_wake_preserves_stopped_park(tmp_path: Path) -> None:
+    grok = FakeGrokDelivery()
+    dispatcher, queue = setup(tmp_path, grok_delivery=grok)
+    queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-1",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="stop-before-mark-stuck",
+    )
+    running = queue.claim("claude")
+    assert running is not None
+    assert queue.stop(running.id, actor="max").outcome == "stopped"
+
+    dispatcher._mark_stuck_and_wake(
+        repo="owner/repo",
+        ticket_id="42",
+        source_comment_id="ci-3",
+        timeout_seconds=5400,
+        reason="ci-red-3",
+        detail="CI failed 3 times",
+    )
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        state = connection.execute(
+            "SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_wake_job_id "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+
+    assert tuple(state) == (1, STOPPED_BY_APPROVER, f"stop:{running.id[:8]}", None)
+    assert grok.jobs == []
+
+
+def test_retry_refuses_stopped_ticket_for_predating_and_newer_retries(tmp_path: Path) -> None:
+    now = [70.0]
+    dispatcher, queue = setup(tmp_path, now=now)
+    seed_state(queue, state="building")
+    queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-1",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="stop-before-retry",
+    )
+    running = queue.claim("claude")
+    assert running is not None
+
+    now[0] = 100.0
+    assert queue.stop(running.id, actor="max").outcome == "stopped"
+
+    predating = retry("retry-old", created_at=90)
+    dispatcher.process(ticket(predating))
+
+    assert handled_outcome(queue, "retry-old") == "rejected-retry-stopped"
+    assert queue.claim("claude") is None
+    row = ticket_row(queue)
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+
+    newer = retry("retry-new", created_at=110)
+    dispatcher.process(ticket(predating, newer))
+
+    assert handled_outcome(queue, "retry-new") == "rejected-retry-stopped"
+    assert queue.claim("claude") is None
+    row = ticket_row(queue)
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+
+
+def test_retry_still_resumes_non_stopped_stuck_ticket(tmp_path: Path) -> None:
+    dispatcher, queue = retry_setup(tmp_path)
+    seed_state(queue, state="building", stuck=1, stuck_reason="job-failed-2")
+
+    dispatcher.process(ticket(retry("retry-ok", created_at=120)))
+
+    assert handled_outcome(queue, "retry-ok") == "queued-retry-build"
+    assert ticket_row(queue)["stuck"] == 0
+    queued = queue.claim("claude")
+    assert queued is not None and queued.request.action == "build"
+
+
+def test_plan_gaps_2_preserves_stopped_park_without_stuck_wake(tmp_path: Path) -> None:
+    grok = FakeGrokDelivery()
+    dispatcher, queue = setup(tmp_path, grok_delivery=grok)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login")
+    gap1 = comment("plan-gap-1", PLAN.format(round=1, ac="unmet"), author="claude-login", created_at=2)
+    gap2 = comment("plan-gap-2", PLAN.format(round=2, ac="unmet"), author="claude-login", created_at=3)
+    dispatcher.process(ticket(go))
+    plan1 = queue.claim("claude")
+    assert plan1 is not None
+    queue.finish(plan1.id, owner="claude", handoff_comment_id=gap1.id)
+    dispatcher.process(ticket(go, gap1))
+    plan2 = queue.claim("claude")
+    assert plan2 is not None
+    assert queue.stop(plan2.id, actor="max").outcome == "stopped"
+
+    dispatcher.plan.record(
+        ticket(go, gap1, gap2),
+        gap2,
+        parse_comment(gap2.body).as_dict(),
+    )
+    dispatcher.reconcile_jobs()
+
+    row = ticket_row(queue)
+    assert (row["stuck"], row["stuck_reason"], row["stuck_wake_job_id"]) == (
+        1,
+        STOPPED_BY_APPROVER,
+        None,
+    )
+    assert grok.jobs == []
+
+
+class _InboxReviewActions(FakeReviewActions):
+    def __init__(self) -> None:
+        super().__init__()
+        self.issue_posts: list[tuple[str, int, str]] = []
+
+    def post_issue_comment(self, repo: str, number: int, body: str) -> None:
+        self.issue_posts.append((repo, number, body))
+
+    def issue_has_marker(self, repo: str, number: int, marker: str) -> bool:
+        return any(
+            (r, n) == (repo, number) and marker in body.splitlines()
+            for r, n, body in self.issue_posts
+        )
+
+
+def test_stop_suppresses_claimed_stuck_wake_under_pull_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=PullDriverDelivery(),
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+
+    original_wake_route = dispatcher.inbox.wake_route
+    stopped = False
+
+    def stop_on_claimed_stuck(job: Job) -> Project | None:
+        nonlocal stopped
+        if job.id == stuck_job["id"] and not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return original_wake_route(job)
+
+    monkeypatch.setattr(dispatcher.inbox, "wake_route", stop_on_claimed_stuck)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        state = connection.execute(
+            "SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_wake_job_id "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+        inbox_rows = connection.execute("SELECT job_id FROM driver_inbox").fetchall()
+
+    assert stopped
+    assert tuple(state) == (1, STOPPED_BY_APPROVER, f"stop:{running.id[:8]}", None)
+    assert stuck_state == "cancelled"
+    assert inbox_rows == []
+    assert _poll_errors(queue) == []
+
+
+def test_stop_between_pull_enqueue_and_finish_leaves_no_inbox_row_or_poll_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    delivery = PullDriverDelivery()
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=delivery,
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+
+    original_deliver = delivery.deliver
+    stopped = False
+
+    def stop_during_deliver(job: Job, *, logical_key: str) -> str:
+        nonlocal stopped
+        if job.id == stuck_job["id"] and not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return original_deliver(job, logical_key=logical_key)
+
+    monkeypatch.setattr(delivery, "deliver", stop_during_deliver)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+        inbox_rows = connection.execute("SELECT job_id FROM driver_inbox").fetchall()
+
+    assert stopped
+    assert stuck_state == "cancelled"
+    assert inbox_rows == []
+    assert _poll_errors(queue) == []
+
+
+@pytest.mark.parametrize(
+    "projects",
+    [
+        (Project("owner/repo", driver_inbox=DriverInbox("owner/repo", 7), grok_webhook=False),),
+        (),
+        (Project("owner/repo", driver_inbox=DriverInbox("owner/repo", 7), grok_webhook=True),),
+    ],
+    ids=["inbox-only", "webhook-only", "webhook-with-inbox"],
+)
+def test_stop_suppresses_claimed_stuck_wake_for_inbox_and_webhook_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    projects: tuple[Project, ...],
+) -> None:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    grok = FakeGrokDelivery()
+    actions = _InboxReviewActions()
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=actions,
+        grok_delivery=grok,
+        projects=projects,
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+
+    original_wake_route = dispatcher.inbox.wake_route
+    stopped = False
+
+    def stop_on_claimed_stuck(job: Job) -> Project | None:
+        nonlocal stopped
+        if job.id == stuck_job["id"] and not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return original_wake_route(job)
+
+    monkeypatch.setattr(dispatcher.inbox, "wake_route", stop_on_claimed_stuck)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+        inbox_rows = connection.execute("SELECT job_id FROM driver_inbox").fetchall()
+
+    assert stopped
+    assert inbox_rows == []
+    assert grok.jobs == []
+    assert actions.issue_posts == []
+    assert stuck_state == "cancelled"
+    assert _poll_errors(queue) == []
+
+
+def test_stop_after_inbox_drain_read_skips_posting_stuck_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    actions = _InboxReviewActions()
+    inbox = DriverInbox("owner/repo", 7)
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=actions,
+        grok_delivery=FakeGrokDelivery(),
+        projects=(Project("owner/repo", driver_inbox=inbox, grok_webhook=False),),
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    dispatcher._deliver_grok_jobs(set())
+
+    original_poster = dispatcher.inbox._poster
+    stopped = False
+
+    def stop_before_post(repo: str) -> _InboxReviewActions:
+        nonlocal stopped
+        if not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return original_poster(repo)
+
+    monkeypatch.setattr(dispatcher.inbox, "_poster", stop_before_post)
+    dispatcher.inbox.drain()
+
+    with queue.connect() as connection:
+        inbox_rows = connection.execute("SELECT job_id FROM driver_inbox").fetchall()
+
+    assert stopped
+    assert actions.issue_posts == []
+    assert inbox_rows == []
+    assert _poll_errors(queue) == []
+
+
+def test_stop_after_inbox_enqueue_suppresses_webhook_stuck_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    grok = FakeGrokDelivery()
+    actions = _InboxReviewActions()
+    inbox = DriverInbox("owner/repo", 7)
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=actions,
+        grok_delivery=grok,
+        projects=(Project("owner/repo", driver_inbox=inbox, grok_webhook=True),),
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+
+    original_queue_post = dispatcher.inbox.queue_post
+    stopped = False
+
+    def stop_after_queue_post(job: Job, target: DriverInbox) -> bool:
+        nonlocal stopped
+        posted = original_queue_post(job, target)
+        if job.id == stuck_job["id"] and not stopped:
+            assert posted is True
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return posted
+
+    monkeypatch.setattr(dispatcher.inbox, "queue_post", stop_after_queue_post)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+        inbox_rows = connection.execute("SELECT job_id FROM driver_inbox").fetchall()
+        state = connection.execute(
+            "SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_wake_job_id "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+
+    assert stopped
+    assert grok.jobs == []
+    assert actions.issue_posts == []
+    assert inbox_rows == []
+    assert stuck_state == "cancelled"
+    assert tuple(state) == (1, STOPPED_BY_APPROVER, f"stop:{running.id[:8]}", None)
+    assert _poll_errors(queue) == []
+
+
+def test_stop_when_inbox_enqueue_raises_suppresses_webhook_stuck_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    grok = FakeGrokDelivery()
+    actions = _InboxReviewActions()
+    inbox = DriverInbox("owner/repo", 7)
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=actions,
+        grok_delivery=grok,
+        projects=(Project("owner/repo", driver_inbox=inbox, grok_webhook=True),),
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+
+    original_queue_post = dispatcher.inbox.queue_post
+    stopped = False
+
+    def stop_and_raise(job: Job, target: DriverInbox) -> bool:
+        nonlocal stopped
+        if job.id == stuck_job["id"] and not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+            raise RuntimeError("inbox unavailable")
+        return original_queue_post(job, target)
+
+    monkeypatch.setattr(dispatcher.inbox, "queue_post", stop_and_raise)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+        inbox_rows = connection.execute("SELECT job_id FROM driver_inbox").fetchall()
+        state = connection.execute(
+            "SELECT stuck, stuck_reason "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+
+    assert stopped
+    assert grok.jobs == []
+    assert inbox_rows == []
+    assert stuck_state == "cancelled"
+    assert tuple(state) == (1, STOPPED_BY_APPROVER)
+
+
+def test_stop_before_backoff_release_does_not_abort_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [100.0]
+    grok = FakeGrokDelivery()
+    dispatcher, queue = setup(tmp_path, now=now, grok_delivery=grok)
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+    assert running.request.ticket_id == "42"
+
+    now[0] = 0.0
+    overdue = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="99",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-99",
+            timeout_seconds=60,
+        ),
+        dedupe_key="overdue-99",
+    )
+    now[0] = 100.0
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+    dispatcher._grok_backoff_until = 200.0
+
+    original_release = queue.release
+    stopped = False
+
+    def stop_before_release(job_id: str, *, owner: str) -> Job:
+        nonlocal stopped
+        if job_id == stuck_job["id"] and not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return original_release(job_id, owner=owner)
+
+    monkeypatch.setattr(queue, "release", stop_before_release)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+        overdue_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (overdue.id,),
+        ).fetchone()[0]
+        state = connection.execute(
+            "SELECT stuck, stuck_reason "
+            "FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+
+    assert stopped
+    assert grok.jobs == []
+    assert stuck_state == "cancelled"
+    assert tuple(state) == (1, STOPPED_BY_APPROVER)
+    assert _poll_errors(queue) == []
+    assert overdue_state == "failed"
+
+
+def test_stop_before_delivery_failure_release_records_no_release_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, queue = setup(
+        tmp_path,
+        now=[100.0],
+        grok_delivery=RaisingGrokDelivery(GrokDeliveryError("boom", detail="HTTP-500")),
+    )
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    running = queue.claim("claude")
+    assert running is not None
+
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(replace(ticket(factory_config=drifted), grok_bot=PROJECT_BOT))
+    (stuck_job,) = jobs_of(queue, "stuck")
+
+    original_release = queue.release
+    stopped = False
+
+    def stop_before_release(job_id: str, *, owner: str) -> Job:
+        nonlocal stopped
+        if job_id == stuck_job["id"] and not stopped:
+            stopped = True
+            assert queue.stop(running.id, actor="max").outcome == "stopped"
+        return original_release(job_id, owner=owner)
+
+    monkeypatch.setattr(queue, "release", stop_before_release)
+    dispatcher.reconcile_jobs()
+
+    with queue.connect() as connection:
+        stuck_state = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?",
+            (stuck_job["id"],),
+        ).fetchone()[0]
+
+    assert stopped
+    assert stuck_state == "cancelled"
+    assert not any("grok-delivery-release:" in error for error in _poll_errors(queue))

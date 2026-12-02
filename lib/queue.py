@@ -37,7 +37,7 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
 from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
 from lib.state_backup import (
@@ -81,7 +81,9 @@ ACTIONS = (
     "disk-usage-high",
     "maint-weekly-failed",
 )
+HARNESS_ACTIONS = ("plan", "build", "review", "fix", "update-from-main")
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
+STOPPED_BY_APPROVER = "stopped-by-approver"
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
 STATES = ("queued", "running", "done", "failed", "cancelled")
@@ -94,6 +96,38 @@ SLOTS_TABLE = "device_slots"
 PRIORITY_TABLE = "ticket_priority"
 _PRIORITY_COLUMNS = (
     ("tier", "INTEGER"), ("unblocks", "INTEGER NOT NULL DEFAULT 0"), ("own_tier", "INTEGER")
+)
+_TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("stuck_wake_job_id", "TEXT"),
+    ("stuck_since", "REAL"),
+    ("workflow_state", "TEXT"),
+    ("review_round", "INTEGER NOT NULL DEFAULT 0"),
+    ("plan_gap_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("plan_check_comment_id", "TEXT"),
+    ("plan_estimate", "INTEGER"),
+    ("paused_action", "TEXT"),
+    ("paused_recipient", "TEXT"),
+    ("paused_head", "TEXT"),
+    ("paused_generation", "INTEGER"),
+    ("paused_question_id", "TEXT"),
+    ("paused_question_text", "TEXT"),
+    ("paused_plan_text", "TEXT"),
+    ("cap_extra", "INTEGER NOT NULL DEFAULT 0"),
+    ("approved_head", "TEXT"),
+    ("approved_at", "REAL"),
+    ("approve_comment_id", "TEXT"),
+    ("update_failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("update_from_head", "TEXT"),
+    ("update_failed_job", "TEXT"),
+    ("external_from_state", "TEXT"),
+    ("external_from_stuck", "INTEGER"),
+    ("external_at", "REAL"),
+    ("closed_at", "REAL"),
+    ("reopen_hold", "TEXT"),
+    ("own_close_head", "TEXT"),
+    ("own_close_step", "TEXT"),
+    ("own_close_at", "REAL"),
+    ("queue_hold_head", "TEXT"),
 )
 SUBMITTED_INVALID = "submitted-invalid"
 PRE_READY_FAILED = "pre-ready-failed"
@@ -125,6 +159,16 @@ class QueueError(ValueError):
 
 class ClaimProofError(QueueError):
     """A write to a running job whose current claim the caller cannot prove (#127)."""
+
+
+class JobCancelledError(QueueError):
+    """The job was cancelled under its worker (an approver's stop)."""
+
+
+@dataclass(frozen=True)
+class StopResult:
+    outcome: Literal["stopped", "too-late", "not-stoppable", "unknown-job"]
+    previous: str | None
 
 
 @dataclass(frozen=True)
@@ -466,7 +510,7 @@ class SQLiteJobQueue:
             ).rowcount
             if changed != 1:
                 current = connection.execute(
-                    "SELECT recipient FROM jobs WHERE id = ?",
+                    "SELECT recipient, state FROM jobs WHERE id = ?",
                     (job_id,),
                 ).fetchone()
                 if current is None:
@@ -475,6 +519,8 @@ class SQLiteJobQueue:
                     raise QueueError(
                         f"job {job_id} belongs to {current['recipient']}, not {owner}"
                     )
+                if current["state"] == "cancelled":
+                    raise JobCancelledError(f"job {job_id} was cancelled")
                 raise QueueError("heartbeat requires a running job")
             row = connection.execute(
                 "SELECT * FROM jobs WHERE id = ?",
@@ -710,6 +756,88 @@ class SQLiteJobQueue:
         self, connection: sqlite3.Connection, job_id: str, reason: str
     ) -> Job:
         return cancel_queued(connection, job_id, reason, self.now())
+
+    def stop(self, job_id: str, *, actor: str) -> StopResult:
+        """Cancel a queued or running harness job and park its ticket."""
+        actor = actor.strip()
+        if not actor:
+            raise QueueError("stop needs an actor")
+        now = self.now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return StopResult(outcome="unknown-job", previous=None)
+            previous = str(row["state"])
+            if row["action"] not in HARNESS_ACTIONS:
+                connection.rollback()
+                return StopResult(outcome="not-stoppable", previous=previous)
+            if previous not in ("queued", "running"):
+                connection.rollback()
+                return StopResult(outcome="too-late", previous=previous)
+            _ensure_job_events(connection)
+            ensure_ticket_state_table(connection)
+            changed = connection.execute(
+                """
+                UPDATE jobs
+                SET state = 'cancelled', finished_at = ?, last_activity_at = ?
+                WHERE id = ? AND state IN ('queued', 'running')
+                """,
+                (now, now, job_id),
+            ).rowcount
+            assert changed == 1
+            repo = str(row["repo"]).lower()
+            ticket_id = str(row["ticket_id"])
+            detail = f"{STOPPED_BY_APPROVER}: {actor}"
+            connection.execute(
+                """
+                INSERT INTO job_events (
+                    job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, 'cancelled', ?, ?)
+                """,
+                (
+                    job_id,
+                    repo,
+                    ticket_id,
+                    row["action"],
+                    row["recipient"],
+                    detail,
+                    now,
+                ),
+            )
+            parked = connection.execute(
+                """
+                INSERT INTO ticket_state (
+                    repo, ticket_id, gate_count, stuck, stuck_reason,
+                    stuck_source_comment_id, stuck_wake_job_id, stuck_since,
+                    timeout_seconds, generation
+                ) VALUES (?, ?, 0, 1, ?, ?, NULL, ?, ?, 1)
+                ON CONFLICT(repo, ticket_id) DO UPDATE SET
+                    stuck = 1,
+                    stuck_reason = excluded.stuck_reason,
+                    stuck_source_comment_id = excluded.stuck_source_comment_id,
+                    stuck_wake_job_id = NULL,
+                    stuck_since = excluded.stuck_since,
+                    timeout_seconds = excluded.timeout_seconds
+                WHERE ticket_state.workflow_state IS NULL
+                   OR ticket_state.workflow_state NOT IN ('merged', 'done')
+                """,
+                (
+                    repo,
+                    ticket_id,
+                    STOPPED_BY_APPROVER,
+                    f"stop:{job_id[:8]}",
+                    now,
+                    row["timeout_seconds"],
+                ),
+            ).rowcount
+            if parked:
+                _retire_pending_stuck_wakes(connection, repo, ticket_id, detail, now)
+            connection.commit()
+        return StopResult(outcome="stopped", previous=previous)
 
     def requeue(
         self, job_id: str, reason: str, *, connection: sqlite3.Connection
@@ -1054,7 +1182,7 @@ def claim_order(
 def _slot_columns(connection: sqlite3.Connection) -> set[str]:
     if not _has_table(connection, SLOTS_TABLE):
         return set()
-    return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({SLOTS_TABLE})")}
+    return _columns(connection, SLOTS_TABLE)
 
 
 def _not_claimed(connection: sqlite3.Connection) -> str:
@@ -1155,6 +1283,25 @@ def retire_requeued(
         f"SELECT 1 FROM jobs WHERE {harness}", (job_id,)
     ).fetchone() is not None and restored_claim(connection, job_id):
         detail = RESTORED
+    elif (
+        "stuck_reason" in _columns(connection, "ticket_state")
+        and connection.execute(
+            """
+            SELECT 1 FROM jobs
+            WHERE id = ? AND state = 'queued' AND action = 'stuck'
+              AND EXISTS (
+                SELECT 1 FROM ticket_state
+                WHERE ticket_state.repo = lower(jobs.repo)
+                  AND ticket_state.ticket_id = jobs.ticket_id
+                  AND ticket_state.stuck = 1
+                  AND ticket_state.stuck_reason = ?
+              )
+            """,
+            (job_id, STOPPED_BY_APPROVER),
+        ).fetchone()
+        is not None
+    ):
+        detail = STOPPED_BY_APPROVER
     else:
         return None
     connection.execute(
@@ -1195,6 +1342,149 @@ def restored_claim(connection: sqlite3.Connection, job_id: str) -> bool:
     ).fetchone() is not None
 
 
+def ensure_ticket_state_table(connection: sqlite3.Connection) -> None:
+    """Create ticket_state and add any missing columns, inside the caller's transaction."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ticket_state (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            gate_count INTEGER NOT NULL DEFAULT 0,
+            stuck INTEGER NOT NULL DEFAULT 0,
+            workflow_state TEXT,
+            review_round INTEGER NOT NULL DEFAULT 0,
+            plan_gap_count INTEGER NOT NULL DEFAULT 0,
+            plan_check_comment_id TEXT,
+            paused_action TEXT,
+            paused_recipient TEXT,
+            paused_head TEXT,
+            paused_generation INTEGER,
+            paused_question_id TEXT,
+            paused_question_text TEXT,
+            paused_plan_text TEXT,
+            stuck_reason TEXT,
+            stuck_source_comment_id TEXT,
+            stuck_wake_job_id TEXT,
+            stuck_since REAL,
+            timeout_seconds INTEGER,
+            generation INTEGER NOT NULL DEFAULT 1,
+            cap_extra INTEGER NOT NULL DEFAULT 0,
+            approved_head TEXT,
+            approved_at REAL,
+            approve_comment_id TEXT,
+            update_failures INTEGER NOT NULL DEFAULT 0,
+            update_from_head TEXT,
+            update_failed_job TEXT,
+            closed_at REAL,
+            queue_hold_head TEXT,
+            PRIMARY KEY (repo, ticket_id)
+        )
+        """
+    )
+    present = _columns(connection, "ticket_state")
+    for name, declaration in _TICKET_STATE_EXTRA_COLUMNS:
+        if name not in present:
+            connection.execute(f"ALTER TABLE ticket_state ADD COLUMN {name} {declaration}")
+
+
+def is_stopped_by_approver(
+    connection: sqlite3.Connection, repo: str, ticket_id: str
+) -> bool:
+    if not _has_table(connection, "ticket_state") or "stuck_reason" not in _columns(
+        connection, "ticket_state"
+    ):
+        return False
+    return (
+        connection.execute(
+            """
+            SELECT 1 FROM ticket_state
+            WHERE repo = ? AND ticket_id = ?
+              AND stuck = 1 AND stuck_reason = ?
+            """,
+            (repo.lower(), ticket_id, STOPPED_BY_APPROVER),
+        ).fetchone()
+        is not None
+    )
+
+
+def stuck_wake_suppressed(connection: sqlite3.Connection, job: Job) -> bool:
+    if job.request.action != "stuck":
+        return False
+    if is_stopped_by_approver(connection, job.request.repo, job.request.ticket_id):
+        return True
+    if not _has_table(connection, "jobs"):
+        return False
+    row = connection.execute(
+        "SELECT state FROM jobs WHERE id = ?",
+        (job.id,),
+    ).fetchone()
+    return row is not None and row["state"] == "cancelled"
+
+
+def cancel_active_stuck_job(
+    connection: sqlite3.Connection, job_id: str, reason: str, now: float
+) -> bool:
+    if not _has_table(connection, "jobs"):
+        return False
+    changed = connection.execute(
+        """
+        UPDATE jobs
+        SET state = 'cancelled', finished_at = ?, last_activity_at = ?
+        WHERE id = ? AND action = 'stuck' AND state IN ('queued', 'running')
+        """,
+        (now, now, job_id),
+    ).rowcount
+    if changed != 1:
+        return False
+    if _has_table(connection, "job_events"):
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+            )
+            SELECT id, lower(repo), ticket_id, action, recipient, 'cancelled', ?, ?
+            FROM jobs WHERE id = ?
+            """,
+            (reason, now, job_id),
+        )
+    return True
+
+
+def _retire_pending_stuck_wakes(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    detail: str,
+    now: float,
+) -> None:
+    for wake in connection.execute(
+        """
+        SELECT id FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND action = 'stuck'
+          AND state IN ('queued', 'running')
+        """,
+        (repo, ticket_id),
+    ).fetchall():
+        cancel_active_stuck_job(connection, str(wake["id"]), detail, now)
+    if _has_table(connection, "driver_inbox"):
+        undelivered = (
+            "(status != 'posted' OR pull_state = 'queued')"
+            if "pull_state" in _columns(connection, "driver_inbox")
+            else "status != 'posted'"
+        )
+        connection.execute(
+            f"""
+            DELETE FROM driver_inbox
+            WHERE {undelivered}
+              AND job_id IN (
+                SELECT id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'stuck'
+              )
+            """,
+            (repo, ticket_id),
+        )
+
+
 def _ensure_job_events(connection: sqlite3.Connection) -> None:
     """The dispatcher's job_events table (lib/dispatcher.py), for a database
     `orch job done` reaches before any poll made it."""
@@ -1213,6 +1503,14 @@ def _ensure_job_events(connection: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def refuse_cancelled(connection: sqlite3.Connection, job_id: str) -> None:
+    row = connection.execute(
+        "SELECT state FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    if row is not None and row["state"] == "cancelled":
+        raise JobCancelledError(f"job {job_id} was cancelled")
 
 
 def require_proof(connection: sqlite3.Connection, job_id: str, proof: Proof | None) -> None:
@@ -1268,7 +1566,10 @@ def require_latest_claim(connection: sqlite3.Connection, job_id: str, proof: Pro
 
 
 def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
-    return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+    return {
+        str(row[1])
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
 
 
 def _has_table(connection: sqlite3.Connection, name: str) -> bool:

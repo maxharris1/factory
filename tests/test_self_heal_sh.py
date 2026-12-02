@@ -44,7 +44,10 @@ if sys.argv[1:3] == ["heal", "deploy"]:
     raise SystemExit(int(os.environ.get("FAKE_DEPLOY_EXIT", "0")))
 if sys.argv[1:3] == ["settings", "apply"]:
     with (home / "settings-calls").open("a") as handle:
-        handle.write(json.dumps({{"argv": sys.argv[1:], "db": os.environ.get("ORCH_DB")}}) + "\\n")
+        handle.write(json.dumps({{"argv": sys.argv[1:], "db": os.environ.get("ORCH_DB"),
+                                  "auth": os.environ.get("FACTORY_WEBHOOK_AUTH")}}) + "\\n")
+    if os.environ.get("FAKE_SETTINGS_MOVES"):
+        (home / "head").write_text("c" * 40)
     raise SystemExit(int(os.environ.get("FAKE_SETTINGS_EXIT", "0")))
 if sys.argv[1:3] in (["heal", "devices"], ["dashboard", "push"]):
     with (home / "detached-calls").open("a") as handle:
@@ -203,6 +206,8 @@ def test_webhook_env_reaches_heal_but_is_never_printed(home: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert _calls(home)[0]["auth"] == SECRET
+    (settings,) = [json.loads(line) for line in (home / "settings-calls").read_text().splitlines()]
+    assert settings["auth"] == SECRET
     for text in (result.stdout, result.stderr, _service_log(home)):
         assert "secret-webhook-value" not in text
 
@@ -399,6 +404,14 @@ def test_once_pushes_the_dashboard_only_after_the_box_deploy_moved_head(home: Pa
 
     argvs = sorted(call["argv"][:2] for call in _detached(home, 2))
     assert argvs == [["dashboard", "push"], ["heal", "devices"]]
+    assert ["dashboard", "push", "--once"] in [call["argv"] for call in _detached(home, 2)]
+
+
+def test_once_pushes_the_dashboard_after_a_settings_request_moved_head(home: Path) -> None:
+    (home / "head").write_text("a" * 40 + "\n")
+
+    assert _run(home, "once", FAKE_SETTINGS_MOVES="1").returncode == 0
+
     assert ["dashboard", "push", "--once"] in [call["argv"] for call in _detached(home, 2)]
 
 

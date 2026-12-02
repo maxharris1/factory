@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import hashlib
 import http.server
 import json
 import os
+import re
 import shlex
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -18,10 +21,13 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from lib import account_doctor, cli, lane_limit, live_settings, qa_runners, qa_smoke, usage_readings
+from lib import account_doctor, cli, lane_limit, live_settings, qa_evidence, qa_runners, qa_smoke, usage_readings
+from lib.brief import render_qa_brief
+from lib.brief.qa import WORKTREE, LaneFacts, pack_ids
 from lib.commands import qa as qa_command
 from lib.device_pool import UNREAD_HEADROOM
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
@@ -69,7 +75,10 @@ from lib.qa_runners.claude_cloud import (
 )
 from lib.remote import ByteTransport, Exchanged, RemoteTarget, ssh_argv
 from lib.queue import JobRequest, SQLiteJobQueue
-from tests.qa_support import REPO
+from lib.qa_storage import links_for_lane
+from tests.qa_support import REPO, SIGNATURE, STORE, FakeStorage
+from tests.regenerate_brief_snapshots import QA_FACTS
+from tests.test_qa_brief import run_brief_block, run_exact_commit
 from tests.spec_docs import spec_text
 from tests.test_qa_cloud import SHARED, Lab
 
@@ -327,6 +336,12 @@ def _lane(
     )
 
 
+def _runner_ignoring_synthetic_commits(runner: ClaudeCloudRunner) -> ClaudeCloudRunner:
+    launch = runner.launch
+    runner.launch = lambda lane: launch(replace(lane, commits=()))  # type: ignore[method-assign]
+    return runner
+
+
 def _calls(state_dir: Path) -> list[dict]:
     calls_file = state_dir / "calls.jsonl"
     if not calls_file.exists():
@@ -550,7 +565,7 @@ def test_silent_remote_exit_reclaims_lane_at_timeout_when_stop_sees_already_ende
         environments={"full-stack": "ccpool_full_stack"},
     )
     lab = Lab(tmp_path / "lab", lanes=1, runners=("claude-cloud",))
-    lab.fakes["claude-cloud"] = runner
+    lab.fakes["claude-cloud"] = _runner_ignoring_synthetic_commits(runner)
     lab.worker = lab.new_worker()
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
@@ -2729,7 +2744,7 @@ def test_worker_restarted_into_ssh_mode_times_out_a_locally_launched_lane(
     transport = _CannedOpTransport(SESSION_NOT_FOUND_ON_BOT)
     monkeypatch.setattr(claude_cloud, "SshTransport", lambda: transport)
     lab = Lab(tmp_path / "lab", lanes=1)
-    lab.fakes[RUNNER_NAME] = qa_runners.create(RUNNER_NAME)
+    lab.fakes[RUNNER_NAME] = _runner_ignoring_synthetic_commits(qa_runners.create(RUNNER_NAME))
     lab.worker = lab.new_worker()
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
@@ -3328,7 +3343,7 @@ def _pooled_lab(
     runner, state_dir = _runner(
         tmp_path, environments=environments, account_states=db_account_reader(lab.run.queue, lambda: machines)
     )
-    lab.fakes[RUNNER_NAME] = runner
+    lab.fakes[RUNNER_NAME] = _runner_ignoring_synthetic_commits(runner)
     lab.worker = lab.new_worker()
     lab.worker.serving = serving_accounts_for({RUNNER_NAME: runner})
     base = lab.run.thread.base.factory
@@ -3591,3 +3606,213 @@ def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Pa
 )
 def test_error_text_redacts_supported_repository_urls_and_api_keys(text: str, leak: str) -> None:
     assert leak not in _claude_cloud_exec._sanitize_error_text(text)
+
+
+def _pr_commit(source: Path, branch: str) -> str:
+    _git("checkout", "-q", "-b", branch, "main", cwd=source)
+    (source / f"{branch}.txt").write_text(f"{branch}\n", encoding="utf-8")
+    _git("add", ".", cwd=source)
+    _git("commit", "-q", "-m", branch, cwd=source)
+    sha = _git("rev-parse", "HEAD", cwd=source)
+    _git("checkout", "-q", "main", cwd=source)
+    return sha
+
+
+def _cloud_workspace(checkout: Path, dest: Path) -> Path:
+    bundle = dest.with_suffix(".bundle")
+    _git("bundle", "create", bundle, "--glob=refs/heads/*", "--glob=refs/tags/*", "HEAD", cwd=checkout)
+    _git("clone", "-q", bundle, dest)
+    _git("remote", "remove", "origin", cwd=dest)
+    return dest
+
+
+@pytest.mark.parametrize("mode", ["local", "ssh"])
+def test_cloud_workspace_without_origin_checks_out_the_lane_commit_from_the_brief(tmp_path: Path, mode: str) -> None:
+    source, _ = _source_repo(tmp_path)
+    first, second = _pr_commit(source, "pr-1"), _pr_commit(source, "pr-2")
+    if mode == "local":
+        runner, _ = _runner(tmp_path, source=source)
+        checkout = runner.checkout_path_for("acme/widgets", "main")
+    else:
+        transport, _ = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+        checkout = tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main"
+
+    runner.launch(replace(_lane("lane-1"), commits=(first,)))
+    workspace = _cloud_workspace(checkout, tmp_path / "workspace-1")
+    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree-1")
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-1") == first
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "main"
+
+    runner.launch(replace(_lane("lane-2"), commits=(second,)))
+    assert _git("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa/", cwd=checkout) == (
+        f"refs/tags/factory-qa/{second}"
+    )
+    assert run_exact_commit(_cloud_workspace(checkout, tmp_path / "workspace-2"), first, tmp_path / "wt").returncode
+    proc = run_exact_commit(tmp_path / "workspace-2", second, tmp_path / "lane-worktree-2")
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-2") == second
+
+
+@pytest.mark.parametrize("mode", ["local", "ssh"])
+def test_project_tags_in_the_factory_qa_namespace_never_block_or_leak_into_the_export(
+    tmp_path: Path, mode: str
+) -> None:
+    source, _ = _source_repo(tmp_path)
+    first, second = _pr_commit(source, "pr-1"), _pr_commit(source, "pr-2")
+    if mode == "local":
+        runner, _ = _runner(tmp_path, source=source)
+        checkout = runner.checkout_path_for("acme/widgets", "main")
+    else:
+        transport, _ = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+        checkout = tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main"
+
+    def export_tags() -> str:
+        return _git("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=checkout)
+
+    runner.launch(replace(_lane("lane-1"), commits=(first,)))
+    _git("tag", "factory-qa", "main", cwd=source)
+    runner.launch(replace(_lane("lane-2"), commits=(second,)))
+    assert export_tags() == f"refs/tags/factory-qa/{second}"
+
+    _git("tag", "-d", "factory-qa", cwd=source)
+    _git("tag", "factory-qa/old-tag", "main", cwd=source)
+    _git("tag", "factory-qa/pr-tag", first, cwd=source)
+    runner.launch(replace(_lane("lane-3"), commits=(first,)))
+    assert export_tags() == f"refs/tags/factory-qa/{first}"
+    workspace = _cloud_workspace(checkout, tmp_path / "workspace")
+    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree")
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree") == first
+
+
+def test_helper_refuses_a_launch_commit_that_is_not_a_full_sha_before_any_git_call(tmp_path: Path) -> None:
+    transport, state = _bot_transport(tmp_path)
+    request = {
+        "op": "launch",
+        "repo": "acme/widgets",
+        "base_ref": "main",
+        "remote_url": str(_source_repo(tmp_path)[0]),
+        "brief": "brief",
+        "work_root": str(tmp_path / "bot-work" / "qa-claude"),
+        "repo_cache": str(tmp_path / "bot-work" / "qa-claude" / "repos"),
+        "lane_id": "lane-1",
+        "commits": ["--upload-pack=touch /tmp/pwned"],
+    }
+    reply = _claude_cloud_exec.dispatch(request, environ=transport.environ, home=transport.home)
+    assert (reply["ok"], reply["kind"]) == (False, "invalid_request")
+    assert not (tmp_path / "bot-work").exists()
+    assert _calls(state) == []
+
+
+class _SignedFormUploads(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    storage: FakeStorage
+
+    def do_POST(self) -> None:
+        url = urlsplit(self.path)
+        key = url.path.lstrip("/")
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
+        fields = {}
+        for part in body.split(b"--" + boundary)[1:-1]:
+            head, _, content = part.partition(b"\r\n\r\n")
+            fields[re.search(rb'name="([^"]+)"', head).group(1).decode()] = content[:-2]
+        signed = (parse_qs(url.query).get("up") == [SIGNATURE]
+                  and fields.get("key") == key.encode() and fields.get("policy") == SIGNATURE.encode())
+        if signed and "file" in fields:
+            self.storage.objects[key] = fields["file"]
+        self.send_response(204 if signed else 403)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def _upload_store(tmp_path: Path) -> Iterator[tuple[FakeStorage, dict[str, str]]]:
+    storage = FakeStorage()
+    handler = type("Uploads", (_SignedFormUploads,), {"storage": storage})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    shim = tmp_path / "curl-shim"
+    shim.mkdir()
+    real = shutil.which("curl")
+    assert real is not None
+    (shim / "curl").write_text(
+        f"#!{sys.executable}\nimport os, sys\n"
+        f"args = [arg.replace({STORE!r}, 'http://127.0.0.1:{server.server_address[1]}') for arg in sys.argv[1:]]\n"
+        f"os.execv({real!r}, [{real!r}, '--silent', '--show-error', *args])\n",
+        encoding="utf-8",
+    )
+    (shim / "curl").chmod(0o755)
+    try:
+        yield storage, {**GIT_ENV, "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}", "GIT_TERMINAL_PROMPT": "0"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _write_lane_result(folder: Path, facts: LaneFacts, tested: str) -> None:
+    artifacts = []
+    for scenario in facts.scenarios:
+        for name in scenario.save:
+            file = folder / scenario.id / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(f"{scenario.id}/{name}\n".encode())
+            artifacts.append({"path": f"{scenario.id}/{name}", "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+                              "size": file.stat().st_size})
+    result = {
+        "run_id": facts.run_id, "lane": facts.lane, "kind": facts.kind, "commit": tested,
+        "base_commit": facts.base_commit, "status": "PASS", "artifacts": artifacts,
+        "scenarios": [
+            {"id": scenario.id, "criterion": scenario.criterion, "result": "verified", "findings": [],
+             "artifacts": [entry for entry in artifacts if entry["path"].startswith(f"{scenario.id}/")]}
+            for scenario in facts.scenarios
+        ],
+    }
+    (folder / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["local", "ssh"])
+def test_unattended_lane_without_origin_reaches_the_commit_and_stores_its_result(tmp_path: Path, mode: str) -> None:
+    source, _ = _source_repo(tmp_path)
+    sha = _pr_commit(source, "pr-1")
+    if mode == "local":
+        runner, _ = _runner(tmp_path, source=source)
+        checkout = runner.checkout_path_for("acme/widgets", "main")
+    else:
+        transport, _ = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+        checkout = tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main"
+
+    with _upload_store(tmp_path) as (storage, env):
+        facts = replace(QA_FACTS, repo="acme/widgets", commit=sha)
+        facts = replace(facts, links=links_for_lane(
+            facts.run_id, facts.lane, pack_ids(facts.scenarios), 300, storage=storage, repo=facts.repo
+        ))
+        brief = render_qa_brief(facts, "claude-cloud")
+        runner.launch(replace(_lane("lane-1", brief=brief), commits=(sha,)))
+
+        workspace = _cloud_workspace(checkout, tmp_path / "workspace")
+        swarm = tmp_path / "swarm"
+        paths = {WORKTREE: tmp_path / "lane-worktree", f"/tmp/swarm-{facts.pr}": swarm}
+        proc = run_brief_block(brief, "Exact commit", workspace, paths, env=env)
+        assert proc.returncode == 0, proc.stderr
+        tested = _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree")
+        assert tested == sha
+
+        _write_lane_result(swarm / f"worker-{facts.lane}", facts, tested)
+        proc = run_brief_block(brief, "Hand-over", workspace, paths, env=env)
+        assert proc.returncode == 0, proc.stderr
+
+    stored = qa_evidence.collect(facts.run_id, facts.lane, storage=storage, repo=facts.repo, ticket="42",
+                                 root=tmp_path / "evidence")
+    assert stored is not None
+    assert (stored["status"], stored["commit"], stored["mismatches"]) == ("PASS", sha, [])
+    lane = qa_evidence.lane_dir(tmp_path / "evidence", facts.repo, "42", facts.run_id, facts.lane)
+    assert json.loads((lane / "result.json").read_bytes())["commit"] == sha

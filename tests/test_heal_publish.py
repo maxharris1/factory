@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -216,3 +217,68 @@ def test_an_unknown_report_keeps_the_last_recorded_rows(tmp_path: Path) -> None:
     publish_pass(tmp_path, {**report(DOWN), "known": False}, now=NOW + 120)
     assert rows(tmp_path) == {
         ("waiter", "box", "codex-bot"): ("restart", "restarted", None, None, 0)}
+
+
+OLD_SCHEMA = health.HEAL_SCHEMA.replace("    account TEXT,\n", "")
+
+
+def accounts(tmp_path: Path) -> dict[str, str | None]:
+    with closing(sqlite3.connect(health.health_path(tmp_path / "orch.db"))) as connection:
+        return dict(connection.execute(f"SELECT service, account FROM {health.HEAL_TABLE}"))
+
+
+def test_publish_records_the_account(tmp_path: Path) -> None:
+    publish_pass(tmp_path, report(DOWN), host=facts(account="claude"))
+    assert accounts(tmp_path) == {"waiter:codex-bot": "claude"}
+
+    old = tmp_path / "old"
+    old.mkdir()
+    with closing(sqlite3.connect(health.health_path(health_db(old)))) as connection:
+        connection.execute(OLD_SCHEMA)
+    run_heal(old, report(DOWN), host=facts(db=old / "orch.db", account="claude"))
+    assert accounts(old) == {"waiter:codex-bot": "claude"}
+    assert not any("not recorded" in line for line in log_lines(old))
+
+
+def test_facts_name_the_login_running_the_pass(tmp_path: Path) -> None:
+    host = heal.facts_for("box", tmp_path, tmp_path, None, NOW)
+    assert host.account == pwd.getpwuid(os.geteuid()).pw_name
+
+
+def test_owners_maps_service_to_account(tmp_path: Path) -> None:
+    db = health_db(tmp_path)
+    assert heal.owners(tmp_path / "missing" / "orch.db", "box") == {}
+    assert not (tmp_path / "missing").exists()
+    with closing(sqlite3.connect(health.health_path(db))) as connection, connection:
+        connection.execute(health.HEAL_SCHEMA)
+        connection.executemany(
+            f"INSERT INTO {health.HEAL_TABLE} (component, device, bot, service, decision, code,"
+            " pass_at, account) VALUES (?, ?, ?, ?, 'none', 'ok', ?, ?)",
+            [("waiter", "box", "codex-bot", "waiter:codex-bot", NOW - 60, "codex"),
+             ("waiter", "box", "cursor-bot", "waiter:codex-bot", NOW - 30, "cursor"),
+             ("waiter", "pc", "claude-bot", "waiter:claude-bot", NOW, "elsewhere"),
+             ("poller", "box", "", "poller", NOW, "bad name; rm -rf"),
+             ("linear-listener", "box", "", "linear-webhook", NOW - 60, "claude"),
+             ("tunnel", "box", "", "linear-webhook", NOW, None)])
+    assert heal.owners(db, "box") == {"waiter:codex-bot": "cursor"}
+    assert heal.owners(db, "pc") == {"waiter:claude-bot": "elsewhere"}
+
+    (tmp_path / "old").mkdir()
+    old = health_db(tmp_path / "old")
+    with closing(sqlite3.connect(health.health_path(old))) as connection, connection:
+        connection.execute(OLD_SCHEMA)
+    assert heal.owners(old, "box") == {}
+
+
+def test_an_account_that_stops_owning_a_service_clears_its_row(tmp_path: Path) -> None:
+    db = health_db(tmp_path)
+    other = heal.Decision("waiter", "box", "claude-bot", "waiter:claude-bot", "none", "ok")
+    heal.publish([other], facts(db=db, owned=frozenset({"waiter:claude-bot"}), account="claude"),
+                 NOW - 60, print)
+    run_heal(tmp_path, report(DOWN), host=facts(db=db, account="gemini"))
+    assert accounts(tmp_path) == {"waiter:codex-bot": "gemini", "waiter:claude-bot": "claude"}
+
+    run_heal(tmp_path, report(), now=NOW + 3600,
+             host=facts(db=db, owned=frozenset({"poller"}), account="gemini"))
+    assert accounts(tmp_path) == {"waiter:claude-bot": "claude"}
+    assert heal.owners(db, "box") == {"waiter:claude-bot": "claude"}

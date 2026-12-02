@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib import heal, live_settings, role_router, routing_settings, settings_apply
+from lib import heal, intake_pause, live_settings, role_router, routing_settings, settings_apply
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
@@ -141,6 +141,17 @@ class Box:
         body.update(extra)
         for key in omit:
             body.pop(key, None)
+        path = self.spool / f"{rid}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        path.chmod(0o644)
+        return rid
+
+    def intake(self, expect: object, value: object, *, actor: str = "maxharris1",
+               **extra) -> str:
+        self.count += 1
+        rid = f"request-{self.count:04d}-abcdefghij"
+        body = {"id": rid, "actor": actor, "requested_at": "2026-11-17T10:00:00Z",
+                "target": "intake", "expect": expect, "value": value, **extra}
         path = self.spool / f"{rid}.json"
         path.write_text(json.dumps(body), encoding="utf-8")
         path.chmod(0o644)
@@ -1456,6 +1467,195 @@ def test_parse_request_refuses_unhashable_target() -> None:
     body = json.dumps({"target": []}).encode("utf-8")
     with pytest.raises(settings_apply.BadRequest, match="^bad-target$"):
         settings_apply.parse_request(body, "request-0001-abcdefghij")
+
+
+def _pause_rows(db: Path) -> list[tuple]:
+    with closing(sqlite3.connect(db)) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feeder_pause'"
+        ).fetchone():
+            return []
+        return connection.execute("SELECT id, actor, since FROM feeder_pause").fetchall()
+
+
+def _intake_box(tmp_path: Path, *, paused: bool = False) -> tuple[Box, Path]:
+    db = _orch_db(tmp_path)
+    if paused:
+        with closing(sqlite3.connect(db, isolation_level=None)) as connection:
+            intake_pause.pause(connection, actor="earlier-actor", now=NOW - 60)
+    box = Box(tmp_path, db=db)
+
+    @contextmanager
+    def forbid_claims():
+        raise AssertionError("intake requests must not take the claim lock")
+        yield
+
+    box.applier = dataclasses.replace(box.applier, claims=forbid_claims)
+    return box, db
+
+
+def test_an_intake_pause_sets_the_flag_and_audits_the_actor(tmp_path: Path) -> None:
+    box, db = _intake_box(tmp_path)
+    rid = box.intake(False, True)
+
+    (entry,) = box.run()
+
+    assert _pause_rows(db) == [(1, "maxharris1", NOW)]
+    assert box.audit() == [{
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": "paused",
+        "previous": False, "new": True, "result": "applied", "error": None,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "intake", "account": None,
+    }]
+    assert settings_apply.describe(entry) == f"settings: {rid} applied intake.paused false -> true"
+    box.unchanged()
+
+
+def test_an_intake_resume_deletes_the_flag(tmp_path: Path) -> None:
+    box, db = _intake_box(tmp_path, paused=True)
+    rid = box.intake(True, False)
+
+    (entry,) = box.run()
+
+    assert _pause_rows(db) == []
+    assert (entry.id, entry.result, entry.previous, entry.new, entry.actor) == (
+        rid, "applied", True, False, "maxharris1")
+    assert settings_apply.describe(entry) == f"settings: {rid} applied intake.paused true -> false"
+    box.unchanged()
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_stale_intake_request_is_refused_changed(tmp_path: Path, paused: bool) -> None:
+    box, db = _intake_box(tmp_path, paused=paused)
+    before = _pause_rows(db)
+    rid = box.intake(not paused, paused)
+
+    (entry,) = box.run()
+
+    assert (entry.id, entry.result, entry.error, entry.previous, entry.new, entry.target) == (
+        rid, "refused", "changed", paused, paused, "intake")
+    assert _pause_rows(db) == before
+    box.unchanged()
+
+
+def _crash_then_replay(box: Box, monkeypatch, between=lambda: None) -> settings_apply.AuditEntry:
+    real_append = settings_apply.append_audit
+
+    def fail_once(path, entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(settings_apply, "append_audit", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        box.run()
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+    monkeypatch.setattr(settings_apply, "append_audit", real_append)
+    between()
+    box.applier = dataclasses.replace(box.applier, clock=lambda: NOW + 60)
+    (entry,) = box.run()
+    return entry
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["pause", "resume"])
+def test_an_intake_replay_after_a_crash_keeps_the_applied_outcome_and_time(
+    tmp_path: Path, monkeypatch, paused: bool
+) -> None:
+    box, db = _intake_box(tmp_path, paused=paused)
+    rid = box.intake(paused, not paused)
+
+    entry = _crash_then_replay(box, monkeypatch)
+
+    assert _pause_rows(db) == ([] if paused else [(1, "maxharris1", NOW)])
+    assert box.audit() == [{
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": "paused",
+        "previous": paused, "new": not paused, "result": "applied", "error": None,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "intake", "account": None,
+    }]
+    assert entry.result == "applied"
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["stale-pause", "stale-resume"])
+def test_an_intake_replay_after_a_crash_keeps_the_changed_refusal(
+    tmp_path: Path, monkeypatch, paused: bool
+) -> None:
+    box, db = _intake_box(tmp_path, paused=paused)
+    rid = box.intake(not paused, paused)
+
+    def flip() -> None:
+        with closing(sqlite3.connect(db, isolation_level=None)) as connection:
+            if paused:
+                intake_pause.resume(connection)
+            else:
+                intake_pause.pause(connection, actor="earlier-actor", now=NOW + 30)
+
+    entry = _crash_then_replay(box, monkeypatch, flip)
+
+    assert (entry.id, entry.result, entry.error, entry.previous, entry.new, entry.applied_at) == (
+        rid, "refused", "changed", paused, paused, heal.stamp(NOW))
+    assert _pause_rows(db) == ([] if paused else [(1, "earlier-actor", NOW + 30)])
+
+
+@pytest.mark.parametrize("actor", ["someone-else", "claude-bot", "maxharris1[bot]"])
+def test_an_intake_request_from_another_login_is_refused(tmp_path: Path, actor: str) -> None:
+    box, db = _intake_box(tmp_path)
+    box.intake(False, True, actor=actor)
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error, entry.actor, entry.previous) == (
+        "refused", "not-approver", actor, None)
+    assert _pause_rows(db) == []
+    box.unchanged()
+
+
+def test_an_intake_request_without_orch_db_is_refused_and_creates_none(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.db"
+    box = Box(tmp_path, db=missing)
+    box.intake(False, True)
+    box_none = Box(tmp_path / "none")
+    box_none.intake(False, True)
+
+    entries = [*box.run(), *box_none.run()]
+
+    assert [(e.result, e.error, e.target) for e in entries] == [
+        ("refused", "no-orch-db", "intake")] * 2
+    assert not missing.exists()
+
+
+def test_an_intake_request_on_a_corrupt_db_fails(tmp_path: Path) -> None:
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"not a sqlite database\x00\xff")
+    box = Box(tmp_path, db=corrupt)
+    box.intake(False, True)
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error, entry.previous, entry.new) == (
+        "failed", "intake-db", None, True)
+
+
+@pytest.mark.parametrize("extra,error", [
+    ({"op": "pause"}, "bad-keys"),
+    ({"device": "box"}, "bad-keys"),
+    ({"expect": 0}, "bad-value"),
+    ({"value": None}, "bad-value"),
+    ({"value": "true"}, "bad-value"),
+    ({"actor": 7}, "bad-actor"),
+    ({"requested_at": "yesterday"}, "bad-requested_at"),
+    ({"id": "another-id-abcdefghijkl"}, "id-not-file-name"),
+])
+def test_a_malformed_intake_request_is_refused_by_its_file_name(
+    tmp_path: Path, extra: dict, error: str
+) -> None:
+    box, db = _intake_box(tmp_path)
+    rid = box.intake(**{"expect": False, "value": True, **extra})
+
+    (entry,) = box.run()
+
+    assert (entry.id, entry.result, entry.error, entry.target) == (rid, "refused", error, None)
+    assert _pause_rows(db) == []
 
 
 def _main_with_routing_request(tmp_path: Path, *, spool: Path | None = None) -> tuple[Box, Path, int]:

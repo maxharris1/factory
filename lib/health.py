@@ -1790,6 +1790,7 @@ CREATE TABLE IF NOT EXISTS {HEAL_TABLE} (
     restarted_at REAL,
     exit_code INTEGER,
     pass_at REAL NOT NULL,
+    account TEXT,
     PRIMARY KEY (component, device, bot)
 )
 """
