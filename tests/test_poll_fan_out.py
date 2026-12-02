@@ -281,38 +281,20 @@ def test_a_retry_waits_out_a_backoff_another_worker_set() -> None:
     assert isinstance(results[0], QuotaDeferred)
 
 
-def test_a_304_serves_the_body_its_validator_named() -> None:
-    worker = threading.local()
-    stale_sent, updated = threading.Event(), threading.Event()
+def test_reads_of_one_etag_entry_take_turns_and_revalidate() -> None:
     validators: list[str] = []
+    peak = Peak()
     key = f"repos/{REPO}/issues/1"
 
-    def ok(tag: str) -> GhResult:
-        return GhResult(0, f'HTTP/2.0 200 OK\r\netag: "{tag}"\r\n\r\n{tag}', "")
-
     def gh(argv: list[str], timeout: float) -> GhResult:
+        peak(0)
         validators.extend(part for part in argv if part.startswith("If-None-Match"))
-        item = getattr(worker, "item", None)
-        if item is None:
-            return ok("one")
-        if item == 1:
-            assert stale_sent.wait(5), "item 0 never sent its request"
-            return ok("two")
-        stale_sent.set()
-        assert updated.wait(5), "item 1 never stored its 200"
-        return GhResult(0, "HTTP/2.0 304 Not Modified\r\n\r\n", "")
+        if 'If-None-Match: "one"' in argv:
+            return GhResult(1, "HTTP/2.0 304 Not Modified\r\n\r\n", "gh: HTTP 304\n")
+        return GhResult(0, 'HTTP/2.0 200 OK\r\netag: "one"\r\n\r\none', "")
 
     poller = source(2, gh_runner=gh)
-    assert poller._gh_call(key) == "one"
-    validators.clear()
 
-    def read(item: int) -> str:
-        worker.item = item
-        try:
-            return poller._gh_call(key)
-        finally:
-            if item == 1:
-                updated.set()
-
-    assert poller.fan_out([0, 1], read) == ["one", "two"]
-    assert validators == ['If-None-Match: "one"'] * 2
+    assert poller.fan_out([0, 1], lambda _: poller._gh_call(key)) == ["one", "one"]
+    assert peak.peak == 1
+    assert validators == ['If-None-Match: "one"']

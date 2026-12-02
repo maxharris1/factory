@@ -353,3 +353,210 @@ def test_reads_starting_after_a_read_spends_the_repos_busy_time_are_deferred_unr
     ]
     assert errors == []
     assert deferrals == ["tracked-read budget deferred acme/widgets x4"]
+
+
+def slow_thirteen(world: World, probe_seconds: float, read_seconds: float) -> Runner:
+    def slow(argv: list[str], timeout: float) -> GhResult:
+        if "graphql" in argv:
+            duration = probe_seconds
+        elif any("/13" in part or f"{13:040x}" in part for part in argv):
+            duration = read_seconds
+        else:
+            duration = 0
+        world.now += min(duration, timeout)
+        if timeout < duration:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return world.widgets(argv, timeout)
+
+    return slow
+
+
+@pytest.mark.parametrize(
+    ("budget", "probe_seconds", "read_seconds"), [(120.0, 19.0, 16.0), (10.0, 11.0, 0.0)]
+)
+def test_a_new_ref_is_read_before_an_older_refs_probe_spends_the_repo_budget(
+    budget: float, probe_seconds: float, read_seconds: float
+) -> None:
+    world = World(1, budget=budget)
+    old, new = (TicketRef(REPO, number, "github") for number in ("12", "13"))
+    world.cycle((old,))
+    world.cycle((old,))
+    world.routes[REPO] = slow_thirteen(world, probe_seconds, read_seconds)
+
+    cycle = world.cycle((old, new))
+
+    assert [ticket.ticket_id for ticket in cycle["tickets"]] == ["13"]
+    assert world.deferrals == [f"tracked-read budget deferred {REPO} x1"]
+    assert cycle["tracked turns"][(REPO, "13")] > cycle["tracked turns"][(REPO, "12")]
+
+
+def test_a_later_repos_rate_limit_does_not_defer_an_earlier_ref_at_one_worker() -> None:
+    from tests.test_poll_source_tracked_timeout import projects
+
+    gh = FakeGh(FACTORY.format(tickets="github", ship="merge"))
+    floor = GhResult(
+        1,
+        "HTTP/2.0 429 Too Many Requests\r\nretry-after: 60\r\n\r\n{}",
+        "gh: rate limit exceeded (HTTP 429)",
+    )
+
+    def runner(argv, timeout):
+        return floor if f"repos/{GADGETS}/pulls/30" in argv else gh(argv, timeout)
+
+    deferrals: list[str] = []
+    source = LivePollSource(
+        projects(REPO, GADGETS),
+        gh_runner=runner,
+        read_workers=1,
+        deferral_sink=deferrals.append,
+        environ={},
+    )
+    source.begin_cycle()
+    found = source.tracked_tickets(
+        tuple(
+            TicketRef(repo, number, "github")
+            for repo, number in ((REPO, "12"), (REPO, "13"), (GADGETS, "30"))
+        )
+    )
+    with pytest.raises(PollCycleError):
+        source.end_cycle()
+
+    assert [ticket.ticket_id for ticket in found] == ["12", "13"]
+    assert deferrals == []
+
+
+@pytest.mark.parametrize("read_workers", [1, 6])
+def test_errors_from_cold_repos_are_recorded_in_ref_order(read_workers: int) -> None:
+    world = World(read_workers, seed=2640)
+
+    cycle = world.cycle(
+        (
+            TicketRef(REPO, "12", "github"),
+            TicketRef(REPO, "16", "github"),
+            TicketRef(GADGETS, "32", "github"),
+        )
+    )
+
+    assert [(repo, ticket) for repo, ticket, _ in world.errors] == [(REPO, "16"), (GADGETS, "32")]
+    assert [ticket.ticket_id for ticket in cycle["tickets"]] == ["12"]
+
+
+def test_cold_repos_are_read_concurrently() -> None:
+    world = World(6, seed=2640)
+
+    cycle = world.cycle((TicketRef(REPO, "12", "github"), TicketRef(GADGETS, "30", "github")))
+
+    assert [ticket.ticket_id for ticket in cycle["tickets"]] == ["12", "30"]
+    assert world.hub.most_in_flight >= 2
+
+
+def quota_end_line(read_workers: int) -> str:
+    world = World(read_workers)
+    remaining = iter(range(5000, 0, -1))
+    lock = threading.Lock()
+
+    def counted(argv: list[str], timeout: float) -> GhResult:
+        result = world.widgets(argv, timeout)
+        with lock:
+            left = next(remaining)
+        if not result.stdout.startswith("HTTP/"):
+            return result
+        status, _, rest = result.stdout.partition("\r\n")
+        headers = (
+            f"x-ratelimit-limit: 5000\r\nx-ratelimit-remaining: {left}\r\n"
+            f"x-ratelimit-reset: {int(WALL) + 3600}\r\n"
+        )
+        return GhResult(result.returncode, f"{status}\r\n{headers}{rest}", result.stderr, False)
+
+    world.routes[REPO] = counted
+    if read_workers > 1:
+        seventeen_read = threading.Event()
+        github_ticket = world.source._github_ticket
+
+        def thirteen_last(project, factory, ticket_id, **fields):
+            if ticket_id == "13":
+                assert seventeen_read.wait(5)
+            try:
+                return github_ticket(project, factory, ticket_id, **fields)
+            finally:
+                if ticket_id == "17":
+                    seventeen_read.set()
+
+        world.source._github_ticket = thirteen_last
+    cycle = world.cycle(tuple(TicketRef(REPO, number, "github") for number in ("12", "13", "17")))
+    assert [ticket.ticket_id for ticket in cycle["tickets"]] == ["12", "13", "17"]
+    return cycle["end line"]
+
+
+def test_the_cycle_end_line_reports_the_latest_quota_observation() -> None:
+    serial = quota_end_line(1)
+
+    assert "core 4" in serial
+    assert quota_end_line(6) == serial
+
+
+SOURCE_ISSUE = f"repos/{REPO}/issues/99"
+
+
+def sharing_a_source_issue(read_workers: int, serve_issue: Callable[[int, list[str]], GhResult]) -> World:
+    world = World(read_workers)
+    for number in ("13", "14"):
+        pull_ = world.widgets.pulls[number]
+        rest = pull_.rest
+        pull_.rest = lambda rest=rest: dict(rest(), body="Fixes #99")
+    requests = iter(range(1, 100))
+    lock = threading.Lock()
+
+    def serve(argv: list[str], timeout: float) -> GhResult:
+        if SOURCE_ISSUE not in argv:
+            return world.widgets(argv, timeout)
+        with lock:
+            request = next(requests)
+        return serve_issue(request, argv)
+
+    world.routes[REPO] = serve
+    return world
+
+
+@pytest.mark.parametrize("read_workers", [1, 6])
+def test_a_shared_source_issue_keeps_its_newest_etag(read_workers: int) -> None:
+    holder: list[World] = []
+
+    def revision(request: int, argv: list[str]) -> GhResult:
+        if request == 1:
+            end = time.monotonic() + 1
+            while (SOURCE_ISSUE,) not in holder[0].source._etag_cache and time.monotonic() < end:
+                time.sleep(0.001)
+        return GhResult(
+            0, f'HTTP/2.0 200 OK\r\netag: "v{request}"\r\n\r\n{{"body":"revision {request}"}}', ""
+        )
+
+    world = sharing_a_source_issue(read_workers, revision)
+    holder.append(world)
+
+    cycle = world.cycle(tuple(TicketRef(REPO, number, "github") for number in ("12", "13", "14")))
+
+    assert cycle["etag cache"][(SOURCE_ISSUE,)][0] == '"v2"'
+
+
+@pytest.mark.parametrize("read_workers", [1, 6])
+def test_a_shared_source_issue_is_read_once_then_revalidated(read_workers: int) -> None:
+    statuses: list[int] = []
+    arrived = threading.Semaphore(0)
+
+    def stable(request: int, argv: list[str]) -> GhResult:
+        arrived.release()
+        if request == 1:
+            arrived.acquire()
+            arrived.acquire(timeout=0.5)
+        if 'If-None-Match: "v1"' in argv:
+            statuses.append(304)
+            return NOT_MODIFIED
+        statuses.append(200)
+        return GhResult(0, 'HTTP/2.0 200 OK\r\netag: "v1"\r\n\r\n{"body":"source"}', "")
+
+    world = sharing_a_source_issue(read_workers, stable)
+
+    world.cycle(tuple(TicketRef(REPO, number, "github") for number in ("12", "13", "14")))
+
+    assert statuses == [200, 304]
