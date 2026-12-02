@@ -1034,13 +1034,19 @@ class ClaudeCloudRunner:
             self._raise_git_failure(args[0], proc)
         return (proc.stdout or "").strip()
 
+    def _drop_export_tags(self, repo: Path) -> None:
+        for tag in self._git_ok("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=repo).split():
+            self._git_ok("update-ref", "-d", tag, cwd=repo)
+
     def _prepare_checkout(self, lane: Lane, remote_url: str) -> Path:
         owner, name = lane.repo.split("/", 1)
         cache_root = self._repo_cache_root()
         repo_cache = _assert_safe_host_path(cache_root / f"{owner}__{name}.git", home=self._home)
         cache_lock = cache_root / f"{owner}__{name}.lock"
         checkout = self.checkout_path_for(lane.repo, lane.base_ref)
-        temp_ref = f"refs/factory-qa/{_lane_marker_stem(lane.lane_id)}/base"
+        lane_refs = f"refs/factory-qa/{_lane_marker_stem(lane.lane_id)}"
+        temp_ref = f"{lane_refs}/base"
+        commit_refs = [f"{lane_refs}/c{index}" for index in range(len(lane.commits))]
 
         with self._lock(cache_lock):
             if not repo_cache.exists():
@@ -1048,6 +1054,7 @@ class ClaudeCloudRunner:
                 self._git_ok("clone", "--bare", "--", remote_url, str(repo_cache))
             else:
                 self._git_ok("remote", "set-url", "origin", remote_url, cwd=repo_cache)
+                self._drop_export_tags(repo_cache)
 
             if _SHA.fullmatch(lane.base_ref):
                 branch_ref = f"refs/heads/{lane.base_ref}"
@@ -1068,6 +1075,8 @@ class ClaudeCloudRunner:
                 )
                 is_branch = True
             try:
+                for ref, sha in zip(commit_refs, lane.commits):
+                    self._git_ok("fetch", "origin", f"+{sha}:{ref}", cwd=repo_cache)
                 base_sha = self._git_ok("rev-parse", "--verify", f"{temp_ref}^{{commit}}", cwd=repo_cache)
                 if not (checkout / ".git").exists():
                     if checkout.exists() or checkout.is_symlink():
@@ -1086,12 +1095,19 @@ class ClaudeCloudRunner:
                     staging.rename(checkout)
                 self._git_ok("config", "remote.origin.url", remote_url, cwd=checkout)
                 self._git_ok("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=checkout)
+                self._drop_export_tags(checkout)
                 self._git_ok(
                     "fetch", "--force", str(repo_cache), f"+{temp_ref}:refs/remotes/origin/{lane.base_ref}",
                     cwd=checkout,
                 )
+                self._drop_export_tags(checkout)
+                for ref, sha in zip(commit_refs, lane.commits):
+                    self._git_ok(
+                        "fetch", "--no-tags", str(repo_cache), f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout
+                    )
             finally:
-                self._git("update-ref", "-d", temp_ref, cwd=repo_cache)
+                for ref in (temp_ref, *commit_refs):
+                    self._git("update-ref", "-d", ref, cwd=repo_cache)
 
         # Clean any local drift (including nested git repos) before checkout so advancing base_ref stays clean.
         if self._git("rev-parse", "--verify", "HEAD", cwd=checkout).returncode == 0:
@@ -1272,6 +1288,7 @@ class ClaudeCloudRunner:
                     work_root=helper.target.work_root,
                     repo_cache=helper.target.repo_cache,
                     lane_id=lane.lane_id,
+                    commits=lane.commits,
                     accounts=tuple(
                         LaunchAccount(target.target.config_dir, target.target.cli_environment) for target in plan.order
                     ),
@@ -1282,7 +1299,7 @@ class ClaudeCloudRunner:
                     git_timeout=float(DEFAULT_GIT_TIMEOUT_SECONDS),
                 ),
                 timeout=max(len(plan.order), 1) * launch_timeout
-                + _LAUNCH_GIT_STEPS * DEFAULT_GIT_TIMEOUT_SECONDS
+                + (_LAUNCH_GIT_STEPS + 2 * len(lane.commits)) * DEFAULT_GIT_TIMEOUT_SECONDS
                 + _SSH_SLACK_SECONDS,
             )
         except _NoEligibleAccount:
