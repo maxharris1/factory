@@ -6,7 +6,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -58,6 +58,7 @@ class Host:
     state: Path
     db: Path | None = None
     machines: Path | None = None
+    owners: Mapping[str, str] = field(default_factory=dict)
 
 
 class Verdict(StrEnum):
@@ -115,6 +116,8 @@ def host_for(machines: Path, orch_config: OrchConfig | None, config_dir: Path, s
         slots=expected.slots, owned=facts.owned, held=facts.held, busy=busy,
         reach=lambda name: f"{name} is out of reach: {away[name]}" if name in away else None,
         state=state_dir / heal.STATE_NAME, db=db, machines=machines,
+        owners={service: account for service, account in heal.owners(db, device).items()
+                if account != facts.account},
     )
 
 
@@ -146,7 +149,10 @@ def _judge(service: str, labels: tuple[str, ...], host: Host,
            states: Mapping[str, heal.KeyState], now: float) -> tuple[Verdict, str]:
     name = service_name(service)
     if service not in host.owned:
-        return Verdict.PENDING, f"{name} owned by another account"
+        owner = host.owners.get(service)
+        if owner is None:
+            return Verdict.PENDING, f"{name} owned by another account (no self-heal pass names it)"
+        return Verdict.PENDING, f"{name} owned by {owner}"
     if service in host.held:
         return Verdict.HELD, f"{name} {heal.HELD_STOPPED}"
     attempts = max((len(heal._recent(states[label].attempts, now))

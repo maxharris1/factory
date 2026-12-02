@@ -3149,7 +3149,7 @@ def _audit_value(value: object) -> object:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, list):
-        return [_clean(item, 60) for item in value[:20]]
+        return [_clean(item, 80) for item in value[:20]]
     return _clean(value, 200)
 
 

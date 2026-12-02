@@ -81,7 +81,8 @@ run replaces this account's rows in the `self_heal` table of orch.health.db
 (health.HEAL_SCHEMA) with one row per component it considered: its decision
 (restart, skip, defer, drain, settling or none), a code from HEAL_REASONS,
 when a backoff ends (`until`), when a settling component was restarted
-(`restarted_at`) and a restart's exit code. It never creates the health file,
+(`restarted_at`) and a restart's exit code. Each row also names the login
+of the account that published it. It never creates the health file,
 and a failed write is one log line; the pass and its state are unchanged.
 
 Published decisions (#2331): the dashboard snapshot reads the table once
@@ -104,6 +105,8 @@ import argparse
 import json
 import math
 import os
+import pwd
+import re
 import sqlite3
 import subprocess
 import sys
@@ -173,6 +176,7 @@ class Facts:
     # The commit each bot's waiter acknowledged draining for, when its ack
     # matches the marker.
     drain_acked: Mapping[str, str] = field(default_factory=dict)
+    account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -466,7 +470,7 @@ def publish(rows: Sequence[Decision], facts: Facts, now: float,
         return
     path = health.health_path(facts.db)
     owned = sorted(facts.owned)
-    columns = ", ".join(_COLUMNS)
+    columns = ", ".join((*_COLUMNS, "account"))
     try:
         if not path.is_file():
             return
@@ -475,13 +479,17 @@ def publish(rows: Sequence[Decision], facts: Facts, now: float,
                                      isolation_level=None)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(health.HEAL_SCHEMA)
+            if "account" not in {name for _, name, *_ in connection.execute(
+                    f"PRAGMA table_info({health.HEAL_TABLE})")}:
+                connection.execute(f"ALTER TABLE {health.HEAL_TABLE} ADD COLUMN account TEXT")
             connection.execute(
                 f"DELETE FROM {health.HEAL_TABLE} WHERE device = ? "
-                f"AND service IN ({', '.join('?' * len(owned))})", (facts.device, *owned))
+                f"AND (service IN ({', '.join('?' * len(owned))}) OR account = ?)",
+                (facts.device, *owned, facts.account))
             connection.executemany(
                 f"INSERT INTO {health.HEAL_TABLE} ({columns}) "
-                f"VALUES ({', '.join('?' * len(_COLUMNS))})",
-                [(*row, now) for row in rows])
+                f"VALUES ({', '.join('?' * (len(_COLUMNS) + 1))})",
+                [(*row, now, facts.account) for row in rows])
             connection.execute("COMMIT")
         health.share_sidecars(path)
     except (sqlite3.Error, OSError) as exc:
@@ -496,6 +504,27 @@ def read_decisions(db: Path) -> dict[tuple[str, str, str], tuple]:
                                  timeout=health.BUSY_SECONDS)) as connection:
         rows = connection.execute(f"SELECT {', '.join(_COLUMNS)} FROM {health.HEAL_TABLE}")
         return {tuple(row[:3]): tuple(row) for row in rows}
+
+
+_ACCOUNT = re.compile(r"[A-Za-z0-9._-]{1,32}")
+
+
+def owners(db: Path, device: str) -> dict[str, str]:
+    """The account of the latest pass that recorded each service on device.
+    Any bot account can write the file, so a name is for display only.
+    Never creates the file; {} when it cannot be read."""
+    path = health.health_path(db)
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=health.BUSY_SECONDS)) as connection:
+            rows = connection.execute(
+                f"SELECT service, account FROM {health.HEAL_TABLE} WHERE device = ? "
+                "ORDER BY pass_at", (device,)).fetchall()
+    except (sqlite3.Error, OSError):
+        return {}
+    latest = dict(rows)
+    return {service: account for service, account in latest.items()
+            if isinstance(account, str) and _ACCOUNT.fullmatch(account)}
 
 
 def _number(value: object) -> bool:
@@ -842,7 +871,15 @@ def facts_for(device: str, config_dir: Path, state_dir: Path, db: Path | None,
         db=db,
         machines=machines,
         drain_since=drains, drain_acked=acked,
+        account=_login(),
     )
+
+
+def _login() -> str | None:
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return None
 
 
 def _read_row(db: Path | None, sql: str, args: Sequence = ()) -> tuple | None:
