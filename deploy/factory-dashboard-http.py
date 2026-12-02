@@ -98,8 +98,12 @@ expect, value for a save}) is checked only for its shape and that expect is
 still routing_editor.version in status.json; the orch host judges the shares
 and audits. A body with target "intake" ({target, expect, value}, both
 booleans) pauses or resumes the feeder's intake when expect is still
-intake.paused in status.json. Setting the spool without actions is a
-configuration error, and without it /api/settings is 404.
+intake.paused in status.json. A body with target "restart" ({target, device,
+component}) asks the orch host to restart one service on a device shown in
+status.json, and one with target "update-code" ({target, device}) to bring
+that device's checkout up to date; the orch host judges reach and ownership.
+Setting the spool without actions is a configuration error, and without it
+/api/settings is 404.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
@@ -1729,6 +1733,7 @@ ROUTING_OP_KEYS = {
     "reset": frozenset({"target", "op", "expect"}),
 }
 ROUTING_HARNESS = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|waiter:[a-z0-9-]{1,39}")
 MAX_ROUTING_HARNESSES = 8
 
 
@@ -3219,6 +3224,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return self._routing_settings(session, payload)
         if payload.get("target") == "intake":
             return self._intake_settings(session, payload)
+        if payload.get("target") in ("restart", "update-code"):
+            return self._device_request(session, payload)
         field = payload.get("field")
         valid = FIELDS.get(field) if isinstance(field, str) else None
         if valid is None:
@@ -3328,6 +3335,25 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             "actor": session.login,
             "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             **payload,
+        }
+        self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
+        return 202, {"id": request["id"]}, []
+
+    def _device_request(self, session: Session, payload: dict):
+        restart = payload["target"] == "restart"
+        if set(payload) != ({"target", "device", "component"} if restart else {"target", "device"}):
+            raise ApiError(400, "bad-keys")
+        component = payload.get("component")
+        if restart and not (isinstance(component, str) and RESTART_COMPONENT.fullmatch(component)):
+            raise ApiError(400, "bad-value")
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        row = device_row(status, payload["device"])
+        request = {
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **payload,
+            "device": row["name"],
         }
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
         return 202, {"id": request["id"]}, []

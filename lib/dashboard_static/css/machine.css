@@ -65,6 +65,7 @@
 .mc-m-levers{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .mc-m-slots{display:inline-flex;align-items:center;gap:6px}
 .mc-m-in{box-sizing:border-box;width:56px;min-height:32px;padding:0 8px;font:12px var(--mono);color:var(--text);background:var(--field);border:1px solid var(--line-hi)}
+.mc-m-pick{width:auto;max-width:100%}
 .mc-m-btn{min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
 .mc-m-btn.mc-m-warn,.mc-m-btn[aria-pressed=true]{border-color:var(--warn);color:var(--warn)}
 .mc-m-btn:disabled,.mc-m-in:disabled{color:var(--muted);border-color:var(--line);opacity:.65;cursor:not-allowed}

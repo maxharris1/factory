@@ -551,6 +551,12 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
         "      if (!input) throw new Error('missing slot_max input: ' + arg.device);\n"
         "      input.value = String(arg.value);\n"
         "      fire(input, 'input');\n"
+        "    } else if (kind === 'choose') {\n"
+        "      const card = find(ids['mc-devices'], n => n.tagName === 'article' && n.attrs['data-device'] === arg.device);\n"
+        "      const pick = card && find(card, n => n.tagName === 'select' && n.attrs['data-field'] === 'component');\n"
+        "      if (!pick) throw new Error('missing component select: ' + arg.device);\n"
+        "      pick.value = String(arg.value);\n"
+        "      fire(pick, 'change');\n"
         "    } else if (kind === 'click_in') {\n"
         "      const root = ids[arg.panel || 'mc-devices'];\n"
         "      let scope = root;\n"
@@ -570,7 +576,14 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
         "        const inp = card && find(card, n => n.tagName === 'input' && n.attrs['data-field'] === 'slot_max');\n"
         "        return inp ? {value: inp.value, disabled: !!inp.disabled, disabled_attr: inp.hasAttribute('disabled')} : null;\n"
         "      };\n"
+        "      const ctlState = (dev) => {\n"
+        "        const card = ids['mc-devices'] && find(ids['mc-devices'], n => n.tagName === 'article' && n.attrs['data-device'] === dev);\n"
+        "        const state = (n) => n ? {value: n.value, disabled: !!n.disabled, disabled_attr: n.hasAttribute('disabled')} : null;\n"
+        "        return card ? Object.fromEntries(['component', 'restart', 'update-code'].map(f =>\n"
+        "          [f, state(find(card, n => n.attrs['data-field'] === f))])) : null;\n"
+        "      };\n"
         "      steps.push({read: arg,\n"
+        "        ctl: Object.fromEntries((status.slots.devices || []).map(d => [d.name, ctlState(d.name)])),\n"
         "        fix_html: ids['mc-fix'] ? ids['mc-fix'].children.map(c => c.html()).join('') : null,\n"
         "        dev_html: ids['mc-devices'] ? ids['mc-devices'].children.map(c => c.html()).join('') : null,\n"
         "        slots: Object.fromEntries((status.slots.devices || []).map(d => [d.name, slotVal(d.name)]))});\n"
@@ -667,7 +680,7 @@ def test_devices_panel_draws_each_device_card_with_components_and_latest_result(
 @needs_node
 @pytest.mark.parametrize("case", [
     "rich", "empty", "unknown", "overrides", "pending-wait", "pending-restart", "superseded",
-    "constructor", "__proto__", "toString", "hasOwnProperty",
+    "constructor", "__proto__", "toString", "hasOwnProperty", "odd-components",
 ])
 def test_the_script_devices_panel_is_the_server_devices_panel(tmp_path: Path, base: dict, case: str) -> None:
     if case == "rich":
@@ -698,6 +711,14 @@ def test_the_script_devices_panel_is_the_server_devices_panel(tmp_path: Path, ba
             "id": "s" * 16, "device": "pc", "field": "slot_max", "previous": 3, "new": 5,
             "result": "superseded", "superseded_by": "t" * 16, "applied_at": "2026-11-17T10:05:00Z",
         }]
+    elif case == "odd-components":
+        snapshot = _rich_snapshot(base)
+        snapshot["health"]["components"] += [
+            _row(name, "up", device="pc", bot=bot)
+            for name, bot in (("__proto__", None), ("toString", None), ("waiter", "__proto__"),
+                              ("linear-listener", None), ("tunnel", None), ("waiter", "claude-bot"))]
+        assert '<option value="linear-webhook">linear-webhook</option><option value="waiter:claude-bot">' in (
+            _page_devices(snapshot))
     else:
         snapshot = _rich_snapshot(base)
         snapshot["slots"]["devices"][0]["name"] = case
@@ -1132,11 +1153,12 @@ def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_p
     server_dev = _page_devices(snapshot)
     server_fix = _page_fix(snapshot)
     assert "read-only: sign-in is not available here" in server_dev
-    dev_controls = re.findall(r"<(?:input|button)\b[^>]*>", server_dev)
-    fix_controls = re.findall(r"<(?:input|button)\b[^>]*>", server_fix)
+    dev_controls = re.findall(r"<(?:input|button|select)\b[^>]*>", server_dev)
+    fix_controls = re.findall(r"<(?:input|button|select)\b[^>]*>", server_fix)
     assert dev_controls and fix_controls
     assert all(' disabled=""' in tag for tag in dev_controls + fix_controls)
-    assert "data-locked=" not in server_dev and "data-locked=" not in server_fix
+    assert re.findall(r'data-locked="([^"]*)"', server_dev) == ["restart"]
+    assert "data-locked=" not in server_fix
 
     out = _run_machine(
         tmp_path, snapshot, session=None, reply={"status": 202, "body": {"id": "never"}},
@@ -1162,6 +1184,149 @@ def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_p
     ]
     assert out["html"]["mc-devices"] == server_dev
     assert out["html"]["mc-fix"] == server_fix
+
+
+def test_each_device_card_offers_restart_and_update_code(base: dict) -> None:
+    inner = _page_devices(_rich_snapshot(base))
+    pc, box, mac = _card(inner, "pc"), _card(inner, "box"), _card(inner, "mac")
+    assert (
+        '<div class="mc-m-levers"><label class="mc-m-slots">restart<select class="mc-m-in mc-m-pick" '
+        'data-field="component" aria-label="component to restart on pc" disabled="">'
+        '<option value="">a component…</option><option value="waiters">all waiters</option>'
+        '<option value="poller">poller</option><option value="waiter:codex-bot">waiter · codex-bot</option>'
+        '</select></label><button class="mc-m-btn" type="button" data-field="restart" disabled="">Restart</button>'
+        '<button class="mc-m-btn" type="button" data-field="update-code" disabled="">Update code</button></div>'
+    ) in pc
+    assert "out of reach." not in pc
+    assert ('<option value="">a component…</option><option value="waiters">all waiters</option>'
+            '<option value="waiter:claude-bot">waiter · claude-bot</option></select>') in box
+    assert ('<div class="mc-m-locks"><p class="mc-m-lock" data-locked="restart">'
+            'Not possible while box is out of reach.</p></div>') in box
+    assert '<option value="">a component…</option></select>' in mac
+
+
+def _device_result(req_id: str, target: str, result: str, **extra) -> dict:
+    field = "code" if target == "update-code" else "waiters"
+    return {"id": req_id, "actor": "maxharris1", "requested_at": "2026-11-17T12:00:00Z",
+            "applied_at": "2026-11-17T12:00:30Z", "device": "pc", "field": field, "previous": None,
+            "new": None, "target": target, "result": result, "error": None, "restarted": [], "pending": [],
+            **extra}
+
+
+@needs_node
+def test_a_device_out_of_reach_cannot_restart_or_update_code(tmp_path: Path, base: dict) -> None:
+    out = _run_machine(
+        tmp_path, _rich_snapshot(base), session=SIGNED_IN, reply={"status": 202, "body": {"id": "never"}},
+        actions=[
+            ["read", "signed-in"],
+            ["choose", {"device": "box", "value": "waiters"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "restart"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "update-code"}],
+        ],
+    )
+    state = next(step for step in out["steps"] if step.get("read") == "signed-in")["ctl"]
+    for field in ("component", "restart", "update-code"):
+        assert state["box"][field]["disabled"] is True and state["box"][field]["disabled_attr"] is True, field
+        assert state["pc"][field]["disabled"] is False and state["pc"][field]["disabled_attr"] is False, field
+    assert [step for step in out["steps"] if "post" in step] == []
+    clicks = [step for step in out["steps"] if "clicked" in step]
+    assert len(clicks) == 2 and all(c["disabled"] and c["disabled_attr"] for c in clicks)
+    box = _card(out["html"]["mc-devices"], "box")
+    assert '<p class="mc-m-lock" data-locked="restart">Not possible while box is out of reach.</p>' in box
+    assert '<div class="mc-m-out" role="status"></div>' in box
+
+
+DEVICE_OUTCOMES = {
+    "restart": [
+        ({"result": "applied", "restarted": ["waiter-claude-bot"]}, "ok", "applied"),
+        ({"result": "pending", "pending": ["waiter-codex-bot owned by codex-1"]}, "warn",
+         "pending: waiter-codex-bot owned by codex-1"),
+        ({"result": "refused", "error": "waiter-claude-bot held stopped"}, "bad",
+         "refused: waiter-claude-bot held stopped"),
+    ],
+    "update-code": [
+        ({"result": "applied", "previous": "abc1234", "new": "def5678"}, "ok", "applied"),
+        ({"result": "pending", "error": "a device deploy pass is running"}, "warn",
+         "pending: a device deploy pass is running"),
+        ({"result": "refused", "error": "conflict: local changes in lib/heal.py"}, "bad",
+         "refused: conflict: local changes in lib/heal.py"),
+    ],
+}
+DEVICE_POSTS = {
+    "restart": {"target": "restart", "device": "pc", "component": "waiters"},
+    "update-code": {"target": "update-code", "device": "pc"},
+}
+
+
+@needs_node
+@pytest.mark.parametrize(("target", "row", "tone", "text"), [
+    (target, row, tone, text) for target, outcomes in DEVICE_OUTCOMES.items() for row, tone, text in outcomes
+])
+def test_restart_and_update_code_post_then_show_their_result(
+    tmp_path: Path, base: dict, target: str, row: dict, tone: str, text: str,
+) -> None:
+    snapshot = _rich_snapshot(base)
+    req_id = f"req-{target}-0001"
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    later["settings"]["results"].append(_device_result(req_id, target, **row))
+    out = _run_machine(
+        tmp_path, snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": req_id}},
+        actions=[
+            ["choose", {"device": "pc", "value": "waiters"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": target}],
+            ["read", "queued"],
+            ["poll", later],
+            ["read", "result"],
+        ],
+    )
+    posts = [step for step in out["steps"] if "post" in step]
+    assert posts == [{"post": "/api/settings", "method": "POST", "csrf": "csrf-value", "body": DEVICE_POSTS[target]}]
+    queued = next(step for step in out["steps"] if step.get("read") == "queued")
+    assert ('<div class="mc-m-out ok" role="status">Queued. Applies within about 2 minutes.</div>'
+            in _card(queued["dev_html"], "pc"))
+    result = next(step for step in out["steps"] if step.get("read") == "result")
+    assert result["ctl"]["pc"]["component"]["value"] == "waiters", "the chosen component survives a poll"
+    assert f'<div class="mc-m-out {tone}" role="status">{text}</div>' in _card(out["html"]["mc-devices"], "pc")
+
+
+@needs_node
+def test_restart_without_a_component_says_so_and_posts_nothing(tmp_path: Path, base: dict) -> None:
+    out = _run_machine(
+        tmp_path, _rich_snapshot(base), session=SIGNED_IN, reply={"status": 202, "body": {"id": "never"}},
+        actions=[["click_in", {"panel": "mc-devices", "device": "pc", "field": "restart"}]],
+    )
+    assert [step for step in out["steps"] if "post" in step] == []
+    assert ('<div class="mc-m-out bad" role="status">error: choose what to restart</div>'
+            in _card(out["html"]["mc-devices"], "pc"))
+
+
+@needs_node
+@pytest.mark.parametrize("target", sorted(DEVICE_POSTS))
+@pytest.mark.parametrize(("status", "error"), [(400, "bad-value"), (403, "not-approver"), (404, "not-in-snapshot")])
+def test_a_restart_or_update_code_error_shows_inline(
+    tmp_path: Path, base: dict, target: str, status: int, error: str,
+) -> None:
+    out = _run_machine(
+        tmp_path, _rich_snapshot(base), session=SIGNED_IN, reply={"status": status, "body": {"error": error}},
+        actions=[
+            ["choose", {"device": "pc", "value": "waiters"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": target}],
+        ],
+    )
+    assert [step["body"] for step in out["steps"] if "post" in step] == [DEVICE_POSTS[target]]
+    assert f'<div class="mc-m-out bad" role="status">error: {error}</div>' in _card(out["html"]["mc-devices"], "pc")
+
+
+@needs_node
+def test_a_restart_row_reads_as_a_restart_on_the_card(tmp_path: Path, base: dict) -> None:
+    snapshot = _rich_snapshot(base)
+    snapshot["settings"]["results"].append(_device_result(
+        "r" * 16, "restart", "pending", field="waiter-codex-bot", pending=["waiter-codex-bot owned by codex-1"]))
+    server = _page_devices(snapshot)
+    assert "last change pending: restart waiter-codex-bot · 2026-11-17T12:00:30Z" in _card(server, "pc")
+    out = _run_machine(tmp_path, snapshot)
+    assert out["html"]["mc-devices"] == server
 
 
 def _faulty_machine(base: dict) -> dict:
