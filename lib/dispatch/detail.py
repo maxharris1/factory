@@ -23,18 +23,32 @@ from lib.dispatch.helpers import (
     _comment_link,
     _detail_round_number,
     _grok_logical_key,
+    _merge_only,
     _post_to,
+    _route_picks,
     _scope,
+    _ticket_facts,
     failed_checks,
 )
 from lib.dispatch.retry import _harness_job_active
-from lib.dispatch.types import CIResult, Comment, TrackedTicket
+from lib.dispatch.types import CIResult, Comment, RouterPicks, TrackedTicket
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
 from lib.queue import LOCAL_GATE_PASSED, Job, JobRequest, job_from_row, passed_head
 from lib.queue import plan_round as _plan_round
-from lib.role_router import sample_json
+from lib.role_router import (
+    Candidate,
+    RoutingError,
+    Sample,
+    build_role_for_ticket_type,
+    central_routing,
+    draw,
+    parse_sample,
+    resolve_slot,
+    sample_json,
+    slot_pool,
+)
 from lib.ticket_type import ticket_type_of
 from lib.update_check import RebaseScope, UpdateScope
 
@@ -459,6 +473,108 @@ class DetailMixin:
             return ticket.ticket_url
         return f"comment:{source_comment_id}"
 
+    def _apply_fix_share(
+        self, ticket: TrackedTicket, request: JobRequest
+    ) -> tuple[TrackedTicket, JobRequest]:
+        """Draw Gemini for a ticket's first fix job when shares.gemini.fix is on.
+
+        A won draw sends this fix to Gemini and becomes the stored builder-of-record.
+        A lost or skipped draw, or a merge-only update, keeps the current builder.
+        Later fix rounds reuse sample.fix and do not draw again.
+        """
+        if request.action != "fix" or _merge_only(request.detail):
+            return ticket, request
+        base = ticket.factory_md or ticket.factory
+        if base.routing is None:
+            return ticket, request
+        central = central_routing()
+        if central is None or central.share("gemini", "fix") <= 0:
+            return ticket, request
+        sample = ticket.router_picks.sample if ticket.router_picks is not None else None
+        if sample is None:
+            try:
+                parsed = json.loads(request.detail or "{}")
+            except ValueError:
+                parsed = {}
+            routing = parsed.get("routing") if isinstance(parsed, dict) else None
+            sample = parse_sample(routing.get("sample")) if isinstance(routing, dict) else None
+        stored = None if sample is None else sample.fix
+        if stored is None:
+            table = self._live_share_table(central)
+            if not table.fix:
+                return ticket, request
+            brief = ticket.brief_comment
+            build_role = build_role_for_ticket_type(
+                None if brief is None else ticket_type_of(brief.body)
+            )
+            pool, source = slot_pool(build_role, routing=central, factory=base)
+            if source != "routing.yml":
+                return ticket, request
+            guards = self._guards(ticket)
+            if guards is None:
+                return ticket, request
+            stored = draw(
+                "fix",
+                _ticket_facts(ticket),
+                table,
+                pool,
+                guards,
+                shares=central.shares,
+            )
+            if stored is None:
+                return ticket, request
+        merged = Sample(
+            build=None if sample is None else sample.build,
+            review=None if sample is None else sample.review,
+            fix=stored,
+        )
+        if ticket.router_picks is not None:
+            ticket = replace(ticket, router_picks=replace(ticket.router_picks, sample=merged))
+        use_fixer = False
+        slot = None
+        if stored.picked:
+            brief = ticket.brief_comment
+            build_role = build_role_for_ticket_type(
+                None if brief is None else ticket_type_of(brief.body)
+            )
+            try:
+                slot = resolve_slot(
+                    build_role,
+                    routing=central,
+                    factory=base,
+                    refused_harnesses=self.refused_harnesses,
+                    drawn=stored,
+                )
+            except RoutingError:
+                slot = None
+            use_fixer = slot is not None and slot.harness == stored.harness
+        if use_fixer and slot is not None:
+            fixer = Candidate(slot.harness, slot.model, slot.effort)
+            if ticket.router_picks is not None:
+                ticket = _route_picks(ticket, replace(ticket.router_picks, builder=fixer, sample=merged))
+            else:
+                reviewer = Candidate(ticket.factory.reviewer_harness, ticket.factory.reviewer_model)
+                ticket = _route_picks(ticket, RouterPicks(fixer, reviewer, sample=merged))
+        try:
+            detail = json.loads(request.detail or "{}")
+        except ValueError:
+            detail = {}
+        if not isinstance(detail, dict):
+            detail = {}
+        if ticket.factory_md is not None or ticket.router_picks is not None:
+            detail["routing"] = _routing_payload(ticket)
+        else:
+            routing = dict(detail["routing"]) if isinstance(detail.get("routing"), dict) else {}
+            routing["sample"] = sample_json(merged)
+            detail["routing"] = routing
+        recipient = slot.harness if use_fixer and slot is not None else request.recipient
+        request = replace(
+            request,
+            recipient=recipient,
+            detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
+        )
+        return ticket, request
+
     def _enqueue_or_flag(
         self,
         ticket: TrackedTicket,
@@ -529,6 +645,7 @@ class DetailMixin:
         comment queues goes through here, so no claim sees an answered step
         queued. Returns the job and that answer.
         """
+        ticket, request = self._apply_fix_share(ticket, request)
         if request.recipient == "grok":
             request = self._grok_request(request)
         if (

@@ -95,7 +95,7 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
     ):
         assert slot in cfg.roles
     assert cfg.shares == {
-        "gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=2)
+        "gemini": HarnessShares(build=0.50, review=0.50, fix=0.50, min_headroom=0.15, max_builds_in_flight=2)
     }
     assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
 
@@ -138,7 +138,7 @@ def test_mechanical_cross_family_review_across_all_four_harnesses(
     assert rev.family != excluded_family
     assert (rev.harness, rev.family) == (expected_harness, expected_family)
     if expected_harness == "codex":
-        assert rev.model == "gpt-6.2-sol"
+        assert rev.model == "gpt-6.2-astra"
 
 
 def test_cross_family_review_falls_through_to_google_and_fails_closed_when_exhausted() -> None:
@@ -168,7 +168,7 @@ def test_budget_ladder_overrides_and_effort_clamping() -> None:
     assert cfg is not None
 
     unlim_rev = resolve_slot("review", routing=cfg, budget="unlimited", built_by=("claude", "claude-opus-4-6"))
-    assert (unlim_rev.harness, unlim_rev.model, unlim_rev.effort) == ("codex", "gpt-6.2-sol", "xhigh")
+    assert (unlim_rev.harness, unlim_rev.model, unlim_rev.effort) == ("codex", "gpt-6.2-astra", "xhigh")
 
     small_build = resolve_slot("build", routing=cfg, budget="small")
     assert small_build.model == "claude-sonnet-5-5"
@@ -833,6 +833,31 @@ def test_the_draw_is_a_pure_function_of_repo_ticket_and_role() -> None:
     assert _gemini("review", ticket, _SHARES).draw != first.draw
 
 
+def test_the_fix_draw_is_independent_of_the_build_draw_and_uses_the_same_rules() -> None:
+    ticket = _ticket(1851)
+    shares = HarnessShares(build=0.50, review=0.50, fix=0.50)
+    fix = _gemini("fix", ticket, shares)
+    build = _gemini("build", ticket, shares)
+    assert fix.seed == "maxharris1/factory#1851:fix"
+    assert fix.role == "fix"
+    assert fix.draw != build.draw
+    assert fix.hardness is not None
+    expected = int.from_bytes(hashlib.sha256(b"maxharris1/factory#1851:fix").digest()[:8], "big") / 2**64
+    assert fix.draw == expected
+    held = _gemini("fix", ticket, shares, GuardFacts(builds_in_flight=2))
+    assert held.picked is False and held.skipped_reason == "builds-in-flight"
+    payload = sample_json(Sample(build=build, fix=fix))
+    assert parse_sample(payload) == Sample(build=build, fix=fix)
+    assert parse_sample(sample_json(Sample(build=build))) == Sample(build=build)
+
+
+def test_gemini_takes_half_of_fix_jobs_on_the_synthetic_mix() -> None:
+    shares = HarnessShares(build=0.50, review=0.50, fix=0.50)
+    tickets = _synthetic_tickets()
+    picked = sum(_gemini("fix", ticket, shares).picked for ticket in tickets) / len(tickets)
+    assert 0.40 <= picked <= 0.60
+
+
 def test_gemini_takes_a_quarter_of_builds_and_of_the_whole_review_load() -> None:
     tickets = _synthetic_tickets()
     pairs = _draws(tickets)
@@ -1136,7 +1161,9 @@ def test_a_saved_table_with_no_entry_in_a_pool_holding_a_toggled_off_harness_fai
 def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     assert defaults_table(cfg) == ShareTable(
-        build=(BuildShare("gemini", 0.25, "hard"),), review=(ReviewShare("gemini", 0.25),)
+        build=(BuildShare("gemini", 0.50, "hard"),),
+        review=(ReviewShare("gemini", 0.50),),
+        fix=(BuildShare("gemini", 0.50, "hard"),),
     )
     assert defaults_table(cfg).version is None
     assert defaults_table(cfg).build_off == frozenset() == defaults_table(cfg).review_off
@@ -1266,7 +1293,7 @@ def test_the_defaults_table_gives_gemini_exactly_todays_review_chance() -> None:
         build = _gemini("build", ticket, shares)
         today = _gemini("review", ticket, shares, build=build).chance
         assert review_chances(table, build_chances(table, ticket, _THREE), "anthropic", *_POOLS)["gemini"] == today
-        assert review_chances(table, {}, "anthropic", *_POOLS)["gemini"] == _gemini("review", ticket, shares).chance == 0.25
+        assert review_chances(table, {}, "anthropic", *_POOLS)["gemini"] == _gemini("review", ticket, shares).chance == 0.50
 
 
 def test_a_reviewer_in_the_builders_family_gets_no_review_chance() -> None:

@@ -4,6 +4,8 @@
 - **Max's words:** "Can we start randomly sprinkling in Gemini for builds and reviews periodically? I'm curious to see how Gemini does compared to both Claude and Codex on those respective tasks. So I want to collect some data, and then eventually down the line we can compare. Maybe throw 20 to 30% of build load at Gemini and 20 to 30% of the review load. Let's have Gemini build some of the harder tickets."
 - **When:** 2026-11-27, 7:23 PM ET, by Max.
 - **Source:** https://github.com/maxharris1/factory/issues/1830 (plan https://github.com/maxharris1/factory/pull/1831#issuecomment-7231433719). #1851 to #1854 built the draw, #1855 turns the shares on, and the harness report follows from #1856 on.
+- **Update (2026-12-02, 11:53 AM ET):** Max raised both tracked shares to 0.50: "lets bump gemini up to 50% from 25% for build tasks/review tasks."
+- **Update (2026-12-02, 12:00 PM ET):** Max also set the fix share to 0.50: "gemini at 50% for fixes too."
 
 ## Defaults
 
@@ -11,14 +13,16 @@
 # config/routing.yml
 shares:
   gemini:
-    build: 0.25
-    review: 0.25
+    build: 0.50
+    review: 0.50
+    fix: 0.50
     min_headroom: 0.15
     max_builds_in_flight: 2
 ```
 
 - `build` is the long-run fraction of builds that draw Gemini.
 - `review` is the long-run fraction of reviews that draw Gemini.
+- `fix` is the long-run fraction of fix jobs (ci-fix, review-fix, rebase-fix, and later fix rounds) that draw Gemini. Plan jobs still reuse the stored build route. A merge-only base update is not a fix draw.
 - `min_headroom` skips the draw while the freshest five-hour or seven-day reading of the Gemini account has less headroom than this.
 - `max_builds_in_flight` skips the build draw while this many other tickets already have a queued or running Gemini `plan`, `build` or `fix` job.
 
@@ -36,7 +40,7 @@ The dispatcher draws when it first routes a ticket in a repo whose `factory.md` 
 
 1. Each role draws once per ticket. The value is the first 8 bytes of `sha256("<repo>#<ticket>:<role>")` read as a fraction of 2^64, with the repo in lower case. It never uses the clock or a shared random generator, so the same ticket always gets the same value.
 2. The draw wins when the value is below the role's chance and no guard holds. A won draw moves Gemini to the front of that role's pool. The rest of the pool keeps its order, and the refused, unavailable and same-family filters still apply.
-3. The result is stored on the job's `detail.routing` as `sample`, one entry per role: `role`, `harness`, `seed`, `draw`, `share`, `chance`, `picked`, `skipped_reason`, `model`, `shares_version`, `off`, and for the build its `hardness`. A record stored before `model`, `shares_version` and `off` existed reads as no model, `defaults` and nobody off. Plan, fix, re-build and re-review jobs reuse the stored route and never draw again.
+3. The result is stored on the job's `detail.routing` as `sample`, one entry per role: `role`, `harness`, `seed`, `draw`, `share`, `chance`, `picked`, `skipped_reason`, `model`, `shares_version`, `off`, and for the build its `hardness`. A record stored before `model`, `shares_version` and `off` existed reads as no model, `defaults` and nobody off. Plan, re-build and re-review jobs reuse the stored build and review routes and never draw again. The first fix job on a ticket draws once for `fix` (seed `repo#ticket:fix`) and stores `sample.fix`; later fix rounds reuse that draw. A won fix draw sends the job to Gemini and that ticket's later builder-of-record follows the stored fix route. A lost or skipped fix draw keeps the ticket's current builder, so the other half of fixes do not jump to the build list's first candidate. The chance uses the same hardness tilt and the same guards as a build draw, including `low-headroom` and `builds-in-flight`.
 
 ### The tilt toward harder tickets
 
@@ -49,7 +53,7 @@ The build chance is `min(1, build * weight / 1.25)`. A ticket's weight is `0.5 +
 | 4 or more distinct paths on `Touches:` | 1 |
 | A type other than bug | 1 |
 
-The weight runs from 0.5 to 2.0, and 1.25 is the reference mean, so the long-run build share stays near `build`. With `build: 0.25`, a low-risk bug fix that needs no plan wins 10% of the time, and a high-risk, plan-first feature that touches 4 or more paths wins 40% of the time.
+The weight runs from 0.5 to 2.0, and 1.25 is the reference mean, so the long-run build share stays near `build`. With `build: 0.50`, a low-risk bug fix that needs no plan wins 20% of the time, and a high-risk, plan-first feature that touches 4 or more paths wins 80% of the time.
 
 A Gemini-built ticket never reviews on Gemini, because the reviewer must be outside the builder's family. The review chance is therefore raised for the other tickets to keep the long-run review share near `review`. It is `min(1, review / (1 - c))`, where `c` is the ticket's build chance when the build draw was not skipped by a guard, and 0 otherwise. On a Gemini-built ticket every review draw that no guard skipped, won or lost, is recorded as lost with `skipped_reason: same-family`.
 
@@ -69,7 +73,8 @@ A guard skips the draw. The role keeps its list order, and the first guard that 
 
 - Set `shares.gemini.build: 0` to turn the build share off. No build draw is made or recorded, and builds take the `build` lists in order.
 - Set `shares.gemini.review: 0` to turn the review share off. No review draw is made or recorded, and reviews take `roles.review` in order, Codex first.
-- Remove the `shares:` block to turn both off. The block's absence means both shares are 0.
+- Set `shares.gemini.fix: 0` to turn the fix share off. No fix draw is made or recorded, and fix jobs stay with the ticket's current builder.
+- Remove the `shares:` block to turn every share off. The block's absence means every share is 0.
 
 A share of 0 stops the draw, not Gemini. Gemini stays a fallback in the `build` and `review` lists, so it still runs a job when every candidate above it is refused, unavailable or same-family: a build when `claude` and `codex` are refused, or a review of a Claude-built ticket when `codex` is refused. To keep Gemini off every job, add `gemini` to `orch.yml` `refused_harnesses`.
 

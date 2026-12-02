@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
@@ -26,7 +26,7 @@ from lib.role_router import (
     parse_routing_yml,
 )
 
-ROLES: tuple[DrawRole, ...] = get_args(DrawRole)
+ROLES: tuple[DrawRole, ...] = ("build", "review")
 DIFFICULTIES: tuple[Difficulty, ...] = get_args(Difficulty)
 Reason = Literal[
     "bad-shape",
@@ -246,11 +246,13 @@ def _table(live: Live, config: RoutingConfig) -> ShareTable:
     version, settings = live
     seats = _seats(config)
     on = _on(settings)
-    return Override(
+    table = Override(
         settings,
         build_off=seats["build"] - on["build"],
         review_off=seats["review"] - on["review"],
     ).table(version=version)
+    # Dashboard overrides edit build and review only. Tracked fix shares stay in force.
+    return replace(table, fix=defaults_table(config).fix)
 
 
 def _omit_if_long(value: object) -> str:

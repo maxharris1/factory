@@ -90,9 +90,9 @@ def _editor(db, log, yml=None) -> dict:
 
 SHIPPED_DEFAULT_ROWS = [
     _row("claude", "any", _cell("claude-opus-5-5", None), _cell("claude-opus-5-5", None)),
-    _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-sol", None)),
+    _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-astra", None)),
     _row("cursor", "any", _cell("claude-opus-4-6", None), _cell("gpt-5.4", None)),
-    _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", 25)),
+    _row("gemini", "hard", _cell("gemini-4-neon", 50), _cell("gemini-4-neon", 50)),
 ]
 
 
@@ -130,7 +130,7 @@ def test_a_saved_override_reads_back_with_version_saver_and_shares(tmp_path):
     )
     assert editor["rows"] == [
         _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
-        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
+        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-astra", 50)),
         _row(
             "cursor", "any",
             _cell("claude-opus-4-6", None, on=False, flag="unmentioned"),
@@ -183,7 +183,7 @@ def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):
     after = _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml")
     assert _editor(db, log, after)["rows"] == [
         _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
-        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
+        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-astra", 50)),
         _row(
             "cursor", "any",
             _cell("claude-opus-4-6", None, on=False, flag="unmentioned"),
@@ -218,7 +218,7 @@ def test_a_reset_under_drift_turns_every_listed_harness_on_and_clears_the_flags(
     assert [row["harness"] for row in rows] == ["claude", "codex", "cursor", "gemini"]
     assert all(cell["flag"] is None for cell in cells)
     assert all(cell["on"] for cell in cells if cell["listed"])
-    assert rows[-1]["build"] == _cell(None, 25, listed=False, on=False)
+    assert rows[-1]["build"] == _cell(None, 50, listed=False, on=False)
 
 
 def test_a_harness_the_table_dropped_from_both_roles_keeps_its_row(tmp_path):
@@ -474,12 +474,12 @@ def test_the_panel_draws_the_tracked_defaults(tmp_path):
     )
     assert html.endswith(
         '<tr data-harness="gemini"><th scope="row">gemini</th>'
-        + _seat("on", "build", "gemini-4-neon", share=_share(25))
-        + _seat("on", "review", "gemini-4-neon", share=_share(25))
+        + _seat("on", "build", "gemini-4-neon", share=_share(50))
+        + _seat("on", "review", "gemini-4-neon", share=_share(50))
         + '<td class="re-diff">prefer hard</td></tr></tbody>'
         '<tfoot><tr><th scope="row">total</th>'
-        + _total("build", 25, rest=True)
-        + _total("review", 25, rest=True)
+        + _total("build", 50, rest=True)
+        + _total("review", 50, rest=True)
         + "<td></td></tr></tfoot></table></div>"
         + MISSING_BLOCK
         + NOTES_HTML
@@ -922,14 +922,14 @@ BOTH_ROLES_BLOCK = _live_block(
         _line("claude-opus", (_of(1, 3, 33), _of(0, 1), _of(1, 2, 50)), "claude", LIST_ORDER),
         _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(1, 2, 50)), "codex", LIST_ORDER),
         _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER),
-        _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
+        _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(50)),
     ),
     _live_role(
         "review", (2, 1, 1),
         _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", LIST_ORDER),
-        _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", LIST_ORDER),
+        _line("gpt-6.2-astra", _zeros(2, 1, 1), "codex", LIST_ORDER),
         _line("gpt-5.4", _zeros(2, 1, 1), "cursor", LIST_ORDER),
-        _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(25)),
+        _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(50)),
     ),
 )
 
@@ -949,7 +949,7 @@ def test_a_one_role_window_says_no_ticket_ran_for_the_idle_role(tmp_path):
             _line("claude-opus-5-5", _zeros(2, 1, 0), "claude", LIST_ORDER),
             _line("gpt-5", (_of(2, 2, 100), _of(1, 1, 100), _of(0, 0)), "codex", LIST_ORDER),
             _line("claude-opus-4-6", _zeros(2, 1, 0), "cursor", LIST_ORDER),
-            _line("gemini-4-neon", _zeros(2, 1, 0), "gemini", _share(25)),
+            _line("gemini-4-neon", _zeros(2, 1, 0), "gemini", _share(50)),
         ),
         _live_role("review", None),
     )
@@ -976,18 +976,18 @@ def test_the_live_block_draws_seeded_claude_codex_and_gemini_jobs(tmp_path):
             _line("claude-opus-5-5", _zeros(3, 1, 2), "claude", LIST_ORDER),
             _line("gpt-5", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "codex", LIST_ORDER),
             _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER),
-            _line("gemini-3", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "gemini", _share(25)),
+            _line("gemini-3", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "gemini", _share(50)),
         ),
         _live_role(
             "review", (3, 1, 2),
             _line("claude-opus", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "claude", LIST_ORDER),
             _line("gpt-5", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "codex", LIST_ORDER),
             _line("gpt-5.4", _zeros(3, 1, 2), "cursor", LIST_ORDER),
-            _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
+            _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(50)),
         ),
     )
     assert (
-        '<tr><th scope="row" rowspan="1">gemini</th><td rowspan="1"><span class="re-share">25%</span></td>'
+        '<tr><th scope="row" rowspan="1">gemini</th><td rowspan="1"><span class="re-share">50%</span></td>'
         '<td><span class="re-model">gemini-3</span></td>'
         '<td><span class="re-share">33%</span><span class="re-of">1 of 3</span></td>'
         '<td><span class="re-share">100%</span><span class="re-of">1 of 1</span></td>'
@@ -1026,7 +1026,7 @@ def test_two_models_of_one_harness_share_its_harness_and_target_cells(tmp_path):
 def test_harnesses_the_editor_does_not_list_follow_in_stored_order(tmp_path):
     body = _build_body(_live_drawn(tmp_path, {"shares": UNLISTED, **ONE_MINUTE}))
     assert body.endswith(
-        _line("gemini-3", (_of(1, 4, 25), _of(0, 0), _of(0, 0)), "gemini", _share(25))
+        _line("gemini-3", (_of(1, 4, 25), _of(0, 0), _of(0, 0)), "gemini", _share(50))
         + _line("z-1", (_of(1, 4, 25), _of(0, 0), _of(0, 0)), "zeta", NOT_AVAILABLE)
         + _line("a-1", (_of(2, 4, 50), _of(0, 0), _of(0, 0)), "alpha", NOT_AVAILABLE)
         + "</tbody>"
@@ -1048,7 +1048,7 @@ def test_a_saved_override_sets_each_target(tmp_path):
     ) + _live_role(
         "review", (2, 1, 1),
         _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", _share(50)),
-        _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", _share(50)),
+        _line("gpt-6.2-astra", _zeros(2, 1, 1), "codex", _share(50)),
         _line("gpt-5.4", _zeros(2, 1, 1), "cursor", OFF),
         _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(0)),
     ) in html
@@ -1629,9 +1629,11 @@ def test_save_from_tracked_defaults_posts_expect_none(tmp_path):
         [
             _set(_ctl("claude", "build"), value="50"),
             _set(_ctl("codex", "build"), value="25"),
+            _set(_ctl("gemini", "build"), value="25"),
             _set(_ctl("cursor", "build", "on"), checked=False),
             _set(_ctl("claude", "review"), value="50"),
             _set(_ctl("codex", "review"), value="25"),
+            _set(_ctl("gemini", "review"), value="25"),
             _set(_ctl("cursor", "review", "on"), checked=False),
             ["click", SAVE],
             ["settle", None],
@@ -1772,7 +1774,7 @@ def test_reset_confirmed_posts_and_shows_tracked_defaults(tmp_path):
     assert (queued["cls"], queued["text"]) == ("re-out ok", "queued (applies within ~2 min)")
     assert q_save["disabled"] and q_discard["disabled"] and q_reset["disabled"]
     assert (settled["cls"], settled["text"]) == ("re-out ok", "applied: tracked defaults")
-    assert (claude_diff["value"], claude_pct["value"], gemini_pct["value"]) == ("any", "", "25")
+    assert (claude_diff["value"], claude_pct["value"], gemini_pct["value"]) == ("any", "", "50")
     assert a_save["disabled"] and a_discard["disabled"] and a_reset["disabled"]
 
 
@@ -1968,7 +1970,7 @@ def test_reset_waits_for_reconciled_defaults_before_settling(tmp_path):
     assert s_save["disabled"] and s_discard["disabled"] and s_reset["disabled"]
     assert s_diff["disabled"] and s_on["disabled"] and s_pct["disabled"]
     assert (r_out["cls"], r_out["text"]) == ("re-out ok", "applied: tracked defaults")
-    assert (r_diff["value"], r_on["checked"], r_pct["value"], r_gemini["value"]) == ("any", True, "", "25")
+    assert (r_diff["value"], r_on["checked"], r_pct["value"], r_gemini["value"]) == ("any", True, "", "50")
     assert not r_diff["disabled"] and not r_on["disabled"] and not r_pct["disabled"] and not r_gemini["disabled"]
     assert r_save["disabled"] and r_discard["disabled"] and r_reset["disabled"]
 
@@ -1999,9 +2001,11 @@ def test_save_waits_for_reconciled_version_before_settling(tmp_path, from_saved)
         edits = [
             _set(_ctl("claude", "build"), value="50"),
             _set(_ctl("codex", "build"), value="25"),
+            _set(_ctl("gemini", "build"), value="25"),
             _set(_ctl("cursor", "build", "on"), checked=False),
             _set(_ctl("claude", "review"), value="50"),
             _set(_ctl("codex", "review"), value="25"),
+            _set(_ctl("gemini", "review"), value="25"),
             _set(_ctl("cursor", "review", "on"), checked=False),
         ]
         updated = {
@@ -2398,7 +2402,7 @@ def test_reset_disables_editable_inputs_until_reconciled(tmp_path):
     end_out, r_diff, r_on, r_pct, r_gem_on, r_gem_pct = reads[16:]
     assert (end_out["cls"], end_out["text"]) == ("re-out ok", "applied: tracked defaults")
     assert all(not r["disabled"] for r in (r_diff, r_on, r_pct, r_gem_on, r_gem_pct))
-    assert (r_pct["value"], r_gem_pct["value"]) == ("", "25")
+    assert (r_pct["value"], r_gem_pct["value"]) == ("", "50")
 
 
 @needs_node

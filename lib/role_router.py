@@ -72,6 +72,7 @@ _SHARE_HARNESSES = frozenset({"gemini"})
 _SHARE_FIELDS: Mapping[str, Literal["fraction", "count"]] = MappingProxyType({
     "build": "fraction",
     "review": "fraction",
+    "fix": "fraction",
     "min_headroom": "fraction",
     "max_builds_in_flight": "count",
 })
@@ -99,6 +100,7 @@ SlotEntry = tuple[Candidate, ...] | Literal["inherit"]
 class HarnessShares:
     build: float = 0.0
     review: float = 0.0
+    fix: float = 0.0
     min_headroom: float = 0.15
     max_builds_in_flight: int = 2
 
@@ -110,7 +112,7 @@ class RoutingConfig:
     budget_overrides: Mapping[str, Mapping[str, SlotEntry]] = MappingProxyType({})
     shares: Mapping[str, HarnessShares] = MappingProxyType({})
 
-    def share(self, harness: str, role: Literal["build", "review"]) -> float:
+    def share(self, harness: str, role: Literal["build", "review", "fix"]) -> float:
         shares = self.shares.get(harness)
         return 0.0 if shares is None else getattr(shares, role)
 
@@ -894,7 +896,7 @@ class GuardFacts:
 
 SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
 _GUARD_REASONS = frozenset(get_args(SkipReason)) - {"same-family"}
-DrawRole = Literal["build", "review"]
+DrawRole = Literal["build", "review", "fix"]
 _HARD_SKIP_REASONS: frozenset[SkipReason] = frozenset({"refused", "signed-out", "usage-held"})
 
 
@@ -942,7 +944,7 @@ def _skip_reason(role: DrawRole, guards: GuardFacts, tracked: HarnessShares | No
         return None
     if _low_headroom(guards, tracked):
         return "low-headroom"
-    if role == "build" and guards.builds_in_flight >= tracked.max_builds_in_flight:
+    if role in ("build", "fix") and guards.builds_in_flight >= tracked.max_builds_in_flight:
         return "builds-in-flight"
     return None
 
@@ -959,18 +961,22 @@ def draw(
     build_pool: Collection[Candidate] = (),
     builder_family: str | None = None,
 ) -> Draw | None:
-    entries = table.build if role == "build" else table.review
+    entries = table.fix if role == "fix" else table.build if role == "build" else table.review
     review_family = _pool_families(pool)
     same_family = builder_family is not None and all(review_family(e.harness) == builder_family for e in entries)
-    if role == "build":
-        chances = build_chances(table, ticket, [c.harness for c in pool])
+    if role in ("build", "fix"):
+        chances = build_chances(
+            table if role == "build" else replace(table, build=table.fix),
+            ticket,
+            [c.harness for c in pool],
+        )
     else:
         made = build is not None and build.skipped_reason is None
         taken = build_chances(table, ticket, [c.harness for c in build_pool]) if made else {}
         chances = review_chances(table, taken, None if same_family else builder_family, build_pool, pool)
     entries = tuple(e for e in entries if e.harness in chances)
     if not entries:
-        toggled = sorted({c.harness for c in pool} & (table.build_off if role == "build" else table.review_off))
+        toggled = sorted({c.harness for c in pool} & (table.build_off if role == "build" else table.review_off if role == "review" else frozenset()))
         if toggled:
             raise RoutingError(f"no eligible candidate for role {role!r} (toggled off: {', '.join(toggled)})")
         return None
@@ -997,12 +1003,12 @@ def draw(
         skipped_reason=skipped,
         hardness=(
             Hardness(ticket.risk, ticket.plan_first, len(set(ticket.touches)), ticket.ticket_type, ticket.weight)
-            if role == "build"
+            if role in ("build", "fix")
             else None
         ),
         model=next((c.model for c in pool if c.harness == entry.harness), None),
         shares_version="defaults" if table.version is None else table.version,
-        off=table.build_off if role == "build" else table.review_off,
+        off=table.build_off if role == "build" else table.review_off if role == "review" else frozenset(),
     )
 
 
@@ -1026,6 +1032,7 @@ class ReviewShare:
 class ShareTable:
     build: tuple[BuildShare, ...] = ()
     review: tuple[ReviewShare, ...] = ()
+    fix: tuple[BuildShare, ...] = ()
     build_off: frozenset[str] = frozenset()
     review_off: frozenset[str] = frozenset()
     version: int | None = None
@@ -1035,6 +1042,7 @@ def defaults_table(config: RoutingConfig) -> ShareTable:
     return ShareTable(
         build=tuple(BuildShare(h, s.build, "hard") for h, s in config.shares.items() if s.build > 0),
         review=tuple(ReviewShare(h, s.review) for h, s in config.shares.items() if s.review > 0),
+        fix=tuple(BuildShare(h, s.fix, "hard") for h, s in config.shares.items() if s.fix > 0),
     )
 
 
@@ -1101,6 +1109,7 @@ def review_chances(
 class Sample:
     build: Draw | None = None
     review: Draw | None = None
+    fix: Draw | None = None
 
 
 def _draw_json(d: Draw) -> dict:
@@ -1130,7 +1139,7 @@ def _draw_json(d: Draw) -> dict:
 
 
 def sample_json(sample: Sample) -> dict:
-    pairs = (("build", sample.build), ("review", sample.review))
+    pairs = (("build", sample.build), ("review", sample.review), ("fix", sample.fix))
     return {role: _draw_json(d) for role, d in pairs if d is not None}
 
 
@@ -1179,7 +1188,7 @@ def _parse_draw(role: DrawRole, raw: object) -> Draw | None:
     if not _fields_ok(raw, _DRAW_FIELDS) or raw.get("role") != role:
         return None
     hardness = None
-    if role == "build":
+    if role in ("build", "fix"):
         h = raw.get("hardness")
         if not _fields_ok(h, _HARDNESS_FIELDS):
             return None
@@ -1205,7 +1214,7 @@ def _parse_draw(role: DrawRole, raw: object) -> Draw | None:
 
 def parse_sample(raw: object) -> Sample | None:
     """The stored sample record, or None when it is malformed."""
-    if not isinstance(raw, dict) or not raw or set(raw) - {"build", "review"}:
+    if not isinstance(raw, dict) or not raw or set(raw) - {"build", "review", "fix"}:
         return None
     draws = {role: _parse_draw(role, entry) for role, entry in raw.items()}
     if any(d is None for d in draws.values()):

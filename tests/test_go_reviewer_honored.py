@@ -77,10 +77,10 @@ def _dispatcher(tmp_path: Path, refused: tuple[str, ...]) -> tuple[Dispatcher, S
 @pytest.mark.parametrize(
     ("configure", "refused", "reviewer"),
     [
-        (lambda config: config, lambda: (), ("codex", "gpt-6.2-sol")),
+        (lambda config: config, lambda: (), ("codex", "gpt-6.2-astra")),
         (_gemini_reviews, lambda: (), ("gemini", "gemini-4-neon")),
-        (lambda config: config, _checked_in_refused, ("codex", "gpt-6.2-sol")),
-        (_gemini_builds, lambda: (), ("codex", "gpt-6.2-sol")),
+        (lambda config: config, _checked_in_refused, ("codex", "gpt-6.2-astra")),
+        (_gemini_builds, lambda: (), ("codex", "gpt-6.2-astra")),
     ],
     ids=[
         "codex-heads-the-list",
@@ -143,7 +143,7 @@ def test_default_intake_routes_around_the_checked_in_refusals_and_starts_the_bui
         done_evidence="pytest tests/test_retry.py",
     )
     decision = artifacts.decision
-    assert (decision.reviewer_harness, decision.reviewer_model) == ("codex", "gpt-6.2-sol")
+    assert (decision.reviewer_harness, decision.reviewer_model) == ("codex", "gpt-6.2-astra")
 
     dispatcher, queue = _dispatcher(tmp_path, _checked_in_refused())
     dispatcher.process(
@@ -158,10 +158,10 @@ def test_default_intake_routes_around_the_checked_in_refusals_and_starts_the_bui
     build = queue.claim(decision.builder_harness)
     assert build is not None and build.request.action == "build"
     routing = json.loads(build.request.detail)["routing"]
-    assert (routing["reviewer"], routing["reviewer_model"]) == ("codex", "gpt-6.2-sol")
+    assert (routing["reviewer"], routing["reviewer_model"]) == ("codex", "gpt-6.2-astra")
 
 
 def test_choose_route_reads_the_deployed_refusals_by_default() -> None:
     decision = choose_route(RouteRequest(_root_factory(), "high", False, "feature", ("x.py",)))
     assert "gemini" in _checked_in_refused()
-    assert (decision.reviewer_harness, decision.reviewer_model) == ("codex", "gpt-6.2-sol")
+    assert (decision.reviewer_harness, decision.reviewer_model) == ("codex", "gpt-6.2-astra")
