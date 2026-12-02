@@ -1,5 +1,3 @@
-"""The Report screen: its title row and five question tiles (#2507), the rounds and handoffs panels (#2509)."""
-
 from __future__ import annotations
 
 import copy
