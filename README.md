@@ -2818,22 +2818,30 @@ The server posts the comment as Max; no bot posts on his behalf.
    or the error code) and the comment URL. The words, token, cookie and
    CSRF are never written. Requests refused before that (no session, a bad
    CSRF, origin or content type) write no line.
-5. `POST /api/label` `{op: "ready", ref: "<owner/repo>#<n>"}` is on
-   whenever `/api/act` is. It adds the project's ready label (the exact
-   name whose sha256 starts with `projects[].ready.label_hash` in
-   `status.json`, since `label` may be shown redacted) to an open GitHub blocker
-   with Max's token, so the feeder takes the issue in. It refuses, writing
-   nothing, a ref no waiting feeder item names as an open blocker (404
-   `not-in-snapshot`), a Linear key (400 `linear-ref`), a session that is
-   not the approver (403 `not-approver`), a project with no ready label
-   (409 `no-ready-label`), a login the project's intake does not trust
-   (403 `not-trusted`), a pull request (409 `pull-request`), a closed issue
-   (409 `closed`) and a label the repo does not have (409
-   `no-such-label`). An issue that already carries the label answers 200
-   `already` and writes nothing; a write answers 201 `labelled`. Each
-   request that reaches the route with a valid session and CSRF appends one
-   audit line: time, login, op, ref, the shown label and the result
-   (`internal` when the handler fails unexpectedly).
+5. `POST /api/label` `{op: "ready" | "urgent" | "hold" | "release", ref: "<owner/repo>#<n>"}`
+   is on whenever `/api/act` is, changing one GitHub label with Max's token.
+   `ready` adds the project's ready label (exact name matching
+   `projects[].ready.label_hash` across all repo label pages, since `label` may
+   be shown redacted) to an open GitHub blocker named by a waiting feeder item
+   (404 `not-in-snapshot`, 409 `no-ready-label`, 403 `not-trusted`). `urgent`
+   adds `urgent` to a waiting GitHub feeder item (`waiting-blocked` or
+   `waiting-capacity`; 404 `not-in-snapshot`, 409 `linear-ticket`, 409
+   `not-github`). `hold` and `release` add or remove the project's hold label
+   (matched casefolded by `projects[].hold.label_hash`) on an open tracked
+   GitHub PR named in `status.json`'s `tickets` (404 `not-in-snapshot`, 409
+   `linear-ticket`, 409 `not-github`, 409 `no-hold-rule`, 403
+   `not-hold-approver`). Every op refuses a Linear key (400 `linear-ref`), a
+   non-approver session (403 `not-approver`), the wrong object kind (409
+   `pull-request` or 409 `not-pull-request`), a closed issue or PR (409
+   `closed`), and a label the repo does not have on add (409 `no-such-label`),
+   writing nothing. A no-op answers 200 `already` (including a 404 on DELETE
+   after a concurrent removal), an add answers 201 `labelled`, and a removal
+   answers 200 `removed`. Each request that reaches `/api/label` with a valid
+   session and CSRF appends one audit line: time, login, op, ref, the shown
+   label and the result (`internal` when the handler fails unexpectedly).
+   `POST /api/label/state` `{ref: "<owner/repo>#<n>"}` is on whenever actions
+   are (read-only, not audited); it runs the same hold checks and answers 200
+   `{on, label}` for whether the PR currently carries the project's hold label.
 
 ## Local config overlay
 
