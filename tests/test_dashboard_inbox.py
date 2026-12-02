@@ -12,7 +12,7 @@ import pytest
 from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import inbox, mc_shell
 from lib.dashboard_static import read_asset
-from lib.max_actions import ACTIONS, WHYS
+from lib.max_actions import ACTIONS, WHYS, Wait, applicable
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
 
@@ -220,9 +220,11 @@ def test_inbox_loads_nothing_external(hostile: dict) -> None:
 INBOX_HARNESS = POLL_HARNESS.replace(
     "global.fetch = (url, opts) => {",
     "const apiCalls = [];\n"
+    "const posts = [];\n"
     "global.fetch = (url, opts) => {\n"
     "  if (String(url).startsWith('/api/')) {\n"
     "    apiCalls.push(url);\n"
+    "    if (opts.method === 'POST') posts.push({url, body: JSON.parse(opts.body)});\n"
     "    const answer = (evalsAnswer || {})[url];\n"
     "    if (!answer) return Promise.reject(new Error('offline'));\n"
     "    return Promise.resolve({ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
@@ -239,6 +241,13 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      if (!node) throw new Error('no button: ' + arg);\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'status') {\n"
+    "      status = arg;\n"
+    "    } else if (kind === 'force') {\n"
+    "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+    "      steps.push({force: arg, disabled: !!node.disabled});\n"
+    "      fire(node, 'click');\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'timers') {\n"
     "      timers.splice(0).forEach(fn => fn());\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
@@ -247,7 +256,7 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
     "const timers = [];\n"
     "global.setTimeout = (fn, ms) => { (ms === 1500 ? polls : timers).push(fn); return 0; };",
-).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, fetches,")
+).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, fetches,")
 SESSION = {"/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "c"}}}
 SIGNED_OUT = {"/api/session": {"status": 200, "body": {"signed_in": False}}}
 ASK_URL = "/api/ask?repo=acme%2Fapp&id=C1"
@@ -533,3 +542,263 @@ def test_enter_on_a_focused_row_picks_it(tmp_path: Path, seeded: dict) -> None:
                                                ["keyon", "Enter"]], evals=SESSION)
     assert out["steps"] == [{"keyon": "Enter", "prevented": True}]
     assert "Requeue" in out["text"]["in-card"]
+
+
+ACT_URL = "/api/act"
+HEAD = "a" * 40
+POSTED = "Posted. The factory acts on its next poll, usually within 4 minutes."
+ANSWER_LABEL = "Your answer, in your words. It is posted on the PR for the builder."
+QUESTION = {"kind": "questions", "questions": [{"text": "Which store?", "options": [], "default": None, "tag": None}]}
+
+
+def _acts(html: str) -> list[tuple[str, str]]:
+    return [(name, htmllib.unescape(label)) for name, label in re.findall(
+        r'<button class="in-opt" type="button" data-act="([^"]*)"[^>]*><b class="in-opt-name">([^<]*)</b>', html)]
+
+
+def _send(tmp_path: Path, snapshot: dict, api: dict, action: str, words: str, after: list | None = None) -> dict:
+    return _card(tmp_path, snapshot, api, [["press", ["data-act", action]], ["settle", None], ["type", words],
+                                           *(after or []), ["button", "Send"], ["settle", None]])
+
+
+def _bumped(snapshot: dict) -> dict:
+    fresh = copy.deepcopy(snapshot)
+    fresh["generated_at_epoch"] += 2
+    return fresh
+
+
+@needs_node
+@pytest.mark.parametrize(("why", "hand_off"), [(why, True) for why in HEADING] + [("stuck", False)])
+def test_the_buttons_are_exactly_the_rows_actions(tmp_path: Path, seeded: dict, why: str, hand_off: bool) -> None:
+    names = applicable(Wait(why), hand_off=hand_off)
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=tuple(names)))
+    out = _card(tmp_path, snapshot, SESSION)
+    labels = {name: (inbox.OPTION_FOR_WHY.get((name, why)) or inbox.OPTIONS[name]).label for name in names}
+    assert _acts(out["html"]["in-card"]) == [(name, labels[name]) for name in names]
+    assert ("hand-off" in dict(_acts(out["html"]["in-card"]))) == hand_off
+
+
+@needs_node
+def test_signed_out_draws_the_options_without_buttons(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    out = _card(tmp_path, snapshot, SIGNED_OUT)
+    assert _acts(out["html"]["in-card"]) == []
+    assert [name for name, _ in out["tiles"]] == ["Requeue", "Close"]
+
+
+@needs_node
+def test_send_posts_the_act_body_and_shows_posted(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.")
+    assert [post for post in out["posts"] if post["url"] == ACT_URL] == [{"url": ACT_URL, "body": {
+        "repo": "acme/app", "ticket_id": "W-1", "action": "answer", "expect_state": "waiting-max",
+        "expect_why": "question", "expect_comment_id": "C1", "words": "Use sqlite."}}]
+    card = out["text"]["in-card"]
+    assert POSTED in card
+    assert ANSWER_LABEL in card
+    assert f'href="{COMMENT_URL}"' in out["html"]["in-card"]
+
+
+@needs_node
+def test_close_sends_no_comment_id(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    out = _send(tmp_path, snapshot, SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}, "close",
+                "Not needed.")
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"] == {"repo": "acme/app", "ticket_id": "W-1", "action": "close", "expect_state": "waiting-max",
+                            "expect_why": "stuck", "words": "Not needed."}
+    assert POSTED in out["text"]["in-card"]
+
+
+@needs_node
+def test_merge_ok_reads_the_head_and_sends_it_with_the_default_note(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    api = SESSION | {"/api/head": {"status": 200, "body": {"head": HEAD}},
+                     ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _card(tmp_path, snapshot, api, [["press", ["data-act", "ok"]], ["settle", None], ["button", "Send"],
+                                          ["settle", None]])
+    assert {"url": "/api/head", "body": {"repo": "acme/app", "pr": 7}} in out["posts"]
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["head"] == HEAD
+    assert post["body"]["words"] == "Merge OK from Mission Control."
+    assert POSTED in out["text"]["in-card"]
+
+
+REFUSALS = [
+    (409, {"error": "not-applicable"}, "This action no longer applies to the ticket. Nothing was posted."),
+    (409, {"error": "no-target"}, "This ticket has no PR or issue to post on. Nothing was posted."),
+    (403, {"error": "not-approver"}, "Only the factory's approver can act from the dashboard. Nothing was posted."),
+    (400, {"error": "bad-words"}, "The server needs your words before it posts. Nothing was posted."),
+    (404, {"error": "not-in-snapshot"},
+     "The snapshot no longer lists this ticket; the next poll will catch up. Nothing was posted."),
+    (503, {"error": "snapshot-unavailable"},
+     "The dashboard cannot read the factory's snapshot right now. Nothing was posted."),
+    (502, {"error": "github", "github_status": 422}, "GitHub refused the comment (HTTP 422). Nothing was posted."),
+    (500, {"error": "something-new"}, "The server refused the action. Nothing was posted."),
+    (None, None, "The dashboard did not answer. Nothing was posted."),
+]
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "body", "sentence"), REFUSALS)
+def test_each_refusal_reads_in_words(tmp_path: Path, seeded: dict, status: int | None, body: dict | None,
+                                     sentence: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    api = SESSION | ({ACT_URL: {"status": status, "body": body}} if status else {})
+    out = _send(tmp_path, snapshot, api, "close", "Not needed.")
+    card = out["text"]["in-card"]
+    assert sentence in card
+    assert POSTED not in card
+    for code in ("not-applicable", "no-target", "not-approver", "bad-words", "not-in-snapshot", "snapshot-unavailable",
+                 "something-new", "network", "error"):
+        assert code not in card, code
+
+
+@needs_node
+def test_a_moved_head_reads_in_words_and_sends_the_new_head(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok",)))
+    moved = "b" * 40
+    api = SESSION | {"/api/head": {"status": 200, "body": {"head": HEAD}},
+                     ACT_URL: {"status": 409, "body": {"error": "head-changed", "head": moved}}}
+    out = _card(tmp_path, snapshot, api, [["press", ["data-act", "ok"]], ["settle", None], ["button", "Send"],
+                                          ["settle", None], ["button", "Send"], ["settle", None]])
+    card = out["text"]["in-card"]
+    assert "The PR head moved to bbbbbbb. Check it, then send again to act on the new head." in card
+    assert "head-changed" not in card
+    assert [post["body"]["head"] for post in out["posts"] if post["url"] == ACT_URL] == [HEAD, moved]
+
+
+@needs_node
+@pytest.mark.parametrize("name", list(ACTIONS))
+@pytest.mark.parametrize("words", ["", "   ", "\n\t "])
+def test_send_is_disabled_with_blank_words(tmp_path: Path, seeded: dict, name: str, words: str) -> None:
+    why = next(why for why in WHYS if why in ACTIONS[name].applies)
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=(name,)))
+    api = SESSION | {"/api/head": {"status": 200, "body": {"head": HEAD}},
+                     ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _card(tmp_path, snapshot, api, [["press", ["data-act", name]], ["settle", None], ["type", words],
+                                          ["force", "Send"]])
+    assert out["steps"][-1] == {"force": "Send", "disabled": True}
+    assert ACT_URL not in out["api"]
+    assert POSTED not in out["text"]["in-card"]
+
+
+@needs_node
+def test_send_is_enabled_once_words_are_typed(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("close",)))
+    out = _card(tmp_path, snapshot, SESSION, [["press", ["data-act", "close"]], ["settle", None], ["type", "  "],
+                                              ["force", "Send"], ["type", "Done."], ["force", "Send"]])
+    assert [step["disabled"] for step in out["steps"] if "force" in step] == [True, False]
+    assert ACT_URL in out["api"]
+
+
+@needs_node
+def test_changed_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    moved = _bumped(snapshot)
+    moved["tickets"][0]["state"] = "waiting-max"
+    moved["tickets"][0]["wait"] = {"why": "stuck", "comment_id": "C1", "detail": "Requeue the review."}
+    moved["tickets"][0]["actions"] = ["retry", "close"]
+    api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 409, "body": {"error": "changed"}}}
+    out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", moved]])
+    card = out["text"]["in-card"]
+    assert "This ticket moved since you opened it. The row is reloaded; read it again before you act." in card
+    assert _acts(out["html"]["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
+    assert out["html"]["in-list"] == _list(render_pages(moved)["inbox.html"]).replace(
+        'tabindex="0">', 'tabindex="0" aria-current="true">', 1)
+    assert out["api"].count(ASK_URL) == 2
+    assert out["fetches"] == 2
+
+
+@needs_node
+def test_already_answered_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    answered = _bumped(snapshot)
+    answered["tickets"][0]["wait"]["comment_id"] = "C2"
+    second = "/api/ask?repo=acme%2Fapp&id=C2"
+    api = (SESSION | _ask(QUESTION) | {ACT_URL: {"status": 409, "body": {"error": "already-answered"}},
+                                       second: {"status": 200, "body": {"id": "C2", "author": "codex-bot",
+                                                                        "url": COMMENT_URL, "text": "A new question.",
+                                                                        "parsed": {}}}})
+    out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", answered]])
+    card = out["text"]["in-card"]
+    assert "Someone already answered this ask. The row is reloaded with what it waits on now." in card
+    assert "A new question." in card and "codex-bot asks" in card
+    assert out["api"].count(second) == 1
+    assert out["fetches"] == 2
+
+
+@needs_node
+def test_other_refusals_do_not_reload(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 409, "body": {"error": "not-applicable"}}}
+    out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", _bumped(snapshot)]])
+    assert out["fetches"] == 1
+    assert out["api"].count(ASK_URL) == 1
+
+
+SIGNED_OUT_ACT = "Sign in with GitHub to act on this row."
+SIGN_IN_BUTTON = ">Sign in with GitHub</button>"
+
+
+@needs_node
+@pytest.mark.parametrize("why", ["stuck", "awaiting-ok", "visual-qa-review"])
+def test_signed_out_offers_the_sign_in_on_a_row_with_no_ask_comment(tmp_path: Path, seeded: dict, why: str) -> None:
+    actions = tuple(applicable(Wait(why), hand_off=False))
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=actions))
+    out = _card(tmp_path, snapshot, SIGNED_OUT)
+    assert SIGNED_OUT_ACT in out["text"]["in-card"]
+    assert SIGN_IN_BUTTON in out["html"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize("comment_id", [None, "C1"])
+@pytest.mark.parametrize("endpoint", [ACT_URL, "/api/head"])
+def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded: dict, comment_id: str | None,
+                                                          endpoint: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=comment_id, actions=("ok",)))
+    api = SESSION | _ask(QUESTION) | {"/api/head": {"status": 200, "body": {"head": HEAD}},
+                                      ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    api[endpoint] = {"status": 401, "body": {"error": "no-session"}}
+    steps = [["press", ["data-act", "ok"]], ["settle", None]]
+    if endpoint == ACT_URL:
+        steps += [["button", "Send"], ["settle", None]]
+    out = _card(tmp_path, snapshot, api, steps)
+    assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in out["text"]["in-card"]
+    assert SIGN_IN_BUTTON in out["html"]["in-card"]
+
+
+def _rewaited(snapshot: dict, step: int, wait: dict | None, actions: tuple[str, ...]) -> dict:
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2 * step
+    later["tickets"][0]["wait"] = wait
+    later["tickets"][0]["actions"] = list(actions)
+    return later
+
+
+def _posted_then(tmp_path: Path, snapshot: dict, action: str, words: str, after: list) -> dict:
+    api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    return _card(tmp_path, snapshot, api, [["press", ["data-act", action]], ["settle", None], ["type", words],
+                                           ["button", "Send"], ["settle", None], *after])
+
+
+@needs_node
+def test_posted_does_not_follow_the_ticket_back_into_the_inbox(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    left = _rewaited(snapshot, 1, None, ())
+    back = _rewaited(snapshot, 2, {"why": "stuck", "comment_id": None, "detail": None}, ("retry", "close"))
+    out = _posted_then(tmp_path, snapshot, "close", "Not needed.",
+                       [["poll", left], ["settle", None], ["poll", back], ["settle", None], PICK, ["settle", None]])
+    assert POSTED not in out["text"]["in-card"]
+    assert f'href="{COMMENT_URL}"' not in out["html"]["in-card"]
+    assert _acts(out["html"]["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
+
+
+@needs_node
+def test_posted_does_not_stay_once_the_rows_wait_moves_on(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    moved = _rewaited(snapshot, 1, {"why": "awaiting-ok", "comment_id": None, "detail": None}, ("ok", "close"))
+    out = _posted_then(tmp_path, snapshot, "answer", "Use sqlite.", [["poll", moved], ["settle", None]])
+    assert POSTED not in out["text"]["in-card"]
+    assert _acts(out["html"]["in-card"]) == [("ok", "Merge OK"), ("close", "Close")]
