@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import html as htmllib
+import json
 import re
 from pathlib import Path
 
@@ -209,6 +210,8 @@ def test_inbox_loads_nothing_external(hostile: dict) -> None:
     for name, text in (("css", inbox.CSS), ("js", read_asset("js/inbox.js"))):
         for banned in ("http", "//", "url(", "@import", "data:"):
             assert banned not in text, (name, banned)
+    causes = re.search(r"var IN_CAUSES = (.*?);\n", inbox.SCRIPT).group(1)
+    assert "http" not in causes and "//" not in causes
     html = render_pages(hostile)["inbox.html"]
     assert "style=" not in _list(html)
     assert "<img" not in html
@@ -496,7 +499,7 @@ def test_every_inbox_container_spans_the_main_grid(every_why: dict) -> None:
     def spans(cls: str) -> bool:
         decls = [body for sel, body in rules if f".{cls}" in [s.strip() for s in sel.split(",")]]
         return any("grid-column:1/-1" in d or "position:absolute" in d for d in decls)
-    assert tops == ["in-top", "in-owners", "in-yours"]
+    assert tops == ["in-top", "in-owners", "in-yours", "in-driver"]
     assert [cls for cls in tops if not spans(cls)] == []
 
 
@@ -823,7 +826,7 @@ ARTBOARD = Path(__file__).resolve().parents[1] / "docs/design/mission-control/re
 
 
 def _owners(html: str) -> str:
-    return re.search(r'<div class="in-owners" id="in-owners">(.*?)</div><div class="in-yours">', html).group(1)
+    return re.search(r'<div class="in-owners" id="in-owners">(.*?)</div><div class="in-yours" id="in-yours">', html).group(1)
 
 
 def _cells(owners: str) -> list[tuple[str, str, str, str]]:
@@ -861,7 +864,8 @@ def test_the_owner_cells_count_the_snapshot(counted: dict) -> None:
     pulse = mc_shell.pulse_model(counted)
     assert (pulse.you, pulse.driver, pulse.down) == (4, 3, 1)
     assert re.findall(r'<a class="in-own" href="([^"]*)"', owners) == ["backlog.html", "machine.html"]
-    assert '<div class="in-own" data-owner="driver">' in owners
+    assert re.findall(r'<button class="in-own" type="button" aria-pressed="([^"]*)" data-owner="([^"]*)">', owners) == [
+        ("true", "yours"), ("false", "driver")]
 
 
 def test_owner_cells_the_snapshot_cannot_count_read_unknown(empty: dict) -> None:
@@ -912,7 +916,8 @@ def test_every_kind_of_wait_has_a_chip() -> None:
 
 
 ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Overrule", "Let the driver decide", "for all 11",
-                    "Claude is on these", "no CI runner", "Change the criterion")
+                    "Claude is on these", "no CI runner", "Change the criterion", "Take it", "factory#796", "AUT-2288",
+                    "were not captured", "Claude, the driver")
 
 
 def _main(html: str) -> str:
@@ -920,14 +925,15 @@ def _main(html: str) -> str:
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted", "repeats"])
+@pytest.mark.parametrize("case", ["empty", "hostile", "every_why", "counted", "repeats", "driver_alone"])
 def test_no_artboard_sample_or_placeholder_is_rendered(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     main = _main(render_pages(snapshot)["inbox.html"])
     rows = inbox.waiting_rows(snapshot)
     pick = [["click", {"attr": {"data-key": inbox.row_key(rows[0])}}], ["settle", None]] if rows else []
     out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
-                      ["in-owners", "in-list", "in-card"], [["settle", None]] + pick, evals=SESSION)
+                      ["in-owners", "in-list", "in-card", "in-driver"], [["settle", None]] + pick + [DRIVER_TAB],
+                      evals=SESSION)
     drawn = [htmllib.unescape(re.sub(r"<[^>]*>", " ", main))] + [out["text"][key] for key in out["text"]]
     for text in drawn:
         assert not re.search(r"\[[^\]]*\]", text), text
@@ -1096,3 +1102,134 @@ def test_bulk_double_click_sends_once(tmp_path: Path, repeats: dict) -> None:
     api = SESSION | {ACT_URL: [{"status": 201, "body": {"url": COMMENT_URL}}] * 6}
     out = _bulk(tmp_path, repeats, api, [OPEN_BULK, ["settle", None], ["double", "Send to all 3"], ["settle", None]])
     assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2", "R-3"]
+
+
+PACK = Path(__file__).resolve().parent / "fixtures/dashboard_inbox_driver/status.json"
+DRIVER_TAB = ["click", {"attr": {"data-owner": "driver"}}]
+TABS = ["in-owners", "in-list", "in-yours", "in-driver"]
+
+
+@pytest.fixture(scope="module")
+def driver(seeded: dict) -> dict:
+    return {**seeded, **json.loads(PACK.read_text())}
+
+
+@pytest.fixture(scope="module")
+def driver_alone(empty: dict) -> dict:
+    return {**empty, **json.loads(PACK.read_text())}
+
+
+def _with_flags(snapshot: dict, flags: list[dict] | None, more: int = 0) -> dict:
+    out = copy.deepcopy(snapshot)
+    if flags is None:
+        out.pop("driver_inbox", None)
+    else:
+        out["driver_inbox"] = flags
+    out["attention"] = dict(out.get("attention") or {}, driver={"count": len(flags or []) + more, "more": more})
+    return out
+
+
+def _causes(panel: str) -> list[dict]:
+    found = []
+    for key, label, body in re.findall(
+            r'<section class="in-cause" data-cause="([^"]*)" aria-label="([^"]*)">(.*?)</section>', panel, flags=re.S):
+        head = re.search(r'<b class="in-cause-n">([^<]*)</b><h2 class="in-cause-title">([^<]*)</h2>(.*?)</div>', body)
+        found.append({"key": htmllib.unescape(key), "label": htmllib.unescape(label), "n": int(head.group(1)),
+                      "title": htmllib.unescape(head.group(2)),
+                      "links": re.findall(r'<a class="in-cause-link" href="([^"]*)">([^<]*)</a>', head.group(3)),
+                      "what": [htmllib.unescape(w) for w in re.findall(r'<span class="in-what">([^<]*)</span>', body)]})
+    return found
+
+
+def _drawn(tmp_path: Path, snapshot: dict, after: list | None = None) -> dict:
+    return _script(tmp_path, snapshot, TABS, [DRIVER_TAB] + (after or []))
+
+
+def test_the_page_carries_a_hidden_driver_panel_and_two_tab_buttons(driver: dict) -> None:
+    html = render_pages(driver)["inbox.html"]
+    assert '<section class="in-driver" id="in-driver" aria-label="The driver&#x27;s flags" hidden></section>' in html
+    assert html.index('id="in-yours"') < html.index('id="in-driver"')
+    owners = _owners(html)
+    assert owners.count("<button ") == 2 and owners.count("<a ") == 2
+
+
+@needs_node
+def test_the_driver_tab_counts_every_open_flag_once(tmp_path: Path, driver: dict) -> None:
+    out = _drawn(tmp_path, driver)
+    cells = {key: count for key, count, _, _ in _cells(out["html"]["in-owners"])}
+    assert cells["driver"] == str(driver["attention"]["driver"]["count"]) == "13"
+    assert 'aria-pressed="true" data-owner="driver"' in out["html"]["in-owners"]
+    assert 'aria-pressed="false" data-owner="yours"' in out["html"]["in-owners"]
+    assert (out["hidden"]["in-driver"], out["hidden"]["in-yours"]) == (False, True)
+    assert "The driver owns these 13." in out["text"]["in-driver"]
+    groups = _causes(out["html"]["in-driver"])
+    assert [(g["key"], g["n"]) for g in groups] == [("gate", 3), ("ci", 2), ("cap", 2), ("intake", 1), ("slow-cycle", 1)]
+    assert sum(g["n"] for g in groups) == len(driver["driver_inbox"]) == 9
+    assert all(g["n"] == len(g["what"]) and g["label"] == g["title"] for g in groups)
+    placed = [(flag["source"], flag["reason"]) for flag in driver["driver_inbox"]
+              for g in groups for what in g["what"] if what == f"app{flag['source']} · {flag['detail']}"]
+    assert sorted(placed) == sorted((flag["source"], flag["reason"]) for flag in driver["driver_inbox"])
+    assert groups[-1]["title"] == "slow-cycle" and groups[-1]["links"] == []
+    assert {g["key"]: [href for href, _ in g["links"]] for g in groups} == {
+        "gate": ["backlog.html"], "ci": ["floor.html#fl-ci"], "cap": [], "intake": ["backlog.html"], "slow-cycle": []}
+
+
+@needs_node
+def test_a_reason_named_like_a_cause_key_gets_its_own_group(tmp_path: Path, driver: dict) -> None:
+    flags = [dict(driver["driver_inbox"][3], reason="ci", detail="x"), dict(driver["driver_inbox"][3], detail="")]
+    groups = _causes(_drawn(tmp_path, _with_flags(driver, flags))["html"]["in-driver"])
+    assert [(g["title"], g["n"], g["links"] != [], g["what"]) for g in groups] == [
+        ("CI never started on a pushed head", 1, True, ["app#304"]), ("ci", 1, False, ["app#304 · x"])]
+
+
+def test_a_table_reason_is_a_reason_the_factory_raises() -> None:
+    lib = Path(__file__).resolve().parents[1] / "lib"
+    sources = [path.read_text() for path in lib.rglob("*.py") if path != lib / "dashboard_pages/inbox.py"]
+    for cause in inbox.CAUSES:
+        for reason in cause.reasons:
+            assert any(f'"{reason}"' in text or f"'{reason}'" in text for text in sources), reason
+
+
+@needs_node
+@pytest.mark.parametrize(("more", "footer"), [(4, "4 more flags are not listed in the snapshot."),
+                                              (1, "1 more flag is not listed in the snapshot."), (0, None)])
+def test_more_flags_than_listed_says_how_many(tmp_path: Path, driver: dict, more: int, footer: str | None) -> None:
+    panel = _drawn(tmp_path, _with_flags(driver, driver["driver_inbox"], more))["html"]["in-driver"]
+    assert re.findall(r'<p class="in-dr-more">([^<]*)</p>', panel) == ([footer] if footer else [])
+
+
+@needs_node
+def test_the_pack_says_how_many_flags_are_not_listed(tmp_path: Path, driver: dict) -> None:
+    assert "4 more flags are not listed in the snapshot." in _drawn(tmp_path, driver)["text"]["in-driver"]
+
+
+@needs_node
+@pytest.mark.parametrize(("flags", "said"), [(None, "The snapshot does not publish the driver&#x27;s flags."),
+                                             ([], "Nothing is flagged for the driver.")])
+def test_an_empty_driver_tab_says_why(tmp_path: Path, driver: dict, flags: list | None, said: str) -> None:
+    out = _drawn(tmp_path, _with_flags(driver, flags))
+    assert out["html"]["in-driver"] == f'<p class="empty">{said}</p>'
+    assert out["hidden"]["in-driver"] is False
+
+
+@needs_node
+def test_the_driver_tab_survives_a_poll(tmp_path: Path, driver: dict) -> None:
+    later = _with_flags(driver, driver["driver_inbox"][:2])
+    later["generated_at_epoch"] += 2
+    out = _drawn(tmp_path, driver, [["poll", later]])
+    assert 'aria-pressed="true" data-owner="driver"' in out["html"]["in-owners"]
+    assert (out["hidden"]["in-driver"], out["hidden"]["in-yours"]) == (False, True)
+    assert [(g["key"], g["n"]) for g in _causes(out["html"]["in-driver"])] == [("gate", 2)]
+
+
+@needs_node
+def test_the_yours_tab_shows_the_list_again(tmp_path: Path, driver: dict) -> None:
+    out = _drawn(tmp_path, driver, [["click", {"attr": {"data-owner": "yours"}}]])
+    assert out["html"]["in-owners"] == _owners(render_pages(driver)["inbox.html"])
+    assert (out["hidden"]["in-driver"], out["hidden"]["in-yours"]) == (True, False)
+
+
+@needs_node
+def test_the_driver_panel_links_only_to_dashboard_pages(tmp_path: Path, driver: dict) -> None:
+    hrefs = set(re.findall(r'href="([^"]*)"', _drawn(tmp_path, driver)["html"]["in-driver"]))
+    assert hrefs == {"backlog.html", "floor.html#fl-ci"}

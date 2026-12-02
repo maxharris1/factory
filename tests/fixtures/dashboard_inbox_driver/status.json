@@ -1,0 +1,187 @@
+{
+  "driver_inbox": [
+    {
+      "repo": "acme/app",
+      "ticket_id": "301",
+      "source": "#301",
+      "pr": "301",
+      "reason": "critical-path-blocker",
+      "detail": "acme/app#301 gates 3 ready tickets and is not labelled ready.",
+      "raised_at": 1796126400.0,
+      "wake": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "302",
+      "source": "#302",
+      "pr": "302",
+      "reason": "critical-path-blocker",
+      "detail": "acme/app#302 gates 2 ready tickets and is not labelled ready.",
+      "raised_at": 1796127000.0,
+      "wake": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "303",
+      "source": "#303",
+      "pr": "303",
+      "reason": "critical-path-blocker",
+      "detail": "acme/app#303 gates 1 ready ticket and is not labelled ready.",
+      "raised_at": 1796127600.0,
+      "wake": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "304",
+      "source": "#304",
+      "pr": "304",
+      "reason": "ci-silent",
+      "detail": "no check run or status within 10 min of the ready on head 4a1c9e2.",
+      "raised_at": 1796128200.0,
+      "wake": {
+        "pull_state": "done",
+        "claimed_by": "orchestrator@pc",
+        "claimed_at": 1796133900.0,
+        "finished_at": 1796134140.0,
+        "result": "asked for a CI rerun"
+      }
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "305",
+      "source": "#305",
+      "pr": "305",
+      "reason": "ci-silent",
+      "detail": "no check run or status within 10 min of the ready on head 9b07d31.",
+      "raised_at": 1796128800.0,
+      "wake": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "306",
+      "source": "#306",
+      "pr": "306",
+      "reason": "ready-after-cap",
+      "detail": "a ready arrived after review round 3, the cap, with no extra round approved.",
+      "raised_at": 1796129400.0,
+      "wake": {
+        "pull_state": "queued",
+        "claimed_by": null,
+        "claimed_at": null,
+        "finished_at": null,
+        "result": null
+      }
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "307",
+      "source": "#307",
+      "pr": "307",
+      "reason": "unannounced-head-after-cap",
+      "detail": "a head was pushed past the round cap with no ready.",
+      "raised_at": 1796130000.0,
+      "wake": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "308",
+      "source": "#308",
+      "pr": "308",
+      "reason": "intake-refused",
+      "detail": "the issue body has no Acceptance criteria section.",
+      "raised_at": 1796130600.0,
+      "wake": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "309",
+      "source": "#309",
+      "pr": "309",
+      "reason": "slow-cycle",
+      "detail": "poll cycle took 412 s",
+      "raised_at": 1796131200.0,
+      "wake": null
+    }
+  ],
+  "attention": {
+    "count": 9,
+    "items": [
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "301",
+        "source": "#301",
+        "pr": "301",
+        "detail": "critical-path-blocker: acme/app#301 gates 3 ready tickets and is not labelled ready."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "302",
+        "source": "#302",
+        "pr": "302",
+        "detail": "critical-path-blocker: acme/app#302 gates 2 ready tickets and is not labelled ready."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "303",
+        "source": "#303",
+        "pr": "303",
+        "detail": "critical-path-blocker: acme/app#303 gates 1 ready ticket and is not labelled ready."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "304",
+        "source": "#304",
+        "pr": "304",
+        "detail": "ci-silent: no check run or status within 10 min of the ready on head 4a1c9e2."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "305",
+        "source": "#305",
+        "pr": "305",
+        "detail": "ci-silent: no check run or status within 10 min of the ready on head 9b07d31."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "306",
+        "source": "#306",
+        "pr": "306",
+        "detail": "ready-after-cap: a ready arrived after review round 3, the cap, with no extra round approved."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "307",
+        "source": "#307",
+        "pr": "307",
+        "detail": "unannounced-head-after-cap: a head was pushed past the round cap with no ready."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "308",
+        "source": "#308",
+        "pr": "308",
+        "detail": "intake-refused: the issue body has no Acceptance criteria section."
+      },
+      {
+        "kind": "needs-attention",
+        "repo": "acme/app",
+        "ticket_id": "309",
+        "source": "#309",
+        "pr": "309",
+        "detail": "slow-cycle: poll cycle took 412 s"
+      }
+    ],
+    "driver": {
+      "count": 13,
+      "more": 4
+    }
+  }
+}
