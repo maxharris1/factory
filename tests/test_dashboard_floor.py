@@ -6,6 +6,7 @@ finished handoffs (#2454)."""
 from __future__ import annotations
 
 import copy
+import json
 import re
 from html import unescape
 from pathlib import Path
@@ -793,3 +794,199 @@ def test_the_phone_rail_counts_each_idle_slot(tmp_path: Path) -> None:
     assert 'aria-label="12 idle slots"' in rail and rail.count("<i></i>") == 12
     assert seen["down"] == [] and seen["full"] == []
     _assert_disabled_rail(_run_page(tmp_path / "off", _disabled(tmp_path / "off"), "floor", ["fl-work"])["html"]["fl-work"])
+
+
+PAUSED_LINE = ('<p class="fl-paused">Intake paused since 2027-01-15 07:00 UTC by maxharris1. '
+               "Tickets in flight keep going.</p>")
+QUEUED = "queued, applies within about 2 minutes"
+
+
+def _intake(snapshot: dict, paused: bool) -> dict:
+    snapshot = copy.deepcopy(snapshot)
+    snapshot["intake"] = ({"paused": True, "since": NOW - 3600, "by": "maxharris1"} if paused
+                          else {"paused": False, "since": None, "by": None})
+    snapshot["settings"] = {"results": []}
+    return snapshot
+
+
+@pytest.fixture(scope="module")
+def paused(seeded: dict) -> dict:
+    return _intake(seeded, True)
+
+
+@pytest.fixture(scope="module")
+def open_(seeded: dict) -> dict:
+    return _intake(seeded, False)
+
+
+def _heading(work: str) -> str:
+    return work.split('<div class="fl-dev', 1)[0]
+
+
+def test_a_paused_snapshot_draws_who_paused_intake_and_since_when_across_working_now(paused: dict) -> None:
+    work = _work(render_pages(paused)["floor.html"])
+    assert _heading(work).endswith("</h2>" + PAUSED_LINE)
+
+
+def test_an_open_snapshot_draws_no_paused_line(open_: dict) -> None:
+    assert "fl-paused" not in render_pages(open_)["floor.html"]
+
+
+@pytest.mark.parametrize("case", ["paused", "open_"])
+def test_the_server_floor_never_draws_the_intake_button(request, case: str) -> None:
+    page = _no_script(render_pages(request.getfixturevalue(case))["floor.html"])
+    assert "Pause intake" not in page and "Resume intake" not in page and "<button" not in _work(page)
+
+
+def test_the_pause_changes_only_the_floor_page(open_: dict, paused: dict) -> None:
+    before, after = render_pages(open_), render_pages(paused)
+    assert [name for name in before if before[name] != after[name]] == ["floor.html"]
+    assert render_static_assets(open_) == render_static_assets(paused)
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["paused", "open_"])
+def test_the_script_heading_and_paused_line_are_the_server_s_when_signed_out(tmp_path: Path, request,
+                                                                              case: str) -> None:
+    snapshot = request.getfixturevalue(case)
+    script = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    assert _heading(script) == _heading(_work(render_pages(snapshot)["floor.html"]))
+
+
+SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
+
+
+def _floor_harness(session: dict | None, replies: list[dict]) -> str:
+    stubs = ""
+    if session is not None:
+        stubs += ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
+                  f"    Promise.resolve({json.dumps(session)})}});\n")
+    stubs += (f"  if (url === '/api/settings') {{ const r = {json.dumps(replies)}[posts++];\n"
+              "    steps.push({post: url, method: opts.method, body: JSON.parse(opts.body),\n"
+              "      csrf: opts.headers['X-Factory-CSRF']});\n"
+              "    return Promise.resolve({ok: r.status < 300, status: r.status, json: () => Promise.resolve(r.body)}); }\n")
+    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
+    press = "    } else if (kind === 'press') {"
+    snap = ("    } else if (kind === 'snap') {\n"
+            "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+            "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n")
+    harness = (POLL_HARNESS.replace(marker, stubs + marker)
+               .replace("global.fetch = (url, opts) => {", "let posts = 0;\nglobal.fetch = (url, opts) => {", 1)
+               .replace(press, snap + press))
+    assert marker in harness and "kind === 'snap'" in harness
+    return harness
+
+
+def _run_floor(tmp_path: Path, snapshot: dict, actions: list, replies: list[dict] | None = None,
+               session: dict | None = SIGNED_IN) -> dict:
+    out = run_harness(tmp_path, _floor_harness(session, replies or []), render_static_assets(snapshot)["app.js"],
+                      snapshot, "floor", ["fl-work"], [["snap", "start"], *actions])
+    out["snaps"] = {step["snap"]: step["html"] for step in out["steps"] if "snap" in step}
+    out["posts"] = [step for step in out["steps"] if "post" in step]
+    return out
+
+
+INTAKE = {"attr": {"data-intake": "toggle"}}
+CONFIRM = {"attr": {"data-intake": "confirm"}}
+CANCEL = {"attr": {"data-intake": "cancel"}}
+
+
+def _button(html: str) -> str:
+    found = re.findall(r'<button[^>]*data-intake="toggle"[^>]*>([^<]*)</button>', _heading(html))
+    assert len(found) == 1, _heading(html)
+    return found[0]
+
+
+def _status(html: str) -> str | None:
+    found = re.search(r'<span class="fl-intake-out[^"]*" role="status">([^<]*)</span>', html)
+    return found and unescape(found.group(1))
+
+
+def _results(snapshot: dict, **row: object) -> dict:
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    later["settings"]["results"].append({"actor": "maxharris1", "requested_at": "2027-01-15T08:00:00Z",
+                                         "applied_at": "2027-01-15T08:01:00Z", "device": None, "field": "paused",
+                                         "target": "intake", "account": None, **row})
+    return later
+
+
+@needs_node
+def test_a_signed_in_approver_sees_pause_intake_in_the_working_now_heading(tmp_path: Path, open_: dict) -> None:
+    html = _run_floor(tmp_path, open_, [])["snaps"]["start"]
+    heading = _heading(html)
+    assert re.search(r'<span class="count">.*<b>\d+</b> queued<button[^>]*data-intake="toggle"', heading), heading
+    assert _button(html) == "Pause intake"
+
+
+@needs_node
+def test_a_signed_out_viewer_sees_no_intake_button(tmp_path: Path, open_: dict) -> None:
+    html = _run_floor(tmp_path, open_, [], session={"signed_in": False})["snaps"]["start"]
+    assert "data-intake" not in html
+
+
+@needs_node
+def test_clicking_pause_intake_asks_first_and_cancel_sends_nothing(tmp_path: Path, open_: dict) -> None:
+    out = _run_floor(tmp_path, open_, [["click", INTAKE], ["snap", "asked"], ["poll", open_], ["snap", "polled"],
+                                       ["click", CANCEL], ["snap", "cancelled"]])
+    assert out["posts"] == []
+    for asked in (out["snaps"]["asked"], out["snaps"]["polled"]):
+        assert "Pause intake? Tickets in flight keep going." in asked
+        assert re.search(r'data-intake="confirm"[^>]*>Confirm pause</button>', asked)
+        assert re.search(r'data-intake="cancel"[^>]*>Cancel</button>', asked)
+    assert "data-intake=\"confirm\"" not in out["snaps"]["cancelled"]
+    assert _button(out["snaps"]["cancelled"]) == "Pause intake"
+
+
+@needs_node
+def test_confirming_posts_the_intake_request_then_shows_queued_then_applied(tmp_path: Path, open_: dict,
+                                                                             paused: dict) -> None:
+    applied = _results(paused, id="req-1", previous=False, new=True, result="applied", error=None)
+    out = _run_floor(tmp_path, open_, [["click", INTAKE], ["click", CONFIRM], ["snap", "queued"],
+                                       ["poll", applied], ["snap", "applied"]],
+                     replies=[{"status": 202, "body": {"id": "req-1"}}])
+    assert out["posts"] == [{"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+                             "body": {"target": "intake", "expect": False, "value": True}}]
+    assert _status(out["snaps"]["queued"]) == QUEUED
+    assert "data-intake=\"confirm\"" not in out["snaps"]["queued"]
+    assert _status(out["snaps"]["applied"]) == "applied"
+    assert _button(out["snaps"]["applied"]) == "Resume intake"
+
+
+@needs_node
+def test_a_refusal_shows_the_factory_s_reason(tmp_path: Path, open_: dict) -> None:
+    refused = _results(open_, id="req-2", previous=True, new=True, result="refused", error="changed")
+    out = _run_floor(tmp_path, open_, [["click", INTAKE], ["click", CONFIRM], ["snap", "queued"],
+                                       ["poll", refused], ["snap", "refused"]],
+                     replies=[{"status": 202, "body": {"id": "req-2"}}])
+    assert _status(out["snaps"]["queued"]) == QUEUED
+    assert _status(out["snaps"]["refused"]) == "refused: changed"
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "error"), [(403, "not-approver"), (409, "changed"), (404, "not-in-snapshot")])
+def test_a_request_the_server_turns_away_shows_its_reason(tmp_path: Path, open_: dict, status: int,
+                                                          error: str) -> None:
+    out = _run_floor(tmp_path, open_, [["click", INTAKE], ["click", CONFIRM], ["snap", "after"]],
+                     replies=[{"status": status, "body": {"error": error}}])
+    assert len(out["posts"]) == 1
+    assert _status(out["snaps"]["after"]) == f"refused: {error}"
+    assert _button(out["snaps"]["after"]) == "Pause intake"
+
+
+@needs_node
+def test_while_paused_the_button_reads_resume_intake_and_confirming_resumes(tmp_path: Path, paused: dict,
+                                                                             open_: dict) -> None:
+    resumed = _results(open_, id="req-3", previous=True, new=False, result="applied", error=None)
+    out = _run_floor(tmp_path, paused, [["click", INTAKE], ["snap", "asked"], ["click", CONFIRM],
+                                        ["poll", resumed], ["snap", "resumed"]],
+                     replies=[{"status": 202, "body": {"id": "req-3"}}])
+    start = out["snaps"]["start"]
+    assert _button(start) == "Resume intake"
+    assert _heading(start).endswith(PAUSED_LINE)
+    assert "Resume intake? New tickets start entering again." in out["snaps"]["asked"]
+    assert re.search(r'data-intake="confirm"[^>]*>Confirm resume</button>', out["snaps"]["asked"])
+    assert out["posts"][0]["body"] == {"target": "intake", "expect": True, "value": False}
+    assert _button(out["snaps"]["resumed"]) == "Pause intake"
+    assert "fl-paused" not in out["snaps"]["resumed"]
+    assert _status(out["snaps"]["resumed"]) == "applied"
