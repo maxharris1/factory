@@ -4,6 +4,7 @@ import json
 import random
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -23,8 +24,10 @@ from lib.poll_source import (
     IntakeRisks,
     LivePollSource,
     PollSourceError,
+    QuotaDeferred,
     RequiredGlobs,
 )
+from tests.test_github_quota import limited
 from tests.test_live_poll import config
 
 WALL = 1_800_000_000.0
@@ -243,3 +246,36 @@ def test_sqlite_stores_serve_worker_threads(tmp_path: Path) -> None:
         ("low", "high", str(100 + n), f"base-{n}", True, (), (CIChange("required-set", 2.0, ("b",)),))
         for n in range(6)
     ]
+
+
+def test_a_retry_waits_out_a_backoff_another_worker_set() -> None:
+    timed_out, limited_seen = threading.Event(), threading.Event()
+    sent: list[int] = []
+
+    def gh(argv: list[str], timeout: float) -> GhResult:
+        item = int(argv[-1].rsplit("/", 1)[1])
+        sent.append(item)
+        if item == 1 and not timed_out.is_set():
+            timed_out.set()
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if item == 1:
+            return GhResult(0, "HTTP/2.0 200 OK\r\n\r\n{}", "")
+        assert timed_out.wait(5), "item 1 never timed out"
+        return limited(X_RateLimit_Reset=int(WALL + 900), Retry_After=30)
+
+    def sleep(seconds: float) -> None:
+        assert limited_seen.wait(5), "item 2 never saw its 403"
+
+    poller = source(2, gh_runner=gh, clock=lambda: 1_000.0, sleep=sleep)
+
+    def read(item: int) -> str:
+        try:
+            return poller._gh_call(f"repos/{REPO}/issues/{item}")
+        finally:
+            if item == 2:
+                limited_seen.set()
+
+    results = poller.fan_out([1, 2], read)
+
+    assert sent == [1, 2]
+    assert isinstance(results[0], QuotaDeferred)

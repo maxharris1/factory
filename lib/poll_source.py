@@ -3141,38 +3141,13 @@ class LivePollSource:
 
     def _run_gh_read(self, argv: list[str]) -> GhResult:
         account = self._account(argv)
-        with self._state_lock:
-            left = self._backoffs.get(account, 0.0) - self.clock()
-            if left > 0:
-                raise QuotaDeferred(f"GitHub rate-limit backoff is active ({left:.0f}s left)")
-            window = self._gate_window(account)
-            state = quota_state(window, self.wall())
-            if state == "pause":
-                if not self._throttled:
-                    self._throttled = True
-                    if self.warning_sink is not None:
-                        self.warning_sink(
-                            f"github throttle: core {window.remaining}/{window.limit} left; "
-                            + self._reads_paused(window.reset_epoch - self.wall(), "reset")
-                        )
-                raise QuotaDeferred(
-                    f"GitHub core quota at the floor ({window.remaining}/{window.limit} left)"
-                )
-        clock = self.cycle_clock
-        if state == "shed" and clock is not None and clock.open_phase in LOW_PRIORITY_PHASES:
-            raise QuotaDeferred(
-                f"shedding {clock.open_phase} reads: GitHub core "
-                f"{window.remaining}/{window.limit} left"
-            )
+        seq = self._admit(account)
         self._check_hangs("github")
         route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
         with self._timed(_gh_source(argv)):
             deadline = self.clock() + self.read_deadline_seconds
             attempt = 1
             while True:
-                with self._state_lock:
-                    seq = self._read_seq
-                    self._read_seq += 1
                 left = deadline - self.clock()
                 timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
                 started_wall = self.wall()
@@ -3196,6 +3171,35 @@ class LivePollSource:
                     return result
                 self.sleep(pause)
                 attempt += 1
+                seq = self._admit(account)
+
+    def _admit(self, account: Account) -> int:
+        with self._state_lock:
+            left = self._backoffs.get(account, 0.0) - self.clock()
+            if left > 0:
+                raise QuotaDeferred(f"GitHub rate-limit backoff is active ({left:.0f}s left)")
+            window = self._gate_window(account)
+            state = quota_state(window, self.wall())
+            if state == "pause":
+                if not self._throttled:
+                    self._throttled = True
+                    if self.warning_sink is not None:
+                        self.warning_sink(
+                            f"github throttle: core {window.remaining}/{window.limit} left; "
+                            + self._reads_paused(window.reset_epoch - self.wall(), "reset")
+                        )
+                raise QuotaDeferred(
+                    f"GitHub core quota at the floor ({window.remaining}/{window.limit} left)"
+                )
+            clock = self.cycle_clock
+            if state == "shed" and clock is not None and clock.open_phase in LOW_PRIORITY_PHASES:
+                raise QuotaDeferred(
+                    f"shedding {clock.open_phase} reads: GitHub core "
+                    f"{window.remaining}/{window.limit} left"
+                )
+            seq = self._read_seq
+            self._read_seq += 1
+            return seq
 
     def _read(self, read: list[str], forked: list[str], account: Account, timeout: float) -> GhResult:
         if self.github_http is None:
