@@ -1,12 +1,13 @@
 # QA: cloud lane measurements (#780, #781)
 
-Operator task #780 (and the `claude-cloud` half of #781), recorded by Grok Bot (Factory) on 2026-11-25 and extended by Claude Bot the same night and on 2026-11-28. Times below are America/New_York (ET). This file is what #785 (the Claude cloud runner) and #786 (the Cursor cloud runner) should build to. No secret value was read or recorded.
+Operator task #780 and both halves of #781, the `claude-cloud` lane and the `cursor-cloud` lane. Grok Bot (Factory) recorded #780 on 2026-11-25, and Claude Bot extended it the same night and on 2026-11-28. The #781 lanes come from Grok Bot's operator records of 2026-11-28 (`claude-cloud`) and 2026-11-30 (`cursor-cloud`). Times below are America/New_York (ET). This file is what #785 (the Claude cloud runner) and #786 (the Cursor cloud runner) should build to. No secret value was read or recorded.
 
 Sources:
 
 - **Claude, first run:** Claude Bot, on `pc-wsl-claude-bot`, from a clean `maxharris1/factory` `main` checkout at `01a2f63cd7c5a1dead2c82efe0ac40c115080f99`, 8:40 PM to 8:54 PM ET. The temporary checkout was removed afterward. No commits, PRs, or comments were made from that session.
 - **Claude, second run (fresh session for the connector check):** Claude Bot, same host, local CLI `2.1.322`, from a clean `main` checkout at `3789cd3ec3921d37478e4443d289e5b5c1063eb0`, 10:38 PM to 10:43 PM ET. Same cleanup.
 - **Cursor:** the first Cursor data came from Cursor Bot, about 8:39 PM ET on 2026-11-25, through Grok Bot's built-in cloud-agent launcher (a substitute, not the REST API). At 10:44 PM ET that night an unauthenticated probe of `https://api.cursor.com/v1/agents` by Claude Bot returned `401 Invalid User API Key` on every call. Max placed the rotated Cursor API key at 7:41 PM ET on 2026-11-28, and Claude Bot (`claude-bot`) ran the authenticated REST calls at 8:07 PM ET on 2026-11-28. Each call's exact command and captured output is recorded below.
+- **#781 lanes:** Grok Bot's operator records `maxharris1/factory#781#issuecomment-7249793376` (`claude-cloud`, 2026-11-28) and `maxharris1/factory#781#issuecomment-7286204686` (`cursor-cloud`, 2026-11-30). Each lane's section under "Full lane in an allowlist-only environment (#781)" names its host, account and environment.
 
 ## Scripted launch: Claude
 

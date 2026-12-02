@@ -153,3 +153,21 @@ def test_781_claude_cloud_lookup_survives_second_runner_subsection(
     )
     monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: original + extra if self == DOC else Path.read_bytes(self).decode("utf-8"))
     test_781_claude_cloud_allowlist_and_end_to_end_measurements_are_recorded()
+
+
+def test_the_opening_names_every_781_runner_record_the_file_holds() -> None:
+    text = DOC.read_text(encoding="utf-8")
+    opening = text[: text.index("\n## ")]
+    lane = "Full lane in an allowlist-only environment (#781)"
+    records = [
+        re.match(r"(\w+) cloud \((\d{4}-\d{2}-\d{2})\)$", name.split(" / ")[-1])
+        for name in under(lane)
+        if name.split(" / ")[-2] == lane
+    ]
+    assert len(records) >= 2 and all(records)
+    missing = [
+        record.group(0) for record in records
+        if f"`{record.group(1).lower()}-cloud`" not in opening or record.group(2) not in opening
+    ]
+    assert missing == []
+    assert "half of #781" not in opening
