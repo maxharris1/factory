@@ -72,6 +72,7 @@ from lib.qa_runners._claude_cloud_exec import (
     LaunchRequest,
     StopRequest,
     VersionRequest,
+    _sanitize_error_text as _shared_sanitize_error_text,
     is_usage_limit,
 )
 from lib.qa_runners.pool import (
@@ -155,12 +156,8 @@ _REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"
 _ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", re.DOTALL)
 _VERSION_TOKEN = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
 
-_URL_IN_TEXT = re.compile(r"(?:https?|s3)://\S+", re.IGNORECASE)
 _LOCATION_IN_TEXT = re.compile(r"'[^'\n]*/[^'\n]*'|[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
-_SECRET_IN_TEXT = re.compile(
-    r"(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+\S+|(?:X-Amz-[A-Za-z0-9-]+|sig|token|up|down)=[^&\s]+)",
-    re.IGNORECASE,
-)
+
 _CLI_ENV_ALLOWLIST = frozenset(
     {
         "HOME",
@@ -281,13 +278,7 @@ def _looks_like_trust_prompt(text: str) -> bool:
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 160) -> str:
-    cleaned = _strip_ansi(text)
-    cleaned = _URL_IN_TEXT.sub("<url>", cleaned)
-    cleaned = _SECRET_IN_TEXT.sub("<redacted>", cleaned)
-    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
-    summary = " ".join(lines)
-    summary = re.sub(r"\s+", " ", summary).strip()
-    return summary[:max_len]
+    return _shared_sanitize_error_text(text, max_len=max_len)
 
 
 def _message_text(text: str) -> str:
@@ -711,7 +702,12 @@ def _helper_script() -> str:
 
 
 def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
-    return RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {_reply_error(reply)}")
+    detail = _reply_error(reply)
+    if reply.get("kind") == "timeout":
+        snippet = _sanitize_error_text(_reply_text(reply, "output"))
+        if snippet:
+            detail = f"{detail}; output: {snippet}"
+    return RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
 
 
 def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
@@ -1240,8 +1236,11 @@ class ClaudeCloudRunner:
                 ) from None
             except FileNotFoundError:
                 raise RunnerOutage("claude binary is not installed") from None
-            except subprocess.TimeoutExpired:
-                raise RunnerOutage("claude --cloud launch timed out") from None
+            except subprocess.TimeoutExpired as exc:
+                raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
+                snippet = _sanitize_error_text(raw_out)
+                msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
+                raise RunnerOutage(msg) from None
             except OSError as exc:
                 raise RunnerOutage(f"claude invocation failed: {exc}") from None
             return _started(proc, str(checkout), account.config_dir)

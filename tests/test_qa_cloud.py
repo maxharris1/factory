@@ -26,6 +26,7 @@ from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     Decision, LaneRow, QaWorker, Stale, audited, decide, newest, plan_slices, qa_id, render_comment, s_id, save_name,
+    _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
@@ -237,7 +238,7 @@ class ClaudeCloudCliAdapter:
                 )
             elif isinstance(err, RunnerOutage):
                 (self._state / "next_launch_err").write_text(
-                    "Error: 503 Service Unavailable - connection reset by peer\n", encoding="utf-8"
+                    f"Error: 503 Service Unavailable - connection reset by peer: {err}\n", encoding="utf-8"
                 )
             elif isinstance(err, LaunchFailed):
                 (self._state / "next_launch_err").write_text(
@@ -2464,3 +2465,142 @@ def test_spec_audit_section_names_the_finish_that_calls_it() -> None:
     section = spec.split("\n### QA receipts audit\n", 1)[1].split("\n## ", 1)[0]
     assert "Nothing calls it yet" not in section
     assert "section 4.2.2, Finish" in section
+
+
+def test_requeue_and_launch_failures_log_sanitized_causes_without_links(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        RunnerOutage("timed out at https://storage.googleapis.com/qa/signed?X-Amz-Signature=SECRET sk-ant-xyz")
+    )
+    job = lab.enqueue(ids=1)
+    lab.tick()
+
+    requeued = [line for line in lines if f"qa job {job}: requeued claude-cloud: RunnerOutage: " in line]
+    assert len(requeued) == 1
+    assert "SECRET" not in requeued[0]
+    assert "sk-ant-xyz" not in requeued[0]
+    assert "https://" not in requeued[0]
+    assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+        ("claude-cloud:RunnerOutage",)
+    ]
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        LaunchFailed("workspace trust not accepted https://example.com/secret?sig=abc")
+    )
+    lab.tick(11)
+
+    failed = [line for line in lines if "launch failed on claude-cloud: LaunchFailed: " in line]
+    assert len(failed) == 1
+    assert "sig=abc" not in failed[0]
+    assert "https://" not in failed[0]
+
+
+def test_runner_failover_logs_sanitized_cause(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        RunnerOutage("helper timed out https://storage.googleapis.com/qa?sig=NOPE")
+    )
+    lab.enqueue(ids=1)
+    lab.tick()
+
+    moved = [line for line in lines if "claude-cloud RunnerOutage (" in line and "); moving to cursor-cloud" in line]
+    assert len(moved) == 1
+    assert "NOPE" not in moved[0]
+    assert "https://" not in moved[0]
+
+
+@pytest.mark.parametrize(
+    "raw, leaked",
+    [
+        ("Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk", "dXNlcjpmYWtlLXBhc3N3b3Jk"),
+        ("Cookie: session=fake-cookie-value", "fake-cookie-value"),
+        ("Set-Cookie: session=fake-set-cookie-value; HttpOnly", "fake-set-cookie-value"),
+        ("login failed password=fake-password-value", "fake-password-value"),
+        ('{"api_key": "fake-api-key-value"}', "fake-api-key-value"),
+        ('{"token": "fake-json-token-value"}', "fake-json-token-value"),
+        ('{"secret": "fake-json-secret-value"}', "fake-json-secret-value"),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIFakePrivateKeyOnlyForTests\n-----END RSA PRIVATE KEY-----",
+            "MIIFakePrivateKeyOnlyForTests",
+        ),
+        ("auth ghp_FakeGitHubPatValueForTests", "ghp_FakeGitHubPatValueForTests"),
+        ("auth gho_FakeGitHubOauthValueForTests", "gho_FakeGitHubOauthValueForTests"),
+        ("auth github_pat_FakeFineGrainedValue12", "github_pat_FakeFineGrainedValue12"),
+        ("clone ssh://user:fake-ssh-pass@host.example/repo.git", "fake-ssh-pass"),
+        ("fetch ftp://user:fake-ftp-pass@host.example/file", "fake-ftp-pass"),
+    ],
+)
+def test_safe_log_detail_redacts_each_secret_pattern(raw: str, leaked: str) -> None:
+    assert leaked not in _safe_log_detail(Exception(raw))
+
+
+def test_requeue_log_redacts_authorization_and_credential_urls(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(
+        RunnerOutage(
+            "timed out Authorization: Basic dXNlcjpmYWtlLXBhc3N3b3Jk "
+            "ssh://user:fake-ssh-pass@host.example/repo.git"
+        )
+    )
+    job = lab.enqueue(ids=1)
+    lab.tick()
+
+    requeued = [line for line in lines if f"qa job {job}: requeued claude-cloud: RunnerOutage: " in line]
+    assert len(requeued) == 1
+    assert "dXNlcjpmYWtlLXBhc3N3b3Jk" not in requeued[0]
+    assert "fake-ssh-pass" not in requeued[0]
+
+
+SSH_REPO_DIAGNOSTIC = (
+    "fatal: could not read ssh://git@git.example.test/acme/widgets.git "
+    "or git@git.example.test:acme/widgets.git; x-api-key: dummy-api-key-0000"
+)
+
+
+def _assert_log_redacted(line: str) -> None:
+    assert "<url>" in line
+    assert "<redacted>" in line
+    for leak in ("git.example.test", "acme/widgets", "dummy-api-key-0000"):
+        assert leak not in line
+
+
+def test_worker_logs_redact_ssh_repository_urls_and_api_keys(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage(SSH_REPO_DIAGNOSTIC))
+    job = lab.enqueue(ids=1)
+    lab.tick()
+    requeued = [line for line in lines if f"qa job {job}: requeued claude-cloud" in line]
+    assert len(requeued) == 1
+    _assert_log_redacted(requeued[0])
+
+    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed(SSH_REPO_DIAGNOSTIC))
+    lab.tick(11)
+    failed = [line for line in lines if "launch failed on claude-cloud: LaunchFailed: " in line]
+    assert len(failed) == 1
+    _assert_log_redacted(failed[0])
+
+
+def test_failover_log_redacts_ssh_repository_urls_and_api_keys(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lines: list[str] = []
+    lab.worker.log = lines.append
+
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage(SSH_REPO_DIAGNOSTIC))
+    lab.enqueue(ids=1)
+    lab.tick()
+
+    moved = [line for line in lines if "; moving to cursor-cloud" in line]
+    assert len(moved) == 1
+    _assert_log_redacted(moved[0])

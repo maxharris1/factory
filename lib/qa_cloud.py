@@ -39,6 +39,7 @@ from lib.qa_evidence import (
 from lib.qa_runners import (
     AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
+from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
 
@@ -57,6 +58,10 @@ BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
+
+def _safe_log_detail(exc: Exception, *, max_len: int = 240) -> str:
+    return _sanitize_error_text(str(exc), max_len=max_len)
+
 
 _WORDS = {
     "verified": "Verified",
@@ -773,6 +778,10 @@ class QaWorker:
                 launched = self.runners[runner].launch(lane)
             except (RunnerOutage, UsageLimit) as exc:
                 if not first:
+                    self.log(
+                        f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
+                        f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                    )
                     self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                     return "gap"
                 with self.queue.connect() as connection:
@@ -789,9 +798,17 @@ class QaWorker:
                 if following is None or not self._move(row, following):
                     self._requeue(job, plan, runner, exc, limited)
                     return "requeued"
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id}: {runner} {type(exc).__name__} "
+                    f"({_safe_log_detail(exc)}); moving to {following}"
+                )
                 runner = following
                 continue
             except Exception as exc:
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
+                    f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                )
                 self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                 return "gap"
             break
@@ -1070,6 +1087,8 @@ class QaWorker:
                     ),
                 )
             connection.commit()
+        if changed:
+            self.log(f"qa job {job.id}: requeued {runner}: {type(exc).__name__}: {_safe_log_detail(exc)}")
         self._plans.pop(plan.detail.run_id, None)
 
     def _move(self, row: LaneRow, runner: str) -> bool:
