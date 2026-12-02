@@ -244,7 +244,7 @@ def ci_row(snapshot: dict) -> str:
             )
         seed += len(group["cards"])
     return (
-        f'<div class="fl-dev fl-ci" data-device="ci"><div class="fl-dhead"><span class="fl-dname"><b>CI</b>'
+        f'<div class="fl-dev fl-ci" id="fl-ci" data-device="ci"><div class="fl-dhead"><span class="fl-dname"><b>CI</b>'
         f'{failed}{held}{stale}<span class="fl-meter" aria-hidden="true" style="width:{6 * max(1, len(slots))}px">'
         f'{meter}</span></span><span>{lane["running"]} running · {lane["queued"]} queued</span>'
         f'<span>{_e(ci._pool_text(lane["pool"]))}</span></div>'

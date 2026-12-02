@@ -71,6 +71,23 @@ OPTION_FOR_WHY: dict[tuple[ActionName, Why], Option] = {
 }
 
 
+class Cause(NamedTuple):
+    key: str
+    title: str
+    reasons: tuple[str, ...]
+    link: tuple[str, str] | None
+
+
+CAUSES = (
+    Cause("gate", "A ticket that others wait on is not in the factory", ("critical-path-blocker",),
+          ("backlog.html", "See them in the backlog →")),
+    Cause("ci", "CI never started on a pushed head", ("ci-silent",), ("floor.html#fl-ci", "See the CI lane →")),
+    Cause("cap", "A review went past its round cap",
+          ("ready-after-cap", "changes-requested-after-cap", "unannounced-head-after-cap"), None),
+    Cause("intake", "The feeder refused a ticket's body", ("intake-refused",), ("backlog.html", "See them in the backlog →")),
+)
+
+
 def _script_json(value: object) -> str:
     return json.dumps(value, separators=(",", ":")).replace("<", "\\u003c")
 
@@ -81,7 +98,10 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
 )).replace("__INBOX_CHIPS__", _script_json(CHIPS)).replace("__INBOX_OPTIONS__", _script_json(
     {name: option._asdict() for name, option in OPTIONS.items()}
     | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
-)).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound]))
+)).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound])).replace(
+    "__INBOX_CAUSES__", _script_json([
+        {"key": cause.key, "title": cause.title, "reasons": cause.reasons,
+         "link": cause.link and {"href": cause.link[0], "label": cause.link[1]}} for cause in CAUSES]))
 
 
 def row_key(row: dict) -> str:
@@ -173,11 +193,14 @@ def owners(snapshot: dict) -> list[Owner]:
 
 
 def _owner(owner: Owner) -> str:
-    tag, href = ("a", f' href="{owner.href}"') if owner.href else ("div", "")
+    if owner.href:
+        tag, attrs = "a", f' href="{owner.href}"'
+    else:
+        tag, attrs = "button", f' type="button" aria-pressed="{"true" if owner.key == "yours" else "false"}"'
     hot = " hot" if owner.hot else ""
     count = "unknown" if owner.count is None else owner.count
     return (
-        f'<{tag} class="in-own"{href} data-owner="{owner.key}"><span class="in-own-n{hot}">{count}</span>'
+        f'<{tag} class="in-own"{attrs} data-owner="{owner.key}"><span class="in-own-n{hot}">{count}</span>'
         f'<b>{_e(owner.label)}</b><span class="in-own-note">{_e(owner.note)}</span></{tag}>'
     )
 
@@ -189,8 +212,9 @@ def inbox_main(snapshot: dict) -> str:
         '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
         'by who has to act. Pick one to see exactly what is asked.</span></div>'
         f'<div class="in-owners" id="in-owners">{"".join(_owner(owner) for owner in owners(snapshot))}</div>'
-        '<div class="in-yours">'
+        '<div class="in-yours" id="in-yours">'
         f'<section class="in-list" id="in-list" aria-label="Decisions waiting on you">{body}</section>'
         '<section class="in-card" id="in-card" aria-label="The decision">'
         '<p class="empty">Pick a row to see exactly what is asked.</p></section></div>'
+        '<section class="in-driver" id="in-driver" aria-label="The driver&#x27;s flags" hidden></section>'
     )
