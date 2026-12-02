@@ -569,3 +569,37 @@ def test_partial_graphql_data_over_http_still_yields_the_resolved_pulls(server: 
     source, _ = poller(Forks(), client(server.port))
 
     assert source.github.pull_states(REPO, ["12", "13"]) == {"12": "OPEN"}
+
+
+def test_poller_reads_app_over_http_sends_login_token_for_list_runners_and_bills_login_window(
+    server: Server, tmp_path: Path
+) -> None:
+    environ, token_root, _ = _reads_app_world(tmp_path)
+    server.script(f"/{RUNNERS}", Reply(body='{"runners":[]}'))
+    server.script(f"/{PULL}", Reply(body=PULL_BODY))
+    forks = Forks()
+    http = client(server.port, FakeGh([SENTINEL]), token_root / "claude-bot")
+    source, _ = poller(
+        forks,
+        http,
+        source_config=replace(config(), poller_reads_app="claude-bot"),
+        environ=environ,
+    )
+    source._rate_windows[None] = RateWindow(5000, 4000, RESET)
+    source._rate_windows["acme"] = RateWindow(5000, 3000, RESET)
+
+    assert source.github.list_runners(REPO) == ()
+    assert source._rate_windows == {
+        None: RateWindow(5000, 3999, RESET),
+        "acme": RateWindow(5000, 3000, RESET),
+    }
+
+    assert source.github.pull_head(REPO, "12") == SHA
+    assert source._rate_windows == {
+        None: RateWindow(5000, 3999, RESET),
+        "acme": RateWindow(5000, 2999, RESET),
+    }
+    assert forks.calls == []
+    assert server.paths() == [f"/{RUNNERS}", f"/{PULL}"]
+    assert server.header(0, "Authorization") == [f"token {SENTINEL}"]
+    assert server.header(1, "Authorization") == [f"token {TOKEN_SENTINEL}"]
