@@ -22,7 +22,7 @@ GATE_LIMIT = 10
 FED_LIMIT = 4
 _FED = ("fed", "done")
 _LINEAR = re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*")
-_WAITING = ("waiting-blocked", "waiting-capacity")
+FEEDER_WAITING = ("waiting-blocked", "waiting-capacity")
 _UNREADABLE = ("status unreadable", "not found")
 
 
@@ -121,7 +121,7 @@ def _context(snapshot: dict, items: list[dict]) -> _Context:
         driver=frozenset(key for row in flags for key in _row_keys(row)),
         running={key: row.get("recipient") for row in snapshot.get("running") or [] for key in _row_keys(row)},
         tickets={key: row.get("state") for row in tickets for key in _row_keys(row)},
-        waiting=frozenset(key for item in items if item.get("state") in _WAITING for key in _item_keys(item)),
+        waiting=frozenset(key for item in items if item.get("state") in FEEDER_WAITING for key in _item_keys(item)),
         repos=frozenset(
             str(row.get("repo") or "").casefold()
             for row in [*(snapshot.get("projects") or []), *items, *tickets]
@@ -355,7 +355,7 @@ def backlog_model(snapshot: dict, *, project: str = "", show_all: bool = False) 
     fed = sorted(
         [
             item for item in scoped
-            if item.get("state") not in _WAITING
+            if item.get("state") not in FEEDER_WAITING
             and _is_number(item.get("fed_age_seconds"))
             and 0 <= item["fed_age_seconds"] <= since_midnight
         ],
@@ -383,7 +383,7 @@ INTRO = (
 
 SCRIPT = read_asset("js/backlog.js").replace("__BACKLOG__", json.dumps({
     "gate_limit": GATE_LIMIT, "fed_limit": FED_LIMIT, "fed_states": _FED,
-    "linear": _LINEAR.pattern, "waiting": _WAITING, "unreadable": _UNREADABLE,
+    "linear": _LINEAR.pattern, "waiting": FEEDER_WAITING, "unreadable": _UNREADABLE,
     "tone": TONE, "tint": TINT, "headings": HEADINGS,
 }, separators=(",", ":")).replace("<", "\\u003c"))
 

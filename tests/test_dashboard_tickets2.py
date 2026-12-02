@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from lib.dashboard import render_pages, render_static_assets, write_snapshot_pages
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import render_page
-from lib.dashboard_pages import mc_shell, tickets, tickets2
+from lib.dashboard_pages import backlog, mc_shell, tickets, tickets2
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages.shell import LIVE_PAGES, px_job_strip, px_strip
+from tests.test_dashboard import NOW, add_feeder_item, add_ticket
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import needs_node, run_harness
+from tests.test_dashboard_layout import _history, needs_node, run_harness
+from tests.test_dashboard_layout import seeded as seed_db
 from tests.test_dashboard_mc_shell import busy as mc_busy
 from tests.test_dashboard_mc_shell import empty as mc_empty
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
@@ -251,10 +255,13 @@ def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, 
 
     script = render_static_assets(snapshot)["app.js"]
     out = run_harness(
-        tmp_path, POLL_HARNESS, script, snapshot, "tickets", ["mc-tk-count", "mc-tk-views", "mc-tk-body"], []
+        tmp_path, POLL_HARNESS, script, snapshot, "tickets",
+        ["mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states"], [],
     )
     server_html = render_page(snapshot, "tickets.html")
     assert out["text"]["mc-tk-count"] == _panel_count(server_html)
+    assert out["html"]["mc-tk-projects"] == _group(server_html, "mc-tk-projects")
+    assert out["html"]["mc-tk-states"] == _group(server_html, "mc-tk-states")
     assert out["html"]["mc-tk-views"] == _panel_views(server_html)
     assert out["html"]["mc-tk-body"] == _panel_body(server_html)
 
@@ -619,3 +626,262 @@ def test_dashboard_pages_readme_maps_every_built_mc_screen_to_its_owner() -> Non
     for page in built_pages:
         owner = f"{page.main.__module__.rsplit('.', 1)[-1]}.py"
         assert any(f"`{page.name}`" in row and f"`{owner}`" in row for row in table_rows), (page.name, owner)
+
+
+TITLED = "maxharris1/cleffy#12"
+
+
+@pytest.fixture(scope="module")
+def counted(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    db, log = seed_db(tmp_path_factory.mktemp("counted"))
+    with sqlite3.connect(db) as connection:
+        _history(connection)
+        add_ticket(connection, "maxharris1/cleffy", "50", state="merged")
+        add_ticket(connection, "maxharris1/cleffy", "51", state="abandoned")
+        add_ticket(connection, "maxharris1/factory", "52", state="refused")
+        add_ticket(connection, "maxharris1/factory", "53", state="handed-off")
+        add_feeder_item(connection, "maxharris1/cleffy", "60", "Gate one", state="waiting-blocked",
+                        reason="waiting on maxharris1/cleffy#12")
+        add_feeder_item(connection, "maxharris1/factory", "61", "Gate two", state="waiting-capacity")
+        add_feeder_item(connection, "maxharris1/factory", "62", "Not waiting", state="eligible")
+        add_feeder_item(connection, "maxharris1/cleffy", "12", "Board search and project chips", state="fed")
+    return collect_snapshot(db, log, now=NOW)
+
+
+def _group(html: str, ident: str) -> str:
+    match = re.search(rf'<div class="[^"]*" id="{ident}" role="group" aria-label="\w+">(.*?)</div>', html)
+    assert match, ident
+    return match.group(1)
+
+
+def _shown_counts(states_html: str) -> dict[str, int]:
+    return {
+        name: int(value.replace(",", ""))
+        for name, value in re.findall(r'data-tk-state="(\w+)">\w+ ([0-9,]+)<', states_html)
+    }
+
+
+def _file_counts(site: Path, project: str | None = None) -> dict[str, int]:
+    records = json.loads((site / "tickets.json").read_text())["tickets"].values()
+    status = json.loads((site / "status.json").read_text())
+    mine = [r for r in records if project in (None, r["repo"])]
+    gone = [
+        r for r in mine
+        if r["state"] == "abandoned" and (r["state_age_seconds"] or 0) >= tickets.STOPPED_WINDOW_SECONDS
+    ]
+    shipped = sum(r["shipped"] is not None for r in mine)
+    waiting = [
+        item for item in (status["feeder"] or {}).get("items") or ()
+        if item["state"] in backlog.FEEDER_WAITING and project in (None, item["repo"])
+    ]
+    return {
+        "backlog": len(waiting),
+        "open": len(mine) - shipped - len(gone),
+        "shipped": shipped,
+        "stopped": sum(r["stopped"] is not None for r in mine) - len(gone),
+    }
+
+
+def _written(tmp_path: Path, snapshot: dict) -> Path:
+    site = tmp_path / "site"
+    site.mkdir(parents=True)
+    write_snapshot_pages(site, snapshot)
+    return site
+
+
+def test_ac3_server_state_counts_equal_tickets_json_and_the_feeder_waiting_list(
+    tmp_path: Path, counted: dict, empty: dict
+) -> None:
+    site = _written(tmp_path, counted)
+    expected = _file_counts(site)
+    assert expected == {"backlog": 2, "open": 7, "shipped": 2, "stopped": 3}
+    html = (site / "tickets.html").read_text()
+    states = _group(html, "mc-tk-states")
+    assert _shown_counts(states) == expected
+    assert '<a class="mc-tk-btn" href="backlog.html" data-tk-state="backlog">backlog 2</a>' in states
+    assert _panel_count(html) == f"{expected['open']} open"
+
+    empty_site = _written(tmp_path / "empty", empty)
+    assert _shown_counts(_group((empty_site / "tickets.html").read_text(), "mc-tk-states")) == (
+        _file_counts(empty_site)
+    ) == {"backlog": 0, "open": 0, "shipped": 0, "stopped": 0}
+
+
+def test_project_chips_count_every_tracked_ticket_with_all_pressed(counted: dict) -> None:
+    projects = _group(render_page(counted, "tickets.html"), "mc-tk-projects")
+    chips = re.findall(r'data-tk-project="([^"]*)" aria-pressed="(\w+)">([^<]*)<', projects)
+    assert chips[0] == ("", "true", f"all {len(counted['tickets'])}")
+    assert {repo: text for repo, _pressed, text in chips[1:]} == {
+        "maxharris1/cleffy": "cleffy 5",
+        "maxharris1/factory": "factory 2",
+        "aut0-code/aut0": "aut0 1",
+        "maxharris1/tracy-harris-coaching": "tracy-harris-coaching 1",
+    }
+    assert all(pressed == "false" for _repo, pressed, _text in chips[1:])
+
+
+def test_search_box_sits_outside_the_redrawn_panel_without_a_sample_value(counted: dict) -> None:
+    html = render_page(counted, "tickets.html")
+    field = re.search(r'<input class="mc-tk-search" id="mc-tk-search" [^>]*>', html)
+    assert field, "tickets.html renders #mc-tk-search"
+    assert 'placeholder="a ticket id, a PR number, or words from the title"' in field.group(0)
+    assert "factory#470" not in html
+    assert html.index('id="mc-tk-search"') < html.index('id="mc-tk-body"')
+    assert 'id="mc-tk-search"' not in _panel_body(html)
+
+
+@needs_node
+@pytest.mark.parametrize("project", ["maxharris1/cleffy", "maxharris1/factory", "aut0-code/aut0"])
+def test_ac3_project_filter_scopes_the_counts_and_the_board(
+    tmp_path: Path, counted: dict, project: str
+) -> None:
+    site = _written(tmp_path, counted)
+    script = render_static_assets(counted)["app.js"]
+    out = run_harness(
+        tmp_path, POLL_HARNESS, script, counted, "tickets",
+        ["mc-tk-count", "mc-tk-projects", "mc-tk-states", "mc-tk-body"],
+        [["press", ["data-tk-project", project]]],
+    )
+    expected = _file_counts(site, project)
+    assert _shown_counts(out["html"]["mc-tk-states"]) == expected
+    assert out["text"]["mc-tk-count"] == f"{expected['open']} open"
+    pressed = re.findall(r'data-tk-project="([^"]*)" aria-pressed="true"', out["html"]["mc-tk-projects"])
+    assert pressed == [project]
+    shown = set(re.findall(r'data-card="([^"]*)"', out["html"]["mc-tk-body"]))
+    assert shown and all(key.startswith(project + "#") for key in shown)
+
+
+def _searched(tmp_path: Path, snapshot: dict, query: str) -> tuple[list[str], list[str], str]:
+    script = render_static_assets(snapshot)["app.js"]
+    out = run_harness(
+        tmp_path, POLL_HARNESS, script, snapshot, "tickets",
+        ["mc-tk-count", "mc-tk-states", "mc-tk-search", "mc-tk-body"],
+        [["focus", ["id", "mc-tk-search"]], ["type", query]],
+    )
+    board_html, table_html = out["html"]["mc-tk-body"].split("<table", 1)
+    return (
+        sorted(re.findall(r'data-card="([^"]*)"', board_html)),
+        sorted(re.findall(r'data-row="([^"]*)"', table_html)),
+        out["html"]["mc-tk-states"],
+    )
+
+
+@needs_node
+@pytest.mark.parametrize(
+    "query",
+    [
+        "maxharris1/cleffy#2575", "cleffy#2575", "2575", "CLEFFY#2575",
+        "2437", "#2437", "cleffy#2437", "maxharris1/cleffy#2437", "MaxHarris1/Cleffy#2437",
+        "4120", "#4120", "PR 4120", "pr#4120",
+        "board search", "Project CHIPS", "chips",
+    ],
+)
+def test_ac4_search_finds_a_ticket_by_id_pr_number_or_title_words(
+    tmp_path: Path, counted: dict, query: str
+) -> None:
+    snap = copy.deepcopy(counted)
+    for row in snap["tickets"]:
+        if f"{row['repo']}#{row['ticket_id']}" == TITLED:
+            row.update(ticket_id="2575", source="#2437", pr="4120")
+    on_board, in_table, states = _searched(tmp_path, snap, query)
+    assert on_board == in_table == ["maxharris1/cleffy#2575"], query
+    assert _shown_counts(states) == _shown_counts(_group(render_page(snap, "tickets.html"), "mc-tk-states"))
+
+
+def _pr_collision(counted: dict) -> dict:
+    snap = copy.deepcopy(counted)
+    for row in snap["tickets"]:
+        if f"{row['repo']}#{row['ticket_id']}" == TITLED:
+            row.update(ticket_id="2575", source="#2437", pr="4120")
+            other = copy.deepcopy(row)
+    other.update(repo="other/widget", ticket_id="4120", source=None, pr=None, title=None)
+    snap["tickets"].append(other)
+    return snap
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        ("PR 4120", ["maxharris1/cleffy#2575"]),
+        ("pr#4120", ["maxharris1/cleffy#2575"]),
+        ("PR 2437", []),
+        ("PR 2575", []),
+        ("4120", ["maxharris1/cleffy#2575", "other/widget#4120"]),
+        ("widget#4120", ["other/widget#4120"]),
+    ],
+)
+def test_ac4_a_pr_qualified_query_matches_only_that_pr(
+    tmp_path: Path, counted: dict, query: str, found: list[str]
+) -> None:
+    assert _searched(tmp_path, _pr_collision(counted), query)[:2] == (found, found)
+
+
+@needs_node
+def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_path: Path, counted: dict) -> None:
+    everyone = sorted(
+        tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
+    )
+    assert _searched(tmp_path / "id", counted, "AUT-7")[:2] == (["aut0-code/aut0#AUT-7"],) * 2
+    renamed = copy.deepcopy(counted)
+    for row in renamed["tickets"]:
+        if row["ticket_id"] == "AUT-7":
+            row["ticket_id"] = "PRJ-9"
+    assert _searched(tmp_path / "pr-like", renamed, "prj-9")[:2] == (["aut0-code/aut0#PRJ-9"],) * 2
+    assert _searched(tmp_path / "prefix", counted, "1")[:2] == ([], [])
+    assert _searched(tmp_path / "partial", counted, "search chips")[:2] == ([TITLED], [TITLED])
+    assert _searched(tmp_path / "miss", counted, "search lasers")[:2] == ([], [])
+    assert _searched(tmp_path / "clear", counted, "  ")[:2] == (everyone, everyone)
+
+    script = render_static_assets(counted)["app.js"]
+    out = run_harness(
+        tmp_path / "poll", POLL_HARNESS, script, counted, "tickets", ["mc-tk-count", "mc-tk-search", "mc-tk-body"],
+        [["focus", ["id", "mc-tk-search"]], ["type", "nothing matches this"], ["poll", counted],
+         ["focused", "id"], ["type", ""]],
+    )
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [["div", "mc-tk-search"]]
+    assert out["html"]["mc-tk-body"] == _panel_body(render_page(counted, "tickets.html"))
+
+
+HELD_HARNESS = POLL_HARNESS.replace(
+    "  return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
+    "  const res = {ok: true, status: 200, json: () => Promise.resolve(status)};\n"
+    "  return new Promise(resolve => held.push(() => resolve(res))); };\n"
+    "const held = [];",
+).replace(
+    "eval(script);",
+    "for (const [repo, pressed, text] of JSON.parse(actionsText)[0][1]) {\n"
+    "  const b = new Node('button'); b.className = 'mc-tk-btn'; b.attrs.type = 'button';\n"
+    "  b.attrs['data-tk-project'] = repo; b.attrs['aria-pressed'] = pressed; b._text = text;\n"
+    "  ids['mc-tk-projects'].appendChild(b);\n"
+    "}\n"
+    "eval(script);",
+).replace(
+    "    } else if (kind === 'poll') {",
+    "    } else if (kind === 'release') {\n"
+    "      steps.push({pressed: ids['mc-tk-projects'].children\n"
+    "        .filter(b => b.attrs['aria-pressed'] === 'true').map(b => b.attrs['data-tk-project'])});\n"
+    "      held.splice(0).forEach(fn => fn());\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'poll') {",
+)
+
+
+@needs_node
+def test_a_project_chip_clicked_before_the_first_poll_answers_still_filters(tmp_path: Path, counted: dict) -> None:
+    project = "maxharris1/cleffy"
+    served = _group(render_page(counted, "tickets.html"), "mc-tk-projects")
+    chips = re.findall(r'data-tk-project="([^"]*)" aria-pressed="(\w+)">([^<]*)<', served)
+    assert len(chips) == 5
+    out = run_harness(
+        tmp_path, HELD_HARNESS, render_static_assets(counted)["app.js"], counted, "tickets",
+        ["mc-tk-count", "mc-tk-projects", "mc-tk-states", "mc-tk-body"],
+        [["seed", chips], ["press", ["data-tk-project", project]], ["release", None]],
+    )
+    assert out["fetches"] == 1
+    assert out["steps"] == [{"pressed": [project]}]
+    pressed = re.findall(r'data-tk-project="([^"]*)" aria-pressed="true"', out["html"]["mc-tk-projects"])
+    assert pressed == [project]
+    shown = set(re.findall(r'data-card="([^"]*)"', out["html"]["mc-tk-body"]))
+    assert shown and all(key.startswith(project + "#") for key in shown)
+    assert _shown_counts(out["html"]["mc-tk-states"]) == _file_counts(_written(tmp_path, counted), project)
