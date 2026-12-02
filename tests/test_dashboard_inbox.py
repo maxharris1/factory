@@ -736,3 +736,69 @@ def test_other_refusals_do_not_reload(tmp_path: Path, seeded: dict) -> None:
     out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", _bumped(snapshot)]])
     assert out["fetches"] == 1
     assert out["api"].count(ASK_URL) == 1
+
+
+SIGNED_OUT_ACT = "Sign in with GitHub to act on this row."
+SIGN_IN_BUTTON = ">Sign in with GitHub</button>"
+
+
+@needs_node
+@pytest.mark.parametrize("why", ["stuck", "awaiting-ok", "visual-qa-review"])
+def test_signed_out_offers_the_sign_in_on_a_row_with_no_ask_comment(tmp_path: Path, seeded: dict, why: str) -> None:
+    actions = tuple(applicable(Wait(why), hand_off=False))
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=actions))
+    out = _card(tmp_path, snapshot, SIGNED_OUT)
+    assert SIGNED_OUT_ACT in out["text"]["in-card"]
+    assert SIGN_IN_BUTTON in out["html"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize("comment_id", [None, "C1"])
+@pytest.mark.parametrize("endpoint", [ACT_URL, "/api/head"])
+def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded: dict, comment_id: str | None,
+                                                          endpoint: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=comment_id, actions=("ok",)))
+    api = SESSION | _ask(QUESTION) | {"/api/head": {"status": 200, "body": {"head": HEAD}},
+                                      ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    api[endpoint] = {"status": 401, "body": {"error": "no-session"}}
+    steps = [["press", ["data-act", "ok"]], ["settle", None]]
+    if endpoint == ACT_URL:
+        steps += [["button", "Send"], ["settle", None]]
+    out = _card(tmp_path, snapshot, api, steps)
+    assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in out["text"]["in-card"]
+    assert SIGN_IN_BUTTON in out["html"]["in-card"]
+
+
+def _rewaited(snapshot: dict, step: int, wait: dict | None, actions: tuple[str, ...]) -> dict:
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2 * step
+    later["tickets"][0]["wait"] = wait
+    later["tickets"][0]["actions"] = list(actions)
+    return later
+
+
+def _posted_then(tmp_path: Path, snapshot: dict, action: str, words: str, after: list) -> dict:
+    api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    return _card(tmp_path, snapshot, api, [["press", ["data-act", action]], ["settle", None], ["type", words],
+                                           ["button", "Send"], ["settle", None], *after])
+
+
+@needs_node
+def test_posted_does_not_follow_the_ticket_back_into_the_inbox(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    left = _rewaited(snapshot, 1, None, ())
+    back = _rewaited(snapshot, 2, {"why": "stuck", "comment_id": None, "detail": None}, ("retry", "close"))
+    out = _posted_then(tmp_path, snapshot, "close", "Not needed.",
+                       [["poll", left], ["settle", None], ["poll", back], ["settle", None], PICK, ["settle", None]])
+    assert POSTED not in out["text"]["in-card"]
+    assert f'href="{COMMENT_URL}"' not in out["html"]["in-card"]
+    assert _acts(out["html"]["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
+
+
+@needs_node
+def test_posted_does_not_stay_once_the_rows_wait_moves_on(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    moved = _rewaited(snapshot, 1, {"why": "awaiting-ok", "comment_id": None, "detail": None}, ("ok", "close"))
+    out = _posted_then(tmp_path, snapshot, "answer", "Use sqlite.", [["poll", moved], ["settle", None]])
+    assert POSTED not in out["text"]["in-card"]
+    assert _acts(out["html"]["in-card"]) == [("ok", "Merge OK"), ("close", "Close")]
