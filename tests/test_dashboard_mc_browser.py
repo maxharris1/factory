@@ -16,8 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import render_pages
-from lib.dashboard_pages import mc_shell
+from lib.dashboard import _blocked_by, render_pages
+from lib.dashboard_pages import backlog, mc_shell
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _fourteen
 from tests.test_dashboard_layout import _snapshot
@@ -87,10 +87,12 @@ class _Site:
 
 @contextlib.contextmanager
 def _chrome(tmp_path: Path, *, width: int = 1440, height: int = 900, reduced: bool = False, clock: bool = False,
-            pack: bool = False, snapshot: dict | None = None):
+            pack: bool = False, snapshot: dict | None = None, overlay: dict | None = None):
     snapshot = snapshot or _snapshot(tmp_path)
     if pack:
         snapshot |= json.loads(PACK.read_text())
+    if overlay:
+        snapshot |= overlay
     site = _Site(tmp_path / "site", _with_inbox(snapshot))
     chrome = _Chrome(tmp_path / "profile")
     try:
@@ -152,7 +154,7 @@ def _strips(site: _Site, name: str) -> set[str]:
         work = {key for key in keys - STRIPS[name] if key.startswith(("job-", "meter-", "slot-"))}
         assert keys == STRIPS[name] | work and any(key.startswith("job-") for key in work), keys
         return keys
-    assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + 14, keys
+    assert keys == STRIPS[name] if name in STRIPS else len(keys) == 2 + 3 + backlog.GATE_LIMIT, keys
     return keys
 
 
@@ -205,16 +207,22 @@ def test_no_horizontal_scroll_on_any_new_page(tmp_path: Path, width: int) -> Non
 
 GATES = r"""
 (() => {
+  const rect = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
   const left = n => Math.round(n.getBoundingClientRect().left);
   const panel = document.getElementById('bl-gates').getBoundingClientRect();
   const head = document.querySelector('#backlog .gate-head');
   return {
+    counters: [...document.querySelectorAll('#bl-counters .bl-cell')].map(rect),
     head: head.checkVisibility() ? [...head.children].map(left) : null,
     rows: [...document.querySelectorAll('#backlog li.gate')].map(row => [...row.children].map(cell => {
       const r = cell.getBoundingClientRect();
       return [Math.round(r.left), Math.round(r.top), Math.round(r.bottom)];
     })),
     content: [Math.round(panel.left) + 16, Math.round(panel.right) - 16],
+    bottom: [rect(document.getElementById('bl-start')), rect(document.getElementById('bl-fed'))],
   };
 })()
 """
@@ -230,10 +238,14 @@ def test_the_backlog_gates_lay_out_as_the_artboard_at_1440(tmp_path: Path) -> No
         _open(chrome, site, "backlog.html")
         gates = chrome.run(GATES)
     columns = (40, 399, 702, 1174)
+    assert len(gates["counters"]) == 6
+    assert len({cell[1] for cell in gates["counters"]}) == 1, gates["counters"]
     assert gates["content"] == [40, 1400], gates
     assert _near(gates["head"], columns), gates
-    assert len(gates["rows"]) == 14
+    assert len(gates["rows"]) == backlog.GATE_LIMIT == 10
     assert all(_near([cell[0] for cell in row], columns) for row in gates["rows"]), gates
+    start_box, fed_box = gates["bottom"]
+    assert start_box[1] == fed_box[1] and start_box[2] < fed_box[0], gates["bottom"]
 
 
 def test_backlog_gates_stack_in_reading_order_at_390(tmp_path: Path) -> None:
@@ -241,10 +253,85 @@ def test_backlog_gates_stack_in_reading_order_at_390(tmp_path: Path) -> None:
         _open(chrome, site, "backlog.html")
         gates = chrome.run(GATES)
     assert gates["head"] is None
-    assert len(gates["rows"]) == 14
+    assert len(gates["rows"]) == backlog.GATE_LIMIT == 10
     for row in gates["rows"]:
         assert len({cell[0] for cell in row}) == 1, row
         assert all(above[2] <= below[1] for above, below in zip(row, row[1:])), row
+    start_box, fed_box = gates["bottom"]
+    assert start_box[0] == fed_box[0] and start_box[3] <= fed_box[1], gates["bottom"]
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_backlog_filter_and_show_all_work_in_chrome(tmp_path: Path, width: int) -> None:
+    state_js = r"""
+    (() => ({
+      ready: document.querySelector('#bl-counters [data-counter="ready"] .bl-n').textContent,
+      gated: document.querySelector('#bl-counters [data-counter="gated"] .bl-n').textContent,
+      idle: document.querySelector('#bl-counters [data-counter="idle"] .bl-n').textContent,
+      gates: document.querySelectorAll('#backlog li.gate').length,
+      showAll: !!document.querySelector('#bl-gates-body [data-action="show-all"]'),
+      active: document.querySelector('#bl-filters .bl-btn[aria-pressed="true"]').getAttribute('data-project'),
+    }))()
+    """
+    with _chrome(tmp_path, width=width, pack=True) as (chrome, site):
+        _open(chrome, site, "backlog.html")
+        initial = chrome.run(state_js)
+        assert initial["ready"] == "17" and initial["gated"] == "14" and initial["gates"] == 10
+        assert initial["showAll"] is True and initial["active"] == ""
+
+        chrome.run("document.querySelector('#bl-filters [data-project=\"aut0-code/aut0\"]').click(); true")
+        filtered = chrome.run(state_js)
+        assert filtered == {
+            "ready": "3", "gated": "3", "idle": initial["idle"], "gates": 3, "showAll": False,
+            "active": "aut0-code/aut0",
+        }
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+
+        chrome.run("document.querySelector('#bl-filters [data-project=\"\"]').click(); true")
+        restored = chrome.run(state_js)
+        assert restored == initial
+
+        chrome.run("document.querySelector('#bl-gates-body [data-action=\"show-all\"]').click(); true")
+        expanded = chrome.run(state_js)
+        assert expanded["gates"] == 14 and expanded["showAll"] is False
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+
+
+def test_backlog_wraps_long_unbroken_repo_names_at_390(tmp_path: Path) -> None:
+    repo = "north/interdepartmentalnotificationdeliveryconfiguration"
+    file_reason = "waiting on file lib/interdepartmentalnotificationdeliveryconfiguration/handler.py held by #840"
+    overlay = {
+        "feeder": {
+            "eligible": 3,
+            "fed": 1,
+            "waiting_capacity": 1,
+            "waiting_blocked": 1,
+            "items": [
+                {
+                    "repo": repo, "issue": "841", "title": "Start now item", "state": "waiting-capacity",
+                    "pr": None, "reason": "waiting on a free lane", "fed_age_seconds": None,
+                    "tier": 1, "own_tier": 1,
+                },
+                {
+                    "repo": repo, "issue": "842", "title": "Blocked on file", "state": "waiting-blocked",
+                    "pr": None, "reason": file_reason, "blocked_by": _blocked_by(file_reason, repo),
+                    "fed_age_seconds": None, "tier": None, "own_tier": None,
+                },
+                {
+                    "repo": repo, "issue": "843", "title": "Fed today item", "state": "fed",
+                    "pr": "943", "reason": None, "fed_age_seconds": 300,
+                    "tier": None, "own_tier": None,
+                },
+            ],
+        },
+    }
+    with _chrome(tmp_path, width=390, overlay=overlay) as (chrome, site):
+        _open(chrome, site, "backlog.html")
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+        chrome.run(f"document.querySelector('#bl-filters [data-project=\"{repo}\"]').click(); true")
+        lbl = chrome.run("document.querySelector('#bl-counters [data-counter=\"ready\"] .bl-lbl').textContent")
+        assert lbl == "labelled ready in interdepartmentalnotificationdeliveryconfiguration"
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
 
 
 @pytest.mark.parametrize("name", ["backlog.html", "floor.html"])

@@ -2,3 +2,10 @@
 .st-say{display:flex;flex-direction:column;gap:4px}
 .st-say p{margin:0;font-size:15px;line-height:1.5;color:var(--text-2)}
 .st-say b{font-weight:600;color:var(--text)}
+.st-cols{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
+.st-main{flex:2 1 560px}
+.st-side{flex:1 1 380px}
+.st-main,.st-side{min-width:0;display:flex;flex-direction:column;gap:16px}
+.st-checks .cibar{display:flex;width:100%;height:6px;margin:0 0 8px}
+.st-cisum{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}
+.st-comment textarea{width:100%;box-sizing:border-box}
