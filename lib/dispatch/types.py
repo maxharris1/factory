@@ -737,6 +737,12 @@ class PollCycleFailed(RuntimeError):
     pass
 
 
+class HttpAdapterError(RuntimeError):
+    http_status: int | None = None
+    api_message: str | None = None
+    rate_limited: bool = False
+
+
 class ShipError(RuntimeError):
     """A ship that did not complete.
 

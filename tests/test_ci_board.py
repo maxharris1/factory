@@ -12,6 +12,7 @@ import pytest
 from lib.ci_lane import ci_lane
 from lib.dashboard import _ci_pool, _ci_runs, _tables, collect_snapshot
 from lib.dashboard_pages.ci import ci_popup
+from lib.dashboard_pages.machine import needs_model
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatch.types import (
     CheckRow,
@@ -22,7 +23,8 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.dispatcher import Dispatcher
-from lib.github_actions import GitHubReviewActions
+from lib.github_actions import GitHubAdapterError, GitHubReviewActions
+from lib.poll_source import QuotaDeferred
 from lib.project_rules import FactoryRead
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.test_dispatcher import (
@@ -1205,3 +1207,218 @@ def test_a_broken_pool_never_fails_the_poll_cycle(tmp_path: Path) -> None:
     with board.queue.connect() as connection:
         errors = connection.execute("SELECT repo, error FROM poll_errors").fetchall()
     assert [tuple(row) for row in errors] == [("ci-pool", "OperationalError")]
+
+
+def _forbidden_403(api_message: str | None = "Must have admin rights to Repository.") -> GitHubAdapterError:
+    return GitHubAdapterError(
+        "gh exited 1: HTTP 403",
+        http_status=403,
+        api_message=api_message,
+        rate_limited=False,
+    )
+
+
+def _backoff_rows(board: Board) -> list[dict[str, object]]:
+    with board.queue.connect() as connection:
+        return [
+            dict(row)
+            for row in connection.execute("SELECT repo, retry_at, failures FROM ci_pool_backoff ORDER BY repo")
+        ]
+
+
+def test_permission_403_logs_once_records_clear_error_and_backs_off_with_cap(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = _forbidden_403()
+
+    board.pool_cycle(project())
+    assert board.github.pool_reads == [POOL_REPO]
+    assert board.lines == [
+        f"ci board: {POOL_REPO} runners unreadable (HTTP 403, missing administration:read); backing off 15m"
+    ]
+    assert board.pool()["reads"] == [
+        {
+            "repo": POOL_REPO,
+            "read_at": 1000.0,
+            "age_seconds": 0,
+            "ok": False,
+            "error": (
+                "HTTP 403: missing administration:read permission for actions/runners "
+                "(Must have admin rights to Repository.)"
+            ),
+        }
+    ]
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 1900.0, "failures": 1}]
+
+    board.now[0] = 1899.0
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 1
+    assert len(board.lines) == 1
+    assert board.pool()["reads"][0]["read_at"] == 1000.0
+
+    board.now[0] = 1900.0
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 2
+    assert len(board.lines) == 1
+    assert board.pool()["reads"][0]["read_at"] == 1900.0
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 3700.0, "failures": 2}]
+
+    board.now[0] = 3699.0
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 2
+
+    board.now[0] = 3700.0
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 3
+    assert len(board.lines) == 1
+    assert board.pool()["reads"][0]["read_at"] == 3700.0
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 7300.0, "failures": 3}]
+
+    board.now[0] = 7299.0
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 3
+
+    board.now[0] = 7300.0
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 4
+    assert len(board.lines) == 1
+    assert board.pool()["reads"][0]["read_at"] == 7300.0
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 10900.0, "failures": 4}]
+
+
+def test_permission_403_backoff_persists_across_dispatcher_restart(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = _forbidden_403()
+    board.pool_cycle(project())
+    assert len(board.lines) == 1
+
+    restarted_lines: list[str] = []
+    restarted_github = GitHub()
+    restarted_github.pool[POOL_REPO] = _forbidden_403()
+    restarted = Dispatcher(
+        tmp_path / "d.db",
+        board.queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        log=restarted_lines.append,
+        ci_runs=restarted_github.run_jobs,
+        ci_job_log=restarted_github.job_log,
+        ci_pool=restarted_github.runners,
+    )
+
+    board.now[0] = 1500.0
+    restarted.poll_once(ProjectSource([project()]))
+    assert restarted_github.pool_reads == []
+    assert restarted_lines == []
+
+    board.now[0] = 1900.0
+    restarted.poll_once(ProjectSource([project()]))
+    assert restarted_github.pool_reads == [POOL_REPO]
+    assert restarted_lines == []
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 3700.0, "failures": 2}]
+
+
+def test_transient_error_on_reprobe_preserves_backoff_retries_immediately_and_avoids_duplicate_403_log(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = _forbidden_403()
+    board.pool_cycle(project())
+    assert len(board.lines) == 1
+
+    board.now[0] = 1900.0
+    board.github.pool[POOL_REPO] = RuntimeError("HTTP 502")
+    board.pool_cycle(project())
+    assert board.github.pool_reads == [POOL_REPO, POOL_REPO]
+    assert board.lines[-1] == f"ci board: {POOL_REPO} runners unavailable: RuntimeError"
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 1900.0, "failures": 1}]
+
+    board.now[0] = 1901.0
+    board.github.pool[POOL_REPO] = _forbidden_403()
+    board.pool_cycle(project())
+    assert len(board.github.pool_reads) == 3
+    assert sum("missing administration:read" in line for line in board.lines) == 1
+    assert _backoff_rows(board) == [{"repo": POOL_REPO, "retry_at": 3701.0, "failures": 2}]
+
+
+def test_pool_recovery_after_403_clears_backoff_populates_runners_and_clears_machine_fault(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = _forbidden_403(api_message=None)
+    board.pool_cycle(project())
+    assert board.pool()["reads"][0]["error"] == (
+        "HTTP 403: missing administration:read permission for actions/runners"
+    )
+    failing_snapshot = collect_snapshot(tmp_path / "d.db", tmp_path / "poll.log", now=board.now[0])
+    assert [fault.kind for fault in needs_model(failing_snapshot).faults] == ["ci-pool"]
+
+    board.now[0] = 1900.0
+    board.github.pool[POOL_REPO] = POOL
+    board.pool_cycle(project())
+
+    assert _backoff_rows(board) == []
+    pool = board.pool()
+    assert pool["state"] == "live"
+    assert pool["reads"] == [
+        {"repo": POOL_REPO, "read_at": 1900.0, "age_seconds": 0, "ok": True, "error": None}
+    ]
+    assert len(pool["runners"]) == len(POOL)
+    recovered_snapshot = collect_snapshot(tmp_path / "d.db", tmp_path / "poll.log", now=board.now[0])
+    assert [fault.kind for fault in needs_model(recovered_snapshot).faults] == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_name"),
+    [
+        (
+            GitHubAdapterError(
+                "gh exited 1: API rate limit exceeded (HTTP 403)",
+                http_status=403,
+                api_message="API rate limit exceeded",
+                rate_limited=True,
+            ),
+            "GitHubAdapterError",
+        ),
+        (
+            GitHubAdapterError(
+                "gh exited 1: HTTP 502",
+                http_status=502,
+                rate_limited=False,
+            ),
+            "GitHubAdapterError",
+        ),
+        (TimeoutError("timed out"), "TimeoutError"),
+        (QuotaDeferred("GitHub rate-limit backoff is active"), "QuotaDeferred"),
+    ],
+    ids=["rate-limit-403", "http-502", "timeout", "quota-deferred"],
+)
+def test_rate_limit_403_and_transient_errors_never_enter_backoff(
+    tmp_path: Path, exc: Exception, expected_name: str
+) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = exc
+
+    board.pool_cycle(project())
+    board.now[0] += 30.0
+    board.pool_cycle(project())
+
+    assert board.github.pool_reads == [POOL_REPO, POOL_REPO]
+    assert _backoff_rows(board) == []
+    assert board.lines == [
+        f"ci board: {POOL_REPO} runners unavailable: {expected_name}",
+        f"ci board: {POOL_REPO} runners unavailable: {expected_name}",
+    ]
+
+
+def test_orphan_backoff_row_is_pruned_when_pool_read_ages_out(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.github.pool[POOL_REPO] = _forbidden_403()
+    board.pool_cycle(project())
+    assert len(_backoff_rows(board)) == 1
+
+    board.now[0] += DAY + 1
+    board.pool_cycle(project(ci_runner=None))
+
+    assert board.pool()["reads"] == []
+    assert _backoff_rows(board) == []

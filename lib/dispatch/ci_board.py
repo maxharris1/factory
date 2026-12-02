@@ -3,14 +3,24 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
-from lib.dispatch.types import CHECK_FAILED, CheckRow, PoolRunner, RunJob, TrackedTicket
+from lib.dispatch.types import (
+    CHECK_FAILED,
+    CheckRow,
+    HttpAdapterError,
+    PoolRunner,
+    RunJob,
+    TrackedTicket,
+)
 
 RETAIN_SECONDS = 24 * 60 * 60
 HISTORY_SECONDS = 29 * 24 * 60 * 60
 RUN_READS = 3
 LOG_READS = 1
 ERROR_LIMIT = 500
+FORBIDDEN_BACKOFF_BASE_SECONDS = 15 * 60.0
+FORBIDDEN_BACKOFF_MAX_SECONDS = 60 * 60.0
 
 _FAILED = "conclusion IN ({})".format(", ".join(f"'{conclusion}'" for conclusion in CHECK_FAILED))
 _NOT_FAILED = f"NOT COALESCE({_FAILED}, 0)"
@@ -19,6 +29,7 @@ _NOT_SEEN_THIS_CYCLE = "seen_at < ?"
 # name: the lookups made for the old attempt no longer hold.
 _SAME_JOB = "ci_jobs.job_id IS excluded.job_id"
 _READ = "INSERT OR REPLACE INTO ci_pool_reads VALUES (?, ?, ?, ?)"
+_BACKOFF = "INSERT OR REPLACE INTO ci_pool_backoff VALUES (?, ?, ?)"
 _UPSERT = f"""
     INSERT INTO ci_jobs (
         repo, ticket_id, head, workflow, check_name, pr, run_id, job_id, log_url,
@@ -268,6 +279,11 @@ def _read_failures(
             )
 
 
+class _Backoff(NamedTuple):
+    retry_at: float
+    failures: int
+
+
 def read_pool(
     connect: Callable[[], sqlite3.Connection],
     repos: Sequence[str],
@@ -275,10 +291,33 @@ def read_pool(
     now: float,
     log: Callable[[str], None] | None,
 ) -> None:
+    with connect() as connection:
+        backoffs = {
+            row[0]: _Backoff(row[1], row[2])
+            for row in connection.execute("SELECT repo, retry_at, failures FROM ci_pool_backoff")
+        }
     for repo in repos:
+        prior = backoffs.get(repo)
+        if prior is not None and now < prior.retry_at:
+            continue
         try:
             pool = runners(repo)
         except Exception as exc:
+            if _is_forbidden_permission(exc):
+                failures = 1 if prior is None else prior.failures + 1
+                wait = _forbidden_backoff_seconds(failures)
+                if prior is None:
+                    _say(
+                        log,
+                        f"ci board: {repo} runners unreadable (HTTP 403, missing administration:read); "
+                        f"backing off {int(wait // 60)}m",
+                    )
+                with connect() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(_READ, (repo, now, 0, _forbidden_error(exc)))
+                    connection.execute(_BACKOFF, (repo, now + wait, failures))
+                    connection.commit()
+                continue
             _say(log, f"ci board: {repo} runners unavailable: {type(exc).__name__}")
             with connect() as connection:
                 connection.execute(_READ, (repo, now, 0, _error(exc)))
@@ -286,6 +325,7 @@ def read_pool(
         with connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(_READ, (repo, now, 1, None))
+            connection.execute("DELETE FROM ci_pool_backoff WHERE repo = ?", (repo,))
             connection.execute("DELETE FROM ci_runners WHERE repo = ?", (repo,))
             connection.executemany(
                 "INSERT OR REPLACE INTO ci_runners VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -304,8 +344,28 @@ def read_pool(
             )
             connection.commit()
     with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute("DELETE FROM ci_runners WHERE seen_at < ?", (now - RETAIN_SECONDS,))
         connection.execute("DELETE FROM ci_pool_reads WHERE read_at < ?", (now - RETAIN_SECONDS,))
+        connection.execute(
+            "DELETE FROM ci_pool_backoff WHERE repo NOT IN (SELECT repo FROM ci_pool_reads)"
+        )
+        connection.commit()
+
+
+def _is_forbidden_permission(exc: Exception) -> bool:
+    return isinstance(exc, HttpAdapterError) and exc.http_status == 403 and not exc.rate_limited
+
+
+def _forbidden_error(exc: HttpAdapterError) -> str:
+    detail = "HTTP 403: missing administration:read permission for actions/runners"
+    if exc.api_message:
+        detail = f"{detail} ({exc.api_message})"
+    return detail[:ERROR_LIMIT]
+
+
+def _forbidden_backoff_seconds(failures: int) -> float:
+    return min(FORBIDDEN_BACKOFF_BASE_SECONDS * 2 ** (failures - 1), FORBIDDEN_BACKOFF_MAX_SECONDS)
 
 
 def _error(exc: Exception) -> str:

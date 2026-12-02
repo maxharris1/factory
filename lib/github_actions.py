@@ -83,6 +83,7 @@ from lib.dispatch.types import (
     Cause,
     CheckRow,
     CIJobStatus,
+    HttpAdapterError,
     PoolRunner,
     PullReview,
     RerunOutcome,
@@ -172,7 +173,7 @@ LINEAR_NOT_REOPENED_NOTE = (
 )
 
 
-class GitHubAdapterError(ShipError):
+class GitHubAdapterError(ShipError, HttpAdapterError):
     """safe_detail defaults to the message, so a message must never hold
     gh's stdout or stderr; a wrapper passes on the inner safe_detail."""
 
