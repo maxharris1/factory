@@ -1721,6 +1721,14 @@ def _option_body(header: str, option: str) -> Callable[[ActFacts], str]:
     return lambda facts: f"{header}\n\n**Option**\n{option}\n\n{facts.words}"
 
 
+def _change_criterion_body(facts: ActFacts) -> str:
+    return (
+        f"{ANSWERS_HEADER}\n\n**Option**\nChange the criterion\n\n"
+        f"**Stop**\n{GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.plan_comment_id}\n\n"
+        f"{facts.words}"
+    )
+
+
 def _split_body(facts: ActFacts) -> str:
     link = (
         f": {GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.plan_comment_id}"
@@ -1756,6 +1764,7 @@ class ActionSpec(NamedTuple):
     head_bound: bool
     body: Callable[[ActFacts], str]
     option: str | None = None
+    stop_bound: bool = False
 
 
 # Mirrors lib/max_actions.py ACTIONS; tests/test_max_actions.py checks they match.
@@ -1767,6 +1776,7 @@ ACTIONS: dict[str, ActionSpec] = {
     "rerun-qa": ActionSpec(True, _rerun_qa_body),
     "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
     "split": ActionSpec(False, _split_body),
+    "change-criterion": ActionSpec(False, _change_criterion_body, "Change the criterion", stop_bound=True),
     "another-round": ActionSpec(False, _another_round_body),
     "overrule": ActionSpec(False, _option_body(GO_HEADER, "Overrule the finding"), "Overrule the finding"),
     "split-stop": ActionSpec(False, _option_body(CLOSE_HEADER, "Split"), "Split"),
@@ -2781,9 +2791,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             "expect_why"
         ):
             raise ApiError(409, "changed")
-        if "expect_comment_id" in payload:
+        if "expect_comment_id" in payload or spec.stop_bound:
             expected_cid = payload.get("expect_comment_id")
             if expected_cid is not None and not isinstance(expected_cid, str):
+                raise ApiError(400, "bad-comment-id")
+            if spec.stop_bound and not (isinstance(expected_cid, str) and COMMENT_ID.fullmatch(expected_cid)):
                 raise ApiError(400, "bad-comment-id")
             if wait.get("comment_id") != expected_cid:
                 raise ApiError(409, "already-answered")

@@ -68,10 +68,10 @@ def stalled_stop(tmp_path: Path) -> AppFlow:
     return capped_stop(tmp_path, stop_on="convergence", cap=4)
 
 
-def unsat_stop(tmp_path: Path) -> AppFlow:
+def unsat_stop(tmp_path: Path, verdict_id: str = "revise-1") -> AppFlow:
     flow = AppFlow(tmp_path, enabled=True)
     to_first_review(flow)
-    assert revise(flow, "1/3", "revise-1", " unsat=ac-1", body=UNSAT) == "waiting-max-unsat"
+    assert revise(flow, "1/3", verdict_id, " unsat=ac-1", body=UNSAT) == "waiting-max-unsat"
     return flow
 
 
