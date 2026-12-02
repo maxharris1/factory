@@ -37,10 +37,10 @@ to. It archives the siblings and deletes `.claimed` only while the host
 still names the job finished, nothing claimed it since and no later
 `<job-id>` or `<job-id>.cleanup` checkout exists; otherwise it finishes
 only the `.gone` tree and leaves the siblings to the later run and its own
-guards. A device that cannot scan for processes of this user with a cwd or
-open file in a folder removes nothing. A process of this user whose cwd or
-open files the scan cannot read (a non-dumpable one: ssh, an agent, a
-sandboxed shell) could be in any job folder. So while one lives, every
+guards. A device that cannot scan for processes of this user with a cwd,
+executable, open file or mapped file in a folder removes nothing. A process
+of this user whose cwd or open files the scan cannot read (a non-dumpable
+one: ssh, an agent, a sandboxed shell) could be in any job folder. So while one lives, every
 folder is kept as held-open.
 
 The runner's checkout and start claim the job first under `flock` on
@@ -222,6 +222,10 @@ class Plan:
     owned: frozenset[str] | None = None
     bots: tuple[frozenset[str], ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.dry_run and self.step == FINISH:
+            raise ValueError(f"a {FINISH} step cannot be a dry run")
+
     def own_finish(self, job_id: str) -> float:
         return self.finished_at.get(job_id, self.cutoff)
 
@@ -358,7 +362,7 @@ def _started_by_another_user(process: Path) -> bool:
 
 def _process_paths(process: Path) -> list[str] | None:
     try:
-        links = [process / "cwd", *(process / "fd").iterdir()]
+        links = [process / "cwd", process / "exe", *(process / "fd").iterdir()]
     except (FileNotFoundError, ProcessLookupError):
         return []
     except OSError:
@@ -371,6 +375,16 @@ def _process_paths(process: Path) -> list[str] | None:
             continue
         except OSError:
             return None
+    try:
+        maps = (process / "maps").read_text(errors="surrogateescape").splitlines()
+    except (FileNotFoundError, ProcessLookupError):
+        maps = []
+    except OSError:
+        return None
+    for line in maps:
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and fields[5].startswith("/"):
+            paths.append(fields[5].removesuffix(" (deleted)"))
     return paths
 
 

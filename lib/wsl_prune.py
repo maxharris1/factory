@@ -3,7 +3,8 @@
 Each class in `CLASSES` sweeps one kind of leftover under its own caps:
 
 - job-checkouts: lib/job_cleanup.py's backlog sweep (#928) over every bot
-  login of every target in machines.yml, each running
+  login and work root of every target in machines.yml (harnesses sharing
+  both are swept once), each running
   `orch prune device --jobs-root ROOT` with the owner guard, so a bot locks
   and prunes only the job dirs it owns; logins sharing a root run one after
   another, and a `not-owner` another login on that root removed or kept is
@@ -26,11 +27,12 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   prune creates when missing as the producer does; an entry whose lock is
   held stays.
 - tmp: this user's top-level `/tmp` entries untouched 6 h. System entries
-  (`.*-unix`, `systemd-private-*`, `ssh-*`, `tmux-*`, `orch-ssh-*`), a tree
-  holding a socket, a name containing a queued or running job id, and a tree
-  with another user's file stay; the qa-scratch roots, lock files and other
-  users' entries are not listed. Active job ids come from orch.db once per
-  run; when it cannot be read the class fails and removes nothing.
+  (`.*-unix`, `systemd-private-*`, `ssh-*`, `tmux-*`, `orch-ssh-*`,
+  `snap-private-tmp`, `wsl*`, `.wsl*`), a tree holding a socket, a name
+  containing a queued or running job id, and a tree with another user's file
+  stay; an entry that is, holds or sits inside a qa-scratch root, lock files
+  and other users' entries are not listed. Active job ids come from orch.db
+  once per run; when it cannot be read the class fails and removes nothing.
 - npm: `~/.npm/_cacache` while over 1 GiB; `_npx/*` untouched 7 d.
 - playwright: `~/.cache/ms-playwright/<browser>-<rev>` untouched 7 d, except
   each browser's newest rev.
@@ -108,7 +110,7 @@ import traceback
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -124,7 +126,8 @@ DEVICE_MARK = "orch-prune:"
 QA_CLAUDE = Path("factory-work") / "qa-claude"
 TMP = Path("/tmp")
 TMP_AGE = 6 * 3600
-TMP_SYSTEM = (".*-unix", "systemd-private-*", "ssh-*", "tmux-*", "orch-ssh-*")
+TMP_SYSTEM = (".*-unix", "systemd-private-*", "ssh-*", "tmux-*", "orch-ssh-*", "snap-private-tmp",
+              "wsl*", ".wsl*")
 GIB = 2**30
 DAY = 86400
 
@@ -224,9 +227,12 @@ def jobs_script(target: Target, owner_guard: bool) -> str:
 
 def _job_checkouts(ctx: HostContext) -> ClassResult:
     config = health.load_machines(ctx.machines)
+    logins: dict[tuple[str, str, str], Target] = {}
+    for target in targets(config):
+        logins.setdefault((target.device, target.remote.user, target.remote.workdir_root), target)
     outcomes = job_cleanup.run(ctx.db, config, ctx.transport, now=ctx.now,
                                grace_hours=job_cleanup.DEFAULT_GRACE_HOURS, dry_run=ctx.dry_run,
-                               sweep=targets(config), script=jobs_script)
+                               sweep=list(logins.values()), script=jobs_script)
     claimed: dict[tuple[str, str], set[str]] = {}
     for target, outcome in outcomes:
         if not isinstance(outcome, str):
@@ -402,14 +408,17 @@ def _qa_scratch(ctx: Context) -> ClassResult:
 def _tmp(ctx: Context) -> ClassResult:
     if ctx.active is None:
         return ClassResult.of({}, {str(TMP): "error: active jobs unknown"}, ctx.dry_run, [])
-    scratch = {TMP / name for name in QA_LOCKS} | {_docker_root()}
+    scratch = {path for root in (*(TMP / name for name in QA_LOCKS), _docker_root())
+               for path in (root, Path(os.path.realpath(root)))}
     return _settle(ctx, [
         Candidate(TMP, entry.name,
                   "system" if any(fnmatch.fnmatchcase(entry.name, name) for name in TMP_SYSTEM)
                   else "active-job" if any(job_id in entry.name for job_id in ctx.active)
                   else None,
                   under_lock=(functools.partial(_tmp_reason, entry, ctx.now),))
-        for entry in _children(TMP) if entry not in scratch and _mine(entry)])
+        for entry in _children(TMP) if _mine(entry) and not any(
+            root.is_relative_to(path) or path.is_relative_to(root)
+            for root in scratch for path in (entry, Path(os.path.realpath(entry))))])
 
 
 def _npm(ctx: Context) -> ClassResult:
@@ -828,13 +837,14 @@ def report_lines(report: RunReport, *, verbose: bool) -> list[str]:
 USAGE = """\
 orch prune run [--dry-run] [--only CLASS]... [-v] [--db PATH] [--machines PATH]
 orch prune device [--dry-run] [--active IDS]  (run over a bot's ssh login by bot-homes)
-orch prune device --jobs-root DIR  (job-checkouts; reads the host's plan as JSON on stdin)
+orch prune device --jobs-root DIR [--dry-run]  (job-checkouts; reads the host's plan as JSON on stdin)
 """
 
 
-def _device_jobs(root: Path) -> int:
+def _device_jobs(root: Path, dry_run: bool) -> int:
     try:
         plan = job_cleanup.Plan.parse(sys.stdin.read())
+        plan = replace(plan, dry_run=plan.dry_run or dry_run)
     except (ValueError, KeyError, TypeError) as exc:
         print(f"orch prune device: bad plan: {exc}", file=sys.stderr)
         return 2
@@ -873,7 +883,7 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         return exc.code if isinstance(exc.code, int) else 2
     if args.command == "device":
         if args.jobs_root is not None:
-            return _device_jobs(args.jobs_root)
+            return _device_jobs(args.jobs_root, args.dry_run)
         active = None if args.active is None else frozenset(filter(None, args.active.split(",")))
         print(DEVICE_MARK, device_step(Context(clock(), args.dry_run, active)), flush=True)
         return 0

@@ -36,6 +36,7 @@ from tests.test_job_cleanup import (
     add_process,
     database,
     fake_proc,
+    flock_on_path,
     job_folder,
     machines,
     work_root,
@@ -1879,3 +1880,126 @@ def test_bot_logins_sharing_a_root_each_prune_their_own_jobs_without_not_owner_n
     assert not any(folder.exists() for folder in folders)
     assert "not-owner" not in out
     assert "2 removed, 0 kept" in class_line(out, "job-checkouts")
+
+
+def test_tmp_keeps_an_entry_whose_file_a_process_runs_or_maps(tmp_path: Path, capsys,
+                                                               monkeypatch) -> None:
+    database(tmp_path, [])
+    tmp = sticky_tmp()
+    ran = entry(tmp / "ran", 7)
+    mapped = entry(tmp / "mapped", 7)
+    other = entry(tmp / "other", 7)
+    proc = fake_proc(tmp_path / "busy", {"1": ("0", tmp_path / "busy")})
+    process = add_process(proc, "2", "1", tmp_path)
+    (process / "exe").symlink_to(ran / "blob")
+    (process / "maps").write_text(
+        "00400000-00452000 r-xp 00000000 08:02 173521 /usr/bin/true\n"
+        f"7f00-7f01 r--p 00000000 08:02 173522 {mapped / 'blob'} (deleted)\n"
+        "7ffd-7ffe rw-p 00000000 00:00 0 [stack]\n")
+    monkeypatch.setattr(job_cleanup, "PROC", proc)
+
+    code, out = prune(tmp_path, capsys, "--only", "tmp", "-v")
+
+    assert code == 0, out
+    assert ran.is_dir() and mapped.is_dir() and not other.exists()
+    assert kept_lines(out, "tmp") == {str(ran): "held-open", str(mapped): "held-open"}
+
+
+def test_tmp_leaves_a_docker_scratch_root_nested_under_tmp_to_qa_scratch(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    database(tmp_path, [])
+    tmp = sticky_tmp()
+    monkeypatch.setenv("ORCH_QA_DOCKER_WORK_ROOT", str(tmp / "custom" / "docker"))
+    lane = entry(tmp / "custom" / "docker" / "lane", 7)
+    os.utime(tmp / "custom" / "docker", (NOW - 7 * HOUR,) * 2)
+    os.utime(tmp / "custom", (NOW - 7 * HOUR,) * 2)
+
+    for dry in (["--dry-run"], []):
+        code, out = prune(tmp_path, capsys, "--only", "qa-scratch", "--only", "tmp", "-v", *dry)
+
+        assert code == 0, out
+        assert (lane / "blob").is_file()
+        assert kept_lines(out, "qa-scratch") == {str(lane): "young"}
+        assert removed_keys(out, "tmp") == set() and kept_lines(out, "tmp") == {}
+
+
+def test_tmp_keeps_wsl_system_entries_this_user_owns(tmp_path: Path, capsys) -> None:
+    database(tmp_path, [])
+    tmp = sticky_tmp()
+    system = [entry(tmp / name, 7) for name in ("snap-private-tmp", "wsl-session", ".wsl-session")]
+
+    code, out = prune(tmp_path, capsys, "--only", "tmp", "-v")
+
+    assert code == 0, out
+    assert all(path.is_dir() for path in system)
+    assert kept_lines(out, "tmp") == {str(path): "system" for path in system}
+
+
+def test_prune_device_dry_run_flag_holds_a_live_plan_without_touching_the_checkout(
+        tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    job_folder(root, "demo")
+    before = snapshot(root)
+    plan = Plan(frozenset({"demo"}), NOW - 6 * HOUR, False, unlink_lock=True)
+
+    code, out = as_login(tmp_path / "home", ["device", "--jobs-root", str(root), "--dry-run"],
+                         plan.to_json())
+
+    assert code == 0, out
+    report = job_cleanup.Report.parse(wsl_prune._marked(out, job_cleanup.MARK))
+    assert report.dry_run and set(report.removed) == {"demo"}
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]], ids=["plan-dry", "plan-and-flag-dry"])
+def test_prune_device_rejects_a_dry_run_finish_plan(tmp_path: Path, capsys, flags) -> None:
+    root = tmp_path / "work"
+    job_folder(root, "demo")
+    before = snapshot(root)
+    plan = {"finished": ["demo"], "cutoff": NOW - 6 * HOUR, "dry_run": True,
+            "step": job_cleanup.FINISH}
+
+    code, out = as_login(tmp_path / "home", ["device", "--jobs-root", str(root), *flags],
+                         json.dumps(plan))
+
+    assert code == 2
+    assert job_cleanup.MARK not in out and "bad plan" in capsys.readouterr().err
+    assert snapshot(root) == before
+
+
+def test_prune_device_rejects_a_live_finish_plan_under_the_dry_run_flag(tmp_path: Path,
+                                                                        capsys) -> None:
+    root = tmp_path / "work"
+    job_folder(root, "demo")
+    before = snapshot(root)
+    plan = Plan(frozenset({"demo"}), NOW - 6 * HOUR, False, job_cleanup.FINISH)
+
+    code, out = as_login(tmp_path / "home", ["device", "--jobs-root", str(root), "--dry-run"],
+                         plan.to_json())
+
+    assert code == 2
+    assert job_cleanup.MARK not in out and "bad plan" in capsys.readouterr().err
+    assert snapshot(root) == before
+
+
+def test_harnesses_sharing_one_login_and_root_count_a_checkout_once(tmp_path: Path, capsys,
+                                                                     monkeypatch) -> None:
+    config = orch_host_machines(tmp_path)
+    config = replace(config, devices=(replace(config.devices[0], ssh_user="shared",
+                                              workdir_root=f"{tmp_path}/pc/shared/work"),))
+    folder = job_folder(tmp_path / "pc" / "shared" / "work", "done1")
+    database(tmp_path, [("done1", "t1", "done", OLD)])
+
+    code, dry, dry_logins = run_bot_homes(tmp_path, capsys, monkeypatch, "--only",
+                                          "job-checkouts", "--dry-run", config=config)
+    assert code == 0, dry
+    assert folder.exists()
+    code, real, real_logins = run_bot_homes(tmp_path, capsys, monkeypatch, "--only",
+                                            "job-checkouts", config=config)
+
+    assert code == 0, real
+    assert not folder.exists()
+    assert "1 removed, 0 kept" in class_line(dry, "job-checkouts")
+    assert "1 removed, 0 kept" in class_line(real, "job-checkouts")
+    assert freed(dry, "job-checkouts") == freed(real, "job-checkouts") > 0
+    assert len(dry_logins.calls) == 1 and len(real_logins.calls) == 2
