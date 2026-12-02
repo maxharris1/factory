@@ -126,6 +126,7 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
     {name: option._asdict() for name, option in OPTIONS.items()}
     | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
 )).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound])).replace(
+    "__INBOX_STOP__", _script_json([name for name, spec in ACTIONS.items() if spec.stop_bound])).replace(
     "__INBOX_CAUSES__", _script_json([
         {"key": cause.key, "title": cause.title, "reasons": cause.reasons,
          "link": cause.link and {"href": cause.link[0], "label": cause.link[1]},

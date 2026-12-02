@@ -56,6 +56,7 @@ class ActionSpec:
     applies: frozenset[Why]
     head_bound: bool = False
     idle: bool = False
+    stop_bound: bool = False
 
 
 ACTIONS: dict[ActionName, ActionSpec] = {
@@ -64,7 +65,7 @@ ACTIONS: dict[ActionName, ActionSpec] = {
     "rerun-qa": ActionSpec("Re-run QA", frozenset({"visual-qa-review"}), head_bound=True),
     "approve-plan": ActionSpec("Approve plan as-is", frozenset({"plan-size"})),
     "split": ActionSpec("Split", frozenset({"plan-size"})),
-    "change-criterion": ActionSpec("Change the criterion", frozenset({"unsat"}), idle=True),
+    "change-criterion": ActionSpec("Change the criterion", frozenset({"unsat"}), idle=True, stop_bound=True),
     "another-round": ActionSpec("Another round", frozenset({"capped", "repeat-stop", "unsat"})),
     "overrule": ActionSpec("Overrule the finding", frozenset({"repeat-stop", "capped"}), idle=True),
     "split-stop": ActionSpec("Split", frozenset({"repeat-stop", "capped", "unsat"}), idle=True),

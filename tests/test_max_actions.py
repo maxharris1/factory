@@ -40,6 +40,7 @@ from tests.test_dispatcher import (
 )
 from tests.test_repeat import (
     MAX,
+    UNSAT,
     assert_rereviewed,
     capped_stop,
     decisions,
@@ -48,6 +49,9 @@ from tests.test_repeat import (
     unsat_stop,
     work,
 )
+from tests.test_dispatcher import GO as GO_COMMENT
+from tests.test_rounds_and_caps import HEADS
+from tests.test_unsatisfiable_criterion import park_with_ready_starts_review, revise
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_PATH = ROOT / "deploy" / "factory-dashboard-http.py"
@@ -106,6 +110,12 @@ def test_the_server_binds_the_same_actions_to_a_head() -> None:
     assert {name for name, item in server.ACTIONS.items() if item.head_bound} == {
         name for name, item in ACTIONS.items() if item.head_bound
     }
+
+
+def test_the_server_binds_the_same_actions_to_a_stop() -> None:
+    assert {name for name, item in server.ACTIONS.items() if item.stop_bound} == {
+        name for name, item in ACTIONS.items() if item.stop_bound
+    } == {"change-criterion"}
 
 
 GO = {"kind": "go", "from": "approver", "role": "approver", "state": "building"}
@@ -426,7 +436,7 @@ def test_changing_the_criterion_resumes_the_review_at_the_same_round_without_a_f
     flow = unsat_stop(tmp_path)
     before = work(flow)
 
-    assert flow.post("criterion", body("change-criterion", words), MAX) == "resumed-review"
+    assert flow.post("criterion", body("change-criterion", words, plan_comment_id="revise-1"), MAX) == "resumed-review"
 
     assert flow.state()["workflow_state"] == "review"
     assert work(flow) == {**before, "review": before["review"] + 1}
@@ -443,6 +453,55 @@ def test_changing_the_criterion_with_empty_words_is_refused(tmp_path: Path) -> N
     assert flow.state()["workflow_state"] == "waiting-max"
     assert work(flow) == before
     assert decisions(flow) == []
+
+
+@pytest.mark.parametrize("stop", [None, "revise-0"], ids=["no-stop", "other-stop"])
+def test_changing_the_criterion_without_naming_this_stop_is_refused(tmp_path: Path, stop: str | None) -> None:
+    flow = unsat_stop(tmp_path)
+    before = work(flow)
+
+    assert flow.post("criterion", body("change-criterion", NEW_WORDING, plan_comment_id=stop), MAX) == (
+        "rejected-criterion-stop"
+    )
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert work(flow) == before
+    assert decisions(flow) == []
+
+
+def test_a_criterion_draft_for_a_resolved_stop_does_not_answer_the_next_stop(tmp_path: Path) -> None:
+    flow = unsat_stop(tmp_path)
+    draft = body("change-criterion", "ac-1 should allow 10 participants.", plan_comment_id="revise-1")
+    assert flow.post("criterion-1", draft, MAX) == "resumed-review"
+    flow.finish("codex")
+    assert revise(flow, "1/3", "revise-2", " unsat=ac-2", body=UNSAT) == "waiting-max-unsat"
+    before = work(flow)
+    answered = decisions(flow)
+
+    assert flow.post("criterion-again", draft, MAX) == "rejected-criterion-stop"
+
+    assert (flow.state()["workflow_state"], flow.state()["paused_question_id"]) == ("waiting-max", "revise-2")
+    assert work(flow) == before
+    assert decisions(flow) == answered
+    assert "revise-2" not in {row["question_id"] for row in answered}
+
+
+@pytest.mark.job_bound
+@pytest.mark.parametrize("resume", [
+    body("change-criterion", NEW_WORDING, plan_comment_id="unsat-1"),
+    GO_COMMENT.format(state="planning"),
+], ids=["change-criterion", "go"])
+def test_a_resumed_review_reviews_the_head_the_pr_moved_to(tmp_path: Path, resume: str) -> None:
+    flow = park_with_ready_starts_review(tmp_path)
+    assert flow.ready(HEADS[2]) == "ready-while-unsat"
+
+    assert flow.post("resume", resume, MAX) == "resumed-review"
+
+    review = flow.finish("codex")
+    assert review.request.head == HEADS[2]
+    fixes = work(flow)["fix"]
+    assert revise(flow, "1/3", f"handoff-{review.id}") == "queued-review-fix"
+    assert work(flow)["fix"] == fixes + 1
 
 
 @pytest.mark.parametrize("make", [repeat_stop, capped_stop], ids=["repeat", "capped"])
@@ -490,6 +549,8 @@ def _post_from_snapshot(snapshot: dict, action: str, words: str = "Proceed.") ->
         "expect_why": row["wait"]["why"],
         "words": words,
     }
+    if server.ACTIONS[action].stop_bound:
+        payload["expect_comment_id"] = row["wait"]["comment_id"]
     server.SnapshotHandler._post_act(handler, FakeActions(), session, payload)
     assert len(posted) == 1
     return posted[0]
@@ -506,7 +567,7 @@ def _job_state(flow, job_id: str) -> str:
     (repeat_stop, "split-stop", "clarify", "rejected-split-state"),
     (capped_stop, "split-stop", "capped", "rejected-split-state"),
     (unsat_stop, "split-stop", "clarify", "rejected-split-state"),
-    (unsat_stop, "change-criterion", "clarify", "rejected-criterion-state"),
+    (lambda tmp_path: unsat_stop(tmp_path, "7001"), "change-criterion", "clarify", "rejected-criterion-state"),
     (repeat_stop, "hand-off", "clarify", "rejected-handoff-state"),
 ], ids=["repeat-overrule", "capped-overrule", "repeat-split", "capped-split", "unsat-split", "unsat-criterion",
         "repeat-handoff"])

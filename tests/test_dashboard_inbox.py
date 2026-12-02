@@ -767,6 +767,19 @@ def test_the_change_the_criterion_words_box_asks_for_the_new_wording(tmp_path: P
 
 
 @needs_node
+def test_a_criterion_change_names_the_stop_it_was_opened_for_after_a_poll(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id="101",
+                                      actions=("change-criterion", "another-round")))
+    later = _bumped(snapshot)
+    later["tickets"][0]["wait"]["comment_id"] = "102"
+    api = SESSION | {ACT_URL: {"status": 409, "body": {"error": "already-answered"}}}
+    out = _send(tmp_path, snapshot, api, "change-criterion", "ac-1 allows 10 participants.",
+                [["poll", later], ["settle", None]])
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert (post["body"]["action"], post["body"]["expect_comment_id"]) == ("change-criterion", "101")
+
+
+@needs_node
 def test_send_is_enabled_once_words_are_typed(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("close",)))
     out = _card(tmp_path, snapshot, SESSION, [["press", ["data-act", "close"]], ["settle", None], ["type", "  "],
