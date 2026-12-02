@@ -15,14 +15,17 @@ a.in-own:hover{box-shadow:inset 0 0 0 1px #7dcfff}
 .in-yours{grid-column:1/-1;min-width:0;display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px}
 .in-yours[hidden],.in-driver[hidden]{display:none}
 .in-driver{grid-column:1/-1;min-width:0;display:flex;flex-direction:column;gap:12px}
-.in-dr-lede{margin:0;font-size:13px;color:#a9b1d6}
-.in-cause{padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.in-dr-lede{margin:0;font-size:14px;color:#a9b1d6}
+.in-cause{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
 .in-cause-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 12px}
-.in-cause-n{font:600 16px var(--mono);color:#ff9e64}
-.in-cause-title{margin:0;font-size:15px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
-.in-cause-link{margin-left:auto;font:12px var(--mono);color:#7dcfff}
-.in-what{display:block}
-.in-who{display:block}
+.in-cause-n{font-family:var(--mono);font-size:20px;font-weight:600;letter-spacing:-0.02em;font-variant-numeric:tabular-nums;color:var(--text)}
+.in-cause-title{margin:0;min-width:0;font-size:16px;font-weight:500;color:var(--text);overflow-wrap:anywhere}
+.in-cause-link{margin-left:auto;display:inline-block;padding:7px 14px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 var(--mono);text-decoration:none}
+.in-cause-link:hover{border-color:#7dcfff}
+.in-cause-link:focus-visible{outline:2px solid #7dcfff;outline-offset:2px}
+.in-cause-head+.in-fact{margin-top:8px}
+.in-cause .in-fact+.in-fact .in-fv{color:#a9b1d6}
+.in-what,.in-who{display:block}
 .in-dr-more{margin:0;font:12px var(--mono);color:var(--muted)}
 .in-list{flex:1 1 380px;min-width:0;max-width:480px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
 .in-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:12px 14px 6px}
@@ -113,4 +116,7 @@ button.in-opt[aria-expanded="true"]{background:#292e42;box-shadow:inset 0 0 0 1p
 .in-ask{padding:10px 12px}
 .in-ask-text{font-size:16px}
 .in-opt{flex:1 1 90px;justify-content:center;min-height:44px;box-sizing:border-box}
-.in-act-send,.in-card-head a{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center}}
+.in-cause{padding:14px 12px}
+.in-cause-link{margin-left:0;max-width:100%;overflow-wrap:anywhere}
+.in-fk,.in-fv{flex:1 1 100%}
+.in-act-send,.in-card-head a,.in-cause-link{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center}}
