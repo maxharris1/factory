@@ -801,6 +801,7 @@ class DetailMixin:
         source: str | None = None,
         size_flag: dict[str, int] | None = None,
         resume_answer_ids: tuple[str, ...] = (),
+        workflow_state: str | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> str:
         if round_number is not None and cap is None:
@@ -825,6 +826,8 @@ class DetailMixin:
             "head": head,
             "project_bot": ticket.grok_bot,
         }
+        if action == "fix":
+            context["workflow_state"] = workflow_state or "fixing"
         if instruction is not None:
             context["instruction"] = instruction
         if source is not None:

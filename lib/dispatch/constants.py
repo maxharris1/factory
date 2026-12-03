@@ -76,6 +76,7 @@ MERGED_BEFORE_HANDOFF = "merged before handoff"
 LINEAR_HANDOFF_QUERY = "orch:v1 kind=brief OR orch:v1 kind=go"
 REVISE_ROUND_STATES = ("review", "awaiting-ok")
 APPROVE_ROUND_STATES = (*REVISE_ROUND_STATES, "fixing", "merge-queue", "waiting-external", "ship")
+FIX_REPLAY_STATES: frozenset[str] = frozenset({"building", "fixing", "awaiting-ok"})
 GROK_WAKE_REASONS = (
     "blocked",
     "capped",
@@ -107,9 +108,18 @@ RETRY_REJECTION_NOTES = {
     "rejected-retry-no-reason": "a retry needs Max's reason in the comment body",
     "rejected-retry-not-stuck": "the ticket is not stuck; nothing to retry",
     "rejected-retry-job-active": (
-        "a job is already queued or running for the ticket; nothing to retry"
+        "a job is already queued, running, or still releasing its slot for the ticket;"
+        " nothing to retry"
     ),
-    "rejected-retry-stopped": "the ticket was stopped by an approver; retry cannot clear it",
+    "rejected-retry-stopped": "the retry comment predates the approver stop",
+    "rejected-retry-over-cap": (
+        "the ticket has reached its review round cap; approve an extra round with go"
+        " instead of retrying"
+    ),
+    "rejected-retry-no-head": "the ticket has no PR head for the replayed job",
+    "rejected-retry-not-approved": (
+        "the ticket no longer has an active merge-queue approval to update"
+    ),
     REJECTED_QA_NO_SCENARIOS: (
         "the ticket has no live QA scenarios to run; add QA scenarios before re-running QA"
     ),

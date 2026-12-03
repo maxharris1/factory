@@ -22,6 +22,7 @@ from lib.dispatch.constants import (
     CI_STALE_REASON,
     CI_STALE_SECONDS,
     CI_WAIT_REASONS,
+    FIX_REPLAY_STATES,
     HARNESS_WORK,
     LOCAL_GATE_WAITING,
     SHIP_ERROR_LIMIT,
@@ -309,7 +310,13 @@ class ReadyMixin:
                 and ticket.mergeable_state == "dirty"
                 and not self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
             ):
-                return False, self._queue_base_update(ticket, comment, head, review_round)
+                return False, self._queue_base_update(
+                    ticket,
+                    comment,
+                    head,
+                    review_round,
+                    workflow_state=state if state in FIX_REPLAY_STATES else "fixing",
+                )
             if covering is not None:
                 return False, "approved-ci-pending"
             if not ticket.factory.start_before_ci:
@@ -377,8 +384,20 @@ class ReadyMixin:
         if result.cause == "infra" and self._ci_fix_finished(dedupe_key, comment):
             self._flag_infra_blocked(ticket, head, result)
             return False, CI_INFRA_WAIT
+        fix_state = (
+            "fixing"
+            if reentry is not None or rereview
+            else (state if state in FIX_REPLAY_STATES else "fixing")
+        )
         self._queue_ci_fix(
-            ticket, comment, head, result, review_round, generation, dedupe_key=dedupe_key
+            ticket,
+            comment,
+            head,
+            result,
+            review_round,
+            generation,
+            dedupe_key=dedupe_key,
+            workflow_state=fix_state,
         )
         if rereview:
             self._leave_merge_queue(ticket, "update-ci-red")
@@ -935,7 +954,8 @@ class ReadyMixin:
         result = ticket.ci.get(head) if head is not None else None
         if head is None or result is None or result.status != "failure":
             return
-        if self._review_context(ticket)[0] not in _AFTER_BUILD_STATES or self._is_stuck(ticket):
+        current_state = self._review_context(ticket)[0]
+        if current_state not in _AFTER_BUILD_STATES or self._is_stuck(ticket):
             return
         if self._handed_off_by_max(*key):
             return
@@ -975,6 +995,7 @@ class ReadyMixin:
                 self._completed_round(ticket),
                 generation,
                 dedupe_key=self._ci_fix_dedupe_key(ticket, head, generation),
+                workflow_state="awaiting-ok" if current_state == "awaiting-ok" else "fixing",
             )
             outcome = "CI fix queued"
         if self.log is not None:
@@ -1215,6 +1236,7 @@ class ReadyMixin:
         generation: int,
         *,
         dedupe_key: str,
+        workflow_state: str = "fixing",
     ) -> None:
         self._enqueue_or_flag(
             ticket,
@@ -1234,6 +1256,7 @@ class ReadyMixin:
                     head=head,
                     round_number=review_round + 1,
                     instruction=result.log or f"CI failed on {head}",
+                    workflow_state=workflow_state,
                 ),
             ),
             dedupe_key=dedupe_key,

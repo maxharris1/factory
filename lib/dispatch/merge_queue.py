@@ -77,6 +77,8 @@ class MergeQueueMixin:
         comment: Comment,
         head: str,
         review_round: int,
+        *,
+        workflow_state: str = "fixing",
     ) -> str:
         """#255: GitHub runs no pull_request CI on a conflicting PR, so the
         ready at head would wait on CI forever. Once the grace has passed
@@ -91,6 +93,7 @@ class MergeQueueMixin:
             review_round,
             f"The PR conflicts with {ticket.factory.base_branch}, so GitHub "
             f"ran no CI on {head}: merge {ticket.factory.base_branch} in.",
+            workflow_state=workflow_state,
         )
         return "ci-pending-base-update"
 
@@ -101,11 +104,20 @@ class MergeQueueMixin:
         head: str,
         review_round: int,
         instruction: str,
+        *,
+        workflow_state: str = "fixing",
     ) -> None:
         self._enqueue_or_flag(
             ticket,
             comment,
-            self._base_update_request(ticket, comment, head, review_round, instruction),
+            self._base_update_request(
+                ticket,
+                comment,
+                head,
+                review_round,
+                instruction,
+                workflow_state=workflow_state,
+            ),
             dedupe_key=_base_update_key(ticket, head),
         )
 
@@ -116,6 +128,8 @@ class MergeQueueMixin:
         head: str,
         review_round: int,
         instruction: str,
+        *,
+        workflow_state: str = "fixing",
     ) -> JobRequest:
         return JobRequest(
             repo=ticket.repo,
@@ -133,6 +147,7 @@ class MergeQueueMixin:
                 round_number=review_round + 1,
                 instruction=instruction,
                 kind="merge-only",
+                workflow_state=workflow_state,
             ),
         )
 

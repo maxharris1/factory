@@ -9311,7 +9311,7 @@ def test_mark_stuck_and_wake_preserves_stopped_park(tmp_path: Path) -> None:
     assert grok.jobs == []
 
 
-def test_retry_refuses_stopped_ticket_for_predating_and_newer_retries(tmp_path: Path) -> None:
+def test_retry_refuses_predating_and_replays_newer_on_stopped_ticket(tmp_path: Path) -> None:
     now = [70.0]
     dispatcher, queue = setup(tmp_path, now=now)
     seed_state(queue, state="building")
@@ -9343,10 +9343,12 @@ def test_retry_refuses_stopped_ticket_for_predating_and_newer_retries(tmp_path: 
     newer = retry("retry-new", created_at=110)
     dispatcher.process(ticket(predating, newer))
 
-    assert handled_outcome(queue, "retry-new") == "rejected-retry-stopped"
-    assert queue.claim("claude") is None
+    assert handled_outcome(queue, "retry-new") == "queued-retry-build"
     row = ticket_row(queue)
-    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert (row["stuck"], row["stuck_reason"], row["stuck_since"]) == (0, None, None)
+    replayed = queue.claim("claude")
+    assert replayed is not None
+    assert (replayed.request.action, replayed.request.attempt) == ("build", 1)
 
 
 def test_retry_still_resumes_non_stopped_stuck_ticket(tmp_path: Path) -> None:
