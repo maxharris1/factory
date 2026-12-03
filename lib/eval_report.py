@@ -176,7 +176,7 @@ from lib.load import Finding
 from lib.orch_yml import load_orch_yml
 from lib.pricing import resolve_cost
 from lib.rule_engine import GRANT_RULES, RULE_NAMES
-from lib.schema import AUT0_REPO, routed_effort_applies
+from lib.schema import AUT0_REPO, EFFORTS, MODEL_TOKEN, routed_effort_applies, routed_slot
 
 EventKind = Literal["enter", "comment", "wake", "end"]
 RiskName = Literal["low", "high"]
@@ -2853,17 +2853,15 @@ def _parse_detail(raw: object) -> dict[str, object]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _routed_slot(detail: dict[str, object], action: str) -> tuple[str | None, str | None, str | None]:
-    routing = detail.get("routing")
-    if not isinstance(routing, dict):
-        return None, None, None
+def _routed_harness(routing: Mapping[str, object], action: str, plan_mode: object = None) -> str | None:
     if action == "review":
-        side, expected = "reviewer", routing.get("reviewer")
-    elif action == "plan" and _known_text(routing.get("planner")):
-        side, expected = "plan", routing.get("planner")
-    else:
-        side, expected = "builder", routing.get("builder")
-    return _known_text(expected), _known_text(routing.get(f"{side}_model")), _known_text(routing.get(f"{side}_effort"))
+        return _known_text(routing.get("reviewer"))
+    if action == "plan":
+        if isinstance(routing.get("planner"), str):
+            return _known_text(routing.get("planner"))
+        if plan_mode == "light":
+            return None
+    return _known_text(routing.get("builder"))
 
 
 def _finite_elapsed(value: object) -> float | None:
@@ -2996,6 +2994,9 @@ def _model_scorecard(
 
     exp_cols = _columns(connection, "job_exposure") if "job_exposure" in tables else set()
     exp_join = "LEFT JOIN job_exposure e ON e.job_id = j.id" if "job_id" in exp_cols else ""
+    exp_present = "e.job_id IS NOT NULL" if exp_join else "0"
+    has_exp_model_col = bool(exp_join and "model" in exp_cols)
+    has_exp_effort_col = bool(exp_join and "effort" in exp_cols)
     exp_fields = ", ".join(f"e.{c}" if exp_join and c in exp_cols else "NULL" for c in ("harness", "model", "effort"))
 
     tel_cols = _columns(connection, "job_telemetry") if "job_telemetry" in tables else set()
@@ -3012,28 +3013,67 @@ def _model_scorecard(
     marks = ", ".join("?" for _ in actions)
     query = (
         f"SELECT lower(j.repo), j.ticket_id, j.action, j.state, {recipient_col}, {detail_col}, "
-        f"{exp_fields}, {tel_present}, {tel_fields} FROM jobs j {exp_join} {tel_join} "
+        f"{exp_present}, {exp_fields}, {tel_present}, {tel_fields} FROM jobs j {exp_join} {tel_join} "
         f"WHERE j.state IN ('done', 'failed') AND j.action IN ({marks}) AND {clause}"
     )
 
     groups: dict[tuple[str, str, str, str], list[_ScorecardJob]] = defaultdict(list)
     for (
         repo, ticket_id, action, state, recipient, raw_detail,
-        exp_harness, exp_model, exp_effort,
+        has_exposure, exp_harness, exp_model, exp_effort,
         has_telemetry, tel_harness, elapsed_seconds, cost_usd, cost_estimated,
         tokens_unknown, t_in, cached, t_out,
     ) in connection.execute(query, (*actions, *bounds)):
         detail = _parse_detail(raw_detail)
         if detail.get("kind") == "merge-only":
             continue
-        routed_harness, routed_model, routed_effort = _routed_slot(detail, str(action))
-        harness = _known_text(exp_harness) or _known_text(tel_harness) or _known_text(recipient) or routed_harness or "unknown"
-        if routed_harness and harness != "unknown" and routed_harness != harness:
+        action_str = str(action)
+        routing = detail.get("routing")
+        routing_dict = routing if isinstance(routing, dict) else None
+        plan_mode = detail.get("plan_mode")
+        harness = (
+            _known_text(exp_harness)
+            or _known_text(tel_harness)
+            or _known_text(recipient)
+            or (_routed_harness(routing_dict, action_str, plan_mode) if routing_dict else None)
+            or "unknown"
+        )
+        raw_model, raw_effort = (
+            routed_slot(routing_dict, action=action_str, harness=harness, plan_mode=plan_mode)
+            if routing_dict and harness != "unknown"
+            else (None, None)
+        )
+        model_arg = raw_model if isinstance(raw_model, str) else None
+        effort_arg = raw_effort if isinstance(raw_effort, str) else None
+        if (model_arg is not None and MODEL_TOKEN.fullmatch(model_arg) is None) or (
+            effort_arg is not None and effort_arg not in EFFORTS
+        ):
             routed_model = routed_effort = None
-        model = _known_text(exp_model) or routed_model or "unknown"
-        if not routed_effort_applies(harness, model):
-            routed_effort = None
-        effort = _known_text(exp_effort) or routed_effort or "unknown"
+        else:
+            routed_model = _known_text(model_arg)
+            routed_effort = _known_text(effort_arg)
+
+        observed_model = _known_text(exp_model)
+        observed_effort = _known_text(exp_effort)
+        exposure_recorded_model = bool(has_exposure and has_exp_model_col)
+        exposure_recorded_effort = bool(has_exposure and has_exp_effort_col)
+        model = (observed_model if exposure_recorded_model else routed_model) or "unknown"
+        if exposure_recorded_effort:
+            effort = observed_effort or "unknown"
+        elif (
+            routed_effort is not None
+            and routed_effort_applies(harness, routed_model)
+            and (
+                not exposure_recorded_model
+                or (
+                    observed_model is not None
+                    and (routed_model is None or observed_model.lower() == routed_model.lower())
+                )
+            )
+        ):
+            effort = routed_effort
+        else:
+            effort = "unknown"
 
         shadow_usd: float | None = None
         if has_telemetry:
@@ -3043,7 +3083,7 @@ def _model_scorecard(
                 tokens_unknown=tokens_unknown, tokens_in=c_in, tokens_cached=c_cached, tokens_out=c_out,
             ).cost_usd
 
-        groups[(_SCORECARD_ROLES[str(action)], harness, model, effort)].append(
+        groups[(_SCORECARD_ROLES[action_str], harness, model, effort)].append(
             _ScorecardJob((str(repo).lower(), str(ticket_id)), str(state), _finite_elapsed(elapsed_seconds), shadow_usd)
         )
 

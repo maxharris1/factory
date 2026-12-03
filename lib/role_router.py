@@ -31,12 +31,17 @@ from lib import exposure, harnesses
 from lib.factory_md import FactoryConfig, FactoryRouting, resolved_family
 from lib.load import Finding, load_yaml
 from lib.pstack_pin import ROOT
-from lib.schema import EFFORT_OPTION_HARNESSES, GEMINI_MODELS_WITHOUT_EFFORT
+from lib.schema import (
+    EFFORT_OPTION_HARNESSES,
+    EFFORTS,
+    GEMINI_MODELS_WITHOUT_EFFORT,
+    MODEL_TOKEN,
+    routed_slot,
+)
 
 ROUTING_PATH = Path("config") / "routing.yml"
 
 BUDGETS: tuple[str, ...] = ("unlimited", "large", "medium", "small")
-EFFORTS: tuple[str, ...] = ("max", "xhigh", "high", "medium", "low")
 _EFFORT_RANK: dict[str, int] = {name: idx for idx, name in enumerate(EFFORTS)}
 EFFORT_CEILING_BY_BUDGET: dict[str, str] = {
     "unlimited": "max",
@@ -68,7 +73,7 @@ _ROLE_SET = frozenset(ROLE_SLOTS)
 
 _TOP_KEYS = frozenset({"budget", "roles", "budget_overrides", "shares"})
 _CANDIDATE_KEYS = frozenset({"harness", "model", "effort"})
-_MODEL_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_MODEL_TOKEN = MODEL_TOKEN
 _GOOGLE_WORD = re.compile(r"^gemini(?=$|[-._:0-9])")
 _SHARE_HARNESSES = frozenset({"gemini"})
 _SHARE_FIELDS: Mapping[str, Literal["fraction", "count"]] = MappingProxyType({
@@ -1359,25 +1364,6 @@ def launched_argv(command: Sequence[str], *, harness: str, model: str | None, ef
     if not routing_reaches(command, harness):
         return list(command)
     return apply_argv_flags(command, harness=harness, model=model, effort=effort)
-
-
-def routed_slot(
-    routing: dict, *, action: object, harness: str, plan_mode: object = None
-) -> tuple[object, object]:
-    """The (model, effort) a job's routing names for the harness that runs it."""
-    side = "reviewer" if action == "review" else "builder"
-    side_harness = routing.get(side)
-    if side_harness is not None and side_harness != harness:
-        return None, None
-    if action == "plan":
-        planner = routing.get("planner")
-        if isinstance(planner, str):
-            if planner != harness:
-                return None, None
-            return routing.get("plan_model"), routing.get("plan_effort")
-        if plan_mode == "light":
-            return None, None
-    return routing.get(f"{side}_model"), routing.get(f"{side}_effort")
 
 
 def routing_argv_for_detail(

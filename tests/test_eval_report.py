@@ -1456,7 +1456,6 @@ def test_model_scorecard_aggregates_roles_dimensions_and_verdicts(tmp_path: Path
         db.executemany(
             "INSERT INTO job_exposure VALUES (?, ?, ?, ?)",
             [
-                ("p1", "unknown", "UNKNOWN", " "),
                 ("b1", "claude", "claude-sonnet-4-6", "medium"),
                 ("f1", "claude", "claude-sonnet-4-6", "medium"),
                 ("r1", "codex", "gpt-5.4", "xhigh"),
@@ -1898,14 +1897,281 @@ def test_model_scorecard_effort_matches_launcher_support(tmp_path: Path) -> None
             [
                 ("j-flash", "1", "gemini", flash_build),
                 ("j-neon", "2", "gemini", neon_build),
-                ("j-cursor", "3", "cursor", cursor_build),
+                ("j-neon-recorded", "3", "gemini", neon_build),
+                ("j-cursor", "4", "cursor", cursor_build),
             ],
         )
-        db.execute("INSERT INTO job_exposure VALUES ('j-neon', 'gemini', 'gemini-4-neon', 'unknown')")
+        db.execute("INSERT INTO job_exposure VALUES ('j-neon-recorded', 'gemini', 'gemini-4-neon', 'unknown')")
 
-    rows = {(row.harness, row.model): row.effort for row in build_metrics(path).model_scorecard}
-    assert rows == {
-        ("cursor", "claude-opus-4-6"): "unknown",
-        ("gemini", "gemini-3.8-flash"): "unknown",
-        ("gemini", "gemini-4-neon"): "high",
-    }
+    assert [(row.harness, row.model, row.effort, row.jobs) for row in build_metrics(path).model_scorecard] == [
+        ("cursor", "claude-opus-4-6", "unknown", 1),
+        ("gemini", "gemini-3.8-flash", "unknown", 1),
+        ("gemini", "gemini-4-neon", "high", 1),
+        ("gemini", "gemini-4-neon", "unknown", 1),
+    ]
+
+
+def test_model_scorecard_gemini_flash_telemetry_model_replacement_keeps_unknown_effort(tmp_path: Path) -> None:
+    import io
+
+    from lib import exposure, harnesses, telemetry
+    from lib.queue import JobRequest, SQLiteJobQueue
+    from lib.role_router import routing_argv_for_detail
+
+    detail = json.dumps(
+        {
+            "action": "review",
+            "routing": {
+                "reviewer": "gemini",
+                "reviewer_model": "gemini-3.8-flash",
+                "reviewer_effort": "medium",
+            },
+        }
+    )
+    launched = routing_argv_for_detail(["agy", "--effort", "low", "-p", "-"], harness="gemini", detail=detail)
+    assert launched == ["agy", "--model", "gemini-3.8-flash", "-p", "-"]
+    recorded = exposure.gather(
+        argv=launched,
+        harness="gemini",
+        brief=None,
+        host="box",
+        factory_root=None,
+        shell=lambda _script, _args: None,
+        launch_dir=None,
+    )
+    assert (recorded.harness, recorded.model, recorded.effort) == ("gemini", "gemini-3.8-flash", "unknown")
+
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    job = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="8",
+            action="review",
+            recipient="gemini",
+            source_comment_id="ready-8",
+            timeout_seconds=1800,
+            detail=detail,
+        ),
+        dedupe_key="review:8",
+    )
+    claimed = queue.claim("gemini")
+    assert claimed is not None and claimed.id == job.id
+    with queue.connect() as db:
+        exposure.ensure_table(db)
+        exposure.write(db, job.id, recorded, 100.0)
+
+    init_line = (ROOT / "tests" / "fixtures" / "telemetry" / "agy_stream.jsonl").read_bytes().splitlines(keepends=True)[0]
+    clock = iter(range(101, 200))
+    session = telemetry.Session(
+        connect=queue.connect,
+        job_id=job.id,
+        bot="gemini-bot",
+        repo="owner/repo",
+        harness="gemini",
+        flags=harnesses.get("gemini").stream_flags(launched),
+        raw_log=None,
+        scrub=telemetry.Scrubber({}),
+        log=lambda _message: None,
+        stdout=io.BytesIO(),
+        clock=lambda: float(next(clock)),
+    )
+    session.consume(io.BytesIO(init_line))
+    session.finish(0)
+    queue.finish(job.id, owner="gemini", handoff_comment_id="verdict-8")
+
+    with queue.connect() as db:
+        final = exposure.read(db, job.id)
+    assert final is not None and (final.model, final.effort) == ("gemini-3.1-pro", "unknown")
+
+    metrics = build_metrics(queue.path)
+    assert [(r.role, r.harness, r.model, r.effort) for r in metrics.model_scorecard] == [
+        ("review", "gemini", "gemini-3.1-pro", "unknown")
+    ]
+    payload = json.loads(render_metrics_json(metrics))["model_scorecard"]
+    assert [(r["role"], r["harness"], r["model"], r["effort"]) for r in payload] == [
+        ("review", "gemini", "gemini-3.1-pro", "unknown")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("action", "harness", "argv", "routing", "expected"),
+    [
+        (
+            "build",
+            "claude",
+            ["env", "claude", "-p", "--model", "claude-sonnet-4-6"],
+            {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+            ("build", "claude", "claude-sonnet-4-6", "unknown"),
+        ),
+        (
+            "build",
+            "claude",
+            ["env", "claude", "-p", "--model", "claude-opus-5-5"],
+            {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+            ("build", "claude", "claude-opus-5-5", "unknown"),
+        ),
+        (
+            "build",
+            "claude",
+            ["env", "claude", "-p"],
+            {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+            ("build", "claude", "unknown", "unknown"),
+        ),
+        (
+            "review",
+            "codex",
+            ["env", "codex", "exec", "--model", "gpt-5.4"],
+            {"reviewer": "codex", "reviewer_model": "gpt-6.2-sol", "reviewer_effort": "high"},
+            ("review", "codex", "gpt-5.4", "unknown"),
+        ),
+        (
+            "build",
+            "claude",
+            ["bash", "run.sh"],
+            {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+            ("build", "claude", "unknown", "unknown"),
+        ),
+        (
+            "build",
+            "claude",
+            ["claude", "-p"],
+            {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+            ("build", "claude", "claude-opus-5-5", "high"),
+        ),
+    ],
+)
+def test_model_scorecard_wrapper_launch_never_backfills_unlaunched_routed_effort(
+    tmp_path: Path,
+    action: str,
+    harness: str,
+    argv: list[str],
+    routing: dict[str, str],
+    expected: tuple[str, str, str, str],
+) -> None:
+    from lib import exposure
+    from lib.queue import JobRequest, SQLiteJobQueue
+    from lib.role_router import routing_argv_for_detail
+
+    detail = json.dumps({"action": action, "routing": routing})
+    launched = routing_argv_for_detail(argv, harness=harness, detail=detail)
+    recorded = exposure.gather(
+        argv=launched,
+        harness=harness,
+        brief=None,
+        host="box",
+        factory_root=None,
+        shell=lambda _script, _args: None,
+        launch_dir=None,
+    )
+
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    job = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="9",
+            action=action,
+            recipient=harness,
+            source_comment_id="go-9",
+            timeout_seconds=1800,
+            detail=detail,
+        ),
+        dedupe_key=f"{action}:9",
+    )
+    claimed = queue.claim(harness)
+    assert claimed is not None and claimed.id == job.id
+    with queue.connect() as db:
+        exposure.ensure_table(db)
+        exposure.write(db, job.id, recorded, 100.0)
+    queue.finish(job.id, owner=harness, handoff_comment_id="done-9")
+
+    metrics = build_metrics(queue.path)
+    assert [(r.role, r.harness, r.model, r.effort) for r in metrics.model_scorecard] == [expected]
+
+
+def test_model_scorecard_legacy_exposure_without_effort_column_guards_fallback(tmp_path: Path) -> None:
+    legacy = tmp_path / "legacy_no_effort.db"
+    flash_review = json.dumps(
+        {"action": "review", "routing": {"reviewer": "gemini", "reviewer_model": "gemini-3.8-flash", "reviewer_effort": "medium"}}
+    )
+    opus_build = json.dumps(
+        {"action": "build", "routing": {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"}}
+    )
+    with sqlite3.connect(legacy) as db:
+        db.executescript(
+            """
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, repo TEXT NOT NULL, ticket_id TEXT NOT NULL, action TEXT NOT NULL,
+                recipient TEXT, source_comment_id TEXT, head TEXT, state TEXT NOT NULL, detail TEXT, created_at REAL NOT NULL
+            );
+            CREATE TABLE job_exposure (job_id TEXT PRIMARY KEY, model TEXT);
+            """
+        )
+        db.executemany(
+            "INSERT INTO jobs VALUES (?, 'owner/repo', ?, ?, ?, NULL, NULL, 'done', ?, 100.0)",
+            [
+                ("j-flash-pro", "1", "review", "gemini", flash_review),
+                ("j-env-mismatch", "2", "build", "claude", opus_build),
+                ("j-match", "3", "build", "claude", opus_build),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO job_exposure VALUES (?, ?)",
+            [
+                ("j-flash-pro", "gemini-3.1-pro"),
+                ("j-env-mismatch", "claude-sonnet-4-6"),
+                ("j-match", "claude-opus-5-5"),
+            ],
+        )
+
+    assert [(r.role, r.harness, r.model, r.effort) for r in build_metrics(legacy).model_scorecard] == [
+        ("build", "claude", "claude-opus-5-5", "high"),
+        ("build", "claude", "claude-sonnet-4-6", "unknown"),
+        ("review", "gemini", "gemini-3.1-pro", "unknown"),
+    ]
+
+
+def test_model_scorecard_missing_exposure_fallback_matches_router_validation(tmp_path: Path) -> None:
+    missing = tmp_path / "missing_exposure.db"
+    plan_light = json.dumps(
+        {
+            "action": "plan",
+            "plan_mode": "light",
+            "routing": {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+        }
+    )
+    plan_no_effort = json.dumps(
+        {
+            "action": "plan",
+            "routing": {
+                "planner": "claude",
+                "plan_model": "claude-opus-4-6",
+                "builder": "claude",
+                "builder_model": "claude-sonnet-4-6",
+                "builder_effort": "medium",
+            },
+        }
+    )
+    bad_effort = json.dumps(
+        {"action": "build", "routing": {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "turbo"}}
+    )
+    bad_model = json.dumps(
+        {"action": "build", "routing": {"builder": "claude", "builder_model": "--bad model", "builder_effort": "high"}}
+    )
+    with sqlite3.connect(missing) as db:
+        _seed_scorecard_schema(db)
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) "
+            "VALUES (?, 'owner/repo', ?, ?, 'claude', 'done', ?, 100.0)",
+            [
+                ("j-plan-light", "1", "plan", plan_light),
+                ("j-plan-no-effort", "2", "plan", plan_no_effort),
+                ("j-bad-effort", "3", "build", bad_effort),
+                ("j-bad-model", "4", "build", bad_model),
+            ],
+        )
+
+    assert [(r.role, r.harness, r.model, r.effort, r.jobs) for r in build_metrics(missing).model_scorecard] == [
+        ("plan", "claude", "claude-opus-4-6", "unknown", 1),
+        ("plan", "claude", "unknown", "unknown", 1),
+        ("build", "claude", "unknown", "unknown", 2),
+    ]
