@@ -10,8 +10,16 @@ from lib import attention, item_owner
 from lib.dashboard import collect_snapshot, redact
 from lib.dispatch.schema import StateSchema
 from lib.dispatch.transitions import write_workflow_state
+from lib.dispatcher import Dispatcher
+from lib.grok_delivery import PullDriverDelivery
+from lib.orch_yml import DriverInbox, Project
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake, finish_wake
-from lib.queue import Job, JobRequest, SQLiteJobQueue
+from lib.pr_title import SOURCES_TABLE
+from lib.queue import ACTIONS, Job, JobRequest, SQLiteJobQueue
+from lib.schema import AUT0_REPO
+from tests.test_account_doctor import poller
+from tests.test_dispatcher import TRUSTED_LOGINS, FakeReviewActions, RaisingGrokDelivery
+from tests.test_driver_inbox import InboxIssue
 from tests.test_ship_hold import (
     HEAD as HOLD_HEAD,
     NEW_HEAD as HOLD_NEW_HEAD,
@@ -1240,3 +1248,888 @@ def test_plan_events_sql_triggers_clear_waiting_max_size_and_keep_unrelated(tmp_
             (REPO,),
         )
         assert item_owner.current_owner(connection, REPO, "80", item_owner.WAIT_SUBJECT) is None
+
+
+_DEFAULT_EXPECT = object()
+
+
+def _pass_request(
+    request_id: str,
+    ticket_id: str,
+    *,
+    repo: str = REPO,
+    actor: str = "maxharris1",
+    subject: str = item_owner.WAIT_SUBJECT,
+    expect: object = _DEFAULT_EXPECT,
+    note: str = "",
+) -> item_owner.OwnerPassRequest:
+    if expect is _DEFAULT_EXPECT:
+        expect = {"state": "waiting-max", "why": "question", "comment_id": "q-101"} if subject == item_owner.WAIT_SUBJECT else None
+    return item_owner.OwnerPassRequest(
+        id=request_id,
+        actor=actor,
+        requested_at="2026-12-02T20:00:00Z",
+        repo=repo,
+        ticket_id=ticket_id,
+        subject=subject,
+        expect=expect,
+        note=note,
+    )
+
+
+def _pass_jobs(db: Path) -> list[sqlite3.Row]:
+    with _connect(db) as connection:
+        return list(
+            connection.execute(
+                "SELECT * FROM jobs WHERE action = 'passed-to-driver' ORDER BY created_at, id"
+            ).fetchall()
+        )
+
+
+def test_pass_sets_driver_and_queues_one_wake(tmp_path: Path) -> None:
+    assert "passed-to-driver" in ACTIONS
+    db, queue = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "101", repo=MIXED_REPO, state="waiting-max", paused_question_id="q-101")
+
+    req = _pass_request("req-pass-0001-abcdef", "101", repo=REPO, note="use the simpler default")
+    outcome = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW)
+
+    assert outcome.result == "applied"
+    assert outcome.error is None
+    assert outcome.previous == "approver"
+    assert outcome.new == "driver"
+    assert outcome.actor == "maxharris1"
+    assert outcome.wake_job_id is not None
+
+    with _connect(db) as connection:
+        rec = item_owner.current_owner(connection, MIXED_REPO, "101", item_owner.WAIT_SUBJECT)
+    assert rec is not None
+    assert rec.owner == "driver"
+    assert rec.note == "use the simpler default"
+    assert rec.set_by == "maxharris1"
+    assert rec.set_at == NOW
+    assert rec.request_id == req.id
+    assert rec.wake_job_id == outcome.wake_job_id
+
+    jobs = _pass_jobs(db)
+    assert len(jobs) == 1
+    job_row = jobs[0]
+    assert job_row["id"] == outcome.wake_job_id
+    assert job_row["repo"] == MIXED_REPO
+    assert job_row["ticket_id"] == "101"
+    assert job_row["recipient"] == "grok"
+    assert job_row["dedupe_key"] == item_owner.pass_dedupe_key(req.id)
+    assert job_row["source_comment_id"] == item_owner.pass_dedupe_key(req.id)
+    assert job_row["timeout_seconds"] == item_owner.WAKE_TIMEOUT_SECONDS
+    detail = json.loads(job_row["detail"])
+    assert set(detail) == {"subject", "state", "why", "comment_id", "note", "by", "detail", "link"}
+    assert detail["subject"] == "wait"
+    assert detail["state"] == "waiting-max"
+    assert detail["why"] == "question"
+    assert detail["comment_id"] == "q-101"
+    assert detail["note"] == "use the simpler default"
+    assert detail["by"] == "maxharris1"
+    assert detail["link"] == f"https://github.com/{MIXED_REPO}/pull/101"
+    for phrase in ("maxharris1", MIXED_REPO, "101", "question", "q-101", "use the simpler default", "normal handoffs"):
+        assert phrase in detail["detail"]
+
+    snap_before = _snapshot(tmp_path, db)
+    ticket_before = {row["ticket_id"]: row for row in snap_before["tickets"]}["101"]
+    assert ticket_before["owner"] == {
+        "who": "driver",
+        "note": "use the simpler default",
+        "by": "maxharris1",
+        "at": NOW,
+        "wake": None,
+    }
+
+    dispatcher = Dispatcher(
+        db,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=PullDriverDelivery(),
+    )
+    dispatcher._deliver_grok_jobs(set())
+
+    claimed = claim_next(db, claimer="driver-orch", now=lambda: NOW + 5)
+    assert claimed is not None
+    assert claimed.job_id == outcome.wake_job_id
+    assert claimed.wake["action"] == "passed-to-driver"
+    assert claimed.wake["ticket_id"] == "101"
+    claimed_detail = json.loads(claimed.wake["detail"])
+    assert claimed_detail["comment_id"] == "q-101"
+    assert claimed_detail["note"] == "use the simpler default"
+
+    snap_after = _snapshot(tmp_path, db)
+    ticket_after = {row["ticket_id"]: row for row in snap_after["tickets"]}["101"]
+    assert ticket_after["owner"]["wake"] == {
+        "pull_state": "claimed",
+        "claimed_by": "driver-orch",
+        "claimed_at": NOW + 5,
+        "finished_at": None,
+        "result": None,
+    }
+
+
+def test_second_pass_is_refused_already_passed_and_queues_nothing(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "102", state="waiting-max", paused_question_id="q-101")
+
+    first = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-0001-abcdef", "102", note="first tab"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    second = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-0002-abcdef", "102", note="second tab"),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+
+    assert first.result == "applied"
+    assert second == item_owner.PassOutcome(
+        result="refused",
+        error="already-passed",
+        previous="driver",
+        new="driver",
+        actor="maxharris1",
+        wake_job_id=None,
+    )
+    assert len(_pass_jobs(db)) == 1
+    with _connect(db) as connection:
+        rows = connection.execute("SELECT * FROM item_owner").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["note"] == "first tab"
+
+
+def test_replayed_pass_after_crash_queues_nothing(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "103", state="waiting-max", paused_question_id="q-101")
+
+    req = _pass_request("req-pass-replay-0001", "103", note="initial pass")
+    first = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW)
+    assert first.result == "applied"
+    assert first.wake_job_id is not None
+
+    replay_same_state = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW + 5)
+    assert replay_same_state == first
+    assert len(_pass_jobs(db)) == 1
+
+    with _connect(db) as connection:
+        taken = _record_wait(
+            connection,
+            "103",
+            owner="approver",
+            note="max took back",
+            set_by="maxharris1",
+            set_at=NOW + 10,
+            request_id="req-take-0001",
+        )
+
+    replay_after_take = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW + 15)
+    assert replay_after_take == first
+    assert len(_pass_jobs(db)) == 1
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, REPO, "103", item_owner.WAIT_SUBJECT) == taken
+
+    with _connect(db) as connection:
+        assert write_workflow_state(connection, REPO, "103", "building", source="test", at=NOW + 20)
+        assert item_owner.current_owner(connection, REPO, "103", item_owner.WAIT_SUBJECT) is None
+
+    replay_after_clear = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW + 25)
+    assert replay_after_clear == first
+    assert len(_pass_jobs(db)) == 1
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, REPO, "103", item_owner.WAIT_SUBJECT) is None
+
+
+def test_pass_after_take_queues_a_new_wake_with_the_new_note(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "104", state="waiting-max", paused_question_id="q-101")
+
+    first = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-flip-0001", "104", note="first note"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    with _connect(db) as connection:
+        _record_wait(
+            connection,
+            "104",
+            owner="approver",
+            note="taking a look",
+            set_by="maxharris1",
+            set_at=NOW + 10,
+            request_id="req-take-flip-0001",
+        )
+    second = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-flip-0002", "104", note="second note"),
+        approver="maxharris1",
+        now=NOW + 20,
+    )
+
+    assert first.result == "applied"
+    assert second.result == "applied"
+    assert second.wake_job_id is not None
+    assert second.wake_job_id != first.wake_job_id
+    jobs = _pass_jobs(db)
+    assert len(jobs) == 2
+    assert json.loads(jobs[1]["detail"])["note"] == "second note"
+    with _connect(db) as connection:
+        rec = item_owner.current_owner(connection, REPO, "104", item_owner.WAIT_SUBJECT)
+    assert rec is not None
+    assert rec.owner == "driver"
+    assert rec.note == "second note"
+    assert rec.wake_job_id == second.wake_job_id
+
+
+def test_pass_on_flag_defaults_to_already_passed_and_succeeds_after_take(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "105", state="building")
+        attention.raise_flag(connection, (REPO, "105", "ship-failed"), "merge failed", NOW - 30)
+
+    subject = item_owner.flag_subject("ship-failed")
+    for idx, expect in enumerate(
+        (None, {}, {"reason": "ship-failed"}, {"state": None, "why": "ship-failed", "comment_id": None}),
+        start=1,
+    ):
+        refused = item_owner.apply_pass(
+            db,
+            _pass_request(f"req-flag-def-{idx:04d}", "105", subject=subject, expect=expect),
+            approver="maxharris1",
+            now=NOW,
+        )
+        assert refused == item_owner.PassOutcome(
+            result="refused",
+            error="already-passed",
+            previous="driver",
+            new="driver",
+            actor="maxharris1",
+            wake_job_id=None,
+        )
+    assert _pass_jobs(db) == []
+
+    stale_reason = item_owner.apply_pass(
+        db,
+        _pass_request("req-flag-stale-0001", "105", subject=subject, expect={"reason": "other"}),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert stale_reason == item_owner.PassOutcome("refused", "changed", None, None, "maxharris1")
+
+    stale_why = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-flag-stale-0002",
+            "105",
+            subject=subject,
+            expect={"state": None, "why": "other", "comment_id": None},
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert stale_why == item_owner.PassOutcome("refused", "changed", None, None, "maxharris1")
+
+    with _connect(db) as connection:
+        _record_flag(connection, "105", "ship-failed", owner="approver", set_by="maxharris1", request_id="take-f1")
+
+    applied = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-flag-pass-0001",
+            "105",
+            subject=subject,
+            expect={"reason": "ship-failed"},
+            note="retry merge",
+        ),
+        approver="maxharris1",
+        now=NOW + 5,
+    )
+    assert applied.result == "applied"
+    assert applied.previous == "approver"
+    assert applied.new == "driver"
+    assert applied.wake_job_id is not None
+
+    jobs = _pass_jobs(db)
+    assert len(jobs) == 1
+    detail = json.loads(jobs[0]["detail"])
+    assert detail["subject"] == "flag:ship-failed"
+    assert detail["state"] == "building"
+    assert detail["why"] == "ship-failed"
+    assert detail["comment_id"] is None
+    assert detail["note"] == "retry merge"
+
+    missing = item_owner.apply_pass(
+        db,
+        _pass_request("req-flag-miss-0001", "105", subject=item_owner.flag_subject("ci-silent"), expect=None),
+        approver="maxharris1",
+        now=NOW + 6,
+    )
+    assert missing == item_owner.PassOutcome("refused", "not-waiting", None, None, "maxharris1")
+
+
+def test_pass_redacts_secret_in_note_and_allows_empty_note(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "106", state="waiting-max", paused_question_id="q-101")
+        _seed_ticket(connection, "107", state="waiting-max", paused_question_id="q-101")
+
+    too_long = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-long-0001", "106", note="x" * (item_owner.NOTE_LIMIT + 1)),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert too_long == item_owner.PassOutcome("refused", "bad-note", None, None, "maxharris1")
+    assert _pass_jobs(db) == []
+
+    with_secret = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-sec-0001", "106", note=f"  use {SECRET} now  "),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert with_secret.result == "applied"
+    with _connect(db) as connection:
+        rec = item_owner.current_owner(connection, REPO, "106", item_owner.WAIT_SUBJECT)
+    assert rec is not None
+    assert SECRET not in rec.note
+    assert rec.note == redact(f"use {SECRET} now")
+    job_detail = json.loads(_pass_jobs(db)[0]["detail"])
+    assert SECRET not in json.dumps(job_detail)
+    assert job_detail["note"] == rec.note
+
+    empty_note = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-emp-0001", "107", note=""),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+    assert empty_note.result == "applied"
+    empty_detail = json.loads(_pass_jobs(db)[1]["detail"])
+    assert empty_detail["note"] == ""
+    assert "no note" in empty_detail["detail"]
+
+
+def test_pass_refuses_stale_expect_non_waiting_and_non_approver(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "108", state="waiting-max", paused_question_id="q-101")
+        _seed_ticket(connection, "109", state="building", stuck=0)
+
+    non_approver = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-auth-0001", "108", actor=f"bot {SECRET}"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert non_approver == item_owner.PassOutcome("refused", "not-approver", None, None, "(other)")
+
+    for idx, bad_expect in enumerate(
+        (
+            None,
+            {},
+            {"state": "waiting-max", "why": "question"},
+            {"state": "waiting-max", "why": "question", "comment_id": 123},
+            {"state": 1, "why": "question", "comment_id": None},
+        ),
+        start=1,
+    ):
+        bad = item_owner.apply_pass(
+            db,
+            _pass_request(f"req-pass-bexp-{idx:04d}", "108", expect=bad_expect),
+            approver="maxharris1",
+            now=NOW,
+        )
+        assert bad == item_owner.PassOutcome("refused", "bad-expect", None, None, "maxharris1")
+
+    for idx, bad_flag_expect in enumerate(
+        (
+            "ship-failed",
+            {"reason": 123},
+            {"state": "building", "why": "ship-failed", "comment_id": None},
+            {"extra": "key"},
+        ),
+        start=1,
+    ):
+        bad = item_owner.apply_pass(
+            db,
+            _pass_request(
+                f"req-flag-bexp-{idx:04d}",
+                "108",
+                subject=item_owner.flag_subject("ship-failed"),
+                expect=bad_flag_expect,
+            ),
+            approver="maxharris1",
+            now=NOW,
+        )
+        assert bad == item_owner.PassOutcome("refused", "bad-expect", None, None, "maxharris1")
+
+    for idx, stale in enumerate(
+        (
+            {"state": "awaiting-ok", "why": "question", "comment_id": "q-101"},
+            {"state": "waiting-max", "why": "plan-size", "comment_id": "q-101"},
+            {"state": "waiting-max", "why": "question", "comment_id": "q-999"},
+        ),
+        start=1,
+    ):
+        changed = item_owner.apply_pass(
+            db,
+            _pass_request(f"req-pass-chg-{idx:04d}", "108", expect=stale),
+            approver="maxharris1",
+            now=NOW,
+        )
+        assert changed == item_owner.PassOutcome("refused", "changed", None, None, "maxharris1")
+
+    not_waiting = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-nw-0001", "109"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert not_waiting == item_owner.PassOutcome("refused", "not-waiting", None, None, "maxharris1")
+
+    missing = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-miss-0001", "999"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert missing == item_owner.PassOutcome("refused", "not-waiting", None, None, "maxharris1")
+    assert _pass_jobs(db) == []
+
+
+def test_passed_to_driver_failed_job_is_marked_handled_by_t6_without_retry(tmp_path: Path) -> None:
+    world = poller(tmp_path, sign_ins=False)
+    world.dispatcher.grok_delivery = RaisingGrokDelivery(OSError("webhook down"))
+    db = Path(world.queue.path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "110", repo="owner/factory", state="waiting-max", paused_question_id="q-101")
+
+    outcome = item_owner.apply_pass(
+        db,
+        _pass_request("req-pass-t6-0001", "110", repo="owner/factory", note="decide it"),
+        approver="maxharris1",
+        now=60.0,
+    )
+    assert outcome.result == "applied"
+
+    world.poll(60.0)
+    for at in (item_owner.WAKE_TIMEOUT_SECONDS + 60.0, item_owner.WAKE_TIMEOUT_SECONDS + 120.0):
+        world.poll(at)
+        with _connect(db) as connection:
+            rows = [
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT action, state, failure_handled, attempt FROM jobs ORDER BY created_at"
+                )
+            ]
+        assert rows == [("passed-to-driver", "failed", 1, 1)]
+
+
+def test_pass_refusal_leaves_older_db_without_item_owner_and_replay_checks_subject(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "legacy.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    refused = item_owner.apply_pass(
+        db,
+        _pass_request("req-legacy-unauth-1", "111", actor="claude-bot"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert refused == item_owner.PassOutcome("refused", "not-approver", None, None, "(other)")
+    with _connect(db) as connection:
+        row = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_owner'"
+        ).fetchone()
+    assert row is None
+
+    db2, _ = _init_db(tmp_path / "replay-subject")
+    with _connect(db2) as connection:
+        _seed_ticket(connection, "112", state="waiting-max", paused_question_id="q-101")
+    first = item_owner.apply_pass(
+        db2,
+        _pass_request("req-subj-0001-abcdef", "112", note="take this"),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert first.result == "applied"
+    with _connect(db2) as connection:
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'building', paused_question_id = NULL "
+            "WHERE repo = ? AND ticket_id = '112'",
+            (REPO,),
+        )
+    wrong_subject = item_owner.apply_pass(
+        db2,
+        _pass_request(
+            "req-subj-0001-abcdef",
+            "112",
+            subject=item_owner.flag_subject("ship-failed"),
+        ),
+        approver="maxharris1",
+        now=NOW + 5,
+    )
+    assert wrong_subject == item_owner.PassOutcome("refused", "not-waiting", None, None, "maxharris1")
+    assert len(_pass_jobs(db2)) == 1
+
+
+def test_pass_dedupe_dropped_flag_preserves_flag_history_and_refuses_repeat(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "120", state="building")
+        attention.raise_flag(connection, (REPO, "120", attention.DEDUPE_DROPPED), "dropped", NOW - 30)
+        taken = _record_flag(
+            connection,
+            "120",
+            attention.DEDUPE_DROPPED,
+            owner="approver",
+            note="checking dropped job",
+            set_by="maxharris1",
+            set_at=NOW - 10,
+            request_id="req-take-dd-0001",
+        )
+
+    subject = item_owner.flag_subject(attention.DEDUPE_DROPPED)
+    first = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-dd-0001",
+            "120",
+            subject=subject,
+            expect={"reason": attention.DEDUPE_DROPPED},
+            note="requeue the dropped step",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    second = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-dd-0002",
+            "120",
+            subject=subject,
+            expect={"reason": attention.DEDUPE_DROPPED},
+            note="second tab",
+        ),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+
+    assert first.result == "applied"
+    assert first.error is None
+    assert first.wake_job_id is not None
+    assert second == item_owner.PassOutcome(
+        result="refused",
+        error="already-passed",
+        previous="driver",
+        new="driver",
+        actor="maxharris1",
+        wake_job_id=None,
+    )
+    assert len(_pass_jobs(db)) == 1
+    with _connect(db) as connection:
+        flags = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT repo, ticket_id, reason FROM needs_attention ORDER BY reason"
+            ).fetchall()
+        ]
+        history = [
+            (row["owner"], row["request_id"], row["wake_job_id"])
+            for row in connection.execute(
+                "SELECT owner, request_id, wake_job_id FROM item_owner "
+                "WHERE lower(repo) = ? AND ticket_id = '120' AND subject = ? ORDER BY seq",
+                (REPO, subject),
+            ).fetchall()
+        ]
+    assert flags == [(REPO, "120", attention.DEDUPE_DROPPED)]
+    assert history == [
+        ("approver", taken.request_id, None),
+        ("driver", "req-pass-dd-0001", first.wake_job_id),
+    ]
+
+
+def test_pass_wait_and_other_flag_preserve_unrelated_dedupe_dropped_flag(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "121", state="waiting-max", paused_question_id="q-121")
+        attention.raise_flag(connection, (REPO, "121", attention.DEDUPE_DROPPED), "dropped", NOW - 40)
+        attention.raise_flag(connection, (REPO, "121", "ship-failed"), "merge failed", NOW - 30)
+        dd_owner = _record_flag(
+            connection,
+            "121",
+            attention.DEDUPE_DROPPED,
+            owner="approver",
+            set_by="maxharris1",
+            set_at=NOW - 20,
+            request_id="req-take-dd-121",
+        )
+        _record_flag(
+            connection,
+            "121",
+            "ship-failed",
+            owner="approver",
+            set_by="maxharris1",
+            set_at=NOW - 15,
+            request_id="req-take-sf-121",
+        )
+
+    wait_pass = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-wait-121",
+            "121",
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-121"},
+            note="answer the question",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    flag_pass = item_owner.apply_pass(
+        db,
+        _pass_request(
+            "req-pass-sf-121",
+            "121",
+            subject=item_owner.flag_subject("ship-failed"),
+            expect={"reason": "ship-failed"},
+            note="retry ship",
+        ),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+
+    assert wait_pass.result == "applied"
+    assert flag_pass.result == "applied"
+    with _connect(db) as connection:
+        reasons = [
+            row["reason"]
+            for row in connection.execute(
+                "SELECT reason FROM needs_attention WHERE repo = ? AND ticket_id = '121' ORDER BY reason",
+                (REPO,),
+            ).fetchall()
+        ]
+        current_dd = item_owner.current_owner(
+            connection, REPO, "121", item_owner.flag_subject(attention.DEDUPE_DROPPED)
+        )
+    assert reasons == [attention.DEDUPE_DROPPED, "ship-failed"]
+    assert current_dd == dd_owner
+
+
+def test_pass_wait_wake_carries_remembered_cause_link_for_pull_and_cross_repo_inbox(
+    tmp_path: Path,
+) -> None:
+    ask_url = "https://github.com/other/repo/pull/42#issuecomment-42"
+    db_pull, queue_pull = _init_db(tmp_path / "pull")
+    with _connect(db_pull) as connection:
+        _seed_ticket(connection, "42", repo="other/repo", state="waiting-max", paused_question_id="q-42")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            ("other/repo", "42", "q-42", ask_url),
+        )
+
+    outcome = item_owner.apply_pass(
+        db_pull,
+        _pass_request(
+            "req-pass-link-pull-1",
+            "42",
+            repo="other/repo",
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-42"},
+            note="take default",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    assert outcome.result == "applied"
+
+    pull_dispatcher = Dispatcher(
+        db_pull,
+        queue_pull,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=PullDriverDelivery(),
+    )
+    pull_dispatcher.reconcile_jobs()
+
+    claimed = claim_next(db_pull, claimer="driver-orch", now=lambda: NOW + 5)
+    assert claimed is not None
+    claimed_detail = json.loads(claimed.wake["detail"])
+    assert claimed_detail["comment_id"] == "q-42"
+    assert claimed_detail["note"] == "take default"
+    assert claimed_detail["link"] == ask_url
+
+    db_inbox, queue_inbox = _init_db(tmp_path / "inbox")
+    aut0_ask_url = "https://linear.app/aut0/issue/AUT-42/jane-roe-intake#comment-42"
+    with _connect(db_inbox) as connection:
+        _seed_ticket(connection, "42", repo="other/repo", state="waiting-max", paused_question_id="q-42")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            ("other/repo", "42", "q-42", ask_url),
+        )
+        _seed_ticket(connection, "AUT-42", repo=AUT0_REPO, state="waiting-max", paused_question_id="q-aut-42")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-42", "q-aut-42", aut0_ask_url),
+        )
+        connection.execute(
+            f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-42", "AUT-42", "99"),
+        )
+
+    other_outcome = item_owner.apply_pass(
+        db_inbox,
+        _pass_request(
+            "req-pass-link-inb-01",
+            "42",
+            repo="other/repo",
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-42"},
+            note="take default",
+        ),
+        approver="maxharris1",
+        now=NOW,
+    )
+    aut0_outcome = item_owner.apply_pass(
+        db_inbox,
+        _pass_request(
+            "req-pass-link-inb-02",
+            "AUT-42",
+            repo=AUT0_REPO,
+            expect={"state": "waiting-max", "why": "question", "comment_id": "q-aut-42"},
+            note="take default",
+        ),
+        approver="maxharris1",
+        now=NOW + 1,
+    )
+    assert other_outcome.result == "applied"
+    assert aut0_outcome.result == "applied"
+
+    inbox_issue = InboxIssue()
+    inbox = DriverInbox("owner/inbox", 7)
+    inbox_dispatcher = Dispatcher(
+        db_inbox,
+        queue_inbox,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions={"owner/inbox": inbox_issue},
+        grok_delivery=RaisingGrokDelivery(AssertionError("inbox-only project must not use grok_delivery")),
+        projects=(
+            Project("other/repo", driver_inbox=inbox, grok_webhook=False),
+            Project(AUT0_REPO, driver_inbox=inbox, grok_webhook=False),
+        ),
+    )
+    inbox_dispatcher.reconcile_jobs()
+
+    assert len(inbox_issue.posts) == 2
+    by_header = {body.splitlines()[0]: body.splitlines() for _, _, body in inbox_issue.posts}
+    assert by_header["**Wake: passed-to-driver** on other/repo 42"][:4] == [
+        "**Wake: passed-to-driver** on other/repo 42",
+        "PR: https://github.com/other/repo/pull/42",
+        f"Cause: {ask_url}",
+        "Detail: (left out: wake from another repo)",
+    ]
+    assert by_header[f"**Wake: passed-to-driver** on {AUT0_REPO} AUT-42"][:4] == [
+        f"**Wake: passed-to-driver** on {AUT0_REPO} AUT-42",
+        f"PR: https://github.com/{AUT0_REPO}/pull/99",
+        "Cause: https://linear.app/aut0/issue/AUT-42#comment-42",
+        "Detail: (left out: Aut0 wakes carry IDs and links only)",
+    ]
+    assert "jane" not in "\n".join(by_header[f"**Wake: passed-to-driver** on {AUT0_REPO} AUT-42"]).lower()
+
+
+def test_pass_wake_falls_back_to_ticket_url_when_cause_comment_link_absent(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "201", state="waiting-max", paused_question_id="q-201")
+        _seed_ticket(connection, "202", state="building")
+        attention.raise_flag(connection, (REPO, "202", attention.DEDUPE_DROPPED), "dropped", NOW - 30)
+        _record_flag(connection, "202", attention.DEDUPE_DROPPED, owner="approver", request_id="t-202")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            (REPO, "202", "go-1", f"https://github.com/{REPO}/pull/202#issuecomment-1"),
+        )
+        _seed_ticket(connection, "AUT-203", repo=AUT0_REPO, state="building")
+        attention.raise_flag(connection, (AUT0_REPO, "AUT-203", "ship-failed"), "boom", NOW - 30)
+        _record_flag(connection, "AUT-203", "ship-failed", repo=AUT0_REPO, owner="approver", request_id="t-203")
+        connection.execute(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-203", "go-2", "https://linear.app/aut0/issue/AUT-203/title#comment-2"),
+        )
+        _seed_ticket(connection, "AUT-204", repo=AUT0_REPO, state="building")
+        attention.raise_flag(connection, (AUT0_REPO, "AUT-204", "ship-failed"), "boom", NOW - 30)
+        _record_flag(connection, "AUT-204", "ship-failed", repo=AUT0_REPO, owner="approver", request_id="t-204")
+        connection.execute(
+            f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (AUT0_REPO, "AUT-204", "AUT-204", "204"),
+        )
+        _seed_ticket(connection, "AUT-205", repo=AUT0_REPO, state="building")
+        attention.raise_flag(connection, (AUT0_REPO, "AUT-205", "ship-failed"), "boom", NOW - 30)
+        _record_flag(connection, "AUT-205", "ship-failed", repo=AUT0_REPO, owner="approver", request_id="t-205")
+
+    cases = [
+        (
+            _pass_request(
+                "req-pass-fb-0201",
+                "201",
+                expect={"state": "waiting-max", "why": "question", "comment_id": "q-201"},
+            ),
+            f"https://github.com/{REPO}/pull/201",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0202",
+                "202",
+                subject=item_owner.flag_subject(attention.DEDUPE_DROPPED),
+                expect={"reason": attention.DEDUPE_DROPPED},
+            ),
+            f"https://github.com/{REPO}/pull/202",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0203",
+                "AUT-203",
+                repo=AUT0_REPO,
+                subject=item_owner.flag_subject("ship-failed"),
+                expect={"reason": "ship-failed"},
+            ),
+            "https://linear.app/aut0/issue/AUT-203/title",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0204",
+                "AUT-204",
+                repo=AUT0_REPO,
+                subject=item_owner.flag_subject("ship-failed"),
+                expect={"reason": "ship-failed"},
+            ),
+            f"https://github.com/{AUT0_REPO}/pull/204",
+        ),
+        (
+            _pass_request(
+                "req-pass-fb-0205",
+                "AUT-205",
+                repo=AUT0_REPO,
+                subject=item_owner.flag_subject("ship-failed"),
+                expect={"reason": "ship-failed"},
+            ),
+            f"comment:{item_owner.pass_dedupe_key('req-pass-fb-0205')}",
+        ),
+    ]
+    for req, expected_link in cases:
+        outcome = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW)
+        assert outcome.result == "applied"
+        with _connect(db) as connection:
+            row = connection.execute(
+                "SELECT detail FROM jobs WHERE id = ?", (outcome.wake_job_id,)
+            ).fetchone()
+        assert row is not None
+        assert json.loads(row["detail"])["link"] == expected_link

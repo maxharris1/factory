@@ -1287,6 +1287,8 @@ _PROMPT_OPTIONS: Mapping[str, frozenset[str]] = MappingProxyType(
 )
 # Harnesses whose CLI takes `--effort <level>` (agy's levels are EFFORTS).
 _EFFORT_OPTION_HARNESSES = frozenset({"claude", "gemini"})
+# agy rejects --effort for these models, so they launch with none.
+_GEMINI_MODELS_WITHOUT_EFFORT = frozenset({"gemini-3.8-flash"})
 
 
 def _insert_index(argv: Sequence[str], harness: str) -> int:
@@ -1325,6 +1327,9 @@ def apply_argv_flags(
     if effort is not None:
         if not isinstance(effort, str) or effort not in EFFORTS:
             raise RoutingError(f"invalid effort level {effort!r}")
+    if harness == "gemini" and model in _GEMINI_MODELS_WITHOUT_EFFORT:
+        argv = _without_option(argv, ("--effort",))
+    elif effort is not None:
         if harness in _EFFORT_OPTION_HARNESSES:
             argv = _without_option(argv, ("--effort",))
             extra.extend(["--effort", effort])

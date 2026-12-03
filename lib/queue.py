@@ -80,9 +80,11 @@ ACTIONS = (
     "device-unreachable",
     "disk-usage-high",
     "maint-weekly-failed",
+    "passed-to-driver",
 )
 HARNESS_ACTIONS = ("plan", "build", "review", "fix", "update-from-main")
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
+PRESERVE_DEDUPE_DROPPED_ACTIONS = frozenset({"passed-to-driver"})
 STOPPED_BY_APPROVER = "stopped-by-approver"
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
@@ -374,6 +376,7 @@ class SQLiteJobQueue:
             job_detail.write(job_detail.root(connection), job_id, spill)
         if (
             row["id"] == job_id
+            and request.action not in PRESERVE_DEDUPE_DROPPED_ACTIONS
             and _has_table(connection, "needs_attention")
         ):
             connection.execute(
