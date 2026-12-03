@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import health
+from lib import health, live_settings, usage_readings, usage_refresh
 from lib.cli import main as cli_main
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import NAV_PAGES, render_pages
@@ -3099,3 +3099,433 @@ def test_build_report_with_only_settings_apply_down_fabricates_no_slots_or_waite
     assert unconfigured.components[0].configured is False
     assert unconfigured.down == ()
     assert unconfigured.no_waiter == ()
+
+
+USAGE_STALENESS_MACHINES = """\
+accounts:
+  - {id: claude-stale, harness: claude, signed_in_on: [far]}
+  - {id: claude-missing, harness: claude, signed_in_on: [far]}
+  - {id: claude-paused, harness: claude, signed_in_on: [far], paused: true}
+devices:
+  - name: box
+    local: true
+    slot_max: 3
+    harnesses:
+      claude: claude-bot
+      codex: codex-bot
+  - name: far
+    tailscale_name: far.example.ts.net
+    slot_max: 4
+    harnesses:
+      claude: claude-bot
+      codex: codex-bot
+      cursor: cursor-bot
+      gemini: gemini-bot
+    workdir_root: /home/{bot}/factory-work
+    ssh_alias: far-{bot}
+    factory_root: /home/{bot}/factory
+    home: /home/{bot}
+  - name: mac
+    enabled: false
+    tailscale_name: mac.example.ts.net
+    slot_max: 2
+    harnesses:
+      claude: claude-bot
+    workdir_root: /Users/{bot}/factory-work
+    ssh_alias: mac-{bot}
+    factory_root: /Users/{bot}/factory
+    home: /Users/{bot}
+"""
+
+
+def _seed_usage_status(db: Path, rows: list[tuple]) -> None:
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute(f"""
+            CREATE TABLE IF NOT EXISTS {usage_refresh.STATUS_TABLE} (
+                account TEXT NOT NULL,
+                device TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                refreshed_at REAL,
+                outcome TEXT NOT NULL,
+                headroom_pct REAL,
+                resets_at INTEGER,
+                failure_reason TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account, device)
+            )
+        """)
+        connection.executemany(
+            f"INSERT OR REPLACE INTO {usage_refresh.STATUS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_read_usage_staleness_is_read_only_and_handles_missing_or_absent_db(tmp_path: Path) -> None:
+    machines = machines_config(tmp_path, USAGE_STALENESS_MACHINES)
+    absent = tmp_path / "missing.db"
+    assert health.read_usage_staleness(absent, machines, NOW) == ()
+    assert not absent.exists()
+
+    idle_db = tmp_path / "idle.db"
+    connection = sqlite3.connect(idle_db)
+    try:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY)")
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{idle_db}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+
+    assert health.read_usage_staleness(idle_db, None, NOW) == ()
+    stale = health.read_usage_staleness(idle_db, machines, NOW)
+    assert not Path(f"{idle_db}-shm").exists()
+    assert not Path(f"{idle_db}-wal").exists()
+    assert [(item.account, item.device, item.refreshed_at, item.age_seconds) for item in stale] == [
+        ("claude-default", "far", None, None),
+        ("claude-missing", "far", None, None),
+        ("claude-stale", "far", None, None),
+        ("codex-default", "far", None, None),
+        ("gemini-default", "far", None, None),
+    ]
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"not a sqlite file")
+    assert health.read_usage_staleness(corrupt, machines, NOW) == ()
+
+
+def test_load_report_and_cli_surface_stale_usage_without_failing_exit_or_false_positives(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db, _ = make_db(state_dir)
+    machines_path = machines_file(tmp_path, USAGE_STALENESS_MACHINES)
+    machines = machines_config(tmp_path, USAGE_STALENESS_MACHINES)
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 3600, "read", 80.0, int(NOW) + 7200, ""),
+            ("claude-stale", "far", "claude", NOW - 3601, "probe failed", 50.0, int(NOW) + 7200, "ssh exit 255"),
+            ("claude-missing", "far", "claude", None, "signed-out", None, None, "not logged in"),
+            ("claude-paused", "far", "claude", NOW - 9000, "probe failed", None, None, "paused error"),
+            ("codex-default", "far", "codex", NOW - 7200, "read", 60.0, int(NOW) + 7200, ""),
+            ("cursor-default", "far", "cursor", NOW - 9000, "not tracked", None, None, "not tracked"),
+            ("gemini-default", "far", "gemini", NOW - 5000, "read", 70.0, int(NOW) + 7200, ""),
+        ],
+    )
+    usage_readings.migrate(db, lambda: sqlite3.connect(db), directory=tmp_path / "backups")
+    with sqlite3.connect(db) as connection:
+        usage_readings.store(
+            connection,
+            harness="codex",
+            bot="codex-bot",
+            device="far",
+            job_id="job-fresh",
+            readings=[usage_readings.Reading("five_hour", 0.25, int(NOW) + 3600, NOW - 120)],
+            account="codex-default",
+        )
+        connection.commit()
+
+    version = health.factory_version()
+    writer = health.HealthStore(db, devices=health.known_devices(machines), clock=lambda: NOW)
+    writer.beat("poller", "box", pid=101, version=version)
+    writer.beat("waiter", "box", bot="claude-bot", pid=102, version=version)
+    writer.beat("waiter", "box", bot="codex-bot", pid=103, version=version)
+    writer.beat("waiter", "far", bot="cursor-bot", pid=104, version=version)
+    writer.beat("waiter", "far", bot="gemini-bot", pid=105, version=version)
+    writer.beat("device-probe", "far", pid=106, interval=health.PROBE_SECONDS, version=version)
+
+    report = health.load_report(db, NOW, machines=machines, orch=orch(refused=("gemini",)))
+    assert report.known is True
+    assert report.down == ()
+    assert report.stale_code == ()
+    usage_rows = [c for c in report.components if c.component == health.ACCOUNT_USAGE]
+    assert [(c.device, c.bot, c.state, c.configured, c.reason, c.last_seen, c.interval) for c in usage_rows] == [
+        (
+            "far",
+            "claude-missing",
+            health.STALE,
+            True,
+            "usage never refreshed: not logged in",
+            None,
+            float(health.USAGE_STALE_SECONDS),
+        ),
+        (
+            "far",
+            "claude-stale",
+            health.STALE,
+            True,
+            "usage stale (1h old): ssh exit 255",
+            NOW - 3601,
+            float(health.USAGE_STALE_SECONDS),
+        ),
+    ]
+    assert health.ACCOUNT_USAGE not in health.CODE_COMPONENTS
+
+    payload = health.report_json(report, NOW)
+    assert payload["down"] == 0
+    assert payload["stale"] == 2
+    assert payload["thresholds"]["usage_stale_seconds"] == 3600
+    assert health.USAGE_STALE_SECONDS == 3600
+
+    monkeypatch.setattr(health, "measure_storage", lambda *_a, **_k: ())
+    orch_path = tmp_path / "orch.yml"
+    orch_path.write_text(
+        "poll_seconds: 60\n"
+        "linear:\n  api_key_env: LINEAR_KEY\n"
+        "grok:\n  webhook_url_env: U\n  webhook_key_env: K\n"
+        "trusted_linear_users:\n  user-1: [grok-bot]\n"
+        "refused_harnesses: [gemini]\n"
+        "projects:\n  - repo: owner/repo\n    factory_ref: main\n    linear_project_id: p1\n",
+        encoding="utf-8",
+    )
+    out = io.StringIO()
+    code = health.main(
+        ["--db", str(db), "--machines", str(machines_path), "--orch", str(orch_path), "--json"],
+        stdout=out,
+        clock=lambda: NOW,
+    )
+    assert code == 0, out.getvalue()
+    cli_data = json.loads(out.getvalue())
+    assert cli_data["down"] == 0
+    assert cli_data["stale"] == 2
+    assert cli_data["thresholds"]["usage_stale_seconds"] == 3600
+
+
+def test_stale_usage_without_heartbeats_fabricates_no_slots_or_no_waiter_flags(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    machines = machines_config(tmp_path, USAGE_STALENESS_MACHINES)
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 10, "read", 90.0, None, ""),
+            ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
+            ("claude-stale", "far", "claude", NOW - 4000, "read", 50.0, None, ""),
+            ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
+        ],
+    )
+    assert health.read_heartbeats(db) is None
+    report = health.load_report(db, NOW, queued=[("j1", "codex")], machines=machines)
+    assert report.known is False
+    assert report.down == ()
+    assert report.no_waiter == ()
+    assert [(c.component, c.device, c.bot, c.state, c.reason) for c in report.components] == [
+        (health.ACCOUNT_USAGE, "far", "claude-stale", health.STALE, "usage stale (1h old)"),
+    ]
+    lines = health.render_lines(report, NOW)
+    assert "  no heartbeats recorded yet" in lines
+    assert any("account-usage claude-stale @ far stale (usage stale (1h old))" in line for line in lines)
+
+
+def test_forget_rejects_account_usage_without_creating_health_db(tmp_path: Path, capsys) -> None:
+    db, _ = make_db(tmp_path)
+    with pytest.raises(health.HealthError, match="account-usage"):
+        store(db).forget(health.ACCOUNT_USAGE)
+    assert not health.health_path(db).exists()
+
+    assert health.main(["forget", "account-usage", "--db", str(db)]) == 2
+    assert "account-usage" in capsys.readouterr().err
+    assert not health.health_path(db).exists()
+
+    store(db, NOW).beat("poller", "box", pid=101, version="unknown")
+    assert health.health_path(db).exists()
+    with pytest.raises(health.HealthError, match="account-usage"):
+        store(db).forget(health.ACCOUNT_USAGE)
+    assert health.main(["forget", "account-usage", "--db", str(db)]) == 2
+    assert "account-usage" in capsys.readouterr().err
+
+
+def test_stale_usage_report_never_exposes_credential_canaries(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    machines = machines_config(tmp_path, USAGE_STALENESS_MACHINES)
+    canaries = (
+        "ghp_CanaryHealthToken112233",
+        "CanaryHealthBearer4455",
+        "CanaryHealthAssign6677",
+        "canary-health.invalid",
+        "canary.health@secret.example.com",
+    )
+    dirty_reason = (
+        "ssh exit 255 ghp_CanaryHealthToken112233 Bearer CanaryHealthBearer4455 "
+        "token=CanaryHealthAssign6677 https://canary-health.invalid/secret "
+        "canary.health@secret.example.com"
+    )
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 10, "read", 90.0, None, ""),
+            ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
+            ("claude-stale", "far", "claude", NOW - 5000, "probe failed", None, None, dirty_reason),
+            ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
+        ],
+    )
+    report = health.load_report(db, NOW, machines=machines)
+    serialized = json.dumps(health.report_json(report, NOW))
+    rendered = "\n".join(health.render_lines(report, NOW))
+    assert "ssh exit 255" in serialized
+    assert "ssh exit 255" in rendered
+    for canary in canaries:
+        assert canary not in serialized, canary
+        assert canary not in rendered, canary
+
+
+def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    dashboard_path = tmp_path / "dashboard-machines.yml"
+    dashboard_path.write_text(USAGE_STALENESS_MACHINES, encoding="utf-8")
+    poller_path = tmp_path / "poller-machines.yml"
+    poller_path.write_text(
+        USAGE_STALENESS_MACHINES.replace(
+            "- {id: claude-stale, harness: claude, signed_in_on: [far]}",
+            "- {id: claude-stale, harness: claude, signed_in_on: [far], paused: true}",
+        ),
+        encoding="utf-8",
+    )
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 10, "read", 90.0, None, ""),
+            ("claude-stale", "far", "claude", NOW - 5000, "probe failed", None, None, "ssh exit 255"),
+            ("claude-missing", "far", "claude", None, "signed-out", None, None, "not logged in"),
+            ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
+        ],
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, poller_path)
+        live_settings.recorded(connection, dashboard_path)
+        connection.commit()
+        live = live_settings.peek(connection)
+        assert live is not None
+        assert live.accounts["claude-stale"].paused is True
+
+    dashboard_machines = health.load_machines(dashboard_path)
+    report = health.load_report(db, NOW, machines=dashboard_machines)
+    broken = system.broken_items(health.report_json(report, NOW))
+    assert [c.bot for c in report.components if c.component == health.ACCOUNT_USAGE] == ["claude-missing"]
+    assert [item["what"] for item in broken] == [f"{health.ACCOUNT_USAGE} · claude-missing"]
+
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 5000, "probe failed", None, None, "ssh exit 255"),
+        ],
+    )
+    poller_path.write_text(
+        USAGE_STALENESS_MACHINES.replace(
+            "accounts:\n",
+            "accounts:\n  - {id: claude-default, harness: claude, paused: true}\n",
+        ).replace(
+            "- {id: claude-stale, harness: claude, signed_in_on: [far]}",
+            "- {id: claude-stale, harness: claude, signed_in_on: [far], paused: true}",
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, poller_path)
+        live_settings.recorded(connection, dashboard_path)
+        connection.commit()
+
+    implicit_report = health.load_report(db, NOW, machines=dashboard_machines)
+    implicit_broken = system.broken_items(health.report_json(implicit_report, NOW))
+    assert [c.bot for c in implicit_report.components if c.component == health.ACCOUNT_USAGE] == ["claude-missing"]
+    assert [item["what"] for item in implicit_broken] == [f"{health.ACCOUNT_USAGE} · claude-missing"]
+
+    poller_path.write_text(
+        USAGE_STALENESS_MACHINES.replace(
+            "  - name: far\n",
+            "  - name: far\n    enabled: false\n",
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, poller_path)
+        live_settings.recorded(connection, dashboard_path)
+        connection.commit()
+
+    disabled_report = health.load_report(db, NOW, machines=dashboard_machines)
+    disabled_broken = system.broken_items(health.report_json(disabled_report, NOW))
+    assert [c for c in disabled_report.components if c.component == health.ACCOUNT_USAGE] == []
+    assert disabled_broken == []
+
+
+def test_load_report_and_broken_items_avoid_torn_usage_refresh_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_usage_refresh import (
+        MACHINES as REFRESH_MACHINES,
+        NOW as REFRESH_NOW,
+        Transport as RefreshTransport,
+    )
+
+    machines_path = tmp_path / "machines.yml"
+    machines_path.write_text(REFRESH_MACHINES, encoding="utf-8")
+    config = health.load_machines(machines_path)
+    assert config is not None
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "orch.db", clock=lambda: REFRESH_NOW)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+
+    unavailable = (
+        Path(__file__).parent / "fixtures" / "usage" / "claude-2.1.322-get_usage-unavailable.jsonl"
+    ).read_bytes()
+    resets_at = int(REFRESH_NOW) + 7200
+
+    with sqlite3.connect(queue.path) as writer:
+        usage_refresh.run(writer, config, RefreshTransport(), REFRESH_NOW - 4000, None)
+        usage_readings.store(
+            writer,
+            harness="claude",
+            bot="claude-bot",
+            device="far",
+            job_id="job-recent",
+            readings=[usage_readings.Reading("five_hour", 0.45, resets_at, REFRESH_NOW - 60)],
+            account="claude-default",
+        )
+        writer.commit()
+
+    target = (f"{health.ACCOUNT_USAGE} · claude-default", "far")
+    broken_before = system.broken_items(
+        health.report_json(health.load_report(queue.path, REFRESH_NOW, machines=config), REFRESH_NOW)
+    )
+    assert target not in {(item["what"], item["device"]) for item in broken_before}
+
+    real_read_statuses = usage_refresh.read_statuses
+    interleaved = False
+
+    def read_statuses_then_commit_failed_refresh(connection: sqlite3.Connection) -> list[usage_refresh.RefreshStatus]:
+        nonlocal interleaved
+        result = real_read_statuses(connection)
+        if not interleaved:
+            interleaved = True
+            failing = RefreshTransport()
+            failing.usage["far-claude-bot", None] = unavailable
+            writer = queue.connect()
+            try:
+                usage_refresh.run(writer, config, failing, REFRESH_NOW, None)
+            finally:
+                writer.close()
+        return result
+
+    monkeypatch.setattr(usage_refresh, "read_statuses", read_statuses_then_commit_failed_refresh)
+    report_during = health.load_report(queue.path, REFRESH_NOW, machines=config)
+    broken_during = system.broken_items(health.report_json(report_during, REFRESH_NOW))
+    assert interleaved is True
+    assert target not in {(item["what"], item["device"]) for item in broken_during}
+
+    monkeypatch.setattr(usage_refresh, "read_statuses", real_read_statuses)
+    report_after = health.load_report(queue.path, REFRESH_NOW, machines=config)
+    broken_after = system.broken_items(health.report_json(report_after, REFRESH_NOW))
+    assert target not in {(item["what"], item["device"]) for item in broken_after}

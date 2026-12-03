@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -15,11 +16,12 @@ from pathlib import Path
 
 import pytest
 
-from lib import health as component_health
+from lib import health as component_health, usage_refresh
 from lib.dashboard import collect_snapshot, rules_and_limits
 from lib.dashboard_config import DashboardConfig, SettingsConfig
 from lib.dashboard_flow import load_chart
 from lib.dashboard_page import CSS, render_pages, render_static_assets, version_drift
+from lib.dashboard_pages import system
 from lib.dashboard_pages.shell import _PAGE_NAMES, LIVE_PAGES
 from lib.factory_md import load_factory_md
 from lib.orch_yml import OrchConfig
@@ -1235,3 +1237,168 @@ def test_a_disk_reading_below_its_line_is_no_attention_item(tmp_path: Path) -> N
     snapshot = _disk_snapshot(tmp_path, 400 * GIB - 1)
     assert [item for item in snapshot["attention"]["items"] if item["kind"] == "disk"] == []
     assert "disk-box-vhdx" not in _strip_fragments(render_pages(snapshot)["health.html"])
+
+
+USAGE_MACHINES = """\
+accounts:
+  - {id: claude-stale, harness: claude, signed_in_on: [far]}
+  - {id: claude-missing, harness: claude, signed_in_on: [far]}
+  - {id: claude-paused, harness: claude, signed_in_on: [far], paused: true}
+devices:
+  - name: box
+    local: true
+    slot_max: 3
+    harnesses:
+      claude: claude-bot
+      codex: codex-bot
+  - name: far
+    tailscale_name: far.example.ts.net
+    slot_max: 4
+    harnesses:
+      claude: claude-bot
+      codex: codex-bot
+      cursor: cursor-bot
+      gemini: gemini-bot
+    workdir_root: /home/{bot}/factory-work
+    ssh_alias: far-{bot}
+    factory_root: /home/{bot}/factory
+    home: /home/{bot}
+  - name: mac
+    enabled: false
+    tailscale_name: mac.example.ts.net
+    slot_max: 2
+    harnesses:
+      claude: claude-bot
+    workdir_root: /Users/{bot}/factory-work
+    ssh_alias: mac-{bot}
+    factory_root: /Users/{bot}/factory
+    home: /Users/{bot}
+"""
+
+
+def _usage_staleness_snapshot(tmp_path: Path) -> tuple[dict, tuple[str, ...]]:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    make_db(db)
+    machines_path = tmp_path / "machines.yml"
+    machines_path.write_text(USAGE_MACHINES, encoding="utf-8")
+    canaries = (
+        "ghp_CanaryDashToken778899",
+        "CanaryDashBearer1122",
+        "canary-dash.invalid",
+    )
+    dirty = (
+        "ssh exit 255 ghp_CanaryDashToken778899 Bearer CanaryDashBearer1122 "
+        "https://canary-dash.invalid/token"
+    )
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute(f"""
+            CREATE TABLE IF NOT EXISTS {usage_refresh.STATUS_TABLE} (
+                account TEXT NOT NULL,
+                device TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                refreshed_at REAL,
+                outcome TEXT NOT NULL,
+                headroom_pct REAL,
+                resets_at INTEGER,
+                failure_reason TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account, device)
+            )
+        """)
+        connection.executemany(
+            f"INSERT OR REPLACE INTO {usage_refresh.STATUS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("claude-default", "far", "claude", NOW - 3600, "read", 80.0, int(NOW) + 3600, ""),
+                ("claude-stale", "far", "claude", NOW - 3601, "probe failed", 40.0, int(NOW) + 3600, dirty),
+                ("claude-paused", "far", "claude", NOW - 9000, "probe failed", None, None, "paused"),
+                ("codex-default", "far", "codex", NOW - 120, "read", 90.0, int(NOW) + 3600, ""),
+                ("cursor-default", "far", "cursor", NOW - 9000, "not tracked", None, None, "not tracked"),
+                ("gemini-default", "far", "gemini", NOW - 120, "read", 90.0, int(NOW) + 3600, ""),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    writer = component_health.HealthStore(db, devices={"box", "far", "mac"}, clock=lambda: NOW)
+    writer.beat("poller", "box", pid=101, version=NEWEST)
+    writer.beat("waiter", "box", bot="claude-bot", pid=102, version=NEWEST)
+    writer.beat("waiter", "box", bot="codex-bot", pid=103, version=NEWEST)
+    writer.beat("waiter", "far", bot="cursor-bot", pid=104, version=NEWEST)
+    writer.beat("waiter", "far", bot="gemini-bot", pid=105, version=NEWEST)
+    writer.beat("device-probe", "far", pid=106, interval=component_health.PROBE_SECONDS, version=NEWEST)
+
+    snapshot = collect_snapshot(
+        db,
+        log,
+        now=NOW,
+        machines_path=machines_path,
+        alive=None,
+        publish_seconds=15.0,
+    )
+    return snapshot, canaries
+
+
+def test_stale_account_usage_surfaces_in_broken_items_and_renders_without_canaries(tmp_path: Path) -> None:
+    snapshot, canaries = _usage_staleness_snapshot(tmp_path)
+    items = system.broken_items(snapshot["health"])
+    assert [
+        (item["kind"], item["tone"], item["what"], item["device"], item["anchor"])
+        for item in items
+    ] == [
+        ("stale", "warn", "account-usage · claude-missing", "far", "broken-health-account-usage-claude-missing-far"),
+        ("stale", "warn", "account-usage · claude-stale", "far", "broken-health-account-usage-claude-stale-far"),
+    ]
+    assert items[0]["reason"] == "usage never refreshed"
+    assert items[1]["reason"].startswith("usage stale (1h old): ssh exit 255")
+
+    html = _no_script(render_pages(snapshot)["health.html"])
+    broken = _section(html, "broken")
+    rows = _broken_rows(broken)
+    assert list(rows) == [
+        "broken-health-account-usage-claude-missing-far",
+        "broken-health-account-usage-claude-stale-far",
+    ]
+    assert rows["broken-health-account-usage-claude-missing-far"][:3] == [
+        "account-usage · claude-missing",
+        "far",
+        "stale",
+    ]
+    assert rows["broken-health-account-usage-claude-stale-far"][:3] == [
+        "account-usage · claude-stale",
+        "far",
+        "stale",
+    ]
+    for excluded in ("claude-default", "claude-paused", "codex-default", "cursor-default", "gemini-default", "mac"):
+        assert excluded not in broken, excluded
+
+    snapshot_json = json.dumps(snapshot)
+    for canary in canaries:
+        assert canary not in snapshot_json, canary
+        assert canary not in html, canary
+
+
+@needs_node
+def test_script_renders_stale_account_usage_in_broken_now(tmp_path: Path) -> None:
+    snapshot, canaries = _usage_staleness_snapshot(tmp_path)
+    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", *PANELS])
+    assert not out["hidden"]["broken"]
+    broken = out["html"]["broken"]
+    rows = _broken_rows(broken)
+    assert list(rows) == [
+        "broken-health-account-usage-claude-missing-far",
+        "broken-health-account-usage-claude-stale-far",
+    ]
+    assert rows["broken-health-account-usage-claude-missing-far"][:3] == [
+        "account-usage · claude-missing",
+        "far",
+        "stale",
+    ]
+    assert rows["broken-health-account-usage-claude-stale-far"][:3] == [
+        "account-usage · claude-stale",
+        "far",
+        "stale",
+    ]
+    for canary in canaries:
+        assert canary not in broken, canary
