@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.feeder import parse_intake
+from lib.feeder import parse_intake, plan_mode_for
 from lib.handoff import parse_comment
 from lib.journeys import Journey, QaCheck, QaCriterion, QaPlan, skill_dir
 from tests.test_feeder import (
@@ -1198,3 +1198,149 @@ def test_a_target_branch_inside_any_fence_is_an_example(example: str) -> None:
 def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
     template = parse_intake(body(extra="````\n```\n````\nTarget branch: release"), ())
     assert (template.target_branch, template.defects) == ("release", ())
+
+
+@pytest.mark.parametrize(
+    ("text", "plan_first", "risk", "expected"),
+    [
+        ("Touches: lib/a.py", False, "low", "none"),
+        ("Touches: lib/a.py\nAlso see docs/a.md and docs/b.md.", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py", False, "low", "full"),
+        ("Touches: lib/a.py\nAlso see docs/a.md, docs/b.md, docs/c.md.", False, "low", "full"),
+        ("Touches: lib/a.py", False, "high", "full"),
+        ("Touches: lib/a.py, lib/b.py", False, "high", "full"),
+        ("Touches: lib/a.py", True, "low", "full"),
+        ("Touches: lib/a.py, lib/b.py", True, "low", "full"),
+        ("Mentions lib/a.py and lib/b.py in prose only.", False, "low", "none"),
+    ],
+    ids=[
+        "one-touch-low",
+        "one-touch-plus-two-prose-files",
+        "two-touches-low",
+        "three-touches-low",
+        "four-touches-low",
+        "one-touch-plus-three-prose-files",
+        "one-touch-high-risk",
+        "two-touches-high-risk",
+        "one-touch-plan-first-yes",
+        "two-touches-plan-first-yes",
+        "prose-only-two-files",
+    ],
+)
+def test_plan_mode_for_classifies_touches_risk_and_plan_first(
+    text: str, plan_first: bool, risk: str, expected: str
+) -> None:
+    assert plan_mode_for(text, plan_first, risk=risk) == expected
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Touches: lib/a.py",
+        "Touches: lib/a.py\nNotes mention docs/one.md and docs/two.md.",
+    ],
+    ids=["single-touch", "single-touch-with-prose-files"],
+)
+def test_feeder_starts_one_touch_low_risk_ticket_building_without_plan_mode(
+    tmp_path: Path, extra: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+    assert "- Plan mode:" not in head
+    assert "- Start: building (the ticket names 3 files or fewer, so it starts building)" in head
+
+
+@pytest.mark.parametrize(
+    "touches",
+    ["Touches: lib/a.py, lib/b.py", "Touches: lib/a.py, lib/b.py, lib/c.py"],
+    ids=["two-touches", "three-touches"],
+)
+def test_feeder_routes_two_or_three_touches_low_risk_ticket_to_light_plan(
+    tmp_path: Path, touches: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=touches), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: light\n" in head
+    assert "- Start: planning (the ticket touches 2-3 files, so it starts with a light plan)" in head
+
+
+def test_feeder_routes_four_touches_low_risk_ticket_to_full_plan(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    text = body(extra="Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py")
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: full\n" in head
+    assert "- Start: planning (the ticket names more than 3 files, so it starts with a plan)" in head
+
+
+@pytest.mark.parametrize(
+    ("risk_line", "issue_labels"),
+    [
+        ("Risk: high", ("factory:ready",)),
+        ("Risk: low", ("factory:ready", "risk:high")),
+    ],
+    ids=["risk-high-line", "risk-high-label"],
+)
+@pytest.mark.parametrize(
+    "touches",
+    ["Touches: lib/a.py", "Touches: lib/a.py, lib/b.py"],
+    ids=["one-touch", "two-touches"],
+)
+def test_feeder_routes_high_risk_tickets_to_full_plan(
+    tmp_path: Path, risk_line: str, issue_labels: tuple[str, ...], touches: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [
+        issue(7, body=body(risk=risk_line, extra=touches), labels=issue_labels, template=False)
+    ]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: full\n" in head
+    assert "- Start: planning (the ticket is high risk, so it starts with a full plan)" in head
+
+
+def test_feeder_routes_plan_first_yes_to_full_plan(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    text = body(plan="Plan first: yes", extra="Touches: lib/a.py")
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: full\n" in head
+    assert "- Start: planning (the ticket says Plan first: yes)" in head
+
+
+def test_feeder_keeps_main_fix_with_two_or_three_touches_in_building(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    text = body(extra="Touches: lib/a.py, lib/b.py, lib/c.py")
+    github.issues[HOME] = [
+        issue(7, body=text, labels=("factory:ready", "factory:main-fix"), template=False)
+    ]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "building"
+    assert "orch:state/building" in github.labels[(HOME, 501)]
+    assert "- Plan mode:" not in head
+    assert "- Start: building (it is a main-fix ticket, so it starts building)" in head
