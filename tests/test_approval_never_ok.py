@@ -27,7 +27,7 @@ from tests.test_dispatcher import handled_outcome
 from tests.test_ship_hold import HEAD, approve, hold_factory, ready, snapshot, workflow_state
 
 ROOT = Path(__file__).resolve().parent.parent
-SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
+SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 WORDS = "Yes, give #42 one more round.\nFix the flaky test first."
 
 

@@ -17,7 +17,7 @@ from tests.test_approver_credential import approvals_for
 from tests.test_waiter import MACHINES, FakeContext, FakeSpawn, enqueue, local_pool
 
 ROOT = Path(__file__).resolve().parent.parent
-GROK_SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
+GROK_SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 SENTINEL = "SENTINEL_NOT_A_TOKEN"
 

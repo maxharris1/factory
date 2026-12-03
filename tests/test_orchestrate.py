@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib.factory_md import EXAMPLE_PATHS, FactoryConfig
+from lib.factory_md import EXAMPLE_PATHS, FactoryConfig, FactoryRouting
 from lib.handoff import labels_for, parse_comment
 from lib.orchestrate import (
     RECOMMENDED_NEXT,
@@ -36,7 +36,7 @@ from lib.schema import AUT0_REPO
 from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
+SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 PROJECTS = tuple(
     relative for relative in EXAMPLE_PATHS if relative.endswith("/factory.md")
 )
@@ -571,3 +571,40 @@ def test_skill_limits_refusal_claims_to_central_routing(relative: str) -> None:
     routing = re.search(r"^## Routing.*?(?=^## )", text, re.M | re.S).group(0)
     claims = [s for s in re.split(r"(?<=\.)\s+", routing) if "refuse" in s]
     assert all("`routing`" in claim for claim in claims), claims
+
+
+def test_skill_distinguishes_central_routing_pool_from_legacy_schema_order() -> None:
+    loaded = read_factory(ROOT / "examples" / "cleffy" / "factory.md")
+    assert loaded.project is not None
+    c = loaded.project.config
+    cfg = replace(
+        c,
+        routing=FactoryRouting(slots={"review": (("gemini", None, None), ("claude", None, None))}),
+    )
+    assert (
+        choose_route(
+            RouteRequest(cfg, "low", False, "re-review", ("x",), built_by=("codex", None)),
+            refused_harnesses=(),
+        ).reviewer_harness
+        == "gemini"
+    )
+    assert (
+        choose_route(
+            RouteRequest(replace(c, routing=None), "low", False, "re-review", ("x",), built_by=("codex", None)),
+            refused_harnesses=(),
+        ).reviewer_harness
+        == "claude"
+    )
+
+    text = SKILL.read_text(encoding="utf-8")
+    all_sentences = re.split(r"(?<=[.!?])\s+", " ".join(text.split()))
+    schema_sentences = [s for s in all_sentences if "schema order" in s.casefold()]
+    assert schema_sentences
+    assert all("legacy" in s.casefold() for s in schema_sentences), schema_sentences
+
+    for heading in ("Interface", "Routing and go"):
+        match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+        assert match is not None, heading
+        section_text = " ".join(match.group(1).split())
+        for phrase in ("`routing`", "pool", "`routing.slots`", "`config/routing.yml`", "refused", "`built_by`"):
+            assert phrase in section_text, f"{heading} missing {phrase!r}"

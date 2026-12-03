@@ -5,15 +5,22 @@ import pytest
 
 from lib import cli
 from lib.approver_commands import parse_slash_go
+from lib.handoff import Handoff, format_comment
 from lib.hold import _SLASH_OK
 from lib.orchestrate import RECOMMENDED_NEXT
 from lib.pstack_pin import load_pin
+from tests.test_approver_credential import APP_BOT, MAX, AppFlow
+from tests.test_blocked_stops import blocked_flow
+from tests.test_dispatcher import VERDICT, job_count
+from tests.test_linear_go_author import MAX_LINEAR, OTHER_LINEAR, LinearFlow
+from tests.test_repeat_block import F1, rounds
+from tests.test_rounds_and_caps import HEADS
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
+SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 PLAYBOOK = "skills/poteto-mode/playbooks/orchestrate.md"
-MAX_LINES = 187
-MAX_BYTES = 20953
+MAX_LINES = 214
+MAX_BYTES = 27269
 
 STALE = (
     r"second[^.|]*(unmet|acceptance-criterion)",
@@ -158,3 +165,252 @@ def test_recommended_next_does_not_wait_on_max(state: str) -> None:
 def test_skill_stays_small() -> None:
     assert skill_text().count("\n") <= MAX_LINES
     assert len(SKILL.read_bytes()) <= MAX_BYTES
+
+
+def test_factory_stop_retries_match_dispatcher_auth_without_impersonating_max(tmp_path: Path) -> None:
+    slash_go = "/go\nFactory: narrower instruction"
+    kind_go = format_comment(
+        Handoff(
+            fields=(
+                ("kind", "go"),
+                ("from", "grok-bot"),
+                ("role", "orchestrator"),
+                ("state", "building"),
+            ),
+            body="Factory: narrower instruction\n",
+        )
+    )
+
+    blocked_on = blocked_flow(tmp_path / "blocked-on", enabled=True)
+    assert blocked_on.dispatcher.approvals.logins == frozenset({MAX})
+    assert blocked_on.verdict("blocked-1", "BLOCKED") == "blocked-review"
+    reviews_on, fixes_on = job_count(blocked_on.queue, "review"), job_count(blocked_on.queue, "fix")
+    assert blocked_on.post("slash-1", slash_go, APP_BOT) == "go-not-from-approver"
+    assert blocked_on.post("go-2", kind_go, APP_BOT) == "go-not-from-approver"
+    assert blocked_on.state()["workflow_state"] == "blocked"
+    assert (job_count(blocked_on.queue, "review"), job_count(blocked_on.queue, "fix")) == (
+        reviews_on,
+        fixes_on,
+    )
+
+    repeat_on = AppFlow(tmp_path / "repeat-on", enabled=True)
+    assert repeat_on.dispatcher.approvals.logins == frozenset({MAX})
+    assert rounds(repeat_on, F1, F1) == "waiting-max-repeat"
+    r_reviews_on, r_fixes_on = job_count(repeat_on.queue, "review"), job_count(repeat_on.queue, "fix")
+    assert repeat_on.post("slash-1", slash_go, APP_BOT) == "go-not-from-approver"
+    assert repeat_on.post("go-2", kind_go, APP_BOT) == "go-not-from-approver"
+    assert repeat_on.state()["workflow_state"] == "waiting-max"
+    assert (job_count(repeat_on.queue, "review"), job_count(repeat_on.queue, "fix")) == (
+        r_reviews_on,
+        r_fixes_on,
+    )
+
+    blocked_off = blocked_flow(tmp_path / "blocked-off", enabled=False)
+    assert blocked_off.verdict("blocked-1", "BLOCKED") == "blocked-review"
+    reviews_off = job_count(blocked_off.queue, "review")
+    assert blocked_off.post("slash-1", slash_go, APP_BOT) == "go-not-from-approver"
+    assert job_count(blocked_off.queue, "review") == reviews_off
+    assert blocked_off.post("go-2", kind_go, APP_BOT) == "queued-blocked-review"
+    assert job_count(blocked_off.queue, "review") == reviews_off + 1
+
+    repeat_off = AppFlow(tmp_path / "repeat-off", enabled=False)
+    assert rounds(repeat_off, F1, F1) == "waiting-max-repeat"
+    fixes_off = job_count(repeat_off.queue, "fix")
+    assert repeat_off.post("slash-1", slash_go, APP_BOT) == "go-not-from-approver"
+    assert job_count(repeat_off.queue, "fix") == fixes_off
+    assert repeat_off.post("go-2", kind_go, APP_BOT) == "resumed-fix"
+    assert job_count(repeat_off.queue, "fix") == fixes_off + 1
+
+    stalled = collapse(section("Stalled ticket"))
+    for phrase in (
+        "non-Max `approver_logins`",
+        "`kind=go`",
+        "`github_app.enabled`",
+        "Linear",
+        "`orch retry`",
+        "`trusted_logins`",
+        "without his exact words",
+        "never ask for his words merely to continue",
+        "no authorized non-Max sender",
+        "smaller intake tickets",
+    ):
+        assert phrase in stalled, f"Stalled ticket missing {phrase!r}"
+
+    commands = collapse(section("Commands"))
+    for phrase in (
+        "`approver_logins`",
+        "`[bot]`",
+        "`github_app.enabled`",
+        "`go-not-from-approver`",
+        "`orch retry",
+    ):
+        assert phrase in commands, f"Commands missing {phrase!r}"
+    retry_line = next(line for line in section("Commands").splitlines() if "`orch retry" in line)
+    assert "`approver_logins`" in retry_line and "`github_app.enabled`" in retry_line
+
+    wakes_lines = section("Wakes").splitlines()
+    go_not_row = next(line for line in wakes_lines if line.startswith("| `go-not-from-approver` |"))
+    for phrase in (
+        "`/go`",
+        "`approver_logins`",
+        "exact words",
+        "Stops",
+        "no authorized non-Max sender",
+        "never post as Max",
+        "Stalled ticket",
+    ):
+        assert phrase.casefold() in go_not_row.casefold(), f"go-not-from-approver row missing {phrase!r}"
+
+    repeat_row = next(line for line in wakes_lines if line.startswith("| `repeat-block` |"))
+    assert "`approver_logins`" in repeat_row and "`kind=go`" in repeat_row
+
+    max_decides = collapse(section("When Max decides"))
+    assert "Factory-authored stop retry" in max_decides
+    assert "never ask Max for words merely to continue" in max_decides
+
+    stops = collapse(section("Stops"))
+    assert "Factory-authored stop retry" in stops
+    assert "without Max's exact words" in stops
+
+
+def _to_linear_blocked(flow: LinearFlow) -> None:
+    assert flow.go("go-1") == "queued-build"
+    flow.finish("claude")
+    assert flow.ready(HEADS[1]) == "queued-review"
+    flow.finish("codex")
+    assert (
+        flow.post(
+            "block",
+            VERDICT.format(round="1/3", head=flow.head, verdict="BLOCKED", risk="high"),
+            "codex-login",
+        )
+        == "blocked-review"
+    )
+
+
+def test_linear_stop_retries_match_dispatcher_auth_and_cli_scope(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    slash_go = "/go\nFactory: retry check"
+    kind_go = format_comment(
+        Handoff(
+            fields=(
+                ("kind", "go"),
+                ("from", "grok-bot"),
+                ("role", "orchestrator"),
+                ("state", "building"),
+            ),
+            body="Factory: retry check\n",
+        ),
+        visible=True,
+    )
+    kind_retry = format_comment(
+        Handoff(
+            fields=(
+                ("kind", "retry"),
+                ("from", "grok-bot"),
+                ("role", "orchestrator"),
+            ),
+            body="Factory: repaired checkout\n",
+        ),
+        visible=True,
+    )
+
+    assert (
+        cli.main(
+            [
+                "retry",
+                "https://linear.app/factory/issue/OPS-321/review",
+                "--reason",
+                "Factory: repaired checkout",
+            ]
+        )
+        == 2
+    )
+    assert "Linear tickets are out of scope" in capsys.readouterr().err
+
+    for enabled in (False, True):
+        tag = "on" if enabled else "off"
+
+        blocked = LinearFlow(tmp_path / f"blocked-{tag}", enabled=enabled)
+        _to_linear_blocked(blocked)
+        reviews = job_count(blocked.queue, "review")
+        assert blocked.post("slash-1", slash_go, MAX_LINEAR) == "go-not-from-approver"
+        assert blocked.state()["workflow_state"] == "blocked"
+        assert blocked.post("go-other", kind_go, OTHER_LINEAR) == "go-not-from-approver"
+        assert blocked.state()["workflow_state"] == "blocked"
+        assert job_count(blocked.queue, "review") == reviews
+        assert blocked.post("go-approver", kind_go, MAX_LINEAR) == "queued-blocked-review"
+        assert blocked.state()["workflow_state"] == "review"
+        assert job_count(blocked.queue, "review") == reviews + 1
+
+        repeat = LinearFlow(tmp_path / f"repeat-{tag}", enabled=enabled)
+        assert rounds(repeat, F1, F1) == "waiting-max-repeat"
+        fixes = job_count(repeat.queue, "fix")
+        assert repeat.post("slash-1", slash_go, MAX_LINEAR) == "go-not-from-approver"
+        assert repeat.state()["workflow_state"] == "waiting-max"
+        assert repeat.post("go-other", kind_go, OTHER_LINEAR) == "go-not-from-approver"
+        assert repeat.state()["workflow_state"] == "waiting-max"
+        assert job_count(repeat.queue, "fix") == fixes
+        assert repeat.post("go-approver", kind_go, MAX_LINEAR) == "resumed-fix"
+        assert repeat.state()["workflow_state"] == "fixing"
+        assert job_count(repeat.queue, "fix") == fixes + 1
+
+        stuck = LinearFlow(tmp_path / f"stuck-{tag}", enabled=enabled, approver=False)
+        assert stuck.go("go-1", author=OTHER_LINEAR) == "queued-build"
+        job = stuck.queue.claim("claude")
+        assert job is not None
+        stuck.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        with stuck.queue.connect() as connection:
+            connection.execute(
+                "UPDATE ticket_state SET stuck = 1, stuck_reason = 'failed-2' "
+                "WHERE repo = 'owner/repo' AND ticket_id = '42'"
+            )
+            connection.commit()
+        assert stuck.post("retry-stranger", kind_retry, "linear:stranger-id") == "rejected-retry-author"
+        assert stuck.state()["stuck"] == 1
+        assert stuck.post("retry-trusted", kind_retry, OTHER_LINEAR) == "queued-retry-build"
+        assert stuck.state()["stuck"] == 0
+
+    unset_blocked = LinearFlow(tmp_path / "unset-blocked", enabled=False, approver=False)
+    _to_linear_blocked(unset_blocked)
+    assert unset_blocked.post("go-max", kind_go, MAX_LINEAR) == "go-not-from-approver"
+    assert unset_blocked.state()["workflow_state"] == "blocked"
+
+    unset_repeat = LinearFlow(tmp_path / "unset-repeat", enabled=False, approver=False)
+    assert rounds(unset_repeat, F1, F1) == "waiting-max-repeat"
+    assert unset_repeat.post("go-max", kind_go, MAX_LINEAR) == "go-not-from-approver"
+    assert unset_repeat.state()["workflow_state"] == "waiting-max"
+
+    stalled = collapse(section("Stalled ticket"))
+    for phrase in (
+        "`kind=retry`",
+        "`trusted_linear_users`",
+        "`approver_linear_users`",
+        "`visible=True`",
+        "or Linear ticket",
+    ):
+        assert phrase in stalled, f"Stalled ticket missing {phrase!r}"
+    assert "with `github_app.enabled` off or on Linear" not in stalled
+    assert "(or on Linear from a `trusted_linear_users` author)" not in stalled
+
+    wakes_lines = section("Wakes").splitlines()
+    preflight_row = next(line for line in wakes_lines if line.startswith("| `preflight-missing` |"))
+    assert "`orch retry`" in preflight_row and "`kind=retry`" in preflight_row and "Linear" in preflight_row
+
+    go_not_row = next(line for line in wakes_lines if line.startswith("| `go-not-from-approver` |"))
+    assert "`approver_linear_users`" in go_not_row and "GitHub-only" in go_not_row
+
+    repeat_row = next(line for line in wakes_lines if line.startswith("| `repeat-block` |"))
+    assert "`approver_linear_users`" in repeat_row
+
+    commands_lines = section("Commands").splitlines()
+    slash_go_line = next(line for line in commands_lines if line.startswith("- `/go`"))
+    assert "GitHub-only" in slash_go_line and "Linear" in slash_go_line
+
+    retry_line = next(line for line in commands_lines if "`orch retry" in line)
+    for phrase in ("GitHub-only", "`kind=retry`", "`trusted_linear_users`", "`visible=True`"):
+        assert phrase in retry_line, f"Commands retry line missing {phrase!r}"
+
+    max_decides = collapse(section("When Max decides"))
+    assert "Never use Max's login (or Linear user)" in max_decides
