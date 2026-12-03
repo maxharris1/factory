@@ -1229,6 +1229,31 @@ def _failure_counts(path: Path, **window: str) -> dict[str, int]:
     return {row.cause: row.count for row in build_metrics(path, **window).weekly_digest.failure_causes}
 
 
+def test_digest_helpers_read_legacy_timestamps_on_fresh_connections(tmp_path: Path) -> None:
+    from lib import eval_report
+
+    path = tmp_path / "legacy.db"
+    window = eval_report.MetricWindow(100, 100)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE jobs(id, state, created_at, finished_at)")
+        db.execute("INSERT INTO jobs VALUES ('j', 'failed', '1970-01-01 00:01:40', 100)")
+        db.execute("CREATE TABLE account_placements(job_id, account, placed_at)")
+        db.executemany("INSERT INTO account_placements VALUES ('j', ?, ?)", [
+            ("current", 100), ("old", "1970-01-01 00:01:39"),
+        ])
+
+    with sqlite3.connect(path) as db:
+        assert list(eval_report._digest_rows(db, "jobs", "id", "created_at", window)) == [("j",)]
+    with sqlite3.connect(path) as db:
+        assert eval_report._placed_accounts(db) == {"j": "current"}
+    with sqlite3.connect(path) as db:
+        assert eval_report._failed_jobs(db)["j"].created == 100
+    with sqlite3.connect(path) as db:
+        assert eval_report._account_totals(db, window) == (eval_report.AccountTotals("current", jobs=1),)
+    with sqlite3.connect(path) as db:
+        assert eval_report._weekly_digest(db, window).failure_causes == (eval_report.CauseCount("failed-unknown", 1),)
+
+
 def test_digest_windows_legacy_job_and_event_timestamps(tmp_path: Path) -> None:
     from tests.test_dispatcher import setup
     from tests.test_eval_metrics import _job
@@ -1295,6 +1320,40 @@ def test_digest_counts_a_run_failure_once_across_windows_and_requeues(tmp_path: 
     assert _failure_counts(path, since="1970-01-01T00:01:45Z") == {
         "submitted-invalid: wrong kind": 2, "run-died: exit 4": 1,
     }
+
+
+@pytest.mark.parametrize("kind", ["submitted-invalid", "pre-ready-failed", "local-gate-failed"])
+def test_digest_counts_a_rejected_handoff_once_when_the_job_finishes_later(tmp_path: Path, kind: str) -> None:
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job
+
+    now = [100.0]
+    _, queue = setup(tmp_path, now)
+    job = _job(queue, "1", "build", "handoff", state="running")
+    queue.record_invalid_handoff(job, owner="claude", comment_id="111", detail="rejected", event=kind)
+    now[0] = 101.0
+    queue.finish(job, owner="claude", handoff_comment_id=None)
+
+    assert _failure_counts(queue.path) == {f"{kind}: rejected": 1}
+    assert _failure_counts(queue.path, since="1970-01-01T00:01:41Z") == {}
+
+
+@pytest.mark.parametrize("boundary", ["requeued", "released-claimed"])
+def test_digest_keeps_a_later_failed_attempt_after_a_handoff_rejection(tmp_path: Path, boundary: str) -> None:
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job
+
+    _, queue = setup(tmp_path)
+    job = _job(queue, "1", "build", "retry", state="failed")
+    with sqlite3.connect(queue.path) as db:
+        db.execute("UPDATE jobs SET finished_at=101 WHERE id=?", (job,))
+        db.executemany(
+            "INSERT INTO job_events(job_id,repo,ticket_id,action,recipient,event,detail,recorded_at) "
+            "VALUES (?, 'owner/repo','1','build','claude',?,'',100)",
+            [(job, "submitted-invalid"), (job, boundary)],
+        )
+    assert _failure_counts(queue.path) == {"submitted-invalid": 1, "failed-unknown": 1}
+    assert _failure_counts(queue.path, since="1970-01-01T00:01:41Z") == {"failed-unknown": 1}
 
 
 def test_digest_windows_eventless_jobs_by_finish_time(tmp_path: Path) -> None:

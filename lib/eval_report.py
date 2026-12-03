@@ -1248,7 +1248,6 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
         raise EvalError(f"{db} is gzip-compressed; decompress it first: gunzip -k {db}")
     try:
         connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
-        epoch.register(connection)
         directory = db.resolve().parent
         connection.create_function(
             "job_detail",
@@ -1595,6 +1594,7 @@ def _digest_stop_option(raw_options: str | None, choice: str) -> str | None:
 def _digest_rows(
     db: sqlite3.Connection, table: str, names: str, stamp: str, window: MetricWindow
 ) -> Iterator[tuple]:
+    epoch.register(db)
     columns = _columns(db, table)
     if stamp not in columns:
         return
@@ -1604,6 +1604,7 @@ def _digest_rows(
 
 
 def _placed_accounts(db: sqlite3.Connection) -> dict[str, str]:
+    epoch.register(db)
     accounts = {}
     for table in ("device_slots", "account_placements"):
         columns = _columns(db, table)
@@ -1628,6 +1629,7 @@ class _FailedJob(NamedTuple):
 
 
 def _failed_jobs(db: sqlite3.Connection) -> dict[str, _FailedJob]:
+    epoch.register(db)
     jobs = _columns(db, "jobs")
     if not {"id", "state"} <= jobs:
         return {}
@@ -1655,8 +1657,9 @@ def _run_failures(
             detail = re.sub(r"\bround=\S+ is not \d+(?:/\d+)?\b", "round mismatch", detail)
             yield (f"{event.kind}: {detail}" if detail else event.kind), event.at
 
+    has_handoff_failure = not _HANDOFF_FAILURES.isdisjoint(by_kind)
     for kind in _RUN_CAUSE_PRIORITY:
-        if kind not in by_kind or (kind == "qa-no-retry" and _HANDOFF_FAILURES.intersection(by_kind)):
+        if kind not in by_kind or (kind == "qa-no-retry" and has_handoff_failure):
             continue
         event = by_kind[kind]
         label = kind
@@ -1667,12 +1670,7 @@ def _run_failures(
         yield label, event.at
         return
 
-    if failed is None:
-        return
-    if any(
-        event.kind in _HANDOFF_FAILURES and (failed.finished is None or event.at == failed.finished)
-        for event in events
-    ):
+    if failed is None or has_handoff_failure:
         return
     exit_event = by_kind.get("run-exited")
     at = failed.finished
@@ -1725,6 +1723,7 @@ def _failure_causes(db: sqlite3.Connection, window: MetricWindow) -> Counter[str
 
 
 def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[AccountTotals, ...]:
+    epoch.register(db)
     jobs = _columns(db, "jobs")
     if not {"created_at", "id"} <= jobs:
         return ()
@@ -1736,8 +1735,8 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
     )
     placement = "j.placed_account" if "placed_account" in jobs else "NULL"
     clause, bounds = window.sql(epoch.sql("j.created_at"))
-    rows = db.execute(f"SELECT j.id, {placement}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
     placed = _placed_accounts(db)
+    rows = db.execute(f"SELECT j.id, {placement}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
     totals: dict[str, AccountTotals] = {}
     for job, assigned, measured, harness, cost, unknown, t_in, cached, t_out in rows:
         account = measured or assigned or placed.get(job) or "unknown"
@@ -1755,6 +1754,7 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
 
 
 def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest:
+    epoch.register(db)
     failures = _failure_causes(db, window)
     files, reasons, decisions = Counter(), Counter(), Counter()
     events = _digest_rows(db, "job_events", "detail action", "recorded_at", window)
