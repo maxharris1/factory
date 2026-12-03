@@ -60,10 +60,10 @@ from lib.telemetry import (
     SUBAGENTS,
     TABLE,
     TASK_TEXT_LIMIT,
-    estimate_cost_usd,
 )
 from lib import epoch
 from lib.dashboard_static import read_asset
+from lib.pricing import CostResolution, resolve_cost, tokens_known
 
 WINDOW_DAYS = 7
 RECENT_JOBS = 12
@@ -114,11 +114,8 @@ def _maybe_count(value: object) -> int | None:
     return None if number is None else max(0, int(number))
 
 
-def _money(value: object) -> float | None:
-    number = _number(value)
-    if number is None or number < 0:
-        return None
-    return round(float(number), 4)
+def _money(amount: float | None) -> float | None:
+    return None if amount is None else round(amount, 4)
 
 
 def _text(value: object, limit: int = TEXT_LIMIT) -> str:
@@ -145,13 +142,15 @@ def _shaped(value: object, shape: re.Pattern[str], fallback: str) -> str:
     return value if isinstance(value, str) and shape.fullmatch(value) else fallback
 
 
-def _tokens_known(row: sqlite3.Row) -> bool:
+def _tokens_known(row: sqlite3.Row | dict) -> bool:
     """False when the CLI reported no usage (#264): the dashboard shows "no
     data", not 0. A row from before `tokens_unknown` is known if it has any."""
-    flag = row["tokens_unknown"]
-    if isinstance(flag, int) and not isinstance(flag, bool):
-        return flag == 0
-    return any(_count(row[name]) for name in ("tokens_in", "tokens_cached", "tokens_out"))
+    return tokens_known(
+        row["tokens_unknown"],
+        tokens_in=_count(row["tokens_in"]),
+        tokens_cached=_count(row["tokens_cached"]),
+        tokens_out=_count(row["tokens_out"]),
+    )
 
 
 def _harness(value: object) -> str:
@@ -254,7 +253,7 @@ def summary(row: sqlite3.Row | dict, now: float) -> dict:
         "tokens_cached": _count(row["tokens_cached"]),
         "tokens_out": _count(row["tokens_out"]),
         "tokens_known": _tokens_known(row),
-        "cost_usd": _money(row["cost_usd"]),
+        "cost_usd": _money(_row_cost(row).reported_usd),
         "elapsed_seconds": _count(row["elapsed_seconds"]),
         "last_activity_age_seconds": _age(now, row["last_event_at"]),
         "updated_age_seconds": _age(now, row["updated_at"]),
@@ -300,31 +299,30 @@ def _harness_bucket(name: str) -> dict:
     }
 
 
-def _row_cost(row: sqlite3.Row) -> tuple[float | None, bool]:
-    reported = _money(row["cost_usd"])
-    if reported is not None:
-        return reported, False
-    if not _tokens_known(row):
-        return None, False
-    estimate = estimate_cost_usd(
-        str(row["harness"] or ""),
+def _row_cost(row: sqlite3.Row | dict) -> CostResolution:
+    return resolve_cost(
+        row["harness"], row["cost_usd"],
+        cost_estimated=row["cost_estimated"],
+        tokens_unknown=row["tokens_unknown"],
         tokens_in=_count(row["tokens_in"]),
         tokens_cached=_count(row["tokens_cached"]),
         tokens_out=_count(row["tokens_out"]),
     )
-    return estimate, estimate is not None
 
 
-def _add(bucket: dict, row: sqlite3.Row) -> None:
+def _add(bucket: dict, row: sqlite3.Row, reported: float | None, known_usage: bool) -> None:
     bucket["jobs"] += 1
-    if not _tokens_known(row):
+    if not known_usage:
         bucket["unmetered_jobs"] += 1
     for name in ("tokens_in", "tokens_cached", "tokens_out"):
         bucket[name] += _count(row[name])
-    cost = _money(row["cost_usd"])
-    if cost is not None:
-        bucket["cost_usd"] = round(bucket["cost_usd"] + cost, 4)
+    if reported is not None:
+        bucket["cost_usd"] = round(bucket["cost_usd"] + reported, 4)
         bucket["priced_jobs"] += 1
+
+
+def _optional_columns(names: Iterable[str], present: set[str]) -> str:
+    return ", ".join(f"t.{name}" if name in present else f"NULL AS {name}" for name in names)
 
 
 def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
@@ -345,10 +343,7 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
     updated_at, finished_at = epoch.sql("t.updated_at"), epoch.sql("t.finished_at")
     try:
         cols = {row[1] for row in connection.execute(f"PRAGMA table_info({TABLE})")}
-        live = [
-            f"t.{name}" if name in cols else f"NULL AS {name}"
-            for name in (*LIVE_RUN_COLUMNS, "tokens_unknown")
-        ]
+        flags = _optional_columns(("tokens_unknown", "cost_estimated"), cols)
         # Full 7-day rollup without silent ROW_LIMIT truncation: stream lightweight
         # rollup columns over the entire window, and load detailed summaries only
         # for recent/active jobs.
@@ -356,8 +351,7 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
         job_join = f"LEFT JOIN jobs j ON j.id = t.job_id" if has_jobs else ""
         rollup_cursor = connection.execute(
             f"SELECT t.job_id, t.harness, t.repo, t.tokens_in, t.tokens_cached, t.tokens_out, "
-            f"{'t.tokens_unknown' if 'tokens_unknown' in cols else 'NULL AS tokens_unknown'}, "
-            f"t.cost_usd, t.exit_code, {job_state_col} "
+            f"{flags}, t.cost_usd, t.exit_code, {job_state_col} "
             f"FROM {TABLE} t {job_join} WHERE {updated_at} >= ? ORDER BY {updated_at} DESC",
             (cutoff,),
         )
@@ -370,16 +364,19 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
         total_rows = 0
         for row in rollup_cursor:
             total_rows += 1
-            _add(totals, row)
+            cost = _row_cost(row)
+            reported = _money(cost.reported_usd)
+            known_usage = _tokens_known(row)
+            _add(totals, row, reported, known_usage)
             name = _harness(row["harness"])
             h_bucket = harness.setdefault(name, _harness_bucket(name))
-            _add(h_bucket, row)
+            _add(h_bucket, row, reported, known_usage)
             place = _text(row["repo"], 100)
-            _add(repo.setdefault(place, _bucket(place)), row)
-            eff, estimated = _row_cost(row)
+            _add(repo.setdefault(place, _bucket(place)), row, reported, known_usage)
+            eff = cost.cost_usd
             if eff is not None:
                 h_bucket["effective_cost_usd"] = (h_bucket["effective_cost_usd"] or 0.0) + eff
-                if estimated:
+                if cost.estimated:
                     h_bucket["estimated_jobs"] += 1
                 estimated_total_usd += eff
                 jstate = row["job_state"]
@@ -394,7 +391,7 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
         for h_bucket in harness.values():
             if h_bucket["effective_cost_usd"] is not None:
                 h_bucket["effective_cost_usd"] = round(h_bucket["effective_cost_usd"], 4)
-        col_list = ", ".join([*(f"t.{c}" for c in _COLUMNS), *live])
+        col_list = ", ".join([*(f"t.{c}" for c in _COLUMNS), _optional_columns(LIVE_RUN_COLUMNS, cols), flags])
         detail_rows = connection.execute(
             f"SELECT {col_list} FROM {TABLE} t WHERE {updated_at} >= ? "
             f"ORDER BY {updated_at} DESC LIMIT ?",
@@ -446,9 +443,9 @@ def ticket_totals(connection: sqlite3.Connection) -> dict[tuple[str, str], dict]
         else set()
     )
     joined = "job_id" in present
-    columns = ", ".join(
-        f"t.{name} AS {name}" if joined and name in present else f"NULL AS {name}"
-        for name in ("tokens_in", "tokens_cached", "tokens_out", "tokens_unknown", "cost_usd")
+    columns = _optional_columns(
+        ("harness", "tokens_in", "tokens_cached", "tokens_out", "tokens_unknown", "cost_usd", "cost_estimated"),
+        present if joined else set(),
     )
     totals: dict[tuple[str, str], dict] = {}
     for row in connection.execute(
@@ -463,7 +460,7 @@ def ticket_totals(connection: sqlite3.Connection) -> dict[tuple[str, str], dict]
         if _tokens_known(row):
             item["tokens_in"] = (item["tokens_in"] or 0) + _count(row["tokens_in"])
             item["tokens_out"] = (item["tokens_out"] or 0) + _count(row["tokens_out"])
-        cost = _money(row["cost_usd"])
+        cost = _money(_row_cost(row).reported_usd)
         if cost is not None:
             item["cost_usd"] = round((item["cost_usd"] or 0.0) + cost, 4)
     return totals

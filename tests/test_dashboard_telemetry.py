@@ -18,7 +18,7 @@ import pytest
 
 from lib import dashboard_telemetry, telemetry
 from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot_pages
-from tests.test_dashboard import GH_CLASSIC, NOW, seeded
+from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
 from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, needs_node
 from tests.test_dashboard_ticket_detail import TICKET_IDS, _quote, _ticket_server
 from tests.test_telemetry import readable
@@ -238,6 +238,7 @@ def test_by_harness_tracks_effective_cost_estimated_and_unknown_cost_jobs(tmp_pa
     rollup = _rollup(
         tmp_path,
         {"harness": "claude", "cost_usd": 1.25, "tokens_in": 100_000, "tokens_cached": 0, "tokens_out": 0},
+        {"harness": "claude", "cost_usd": 0.0, "tokens_unknown": 1},
         {"harness": "claude", "cost_usd": None, "tokens_in": 1_000_000, "tokens_cached": 0, "tokens_out": 0},
         {"harness": "claude", "cost_usd": None, "tokens_in": 0, "tokens_cached": 0, "tokens_out": 0, "tokens_unknown": 1},
         {"harness": "codex", "cost_usd": None, "tokens_in": 400_000, "tokens_cached": 0, "tokens_out": 100_000},
@@ -252,7 +253,7 @@ def test_by_harness_tracks_effective_cost_estimated_and_unknown_cost_jobs(tmp_pa
         assert (bucket["effective_cost_usd"] is None) == (bucket["priced_jobs"] + bucket["estimated_jobs"] == 0)
     assert by_harness["claude"]["effective_cost_usd"] == 4.25
     assert (by_harness["claude"]["priced_jobs"], by_harness["claude"]["estimated_jobs"],
-            by_harness["claude"]["cost_unknown_jobs"]) == (1, 1, 1)
+            by_harness["claude"]["cost_unknown_jobs"]) == (2, 1, 1)
     assert by_harness["codex"]["effective_cost_usd"] == 2.0
     assert (by_harness["codex"]["priced_jobs"], by_harness["codex"]["estimated_jobs"],
             by_harness["codex"]["cost_unknown_jobs"]) == (0, 1, 1)
@@ -264,6 +265,43 @@ def test_by_harness_tracks_effective_cost_estimated_and_unknown_cost_jobs(tmp_pa
         4,
     )
     assert total_effective == rollup["spend"]["estimated_total_usd"] == 6.25
+
+
+def test_effective_spend_rounds_after_adding_reported_costs(tmp_path: Path) -> None:
+    row = {"harness": "claude", "cost_usd": 0.00004}
+    rollup = _rollup(tmp_path, row, row)["telemetry"]
+    assert rollup["by_harness"][0]["effective_cost_usd"] == 0.0001
+    assert rollup["spend"]["productive_usd"] == rollup["spend"]["estimated_total_usd"] == 0.0001
+
+
+@pytest.mark.parametrize(("stored", "effective_codex"), [(True, 4.50), (False, 2.50)], ids=["stored", "legacy"])
+def test_estimated_spend_preserves_reported_dashboard_costs(
+    tmp_path: Path, stored: bool, effective_codex: float,
+) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "12", state="merged")
+        add_job(connection, "claude", state="done")
+        add_job(connection, "codex", recipient="codex", state="failed")
+    add_telemetry(db, "claude", harness="claude", cost_usd=1.25, cost_estimated=0, finished_at=NOW)
+    add_telemetry(db, "codex", tokens_in=1_000_000, tokens_cached=0, tokens_out=0,
+                  tokens_unknown=0, cost_usd=4.50 if stored else None, cost_estimated=1, finished_at=NOW)
+    if not stored:
+        with sqlite3.connect(db) as connection:
+            connection.execute("ALTER TABLE job_telemetry DROP COLUMN cost_estimated")
+
+    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW)
+    rollup = snapshot["telemetry"]
+    codex = next(row for row in rollup["by_harness"] if row["name"] == "codex")
+    assert (codex["priced_jobs"], codex["estimated_jobs"], codex["cost_unknown_jobs"]) == (0, 1, 0)
+    assert (codex["cost_usd"], codex["effective_cost_usd"]) == (0, effective_codex)
+    assert rollup["spend"] == {"productive_usd": 1.25, "wasted_usd": effective_codex,
+                               "estimated_total_usd": 1.25 + effective_codex}
+    for bucket in (rollup["totals"], rollup["by_repo"][0]):
+        assert (bucket["cost_usd"], bucket["priced_jobs"]) == (1.25, 1)
+    assert {row["job"]: row["cost_usd"] for row in rollup["recent"]} == {"claude": 1.25, "codex": None}
+    assert snapshot["ticket_records"]["maxharris1/cleffy#12"]["shipped"]["cost_usd"] == 1.25
 
 
 def test_an_older_or_odd_table_reads_as_unreadable_not_an_error(tmp_path: Path) -> None:
