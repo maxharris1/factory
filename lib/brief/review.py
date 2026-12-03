@@ -199,7 +199,7 @@ def review_mode(facts: dict) -> tuple[str, str]:
     round_number = facts.get("round_number") or 1
     if facts.get("update"):
         return "update-check", "This head merges the base branch into an already-reviewed head."
-    if facts.get("rebased") and (facts.get("rebase") or {}).get("retarget"):
+    if (facts.get("rebase") or {}).get("retarget"):
         return "fix-check", (
             "A retarget after the stack parent merged rebases this PR's own commits, and pstack's "
             f'`autopilot-full.md` step 4 says: "{PSTACK_FIX_ROUND}".'
@@ -260,7 +260,14 @@ def lead(facts: dict) -> Lead:
                 )
                 + _MERGEABLE,
                 *(
-                    [_fix_check_step(facts["rebase"], head, delta_unchanged)]
+                    [
+                        _fix_check_step(
+                            facts["rebase"],
+                            head,
+                            delta_unchanged,
+                            overlap_base=None if facts["rebased"] else base,
+                        )
+                    ]
                     if mode == "fix-check"
                     else [
                         "Close the earlier rounds first: for each `f-<n>` in **Earlier rounds** below, and each "
@@ -397,7 +404,13 @@ def _retarget_overlap(rebase: dict | None, base: str) -> str:
     )
 
 
-def _fix_check_step(rebase: dict | None, head: str, unchanged_tag: str) -> str:
+def _fix_check_step(
+    rebase: dict | None,
+    head: str,
+    unchanged_tag: str,
+    *,
+    overlap_base: str | None = None,
+) -> str:
     return (
         "Fix-check: check the fix, not the whole PR again. (a) For each `f-<n>` in **Earlier rounds** "
         "below, and each earlier unmet `ac-<n>`, say whether this head closes it. List each finding it closes as "
@@ -406,6 +419,7 @@ def _fix_check_step(rebase: dict | None, head: str, unchanged_tag: str) -> str:
         + _delta_line(rebase, head)
         + f"A new finding in code the delta did not change is {unchanged_tag} unless "
         "it fails a criterion."
+        + (_retarget_overlap(rebase, overlap_base) if overlap_base is not None else "")
     )
 
 
