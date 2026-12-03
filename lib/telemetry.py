@@ -152,7 +152,7 @@ from lib.harnesses.codex import CODEX_EVENTS as _CODEX_EVENTS
 from lib.job_state import SIGNED_OUT, USAGE_LIMIT, record_job_event
 from lib.machines_yml import DEFAULT_ORCH_HOST, default_account
 from lib.usage_readings import Reading, parse_codex, parse_rate_limit_event, store
-from lib.pricing import DEFAULT_PRICING, effective_cost_usd, estimate_cost_usd, reported_cost
+from lib.pricing import DEFAULT_PRICING, effective_cost_usd, estimate_cost_usd, reported_cost, resolve_cost
 from lib.pstack_pin import ROOT as FACTORY_CHECKOUT
 from lib.pstack_pin import Pin, load_pin
 
@@ -2327,7 +2327,9 @@ class Summary:
         if totals is not None:
             self.usage_seen = True
             self.tokens_in, self.tokens_cached, self.tokens_out = totals
-        cost = reported_cost(event.get("total_cost_usd", event.get("cost_usd")))
+        cost = reported_cost(event.get("total_cost_usd"))
+        if cost is None:
+            cost = reported_cost(event.get("cost_usd"))
         if cost is not None:
             self.cost_usd = cost
         subtype = event.get("subtype")
@@ -2576,9 +2578,21 @@ class Summary:
             return  # agent_message, reasoning, todo_list: not steps
         self._open[ident] = (step, command)
 
-    # -- out --
-
     def row(self) -> dict[str, Any]:
+        tokens_in = _int(self.tokens_in)
+        tokens_cached = _int(self.tokens_cached)
+        tokens_cache_write = _int(self.tokens_cache_write)
+        tokens_out = _int(self.tokens_out)
+        tokens_unknown = 0 if self.usage_seen else 1
+        cost = resolve_cost(
+            self.harness,
+            self.cost_usd,
+            tokens_unknown=tokens_unknown,
+            tokens_in=tokens_in,
+            tokens_cached=tokens_cached,
+            tokens_out=tokens_out,
+            tokens_cache_write=tokens_cache_write,
+        )
         return {
             "events": _int(self.events),
             "turns": _int(self.turns),
@@ -2589,12 +2603,12 @@ class Summary:
             "tests_passed": _maybe_int(self.tests_passed),
             "tests_failed": _maybe_int(self.tests_failed),
             "suite_wait_seconds": _maybe_int(self.suite_wait_seconds),
-            "tokens_in": _int(self.tokens_in),
-            "tokens_cached": _int(self.tokens_cached),
-            "tokens_out": _int(self.tokens_out),
-            "tokens_unknown": 0 if self.usage_seen else 1,
-            "cost_usd": self.cost_usd,
-            "cost_estimated": 0 if self.cost_usd is not None else None,
+            "tokens_in": tokens_in,
+            "tokens_cached": tokens_cached,
+            "tokens_out": tokens_out,
+            "tokens_unknown": tokens_unknown,
+            "cost_usd": cost.cost_usd,
+            "cost_estimated": cost.flag,
             "last_event_at": self.last_event_at,
             "steps": json.dumps(list(self.steps)),
             "skill_reads": None if self.skills is None else self.skills.row(),

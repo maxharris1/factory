@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import math
 import os
 import shutil
 import warnings
@@ -501,6 +502,7 @@ def test_an_unwritable_raw_log_is_one_line_and_never_stops_the_run(tmp_path: Pat
 def _session(
     tmp_path: Path,
     *,
+    harness: str = "claude",
     connect=None,
     max_bytes: int = telemetry.MAX_LOG_BYTES,
     environ=None,
@@ -514,10 +516,10 @@ def _session(
     session = Session(
         connect=connect or (lambda: sqlite3.connect(db)),
         job_id="job-abc",
-        bot="claude-bot",
+        bot=f"{harness}-bot",
         repo="acme/widgets",
-        harness="claude",
-        flags=stream_flags(["claude"]),
+        harness=harness,
+        flags=stream_flags([harness]),
         raw_log=EventLog(tmp_path / "state" / "events.jsonl", max_bytes=max_bytes, log=messages.append),
         scrub=Scrubber(environ or {}, blind=worker_env),
         log=messages.append,
@@ -583,29 +585,147 @@ def test_tokens_known_uses_legacy_counts_only_without_a_flag(unknown, writes, kn
 
 
 @pytest.mark.parametrize(
-    ("cost_fields", "expected"),
+    ("cost_fields", "expected", "expected_raw"),
     [
-        ({"total_cost_usd": 1.25}, (1.25, 0)),
-        ({"cost_usd": 0}, (0.0, 0)),
-        ({}, (None, None)),
-        ({"total_cost_usd": -1}, (None, None)),
+        ({"total_cost_usd": 1.25}, (1.25, 0), 1.25),
+        ({"cost_usd": 0}, (0.0, 0), 0.0),
+        ({"total_cost_usd": 0.0, "cost_usd": 1.5}, (0.0, 0), 0.0),
+        ({"total_cost_usd": None, "cost_usd": 0.5}, (0.5, 0), 0.5),
+        ({"total_cost_usd": -1, "cost_usd": 0.5}, (0.5, 0), 0.5),
+        ({}, (3.0, 1), None),
+        ({"total_cost_usd": -1}, (3.0, 1), None),
+        ({"total_cost_usd": float("nan")}, (3.0, 1), None),
+        ({"total_cost_usd": float("inf")}, (3.0, 1), None),
     ],
 )
-def test_session_records_only_cli_cost_and_its_marker(tmp_path: Path, cost_fields, expected) -> None:
+def test_session_records_cli_cost_or_fallback_estimate_and_marker(
+    tmp_path: Path, cost_fields, expected, expected_raw
+) -> None:
     session, db, _, messages = _session(tmp_path)
     session.consume(io.BytesIO(b'{"type":"assistant","message":{"usage":{"input_tokens":1000000}}}\n'))
     session.flush()
     live = _row(db)
-    assert (live["tokens_in"], live["cost_usd"], live["cost_estimated"]) == (1_000_000, None, None)
+    assert session.summary.cost_usd is None
+    assert (live["tokens_in"], live["cost_usd"], live["cost_estimated"]) == (1_000_000, 3.0, 1)
 
     result = json.dumps({"type": "result", **cost_fields})
     session.consume(io.BytesIO((result + "\n").encode()))
     session.flush()
     live = _row(db)
+    assert session.summary.cost_usd == expected_raw
     assert (live["cost_usd"], live["cost_estimated"]) == expected
     session.finish(0)
     final = _row(db)
+    assert session.summary.cost_usd == expected_raw
     assert (final["cost_usd"], final["cost_estimated"]) == expected
+    assert messages == []
+
+
+@pytest.mark.parametrize(
+    ("harness", "events", "expected_unknown", "expected", "expected_raw"),
+    [
+        pytest.param("claude", [], 1, (None, None), None, id="unknown-tokens-no-cost"),
+        pytest.param(
+            "claude",
+            [{"type": "result", "subtype": "success", "total_cost_usd": 0.0}],
+            1,
+            (0.0, 0),
+            0.0,
+            id="unknown-tokens-zero-reported-cost",
+        ),
+        pytest.param(
+            "claude",
+            [{"type": "result", "subtype": "success", "total_cost_usd": 0.25}],
+            1,
+            (0.25, 0),
+            0.25,
+            id="unknown-tokens-positive-reported-cost",
+        ),
+        pytest.param(
+            "claude",
+            [{"type": "result", "subtype": "success", "usage": {"input_tokens": 0, "output_tokens": 0}}],
+            0,
+            (None, None),
+            None,
+            id="zero-tokens-known-no-cost",
+        ),
+        pytest.param(
+            "grok",
+            [{"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}}],
+            0,
+            (None, None),
+            None,
+            id="unpriced-harness-known-tokens",
+        ),
+        pytest.param(
+            "claude",
+            [
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "usage": {
+                        "input_tokens": 0,
+                        "cache_creation_input_tokens": 1_000_000,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 0,
+                    },
+                }
+            ],
+            0,
+            (3.75, 1),
+            None,
+            id="claude-cache-write-fallback",
+        ),
+        pytest.param(
+            "codex",
+            [
+                {
+                    "type": "turn.completed",
+                    "usage": {
+                        "input_tokens": 1_000_000,
+                        "cached_input_tokens": 400_000,
+                        "output_tokens": 200_000,
+                    },
+                }
+            ],
+            0,
+            (3.6, 1),
+            None,
+            id="codex-fallback-estimate",
+        ),
+        pytest.param(
+            "gemini",
+            [
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "usage": {
+                            "input_tokens": 800_000,
+                            "cache_read_tokens": 400_000,
+                            "output_tokens": 100_000,
+                        },
+                    },
+                }
+            ],
+            0,
+            (2.125, 1),
+            None,
+            id="gemini-fallback-estimate",
+        ),
+    ],
+)
+def test_session_cost_resolution_edges_and_harnesses(
+    tmp_path: Path, harness: str, events: list[dict], expected_unknown: int, expected, expected_raw
+) -> None:
+    session, db, _, messages = _session(tmp_path, harness=harness)
+    stream = "".join(json.dumps(event) + "\n" for event in events)
+    session.consume(io.BytesIO(stream.encode()))
+    session.finish(0)
+    row = _row(db)
+    assert row["tokens_unknown"] == expected_unknown
+    assert session.summary.cost_usd == expected_raw
+    assert (row["cost_usd"], row["cost_estimated"]) == expected
     assert messages == []
 
 
@@ -871,17 +991,27 @@ def test_flags_and_system_session_variables_are_not_treated_as_secrets() -> None
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("event", "expected_estimated"),
     [
-        {"type": "turn.completed", "usage": {"input_tokens": 2**63, "output_tokens": 10**30}},
-        {"type": "turn.completed", "usage": {"input_tokens": 1e309, "cached_input_tokens": float("nan")}},
-        {"type": "assistant", "message": {"id": "m", "usage": {"input_tokens": 2**64, "output_tokens": 1e309}}},
-        {"type": "result", "subtype": "success", "num_turns": 2**70,
-         "usage": {"input_tokens": 2**63, "cache_read_input_tokens": 2**63}, "total_cost_usd": 1e309},
-        {"type": "result", "subtype": "success", "total_cost_usd": float("nan")},
+        ({"type": "turn.completed", "usage": {"input_tokens": 2**63, "output_tokens": 10**30}}, 1),
+        ({"type": "turn.completed", "usage": {"input_tokens": 1e309, "cached_input_tokens": float("nan")}}, None),
+        ({"type": "assistant", "message": {"id": "m", "usage": {"input_tokens": 2**64, "output_tokens": 1e309}}}, 1),
+        (
+            {
+                "type": "result",
+                "subtype": "success",
+                "num_turns": 2**70,
+                "usage": {"input_tokens": 2**63, "cache_read_input_tokens": 2**63},
+                "total_cost_usd": 1e309,
+            },
+            1,
+        ),
+        ({"type": "result", "subtype": "success", "total_cost_usd": float("nan")}, None),
     ],
 )
-def test_out_of_range_numbers_are_bounded_and_the_row_is_written(tmp_path: Path, event: dict) -> None:
+def test_out_of_range_numbers_are_bounded_and_the_row_is_written(
+    tmp_path: Path, event: dict, expected_estimated: int | None
+) -> None:
     session, db, _, messages = _session(tmp_path)
     stream = json.dumps(event) + "\n" + json.dumps(event) + "\n"
     session.consume(io.BytesIO(stream.encode()))
@@ -891,7 +1021,12 @@ def test_out_of_range_numbers_are_bounded_and_the_row_is_written(tmp_path: Path,
     assert messages == []
     for name in ("events", "turns", "tokens_in", "tokens_cached", "tokens_out"):
         assert isinstance(row[name], int) and 0 <= row[name] <= telemetry.MAX_COUNT, name
-    assert row["cost_usd"] is None
+    assert session.summary.cost_usd is None
+    assert row["cost_estimated"] == expected_estimated
+    if expected_estimated == 1:
+        assert isinstance(row["cost_usd"], float) and math.isfinite(row["cost_usd"]) and row["cost_usd"] > 0
+    else:
+        assert row["cost_usd"] is None
     assert row["events"] == 2
 
 
