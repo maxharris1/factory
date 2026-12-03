@@ -924,10 +924,17 @@ class _OrderedReads:
         self.outcomes: dict[int, Any] = {}
 
     def submit(self, index: int, read: Callable[[_Item], Any], item: _Item) -> None:
+        self.reserve()
+        self.start(index, read, item)
+
+    def reserve(self) -> None:
+        if self._pool is not None:
+            self._free.acquire()
+
+    def start(self, index: int, read: Callable[[_Item], Any], item: _Item) -> None:
         if self._pool is None:
             self.outcomes[index] = _outcome(read, item)
             return
-        self._free.acquire()
         self._pending.append((index, self._pool.submit(self._run, read, item)))
 
     def _run(self, read: Callable[[_Item], Any], item: _Item) -> tuple[Effects, Any]:
@@ -1644,25 +1651,25 @@ class LivePollSource:
                 # Its repo left orch.yml: never read, so ack its dirty rows.
                 self._note_unread(ref.ticket_id)
         busy = _RepoBusyTime(self.tracked_read_budget_seconds, self.read_deadline_seconds, self.clock)
-        prewarms = self._prewarm(known)
+        prewarms = self._prewarm(known, urgent)
         walk = self._ordered_reads(len(known))
         probes: dict[tuple[str, str], str] = {}
         try:
             for index, (ref, project) in enumerate(known):
                 first_closed_read = ref in urgent
+                repo = ref.repo.lower()
                 if ref.tracker != "github":
                     walk.drain()
                     cursor = self._linear_tracked_cursor
                     try:
                         walk.outcomes[index] = _outcome(
                             lambda item: self._read_tracked(*item),
-                            (ref, project, first_closed_read, None, busy),
+                            (ref, project, busy, busy.start(repo, urgent=first_closed_read)),
                         )
                     finally:
                         if first_closed_read:
                             self._linear_tracked_cursor = cursor
                     continue
-                repo = ref.repo.lower()
                 warm = prewarms[repo]
                 if warm.chunks and warm.chunks[0].numbers[0] == ref.ticket_id:
                     chunk = warm.chunks.pop(0)
@@ -1676,15 +1683,16 @@ class LivePollSource:
                             ((repo, number), fingerprint)
                             for number, fingerprint in chunk.fingerprints.items()
                         )
-                walk.submit(
+                walk.reserve()
+                walk.start(
                     index,
                     lambda item: self._read_tracked(*item),
                     (
                         ref,
                         project,
-                        first_closed_read,
-                        probes.get((repo, ref.ticket_id)),
                         busy,
+                        busy.start(repo, urgent=first_closed_read, carried=warm.factory_seconds),
+                        probes.get((repo, ref.ticket_id)),
                         warm.factory_seconds,
                         warm.factory_error,
                     ),
@@ -1714,52 +1722,79 @@ class LivePollSource:
             self._tracked_turns[(ref.repo.lower(), ref.ticket_id)] = self._tracked_turn
         return tuple(found)
 
-    def _prewarm(self, known: Sequence[tuple[TicketRef, Project]]) -> dict[str, _Prewarm]:
+    def _prewarm(
+        self, known: Sequence[tuple[TicketRef, Project]], urgent: Sequence[TicketRef]
+    ) -> dict[str, _Prewarm]:
         refs: dict[str, tuple[Project, list[TicketRef]]] = {}
         for ref, project in known:
             if ref.tracker == "github":
                 refs.setdefault(ref.repo.lower(), (project, []))[1].append(ref)
         prewarms: dict[str, _Prewarm] = {}
-        for repo, (project, _) in refs.items():
-            started = self.clock()
-            try:
-                self._factory(project)
-                error = None
-            except Exception as exc:
-                error = exc
-            prewarms[repo] = _Prewarm(self.clock() - started, error, [])
         for repo, (project, repo_refs) in refs.items():
             wanted = [ref.ticket_id for ref in repo_refs if self._wants_probe(ref)]
-            for at in range(0, len(wanted), PULL_FINGERPRINT_CHUNK):
-                numbers = wanted[at : at + PULL_FINGERPRINT_CHUNK]
-                started = self.clock()
-                found: dict[str, str] | None
-                try:
-                    found = self.github.pull_fingerprints(project.repo, numbers)
-                except Exception:
-                    found = None
-                prewarms[repo].chunks.append(_ProbeChunk(numbers, self.clock() - started, found))
-                if found is None:
+            chunks = [
+                wanted[at : at + PULL_FINGERPRINT_CHUNK]
+                for at in range(0, len(wanted), PULL_FINGERPRINT_CHUNK)
+            ]
+            warm = prewarms[repo] = _Prewarm(0.0, None, [])
+            spent = 0.0
+            if chunks and chunks[0][0] == repo_refs[0].ticket_id:
+                spent += self._probe(project, chunks.pop(0), warm)
+            left = (
+                self.read_deadline_seconds
+                if repo_refs[0] in urgent
+                else self.tracked_read_budget_seconds - spent
+            )
+            if left > 0:
+                spent += self._prewarm_factory(project, left, warm)
+            for numbers in chunks:
+                if spent >= self.tracked_read_budget_seconds or (
+                    warm.chunks and warm.chunks[-1].fingerprints is None
+                ):
                     break
+                spent += self._probe(project, numbers, warm)
         return prewarms
+
+    def _prewarm_factory(self, project: Project, left: float, warm: _Prewarm) -> float:
+        started = self.clock()
+        self._read_budget.deadline = started + left
+        self._read_budget.spent = False
+        try:
+            self._factory(project)
+        except Exception as exc:
+            warm.factory_error = exc
+        finally:
+            self._read_budget.deadline = None
+            warm.factory_seconds = self.clock() - started
+        return warm.factory_seconds
+
+    def _probe(self, project: Project, numbers: list[str], warm: _Prewarm) -> float:
+        started = self.clock()
+        found: dict[str, str] | None
+        try:
+            found = self.github.pull_fingerprints(project.repo, numbers)
+        except Exception:
+            found = None
+        seconds = self.clock() - started
+        warm.chunks.append(_ProbeChunk(numbers, seconds, found))
+        return seconds
 
     def _read_tracked(
         self,
         ref: TicketRef,
         project: Project,
-        first_closed_read: bool,
-        probed: str | None,
         busy: _RepoBusyTime,
+        deadline: float | None,
+        probed: str | None = None,
         carried: float = 0.0,
         factory_error: Exception | None = None,
     ) -> _TrackedRead:
         repo = ref.repo.lower()
-        deadline = busy.start(repo, urgent=first_closed_read, carried=carried)
         if deadline is None:
             self._defer(f"tracked-read budget deferred {project.repo}")
             return _DEFERRED
         self._read_budget.deadline = deadline
-        self._read_budget.spent = False
+        self._read_budget.spent = isinstance(factory_error, _BudgetSpent)
         try:
             if factory_error is not None:
                 raise factory_error

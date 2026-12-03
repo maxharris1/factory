@@ -630,3 +630,51 @@ def test_factories_and_every_probe_chunk_run_on_the_main_thread_before_any_ticke
         assert all(on_main for _, _, on_main in warm), f"cycle {number}: {warm}"
         assert all(event[0] == "pull" for event in events[first_pull:]), f"cycle {number}: {events}"
     assert [chunk for kind, chunk, _ in events if kind == "probe"] == [25, 1]
+
+
+@pytest.mark.parametrize("read_workers", [1, 6])
+def test_probe_chunks_stop_once_the_repo_budget_is_spent(read_workers: int) -> None:
+    world = World(read_workers)
+    world.widgets = Repo(REPO, *(pull(number) for number in range(100, 251)))
+    world.routes[REPO] = world.widgets
+    refs = tuple(TicketRef(REPO, str(number), "github") for number in range(100, 251))
+    assert len(world.cycle(refs)["tickets"]) == 151
+    probes: list[int] = []
+
+    def slow_probes(argv: list[str], timeout: float) -> GhResult:
+        if "graphql" in argv:
+            world.now += 20
+            probes.append(sum(len(ALIAS.findall(part)) for part in argv))
+        return world.widgets(argv, timeout)
+
+    world.routes[REPO] = slow_probes
+    started = world.now + 60
+    cycle = world.cycle(refs)
+
+    assert world.now - started == 120
+    assert probes == [25] * 6
+    assert len(cycle["tickets"]) == 125
+    assert world.deferrals == [f"tracked-read budget deferred {REPO} x26"]
+
+
+@pytest.mark.parametrize("read_workers", [1, 6])
+def test_a_factory_read_that_spends_the_budget_defers_instead_of_failing(
+    read_workers: int,
+) -> None:
+    world = World(read_workers, budget=1)
+    timeouts: list[float] = []
+
+    def slow_factory(argv: list[str], timeout: float) -> GhResult:
+        if any("contents/factory.md" in part for part in argv):
+            timeouts.append(timeout)
+            world.now += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return world.widgets(argv, timeout)
+
+    world.routes[REPO] = slow_factory
+    cycle = world.cycle(tuple(TicketRef(REPO, number, "github") for number in ("12", "13")))
+
+    assert timeouts == [1.0]
+    assert cycle["cycle errors"] == []
+    assert cycle["tickets"] == ()
+    assert world.deferrals == [f"tracked-read budget deferred {REPO} x2"]
