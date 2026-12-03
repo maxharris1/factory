@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import functools
+import io
 import json
 import sqlite3
+import sys
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -11,7 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from lib import cli
 from lib.brief import render_brief
+from lib.commands import job_run as job_run_cmd
 from lib.factory_md import parse_factory_context
 from lib.handoff import format_header
 from lib.handoff_check import (
@@ -1439,3 +1444,167 @@ def test_resolve_expected_precedence_fallback_and_errors(tmp_path: Path) -> None
     with pytest.raises(ExpectedError) as exc_info:
         resolve_expected("missing-id", db=db_path, brief=tmp_path / "absent.md")
     assert "missing-id" in str(exc_info.value) and "absent.md" in str(exc_info.value)
+
+
+def _enqueue_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, action: str = "build",
+    detail: dict[str, object] | None = None,
+) -> tuple[Path, Job]:
+    for var in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF"):
+        monkeypatch.delenv(var, raising=False)
+    db_path = tmp_path / "orch.db"
+    raw = json.dumps(detail) if detail is not None else None
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", action, "claude", "101", 1800, detail=raw), dedupe_key=f"k-{action}"
+    )
+    return db_path, job
+
+
+def _run_check(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    rc = cli.main(["check-handoff", *argv])
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+def test_check_handoff_valid_invalid_and_stdin_via_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2])})
+    good, bad = tmp_path / "good.md", tmp_path / "bad.md"
+    good.write_text(_handoff(READY_FIELDS, DIRECT_PROOF), encoding="utf-8")
+    bad_text = _handoff({**READY_FIELDS, "from": "codex-bot"}, DIRECT_PROOF.split("- ac-2")[0])
+    bad.write_text(bad_text, encoding="utf-8")
+
+    assert _run_check(["--job-id", job.id, "--file", str(good), "--db", str(db_path)], capsys) == (0, "ok\n", "")
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(bad), "--db", str(db_path)], capsys)
+    want = ["from=codex-bot is not claude-bot", "ready has no Proof entry for ac-2"]
+    assert rc == 1 and out == "" and err.splitlines() == want
+    assert err.splitlines() == body_problems(expected_for(job, "claude-bot"), bad_text)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_handoff(READY_FIELDS, DIRECT_PROOF)))
+    assert _run_check(["--job-id", job.id, "--file", "-", "--db", str(db_path)], capsys) == (0, "ok\n", "")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(bad_text))
+    rc, out, err = _run_check(["--job-id", job.id, "--file", "-", "--db", str(db_path)], capsys)
+    assert rc == 1 and out == "" and err.splitlines() == want
+
+
+def test_check_handoff_spilled_detail_and_readonly_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(
+        tmp_path, monkeypatch, action="plan", detail={"pr_number": 7, "evidence": {"instructions": {"plan_attempt": 2}}}
+    )
+    assert (tmp_path / "job-detail" / f"{job.id}.json").is_file()
+    r2, r1 = tmp_path / "r2.md", tmp_path / "r1.md"
+    r2.write_text(_handoff({**PLAN_FIELDS, "round": "2/2"}, "Estimate: 10\n"), encoding="utf-8")
+    r1.write_text(_handoff(PLAN_FIELDS, "Estimate: 10\n"), encoding="utf-8")
+    assert _run_check(["--job-id", job.id, "--file", str(r2), "--db", str(db_path)], capsys) == (0, "ok\n", "")
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(r1), "--db", str(db_path)], capsys)
+    assert rc == 1 and out == "" and err.splitlines() == ["round=1/2 is not 2/2"]
+    missing_db = tmp_path / "absent.db"
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(r2), "--db", str(missing_db)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ") and not missing_db.exists()
+
+
+def test_check_handoff_brief_env_defaults_and_source_precedence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, plan_job = _enqueue_job(tmp_path, monkeypatch, action="plan", detail={"pr_number": 7})
+    ready_job = replace(plan_job, request=replace(plan_job.request, action="build"))
+    brief, ready_f, plan_f = tmp_path / "brief.md", tmp_path / "ready.md", tmp_path / "plan.md"
+    brief.write_text(render_brief(ready_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"), encoding="utf-8")
+    ready_f.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    plan_f.write_text(_handoff(PLAN_FIELDS, "Estimate: 20\n"), encoding="utf-8")
+    missing_db = tmp_path / "missing.db"
+
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    assert _run_check(["--job-id", plan_job.id, "--file", str(ready_f), "--brief", str(brief)], capsys) == (0, "ok\n", "")
+
+    monkeypatch.delenv("ORCH_DB")
+    monkeypatch.setenv("ORCH_JOB_ID", plan_job.id)
+    monkeypatch.setenv("ORCH_JOB_BRIEF", str(brief))
+    assert _run_check(["--file", str(ready_f)], capsys) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_DB", str(missing_db))
+    assert _run_check(["--file", str(ready_f)], capsys) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    assert _run_check(["--file", str(plan_f)], capsys) == (0, "ok\n", "")
+
+    rc, out, err = _run_check(["--file", str(ready_f), "--db", str(missing_db)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ")
+
+    assert _run_check(["--file", str(ready_f), "--db", str(missing_db), "--brief", str(brief)], capsys) == (0, "ok\n", "")
+    rc, out, err = _run_check(["--job-id", "", "--file", str(ready_f)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ")
+
+
+def test_check_handoff_enforces_live_section_cutoff_with_injected_clock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2])})
+    ready_live = tmp_path / "ready-live.md"
+    ready_live.write_text(_handoff(READY_FIELDS, DIRECT_PROOF + LIVE), encoding="utf-8")
+    argv = ["--job-id", job.id, "--file", str(ready_live), "--db", str(db_path)]
+
+    before = datetime.fromisoformat(BEFORE_CUTOFF).timestamp()
+    monkeypatch.setattr(cli, "check_handoff_command", functools.partial(job_run_cmd.check_handoff_command, clock=lambda: before))
+    assert _run_check(argv, capsys) == (0, "ok\n", "")
+
+    after = datetime.fromisoformat(AFTER_CUTOFF).timestamp()
+    monkeypatch.setattr(cli, "check_handoff_command", functools.partial(job_run_cmd.check_handoff_command, clock=lambda: after))
+    rc, out, err = _run_check(argv, capsys)
+    assert rc == 1 and out == "" and err.splitlines() == [f"ready {LIVE_REFUSAL}"]
+
+
+def test_check_handoff_exits_two_on_usage_metadata_and_read_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+    good, bad_utf8 = tmp_path / "good.md", tmp_path / "bad.bin"
+    good.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    bad_utf8.write_bytes(b"\xff\xfe")
+    cases = [
+        ("missing-file-flag", ["--job-id", job.id, "--db", str(db_path)], {}),
+        ("unknown-flag", ["--job-id", job.id, "--file", str(good), "--bogus"], {}),
+        ("missing-job-id", ["--file", str(good), "--db", str(db_path)], {}),
+        ("empty-job-id", ["--job-id", "  ", "--file", str(good), "--db", str(db_path)], {"ORCH_JOB_ID": job.id}),
+        ("empty-file", ["--job-id", job.id, "--file", "", "--db", str(db_path)], {}),
+        ("whitespace-file", ["--job-id", job.id, "--file", "   ", "--db", str(db_path)], {}),
+        ("empty-db", ["--job-id", job.id, "--file", str(good), "--db", ""], {"ORCH_DB": str(db_path)}),
+        ("empty-brief", ["--job-id", job.id, "--file", str(good), "--brief", "  "], {"ORCH_JOB_BRIEF": str(good)}),
+        ("no-source", ["--job-id", job.id, "--file", str(good)], {}),
+        ("unknown-job", ["--job-id", "no-such-job", "--file", str(good), "--db", str(db_path)], {}),
+        ("missing-handoff-file", ["--job-id", job.id, "--file", str(tmp_path / "missing.md"), "--db", str(db_path)], {}),
+        ("dir-as-file", ["--job-id", job.id, "--file", str(tmp_path), "--db", str(db_path)], {}),
+        ("non-utf8-file", ["--job-id", job.id, "--file", str(bad_utf8), "--db", str(db_path)], {}),
+    ]
+    for name, argv, extra_env in cases:
+        for var in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF"):
+            monkeypatch.delenv(var, raising=False)
+        for key, value in extra_env.items():
+            monkeypatch.setenv(key, value)
+        rc, out, err = _run_check(argv, capsys)
+        assert rc == 2 and out == "" and "orch check-handoff:" in err, name
+        if name not in ("missing-file-flag", "unknown-flag"):
+            assert len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
+
+
+def test_check_handoff_resolves_metadata_before_stdin_and_documents_usage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, _ = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+
+    class _UnreadStdin:
+        def read(self) -> str:
+            raise AssertionError("stdin must not be read when metadata resolution fails")
+
+    monkeypatch.setattr(sys, "stdin", _UnreadStdin())
+    rc, out, err = _run_check(["--job-id", "missing-job", "--file", "-", "--db", str(db_path)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ")
+    assert job_run_cmd.check_handoff_command(["--unknown"]) == 2
+    capsys.readouterr()
+    assert "  check-handoff    validate a local handoff body against a job" in cli.USAGE
+    assert "check-handoff [--job-id ID] --file PATH|- [--db PATH] [--brief PATH]" in cli.USAGE
+    rc, out, err = _run_check(["--help"], capsys)
+    assert rc == 0 and "orch check-handoff" in out and "--file" in out and err == ""

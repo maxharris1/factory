@@ -1,4 +1,4 @@
-"""orch job run handler and the job proof checks it shares with orch job."""
+"""orch job run, check-handoff handlers, and job proof checks."""
 
 from __future__ import annotations
 
@@ -7,15 +7,78 @@ import signal
 import sqlite3
 import stat
 import sys
+import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from lib import job_run, job_token, placed_run
+from lib.commands.common import DB_ENV, _Parser
+from lib.handoff_check import ExpectedError, body_problems, resolve_expected
 from lib.job_state import record_job_event
 from lib.queue import SLOTS_TABLE, Proof, QueueError, SQLiteJobQueue, require_proof
 from lib.wait import WaitError, retry_locked
 
 MAX_BRIEF_BYTES = 1024 * 1024
+BRIEF_ENV = "ORCH_JOB_BRIEF"
+JOB_ID_ENV = "ORCH_JOB_ID"
+
+
+def check_handoff_command(argv: list[str], *, clock: Callable[[], float] = time.time) -> int:
+    parser = _Parser(prog="orch check-handoff", add_help=True)
+    parser.add_argument("--job-id", default=None)
+    parser.add_argument("--file", required=True)
+    parser.add_argument("--db", default=None)
+    parser.add_argument("--brief", default=None)
+    try:
+        args = parser.parse_args(argv)
+    except ValueError:
+        return 2
+
+    raw_job_id = args.job_id if args.job_id is not None else os.environ.get(JOB_ID_ENV, "")
+    job_id = raw_job_id.strip()
+    if not job_id:
+        return _check_handoff_error(
+            f"pass --job-id or set {JOB_ID_ENV}" if args.job_id is None else "--job-id must not be empty"
+        )
+    for flag, value in (("--file", args.file), ("--db", args.db), ("--brief", args.brief)):
+        if value is not None and not value.strip():
+            return _check_handoff_error(f"{flag} must not be empty")
+
+    if args.db is None and args.brief is None:
+        db, brief = _env_path(DB_ENV), _env_path(BRIEF_ENV)
+    else:
+        db = Path(args.db) if args.db is not None else None
+        brief = Path(args.brief) if args.brief is not None else None
+
+    try:
+        expected = resolve_expected(job_id, db=db, brief=brief)
+    except ExpectedError as exc:
+        return _check_handoff_error(str(exc))
+
+    try:
+        body = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _check_handoff_error(str(exc) or type(exc).__name__)
+
+    found = body_problems(expected, body, posted_at=clock())
+    if not found:
+        print("ok")
+        return 0
+    for problem in found:
+        print(problem, file=sys.stderr)
+    return 1
+
+
+def _env_path(name: str) -> Path | None:
+    value = os.environ.get(name)
+    return Path(value) if value and value.strip() else None
+
+
+def _check_handoff_error(message: str) -> int:
+    detail = " ".join(message.split()) or "unknown error"
+    print(f"orch check-handoff: {detail}", file=sys.stderr)
+    return 2
 
 
 def _proof_refusal(queue: SQLiteJobQueue, job_id: str) -> str | None:
