@@ -336,6 +336,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.issues: dict[tuple[str, int], dict] = {}
         self.repo_labels: dict[str, set[str]] = {}
         self.label_writes: list[tuple[str, int, list[str], str]] = []
+        self.label_removals: list[tuple[str, int, str, str]] = []
         self.cut: str | None = None
 
     @property
@@ -364,7 +365,8 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
 
     def _fail(self, fake: FakeGitHub) -> bool:
         if fake.fail is None or not re.fullmatch(
-                r"/repos/[^/]+/[^/]+/(pulls/\d+|issues/\d+/comments|issues/comments/\d+)", self.path):
+                r"/repos/[^/]+/[^/]+/(pulls/\d+|issues/\d+(/comments|/labels(/[^?]*)?)?|issues/comments/\d+|labels(\?.*)?)",
+                self.path):
             return False
         if fake.fail == 0:
             code, data = 200, CANARY.encode() + b" not json"
@@ -435,8 +437,17 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         if found and (found[1], int(found[2])) in fake.issues:
             issue = fake.issues[(found[1], int(found[2]))]
             if found[3]:
-                self._reply_list([{"event": "labeled", "label": {"name": name}, "actor": {"login": actor}}
-                                  for name, actor in issue["events"]])
+                events = []
+                for idx, item in enumerate(issue["events"], start=1):
+                    action, name, actor = item if len(item) == 3 else ("labeled", *item)
+                    events.append({
+                        "id": idx,
+                        "event": action,
+                        "label": {"name": name},
+                        "actor": {"login": actor},
+                        "created_at": f"2026-11-12T20:{idx:02d}:00Z",
+                    })
+                self._reply_list(events)
             else:
                 self._reply(200, self._issue_json(found[1], int(found[2]), issue))
             return True
@@ -501,6 +512,35 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
                 self._reply_list([{"name": name} for name in issue["labels"]])
             return
         self._reply(401, {"message": "Bad credentials"})
+
+    def do_DELETE(self) -> None:
+        assert isinstance(self.server, FakeGitHub)
+        fake = self.server
+        with fake.lock:
+            fake.calls.append(f"DELETE {self.path}")
+        if self._fail(fake):
+            return
+        token = self._token()
+        found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)/labels/([^/?]+)", self.path)
+        if not (found and token in IDENTITIES and IDENTITIES[token][0] == 200):
+            self._reply(401, {"message": "Bad credentials"})
+            return
+        repo, number = found[1], int(found[2])
+        wanted = urllib.parse.unquote(found[3]).casefold()
+        login = IDENTITIES[token][1]["login"]
+        with fake.lock:
+            issue = fake.issues.get((repo, number))
+            if issue is None:
+                self._reply(404, {"message": "Not Found"})
+                return
+            removed = next((name for name in issue["labels"] if name.casefold() == wanted), None)
+            if removed is None:
+                self._reply(404, {"message": "Label does not exist"})
+                return
+            issue["labels"].remove(removed)
+            issue["events"].append(("unlabeled", removed, login))
+            fake.label_removals.append((repo, number, removed, login))
+            self._reply_list([{"name": name} for name in issue["labels"]])
 
 
 class Client:

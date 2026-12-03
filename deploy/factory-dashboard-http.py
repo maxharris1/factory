@@ -118,22 +118,34 @@ session, bad CSRF, wrong content type or origin) writes none. Setting the
 audit file without actions is a configuration error, and without it
 /api/act is 404.
 
-POST /api/label {op: "ready", ref: "<owner/repo>#<n>"}, on with /api/act,
-adds a project's ready label to an open GitHub blocker as the approver, so
-the feeder takes it in. The ref must be one a waiting feeder item in the
-served status.json names as open (a blocked_by ticket with no note, matched
-casefolded; else 404 not-in-snapshot); a Linear key is 400 linear-ref. The
-label and the logins allowed to apply it are the project's `ready` (409
-no-ready-label without one), and the signed-in login must be one of them
-exactly, as the feeder compares the label's actor (403 not-trusted). The
-snapshot may show the label redacted, so the server names it by its
-label_hash: with his token it reads the issue (409 pull-request, 409
-closed), answers 200 `already` and writes nothing when one of the issue's
-labels hashes to it, finds the repo label that does in the first 1000 (409
-no-such-label), then adds that exact name and answers 201 `labelled`. Every
-request that reaches the route with a valid session and CSRF appends one
-audit line: time, login, op, ref, the shown label and the result, which is
-`internal` when the handler fails unexpectedly.
+POST /api/label {op: "ready" | "urgent" | "hold" | "release", ref: "<owner/repo>#<n>"},
+on with /api/act, changes one GitHub label as the approver. `ready` adds a
+project's ready label to an open GitHub blocker named by a waiting feeder item
+in the served status.json (a blocked_by ticket with no note, matched casefolded;
+else 404 not-in-snapshot), requiring the project's `ready` (409 no-ready-label)
+and exact login membership in `ready.trusted` (403 not-trusted). `urgent` adds
+`urgent` to a waiting GitHub feeder item (`waiting-blocked` or
+`waiting-capacity` in status.json, else 404 not-in-snapshot; 409 linear-ticket
+for a Linear project, 409 not-github for any other tracker). `hold` and
+`release` add or remove a project's `hold` label on an open tracked GitHub PR
+named in status.json's `tickets` (404 not-in-snapshot; 409 linear-ticket for a
+Linear ticket or project, 409 not-github otherwise; 409 no-hold-rule without
+`projects[].hold`; 403 not-hold-approver unless the signed-in login matches
+`hold.approver_hash` casefolded). A Linear key ref is 400 linear-ref. Labels are
+matched by their 16-hex sha256 `label_hash` (exact for `ready`, casefolded for
+`urgent`, `hold`, `release`) across all repo label pages, and the hold approver
+by its 16-hex casefolded sha256 `approver_hash`, so values shown redacted in
+status.json still resolve. With his token the server reads the
+issue or PR (409 pull-request / 409 not-pull-request, 409 closed), answers 200
+`already` when no change is needed (including a 404 on DELETE after a race),
+201 `labelled` on add (409 no-such-label if the repo lacks it) and 200
+`removed` on delete. Every request that reaches `/api/label` with a valid
+session and CSRF appends one audit line: time, login, op, ref, the shown label
+and the result (`internal` on unexpected failure).
+
+POST /api/label/state {ref: "<owner/repo>#<n>"}, on with actions (read-only,
+not audited), applies the same hold checks and answers 200 {on, label} for
+whether the open tracked GitHub PR currently carries the project's hold label.
 
 Account sign-in from the Accounts panel is on only with the settings spool
 and DASHBOARD_SIGNIN_RELAY set: an absolute, existing directory that is not
@@ -191,7 +203,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -1074,7 +1086,7 @@ class GitHubClient:
 
     def _call(self, method: str, url: str, *, token: str | None = None,
               form: dict[str, str] | None = None, payload: dict | None = None,
-              shape: type = dict):
+              shape: type = dict, allow_empty: bool = False):
         headers = {"Accept": "application/json", "User-Agent": "factory-dashboard"}
         data = None
         if form is not None:
@@ -1089,7 +1101,10 @@ class GitHubClient:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=GITHUB_TIMEOUT) as response:
-                body = json.loads(response.read(MAX_BYTES))
+                raw = response.read(MAX_BYTES)
+                if allow_empty and response.status == 204 and not raw:
+                    return None
+                body = json.loads(raw)
         except urllib.error.HTTPError as exc:
             raise GitHubError(exc.code) from None
         except (OSError, ValueError, http.client.HTTPException):
@@ -1138,6 +1153,13 @@ class GitHubClient:
     def add_label(self, token: str, repo: str, number: int, name: str) -> list:
         return self._call("POST", f"{self.config.api_base}/repos/{repo}/issues/{number}/labels",
                           token=token, payload={"labels": [name]}, shape=list)
+
+    def remove_label(self, token: str, repo: str, number: int, name: str) -> list | None:
+        encoded = urllib.parse.quote(name, safe="")
+        return self._call(
+            "DELETE", f"{self.config.api_base}/repos/{repo}/issues/{number}/labels/{encoded}",
+            token=token, shape=list, allow_empty=True,
+        )
 
 
 TAILSCALED_UID = 0
@@ -1511,28 +1533,58 @@ class Actions:
                 self.sign_out(session.session_id)
             raise github_failure(exc) from None
 
-    def label_issue(self, session: Session, repo: str, number: int, digest: str) -> str:
+    def _checked_issue(self, session: Session, plan: LabelPlan) -> dict:
+        issue = self.github.issue(session.token, plan.repo, plan.number)
+        is_pull = "pull_request" in issue
+        if plan.kind == "issue" and is_pull:
+            raise ApiError(409, "pull-request")
+        if plan.kind == "pull" and not is_pull:
+            raise ApiError(409, "not-pull-request")
+        if issue.get("state") != "open":
+            raise ApiError(409, "closed")
+        return issue
+
+    def apply_label(self, session: Session, plan: LabelPlan) -> str:
         try:
-            issue = self.github.issue(session.token, repo, number)
-            if "pull_request" in issue:
-                raise ApiError(409, "pull-request")
-            if issue.get("state") != "open":
-                raise ApiError(409, "closed")
-            if label_named(label_names(issue.get("labels")), digest) is not None:
+            issue = self._checked_issue(session, plan)
+            present = label_named(label_names(issue.get("labels")), plan.digest, exact=plan.exact)
+            if plan.add:
+                if present is not None:
+                    return "already"
+                name = self._repo_label(session, plan.repo, plan.digest, exact=plan.exact)
+                after = self.github.add_label(session.token, plan.repo, plan.number, name)
+                if name not in label_names(after):
+                    raise ApiError(502, "github")
+                return "labelled"
+            if present is None:
                 return "already"
-            name = self._repo_label(session, repo, digest)
-            if name not in label_names(self.github.add_label(session.token, repo, number, name)):
+            try:
+                after = self.github.remove_label(session.token, plan.repo, plan.number, present)
+            except GitHubError as exc:
+                if exc.status == 404:
+                    return "already"
+                raise
+            if after is not None and label_named(label_names(after), plan.digest, exact=plan.exact) is not None:
                 raise ApiError(502, "github")
+            return "removed"
         except GitHubError as exc:
             if exc.status == 401:
                 self.sign_out(session.session_id)
             raise github_failure(exc) from None
-        return "labelled"
 
-    def _repo_label(self, session: Session, repo: str, digest: str) -> str:
+    def label_state(self, session: Session, plan: LabelPlan) -> bool:
+        try:
+            issue = self._checked_issue(session, plan)
+        except GitHubError as exc:
+            if exc.status == 401:
+                self.sign_out(session.session_id)
+            raise github_failure(exc) from None
+        return label_named(label_names(issue.get("labels")), plan.digest, exact=plan.exact) is not None
+
+    def _repo_label(self, session: Session, repo: str, digest: str, *, exact: bool = True) -> str:
         for page in itertools.count(1):
             labels = self.github.repo_labels(session.token, repo, page)
-            name = label_named(label_names(labels), digest)
+            name = label_named(label_names(labels), digest, exact=exact)
             if name is not None:
                 return name
             if len(labels) < LABEL_PAGE:
@@ -1540,12 +1592,15 @@ class Actions:
         raise ApiError(409, "no-such-label")
 
 
-def label_digest(name: str) -> str:
+def short_digest(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()[:16]
 
 
-def label_named(names: set[str], digest: str) -> str | None:
-    return next((name for name in names if label_digest(name) == digest), None)
+def label_named(names: set[str], digest: str, *, exact: bool = True) -> str | None:
+    return next(
+        (name for name in names if short_digest(name if exact else name.casefold()) == digest),
+        None,
+    )
 
 
 def label_names(labels: object) -> set[str]:
@@ -1876,8 +1931,23 @@ def ticket_row(status: dict, repo: object, ticket_id: object) -> dict:
 
 LABEL_REF = re.compile(rf"({REPO.pattern})#({ISSUE_NUMBER.pattern})")
 LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
-LABEL_HASH = re.compile(r"[0-9a-f]{16}")
+SHORT_HASH = re.compile(r"[0-9a-f]{16}")
 LABEL_PAGE = 100
+URGENT_LABEL = "urgent"
+FEEDER_WAITING = frozenset({"waiting-blocked", "waiting-capacity"})
+
+
+def project_row(status: dict, repo: str) -> dict | None:
+    projects = status.get("projects")
+    for row in projects if isinstance(projects, list) else []:
+        if (
+            isinstance(row, dict)
+            and isinstance(row.get("repo"), str)
+            and REPO.fullmatch(row["repo"])
+            and row["repo"].casefold() == repo.casefold()
+        ):
+            return row
+    return None
 
 
 def open_blocker(status: dict, repo: str, number: int) -> bool:
@@ -1894,6 +1964,44 @@ def open_blocker(status: dict, repo: str, number: int) -> bool:
     )
 
 
+def waiting_feeder_item(status: dict, repo: str, number: int) -> dict:
+    feeder = status.get("feeder")
+    items = feeder.get("items") if isinstance(feeder, dict) else None
+    wanted = str(number)
+    for item in items if isinstance(items, list) else []:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("repo"), str)
+            and REPO.fullmatch(item["repo"])
+            and item["repo"].casefold() == repo.casefold()
+            and item.get("issue") == wanted
+            and item.get("state") in FEEDER_WAITING
+        ):
+            return item
+    raise ApiError(404, "not-in-snapshot")
+
+
+def tracked_pull(status: dict, repo: str, number: int) -> dict:
+    tickets = status.get("tickets")
+    for row in tickets if isinstance(tickets, list) else []:
+        if not (
+            isinstance(row, dict)
+            and isinstance(row.get("repo"), str)
+            and REPO.fullmatch(row["repo"])
+            and row["repo"].casefold() == repo.casefold()
+        ):
+            continue
+        pr = row.get("pr")
+        if (
+            isinstance(pr, (str, int))
+            and not isinstance(pr, bool)
+            and ISSUE_NUMBER.fullmatch(str(pr))
+            and int(str(pr)) == number
+        ):
+            return row
+    raise ApiError(404, "not-in-snapshot")
+
+
 class ReadyIntake(NamedTuple):
     repo: str
     label: str
@@ -1901,24 +2009,136 @@ class ReadyIntake(NamedTuple):
     trusted: frozenset[str]
 
 
+class HoldRule(NamedTuple):
+    repo: str
+    label: str
+    digest: str
+    approver_digest: str
+
+
+class LabelPlan(NamedTuple):
+    repo: str
+    number: int
+    label: str
+    digest: str
+    exact: bool
+    kind: Literal["issue", "pull"]
+    add: bool
+
+
 def ready_intake(status: dict, repo: str) -> ReadyIntake:
-    projects = status.get("projects")
-    for row in projects if isinstance(projects, list) else []:
-        if (
-            isinstance(row, dict) and isinstance(row.get("repo"), str)
-            and REPO.fullmatch(row["repo"]) and row["repo"].casefold() == repo.casefold()
-        ):
-            ready = row.get("ready")
-            if (
-                isinstance(ready, dict) and isinstance(ready.get("label"), str) and ready["label"]
-                and isinstance(ready.get("label_hash"), str) and LABEL_HASH.fullmatch(ready["label_hash"])
-                and isinstance(ready.get("trusted"), list)
-            ):
-                return ReadyIntake(
-                    row["repo"], ready["label"], ready["label_hash"],
-                    frozenset(login for login in ready["trusted"] if isinstance(login, str)),
-                )
+    row = project_row(status, repo)
+    ready = row.get("ready") if row is not None else None
+    if (
+        row is not None
+        and isinstance(ready, dict)
+        and isinstance(ready.get("label"), str)
+        and ready["label"]
+        and isinstance(ready.get("label_hash"), str)
+        and SHORT_HASH.fullmatch(ready["label_hash"])
+        and isinstance(ready.get("trusted"), list)
+    ):
+        return ReadyIntake(
+            row["repo"], ready["label"], ready["label_hash"],
+            frozenset(login for login in ready["trusted"] if isinstance(login, str)),
+        )
     raise ApiError(409, "no-ready-label")
+
+
+def hold_rule(status: dict, repo: str) -> HoldRule:
+    row = project_row(status, repo)
+    hold = row.get("hold") if row is not None else None
+    if (
+        row is not None
+        and isinstance(hold, dict)
+        and isinstance(hold.get("label"), str)
+        and hold["label"]
+        and isinstance(hold.get("label_hash"), str)
+        and SHORT_HASH.fullmatch(hold["label_hash"])
+        and isinstance(hold.get("approver"), str)
+        and hold["approver"]
+        and isinstance(hold.get("approver_hash"), str)
+        and SHORT_HASH.fullmatch(hold["approver_hash"])
+    ):
+        return HoldRule(row["repo"], hold["label"], hold["label_hash"], hold["approver_hash"])
+    raise ApiError(409, "no-hold-rule")
+
+
+def parse_label_ref(ref: object) -> tuple[str, int]:
+    if isinstance(ref, str) and LINEAR_KEY.fullmatch(ref):
+        raise ApiError(400, "linear-ref")
+    match = LABEL_REF.fullmatch(ref) if isinstance(ref, str) else None
+    if match is None:
+        raise ApiError(400, "bad-ref")
+    return match[1], int(match[2])
+
+
+def resolve_ready(
+    status: dict, login: str, repo: str, number: int, entry: dict | None = None
+) -> LabelPlan:
+    if not open_blocker(status, repo, number):
+        raise ApiError(404, "not-in-snapshot")
+    ready = ready_intake(status, repo)
+    if entry is not None:
+        entry["label"] = ready.label
+    if login not in ready.trusted:
+        raise ApiError(403, "not-trusted")
+    return LabelPlan(ready.repo, number, ready.label, ready.digest, exact=True, kind="issue", add=True)
+
+
+def resolve_urgent(
+    status: dict, login: str, repo: str, number: int, entry: dict | None = None
+) -> LabelPlan:
+    waiting_feeder_item(status, repo, number)
+    project = project_row(status, repo)
+    if project is None:
+        raise ApiError(404, "not-in-snapshot")
+    tracker = project.get("tracker")
+    if tracker == "linear":
+        raise ApiError(409, "linear-ticket")
+    if tracker != "github":
+        raise ApiError(409, "not-github")
+    if entry is not None:
+        entry["label"] = URGENT_LABEL
+    return LabelPlan(
+        project["repo"], number, URGENT_LABEL,
+        short_digest(URGENT_LABEL.casefold()), exact=False, kind="issue", add=True,
+    )
+
+
+def resolve_hold(
+    status: dict, login: str, repo: str, number: int, *, add: bool, entry: dict | None = None
+) -> LabelPlan:
+    row = tracked_pull(status, repo, number)
+    project = project_row(status, repo)
+    tracker = row.get("tracker")
+    ticket_id = row.get("ticket_id")
+    if (
+        tracker == "linear"
+        or (isinstance(ticket_id, str) and LINEAR_KEY.fullmatch(ticket_id))
+        or (project is not None and project.get("tracker") == "linear")
+    ):
+        raise ApiError(409, "linear-ticket")
+    if tracker != "github":
+        raise ApiError(409, "not-github")
+    hold = hold_rule(status, repo)
+    if entry is not None:
+        entry["label"] = hold.label
+    if not hmac.compare_digest(short_digest(login.casefold()), hold.approver_digest):
+        raise ApiError(403, "not-hold-approver")
+    return LabelPlan(hold.repo, number, hold.label, hold.digest, exact=False, kind="pull", add=add)
+
+
+LABEL_OPS: dict[str, Callable[[dict, str, str, int, dict | None], LabelPlan]] = {
+    "ready": resolve_ready,
+    "urgent": resolve_urgent,
+    "hold": lambda status, login, repo, number, entry=None: resolve_hold(
+        status, login, repo, number, add=True, entry=entry
+    ),
+    "release": lambda status, login, repo, number, entry=None: resolve_hold(
+        status, login, repo, number, add=False, entry=entry
+    ),
+}
 
 
 def comment_target(row: dict) -> Target | None:
@@ -2957,23 +3177,24 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def _apply_label(self, actions: Actions, session: Session, payload: dict, entry: dict) -> str:
         require_approver(actions, session)
-        if payload.get("op") != "ready":
+        op = payload.get("op")
+        resolver = LABEL_OPS.get(op) if isinstance(op, str) else None
+        if resolver is None:
             raise ApiError(400, "bad-op")
-        ref = payload.get("ref")
-        if isinstance(ref, str) and LINEAR_KEY.fullmatch(ref):
-            raise ApiError(400, "linear-ref")
-        match = LABEL_REF.fullmatch(ref) if isinstance(ref, str) else None
-        if match is None:
-            raise ApiError(400, "bad-ref")
-        repo, number = match[1], int(match[2])
-        status = read_status(self.server.source)  # type: ignore[attr-defined]
-        if not open_blocker(status, repo, number):
-            raise ApiError(404, "not-in-snapshot")
-        ready = ready_intake(status, repo)
-        entry["label"] = ready.label
-        if session.login not in ready.trusted:
-            raise ApiError(403, "not-trusted")
-        return actions.label_issue(session, ready.repo, number, ready.digest)
+        repo, number = parse_label_ref(payload.get("ref"))
+        assert isinstance(self.server, SnapshotServer)
+        status = read_status(self.server.source)
+        plan = resolver(status, session.login, repo, number, entry)
+        return actions.apply_label(session, plan)
+
+    def _label_state(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None
+        require_approver(actions, session)
+        repo, number = parse_label_ref(payload.get("ref"))
+        assert isinstance(self.server, SnapshotServer)
+        status = read_status(self.server.source)
+        plan = resolve_hold(status, session.login, repo, number, add=True)
+        return 200, {"on": actions.label_state(session, plan), "label": plan.label}, []
 
     def _settings(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
@@ -3254,6 +3475,7 @@ POST_ROUTES = {
     "/api/comment": (SnapshotHandler._comment, True),
     "/api/head": (SnapshotHandler._head, True),
     "/api/ok": (SnapshotHandler._ok, True),
+    "/api/label/state": (SnapshotHandler._label_state, True),
 }
 SETTINGS_ROUTES = {"/api/settings": (SnapshotHandler._settings, True)}
 ACT_ROUTES = {
