@@ -174,6 +174,7 @@ from lib.job_detail import load as load_job_detail
 from lib.load import Finding
 from lib.orch_yml import load_orch_yml
 from lib.pricing import effective_cost_usd
+from lib.rule_engine import GRANT_RULES, RULE_NAMES
 from lib.schema import AUT0_REPO
 
 EventKind = Literal["enter", "comment", "wake", "end"]
@@ -1157,6 +1158,13 @@ _OPERATIONAL_METRICS = (
     "productive-cost-usd",
     "wasted-cost-usd",
 )
+_ENGINE_METRICS = (
+    "engine-grants-total",
+    "engine-escalations-total",
+    *(f"engine-grants-{rule}" for rule in GRANT_RULES),
+    *(f"engine-escalations-{rule}" for rule in RULE_NAMES),
+)
+_NON_LOOP_METRICS = frozenset((*_STOP_NAMES, *_OPERATIONAL_METRICS, *_ENGINE_METRICS))
 WINDOWED_METRICS = (
     *_STOP_NAMES,
     "approved-by-round-2-share",
@@ -1167,6 +1175,7 @@ WINDOWED_METRICS = (
     "ci-fix-without-log",
     "verdicts-on-accepted-head",
     *_OPERATIONAL_METRICS,
+    *_ENGINE_METRICS,
 )
 
 
@@ -1441,6 +1450,7 @@ def _metric_values(
     values.extend(_stop_metrics(connection, tables, window))
     values.extend(_loop_metrics(connection, tables, window))
     values.extend(_operational_metrics(connection, tables, window))
+    values.extend(_engine_decision_metrics(connection, tables, window))
     return tuple(values)
 
 
@@ -1641,7 +1651,7 @@ def _loop_metrics(
     return [
         (name, measures[name])
         for name in WINDOWED_METRICS
-        if name not in _STOP_NAMES and name not in _OPERATIONAL_METRICS
+        if name not in _NON_LOOP_METRICS
     ]
 
 
@@ -1653,8 +1663,7 @@ def _verdict_measures(
     names = [
         name
         for name in WINDOWED_METRICS
-        if name not in _STOP_NAMES
-        and name not in _OPERATIONAL_METRICS
+        if name not in _NON_LOOP_METRICS
         and name != "ci-fix-without-log"
     ]
     for table in ("verdict_heads", "review_events", "ship_intents", "jobs", "ticket_transitions"):
@@ -2174,6 +2183,39 @@ def _operational_metrics(
         ("wasted-wakes", wasted_wakes),
         ("productive-cost-usd", productive_cost),
         ("wasted-cost-usd", wasted_cost),
+    ]
+
+
+def _engine_decision_metrics(
+    connection: sqlite3.Connection,
+    tables: set[str],
+    window: MetricWindow,
+) -> list[tuple[str, MetricValue]]:
+    if "engine_decisions" not in tables:
+        return [(name, _missing("engine_decisions")) for name in _ENGINE_METRICS]
+    clause, bounds = window.sql("decided_at")
+    grants_total = 0
+    escalations_total = 0
+    grants_by_rule = dict.fromkeys(GRANT_RULES, 0)
+    escalations_by_rule = dict.fromkeys(RULE_NAMES, 0)
+    for rule, outcome, count in connection.execute(
+        f"SELECT rule, outcome, COUNT(*) FROM engine_decisions WHERE {clause} GROUP BY rule, outcome",
+        bounds,
+    ):
+        total = int(count)
+        if outcome == "granted":
+            grants_total += total
+            if rule in grants_by_rule:
+                grants_by_rule[rule] += total
+        elif outcome == "escalated":
+            escalations_total += total
+            if rule in escalations_by_rule:
+                escalations_by_rule[rule] += total
+    return [
+        ("engine-grants-total", grants_total),
+        ("engine-escalations-total", escalations_total),
+        *((f"engine-grants-{rule}", grants_by_rule[rule]) for rule in GRANT_RULES),
+        *((f"engine-escalations-{rule}", escalations_by_rule[rule]) for rule in RULE_NAMES),
     ]
 
 

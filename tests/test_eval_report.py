@@ -932,6 +932,7 @@ def test_eval_report_imports_and_does_not_touch_network(
         "lib.load",
         "lib.orch_yml",
         "lib.pricing",
+        "lib.rule_engine",
         "lib.schema",
     }
 
