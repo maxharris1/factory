@@ -846,6 +846,8 @@ class QaCoordinator:
         row: sqlite3.Row,
         *,
         head_skipped: bool,
+        head_patch_id: str | None,
+        head_round: int | None,
     ) -> _RerunPlan | None:
         from lib.evidence.scenarios import LiveScenarios, Scenario
 
@@ -854,7 +856,7 @@ class QaCoordinator:
             if head_skipped
             else connection.execute(
                 """
-                SELECT qa_runs.run_id, qa_runs.head, qa_runs.patch_id, qa_runs.round,
+                SELECT qa_runs.run_id, qa_runs.head, qa_runs.round,
                        qa_runs.attempt, qa_runs.scope, qa_runs.runner, jobs.id AS job_id, jobs.detail
                 FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
                 WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.arm = 'primary'
@@ -886,8 +888,8 @@ class QaCoordinator:
                 return _RerunPlan(
                     run=Run(last["scope"], scenarios),
                     runner=str(last["runner"]),
-                    patch_id=last["patch_id"],
-                    review_round=int(last["round"]),
+                    patch_id=head_patch_id,
+                    review_round=head_round if head_round is not None else int(last["round"]),
                     attempt=int(last["attempt"]) + 1 if last["head"] == head else 1,
                     live=live,
                 )
@@ -898,8 +900,8 @@ class QaCoordinator:
         return _RerunPlan(
             run=Run("full", live_ids),
             runner=qa.runners[0].name,
-            patch_id=None,
-            review_round=int(row["review_round"]),
+            patch_id=head_patch_id,
+            review_round=head_round if head_round is not None else int(row["review_round"]),
             attempt=int(last["attempt"]) + 1 if last is not None and last["head"] == head else 1,
             live=live,
         )
@@ -918,7 +920,7 @@ class QaCoordinator:
         key = (ticket.repo.lower(), ticket.ticket_id)
         head_rows = connection.execute(
             """
-            SELECT state, scope, reason FROM qa_runs
+            SELECT state, scope, reason, patch_id, round FROM qa_runs
             WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
             ORDER BY rowid DESC
             """,
@@ -931,8 +933,20 @@ class QaCoordinator:
             and head_rows[0]["scope"] == "none"
             and head_rows[0]["reason"] in COVERED_NO_RUN_REASONS
         )
+        head_patch_id = next(
+            (item["patch_id"] for item in head_rows if item["patch_id"] is not None),
+            None,
+        )
+        head_round = int(head_rows[0]["round"]) if head_rows else None
         plan = self._resolve_rerun_plan(
-            connection, ticket, qa, head, row, head_skipped=head_skipped
+            connection,
+            ticket,
+            qa,
+            head,
+            row,
+            head_skipped=head_skipped,
+            head_patch_id=head_patch_id,
+            head_round=head_round,
         )
         if plan is None:
             return REJECTED_QA_NO_SCENARIOS, None, None

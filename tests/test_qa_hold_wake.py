@@ -10,7 +10,7 @@ from lib.dispatch.constants import RETRY_REJECTION_NOTES
 from lib.factory_md import HoldConfig
 from lib.queue import cancel_queued
 from lib.update_check import HeadDiff
-from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.qa_support import HEAD_A, HEAD_B, HEAD_C, Harness, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_qa_heads import ISSUE, QA_BRIEF
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
@@ -309,15 +309,7 @@ def test_rerun_qa_without_live_scenarios_is_rejected_and_preserves_reported_row(
     assert run.qa_jobs() == []
 
 
-def test_rerun_qa_with_historical_empty_smoke_row_is_rejected(tmp_path: Path) -> None:
-    def diff(repo, base, since, head):
-        return HeadDiff("p1", (("src/app.tsx", 12),))
-
-    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=diff)
-    approve(run, body="")
-    run.poll(3)
-    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
-
+def _seed_historical_empty_smoke(run: Harness, *, result: str = "BLOCKED") -> None:
     with run.queue.connect() as connection:
         connection.execute("DELETE FROM qa_runs WHERE head = ?", (HEAD_A,))
         connection.execute(
@@ -360,11 +352,23 @@ def test_rerun_qa_with_historical_empty_smoke_row_is_rejected(tmp_path: Path) ->
                 run_id, repo, ticket_id, head, patch_id, round, attempt, scope, runner, arm,
                 job_id, state, result, reason, started_at, finished_at
             ) VALUES (?, ?, ?, ?, 'p1', 1, 1, 'smoke', 'claude-cloud', 'primary',
-                      'hist-smoke-job', 'reported', 'BLOCKED', NULL, ?, ?)
+                      'hist-smoke-job', 'reported', ?, NULL, ?, ?)
             """,
-            ("hist-smoke-run", "maxharris1/factory", "763", HEAD_A, run.now[0], run.now[0]),
+            ("hist-smoke-run", "maxharris1/factory", "763", HEAD_A, result, run.now[0], run.now[0]),
         )
         connection.commit()
+
+
+def test_rerun_qa_with_historical_empty_smoke_row_is_rejected(tmp_path: Path) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=diff)
+    approve(run, body="")
+    run.poll(3)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+
+    _seed_historical_empty_smoke(run, result="BLOCKED")
 
     run.post("rr-1", _rerun_qa("Retry historical smoke."))
     run.poll()
@@ -446,3 +450,139 @@ def test_rerun_qa_recovers_after_live_scenarios_are_added(tmp_path: Path) -> Non
     assert [(job["scope"], job["scenarios"], job["head"]) for job in run.qa_jobs()] == [
         ("full", ["qa-1", "qa-2"], HEAD_A)
     ]
+
+
+def test_rerun_qa_after_skipped_head_retains_patch_id_and_carries_pass_on_rebase(
+    tmp_path: Path,
+) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, replace(qa_config(paths=("src/**",)), gate="block"), qa_diff=diff)
+    run.actions.patch_ids.update({HEAD_A: "1" * 40, HEAD_B: "1" * 40})
+    approve(run, body="")
+    run.poll(3)
+
+    run.thread.base = replace(run.thread.base, brief_comment=QA_BRIEF, issue_body=ISSUE)
+    run.post("rr-1", _rerun_qa("Scenarios added."))
+    run.poll()
+    run.finish("qa", "q1")
+    run.post("q1", qa_report(HEAD_A, "PASS", body="| qa-1 | Verified | ok |\n| qa-2 | Verified | ok |\n"))
+    run.poll(2)
+
+    run.thread.head = HEAD_B
+    run.poll(2)
+
+    head_a_rows = run.rows(
+        "SELECT run_id, scope, state, result, reason, patch_id, round "
+        "FROM qa_runs WHERE head = ? ORDER BY rowid",
+        HEAD_A,
+    )
+    assert [row[1:] for row in head_a_rows] == [
+        ("none", "cancelled", None, "rerun-qa", "p1", 1),
+        ("full", "reported", "PASS", None, "p1", 1),
+    ]
+    rerun_run_id = head_a_rows[1][0]
+
+    assert run.rows(
+        "SELECT scope, state, result, reason, patch_id FROM qa_runs WHERE head = ? ORDER BY rowid",
+        HEAD_B,
+    ) == [("none", "reported", "PASS", f"carried:{rerun_run_id}", "p1")]
+    assert [job["head"] for job in run.qa_jobs()] == [HEAD_A]
+
+
+def test_rerun_qa_after_historical_empty_smoke_retains_patch_id_and_carries_pass_on_rebase(
+    tmp_path: Path,
+) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, replace(qa_config(paths=("src/**",)), gate="block"), qa_diff=diff)
+    run.actions.patch_ids.update({HEAD_A: "1" * 40, HEAD_B: "1" * 40})
+    approve(run, body="")
+    run.poll(3)
+
+    _seed_historical_empty_smoke(run, result="PASS")
+
+    run.thread.base = replace(run.thread.base, brief_comment=QA_BRIEF, issue_body=ISSUE)
+    run.post("rr-1", _rerun_qa("Recover historical empty smoke."))
+    run.poll()
+    run.finish("qa", "q1")
+    run.post("q1", qa_report(HEAD_A, "PASS", body="| qa-1 | Verified | ok |\n| qa-2 | Verified | ok |\n"))
+    run.poll(2)
+
+    run.thread.head = HEAD_B
+    run.poll(2)
+
+    head_a_rows = run.rows(
+        "SELECT run_id, scope, state, result, reason, patch_id, round "
+        "FROM qa_runs WHERE head = ? ORDER BY rowid",
+        HEAD_A,
+    )
+    assert [row[1:] for row in head_a_rows] == [
+        ("smoke", "cancelled", "PASS", "rerun-qa", "p1", 1),
+        ("full", "reported", "PASS", None, "p1", 1),
+    ]
+    rerun_run_id = head_a_rows[1][0]
+
+    assert run.rows(
+        "SELECT scope, state, result, reason, patch_id FROM qa_runs WHERE head = ? ORDER BY rowid",
+        HEAD_B,
+    ) == [("none", "reported", "PASS", f"carried:{rerun_run_id}", "p1")]
+    assert [job["head"] for job in run.qa_jobs()] == [HEAD_A, HEAD_A]
+
+
+def test_rerun_qa_on_carried_head_keeps_current_head_patch_id_and_round(tmp_path: Path) -> None:
+    diffs = {
+        (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+        (HEAD_A, HEAD_B): HeadDiff("p2", (("docs/readme.md", 4),)),
+        (HEAD_B, HEAD_C): HeadDiff("p2", (("src/app.tsx", 12),)),
+    }
+    run = held(
+        tmp_path,
+        replace(qa_config(paths=("src/**",)), gate="block"),
+        qa_diff=lambda _r, _b, s, h: diffs[(s, h)],
+    )
+    run.actions.patch_ids.update({HEAD_A: "1" * 40, HEAD_B: "2" * 40, HEAD_C: "2" * 40})
+
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("qa", "q1")
+    run.post("q1", qa_report(HEAD_A, "PASS", body="| qa-1 | Verified | ok |\n"))
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "REVISE"))
+    run.poll()
+    run.finish("claude", "r2")
+
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", "2/3"))
+    run.poll(3)
+
+    run.post("rr-1", _rerun_qa("Re-run QA on carried head."))
+    run.poll()
+    run.finish("qa", "q2")
+    run.post("q2", qa_report(HEAD_B, "PASS", body="| qa-1 | Verified | ok |\n"))
+    run.poll(2)
+
+    run.thread.head = HEAD_C
+    run.poll(2)
+
+    head_b_rows = run.rows(
+        "SELECT run_id, scope, state, result, reason, patch_id, round "
+        "FROM qa_runs WHERE head = ? ORDER BY rowid",
+        HEAD_B,
+    )
+    assert head_b_rows[0][1:4] == ("none", "cancelled", "PASS")
+    assert head_b_rows[0][4].startswith("rerun-qa:carried:")
+    assert head_b_rows[0][5:] == ("p2", 2)
+    assert head_b_rows[1][1:] == ("full", "reported", "PASS", None, "p2", 2)
+    rerun_run_id = head_b_rows[1][0]
+
+    assert run.rows(
+        "SELECT scope, state, result, reason, patch_id FROM qa_runs WHERE head = ? ORDER BY rowid",
+        HEAD_C,
+    ) == [("none", "reported", "PASS", f"carried:{rerun_run_id}", "p2")]
+    assert [job["head"] for job in run.qa_jobs()] == [HEAD_A, HEAD_B]
