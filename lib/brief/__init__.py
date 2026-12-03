@@ -217,7 +217,7 @@ def _lead(job: Job, kind: str, facts: dict, mode: str | None, factory_root: str 
     if kind == "fix":
         return fix.lead(job, facts, factory_root)
     if kind == "review":
-        return review.lead(facts)
+        return review.lead(facts, detail_of(job))
     if kind == "rebase":
         return rebase.lead(job, facts, factory_root)
     return merge_only.lead(job, facts, factory_root)

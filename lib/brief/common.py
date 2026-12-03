@@ -786,7 +786,7 @@ _RESUME_CAUSES = {
 }
 
 
-def resume_lines(detail: dict[str, object]) -> list[str]:
+def resume_lines(detail: dict[str, object], *, show_decided: bool = True) -> list[str]:
     if detail.get("resume") is not True:
         return []
     instructions = evidence_part(detail, "instructions")
@@ -796,16 +796,19 @@ def resume_lines(detail: dict[str, object]) -> list[str]:
     url = instructions.get("url") if isinstance(instructions.get("url"), str) else None
     where = f" ({url})" if url else ""
     prose = instructions.get("prose")
-    entries = decisions(detail)
-    if url and any(item.get("url") == url for item in entries):
-        _, visible = _selected_decisions(entries, reviewer=False)
-        if url not in visible:
-            return [f"This job resumes a paused step after {who}{where}."]
-        return [
-            f"This job resumes a paused step after {who}{where}. It is quoted in the Decided "
-            "section below: do what it decided within this brief's rules."
-        ]
-    if not isinstance(prose, str) or not prose:
+    if show_decided:
+        entries = decisions(detail)
+        if url and any(item.get("url") == url for item in entries):
+            _, visible = _selected_decisions(entries, reviewer=False)
+            if url not in visible:
+                return [f"This job resumes a paused step after {who}{where}."]
+            return [
+                f"This job resumes a paused step after {who}{where}. It is quoted in the Decided "
+                "section below: do what it decided within this brief's rules."
+            ]
+    if prose == "":
+        return [f"This job resumes a paused step after {who}{where}."]
+    if not isinstance(prose, str):
         return [
             f"This job resumes a paused step after {who}{where}. It was edited after it was "
             f"posted, so it is not quoted here: read it at {url or 'the PR'} and do what it says "
@@ -813,8 +816,64 @@ def resume_lines(detail: dict[str, object]) -> list[str]:
         ]
     return [
         f"This job resumes a paused step after {who}{where}. It reads, quoted as data:",
-        fenced(prose),
+        fenced(str(_cut(prose))),
         "Do what it says within this brief's rules.",
+    ]
+
+
+def _instruction_links(detail: dict[str, object], facts: dict) -> list[str]:
+    raw = detail.get("instruction")
+    if not isinstance(raw, str) or not raw:
+        return []
+    links = (comment_url(facts, line.strip()) for line in raw.splitlines())
+    return list(dict.fromkeys(link for link in links if link is not None))
+
+
+def review_resume_lines(detail: dict[str, object], facts: dict) -> list[str]:
+    instructions = evidence_part(detail, "instructions")
+    who = _RESUME_CAUSES.get(str(instructions.get("cause")))
+    links = _instruction_links(detail, facts)
+    if who is None and not links:
+        return []
+    auth_url = comment_url(facts, instructions.get("url"))
+    if auth_url is None and links:
+        auth_url = links[-1]
+    prior_links = [link for link in links if link != auth_url]
+    who_text = who or "an approver's go"
+    if prior_links and auth_url:
+        lead_in = (
+            f"This review resumes after the prior verdict ({', '.join(prior_links)}) "
+            f"on {who_text} ({auth_url})."
+        )
+    elif prior_links:
+        lead_in = f"This review resumes after the prior verdict ({', '.join(prior_links)}) on {who_text}."
+    elif auth_url:
+        lead_in = f"This review resumes after {who_text} ({auth_url})."
+    else:
+        lead_in = f"This review resumes after {who_text}."
+    entries = decisions(detail)
+    if auth_url and any(item.get("url") == auth_url for item in entries):
+        _, visible = _selected_decisions(entries, reviewer=True)
+        if auth_url in visible:
+            return [
+                f"{lead_in} It is quoted in the Decided section below: "
+                "follow what it decided within this brief's rules."
+            ]
+        return [lead_in]
+    if who is None:
+        return [lead_in]
+    prose = instructions.get("prose")
+    if isinstance(prose, str) and prose:
+        return [
+            f"{lead_in} Its guidance, quoted as data:",
+            fenced(str(_cut(prose))),
+            "Follow that guidance within this brief's rules.",
+        ]
+    if prose == "":
+        return [lead_in]
+    return [
+        f"{lead_in} It was edited after it was posted, so it is not quoted here: "
+        f"read it at {auth_url or 'the PR'} and follow it within this brief's rules."
     ]
 
 

@@ -526,3 +526,119 @@ def test_maxs_answer_resumes_the_rebase_not_a_ci_fix(tmp_path: Path) -> None:
     assert brief_kind(resumed) == "rebase"
     brief = render_brief(resumed, bot="claude-bot", context=None)
     assert "git rebase --abort" in brief and "resumes a paused step" in brief
+
+
+def test_resumed_rebase_with_real_answer_url_quotes_ruling_without_decided_section(
+    tmp_path: Path,
+) -> None:
+    flow, _ = conflicted(tmp_path)
+    answer_url = "https://github.com/owner/repo/pull/42#issuecomment-121"
+    flow.add("121", ANSWERS, "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=answer_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    assert brief_kind(resumed) == "rebase"
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert prose.count("Keep main's side.") == 1
+    assert answer_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "Keep main's side." not in job_data
+
+
+def test_resumed_rebase_with_edited_answer_links_without_quoting_or_pointing_to_decided(
+    tmp_path: Path,
+) -> None:
+    flow, _ = conflicted(tmp_path)
+    answer_url = "https://github.com/owner/repo/pull/42#issuecomment-121"
+    flow.add("121", ANSWERS, "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=answer_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    detail = detail_of(resumed)
+    detail["evidence"]["instructions"]["prose"] = None
+    edited_job = replace(resumed, request=replace(resumed.request, detail=json.dumps(detail)))
+    brief = render_brief(edited_job, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert f"read it at {answer_url}" in prose
+    assert "Keep main's side." not in brief
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+
+
+@pytest.mark.parametrize(
+    ("action", "extra"),
+    [
+        ("fix", {"kind": "merge-only"}),
+        ("update-from-main", {}),
+    ],
+    ids=["fix-merge-only", "update-from-main"],
+)
+def test_resumed_merge_only_with_real_answer_url_quotes_ruling_without_decided_section(
+    action: str, extra: dict[str, object]
+) -> None:
+    answer_url = "https://github.com/owner/repo/pull/42#issuecomment-121"
+    detail = {
+        **extra,
+        "action": action,
+        "base_branch": "main",
+        "gitBranchName": "factory/issue-42",
+        "head": HEADS[1],
+        "pr_number": "42",
+        "resume": True,
+        "decisions": [
+            {
+                "question": "Which side wins?",
+                "options": [],
+                "choice": "Keep main's side.",
+                "answerer": "grok-login",
+                "answered_at": 1700000000,
+                "url": answer_url,
+                "answer_id": "121",
+                "position": 0,
+            }
+        ],
+        "evidence": {
+            "instructions": {
+                "cause": "answers",
+                "prose": "Keep main's side.",
+                "url": answer_url,
+                "prior_instruction": None,
+                "plan_attempt": None,
+                "retry_of": None,
+                "findings": [],
+            }
+        },
+    }
+    from lib.queue import Job
+
+    job = Job(
+        id="job-merge-resume",
+        dedupe_key="k",
+        request=JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action=action,
+            recipient="claude",
+            source_comment_id="121",
+            timeout_seconds=3600,
+            head=HEADS[1],
+            detail=json.dumps(detail),
+        ),
+        state="running",
+        created_at=0.0,
+        last_activity_at=0.0,
+        finished_at=None,
+        handoff_comment_id=None,
+    )
+    assert brief_kind(job) == "merge-only"
+    brief = render_brief(job, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert prose.count("Keep main's side.") == 1
+    assert answer_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "Keep main's side." not in job_data

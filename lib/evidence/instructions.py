@@ -102,7 +102,7 @@ def _trigger(
             login.casefold() for login in approvers
         }:
             return None, None, None
-        prose = None if comment.edited_at is not None else slash_go.instruction
+        prose = None if comment.edited_at is not None else (slash_go.instruction or "")
         return ("extra-round" if action == "fix" else "go"), prose, comment.url
     fields = handoff.as_dict()
     kind = fields["kind"]

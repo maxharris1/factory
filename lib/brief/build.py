@@ -77,7 +77,7 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     )
 
 
-def builder_notes(job: Job, facts: dict) -> list[str]:
+def builder_notes(job: Job, facts: dict, *, show_decided: bool = True) -> list[str]:
     if facts["no_ci_base"] and facts["local_gate"]:
         spec = facts["local_gate"]
         gate = (
@@ -107,7 +107,7 @@ def builder_notes(job: Job, facts: dict) -> list[str]:
             "until it passes at the pushed head. Run it yourself before you post."
         )
     detail = detail_of(job)
-    notes.extend(resume_lines(detail))
+    notes.extend(resume_lines(detail, show_decided=show_decided))
     if job.request.attempt > 1:
         notes.append(
             f"This is a retry. {_retry_why(detail, facts)} The working directory, or the branch "

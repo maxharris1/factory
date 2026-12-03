@@ -85,6 +85,33 @@ def test_round_one_has_no_earlier_rounds_section() -> None:
     assert section(brief("review-evidence"), "Earlier rounds") is None
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"source": "rebase", "evidence": snapshots.evidence_bundle(2)},
+        {
+            "rebase": {
+                "last_reviewed_head": "a" * 40,
+                "reviewed_base": "e" * 40,
+                "base": "f" * 40,
+                "retarget": True,
+                "overlap": [],
+            },
+            "evidence": snapshots.evidence_bundle(2),
+        },
+        {"evidence": snapshots.evidence_bundle(2)},
+    ],
+    ids=["round-1-rebase", "round-1-retarget", "round-1-prior-findings"],
+)
+def test_round_one_with_prior_findings_or_rebase_shows_earlier_rounds(extra: dict[str, object]) -> None:
+    text = brief("review-evidence", **extra)
+    earlier = section(text, "Earlier rounds")
+    assert earlier is not None
+    assert "f-1" in earlier
+    assert "f-2" in earlier
+    assert "f-1" not in (section(text, "Job data") or "")
+
+
 def test_round_two_without_findings_or_head_says_so() -> None:
     bundle = snapshots.evidence_bundle(2)
     bundle["findings"] = {"findings": [], "reviewed_head": None, "reviewed_base": None, "verdict_url": None}

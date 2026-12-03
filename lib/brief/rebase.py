@@ -33,7 +33,7 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
             "progress, the reset undoes one that already finished), "
             f"check that `git rev-parse HEAD` prints `{head}`, push nothing, and post a `questions` "
             "handoff that names each file. That questions handoff is the job's handoff.",
-            *builder_notes(job, facts),
+            *builder_notes(job, facts, show_decided=False),
             NO_CI_WAIT,
         ),
         (
