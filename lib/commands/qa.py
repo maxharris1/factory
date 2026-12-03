@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import os
 import sqlite3
 import sys
 import threading
 import time
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib import worktrees
-from lib import qa_runners, qa_smoke
+from lib import qa_runners, qa_smoke, verify_upkeep
 from lib.factory_md import QA_RUNNERS, FactoryConfig
-from lib.orch_yml import OrchConfig
+from lib.feeder import resolve_verify_dir
+from lib.intake_live import GitHubIntakeClient
+from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
 from lib.qa_cloud import QaWorker, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
@@ -75,7 +79,22 @@ def _qa(argv: list[str]) -> int:
     sweeper.add_argument("--repo", required=True)
     sweeper.add_argument("--orch", type=Path)
     sweeper.add_argument("--dry-run", action="store_true")
+    request = commands.add_parser("upkeep-request", allow_abbrev=False)
+    request.add_argument("--repo", required=True)
+    request.add_argument("--occurrence", required=True)
+    request.add_argument("--orch", type=Path)
+    show = commands.add_parser("upkeep-show", allow_abbrev=False)
+    show.add_argument("pass_id")
+    complete = commands.add_parser("upkeep-complete", allow_abbrev=False)
+    complete.add_argument("pass_id")
+    complete.add_argument("--result", choices=("clean", "blocked", "changed"), required=True)
+    complete.add_argument("--report", required=True)
+    complete.add_argument("--correction-pr", type=int)
+    for command in (request, show, complete):
+        command.add_argument("--db", type=Path)
     args = parser.parse_args(argv)
+    if args.command.startswith("upkeep-"):
+        return _qa_upkeep(args)
     if args.command == "sweep":
         return _qa_sweep(args)
     try:
@@ -90,13 +109,57 @@ def _qa(argv: list[str]) -> int:
     return 0 if all(check.ok for check in checks) else 1
 
 
+def _qa_project(config: OrchConfig, repo: str) -> Project:
+    for project in config.projects:
+        if project.repo.lower() == repo.lower():
+            return project
+    raise ValueError(f"{repo} is not a project in orch.yml")
+
+
+def _qa_upkeep(args: argparse.Namespace) -> int:
+    try:
+        queue = open_queue(_db_path(args.db))
+        if args.command == "upkeep-request":
+            config = _runtime_config(args.orch)
+            project = _qa_project(config, args.repo)
+            item = verify_upkeep.request_pass(
+                queue, project, args.occurrence, lambda: _upkeep_scope(config, project),
+                timeout_seconds=resolve_job_timeout(config, project.repo) * 60,
+            )
+        elif args.command == "upkeep-complete":
+            item = verify_upkeep.complete_pass(
+                queue, args.pass_id, args.result, args.report, args.correction_pr,
+            )
+        else:
+            item = verify_upkeep.get_pass(queue, args.pass_id)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError, WaitError) as exc:
+        print(f"orch qa {args.command}: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    print(json.dumps(asdict(item)))
+    return 0
+
+
+def _upkeep_scope(config: OrchConfig, project: Project) -> tuple[str, str]:
+    base = project.factory_ref
+    if base is None:
+        raise ValueError(f"{project.repo} has no projects[].factory_ref in orch.yml")
+    with LivePollSource(config) as source:
+        github = GitHubIntakeClient(runner=source._adapter_runner, cleared_variables=config.secret_env_names)
+        sha = github.branch_sha(project.repo, base)
+        if sha is None:
+            raise ValueError(f"base branch {base} does not exist on {project.repo}")
+        factory = source._factory_at(project.repo, sha)
+        if factory.base_branch != base:
+            raise ValueError(f"{project.repo} factory.md base_branch {factory.base_branch} differs from {base}")
+        if factory.qa is None or factory.qa.verify is None:
+            raise ValueError(f"{project.repo} factory.md has no qa.verify skill at {sha}")
+        return sha, resolve_verify_dir(github, project.repo, factory.qa.verify, sha)
+
+
 def _qa_sweep(args: argparse.Namespace) -> int:
     try:
         config = _runtime_config(args.orch)
-        projects = {project.repo.lower(): project for project in config.projects}
-        project = projects.get(args.repo.lower())
-        if project is None:
-            raise ValueError(f"{args.repo} is not a project in orch.yml")
+        project = _qa_project(config, args.repo)
         entry = project.qa_storage
         if entry is None:
             raise ValueError(f"{args.repo} has no projects[].qa_storage in orch.yml")

@@ -240,8 +240,7 @@ commands:
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
-  qa               qa smoke: health-check a QA runner and evidence root, no GitHub comment;
-                   qa sweep: delete qa/ objects older than lifecycle_days
+  qa               check a QA runner, sweep expired evidence, or maintain a project's verification skill
   init-db          create and initialize the dispatcher database
   backup-db        back up the dispatcher database (orch poll does each cycle)
   db-backup        labelled backup to take before a manual write to orch.db
@@ -334,6 +333,17 @@ qa-worker [--db PATH] [--orch PATH] [--once] [--tick-seconds N]
   Holds no build slot and makes no model call. --once runs one tick.
   Only one worker may hold the database's qa-worker lock. With no QA runner
   registered it claims nothing.
+
+qa upkeep-request --repo OWNER/NAME --occurrence KEY [--orch PATH] [--db PATH]
+  Request a verification maintenance pass. Supply the same key for retries
+  of the same event. A new key joins any open pass for the project.
+
+qa upkeep-show PASS_ID [--db PATH]
+  Print the saved brief, scope, result and correction PR as JSON.
+
+qa upkeep-complete PASS_ID --result {clean,blocked,changed} --report TEXT [--correction-pr NUMBER] [--db PATH]
+  Record the result. A changed result requires a PR number in the pass's
+  repository. The pass stays open until the poller sees that PR close or merge.
 
 qa smoke --repo OWNER/NAME --runner NAME [--orch PATH]
   Check a host is ready for Live App QA before any real run: the project

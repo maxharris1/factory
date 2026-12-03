@@ -489,7 +489,7 @@ class TrackingMixin:
                     held.append(ref)
                     continue
             refs.append(ref)
-        shut = closed(tuple(probed)) if probed and closed is not None else ()
+        shut = closed(tuple(probed)) if closed is not None else ()
         refs.extend(ref for ref in held if (ref.repo.lower(), ref.ticket_id) in shut)
         refs = [
             replace(ref, closed=True) if (ref.repo.lower(), ref.ticket_id) in shut else ref

@@ -13,7 +13,7 @@ from lib import attention, item_owner, project_rules
 from lib.dispatch.helpers import _matching_head
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
-from lib.queue import ensure_ticket_state_table
+from lib.queue import ensure_ticket_state_table, ensure_verify_upkeep_tables
 
 
 class StateSchema:
@@ -91,6 +91,7 @@ class StateSchema:
             )
             connection.execute("BEGIN IMMEDIATE")
             ensure_ticket_state_table(connection)
+            ensure_verify_upkeep_tables(connection)
             connection.commit()
             connection.execute(
                 """
