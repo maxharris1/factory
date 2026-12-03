@@ -223,9 +223,9 @@ class Board:
     def go(self, pr: PR, comment_id: str, *, state: str = "building", author: str = "grok-login") -> None:
         self.post(pr, comment_id, GO.format(state=state), author)
 
-    def ready(self, pr: PR, head: str, comment_id: str | None = None) -> str:
+    def ready(self, pr: PR, head: str, comment_id: str | None = None, *, body: str = "") -> str:
         comment_id = comment_id or f"ready-{pr.number}-{head[-6:]}"
-        self.post(pr, comment_id, READY.format(head=head), "claude-login")
+        self.post(pr, comment_id, READY.format(head=head) + body, "claude-login")
         return comment_id
 
     def approve(self, pr: PR, round_text: str = "1/3", comment_id: str | None = None) -> str:

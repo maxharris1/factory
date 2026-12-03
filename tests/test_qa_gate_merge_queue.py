@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.merge_queue_support import Board, sha
-from tests.qa_support import qa_config, qa_report
+from tests.qa_support import qa_config, qa_report, scenarios
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -20,7 +20,7 @@ def _carried_approval(tmp_path: Path) -> tuple[Board, object]:
     board.go(pr, "go-42")
     board.poll()
     board.finish("claude")
-    board.ready(pr, pr.head)
+    board.ready(pr, pr.head, body=scenarios("qa-1"))
     board.poll()
     board.finish("codex")
     board.post(pr, "qa-1", qa_report(sha(1), "PASS"), "grok-login")
@@ -31,7 +31,7 @@ def _carried_approval(tmp_path: Path) -> tuple[Board, object]:
     assert board.state("42")["workflow_state"] == "updating"
     board.finish("claude")
     pr.push(sha(2))
-    board.ready(pr, pr.head)
+    board.ready(pr, pr.head, body=scenarios("qa-1"))
     board.poll()
     board.poll()
     return board, pr

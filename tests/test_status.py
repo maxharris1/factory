@@ -864,6 +864,58 @@ def test_status_lists_each_running_qa_run_before_devices(tmp_path: Path) -> None
     ) in stdout.getvalue()
 
 
+def test_status_hides_qa_no_scenarios_and_excludes_rejected_rerun_from_retries(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "orch.db"
+    Dispatcher(
+        path,
+        SQLiteJobQueue(path, clock=lambda: 0),
+        trusted_logins={"github": {"owner": {"grok-bot"}}},
+        review_actions=object(),
+        grok_delivery=object(),
+    )
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) "
+            "VALUES ('owner/repo', '42', 'github', 100)"
+        )
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round) "
+            "VALUES ('owner/repo', '42', 0, 0, 'awaiting-ok', 1)"
+        )
+        connection.execute(
+            """
+            INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm,
+                                 job_id, state, result, reason, started_at, finished_at)
+            VALUES ('no-scen', 'owner/repo', '42', 'h', 1, 'none', 'claude-cloud', 'primary',
+                    NULL, 'reported', NULL, 'qa-no-scenarios', 500, 500)
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO ticket_retries (repo, ticket_id, comment_id, stuck_reason,
+                                        resumed_action, job_id, outcome, recorded_at)
+            VALUES ('owner/repo', '42', 'c-qa', NULL, NULL, NULL, 'rejected-qa-no-scenarios', 900)
+            """
+        )
+    stdout = io.StringIO()
+
+    code = status_main(
+        ["--db", str(path), "--machines", str(LOCAL_BOX_MACHINES)],
+        stdout=stdout,
+        clock=lambda: 1000,
+    )
+
+    out = stdout.getvalue()
+    assert code == 0
+    assert "QA runs" not in out
+    assert "BLOCKED" not in out
+    assert "error" not in out.lower()
+    assert "  owner/repo#42 awaiting-ok [github]\n" in out
+    assert "retried" not in out
+
+
 TWO_CLAUDE_ACCOUNTS = (
     "accounts:\n"
     "  - {id: claude-a, harness: claude}\n"

@@ -160,12 +160,13 @@ def test_qa_detail_live_comes_from_the_brief_for_a_ticket_with_map_ids(tmp_path:
     assert job["regression"] == ["qa-1"]
 
 
-def test_an_edited_qa_tag_drops_the_brief_scenarios_and_runs_smoke(tmp_path: Path) -> None:
+def test_an_edited_qa_tag_drops_the_brief_scenarios_and_records_qa_no_scenarios(tmp_path: Path) -> None:
     edited = "## Acceptance criteria\n- qa(bulk-export): search finds a note\n- qa: export works\n"
     run = Harness(tmp_path, qa_config(), brief=QA_BRIEF, issue_body=edited)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-7")), head=HEAD_A)
     run.poll()
 
-    [job] = run.qa_jobs()
-    assert job["live"] == [] and job["regression"] == []
-    assert [row[1] for row in run.qa_runs()] == ["smoke"]
+    assert run.qa_jobs() == []
+    assert [row[1:] for row in run.qa_runs()] == [
+        ("none", "claude-cloud", "primary", "reported", None, "qa-no-scenarios")
+    ]

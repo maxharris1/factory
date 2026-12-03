@@ -584,7 +584,15 @@ def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_t
     declared = {node.name for node in port.body if isinstance(node, ast.FunctionDef)}
     assert self_attributes(coordinator) - {field.name for field in fields} - methods == set()
     assert self_attributes(coordinator, "self.port") == declared
-    outside = [node for node in tree.body if node not in (coordinator, port)]
+    value_classes = {classes["NoRun"], classes["_RerunPlan"]}
+    for cls_node in value_classes:
+        field_names = {
+            stmt.target.id
+            for stmt in cls_node.body
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+        }
+        assert self_attributes(cls_node) <= field_names
+    outside = [node for node in tree.body if node not in (coordinator, port, *value_classes)]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
 
 

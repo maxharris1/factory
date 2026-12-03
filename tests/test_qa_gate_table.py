@@ -120,10 +120,26 @@ def _qa_not_required(tmp_path: Path) -> tuple[Harness, str, tuple]:
     return run, HEAD_A, (None, "qa-not-required")
 
 
+def _qa_no_scenarios(tmp_path: Path) -> tuple[Harness, str, tuple]:
+    diff = FakeDiff({(None, HEAD_A): HeadDiff("p1", SRC)})
+    run = Harness(tmp_path, replace(qa_config(paths=("src/",)), gate="block"), qa_diff=diff)
+    run.post("r1", ready(HEAD_A), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    return run, HEAD_A, (None, "qa-no-scenarios")
+
+
 @pytest.mark.parametrize(
     "approved_head",
-    [_pass_at_a, _same_patch_id, _outside_qa_paths, _qa_not_required],
-    ids=["pass", "carried-same-patch-id", "carried-outside-qa-paths", "qa-not-required"],
+    [_pass_at_a, _same_patch_id, _outside_qa_paths, _qa_not_required, _qa_no_scenarios],
+    ids=[
+        "pass",
+        "carried-same-patch-id",
+        "carried-outside-qa-paths",
+        "qa-not-required",
+        "qa-no-scenarios",
+    ],
 )
 def test_approve_with_covering_qa_ships(tmp_path: Path, approved_head) -> None:
     run, head, qa_row = approved_head(tmp_path)

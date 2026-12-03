@@ -98,6 +98,7 @@ GROK_WAKE_REASONS = (
 )
 GROK_WAKE_SKIP = frozenset({"done", "refused", "rejected", "unparsed", "stale"})
 CORE_KINDS = ("go", "plan", "ready", "retry", "rebase")
+REJECTED_QA_NO_SCENARIOS: Final = "rejected-qa-no-scenarios"
 RETRY_REJECTION_NOTES = {
     "rejected-retry-author": (
         "a retry must come from grok-bot as orchestrator"
@@ -109,6 +110,9 @@ RETRY_REJECTION_NOTES = {
         "a job is already queued or running for the ticket; nothing to retry"
     ),
     "rejected-retry-stopped": "the ticket was stopped by an approver; retry cannot clear it",
+    REJECTED_QA_NO_SCENARIOS: (
+        "the ticket has no live QA scenarios to run; add QA scenarios before re-running QA"
+    ),
 }
 REBASE_REJECTION_NOTES = {
     "rejected-rebase-author": (
