@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, eval_report
+from lib import cli, eval_report, telemetry
 from lib.dispatch.constants import GROK_WAKE_REASONS
 from lib.dispatcher import Dispatcher, TrackedTicket
 from lib.grok_delivery import PullDriverDelivery, wake_delivery
@@ -296,7 +296,6 @@ def test_concurrent_claimers_only_one_wins(tmp_path: Path) -> None:
 def test_finish_records_orchestrator_telemetry_and_weekly_eval_spend(tmp_path: Path) -> None:
     db, queue, clock = _make_db(tmp_path, now_val=1_800_000_000.0)
     job = _make_job(queue, action="clarify")
-    # Mark the delivery job done as _deliver_grok_jobs does.
     claimed_job = queue.claim("grok")
     assert claimed_job is not None
     queue.finish(claimed_job.id, owner="grok", handoff_comment_id="pull:lk-tel")
@@ -335,9 +334,9 @@ def test_finish_records_orchestrator_telemetry_and_weekly_eval_spend(tmp_path: P
     assert row["tokens_cached"] == 4_000
     assert row["tokens_out"] == 1_500
     assert row["cost_usd"] == pytest.approx(0.42)
+    assert row["cost_estimated"] == 0
     assert row["tokens_unknown"] == 0
 
-    # Verify eval_report spend split captures orchestrator spend.
     with sqlite3.connect(db) as conn:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         productive, wasted, estimated = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
@@ -373,10 +372,304 @@ def test_spend_counts_every_released_and_finished_attempt(tmp_path: Path) -> Non
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job.id,)).fetchone()
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        productive, wasted, _ = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
+        productive, wasted, estimated = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
     assert (row["tokens_in"], row["tokens_out"], row["turns"]) == (50_300, 5_030, 3)
+    assert row["cost_estimated"] == 1
     assert productive == pytest.approx(round(3.0 + unreported, 4))
     assert wasted == 0.0
+    assert estimated == pytest.approx(round(3.0 + unreported, 4))
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_cost", "expected_estimated", "expected_unknown"),
+    [
+        pytest.param(
+            OrchestratorUsage(harness="claude", tokens_in=10_000, tokens_out=1_000, cost_usd=0.42),
+            0.42,
+            0,
+            0,
+            id="reported-positive",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="claude", tokens_in=10_000, tokens_out=1_000, cost_usd=0.0),
+            0.0,
+            0,
+            0,
+            id="reported-zero",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="codex", tokens_in=1_000_000, tokens_cached=400_000, tokens_out=200_000),
+            3.6,
+            1,
+            0,
+            id="omitted-cost-estimated",
+        ),
+        pytest.param(
+            OrchestratorUsage(
+                harness="codex", tokens_in=1_000_000, tokens_cached=400_000, tokens_out=200_000, cost_usd=-1.0
+            ),
+            3.6,
+            1,
+            0,
+            id="negative-cost-fallback",
+        ),
+        pytest.param(
+            OrchestratorUsage(
+                harness="codex", tokens_in=1_000_000, tokens_cached=400_000, tokens_out=200_000, cost_usd=float("nan")
+            ),
+            3.6,
+            1,
+            0,
+            id="nan-cost-fallback",
+        ),
+        pytest.param(
+            OrchestratorUsage(
+                harness="codex", tokens_in=1_000_000, tokens_cached=400_000, tokens_out=200_000, cost_usd=float("inf")
+            ),
+            3.6,
+            1,
+            0,
+            id="inf-cost-fallback",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="claude"),
+            None,
+            None,
+            1,
+            id="unknown-tokens-no-cost",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="claude", cost_usd=0.0),
+            0.0,
+            0,
+            1,
+            id="unknown-tokens-zero-cost",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="claude", cost_usd=0.25),
+            0.25,
+            0,
+            1,
+            id="unknown-tokens-positive-cost",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="claude", tokens_in=0, tokens_out=0),
+            None,
+            None,
+            0,
+            id="zero-tokens-no-cost",
+        ),
+        pytest.param(
+            OrchestratorUsage(harness="grok", tokens_in=1_000_000, tokens_out=100_000),
+            None,
+            None,
+            0,
+            id="unpriced-harness",
+        ),
+    ],
+)
+def test_orchestrator_telemetry_single_attempt_cost_resolution(
+    tmp_path: Path,
+    usage: OrchestratorUsage,
+    expected_cost: float | None,
+    expected_estimated: int | None,
+    expected_unknown: int,
+) -> None:
+    db, queue, clock = _make_db(tmp_path, now_val=1_800_000_000.0)
+    job = _make_job(queue, action="clarify")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, job, "lk-single", now=clock[0])
+        conn.commit()
+    wake = claim_next(db, claimer="orch", now=lambda: clock[0])
+    assert wake is not None
+    clock[0] += 1.0
+    assert finish_wake(db, job.id, lease_token=wake.lease_token, usage=usage, now=lambda: clock[0]) is True
+
+    with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job.id,)).fetchone()
+    assert row is not None
+    assert row["cost_usd"] == (None if expected_cost is None else pytest.approx(expected_cost))
+    assert row["cost_estimated"] == expected_estimated
+    assert row["tokens_unknown"] == expected_unknown
+
+
+def _seed_legacy_telemetry_row(
+    db: Path,
+    job_id: str,
+    *,
+    cost_usd: float | None,
+    cost_estimated: int | None,
+    tokens_unknown: int | None,
+    tokens_in: int = 0,
+    tokens_cached: int = 0,
+    tokens_out: int = 0,
+) -> None:
+    with sqlite3.connect(db) as conn:
+        telemetry.ensure_table(conn)
+        conn.execute(
+            f"""
+            INSERT INTO {telemetry.TABLE} (
+                job_id, bot, harness, repo, started_at, updated_at, last_event_at,
+                finished_at, elapsed_seconds, events, turns, tool_calls,
+                files_touched, commands, test_runs, tests_passed, tests_failed,
+                tokens_in, tokens_cached, tokens_out, cost_usd, exit_code,
+                exit_reason, steps, tokens_unknown, cost_estimated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                ORCHESTRATOR_BOT,
+                "claude",
+                REPO,
+                1_800_000_000.0,
+                1_800_000_000.0,
+                1_800_000_000.0,
+                1_800_000_000.0,
+                1.0,
+                1,
+                1,
+                "{}",
+                0,
+                0,
+                0,
+                None,
+                None,
+                tokens_in,
+                tokens_cached,
+                tokens_out,
+                cost_usd,
+                0,
+                "done",
+                "[]",
+                tokens_unknown,
+                cost_estimated,
+            ),
+        )
+        conn.commit()
+
+
+_U_NULL = OrchestratorUsage(harness="claude")
+_U_REP_1 = OrchestratorUsage(harness="claude", tokens_in=10_000, tokens_out=1_000, cost_usd=1.0)
+_U_REP_2 = OrchestratorUsage(harness="claude", tokens_in=10_000, tokens_out=1_000, cost_usd=2.0)
+_U_EST_1 = OrchestratorUsage(harness="claude", tokens_in=1_000_000, tokens_out=0)
+_U_EST_2 = OrchestratorUsage(harness="codex", tokens_in=1_000_000, tokens_out=0)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected_cost", "expected_estimated"),
+    [
+        pytest.param(_U_NULL, _U_NULL, None, None, id="null-plus-null"),
+        pytest.param(_U_NULL, _U_REP_2, 2.0, 0, id="null-plus-reported"),
+        pytest.param(_U_NULL, _U_EST_2, 2.5, 1, id="null-plus-estimated"),
+        pytest.param(_U_REP_1, _U_NULL, 1.0, 0, id="reported-plus-null"),
+        pytest.param(_U_REP_1, _U_REP_2, 3.0, 0, id="reported-plus-reported"),
+        pytest.param(_U_REP_1, _U_EST_2, 3.5, 1, id="reported-plus-estimated"),
+        pytest.param(_U_EST_1, _U_NULL, 3.0, 1, id="estimated-plus-null"),
+        pytest.param(_U_EST_1, _U_REP_2, 5.0, 1, id="estimated-plus-reported"),
+        pytest.param(_U_EST_1, _U_EST_2, 5.5, 1, id="estimated-plus-estimated"),
+        pytest.param("legacy", _U_NULL, 1.25, None, id="legacy-plus-null"),
+        pytest.param("legacy", _U_REP_2, 3.25, None, id="legacy-plus-reported"),
+        pytest.param("legacy", _U_EST_2, 3.75, 1, id="legacy-plus-estimated"),
+    ],
+)
+def test_orchestrator_telemetry_conflict_cost_estimated_merge_matrix(
+    tmp_path: Path,
+    first: OrchestratorUsage | str,
+    second: OrchestratorUsage,
+    expected_cost: float | None,
+    expected_estimated: int | None,
+) -> None:
+    db, queue, clock = _make_db(tmp_path, now_val=1_800_000_000.0)
+    job = _make_job(queue, action="clarify")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, job, "lk-merge", now=clock[0])
+        conn.commit()
+
+    if first == "legacy":
+        _seed_legacy_telemetry_row(db, job.id, cost_usd=1.25, cost_estimated=None, tokens_unknown=0)
+    else:
+        assert isinstance(first, OrchestratorUsage)
+        wake = claim_next(db, claimer="orch", now=lambda: clock[0])
+        assert wake is not None
+        clock[0] += 1.0
+        assert finish_wake(db, job.id, lease_token=wake.lease_token, release=True, usage=first, now=lambda: clock[0])
+
+    wake = claim_next(db, claimer="orch", now=lambda: clock[0])
+    assert wake is not None
+    clock[0] += 1.0
+    assert finish_wake(db, job.id, lease_token=wake.lease_token, release=False, usage=second, now=lambda: clock[0])
+
+    with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job.id,)).fetchone()
+    assert row is not None
+    assert row["cost_usd"] == (None if expected_cost is None else pytest.approx(expected_cost))
+    assert row["cost_estimated"] == expected_estimated
+
+
+@pytest.mark.parametrize(
+    ("legacy_tokens", "incoming", "expected_unknown"),
+    [
+        pytest.param(
+            (0, 0, 0),
+            OrchestratorUsage(harness="claude", tokens_in=0, tokens_out=0),
+            0,
+            id="legacy-zero-plus-known",
+        ),
+        pytest.param(
+            (0, 0, 0),
+            OrchestratorUsage(harness="claude"),
+            1,
+            id="legacy-zero-plus-unknown",
+        ),
+        pytest.param(
+            (500, 0, 0),
+            OrchestratorUsage(harness="claude", tokens_in=0, tokens_out=0),
+            0,
+            id="legacy-positive-plus-known",
+        ),
+        pytest.param(
+            (500, 0, 0),
+            OrchestratorUsage(harness="claude"),
+            0,
+            id="legacy-positive-plus-unknown",
+        ),
+    ],
+)
+def test_orchestrator_telemetry_conflict_legacy_tokens_unknown_merge(
+    tmp_path: Path,
+    legacy_tokens: tuple[int, int, int],
+    incoming: OrchestratorUsage,
+    expected_unknown: int,
+) -> None:
+    db, queue, clock = _make_db(tmp_path, now_val=1_800_000_000.0)
+    job = _make_job(queue, action="clarify")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, job, "lk-legacy-unknown", now=clock[0])
+        conn.commit()
+    t_in, t_cached, t_out = legacy_tokens
+    _seed_legacy_telemetry_row(
+        db,
+        job.id,
+        cost_usd=None,
+        cost_estimated=None,
+        tokens_unknown=None,
+        tokens_in=t_in,
+        tokens_cached=t_cached,
+        tokens_out=t_out,
+    )
+
+    wake = claim_next(db, claimer="orch", now=lambda: clock[0])
+    assert wake is not None
+    clock[0] += 1.0
+    assert finish_wake(db, job.id, lease_token=wake.lease_token, usage=incoming, now=lambda: clock[0])
+
+    with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job.id,)).fetchone()
+    assert row is not None
+    assert row["tokens_unknown"] == expected_unknown
 
 
 def test_cli_wait_orchestrator_and_lifecycle_commands(

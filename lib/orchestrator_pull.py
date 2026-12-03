@@ -28,7 +28,7 @@ from typing import TextIO
 from lib import telemetry
 from lib.grok_delivery import wake_body
 from lib.orch_yml import DriverInbox
-from lib.pricing import effective_cost_usd
+from lib.pricing import resolve_cost
 from lib.queue import (
     STOPPED_BY_APPROVER,
     Job,
@@ -538,9 +538,10 @@ def _record_orchestrator_telemetry(
     tokens_in = max(0, int(usage.tokens_in or 0))
     tokens_cached = max(0, min(tokens_in, int(usage.tokens_cached or 0)))
     tokens_out = max(0, int(usage.tokens_out or 0))
-    cost_usd = effective_cost_usd(
+    cost = resolve_cost(
         usage.harness,
         usage.cost_usd,
+        tokens_unknown=tokens_unknown,
         tokens_in=tokens_in,
         tokens_cached=tokens_cached,
         tokens_out=tokens_out,
@@ -552,8 +553,8 @@ def _record_orchestrator_telemetry(
             finished_at, elapsed_seconds, events, turns, tool_calls,
             files_touched, commands, test_runs, tests_passed, tests_failed,
             tokens_in, tokens_cached, tokens_out, cost_usd, exit_code,
-            exit_reason, steps, tokens_unknown
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            exit_reason, steps, tokens_unknown, cost_estimated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(job_id) DO UPDATE SET
             bot = excluded.bot,
             harness = excluded.harness,
@@ -572,9 +573,22 @@ def _record_orchestrator_telemetry(
                 WHEN excluded.cost_usd IS NULL THEN cost_usd
                 ELSE cost_usd + excluded.cost_usd
             END,
+            cost_estimated = CASE
+                WHEN cost_usd IS NULL THEN excluded.cost_estimated
+                WHEN excluded.cost_usd IS NULL THEN cost_estimated
+                WHEN cost_estimated = 1 OR excluded.cost_estimated = 1 THEN 1
+                WHEN cost_estimated IS NULL OR excluded.cost_estimated IS NULL THEN NULL
+                ELSE 0
+            END,
             exit_code = excluded.exit_code,
             exit_reason = excluded.exit_reason,
-            tokens_unknown = MIN(tokens_unknown, excluded.tokens_unknown)
+            tokens_unknown = CASE
+                WHEN tokens_unknown = 0 OR excluded.tokens_unknown = 0 THEN 0
+                WHEN tokens_unknown IS NULL AND (tokens_in > 0 OR tokens_cached > 0 OR tokens_out > 0) THEN 0
+                WHEN tokens_unknown IS NULL THEN excluded.tokens_unknown
+                WHEN excluded.tokens_unknown IS NULL THEN tokens_unknown
+                ELSE 1
+            END
         """,
         (
             job_id,
@@ -597,11 +611,12 @@ def _record_orchestrator_telemetry(
             tokens_in,
             tokens_cached,
             tokens_out,
-            None if cost_usd is None else float(cost_usd),
+            cost.cost_usd,
             int(usage.exit_code),
             usage.exit_reason,
             "[]",
             tokens_unknown,
+            cost.flag,
         ),
     )
 
