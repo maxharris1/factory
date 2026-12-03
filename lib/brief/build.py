@@ -26,11 +26,12 @@ PROOF_EXAMPLE = """## Proof
   ```
   <its output>
   ```
-- ac-2 (qa): `<verify-skill command for journey upload-file>`
+- ac-2 (review): Same run as ac-1.
+- ac-3 (qa): `<verify-skill command for journey upload-file>`
   ```
   <its output>
   ```
-- ac-3 (qa): unverified. The verify skill's doctor failed: `<doctor command>`
+- ac-4 (qa): unverified. The verify skill's doctor failed: `<doctor command>`
   ```
   <doctor output>
   ```"""
@@ -127,6 +128,7 @@ def proof_lines(detail: dict[str, object]) -> list[str]:
         ),
         "Its shape, with placeholders:",
         fenced(PROOF_EXAMPLE),
+        'Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post.',
     ]
 
 

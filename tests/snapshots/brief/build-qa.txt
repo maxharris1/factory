@@ -30,15 +30,17 @@ Its shape, with placeholders:
   ```
   <its output>
   ```
-- ac-2 (qa): `<verify-skill command for journey upload-file>`
+- ac-2 (review): Same run as ac-1.
+- ac-3 (qa): `<verify-skill command for journey upload-file>`
   ```
   <its output>
   ```
-- ac-3 (qa): unverified. The verify skill's doctor failed: `<doctor command>`
+- ac-4 (qa): unverified. The verify skill's doctor failed: `<doctor command>`
   ```
   <doctor output>
   ```
 ````
+Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post.
 
 ## Job
 - action: build
@@ -238,15 +240,17 @@ Its shape, with placeholders:
   ```
   <its output>
   ```
-- ac-2 (qa): `<verify-skill command for journey upload-file>`
+- ac-2 (review): Same run as ac-1.
+- ac-3 (qa): `<verify-skill command for journey upload-file>`
   ```
   <its output>
   ```
-- ac-3 (qa): unverified. The verify skill's doctor failed: `<doctor command>`
+- ac-4 (qa): unverified. The verify skill's doctor failed: `<doctor command>`
   ```
   <doctor output>
   ```
 ````
+Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post.
 
 ## Job
 - action: build

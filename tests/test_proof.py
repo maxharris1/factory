@@ -304,8 +304,38 @@ def test_the_build_brief_example_passes_as_written_and_with_raw_pasted_output(ra
         .replace("<verify-skill command for journey upload-file>", "verify run upload-file")
         .replace("<doctor command>", "verify doctor")
     )
-    items = (Required("ac-1", "review"), Required("ac-2", "qa", ("upload-file",)), Required("ac-3", "qa", None))
-    assert missing(items, f"What changed.\n\n{example}\n") == []
+    items = (
+        Required("ac-1", "review"),
+        Required("ac-2", "review"),
+        Required("ac-3", "qa", ("upload-file",)),
+        Required("ac-4", "qa", None),
+    )
+    body = f"What changed.\n\n{example}\n"
+    assert missing(items, body) == []
+    assert body_problems(replace(READY_JOB, proof=items), _handoff(READY_FIELDS, body)) == []
+
+
+@pytest.mark.parametrize("action", ["build", "fix"])
+def test_builder_brief_proof_section_shows_shared_run_example_and_check_handoff_command(action: str) -> None:
+    job = _job(action, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2])})
+    rendered = render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
+    proof_section = rendered.split("\n## Proof\n", 1)[1].split("\n## Job\n", 1)[0]
+    example_block = proof_section.split("````\n", 2)[1]
+    assert "- ac-2 (review): Same run as ac-1." in example_block
+    assert 'orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md' in proof_section
+
+
+def test_proof_lines_returns_empty_when_detail_has_no_proof() -> None:
+    from lib.brief.build import proof_lines
+
+    assert proof_lines({}) == []
+    rendered = render_brief(
+        _job("build", detail={"pr_number": 7}),
+        bot="claude-bot",
+        context=None,
+        factory_root="/srv/orch/factory",
+    )
+    assert 'orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md' not in rendered
 
 
 def test_a_dropped_entry_is_still_named_when_the_others_paste_raw_output() -> None:
