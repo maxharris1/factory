@@ -227,7 +227,7 @@ def test_a_flagged_pair_is_not_woken_again_until_it_recovers_and_drops_again(tmp
     sign_out_claude_b(world.transport)
     for at in (0.0, 120.0, 240.0):
         world.poll(at)
-    assert len(world.transport.exchanges) == 6
+    assert len(world.transport.exchanges) == 3 * (2 + account_doctor.PROBE_RETRIES)
     assert wakes(world.queue) == [wake("claude-b", 0.0)]
     world.transport.replies = DoctorTransport().replies
     world.poll(360.0)

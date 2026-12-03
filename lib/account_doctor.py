@@ -6,11 +6,12 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, get_args
 
 from lib import attention, epoch, lane_limit
 from lib.github_app_token import TOKEN_VARIABLES as GH_TOKEN_VARIABLES, _owner_of_target
@@ -37,6 +38,11 @@ DROPS = "signin_drops"
 REASON = "account-signin"
 INTERVAL_SECONDS = 30 * 60
 HELD_INTERVAL_SECONDS = 2 * 60
+PROBE_RETRIES = 2
+RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.0)
+_sleep: Callable[[float], None] = time.sleep
+_STATUSES: frozenset[str] = frozenset(get_args(Status))
+_SOURCES: frozenset[str] = frozenset(get_args(Source))
 SIGNOUTS = "signout_locks"
 FENCES = "signin_fences"
 SIGNOUT_LEASE_SECONDS = 10 * 60
@@ -149,6 +155,15 @@ NO_SSH_ALIAS = "no ssh_alias for {} on {}"
 SSH_DOWN = "device unreachable over ssh"
 NO_REPLY = "no status reply"
 AUTHENTICATION_FAILED = "authentication_failed"
+HOLD_REASONS: frozenset[str] = frozenset({
+    NOT_LOGGED_IN,
+    AUTHENTICATION_FAILED,
+    GH_NOT_LOGGED_IN,
+    GH_CLI_NOT_FOUND,
+})
+_RETRYABLE_HARNESS_DETAILS: frozenset[str] = frozenset({NOT_LOGGED_IN, EXIT_NONZERO, NOT_UNDERSTOOD})
+_RETRYABLE_UNREACHED_DETAILS: frozenset[str] = frozenset({SSH_DOWN, NO_REPLY})
+_RETRYABLE_GH_STATES: frozenset[str] = frozenset({GH_INCONCLUSIVE, GH_NOT_LOGGED_IN})
 
 _BEGIN = b"ORCH-ACCOUNTS-BEGIN"
 _FRAME = re.compile(rb"ORCH-ACCOUNT (\d+) (\d+)")
@@ -210,6 +225,19 @@ class SignIn:
     fingerprint: str | None
     checked_at: float
     detail: str
+
+
+@dataclass(frozen=True)
+class PairHealth:
+    account: str
+    device: str
+    harness: Harness
+    status: Status | None
+    harness_status: Status | None
+    gh_status: str
+    held: bool
+    hold_reason: str | None
+    checked_at: float | None
 
 
 @dataclass(frozen=True)
@@ -1555,24 +1583,219 @@ def _held_gh_repos(
     return {target: dict(sorted(repos.items())) for target, repos in by_target.items() if repos}
 
 
+def _retryable_probe(item: Probe) -> bool:
+    if not item.reached:
+        return item.detail in _RETRYABLE_UNREACHED_DETAILS
+    rule = _rule(item)
+    if rule.status != "ok" and rule.detail in _RETRYABLE_HARNESS_DETAILS:
+        return True
+    if item.gh in _RETRYABLE_GH_STATES:
+        return True
+    return any(verdict in _RETRYABLE_GH_STATES for _, verdict in item.gh_owners)
+
+
+def _needs_retry(probes: Sequence[Probe]) -> bool:
+    return any(_retryable_probe(item) for item in probes)
+
+
+def _retry_delay(backoff: Sequence[float], attempt: int) -> float:
+    return float(backoff[min(attempt, len(backoff) - 1)]) if backoff else 0.0
+
+
+def _probe_with_retry(
+    transport: ByteTransport,
+    config: MachinesConfig,
+    device: Device,
+    harness: Harness,
+    *,
+    repo: str | None = None,
+    extra_gh_repos: Sequence[str] = (),
+    retries: int = PROBE_RETRIES,
+    backoff: Sequence[float] = RETRY_BACKOFF_SECONDS,
+    sleep: Callable[[float], None] | None = None,
+) -> list[Probe]:
+    if no_ssh_path(device, harness) is not None:
+        return probe(transport, config, device, harness, repo=repo, extra_gh_repos=extra_gh_repos)
+    wait = _sleep if sleep is None else sleep
+    attempts = max(retries, 0) + 1
+    probes: list[Probe] = []
+    for attempt in range(attempts):
+        probes = probe(transport, config, device, harness, repo=repo, extra_gh_repos=extra_gh_repos)
+        if attempt == attempts - 1 or not _needs_retry(probes):
+            return probes
+        wait(_retry_delay(backoff, attempt))
+    return probes
+
+
+def _read_signins_readonly(connection: sqlite3.Connection) -> dict[tuple[str, str], tuple[object, object, object]]:
+    try:
+        rows = connection.execute(
+            f"SELECT account, device, status, checked_at, detail FROM {TABLE}"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {(str(account), str(device)): (status, checked_at, detail) for account, device, status, checked_at, detail in rows}
+
+
+def _safe_source(value: object) -> Source:
+    return value if isinstance(value, str) and value in _SOURCES else "doctor"
+
+
+def _allow_hold_reason(reason: str) -> str:
+    return reason if reason in HOLD_REASONS else "signed-out"
+
+
+def _legacy_hold_state(since: object, seen: object, source: object, reason: object) -> _HoldState | None:
+    since_ts = epoch.cell(since)
+    seen_ts = epoch.cell(seen)
+    if since_ts is None or seen_ts is None or not isinstance(reason, str):
+        return None
+    hold_source = _safe_source(source)
+    if reason in GH_FAILURES:
+        return _HoldState(since=since_ts, gh=_GhHold(seen_ts, hold_source, reason))
+    return _HoldState(since=since_ts, harness=_HarnessHold(seen_ts, hold_source, reason))
+
+
+def _parse_readonly_hold_row(row: tuple[object, ...]) -> _HoldState | None:
+    (
+        since, seen, source, reason,
+        harness_seen, harness_source, harness_reason,
+        gh_seen, gh_source, gh_reason, gh_owners,
+    ) = row
+    since_ts = epoch.cell(since)
+    if since_ts is not None:
+        h_reason = harness_reason if isinstance(harness_reason, str) else None
+        g_reason = gh_reason if isinstance(gh_reason, str) else None
+        eff_gh_source = gh_source if gh_source is not None else (source if h_reason is None else "doctor")
+        parsed = _parse_hold_state(
+            since_ts,
+            epoch.cell(harness_seen),
+            None if h_reason is None else _safe_source(harness_source),
+            h_reason,
+            epoch.cell(gh_seen),
+            None if g_reason is None else _safe_source(eff_gh_source),
+            g_reason,
+            gh_owners,
+        )
+        if parsed is not None:
+            return parsed
+    return _legacy_hold_state(since, seen, source, reason)
+
+
+def _read_hold_states_readonly(connection: sqlite3.Connection) -> dict[tuple[str, str], _HoldState]:
+    try:
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({HOLDS})")}
+    except sqlite3.OperationalError:
+        return {}
+    if not columns:
+        return {}
+    track_columns = {name for name, _ in _HOLDS_TRACK_COLUMNS}
+    states: dict[tuple[str, str], _HoldState] = {}
+    try:
+        if track_columns <= columns:
+            rows = connection.execute(
+                f"SELECT account, device, since, seen, source, reason, "
+                "harness_seen, harness_source, harness_reason, gh_seen, gh_source, gh_reason, gh_owners "
+                f"FROM {HOLDS}"
+            ).fetchall()
+            for account, device, *rest in rows:
+                parsed = _parse_readonly_hold_row(tuple(rest))
+                if parsed is not None:
+                    states[(str(account), str(device))] = parsed
+        elif {"account", "device", "since", "seen", "source", "reason"} <= columns:
+            rows = connection.execute(
+                f"SELECT account, device, since, seen, source, reason FROM {HOLDS}"
+            ).fetchall()
+            for account, device, since, seen, source, reason in rows:
+                parsed = _legacy_hold_state(since, seen, source, reason)
+                if parsed is not None:
+                    states[(str(account), str(device))] = parsed
+    except sqlite3.OperationalError:
+        return {}
+    return states
+
+
+def health_matrix(connection: sqlite3.Connection, config: MachinesConfig) -> list[PairHealth]:
+    signins = _read_signins_readonly(connection)
+    holds = _read_hold_states_readonly(connection)
+    seen: set[tuple[str, str]] = set()
+    matrix: list[PairHealth] = []
+    for device in config.devices:
+        for harness in _STATUS:
+            for account in config.accounts_on(device.name, harness):
+                pair = (account, device.name)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                raw_status, raw_checked_at, raw_detail_obj = signins.get(pair, (None, None, ""))
+                raw_detail = raw_detail_obj if isinstance(raw_detail_obj, str) else ""
+                row_status: Status | None = raw_status if isinstance(raw_status, str) and raw_status in _STATUSES else None
+                checked_at = epoch.cell(raw_checked_at)
+                hold_state = holds.get(pair)
+                held = hold_state is not None
+                hold_reason = (
+                    None if hold_state is None else _allow_hold_reason(hold_state.visible(account, device.name).reason)
+                )
+                effective_status, _ = shown_status(row_status, raw_detail, hold_reason)
+                gh_only_row = row_status == "signed-out" and raw_detail in GH_FAILURES
+                base_harness_status: Status | None = "ok" if gh_only_row else row_status
+                base_harness_detail = "" if gh_only_row else raw_detail
+                harness_hold_reason = (
+                    None
+                    if hold_state is None or hold_state.harness is None
+                    else _allow_hold_reason(hold_state.harness.reason)
+                )
+                effective_harness_status, _ = shown_status(
+                    base_harness_status, base_harness_detail, harness_hold_reason
+                )
+                if hold_state is not None and hold_state.gh is not None:
+                    gh_status = hold_state.gh.reason if hold_state.gh.reason in GH_FAILURES else GH_NOT_LOGGED_IN
+                elif gh_only_row:
+                    gh_status = raw_detail
+                elif row_status == "ok":
+                    gh_status = GH_OK
+                else:
+                    gh_status = GH_UNPROBED
+                matrix.append(
+                    PairHealth(
+                        account=account,
+                        device=device.name,
+                        harness=harness,
+                        status=effective_status,
+                        harness_status=effective_harness_status,
+                        gh_status=gh_status,
+                        held=held,
+                        hold_reason=hold_reason,
+                        checked_at=checked_at,
+                    )
+                )
+    return matrix
+
+
 def _observe_probes(
     config: MachinesConfig,
     transport: ByteTransport,
     *,
     repo: str | None = None,
     extra_repos: Mapping[tuple[str, Harness], Mapping[str, str]] | None = None,
+    retries: int = PROBE_RETRIES,
+    backoff: Sequence[float] = RETRY_BACKOFF_SECONDS,
+    sleep: Callable[[float], None] | None = None,
 ) -> list[Probe]:
     pairs = [(device, harness) for device in config.devices for harness in _STATUS]
     extras = extra_repos or {}
     with ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
         probed = list(
             pool.map(
-                lambda pair: probe(
+                lambda pair: _probe_with_retry(
                     transport,
                     config,
                     *pair,
                     repo=repo,
                     extra_gh_repos=tuple(extras.get((pair[0].name, pair[1]), {}).values()),
+                    retries=retries,
+                    backoff=backoff,
+                    sleep=sleep,
                 ),
                 pairs,
             )
@@ -1581,15 +1804,31 @@ def _observe_probes(
 
 
 def observe_with_gh(
-    config: MachinesConfig, transport: ByteTransport, now: float, *, repo: str | None = None
+    config: MachinesConfig,
+    transport: ByteTransport,
+    now: float,
+    *,
+    repo: str | None = None,
+    retries: int = PROBE_RETRIES,
+    backoff: Sequence[float] = RETRY_BACKOFF_SECONDS,
+    sleep: Callable[[float], None] | None = None,
 ) -> tuple[list[SignIn], dict[tuple[str, str], str]]:
-    probes = _observe_probes(config, transport, repo=repo)
+    probes = _observe_probes(config, transport, repo=repo, retries=retries, backoff=backoff, sleep=sleep)
     gh = {(item.account, item.device): item.gh for item in probes}
     return judge(probes, now), gh
 
 
-def observe(config: MachinesConfig, transport: ByteTransport, now: float, *, repo: str | None = None) -> list[SignIn]:
-    rows, _ = observe_with_gh(config, transport, now, repo=repo)
+def observe(
+    config: MachinesConfig,
+    transport: ByteTransport,
+    now: float,
+    *,
+    repo: str | None = None,
+    retries: int = PROBE_RETRIES,
+    backoff: Sequence[float] = RETRY_BACKOFF_SECONDS,
+    sleep: Callable[[float], None] | None = None,
+) -> list[SignIn]:
+    rows, _ = observe_with_gh(config, transport, now, repo=repo, retries=retries, backoff=backoff, sleep=sleep)
     return rows
 
 
@@ -1601,9 +1840,20 @@ def run(
     repo: str | None,
     *,
     deliberate: tuple[str, str] | None = None,
+    retries: int = PROBE_RETRIES,
+    backoff: Sequence[float] = RETRY_BACKOFF_SECONDS,
+    sleep: Callable[[float], None] | None = None,
 ) -> list[SignIn]:
     extra_repos = _held_gh_repos(connection, config, _gh_owner(repo)) if repo is not None else {}
-    probes = _observe_probes(config, transport, repo=repo, extra_repos=extra_repos)
+    probes = _observe_probes(
+        config,
+        transport,
+        repo=repo,
+        extra_repos=extra_repos,
+        retries=retries,
+        backoff=backoff,
+        sleep=sleep,
+    )
     rows = judge(probes, now)
     gh = {(item.account, item.device): item.gh for item in probes}
     gh_extra = {
