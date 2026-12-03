@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG = "FACTORY_TEST_PROC_TAG"
-KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper(?P<darwin> \d+ \S+\.keeper\.pid)?", re.DOTALL)
+KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper(?P<darwin> \d+(?: \S+\.keeper\.pid)?)?", re.DOTALL)
 SUPERVISOR = re.compile(r"(?:\S*/)?bash (?:\S*/)?qa-worker-service\.sh _supervise (?P<state>\S+)")
 
 

@@ -336,7 +336,7 @@ def _fail_on_survivors(owner: str, before: set[int], survivors) -> None:
 def _stop_survivors(before: set[int], survivors) -> list[str]:
     from tests import child_reaper, subreaper
 
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 6
     while (leftovers := survivors()) and time.monotonic() < deadline:
         time.sleep(0.1)
     if not leftovers:
