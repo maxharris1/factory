@@ -291,7 +291,7 @@ def parse_request(
     | JobStopRequest
     | RestartRequest
     | UpdateCodeRequest
-    | item_owner.OwnerPassRequest
+    | item_owner.OwnerRequest
 ):
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
@@ -947,7 +947,7 @@ class Applier:
             | JobStopRequest
             | RestartRequest
             | UpdateCodeRequest
-            | item_owner.OwnerPassRequest
+            | item_owner.OwnerRequest
         ),
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
@@ -956,7 +956,7 @@ class Applier:
             return self._apply_job_stop(request)
         if isinstance(request, IntakeRequest):
             return self._apply_intake(request)
-        if isinstance(request, item_owner.OwnerPassRequest):
+        if isinstance(request, item_owner.OwnerRequest):
             return self._apply_owner(request)
         from lib import device_requests
 
@@ -1099,17 +1099,15 @@ class Applier:
             target="routing",
         )
 
-    def _apply_owner(self, request: item_owner.OwnerPassRequest) -> AuditEntry:
+    def _apply_owner(self, request: item_owner.OwnerRequest) -> AuditEntry:
         now = self.clock()
         if self.db is None or not _has_file(self.db):
             return self._owner_entry(request, now, actor=None, result=REFUSED, error="no-orch-db")
         try:
-            outcome = item_owner.apply_pass(
-                self.db,
-                request,
-                approver=self.approver,
-                now=now,
-            )
+            if isinstance(request, item_owner.OwnerTakeRequest):
+                outcome = item_owner.apply_take(self.db, request, approver=self.approver, now=now)
+            else:
+                outcome = item_owner.apply_pass(self.db, request, approver=self.approver, now=now)
         except (sqlite3.Error, QueueError):
             return self._owner_entry(request, now, actor=None, result=FAILED, error="owner-db")
         return self._owner_entry(
@@ -1124,7 +1122,7 @@ class Applier:
 
     def _owner_entry(
         self,
-        request: item_owner.OwnerPassRequest,
+        request: item_owner.OwnerRequest,
         now: float,
         *,
         actor: str | None,

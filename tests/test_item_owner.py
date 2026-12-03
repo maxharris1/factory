@@ -1301,7 +1301,7 @@ def _seed_review_stop(connection: sqlite3.Connection, state: str) -> None:
 
 
 @pytest.mark.parametrize("state", [None, "capped", "blocked"], ids=["stuck-intake", "capped", "blocked"])
-def test_pass_snapshot_preserves_raw_cause_and_link(tmp_path: Path, state: str | None) -> None:
+def test_pass_snapshot_and_take_preserve_raw_cause_and_link(tmp_path: Path, state: str | None) -> None:
     db, _ = _init_db(tmp_path)
     pr_url = f"https://github.com/{REPO}/pull/101"
     with _connect(db) as connection:
@@ -1330,6 +1330,19 @@ def test_pass_snapshot_preserves_raw_cause_and_link(tmp_path: Path, state: str |
     detail = json.loads(job["detail"])
     assert detail["comment_id"] == raw_id
     assert detail["link"] == f"{pr_url}#issuecomment-101"
+
+    take_expect = _snapshot_wait_expect(tmp_path, db)
+    assert take_expect == expected
+    take = item_owner.OwnerTakeRequest(
+        "req-take-snapshot-01", req.actor, req.requested_at,
+        (item_owner.OwnerItem(REPO, "101", "wait", take_expect),),
+    )
+    taken = item_owner.apply_take(db, take, approver="maxharris1", now=NOW + 1)
+    assert (taken.result, taken.previous, taken.new) == ("applied", "driver", "approver")
+    with _connect(db) as connection:
+        owner = item_owner.current_owner(connection, REPO, "101", "wait")
+        assert owner is not None and owner.owner == "approver" and owner.wake_job_id is None
+        assert connection.execute("SELECT * FROM jobs").fetchall() == [job]
 
 
 def _assert_pass_refused_changed(db: Path, expect: dict) -> None:
