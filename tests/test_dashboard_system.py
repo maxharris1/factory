@@ -17,11 +17,13 @@ import pytest
 
 from lib import health as component_health
 from lib.dashboard import collect_snapshot, rules_and_limits
+from lib.dashboard_config import DashboardConfig, SettingsConfig
 from lib.dashboard_flow import load_chart
 from lib.dashboard_page import CSS, render_pages, render_static_assets, version_drift
 from lib.dashboard_pages.shell import _PAGE_NAMES, LIVE_PAGES
 from lib.factory_md import load_factory_md
-from tests.test_dashboard import NOW, seeded
+from lib.orch_yml import OrchConfig
+from tests.test_dashboard import NOW, make_db, seeded
 from tests import test_dashboard_tickets_board as board
 from tests.spec_docs import doc_text
 from tests.test_dashboard_layout import BAR, NODE, _no_script, _run_page, _section, _text, needs_node, run_harness
@@ -120,6 +122,83 @@ def test_script_keeps_the_rows_the_attention_links_name(tmp_path: Path) -> None:
     assert fragments == {"health-linear-listener--box", "components"}
     for fragment in fragments:
         assert fragment in ids, fragment
+
+
+def _settings_only_down(tmp_path: Path) -> dict:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    make_db(db)
+    assert component_health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW - 10)
+    assert component_health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW)
+    assert component_health.read_heartbeats(db) is None
+    orch = OrchConfig(
+        poll_seconds=30,
+        projects=(),
+        dashboard=DashboardConfig(
+            settings=SettingsConfig(
+                spool=str(tmp_path / "absent-spool"),
+                spool_owner="dash",
+                approver="maxharris1",
+            )
+        ),
+    )
+    return collect_snapshot(db, log, now=NOW, alive=None, orch=orch)
+
+
+def test_unknown_health_down_attention_link_lands_on_broken_row(tmp_path: Path) -> None:
+    snapshot = _settings_only_down(tmp_path)
+    assert snapshot["health"]["known"] is False
+    pages = render_pages(snapshot)
+    html = _no_script(pages["health.html"])
+    strip_fragments = set(_strip_fragments(_section(html, "attention-strip")))
+    activity_fragments = set(_strip_fragments(_section(_no_script(pages["activity.html"]), "attention")))
+    assert strip_fragments == {"broken-health-settings-apply-box"}
+    assert activity_fragments == {"broken-health-settings-apply-box"}
+    ids = _ids(html)
+    for fragment in strip_fragments | activity_fragments:
+        assert fragment in ids, fragment
+    assert '<tr id="broken-health-settings-apply-box">' in _section(html, "broken")
+    assert "no heartbeats recorded yet" in _section(html, "components")
+
+
+@needs_node
+def test_script_unknown_health_down_attention_link_lands_on_broken_row(tmp_path: Path) -> None:
+    snapshot = _settings_only_down(tmp_path)
+    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", *PANELS])
+    drawn = "".join(out["html"][panel] for panel in PANELS)
+    ids = _ids(drawn) | set(PANELS)
+    fragments = set(_strip_fragments(out["html"]["attention-strip"]))
+    assert fragments == {"broken-health-settings-apply-box"}
+    for fragment in fragments:
+        assert fragment in ids, fragment
+    assert '<tr id="broken-health-settings-apply-box">' in out["html"]["broken"]
+    assert "no heartbeats recorded yet" in out["html"]["components"]
+
+
+@needs_node
+def test_script_aged_down_attention_link_lands_on_broken_row_when_health_unknown(
+    tmp_path: Path,
+) -> None:
+    snapshot = _system(
+        tmp_path,
+        [_component("dashboard", "box", state="up", age=0, anchor="health-dashboard-box")],
+    )
+    snapshot["health"]["known"] = False
+    out = _run_page(
+        tmp_path,
+        snapshot,
+        "health",
+        BAR + ["hud", *PANELS],
+        actions=[["advance", 8 * 15 + 1]],
+    )
+    drawn = "".join(out["html"][panel] for panel in PANELS)
+    ids = _ids(drawn) | set(PANELS)
+    fragments = set(_strip_fragments(out["html"]["attention-strip"]))
+    assert fragments == {"broken-health-dashboard-box"}
+    for fragment in fragments:
+        assert fragment in ids, fragment
+    assert '<tr id="broken-health-dashboard-box">' in out["html"]["broken"]
+    assert "no heartbeats recorded yet" in out["html"]["components"]
 
 
 def test_status_line_links_land_on_system_panels(tmp_path: Path) -> None:
