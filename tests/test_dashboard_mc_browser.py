@@ -464,7 +464,7 @@ def test_backlog_wraps_long_unbroken_repo_names_at_390(tmp_path: Path) -> None:
         assert chrome.run(SCROLL) == {"page": 0, "wider": []}
 
 
-@pytest.mark.parametrize("name", ["backlog.html", "floor.html"])
+@pytest.mark.parametrize("name", ["backlog.html", "floor.html", "accounts.html"])
 def test_backlog_loads_only_same_origin_resources(tmp_path: Path, name: str) -> None:
     with _chrome(tmp_path, pack=True) as (chrome, site):
         _open(chrome, site, name)

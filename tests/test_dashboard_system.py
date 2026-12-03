@@ -761,7 +761,7 @@ def test_moved_panels_left_their_old_pages(tmp_path: Path) -> None:
                      r"renderSettings, renderAccounts, renderRouting, renderRoutingEditor, renderRules, renderNoWaiter\]", script)
     assert re.search(r"evals: \[renderEvals\],\n", script)
     assert re.search(r"settings: \[renderSettings, renderAccounts\]\n", script)
-    assert [name for name, html in pages.items() if 'id="routing"' in html] == ["health.html"]
+    assert [name for name, html in pages.items() if 'id="routing"' in html] == ["health.html", "accounts.html"]
     assert [name for name, html in pages.items() if 'id="headroom"' in html] == ["efficiency.html"]
     assert [name for name, html in pages.items() if 'id="balance"' in html] == ["efficiency.html"]
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import NamedTuple
 
-from lib.dashboard_pages import backlog, machine, report, tickets2
+from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, waiting_rows
 from lib.dashboard_pages.shell import _band, document, px_strip
@@ -20,7 +20,8 @@ from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
-MAINS = {"inbox": inbox_main, "backlog": backlog.backlog_main, "machine": machine.main, "story": story_main}
+MAINS = {"inbox": inbox_main, "backlog": backlog.backlog_main, "machine": machine.main, "accounts": accounts.main,
+         "story": story_main}
 
 
 class McPage(NamedTuple):
@@ -72,7 +73,7 @@ MC_PAGES = (
     McPage("report.html", "report", "Report", "report",
            main=report.render_main, css=report.CSS, script=report.SCRIPT),
     McPage("machine.html", "machine", "Machine", "machine"),
-    McPage("accounts.html", "accounts", "Accounts", "machine"),
+    McPage("accounts.html", "accounts", "Accounts", "machine", css=accounts.CSS, script=accounts.SCRIPT),
 )
 
 BUILT_SCREENS = frozenset(p.name for p in MC_PAGES if p.main is not None)
