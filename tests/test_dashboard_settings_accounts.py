@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import html
 import json
 import re
@@ -18,6 +19,8 @@ from tests.test_dashboard_accounts import (
     CURSOR_REASON,
     MACHINES,
     NOW,
+    PLANTED,
+    PLANTED_SIGN_INS,
     SIGN_INS,
     cursor_snapshot,
     empty_reply_world,
@@ -74,7 +77,7 @@ def _card(markup: str, account: str) -> str:
 
 
 def _device(card: str, device: str) -> str:
-    start = card.index(f'<li class="ac-dev" data-device="{device}">')
+    start = card.index(f'<li class="ac-dev" data-device="{device}"')
     return card[start:card.index("</li>", start)]
 
 
@@ -664,7 +667,8 @@ DETACH_BLURS = (
 )
 FOCUS_MOVES_CARET = (
     "  focus() { global.document.activeElement = this; }\n",
-    "  focus() { if (this.tagName === 'input' && global.document.activeElement !== this) {\n"
+    "  focus() { if (this.disabled || (this.tagName === 'li' && !this.hasAttribute('tabindex'))) return;\n"
+    "    if (this.tagName === 'input' && global.document.activeElement !== this) {\n"
     "      this.selectionStart = this.selectionEnd = String(this.value || '').length; }\n"
     "    global.document.activeElement = this; }\n"
     "  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }\n",
@@ -681,28 +685,68 @@ def _view(**fields: object) -> tuple:
                                                  "expires_at": None, "result": None, "error": None, **fields})
 
 
-def _relay_harness(account_signin: bool | None, replies: list) -> str:
-    session = {**SIGNED_IN, **({} if account_signin is None else {"account_signin": account_signin})}
-    stubs = ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
-             f"    Promise.resolve({json.dumps(session)})}});\n" + ROUTER)
+RELAY_EVENTS = """
+const hashListeners = [];
+global.addEventListener = (type, fn) => { if (type === 'hashchange') hashListeners.push(fn); };
+let releaseSession, nextPoll;
+const realTimeout = setTimeout;
+global.setTimeout = (fn, ms, ...args) => {
+  if (ms === pollMs) { nextPoll = fn; return 0; }
+  return realTimeout(fn, ms, ...args);
+};
+Node.prototype.scrollIntoView = function () {
+  steps.push({scroll: [this.tagName, this.getAttribute('data-account')]});
+};
+"""
+
+RELAY_ACTIONS = """
+    } else if (kind === 'session') {
+      releaseSession();
+    } else if (kind === 'hashchange') {
+      location.hash = arg;
+      hashListeners.forEach(fn => fn());
+    } else if (kind === 'poll') {
+      Object.assign(status, arg);
+      nextPoll();
+    } else if (kind === 'markup') {
+      steps.push({markup: body.html()});
+    } else if (kind === 'position') {
+      const at = document.activeElement;
+      const card = at && at.closest('article');
+      steps.push({position: arg, tag: at && at.tagName, attrs: at && {...at.attrs}, cls: at && at.className,
+        account: card && card.getAttribute('data-account'), disabled: !!(at && at.disabled)});
+"""
+
+
+def _relay_harness(session: dict, replies: list) -> str:
+    from lib.dashboard_page import POLL_MS
+    stubs = ("  if (url === '/api/session') {\n"
+             f"    const res = {{ok: true, status: 200, json: () => Promise.resolve({json.dumps(session)})}};\n"
+             "    if (JSON.parse(actionsText).some(([kind]) => kind === 'session'))\n"
+             "      return new Promise(resolve => { releaseSession = () => resolve(res); });\n"
+             "    return Promise.resolve(res);\n  }\n" + ROUTER)
     marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
     key = "    } else if (kind === 'key') {\n"
-    for needle in (marker, key, SCOPED_PICK[0], SETTLED[0], DETACH_BLURS[0], FOCUS_MOVES_CARET[0]):
+    events = "global.addEventListener = () => {};"
+    for needle in (marker, key, events, SCOPED_PICK[0], SETTLED[0], DETACH_BLURS[0], FOCUS_MOVES_CARET[0]):
         assert needle in HARNESS
-    return (f"const replies = {json.dumps(replies)};\n" + HARNESS.replace(marker, stubs + marker)
-            .replace(key, SET_ACTION + SNAP_ACTION + key).replace(*SCOPED_PICK).replace(*SETTLED)
-            .replace(*DETACH_BLURS).replace(*FOCUS_MOVES_CARET))
+    return (f"const replies = {json.dumps(replies)}, pollMs = {POLL_MS};\n" + HARNESS.replace(marker, stubs + marker)
+            .replace(events, RELAY_EVENTS).replace(key, SET_ACTION + SNAP_ACTION + RELAY_ACTIONS + key)
+            .replace(*SCOPED_PICK).replace(*SETTLED).replace(*DETACH_BLURS).replace(*FOCUS_MOVES_CARET))
 
 
 def _relay(tmp_path: Path, actions: list, replies: list | tuple = (), *, account_signin: bool | None = True,
-           snapshot: dict | None = None) -> dict:
+           snapshot: dict | None = None, hash_: str = "", signed_in: bool = True, page: str = "health") -> dict:
     from lib.dashboard_page import page_script
     snapshot = snapshot or _snapshot(tmp_path)
-    html = render_pages(snapshot)["health.html"]
+    html = render_pages(snapshot)[f"{page}.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path / "run", _relay_harness(account_signin, list(replies)), script, snapshot,
-                              "health", BAR + ["settings", "accounts"], actions)
+    session = SIGNED_IN.copy() if signed_in else {"signed_in": False}
+    if account_signin is not None:
+        session["account_signin"] = account_signin
+    return layout.run_harness(tmp_path / "run", _relay_harness(session, list(replies)), script, snapshot,
+                              page, BAR + ["skip", "settings", "accounts"], actions, hash_)
 
 
 def _requests(out: dict) -> list[tuple]:
@@ -970,3 +1014,127 @@ def test_script_draws_a_recorded_cursor_card_like_the_server(tmp_path: Path) -> 
     server = _panel(snapshot)
     assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
     assert "not tracked" not in _card(out["html"]["accounts"], "cursor-ultra")
+
+
+def _pair(snapshot: dict, account: str, device: str) -> dict:
+    card = next(a for a in snapshot["accounts"] if a["id"] == account)
+    return next(pair for pair in card["signed_in_on"] if pair["device"] == device)
+
+
+def _position(out: dict, name: str) -> dict:
+    return next(step for step in out["steps"] if step.get("position") == name)
+
+
+def _assert_status_focus(out: dict, name: str, account: str, device: str) -> None:
+    at = _position(out, name)
+    assert (at["tag"], at["cls"], at["account"]) == ("li", "ac-dev", account)
+    assert at["attrs"]["data-device"] == device and at["attrs"]["tabindex"] == "-1"
+
+
+@needs_node
+def test_signin_link_focuses_the_pair_before_and_after_session_and_on_hashchange(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    _pair(snapshot, "claude-b", "mac")["signin_supported"] = False
+    out = _relay(tmp_path, [
+        ["position", "waiting"], ["session"], ["position", "ready"],
+        ["hashchange", "#signin=claude-b@mac"], ["position", "mac"],
+        ["poll", {"generated_at_epoch": snapshot["generated_at_epoch"] + 1}], ["position", "after poll"],
+        _click(CLAUDE_B, "signin", **{"data-pair": "pc"}),
+        ["hashchange", "#signin=claude-b@pc"], ["position", "attempt in progress"],
+    ], [START], page="settings", snapshot=snapshot, hash_="#signin=claude-b@pc")
+    _assert_status_focus(out, "waiting", "claude-b", "pc")
+    ready = _position(out, "ready")
+    assert (ready["account"], ready["tag"], ready["disabled"]) == ("claude-b", "button", False)
+    assert (ready["attrs"]["data-op"], ready["attrs"]["data-pair"]) == ("signin", "pc")
+    for name in ("mac", "after poll"):
+        _assert_status_focus(out, name, "claude-b", "mac")
+    _assert_status_focus(out, "attempt in progress", "claude-b", "pc")
+    assert [s["scroll"] for s in out["steps"] if "scroll" in s] == [["article", "claude-b"]] * 3
+    assert _requests(out) == [("POST", "/api/accounts/signin", {"account": "claude-b", "device": "pc"})]
+    assert out["steps"].index(_position(out, "after poll")) < next(i for i, s in enumerate(out["steps"]) if "req" in s)
+
+
+@needs_node
+def test_signin_link_ignores_unknown_pairs_and_malformed_fragments(tmp_path: Path) -> None:
+    out = _relay(tmp_path, [
+        _focus(CLAUDE_B, **{"data-field": "max_jobs"}),
+        ["hashchange", "#signin=claude-b@box"], ["position", "unknown device"],
+        ["hashchange", "#signin=missing@pc"], ["position", "unknown account"],
+        ["hashchange", "#signin=@pc"], ["position", "empty account"],
+        ["hashchange", "#signin=claude-b@pc@mac"], ["position", "extra separator"],
+        ["hashchange", "#signin=claude-b@%"], ["position", "bad escape"],
+    ], page="settings", hash_="#signin=missing@mac")
+    for at in (s for s in out["steps"] if "position" in s):
+        assert at["account"] == "claude-b" and at["attrs"]["data-field"] == "max_jobs"
+    assert not any("scroll" in s for s in out["steps"])
+    assert not _requests(out)
+
+
+@needs_node
+def test_session_and_polls_respect_focus_moved_off_the_linked_row(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    out = _relay(tmp_path, [
+        ["position", "waiting"], ["focus", {"pick": {"id": "skip"}, "props": {}}],
+        ["session"], ["position", "after session"],
+        ["hashchange", "#signin=claude-b@mac"], ["position", "mac button"],
+        ["focus", {"pick": {"within": CLAUDE_B, "cls": "ac-dev", "attr": {"data-device": "mac"}}, "props": {}}],
+        ["poll", {"generated_at_epoch": snapshot["generated_at_epoch"] + 1}], ["position", "chosen row"],
+        ["hashchange", "#signin=missing@pc"], ["position", "ignored"],
+        _focus(CLAUDE_B, **{"data-field": "max_jobs"}),
+        ["poll", {"generated_at_epoch": snapshot["generated_at_epoch"] + 2}], ["position", "after poll"],
+    ], page="settings", snapshot=snapshot, hash_="#signin=claude-b@pc")
+    _assert_status_focus(out, "waiting", "claude-b", "pc")
+    assert _position(out, "mac button")["attrs"]["data-op"] == "signin"
+    _assert_status_focus(out, "chosen row", "claude-b", "mac")
+    _assert_status_focus(out, "ignored", "claude-b", "mac")
+    assert _position(out, "after session")["attrs"]["id"] == "skip"
+    assert _position(out, "after poll")["attrs"]["data-field"] == "max_jobs"
+    assert [s["scroll"] for s in out["steps"] if "scroll" in s] == [["article", "claude-b"]] * 2
+    assert not _requests(out)
+
+
+@needs_node
+def test_a_support_only_poll_rebuilds_the_sign_in_buttons(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    _pair(snapshot, "claude-b", "mac").pop("signin_supported")
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 1
+    _pair(later, "claude-b", "pc")["signin_supported"] = "true"
+    _pair(later, "claude-b", "mac")["signin_supported"] = True
+    out = _relay(tmp_path, [["snap", "before"], ["poll", later]], page="settings", snapshot=snapshot)
+    buttons = r'data-op="signin" data-pair="([^"]+)"'
+    assert re.findall(buttons, _card(_snap(out, "before"), "claude-b")) == ["pc"]
+    assert re.findall(buttons, _card(out["html"]["accounts"], "claude-b")) == ["mac"]
+    assert not _requests(out)
+
+
+@needs_node
+def test_signin_link_falls_back_on_read_only_cards_and_when_relay_is_off(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    _pair(snapshot, "claude-default", "pc")["signin_supported"] = True
+    readonly = _relay(tmp_path, [["position", "readonly"]], page="settings", snapshot=snapshot,
+                      hash_="#signin=claude-default@pc")
+    _assert_status_focus(readonly, "readonly", "claude-default", "pc")
+    relay_off = _relay(tmp_path, [["position", "off"]], page="settings", snapshot=snapshot, hash_="#signin=claude-b@pc",
+                      account_signin=False)
+    _assert_status_focus(relay_off, "off", "claude-b", "pc")
+    assert not _requests(readonly) and not _requests(relay_off)
+
+
+@needs_node
+def test_signed_out_settings_parity_and_credentials_absent_from_both_views(tmp_path: Path) -> None:
+    db, machines = world(tmp_path, sign_ins=PLANTED_SIGN_INS)
+    snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
+    page = render_pages(snapshot)["settings.html"]
+    server = _section(_no_script(page), "accounts")
+    out = _relay(tmp_path, [["snap", "signed out"], ["hashchange", "#signin=claude-b@pc"],
+                            ["position", "linked"], ["markup"]], page="settings", snapshot=snapshot, signed_in=False)
+    authenticated = _relay(tmp_path, [["markup"]], page="settings", snapshot=snapshot, hash_="#signin=claude-b@pc")
+    assert _snap(out, "signed out") == server[server.index(">") + 1:server.rindex("<")]
+    _assert_status_focus(out, "linked", "claude-b", "pc")
+    linked_row = _device(_card(out["html"]["accounts"], "claude-b"), "pc")
+    assert f'<code class="ac-cmd">{CLAUDE_B_PC}</code>' in linked_row
+    for markup in (page, out["steps"][-1]["markup"], authenticated["steps"][-1]["markup"]):
+        for value in (*PLANTED, SIGNED_IN["csrf"]):
+            assert value not in html.unescape(markup)
+    assert not _requests(out) and not _requests(authenticated)
