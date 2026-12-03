@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, usage_readings, usage_record, usage_refresh
+from lib import account_doctor, signin_broker, usage_readings, usage_record, usage_refresh
 from lib.account_doctor import SignIn
 from lib.dashboard import collect_snapshot
 from lib.dashboard_accounts import attention_count, attention_pairs, needs_pair_attention, read_accounts
@@ -1033,3 +1033,129 @@ def test_planted_secrets_in_holds_and_refresh_status_never_reach_read_accounts_o
     for secret in all_secrets:
         assert secret not in unscrubbed
         assert secret not in published
+
+
+def test_read_accounts_marks_declared_reserved_default_account_not_signin_supported(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        "accounts:\n"
+        "  - id: named\n"
+        "    harness: claude\n"
+        "  - id: claude-default\n"
+        "    harness: claude\n"
+        "    signed_in_on: [pc]\n"
+        "  - id: claude-extra\n"
+        "    harness: claude\n"
+        "    signed_in_on: [pc]\n"
+        "devices:\n"
+        "  - name: box\n"
+        "    local: true\n"
+        "    slot_max: 1\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n"
+        "  - name: pc\n"
+        "    tailscale_name: pc\n"
+        "    slot_max: 2\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    factory_root: /home/{bot}/factory\n"
+        "    ssh_alias: pc-{bot}\n"
+        "    home: /home/{bot}\n"
+        "    harnesses:\n"
+        "      claude:\n"
+        "        bot: claude-bot\n"
+        "        account: named\n",
+        encoding="utf-8",
+    )
+    config = config_of(machines)
+    assert config.accounts_on("pc", "claude") == ("named", "claude-default", "claude-extra")
+
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        accounts = by_id(read_accounts(connection, NOW, config))
+
+    assert _entry(accounts, "named", "pc")["signin_supported"] is False
+    assert _entry(accounts, "claude-default", "pc")["signin_supported"] is False
+    assert _entry(accounts, "claude-default", "pc")["signin_href"] == "settings.html#signin=claude-default@pc"
+    assert _entry(accounts, "claude-extra", "pc")["signin_supported"] is True
+
+
+def test_attention_links_and_dedupes_long_account_signin_pairs_using_full_identity(
+    tmp_path: Path,
+) -> None:
+    long_account = "claude-research-team-shared-subscription"
+    runner_device = "engineering-macos-build-runner"
+    worker_device = "engineering-macos-build-worker"
+    runner_pair = f"{long_account}@{runner_device}"
+    worker_pair = f"{long_account}@{worker_device}"
+    assert len(runner_pair) == 71
+    assert len(worker_pair) == 71
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        "accounts:\n"
+        f"  - id: {long_account}\n"
+        "    harness: claude\n"
+        f"    signed_in_on: [{runner_device}, {worker_device}]\n"
+        "devices:\n"
+        "  - name: box\n"
+        "    local: true\n"
+        "    slot_max: 1\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n"
+        f"  - name: {runner_device}\n"
+        f"    tailscale_name: {runner_device}\n"
+        "    slot_max: 2\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    factory_root: /home/{bot}/factory\n"
+        f"    ssh_alias: {runner_device}-{{bot}}\n"
+        "    home: /home/{bot}\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n"
+        f"  - name: {worker_device}\n"
+        f"    tailscale_name: {worker_device}\n"
+        "    slot_max: 2\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    factory_root: /home/{bot}/factory\n"
+        f"    ssh_alias: {worker_device}-{{bot}}\n"
+        "    home: /home/{bot}\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n",
+        encoding="utf-8",
+    )
+    config = config_of(machines)
+
+    rows = (
+        sign_in("claude-default", "box", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-default", runner_device, "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-default", worker_device, "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in(long_account, runner_device, "signed-out", account_doctor.NOT_LOGGED_IN, method="none", subscription=None),
+        sign_in(long_account, worker_device, "signed-out", account_doctor.NOT_LOGGED_IN, method="none", subscription=None),
+    )
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor.write(connection, rows, config, "owner/repo-a", NOW - 200)
+        connection.executemany(
+            "INSERT INTO needs_attention (repo, ticket_id, reason, detail, raised_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("owner/repo-b", runner_pair, account_doctor.REASON, "duplicate repo detail", NOW - 100),
+                ("owner/repo-a", "  claude-b@pc  ", account_doctor.REASON, "padded invalid pair", NOW - 50),
+            ],
+        )
+
+    snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
+    items = [item for item in snapshot["attention"]["items"] if item["kind"] == "needs-attention"]
+    linked = [item for item in items if "link" in item]
+    assert [item["link"] for item in linked] == [
+        signin_broker.action_href(long_account, runner_device),
+        signin_broker.action_href(long_account, worker_device),
+    ]
+    assert all("signin_pair" not in item for item in items)
+    assert all("signin_pair" not in entry for entry in snapshot["driver_inbox"])
+
+    padded = [item for item in items if item["detail"].endswith("padded invalid pair")]
+    assert len(padded) == 1
+    assert "link" not in padded[0]

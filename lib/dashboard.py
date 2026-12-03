@@ -1767,6 +1767,21 @@ def _same_ref(row: dict) -> dict:
     return {key: row[key] for key in ("repo", "ticket_id", "source", "pr") if key in row}
 
 
+def _signin_pair(row: Mapping[str, object]) -> tuple[str, str] | None:
+    from lib import signin_broker
+
+    if "signin_pair" in row:
+        raw = row["signin_pair"]
+        if (
+            isinstance(raw, tuple)
+            and len(raw) == 2
+            and signin_broker.action_href(raw[0], raw[1]) is not None
+        ):
+            return raw
+        return None
+    return signin_broker.parse_pair_id(row.get("ticket_id"))
+
+
 def _projects(
     orch: OrchConfig | None,
     rules: dict[str, sqlite3.Row],
@@ -1869,13 +1884,13 @@ def _attention(
     for row in flags:
         link: str | None = None
         if row["reason"] == account_doctor.REASON:
-            from lib import signin_broker
-
-            pair = signin_broker.parse_pair_id(row.get("ticket_id"))
+            pair = _signin_pair(row)
             if pair is not None:
                 if pair in seen_signin_pairs:
                     continue
                 seen_signin_pairs.add(pair)
+                from lib import signin_broker
+
                 link = signin_broker.action_href(*pair)
         detail = row["reason"] + (f": {row['detail']}" if row["detail"] else "")
         item = {
@@ -2718,12 +2733,21 @@ def _read_db(
             ORDER BY {epoch.sql('flag.raised_at')}, flag.repo, flag.ticket_id, flag.reason
             """
         ):
-            flag = {
+            base_flag = {
                 **_ticket_ref(sources, row["repo"], row["ticket_id"]),
                 "reason": _enum(row["reason"], ATTENTION_REASONS),
                 "detail": _clean(row["detail"]) if row["detail"] is not None else "",
             }
-            attention_flags.append(flag)
+            if base_flag["reason"] == account_doctor.REASON:
+                from lib import signin_broker
+
+                attention_flag = {
+                    **base_flag,
+                    "signin_pair": signin_broker.parse_pair_id(row["ticket_id"]),
+                }
+            else:
+                attention_flag = base_flag
+            attention_flags.append(attention_flag)
             if len(driver_inbox) < DRIVER_INBOX_LIMIT:
                 flag_owner = owners.get(
                     (
@@ -2733,7 +2757,7 @@ def _read_db(
                     )
                 )
                 driver_inbox.append({
-                    **flag,
+                    **base_flag,
                     "reason": _clean(row["reason"], 64),
                     "raised_at": epoch.cell(row["raised_at"]),
                     "wake": wakes.get((str(row["repo"]).lower(), str(row["ticket_id"]))),

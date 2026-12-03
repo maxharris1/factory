@@ -124,6 +124,9 @@ def default_account(harness: str) -> str:
     return f"{harness}-default"
 
 
+DEFAULT_ACCOUNT_IDS = frozenset(default_account(harness) for harness in HARNESSES)
+
+
 @dataclass(frozen=True)
 class Account:
     id: str
@@ -606,7 +609,7 @@ def _harness_value(
         )
         return None
     account = accounts.get(account_id)
-    if account is None and account_id in {default_account(name) for name in HARNESSES}:
+    if account is None and account_id in DEFAULT_ACCOUNT_IDS:
         account = Account(account_id, account_id.removesuffix("-default"))
     if account is None:
         findings.append(

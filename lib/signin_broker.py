@@ -27,7 +27,15 @@ from typing import Literal
 
 from lib import account_doctor, account_signin, heal, health, self_deploy, settings_apply
 from lib.account_settings import PairRequest
-from lib.machines_yml import ACCOUNT_ID, DEVICE_NAME, EXTERNAL, Device, MachinesConfig, orch_host
+from lib.machines_yml import (
+    ACCOUNT_ID,
+    DEFAULT_ACCOUNT_IDS,
+    DEVICE_NAME,
+    EXTERNAL,
+    Device,
+    MachinesConfig,
+    orch_host,
+)
 from lib.orch_yml import load_orch_yml
 from lib.remote import _UNTRACE, PROBE_TIMEOUT_SECONDS, SSH_UNREACHABLE, ByteTransport, SshTransport, _login
 from lib.settings_apply import (
@@ -103,7 +111,7 @@ def _pair_eligibility(
     account_id: str,
 ) -> tuple[str | None, str | None]:
     accounts = config.accounts_on(device.name, harness)
-    if not accounts or account_id == accounts[0]:
+    if not accounts or account_id == accounts[0] or account_id in DEFAULT_ACCOUNT_IDS:
         return "default-account", None
     if harness not in SUPPORTED_HARNESSES:
         return "no-signin", None

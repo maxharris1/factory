@@ -1296,3 +1296,84 @@ def test_broker_admit_matches_pair_eligibility_refusals(
     assert intake.launched == []
     (line,) = intake.lines()
     assert (line["id"], line["result"], line["error"]) == (rid, "refused", expected_error)
+
+
+LEGACY_DECLARED_DEFAULT_MACHINES = """\
+accounts:
+  - id: named
+    harness: claude
+  - id: claude-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: codex-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: cursor-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: gemini-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: claude-extra
+    harness: claude
+    signed_in_on: [pc]
+devices:
+  - name: box
+    local: true
+    slot_max: 1
+    harnesses:
+      claude: claude-bot
+  - name: pc
+    tailscale_name: pc
+    slot_max: 2
+    workdir_root: /home/{bot}/work
+    factory_root: /home/{bot}/factory
+    ssh_alias: pc-{bot}
+    home: /home/{bot}
+    harnesses:
+      claude:
+        bot: claude-bot
+        account: named
+"""
+
+
+@pytest.mark.parametrize("default_id", [
+    "claude-default",
+    "codex-default",
+    "cursor-default",
+    "gemini-default",
+])
+def test_action_for_pair_and_broker_exclude_declared_reserved_default_ids(
+    tmp_path: Path, intake: Intake, default_id: str,
+) -> None:
+    machines = tmp_path / "legacy-machines.yml"
+    machines.write_text(LEGACY_DECLARED_DEFAULT_MACHINES, encoding="utf-8")
+    config, findings = load_machines_yml(machines)
+    assert config is not None
+    assert [f for f in findings if f.severity == "error"] == []
+    assert config.accounts_on("pc", "claude") == (
+        "named", "claude-default", "codex-default", "cursor-default", "gemini-default", "claude-extra",
+    )
+
+    assert signin_broker.action_for_pair(config, "named", "pc") == signin_broker.SigninAction(
+        href="settings.html#signin=named@pc",
+        broker_eligible=False,
+        kind="cli",
+    )
+    assert signin_broker.action_for_pair(config, default_id, "pc") == signin_broker.SigninAction(
+        href=f"settings.html#signin={default_id}@pc",
+        broker_eligible=False,
+        kind="cli",
+    )
+    assert signin_broker.action_for_pair(config, "claude-extra", "pc") == signin_broker.SigninAction(
+        href="settings.html#signin=claude-extra@pc",
+        broker_eligible=True,
+        kind="broker",
+    )
+
+    intake.box.machines.write_text(LEGACY_DECLARED_DEFAULT_MACHINES, encoding="utf-8")
+    rid = intake.box.request("signin", account=default_id, device="pc")
+    intake.tick()
+    assert intake.launched == []
+    (line,) = intake.lines()
+    assert (line["id"], line["result"], line["error"]) == (rid, "refused", "default-account")
