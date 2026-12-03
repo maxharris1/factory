@@ -112,3 +112,13 @@ def test_the_worker_restarts_after_host_config_changes_and_before_enabling() -> 
     assert "`enabled: true`" in checklist_step(5)
     assert "restart" in rule("Capacity & yielding")
     assert "restart" in next(line for line in PLAN.splitlines() if "`qa.max_cloud_lanes` +" in line)
+
+
+def test_the_plan_names_when_each_gate_first_schedules_qa() -> None:
+    gate_test = "test_report_mode_waits_for_accepted_approve_while_block_starts_on_ready"
+    assert f"def {gate_test}(" in (ROOT / "tests/test_qa_gate_table.py").read_text(encoding="utf-8")
+    assert "first ready" not in PLAN
+    paths = rule("Explicit `qa.paths`")
+    for fact in ("when QA is first scheduled", "`gate: report`", "accepted APPROVE", "`gate: block`", "`ready`", gate_test):
+        assert fact in paths, f"paths rule is missing {fact}"
+    assert "accepted APPROVE" in checklist_step(6)
