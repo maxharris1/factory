@@ -6,7 +6,8 @@ from typing import get_args
 
 import yaml
 
-from lib.dispatch.qa import CoveredNoRunReason
+from lib.brief.common import LIVE_SECTION_CUTOFF
+from lib.dispatch.qa import CoveredNoRunReason, NoRun, Run, ScopeInput, decide_scope
 from lib.factory_md import QaRunner, parse_factory_md
 from tests.test_factory_md import qa_text
 
@@ -37,7 +38,7 @@ def test_the_paths_rule_says_a_path_with_no_journey_ships_as_covered() -> None:
     assert "`qa-no-scenarios`" in paths
     assert "ships" in paths
     assert "fail closed" not in PLAN
-    assert "`qa-no-scenarios`" in checklist_step(3)
+    assert "`qa-no-scenarios`" in checklist_step(4)
 
 
 def test_the_visual_hold_rule_names_when_a_pass_holds_the_ship() -> None:
@@ -77,3 +78,37 @@ def test_the_cloud_environment_step_names_both_provider_mappings() -> None:
     step = checklist_step(2)
     for fact in ("ORCH_QA_CLAUDE_ENVIRONMENTS", "ccpool_", "`qa.cursor_cloud.environment`"):
         assert fact in step, f"environment step is missing {fact}"
+
+
+def scope(live_ids: tuple[str, ...], touched: bool) -> Run | NoRun:
+    return decide_scope(ScopeInput(live_ids, None, None, touched, None, 200, ()))
+
+
+def test_the_paths_rule_says_live_scenarios_not_path_matches_decide_a_run() -> None:
+    assert scope((), touched=True) == NoRun("qa-no-scenarios")
+    assert scope(("qa-1",), touched=False) == Run("full", ("qa-1",))
+    paths = rule("Explicit `qa.paths`")
+    for fact in ("live scenario", "`Features:`", "`qa:`", "`## Verify, live`", "`match_pr_surface`", "separate prerequisite"):
+        assert fact in paths, f"paths rule is missing {fact}"
+    assert LIVE_SECTION_CUTOFF.date().isoformat() in paths
+
+
+def test_the_go_live_checklist_requires_live_scenarios_not_only_journey_coverage() -> None:
+    step = checklist_step(4)
+    for fact in ("`Features:`", "`qa:`", "`### QA journeys`"):
+        assert fact in step, f"journey step is missing {fact}"
+    assert "separate prerequisite" in section(PLAN, "Finishing `maxharris1/factory` (Phase 1 -> Phase 2)")
+    assert "`Features:`" in checklist_step(6)
+
+
+def test_the_worker_restarts_after_host_config_changes_and_before_enabling() -> None:
+    restart = checklist_step(3)
+    commands = section(ONBOARDING, "5. Run the QA worker")
+    assert "`deploy/qa-worker-service.sh restart`" in commands
+    assert "`deploy/qa-worker-service.sh status`" in commands
+    for fact in ("`deploy/qa-worker-service.sh restart`", "`deploy/qa-worker-service.sh status`", "systemctl --user restart orch-qa-worker", "smoke"):
+        assert fact in restart, f"restart step is missing {fact}"
+    assert "orch.local.yml" in checklist_step(1) and "ORCH_QA_CLAUDE_ENVIRONMENTS" in checklist_step(2)
+    assert "`enabled: true`" in checklist_step(5)
+    assert "restart" in rule("Capacity & yielding")
+    assert "restart" in next(line for line in PLAN.splitlines() if "`qa.max_cloud_lanes` +" in line)
