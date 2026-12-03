@@ -32,6 +32,27 @@ _TITLE_ISSUE = re.compile(r"^#([1-9][0-9]{0,9}):")
 SOURCES_TABLE = "ticket_sources"
 TITLE_LIMIT = 256  # GitHub's longest PR title
 SOURCE = re.compile(r"^(?:#[1-9][0-9]{0,9}|[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9})$")
+CONVENTIONAL_TYPES = (
+    "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
+)
+_CONVENTIONAL_TITLE = re.compile(
+    r"^(?:#[1-9][0-9]{0,9}|[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}): "
+    r"(?:" + "|".join(CONVENTIONAL_TYPES) + r")(?:\([a-z0-9][a-z0-9._/-]*\))?!?: \S.*$"
+)
+
+
+def validate_factory_pr_title(title: str) -> str | None:
+    """Return an error reason if title violates `<source>: <type>(<scope>): <subject>`, else None."""
+    cleaned = title.strip()
+    if not cleaned:
+        return "PR title is empty"
+    if len(cleaned) > TITLE_LIMIT:
+        return f"PR title exceeds {TITLE_LIMIT} characters"
+    if "\n" in cleaned or "\r" in cleaned:
+        return "PR title must be a single line"
+    if _CONVENTIONAL_TITLE.fullmatch(cleaned) is None:
+        return "PR title must match `<source>: <type>(<scope>): <subject>`"
+    return None
 
 
 def github_source(pull: Mapping[str, object], repo: str, number: str) -> str | None:
