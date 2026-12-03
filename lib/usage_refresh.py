@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, NamedTuple, cast, get_args
 
 from lib import account_doctor, codex_app_server, harnesses, signin_wake, usage_probe, usage_readings, usage_record
 from lib.machines_yml import MachinesConfig
@@ -46,6 +48,9 @@ DEADLINE_SECONDS = 30.0
 NO_READING = "no reading in the reply"
 TABLE = "usage_refresh"
 SLOT_SECONDS = 30 * 60
+STATUS_TABLE = "usage_refresh_status"
+STALE_SECONDS = 3600
+FAILURE_REASON_MAX = 160
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
@@ -57,6 +62,57 @@ _STAMP = (f"INSERT INTO {TABLE} (id, started_at) VALUES (1, ?) "
           "ON CONFLICT(id) DO UPDATE SET started_at = MAX(started_at, excluded.started_at)")
 
 Outcome = Literal["read", "signed-out", "mismatch", "unreachable", "not tracked", "probe failed"]
+_OUTCOMES: frozenset[str] = frozenset(get_args(Outcome))
+
+_STATUS_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {STATUS_TABLE} (
+    account TEXT NOT NULL,
+    device TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    refreshed_at REAL,
+    outcome TEXT NOT NULL,
+    headroom_pct REAL,
+    resets_at INTEGER,
+    failure_reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, device)
+)
+"""
+_NEWER_REFRESH = (
+    f"excluded.refreshed_at IS NOT NULL "
+    f"AND ({STATUS_TABLE}.refreshed_at IS NULL OR excluded.refreshed_at >= {STATUS_TABLE}.refreshed_at)"
+)
+_STATUS_UPSERT = f"""
+INSERT INTO {STATUS_TABLE} (
+    account, device, harness, refreshed_at, outcome, headroom_pct, resets_at, failure_reason
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(account, device) DO UPDATE SET
+    harness = excluded.harness,
+    outcome = excluded.outcome,
+    failure_reason = excluded.failure_reason,
+    refreshed_at = CASE WHEN {_NEWER_REFRESH} THEN excluded.refreshed_at ELSE {STATUS_TABLE}.refreshed_at END,
+    headroom_pct = CASE WHEN {_NEWER_REFRESH} THEN excluded.headroom_pct ELSE {STATUS_TABLE}.headroom_pct END,
+    resets_at = CASE WHEN {_NEWER_REFRESH} THEN excluded.resets_at ELSE {STATUS_TABLE}.resets_at END
+"""
+
+_CONTROL_SPACE_RE = re.compile(r"[\t\r\n]+")
+_CONTROL_DROP_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PEM_BLOCK_RE = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----")
+_PEM_LONE_RE = re.compile(r"-----BEGIN [^-]+-----.*")
+_URL_RE = re.compile(r"(?i)(?:https?|ssh|ftp)://\S+")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(?:Bearer|Basic)\s+\S+")
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|lin_api_|xox[a-zA-Z]-|sk-|eyJ|AIza|ya29\.)[^\s,;\"'()<>]+"
+)
+_SECRET_KEY = (
+    r"[A-Za-z0-9._-]*(?:token|secret|password|passwd|api[_-]?key|auth[_-]?key"
+    r"|authorization|cookie|session[_-]?id|credential|private[_-]?key)[A-Za-z0-9._-]*"
+)
+_SECRET_ASSIGN_RE = re.compile(
+    rf"(?i)\b({_SECRET_KEY})[\"' ]*([:=])\s*(?:\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\s,;]+)"
+)
+_ALLOWED_REASON_RE = re.compile(r"[^A-Za-z0-9 ._:/()=,;-]")
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 class Parsed(NamedTuple):
@@ -125,12 +181,109 @@ class Result:
 
 
 @dataclass(frozen=True)
+class RefreshStatus:
+    account: str
+    device: str
+    harness: str
+    refreshed_at: float | None
+    outcome: Outcome
+    headroom_pct: float | None
+    resets_at: int | None
+    failure_reason: str
+
+
+@dataclass(frozen=True)
+class StaleAccount:
+    account: str
+    device: str
+    harness: str
+    refreshed_at: float | None
+    age_seconds: float | None
+    outcome: str | None
+    failure_reason: str
+
+
+@dataclass(frozen=True)
 class _Pair:
     account: str
     device: str
     harness: str
     home: str | None
     own_login: bool
+
+
+def _sanitize_failure_reason(reason: str) -> str:
+    text = _CONTROL_SPACE_RE.sub(" ", reason)
+    text = _CONTROL_DROP_RE.sub("", text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    text = _PEM_BLOCK_RE.sub("(redacted)", text)
+    text = _PEM_LONE_RE.sub("(redacted)", text)
+    text = _URL_RE.sub("(redacted)", text)
+    text = _EMAIL_RE.sub("(redacted)", text)
+    text = _AUTH_SCHEME_RE.sub("(redacted)", text)
+    text = _TOKEN_PREFIX_RE.sub("(redacted)", text)
+    text = _SECRET_ASSIGN_RE.sub(r"\1\2(redacted)", text)
+    text = _ALLOWED_REASON_RE.sub("", text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    return text[:FAILURE_REASON_MAX].rstrip()
+
+
+def _summarize_readings(
+    readings: Sequence[Reading], now: float, harness: str
+) -> tuple[float | None, float | None, int | None]:
+    if not readings:
+        return None, None, None
+    refreshed_at = usage_readings.measured_at(readings)
+    if refreshed_at is None:
+        refreshed_at = max((reading.observed_at for reading in readings), default=None)
+    fresh = [
+        reading
+        for reading in readings
+        if reading.used is not None and usage_readings.window_state(reading, now, harness) == "ok"
+    ]
+    if not fresh:
+        return refreshed_at, None, None
+    tightest = min(
+        fresh,
+        key=lambda reading: (
+            1.0 - reading.used,
+            reading.resets_at is None,
+            0 if reading.resets_at is None else reading.resets_at,
+            reading.window,
+        ),
+    )
+    headroom_pct = round(max(0.0, min(100.0, (1.0 - tightest.used) * 100.0)), 2)
+    return refreshed_at, headroom_pct, tightest.resets_at
+
+
+def _status_values(
+    connection: sqlite3.Connection,
+    result: Result,
+    parsed: Parsed | None,
+    now: float,
+) -> tuple[float | None, float | None, int | None, str]:
+    if result.outcome == "read":
+        readings = parsed.readings if parsed is not None else ()
+        refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
+        return refreshed_at, headroom_pct, resets_at, ""
+    if result.outcome == "not tracked":
+        stored_rows = usage_readings.stored(connection, account=result.account) or []
+        own = [
+            srow
+            for srow in stored_rows
+            if (str(srow.account), str(srow.device)) == (result.account, result.device)
+        ]
+        own_or_recorded = own or [
+            srow
+            for srow in stored_rows
+            if (str(srow.account), str(srow.device)) == (result.account, usage_readings.EXTERNAL_DEVICE)
+        ]
+        readings = [reading for srow in own_or_recorded if (reading := srow.reading()) is not None]
+        if readings:
+            refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
+            return refreshed_at, headroom_pct, resets_at, ""
+        return None, None, None, _sanitize_failure_reason(result.detail)
+    return None, None, None, _sanitize_failure_reason(result.detail)
 
 
 def _timed_out() -> str:
@@ -200,7 +353,7 @@ def run(
                 raise ProbeFailed(_timed_out())
             stdout = future.result()
         except ProbeFailed as failed:
-            results[key] = Result(*key, pair.harness, "probe failed", detail=str(failed))
+            results[key] = Result(*key, pair.harness, "probe failed", detail=_sanitize_failure_reason(str(failed)))
             continue
         except Exception as exc:
             results[key] = Result(*key, pair.harness, "probe failed", detail=type(exc).__name__)
@@ -212,6 +365,7 @@ def run(
         results[key] = Result(*key, pair.harness, "read", source=parsed.source, detail=parsed.detail)
         stored.append((pair, parsed))
 
+    parsed_by_pair = {(pair.account, pair.device): parsed for pair, parsed in stored}
     connection.execute("BEGIN IMMEDIATE")
     try:
         for pair, parsed in stored:
@@ -226,11 +380,147 @@ def run(
                 own_login=pair.own_login,
                 source=parsed.source,
             )
+        connection.execute(_STATUS_SCHEMA)
+        for row in rows:
+            key = (row.account, row.device)
+            result = results[key]
+            refreshed_at, headroom_pct, resets_at, failure_reason = _status_values(
+                connection, result, parsed_by_pair.get(key), now
+            )
+            connection.execute(
+                _STATUS_UPSERT,
+                (
+                    result.account,
+                    result.device,
+                    result.harness,
+                    refreshed_at,
+                    result.outcome,
+                    headroom_pct,
+                    resets_at,
+                    failure_reason,
+                ),
+            )
         connection.execute("COMMIT")
     except BaseException:
         connection.execute("ROLLBACK")
         raise
     return [results[row.account, row.device] for row in rows]
+
+
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def read_statuses(connection: sqlite3.Connection) -> list[RefreshStatus]:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (STATUS_TABLE,),
+    ).fetchone()
+    if exists is None:
+        return []
+    rows = connection.execute(
+        f"SELECT account, device, harness, refreshed_at, outcome, headroom_pct, resets_at, failure_reason "
+        f"FROM {STATUS_TABLE} ORDER BY account, device"
+    ).fetchall()
+    statuses: list[RefreshStatus] = []
+    for account, device, harness, refreshed_at, outcome, headroom_pct, resets_at, failure_reason in rows:
+        if not (
+            isinstance(account, str) and account.strip()
+            and isinstance(device, str) and device.strip()
+            and isinstance(harness, str) and harness.strip()
+            and isinstance(outcome, str) and outcome in _OUTCOMES
+            and isinstance(failure_reason, str)
+        ):
+            continue
+        if refreshed_at is None:
+            refreshed_val: float | None = None
+        else:
+            refreshed_val = _finite_float(refreshed_at)
+            if refreshed_val is None:
+                continue
+        if headroom_pct is None:
+            headroom_val: float | None = None
+        else:
+            headroom_val = _finite_float(headroom_pct)
+            if headroom_val is None or not (0.0 <= headroom_val <= 100.0):
+                continue
+        if resets_at is not None and type(resets_at) is not int:
+            continue
+        statuses.append(RefreshStatus(
+            account=account,
+            device=device,
+            harness=harness,
+            refreshed_at=refreshed_val,
+            outcome=cast(Outcome, outcome),
+            headroom_pct=headroom_val,
+            resets_at=resets_at,
+            failure_reason=_sanitize_failure_reason(failure_reason),
+        ))
+    return statuses
+
+
+def stale_accounts(
+    connection: sqlite3.Connection,
+    config: MachinesConfig,
+    now: float,
+    max_age_seconds: float = STALE_SECONDS,
+    *,
+    refused_harnesses: Collection[str] = (),
+) -> list[StaleAccount]:
+    refused = frozenset(refused_harnesses)
+    candidates: dict[tuple[str, str], str] = {}
+    for device in config.devices:
+        if not device.enabled or device.placeholder:
+            continue
+        for harness in device.harnesses:
+            if harness not in READERS or harness in refused:
+                continue
+            if account_doctor.no_ssh_path(device, harness) is not None:
+                continue
+            for account_id in config.accounts_on(device.name, harness):
+                account = config.account(account_id)
+                if account is not None and account.paused:
+                    continue
+                candidates.setdefault((account_id, device.name), harness)
+
+    status_by_pair = {(status.account, status.device): status for status in read_statuses(connection)}
+    live_by_pair: dict[tuple[str, str], float] = {}
+    for srow in usage_readings.stored(connection) or ():
+        reading = srow.reading()
+        if reading is None or reading.used is None:
+            continue
+        if not (isinstance(srow.account, str) and isinstance(srow.device, str)):
+            continue
+        key = (srow.account, srow.device)
+        previous = live_by_pair.get(key)
+        if previous is None or reading.observed_at > previous:
+            live_by_pair[key] = reading.observed_at
+
+    stale: list[StaleAccount] = []
+    for account_id, device_name in sorted(candidates):
+        harness = candidates[account_id, device_name]
+        status = status_by_pair.get((account_id, device_name))
+        timestamps = [
+            ts
+            for ts in (None if status is None else status.refreshed_at, live_by_pair.get((account_id, device_name)))
+            if ts is not None
+        ]
+        refreshed_at = max(timestamps) if timestamps else None
+        outcome = None if status is None else status.outcome
+        failure_reason = "" if status is None else status.failure_reason
+        if refreshed_at is None:
+            stale.append(StaleAccount(account_id, device_name, harness, None, None, outcome, failure_reason))
+            continue
+        age_seconds = now - refreshed_at
+        if age_seconds > max_age_seconds:
+            stale.append(StaleAccount(account_id, device_name, harness, refreshed_at, age_seconds, outcome, failure_reason))
+    return stale
 
 
 def poll_pass(

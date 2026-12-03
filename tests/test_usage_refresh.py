@@ -569,3 +569,450 @@ def test_usage_refresh_is_in_the_help_text(doc: str) -> None:
     for phrase in ("usage refresh [--db PATH] [--machines PATH] [--json]", "orch usage record",
                    "reads no credential file"):
         assert phrase in text, phrase
+
+
+def get_usage_windows(five_hour: tuple[float, str], seven_day: tuple[float, str]) -> bytes:
+    return json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "orch-usage",
+        "response": {"rate_limits_available": True, "rate_limits": {
+            "five_hour": {"utilization": five_hour[0], "resets_at": five_hour[1]},
+            "seven_day": {"utilization": seven_day[0], "resets_at": seven_day[1]},
+        }},
+    }}).encode() + b"\n"
+
+
+def status_map(connection: sqlite3.Connection) -> dict[tuple[str, str], usage_refresh.RefreshStatus]:
+    return {(row.account, row.device): row for row in usage_refresh.read_statuses(connection)}
+
+
+def test_refresh_records_standardized_status_across_all_four_harnesses(world) -> None:
+    _, connection, _ = world
+    transport = Transport()
+    early_reset = "2027-01-15T09:00:00Z"
+    late_reset = "2027-01-20T09:00:00Z"
+    transport.usage["far-claude-bot", None] = get_usage_windows((25, early_reset), (70, late_reset))
+    transport.usage["far-claude-bot", "claude-b"] = get_usage_windows((40, early_reset), (40, late_reset))
+
+    refresh(world, transport, NOW)
+    statuses = usage_refresh.read_statuses(connection)
+    assert [(s.account, s.device) for s in statuses] == sorted((s.account, s.device) for s in statuses)
+
+    by_pair = {(s.account, s.device): s for s in statuses}
+    assert by_pair["claude-default", "far"] == usage_refresh.RefreshStatus(
+        account="claude-default",
+        device="far",
+        harness="claude",
+        refreshed_at=NOW,
+        outcome="read",
+        headroom_pct=30.0,
+        resets_at=int(usage_readings.iso_time(late_reset)),
+        failure_reason="",
+    )
+    assert by_pair["claude-b", "far"] == usage_refresh.RefreshStatus(
+        account="claude-b",
+        device="far",
+        harness="claude",
+        refreshed_at=NOW,
+        outcome="read",
+        headroom_pct=60.0,
+        resets_at=int(usage_readings.iso_time(early_reset)),
+        failure_reason="",
+    )
+    assert by_pair["codex-default", "far"] == usage_refresh.RefreshStatus(
+        account="codex-default",
+        device="far",
+        harness="codex",
+        refreshed_at=NOW,
+        outcome="read",
+        headroom_pct=70.0,
+        resets_at=int(NOW) + 7200,
+        failure_reason="",
+    )
+    assert by_pair["gemini-default", "far"] == usage_refresh.RefreshStatus(
+        account="gemini-default",
+        device="far",
+        harness="gemini",
+        refreshed_at=NOW,
+        outcome="read",
+        headroom_pct=90.0,
+        resets_at=int(usage_readings.iso_time(RESET)),
+        failure_reason="",
+    )
+    assert by_pair["cursor-default", "far"] == usage_refresh.RefreshStatus(
+        account="cursor-default",
+        device="far",
+        harness="cursor",
+        refreshed_at=None,
+        outcome="not tracked",
+        headroom_pct=None,
+        resets_at=None,
+        failure_reason=usage_readings.NOT_TRACKED["cursor"],
+    )
+    assert by_pair["claude-default", "pc"] == usage_refresh.RefreshStatus(
+        account="claude-default",
+        device="pc",
+        harness="claude",
+        refreshed_at=None,
+        outcome="unreachable",
+        headroom_pct=None,
+        resets_at=None,
+        failure_reason="no ssh_alias for claude on pc",
+    )
+
+
+def test_cursor_status_evaluates_stored_usage_record_without_reading_credentials(world) -> None:
+    _, connection, _ = world
+    transport = Transport()
+    refresh(world, transport, NOW)
+    assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+        account="cursor-default",
+        device="far",
+        harness="cursor",
+        refreshed_at=None,
+        outcome="not tracked",
+        headroom_pct=None,
+        resets_at=None,
+        failure_reason=usage_readings.NOT_TRACKED["cursor"],
+    )
+
+    recorded_at = NOW + 120
+    resets_at = int(NOW) + 86400
+    usage_readings.store(
+        connection,
+        harness="cursor",
+        bot=usage_readings.EXTERNAL,
+        device=usage_readings.EXTERNAL_DEVICE,
+        job_id=usage_readings.EXTERNAL_JOB,
+        readings=[usage_readings.Reading("seven_day", 0.35, resets_at, recorded_at)],
+        account="cursor-default",
+        own_login=False,
+        source=usage_readings.SOURCES["cursor"],
+    )
+    connection.commit()
+
+    transport.reads.clear()
+    refresh(world, transport, NOW + 180)
+    assert all(alias != "far-cursor-bot" for _, alias, _, _ in transport.reads)
+    assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+        account="cursor-default",
+        device="far",
+        harness="cursor",
+        refreshed_at=recorded_at,
+        outcome="not tracked",
+        headroom_pct=65.0,
+        resets_at=resets_at,
+        failure_reason="",
+    )
+
+
+def test_status_preserves_monotonic_refreshed_at_across_failures_and_older_codex_rollout(world) -> None:
+    _, connection, _ = world
+    transport = Transport()
+    transport.usage["far-codex-bot", None] = live(12) + rollout(96)
+    refresh(world, transport, NOW)
+
+    initial = status_map(connection)
+    assert initial["codex-default", "far"].refreshed_at == NOW
+    assert initial["codex-default", "far"].headroom_pct == 88.0
+    assert initial["claude-default", "far"].refreshed_at == NOW
+    assert initial["claude-default", "far"].headroom_pct == 80.0
+    assert initial["claude-b", "far"].refreshed_at == NOW
+    assert initial["claude-b", "far"].headroom_pct == 60.0
+
+    transport.status["far-claude-bot"] = framed((0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE))
+    transport.usage["far-claude-bot", None] = Exchanged(1, b"", "boom")
+    transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n' + rollout(50)
+    refresh(world, transport, NOW + 60)
+
+    after = status_map(connection)
+    assert after["codex-default", "far"] == usage_refresh.RefreshStatus(
+        account="codex-default",
+        device="far",
+        harness="codex",
+        refreshed_at=NOW,
+        outcome="read",
+        headroom_pct=88.0,
+        resets_at=int(NOW) + 7200,
+        failure_reason="",
+    )
+    assert after["claude-default", "far"] == usage_refresh.RefreshStatus(
+        account="claude-default",
+        device="far",
+        harness="claude",
+        refreshed_at=NOW,
+        outcome="probe failed",
+        headroom_pct=80.0,
+        resets_at=int(usage_readings.iso_time(RESET)),
+        failure_reason="ssh exit 1",
+    )
+    assert after["claude-b", "far"] == usage_refresh.RefreshStatus(
+        account="claude-b",
+        device="far",
+        harness="claude",
+        refreshed_at=NOW,
+        outcome="signed-out",
+        headroom_pct=60.0,
+        resets_at=int(usage_readings.iso_time(RESET)),
+        failure_reason="not logged in",
+    )
+
+
+def test_read_statuses_handles_missing_table_and_filters_malformed_rows_read_only(tmp_path: Path) -> None:
+    db_path = tmp_path / "ro.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as writer:
+        writer.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        writer.commit()
+
+    with contextlib.closing(sqlite3.connect(db_path)) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        assert usage_refresh.read_statuses(reader) == []
+
+    with contextlib.closing(sqlite3.connect(db_path)) as writer:
+        writer.execute(f"""
+            CREATE TABLE {usage_refresh.STATUS_TABLE} (
+                account TEXT, device TEXT, harness TEXT, refreshed_at REAL,
+                outcome TEXT, headroom_pct REAL, resets_at INTEGER, failure_reason TEXT
+            )
+        """)
+        writer.executemany(
+            f"INSERT INTO {usage_refresh.STATUS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("claude-default", "far", "claude", NOW, "read", 75.5, int(NOW) + 3600, ""),
+                ("bad-outcome", "far", "claude", NOW, "unknown", 50.0, None, ""),
+                ("", "far", "claude", NOW, "read", 50.0, None, ""),
+                ("bad-refreshed", "far", "claude", "not-a-float", "read", 50.0, None, ""),
+                ("inf-refreshed", "far", "claude", float("inf"), "read", 50.0, None, ""),
+                ("low-headroom", "far", "claude", NOW, "read", -0.1, None, ""),
+                ("high-headroom", "far", "claude", NOW, "read", 100.1, None, ""),
+                ("float-reset", "far", "claude", NOW, "read", 50.0, 123.5, ""),
+                ("null-reason", "far", "claude", NOW, "probe failed", None, None, None),
+            ],
+        )
+        writer.commit()
+
+    with contextlib.closing(sqlite3.connect(db_path)) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        assert usage_refresh.read_statuses(reader) == [
+            usage_refresh.RefreshStatus(
+                account="claude-default",
+                device="far",
+                harness="claude",
+                refreshed_at=NOW,
+                outcome="read",
+                headroom_pct=75.5,
+                resets_at=int(NOW) + 3600,
+                failure_reason="",
+            )
+        ]
+
+
+STALE_MACHINES = """\
+accounts:
+  - {id: claude-b, harness: claude, signed_in_on: [far]}
+  - {id: claude-paused, harness: claude, signed_in_on: [far], paused: true}
+devices:
+  - name: pc
+    local: true
+    slot_max: 4
+    home: /home/{bot}
+    harnesses: {claude: claude-bot}
+  - name: far
+    tailscale_name: far.example.ts.net
+    slot_max: 4
+    harnesses: {claude: claude-bot, codex: codex-bot, cursor: cursor-bot, gemini: gemini-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: far-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+  - name: disabled-box
+    tailscale_name: disabled.example.ts.net
+    enabled: false
+    slot_max: 4
+    harnesses: {claude: claude-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: disabled-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+  - name: stub
+    tailscale_name: REPLACE_WITH_HOST
+    slot_max: 4
+    harnesses: {claude: claude-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: stub-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+"""
+
+
+def test_stale_accounts_enforces_exact_age_boundary_filters_and_live_readings(tmp_path: Path) -> None:
+    machines_path = tmp_path / "machines.yml"
+    machines_path.write_text(STALE_MACHINES, encoding="utf-8")
+    config = config_of(machines_path)
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "d.db", clock=lambda: NOW)
+
+    with contextlib.closing(queue.connect()) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        initial = usage_refresh.stale_accounts(reader, config, NOW)
+    assert [(item.account, item.device, item.harness, item.refreshed_at, item.age_seconds, item.outcome)
+            for item in initial] == [
+        ("claude-b", "far", "claude", None, None, None),
+        ("claude-default", "far", "claude", None, None, None),
+        ("codex-default", "far", "codex", None, None, None),
+        ("gemini-default", "far", "gemini", None, None, None),
+    ]
+
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+    with contextlib.closing(queue.connect()) as writer:
+        writer.execute(f"""
+            CREATE TABLE IF NOT EXISTS {usage_refresh.STATUS_TABLE} (
+                account TEXT NOT NULL, device TEXT NOT NULL, harness TEXT NOT NULL,
+                refreshed_at REAL, outcome TEXT NOT NULL, headroom_pct REAL,
+                resets_at INTEGER, failure_reason TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account, device)
+            )
+        """)
+        writer.executemany(
+            f"INSERT INTO {usage_refresh.STATUS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("claude-default", "far", "claude", NOW - 3600, "read", 80.0, int(NOW) + 3600, ""),
+                ("claude-b", "far", "claude", NOW - 3601, "probe failed", 60.0, int(NOW) + 3600, "ssh exit 1"),
+                ("codex-default", "far", "codex", NOW - 5000, "read", 50.0, int(NOW) + 3600, ""),
+                ("gemini-default", "far", "gemini", NOW - 5000, "read", 90.0, int(NOW) + 3600, ""),
+            ],
+        )
+        usage_readings.store(
+            writer,
+            harness="codex",
+            bot="codex-bot",
+            device="far",
+            job_id="job-live",
+            readings=[usage_readings.Reading("five_hour", 0.2, int(NOW) + 7200, NOW - 120)],
+            account="codex-default",
+        )
+        usage_readings.store(
+            writer,
+            harness="gemini",
+            bot="gemini-bot",
+            device="far",
+            job_id="job-missing",
+            readings=[usage_readings.missing("five_hour", NOW - 60)],
+            account="gemini-default",
+        )
+        writer.commit()
+
+    with contextlib.closing(queue.connect()) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        flagged = usage_refresh.stale_accounts(reader, config, NOW)
+        assert flagged == [
+            usage_refresh.StaleAccount(
+                account="claude-b",
+                device="far",
+                harness="claude",
+                refreshed_at=NOW - 3601,
+                age_seconds=3601.0,
+                outcome="probe failed",
+                failure_reason="ssh exit 1",
+            ),
+            usage_refresh.StaleAccount(
+                account="gemini-default",
+                device="far",
+                harness="gemini",
+                refreshed_at=NOW - 5000,
+                age_seconds=5000.0,
+                outcome="read",
+                failure_reason="",
+            ),
+        ]
+        refused = usage_refresh.stale_accounts(reader, config, NOW, refused_harnesses={"gemini"})
+        assert [item.account for item in refused] == ["claude-b"]
+
+
+def test_failure_reason_sanitizes_secrets_and_never_stores_canary_bytes(
+    world, monkeypatch, capsys, caplog
+) -> None:
+    queue, connection, path = world
+    canary_tokens = [
+        "ghp_CanaryGitHubToken99887766",
+        "sk-CanaryOpenAIKey55443322",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.CanarySig11",
+        "AIzaSyCanaryGoogleKey001122",
+        "ya29.CanaryOAuthToken3344",
+        "xoxb-Canary-Slack-Token",
+        "lin_api_CanaryLinearKey",
+        "github_pat_CanaryPatToken",
+        "CanaryBearerSecret",
+        "CanaryBasicSecret",
+        "CanaryAssignedSecret",
+        "CanaryApiKeyVal",
+        "canary.user@secret.example.com",
+        "https://secret.example.com/private/path?k=1",
+        "ssh://secret.example.com/repo",
+        "MIIECanaryPemBodyPayload",
+        "MIIECanaryLonePemPayload",
+    ]
+    dirty_samples = [
+        "err ghp_CanaryGitHubToken99887766 sk-CanaryOpenAIKey55443322",
+        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.CanarySig11 AIzaSyCanaryGoogleKey001122 ya29.CanaryOAuthToken3344",
+        "slack xoxb-Canary-Slack-Token lin_api_CanaryLinearKey github_pat_CanaryPatToken",
+        "auth Bearer CanaryBearerSecret and Basic CanaryBasicSecret",
+        "env token=CanaryAssignedSecret api_key:CanaryApiKeyVal",
+        "contact canary.user@secret.example.com at https://secret.example.com/private/path?k=1 or ssh://secret.example.com/repo",
+        "pem -----BEGIN PRIVATE KEY-----\nMIIECanaryPemBodyPayload\n-----END PRIVATE KEY----- after",
+        "lone -----BEGIN RSA PRIVATE KEY-----\nMIIECanaryLonePemPayload",
+        "ctrl\x00\x07\t\n  " + "x" * 220,
+    ]
+    preserved_diagnostics = [
+        "gh auth missing or expired",
+        "live: timed out; rollout: no reading in the reply",
+        usage_readings.NOT_TRACKED["cursor"],
+    ]
+
+    refresh(world, Transport(), NOW)
+    for idx, raw in enumerate(dirty_samples):
+        connection.execute(
+            f"INSERT OR REPLACE INTO {usage_refresh.STATUS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (f"acct-dirty-{idx}", "far", "claude", None, "probe failed", None, None, raw),
+        )
+    for idx, diag in enumerate(preserved_diagnostics):
+        connection.execute(
+            f"INSERT OR REPLACE INTO {usage_refresh.STATUS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (f"acct-clean-{idx}", "far", "claude", None, "probe failed", None, None, diag),
+        )
+    connection.commit()
+
+    by_account = {row.account: row.failure_reason for row in usage_refresh.read_statuses(connection)}
+    for idx in range(len(dirty_samples)):
+        reason = by_account[f"acct-dirty-{idx}"]
+        assert len(reason) <= usage_refresh.FAILURE_REASON_MAX
+        assert re.fullmatch(r"[A-Za-z0-9 ._:/()=,;-]*", reason), reason
+        for canary in canary_tokens:
+            assert canary not in reason, (canary, reason)
+    for idx, diag in enumerate(preserved_diagnostics):
+        assert by_account[f"acct-clean-{idx}"] == diag
+
+    connection.execute(f"DELETE FROM {usage_refresh.STATUS_TABLE}")
+    connection.commit()
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    leaked = "probe failed: Bearer CanaryLiveBearer999 token=CanaryLiveAssign888 https://canary.invalid/x"
+
+    def leaking_read(*_args, **_kwargs):
+        raise usage_refresh.ProbeFailed(leaked)
+
+    monkeypatch.setattr(usage_refresh, "_read", leaking_read)
+    monkeypatch.setattr(ops_command, "SshTransport", Transport)
+    monkeypatch.setattr(time, "time", lambda: NOW + 60)
+    monkeypatch.setattr(self_deploy, "own_repo", lambda _root: "owner/factory")
+    assert cli.main(["usage", "refresh", "--db", str(queue.path), "--machines", str(path)]) == 0
+    captured = capsys.readouterr()
+    log_and_cli_output = captured.out + captured.err + caplog.text
+
+    stored_reason = status_map(connection)["claude-default", "far"].failure_reason
+    for token in ("CanaryLiveBearer999", "CanaryLiveAssign888", "canary.invalid"):
+        assert token not in stored_reason
+        assert token not in log_and_cli_output
+        for suffix in ("", "-wal", "-shm"):
+            db_file = Path(f"{queue.path}{suffix}")
+            if db_file.exists():
+                assert token.encode() not in db_file.read_bytes(), db_file
