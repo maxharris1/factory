@@ -168,7 +168,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, NamedTuple, assert_never
 
-from lib.epoch import register as register_epoch, sql as epoch_sql
+import lib.epoch as epoch
 from lib.factory_md import FactoryConfig, load_factory_md
 from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
@@ -1248,7 +1248,7 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
         raise EvalError(f"{db} is gzip-compressed; decompress it first: gunzip -k {db}")
     try:
         connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
-        register_epoch(connection)
+        epoch.register(connection)
         directory = db.resolve().parent
         connection.create_function(
             "job_detail",
@@ -1525,11 +1525,20 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
-_FAILURE_EVENTS = frozenset({
-    "submitted-invalid", "pre-ready-failed", "local-gate-failed", "wall-clock", "dead",
-    "run-died", "run-exited", "usage-limit", "signed-out", "link-drop", "device-lost",
-    "link-drop-budget-spent", "failed-unstarted", "requeued-unstarted", "qa-no-plan", "qa-no-retry",
-})
+_HANDOFF_FAILURES = {"submitted-invalid", "pre-ready-failed", "local-gate-failed"}
+_RUN_CAUSE_PRIORITY = (
+    "timed-out", "wall-clock", "usage-limit", "signed-out", "link-drop", "device-lost",
+    "device-unreachable", "failed-unstarted", "requeued-unstarted", "requeued-early-exit",
+    "released-unstarted", "preflight-lagging", "lag-blocked",
+    "qa-no-plan", "run-died", "dead", "link-drop-budget-spent", "qa-no-retry",
+)
+_REQUEUE_CAUSES = {
+    "requeued-signed-out": "signed-out",
+    "requeued-usage-limit": "usage-limit",
+    "requeued-unreachable": "device-unreachable",
+    "requeued-link-drop": "link-drop",
+    "requeued-lagging": "preflight-lagging",
+}
 
 
 def _digest_label(raw: str | None) -> str:
@@ -1590,7 +1599,7 @@ def _digest_rows(
     if stamp not in columns:
         return
     fields = ", ".join(name if name in columns else "NULL" for name in names.split())
-    clause, bounds = window.sql(stamp)
+    clause, bounds = window.sql(epoch.sql(stamp))
     yield from db.execute(f"SELECT {fields} FROM {table} WHERE {clause}", bounds)
 
 
@@ -1599,39 +1608,120 @@ def _placed_accounts(db: sqlite3.Connection) -> dict[str, str]:
     for table in ("device_slots", "account_placements"):
         columns = _columns(db, table)
         if {"job_id", "account"} <= columns:
-            order = f"{epoch_sql('placed_at')}, rowid" if "placed_at" in columns else "rowid"
+            order = f"{epoch.sql('placed_at')}, rowid" if "placed_at" in columns else "rowid"
             accounts.update(db.execute(
                 f"SELECT job_id, account FROM {table} WHERE account != '' ORDER BY {order}"
             ))
     return accounts
 
 
-def _fallback_failures(db: sqlite3.Connection, window: MetricWindow) -> Counter[str]:
-    failures = Counter()
-    if not {"id", "created_at", "state"} <= _columns(db, "jobs"):
-        return failures
-    fallback_time_by_job: dict[str, float | None] = {}
-    if {"job_id", "event", "recorded_at"} <= _columns(db, "job_events"):
-        marks = ", ".join("?" for _ in _FAILURE_EVENTS)
-        for job, has_failure, last_exit in db.execute(
-            f"""SELECT job_id, MAX(event != 'run-exited'), MAX(recorded_at)
-                FROM job_events WHERE event IN ({marks})
-                AND job_id IN (SELECT id FROM jobs WHERE state = 'failed')
-                GROUP BY job_id""", tuple(_FAILURE_EVENTS),
-        ):
-            fallback_time_by_job[job] = None if has_failure else last_exit
+class _FailureEvent(NamedTuple):
+    kind: str
+    detail: str | None
+    at: float | None
 
+
+class _FailedJob(NamedTuple):
+    finished: float | None
+    created: float | None
+    reason: str | None
+
+
+def _failed_jobs(db: sqlite3.Connection) -> dict[str, _FailedJob]:
+    jobs = _columns(db, "jobs")
+    if not {"id", "state"} <= jobs:
+        return {}
+    finished = epoch.sql("j.finished_at") if "finished_at" in jobs else "NULL"
+    created = epoch.sql("j.created_at") if "created_at" in jobs else "NULL"
     columns = _columns(db, "job_telemetry")
     join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if {"job_id", "exit_reason"} <= columns else ""
-    reason_column = "t.exit_reason" if join else "NULL"
-    for job, created, reason in db.execute(
-        f"SELECT j.id, j.created_at, {reason_column} FROM jobs j {join} WHERE j.state = 'failed'"
+    reason = "t.exit_reason" if join else "NULL"
+    return {
+        job: _FailedJob(done, start, why)
+        for job, done, start, why in db.execute(
+            f"SELECT j.id, {finished}, {created}, {reason} FROM jobs j {join} WHERE j.state = 'failed'"
+        )
+    }
+
+
+def _run_failures(
+    events: list[_FailureEvent], failed: _FailedJob | None,
+) -> Iterator[tuple[str, float | None]]:
+    by_kind: dict[str, _FailureEvent] = {}
+    for event in events:
+        by_kind.setdefault(event.kind, event)
+        if event.kind in _HANDOFF_FAILURES:
+            detail = _digest_label(event.detail)
+            detail = re.sub(r"\bround=\S+ is not \d+(?:/\d+)?\b", "round mismatch", detail)
+            yield (f"{event.kind}: {detail}" if detail else event.kind), event.at
+
+    for kind in _RUN_CAUSE_PRIORITY:
+        if kind not in by_kind or (kind == "qa-no-retry" and _HANDOFF_FAILURES.intersection(by_kind)):
+            continue
+        event = by_kind[kind]
+        label = kind
+        if kind == "run-died" and event.detail:
+            reason = re.sub(r"^orch job run's command on [^:]+: ", "", event.detail)
+            reason = re.sub(r"^worker gone on \S+ without", "worker gone without", reason)
+            label = f"{kind}: {_digest_label(reason)}"
+        yield label, event.at
+        return
+
+    if failed is None:
+        return
+    if any(
+        event.kind in _HANDOFF_FAILURES and (failed.finished is None or event.at == failed.finished)
+        for event in events
     ):
-        stamp = fallback_time_by_job.get(job, created)
-        if stamp is not None and window.contains(stamp):
-            fallback = "run-exited" if job in fallback_time_by_job else "failed-unknown"
-            failures[_digest_label(reason) or fallback] += 1
-    return failures
+        return
+    exit_event = by_kind.get("run-exited")
+    at = failed.finished
+    if at is None:
+        at = exit_event.at if exit_event is not None else failed.created
+    reason = _digest_label(failed.reason)
+    if reason.startswith("wall-clock ("):
+        reason = "wall-clock"
+    yield reason or ("run-exited" if exit_event else "failed-unknown"), at
+
+
+def _failure_causes(db: sqlite3.Connection, window: MetricWindow) -> Counter[str]:
+    failed = _failed_jobs(db)
+    counts = Counter()
+
+    def count(run: list[_FailureEvent], fallback: _FailedJob | None = None) -> None:
+        counts.update(label for label, at in _run_failures(run, fallback) if window.contains(at))
+
+    columns = _columns(db, "job_events")
+    if {"event", "recorded_at"} <= columns:
+        job_column = "job_id" if "job_id" in columns else "NULL"
+        detail = "detail" if "detail" in columns else "NULL"
+        kinds = (*_RUN_CAUSE_PRIORITY, *_HANDOFF_FAILURES, "run-exited")
+        marks = ", ".join("?" for _ in kinds)
+        rows = db.execute(
+            f"""SELECT {job_column} AS job, event, {detail}, recorded_at FROM job_events
+                WHERE event IN ({marks}) OR event GLOB 'requeued*' OR event GLOB 'released-*'
+                ORDER BY job, rowid""", kinds,
+        )
+        previous_job = None
+        run: list[_FailureEvent] = []
+        for job, kind, reason, at in rows:
+            if previous_job != job or job is None:
+                count(run, failed.pop(previous_job, None))
+                run = []
+                previous_job = job
+            if kind in ("run-died", "run-exited") and any(e.kind in ("run-died", "run-exited") for e in run):
+                count(run)
+                run = []
+            cause = _REQUEUE_CAUSES.get(kind, kind)
+            if cause in kinds:
+                run.append(_FailureEvent(cause, reason, epoch.cell(at)))
+            if kind.startswith(("requeued", "released-")):
+                count(run)
+                run = []
+        count(run, failed.pop(previous_job, None))
+    for fallback in failed.values():
+        count([], fallback)
+    return counts
 
 
 def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[AccountTotals, ...]:
@@ -1645,7 +1735,7 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
         for name in ("account", "harness", "cost_usd", "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
     )
     placement = "j.placed_account" if "placed_account" in jobs else "NULL"
-    clause, bounds = window.sql("j.created_at")
+    clause, bounds = window.sql(epoch.sql("j.created_at"))
     rows = db.execute(f"SELECT j.id, {placement}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
     placed = _placed_accounts(db)
     totals: dict[str, AccountTotals] = {}
@@ -1665,18 +1755,15 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
 
 
 def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest:
-    failures = _fallback_failures(db, window)
+    failures = _failure_causes(db, window)
     files, reasons, decisions = Counter(), Counter(), Counter()
-    events = _digest_rows(db, "job_events", "event detail action", "recorded_at", window)
-    for event, detail, action in events:
-        if event in _FAILURE_EVENTS and event != "run-exited":
-            label = _digest_label(detail)
-            failures[f"{event}: {label}" if label else event] += 1
+    events = _digest_rows(db, "job_events", "detail action", "recorded_at", window)
+    for detail, action in events:
         if action == "update-from-main":
             files.update(_listed_files(detail))
 
     if {"id", "detail", "action", "created_at"} <= _columns(db, "jobs"):
-        clause, bounds = window.sql("created_at")
+        clause, bounds = window.sql(epoch.sql("created_at"))
         for (detail,) in db.execute(
             f"SELECT job_detail(id, detail) FROM jobs WHERE action = 'update-from-main' AND {clause}", bounds
         ):

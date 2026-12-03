@@ -1010,6 +1010,8 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
     _job(queue, "4", "plan", "unpriced", state="failed")
     later_failure = _job(queue, "6", "fix", "later", state="failed")
     outside = _job(queue, "5", "update-from-main", "outside", state="failed")
+    stopped = [(event, _job(queue, event, "build", event, state="failed"))
+               for event in ("dead", "device-lost", "wall-clock")]
     with sqlite3.connect(queue.path) as db:
         telemetry.ensure_table(db)
         _telemetry(db, failed, {}, tokens=(-80, 1_000_000, -20), tokens_unknown=0)
@@ -1020,6 +1022,7 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
         detail = '{"conflict_files":["a.py"],"rebase":{"overlap":["b.py","a.py"]}}'
         db.execute("UPDATE jobs SET detail=? WHERE action='update-from-main'", (detail,))
         db.execute("UPDATE jobs SET created_at=201 WHERE id=?", (outside,))
+        db.executemany("UPDATE jobs SET created_at=99 WHERE id=?", [(job,) for _, job in stopped])
         db.execute("CREATE TABLE account_placements(job_id, account, placed_at)")
         db.executemany("INSERT INTO account_placements VALUES (?, ?, ?)",
                        [(failed, "current", 100), (failed, "retired", "1970-01-01T00:01:30Z")])
@@ -1034,7 +1037,7 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
                (update, "update-from-main", "run-exited", "exit 0", 105),
                (failed, "build", "run-exited", "exit 0", 105),
                (later_failure, "fix", "run-died", "exit 1", 201)]
-            + [(failed, "build", event, "", 110) for event in ("dead", "device-lost", "wall-clock")],
+            + [(job, "build", event, "", 110) for event, job in stopped],
         )
         db.executemany(
             "INSERT INTO decisions(repo,ticket_id,answer_id,position,question,options,choice,answerer,answered_at) "
@@ -1220,3 +1223,118 @@ def test_weekly_digest_ranks_repeated_causes_and_paths(tmp_path: Path) -> None:
     assert [(r.cause, r.count) for r in digest.failure_causes] == [
         ("local-gate-failed: local_gate failed: exit 1", 2),
     ]
+
+
+def _failure_counts(path: Path, **window: str) -> dict[str, int]:
+    return {row.cause: row.count for row in build_metrics(path, **window).weekly_digest.failure_causes}
+
+
+def test_digest_windows_legacy_job_and_event_timestamps(tmp_path: Path) -> None:
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job
+
+    _, queue = setup(tmp_path)
+    with sqlite3.connect(queue.path) as db:
+        db.execute("DROP TRIGGER jobs_times_update")
+    for key, stamp in (("before", "2026-11-26 22:15:57"), ("inside", "2026-11-26 22:15:58"),
+                       ("after", "2026-11-26 22:15:59"), ("unreadable", "bad")):
+        job = _job(queue, key, "update-from-main", key, state="failed")
+        with sqlite3.connect(queue.path) as db:
+            db.execute("UPDATE jobs SET created_at=?, detail=? WHERE id=?",
+                       (stamp, json.dumps({"conflict_files": [key]}), job))
+            if key != "inside":
+                continue
+            db.execute(
+                "INSERT INTO job_events(job_id,repo,ticket_id,action,recipient,event,detail,recorded_at) "
+                "VALUES ('older-run','owner/repo','1','fix','claude','dead','',?)", (stamp,)
+            )
+    bound = "2026-11-26T22:15:58Z"
+    digest = build_metrics(queue.path, since=bound, until=bound).weekly_digest
+    assert [(r.cause, r.count) for r in digest.failure_causes] == [("dead", 1), ("failed-unknown", 1)]
+    assert [r.path for r in digest.conflict_files] == ["inside"]
+    assert sum(r.jobs for r in digest.account_totals) == 1
+
+
+def test_digest_groups_failure_kinds_despite_per_run_details(tmp_path: Path) -> None:
+    path = tmp_path / "causes.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE job_events(job_id, event, detail, recorded_at)")
+        for n in (1, 2):
+            db.executemany("INSERT INTO job_events VALUES (?, ?, ?, 100)", (
+                (f"dead-{n}", "dead", f"runner pid {4310 + n} and its worker are gone; failed for T6"),
+                ("review", "submitted-invalid", f"handoff {100 + n}: round={n}/3 is not {n + 1}/3"),
+                (f"clock-{n}", "wall-clock", f"its command on pc{n} ran past its {n}-minute wall-clock "
+                 f"budget; stopped with SIGTERM after {n}.0 minutes (0.0{n} slot-hours lost)"),
+                (f"drop-{n}", "link-drop", f"pc{n}: no certain answer for 2 minutes; worker tag {n:032x}"),
+                (f"usage-{n}", "usage-limit", f"usage limit until 2026-11-26 22:1{n} UTC"),
+            ))
+    assert _failure_counts(path) == {
+        "dead": 2, "link-drop": 2, "submitted-invalid: round mismatch": 2,
+        "usage-limit": 2, "wall-clock": 2,
+    }
+
+
+def test_digest_counts_a_run_failure_once_across_windows_and_requeues(tmp_path: Path) -> None:
+    path = tmp_path / "occurrences.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE job_events(job_id, event, detail, recorded_at)")
+        db.executemany("INSERT INTO job_events VALUES (?, ?, ?, ?)", [
+            ("clock", "wall-clock", "its command on box ran past its 2-minute wall-clock budget", 100),
+            ("clock", "run-died", "orch job run's command on box: killed by SIGTERM", 110),
+            ("retry", "run-died", "orch job run's command on pc: exit 3", 100),
+            ("retry", "dead", "orch job run's command ended (orch job run's command on pc: exit 3) "
+             "without orch job done and its slot is free; failed for T6", 110),
+            ("retry", "requeued", "released", 120),
+            ("retry", "run-died", "orch job run's command on pc: exit 4", 130),
+            ("retry", "submitted-invalid", "handoff 111: wrong kind", 130),
+            ("retry", "submitted-invalid", "handoff 222: wrong kind", 140),
+        ])
+    assert _failure_counts(path) == {
+        "submitted-invalid: wrong kind": 2, "wall-clock": 1, "run-died: exit 3": 1, "run-died: exit 4": 1,
+    }
+    assert _failure_counts(path, since="1970-01-01T00:01:45Z") == {
+        "submitted-invalid: wrong kind": 2, "run-died: exit 4": 1,
+    }
+
+
+def test_digest_windows_eventless_jobs_by_finish_time(tmp_path: Path) -> None:
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job
+
+    _, queue = setup(tmp_path)
+    job = _job(queue, "1", "build", "failed", state="failed")
+    with sqlite3.connect(queue.path) as db:
+        db.execute("UPDATE jobs SET finished_at=200 WHERE id=?", (job,))
+    assert _failure_counts(queue.path, since="1970-01-01T00:03:20Z") == {"failed-unknown": 1}
+    assert _failure_counts(queue.path, until="1970-01-01T00:03:19Z") == {}
+
+
+def test_digest_records_real_timeout_at_finish(tmp_path: Path) -> None:
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job
+
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    _job(queue, "1", "build", "timeout", state="queued")
+    now[0] += 3600
+    dispatcher.reconcile_jobs()
+    assert _failure_counts(queue.path, since="1970-01-01T01:01:40Z") == {"timed-out": 1}
+    assert _failure_counts(queue.path, until="1970-01-01T01:01:39Z") == {}
+
+
+def test_digest_counts_preflight_retries_and_their_run_companions(tmp_path: Path) -> None:
+    path = tmp_path / "retries.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE job_events(job_id, event, detail, recorded_at)")
+        db.executemany("INSERT INTO job_events VALUES ('retried', ?, '', ?)", (
+            ("signed-out", 100), ("run-died", 101), ("requeued-signed-out", 102),
+            ("requeued-signed-out", 103),
+            ("requeued-unreachable", 104), ("requeued-unstarted", 105),
+            ("run-died", 106), ("requeued-early-exit", 107),
+            ("usage-limit", 108), ("run-died", 109), ("requeued-usage-limit", 110),
+        ))
+    assert _failure_counts(path) == {
+        "signed-out": 2, "device-unreachable": 1, "requeued-unstarted": 1,
+        "requeued-early-exit": 1, "usage-limit": 1,
+    }
+    assert _failure_counts(path, since="1970-01-01T00:01:42Z")["signed-out"] == 1

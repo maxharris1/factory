@@ -924,6 +924,14 @@ class SQLiteJobQueue:
                 """,
                 (now, now, job.id, expected),
             ).rowcount
+            if changed:
+                _ensure_job_events(connection)
+                connection.execute(
+                    """INSERT INTO job_events(job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)
+                       SELECT id, lower(repo), ticket_id, action, recipient, 'timed-out', '', ? FROM jobs
+                       WHERE id = ?""",
+                    (now, job.id),
+                )
         return changed == 1
 
     def unhandled_failures(self) -> tuple[Job, ...]:
