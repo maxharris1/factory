@@ -59,7 +59,7 @@ MAX_BRIEF_BYTES = 1024 * 1024
 _MARKDOWN = MarkdownIt("commonmark")
 _CONTEXT_HEADING = "additional context from factory.md"
 _JOB_META_KEYS = frozenset({"job id", "bot", "action"})
-_METADATA_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError)
+_METADATA_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, OverflowError)
 
 _COMMENT_ID = re.compile(r"^[1-9][0-9]{0,19}$")
 SERVER_ERROR = re.compile(r"HTTP 5\d\d")
