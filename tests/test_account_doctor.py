@@ -5,6 +5,8 @@ import functools
 import hashlib
 import json
 import logging
+import shlex
+import shutil
 import sqlite3
 import subprocess
 from collections.abc import Callable, Sequence
@@ -14,7 +16,7 @@ from typing import NamedTuple, get_args
 
 import pytest
 
-from lib import account_doctor, usage_refresh
+from lib import account_doctor, github_app_token, usage_refresh
 from lib.account_doctor import Probe, SignIn
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -481,6 +483,17 @@ printf 'no newline at the end'
 """
 
 
+FAKE_GH = """\
+#!/bin/sh
+printf '%s|%s|%s\\n' "${{ORCH_JOB_BOT:-}}" "${{GH_REPO:-}}" "$(env | cut -d= -f1 | tr '\\n' ' ')" >> {log}
+bot=${{ORCH_JOB_BOT:-default}}
+if [ -f "{replies}/$bot.out" ]; then cat "{replies}/$bot.out"; else printf 'success\\n'; fi
+if [ -f "{replies}/$bot.err" ]; then cat "{replies}/$bot.err" >&2; fi
+if [ -f "{replies}/$bot.code" ]; then exit "$(cat "{replies}/$bot.code")"; fi
+exit 0
+"""
+
+
 class World:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         from tests.test_remote_start import Ssh
@@ -496,6 +509,12 @@ class World:
         self.bin = tmp_path / "device-bin"
         self.bin.mkdir()
         self.env_log = tmp_path / "harness-env.log"
+        self.gh_log = tmp_path / "gh-env.log"
+        self.gh_replies = tmp_path / "replies" / "gh"
+        self.gh_replies.mkdir(parents=True)
+        fake_gh = self.bin / "gh"
+        fake_gh.write_text(FAKE_GH.format(log=self.gh_log, replies=self.gh_replies), encoding="utf-8")
+        fake_gh.chmod(0o755)
         for harness, replies in REPLIES.items():
             folder = tmp_path / "replies" / harness
             folder.mkdir(parents=True)
@@ -516,6 +535,24 @@ class World:
             monkeypatch.setenv(name, value)
         monkeypatch.setenv("FAKE_SSH_HOME", str(self.device_home))
         monkeypatch.setenv("ORCH_SSH_MUX", "off")
+
+    def set_gh(self, bot: str, stdout: str = "success\n", code: int = 0, stderr: str = "") -> None:
+        (self.gh_replies / f"{bot}.out").write_text(stdout, encoding="utf-8")
+        (self.gh_replies / f"{bot}.code").write_text(str(code), encoding="utf-8")
+        err = self.gh_replies / f"{bot}.err"
+        if stderr:
+            err.write_text(stderr, encoding="utf-8")
+        elif err.exists():
+            err.unlink()
+
+    def gh_calls(self) -> list[tuple[str, str, set[str]]]:
+        if not self.gh_log.exists():
+            return []
+        result = []
+        for line in self.gh_log.read_text(encoding="utf-8").splitlines():
+            bot, repo, names = line.split("|", 2)
+            result.append((bot, repo, set(names.split())))
+        return result
 
     def profile(self, extra: str = "") -> None:
         tokens = "\n".join(f"export {name}=sk-planted-{name.lower()}" for name in TOKENS)
@@ -732,9 +769,10 @@ def test_canaries_from_every_device_reply_reach_no_sink_end_to_end(
     assert expected.encode() in sinks["orch.db"]
 
 
-def framed(*frames: tuple[int, int, bytes], before: bytes = b"") -> bytes:
+def framed(*frames: tuple[int, int, bytes], before: bytes = b"", gh: tuple[int, str] | None = (0, "success")) -> bytes:
     body = b"".join(reply + b"\nORCH-ACCOUNT %d %d\n" % (index, code) for index, code, reply in frames)
-    return before + b"\nORCH-ACCOUNTS-BEGIN\n" + body
+    tail = b"" if gh is None else b"ORCH-GH %d %s\n" % (gh[0], gh[1].encode())
+    return before + b"\nORCH-ACCOUNTS-BEGIN\n" + body + tail
 
 
 def test_replies_drop_profile_output_and_split_frames() -> None:
@@ -1738,3 +1776,221 @@ def test_a_missing_cli_is_a_drop(tmp_path: Path) -> None:
 def test_the_flag_for_a_missing_cli_says_install(tmp_path: Path) -> None:
     row = sign_in("claude-b", "signed-out", "harness CLI not found")
     assert account_doctor.flags([row], {}, flag_config(tmp_path), "Owner/Factory") == {KEY: INSTALL_READING}
+
+
+@pytest.mark.parametrize("code, state, expected", [
+    (0, "success", ""),
+    (0, "none", "gh auth missing or expired"),
+    (0, "error", "gh auth missing or expired"),
+    (127, "unclear", "gh CLI not found"),
+    (127, None, "gh CLI not found"),
+    (127, "success", "gh CLI not found"),
+    (0, "timeout", ""),
+    (0, "unclear", ""),
+    (0, None, ""),
+    (1, "none", ""),
+    (1, "error", ""),
+], ids=[
+    "success", "none", "error", "127-unclear", "127-none", "127-success",
+    "timeout", "unclear", "state-none", "exit-1-none", "exit-1-error",
+])
+def test_parse_gh_classifies_exit_code_and_state(code: int, state: str | None, expected: str) -> None:
+    assert account_doctor.parse_gh(code, state) == expected
+
+
+def test_gh_reply_parses_only_the_frame_after_all_account_frames() -> None:
+    assert account_doctor._gh_reply(framed((0, 0, b"a"), (1, 0, b"b"), gh=(0, "none")), 2) == (0, "none")
+    assert account_doctor._gh_reply(framed((0, 0, b"a"), gh=(127, "unclear")), 1) == (127, "unclear")
+    assert account_doctor._gh_reply(
+        framed((0, 0, b"a"), before=b"ORCH-GH 0 error\n", gh=(0, "success")), 1
+    ) == (0, "success")
+    assert account_doctor._gh_reply(framed((0, 0, b"a"), before=b"ORCH-GH 0 error\n", gh=None), 1) is None
+    assert account_doctor._gh_reply(
+        framed((0, 0, b"first\nORCH-GH 0 error\nstill"), (1, 0, b"second"), gh=(0, "success")), 2
+    ) == (0, "success")
+    assert account_doctor._gh_reply(
+        framed((0, 0, b"first\nORCH-GH 0 error\nstill"), (1, 0, b"second"), gh=None), 2
+    ) is None
+    assert account_doctor._gh_reply(framed((0, 0, b"only"), gh=(0, "none")), 2) is None
+    assert account_doctor._gh_reply(framed((0, 0, b"only"), gh=None), 1) is None
+    assert account_doctor._gh_reply(b"no begin\nORCH-GH 0 none\n", 0) is None
+
+
+def test_status_script_probes_gh_only_when_repo_is_given() -> None:
+    with_repo = shlex.split(account_doctor.status_script("claude", [None], bot="claude-bot", repo="owner/factory"))[3]
+    for name in github_app_token.TOKEN_VARIABLES:
+        assert f"-u {name}" in with_repo
+    assert "ORCH_JOB_BOT=claude-bot" in with_repo
+    assert "GH_REPO=owner/factory" in with_repo
+    assert "--show-token" not in with_repo
+    assert "2>/dev/null" in with_repo
+    assert "ORCH-GH" in with_repo
+
+    quoted_repo = shlex.split(account_doctor.status_script("claude", [None], bot="claude-bot", repo="owner/my repo"))[3]
+    assert "GH_REPO='owner/my repo'" in quoted_repo
+
+    without_repo = account_doctor.status_script("claude", [None], bot="claude-bot", repo=None)
+    empty_repo = account_doctor.status_script("claude", [None], bot="claude-bot", repo="")
+    assert without_repo == empty_repo
+    assert "gh auth status" not in without_repo
+    assert "ORCH-GH" not in without_repo
+
+
+def test_judge_applies_gh_failure_only_to_otherwise_ok_rows() -> None:
+    gh_missing = replace(claude_probe(account="one"), gh=account_doctor.GH_NOT_LOGGED_IN)
+    gh_not_found = replace(claude_probe(account="two", reply=claude_reply(org=ORG_B, email=EMAIL_B)),
+                           gh=account_doctor.GH_CLI_NOT_FOUND)
+    rows = judged(gh_missing, gh_not_found)
+    assert (rows[("one", "box")].status, rows[("one", "box")].detail, rows[("one", "box")].fingerprint) == (
+        "signed-out", account_doctor.GH_NOT_LOGGED_IN, None)
+    assert (rows[("two", "box")].status, rows[("two", "box")].detail, rows[("two", "box")].fingerprint) == (
+        "signed-out", account_doctor.GH_CLI_NOT_FOUND, None)
+
+    shared = judged(
+        replace(claude_probe(account="dup-a"), gh=account_doctor.GH_NOT_LOGGED_IN),
+        replace(claude_probe(account="dup-b"), gh=account_doctor.GH_NOT_LOGGED_IN),
+    )
+    assert shared[("dup-a", "box")].status == shared[("dup-b", "box")].status == "mismatch"
+
+    harness_out = replace(claude_probe(account="out", code=1, reply=SIGNED_OUT_CLAUDE), gh=account_doctor.GH_NOT_LOGGED_IN)
+    assert judged(harness_out)[("out", "box")].detail == account_doctor.NOT_LOGGED_IN
+
+    unreached = Probe("away", "mac", "claude", False, False, None, None, None, account_doctor.SSH_DOWN,
+                      gh=account_doctor.GH_NOT_LOGGED_IN)
+    assert (judged(unreached)[("away", "mac")].status, judged(unreached)[("away", "mac")].detail) == (
+        "unreachable", account_doctor.SSH_DOWN)
+
+
+@pytest.mark.parametrize("gh_frame, detail, expected_step", [
+    ((0, "none"), "gh auth missing or expired",
+     "sign claude-bot in to gh on pc: env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN "
+     "-u GITHUB_ENTERPRISE_TOKEN gh auth login; a bot on the GitHub App instead needs its app-token gh wrapper "
+     "and an unexpired token (deploy/app-token-service.sh install-harness, factory-app-token.timer), "
+     "then orch accounts doctor"),
+    ((127, "unclear"), "gh CLI not found", "install gh for claude-bot on pc, then orch accounts doctor"),
+], ids=["gh-missing-auth", "gh-cli-not-found"])
+def test_gh_failure_holds_the_pair_and_raises_its_remediation_flag(
+    tmp_path: Path, gh_frame: tuple[int, str], detail: str, expected_step: str
+) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=gh_frame)
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    by_pair = {(row.account, row.device): row for row in rows}
+    assert (by_pair[("claude-default", "pc")].status, by_pair[("claude-default", "pc")].detail) == ("signed-out", detail)
+    assert (by_pair[("claude-b", "pc")].status, by_pair[("claude-b", "pc")].detail) == ("signed-out", detail)
+    assert by_pair[("codex-default", "pc")].status == "ok"
+    assert holds(connection) == [
+        ("claude-b", "pc", NOW, "doctor", detail),
+        ("claude-default", "pc", NOW, "doctor", detail),
+    ]
+    flagged = {row[1]: row[3] for row in attention_rows(connection)}
+    assert flagged["claude-b@pc"] == f"signed-out; run: {expected_step}; {detail}"
+    assert flagged["claude-default@pc"] == f"signed-out; run: {expected_step}; {detail}"
+
+
+def test_doctor_detects_missing_or_expired_gh_auth_end_to_end(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("lib.self_deploy.own_repo", lambda *_: "owner/factory")
+    gh_err_canary = "gh-stderr-secret-canary-9b4f"
+    gh_out_canary = "gh-stdout-secret-canary-7e2a"
+    gh_token_canaries = {name: f"ghp_canary_{name.lower()}_8811" for name in github_app_token.TOKEN_VARIABLES}
+    world.profile("".join(f"export {name}={value}\n" for name, value in gh_token_canaries.items()))
+    world.set_gh("claude-bot", stdout="none\n", code=0, stderr=f"{gh_err_canary}\n")
+    world.set_gh("codex-bot", stdout="error\n", code=0)
+    world.set_gh("cursor-bot", stdout="success\n", code=0)
+
+    assert world.doctor() == 0
+    rows = world.rows()
+    for account in ("claude-default", "claude-b", "codex-default"):
+        assert (rows[(account, "pc")].status, rows[(account, "pc")].detail) == (
+            "signed-out", account_doctor.GH_NOT_LOGGED_IN)
+    for account in ("claude-c", "codex-b"):
+        assert (rows[(account, "pc")].status, rows[(account, "pc")].detail) == (
+            "signed-out", account_doctor.NOT_LOGGED_IN)
+    assert rows[("cursor-default", "pc")].status == "ok"
+
+    with contextlib.closing(connect(world.db)) as connection:
+        held_rows = {(a, d): (src, reason) for a, d, _, src, reason in holds(connection)}
+        flagged = {row[1]: str(row[3]) for row in attention_rows(connection)}
+    for account in ("claude-default", "claude-b", "codex-default"):
+        assert held_rows[(account, "pc")] == ("doctor", account_doctor.GH_NOT_LOGGED_IN)
+    assert ("cursor-default", "pc") not in held_rows
+    assert "gh auth login" in flagged["claude-default@pc"]
+    assert "claude-bot" in flagged["claude-default@pc"]
+    assert "pc" in flagged["claude-default@pc"]
+
+    calls = world.gh_calls()
+    assert {bot for bot, _, _ in calls} == {"claude-bot", "codex-bot", "cursor-bot"}
+    assert all(repo == "owner/factory" for _, repo, _ in calls)
+    for _, _, names in calls:
+        assert not names & set(github_app_token.TOKEN_VARIABLES)
+
+    world.set_gh("cursor-bot", stdout=f"{gh_out_canary}\n", code=0)
+    assert world.doctor() == 0
+    assert world.rows()[("cursor-default", "pc")].status == "ok"
+
+    world.set_gh("cursor-bot", stdout="timeout\n", code=0)
+    assert world.doctor() == 0
+    assert world.rows()[("cursor-default", "pc")].status == "ok"
+    with contextlib.closing(connect(world.db)) as connection:
+        assert ("cursor-default", "pc") not in {(a, d) for a, d, *_ in holds(connection)}
+        assert connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        dump = "\n".join(connection.iterdump()).encode()
+
+    printed = capsys.readouterr()
+    surfaces = {
+        "iterdump": dump,
+        "orch.db": world.db.read_bytes(),
+        "stdout": printed.out.encode(),
+        "stderr": printed.err.encode(),
+    }
+    for canary in (gh_err_canary, gh_out_canary, *gh_token_canaries.values()):
+        for name, data in surfaces.items():
+            assert canary.encode() not in data, f"{canary} reached {name}"
+
+    world.set_gh("claude-bot", stdout="success\n", code=0)
+    world.set_gh("codex-bot", stdout="success\n", code=0)
+    world.set_gh("cursor-bot", stdout="success\n", code=0)
+    assert world.doctor() == 0
+    rows = world.rows()
+    for account in ("claude-default", "claude-b", "codex-default", "cursor-default"):
+        assert rows[(account, "pc")].status == "ok"
+    with contextlib.closing(connect(world.db)) as connection:
+        held_pairs = {(a, d) for a, d, *_ in holds(connection)}
+        flagged_ids = {row[1] for row in attention_rows(connection)}
+    for account in ("claude-default", "claude-b", "codex-default"):
+        assert (account, "pc") not in held_pairs
+        assert f"{account}@pc" not in flagged_ids
+
+
+def test_doctor_detects_missing_gh_binary_end_to_end(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("lib.self_deploy.own_repo", lambda *_: "owner/factory")
+    (world.bin / "gh").unlink()
+    tools = world.tmp / "no-gh-tools"
+    tools.mkdir()
+    for tool in ("sh", "bash", "env", "cat", "cut", "tr"):
+        resolved = shutil.which(tool)
+        assert resolved is not None
+        (tools / tool).symlink_to(resolved)
+    world.profile(f"export PATH={world.bin}:{tools}\n")
+
+    assert world.doctor() == 0
+    rows = world.rows()
+    for account in ("claude-default", "claude-b", "codex-default", "cursor-default"):
+        assert (rows[(account, "pc")].status, rows[(account, "pc")].detail) == (
+            "signed-out", account_doctor.GH_CLI_NOT_FOUND)
+    with contextlib.closing(connect(world.db)) as connection:
+        held_rows = {(a, d): (src, reason) for a, d, _, src, reason in holds(connection)}
+        flagged = {row[1]: str(row[3]) for row in attention_rows(connection)}
+    for account, bot in (
+        ("claude-default", "claude-bot"),
+        ("claude-b", "claude-bot"),
+        ("codex-default", "codex-bot"),
+        ("cursor-default", "cursor-bot"),
+    ):
+        assert held_rows[(account, "pc")] == ("doctor", account_doctor.GH_CLI_NOT_FOUND)
+        assert f"install gh for {bot} on pc" in flagged[f"{account}@pc"]

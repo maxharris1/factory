@@ -52,6 +52,8 @@ DETAILS = (
     account_doctor.EXIT_NONZERO,
     account_doctor.PARTIAL_LOGIN,
     account_doctor.CLI_NOT_FOUND,
+    account_doctor.GH_NOT_LOGGED_IN,
+    account_doctor.GH_CLI_NOT_FOUND,
     account_doctor.NO_IDENTITY,
     account_doctor.TOKEN_AUTH,
     account_doctor.CODEX_API_KEY,

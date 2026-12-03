@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from lib import attention, epoch, lane_limit
+from lib.github_app_token import TOKEN_VARIABLES as GH_TOKEN_VARIABLES
 from lib.harness_env import account_tokens, harness_env
 from lib.harnesses.gemini import AUTH_OVERRIDES as GEMINI_AUTH_OVERRIDES, UNSET as _GEMINI_UNSET
 from lib.machines_yml import Device, MachinesConfig
@@ -97,8 +98,14 @@ NOT_UNDERSTOOD = "status reply not understood"
 EXIT_NONZERO = "status command exited nonzero"
 PARTIAL_LOGIN = "partly signed in"
 CLI_NOT_FOUND = "harness CLI not found"
+GH_NOT_LOGGED_IN = "gh auth missing or expired"
+GH_CLI_NOT_FOUND = "gh CLI not found"
 COMMAND_NOT_FOUND = 127
 _INCONCLUSIVE = frozenset({NOT_UNDERSTOOD, EXIT_NONZERO})
+_HOLD_DETAILS = frozenset({NOT_LOGGED_IN, GH_NOT_LOGGED_IN, GH_CLI_NOT_FOUND})
+_GH_STATES: dict[str, str] = {"success": "", "none": GH_NOT_LOGGED_IN, "error": GH_NOT_LOGGED_IN}
+_GH_JQ = '[.hosts["github.com"][]? | .state] | first // "none"'
+_GH_UNSET = "".join(f" -u {name}" for name in GH_TOKEN_VARIABLES)
 NO_IDENTITY = "sign-in names no org and email"
 TOKEN_AUTH = "auth from a token variable, not the account folder"
 CODEX_API_KEY = "api key, not a ChatGPT sign-in"
@@ -114,6 +121,7 @@ AUTHENTICATION_FAILED = "authentication_failed"
 
 _BEGIN = b"ORCH-ACCOUNTS-BEGIN"
 _FRAME = re.compile(rb"ORCH-ACCOUNT (\d+) (\d+)")
+_GH_FRAME = re.compile(rb"ORCH-GH (\d+) ([a-z]+)")
 _STDERR = b"ORCH-ACCOUNT-STDERR"
 _SIGNED_OUT = {
     "claude": re.compile(r"OAuth session expired|not logged in|run /login", re.IGNORECASE),
@@ -155,6 +163,7 @@ class Probe:
     subscription_type: str | None
     fingerprint: str | None
     detail: str
+    gh: str = ""
 
 
 @dataclass(frozen=True)
@@ -329,6 +338,14 @@ def parse_gemini(account: str, device: str, code: int, stdout: bytes, stderr: by
     return Probe(account, device, "gemini", True, False, None, None, None, NOT_UNDERSTOOD)
 
 
+def parse_gh(code: int, state: str | None) -> str:
+    if code == COMMAND_NOT_FOUND:
+        return GH_CLI_NOT_FOUND
+    if code != 0 or state is None:
+        return ""
+    return _GH_STATES.get(state, "")
+
+
 def _ignoring_stderr(parse: Callable[[str, str, int, bytes], Probe]) -> Callable[[str, str, int, bytes, bytes], Probe]:
     return lambda account, device, code, stdout, _stderr: parse(account, device, code, stdout)
 
@@ -356,7 +373,14 @@ _STATUS: dict[Harness, _Status] = {
 ACCOUNT_TOKEN_VARIABLES = tuple(name for status in _STATUS.values() for name in status.token_variables)
 
 
-def status_script(harness: Harness, homes: Sequence[str | None], *, drop_profile_login: bool = True) -> str:
+def status_script(
+    harness: Harness,
+    homes: Sequence[str | None],
+    *,
+    drop_profile_login: bool = True,
+    bot: str | None = None,
+    repo: str | None = None,
+) -> str:
     status = _STATUS[harness]
     streams = {"drop": "2>/dev/null", "merge": "2>&1", "split": '2>"$err"'}[status.stderr]
     split = status.stderr == "split"
@@ -368,11 +392,21 @@ def status_script(harness: Harness, homes: Sequence[str | None], *, drop_profile
         + f"printf '\\nORCH-ACCOUNT %d %d\\n' {index} \"$code\";"
         for index, home in enumerate(homes)
     ]
+    gh_calls: list[str] = []
+    if repo:
+        assigns = ("" if bot is None else f" ORCH_JOB_BOT={shlex.quote(bot)}") + f" GH_REPO={shlex.quote(repo)}"
+        gh_calls.append(
+            f"code=0; s=$(env{_GH_UNSET}{assigns} gh auth status --active --hostname github.com "
+            f"--json hosts --jq {shlex.quote(_GH_JQ)} </dev/null 2>/dev/null) || code=$?; "
+            "case \"$s\" in success|error|timeout|none) ;; *) s=unclear;; esac; "
+            "printf '\\nORCH-GH %d %s\\n' \"$code\" \"$s\";"
+        )
     inner = " ".join([
         f"{_UNTRACE}set +e;",
         *([f"unset {' '.join(ACCOUNT_TOKEN_VARIABLES)} {status.home_variable};"] if drop_profile_login else []),
         f"printf '\\n%s\\n' {_BEGIN.decode()};",
         *calls,
+        *gh_calls,
     ])
     return _login(inner, "orch-accounts", ())
 
@@ -402,6 +436,23 @@ def _replies(stdout: bytes, count: int, *, split: bool = False) -> dict[int, tup
     return replies
 
 
+def _gh_reply(stdout: bytes, count: int) -> tuple[int, str] | None:
+    lines = stdout.split(b"\n")
+    if _BEGIN not in lines:
+        return None
+    seen = 0
+    for line in lines[lines.index(_BEGIN) + 1:]:
+        if seen < count:
+            frame = _FRAME.fullmatch(line)
+            if frame and int(frame[1]) == seen:
+                seen += 1
+            continue
+        matched = _GH_FRAME.fullmatch(line)
+        if matched:
+            return int(matched[1]), matched[2].decode("ascii")
+    return None
+
+
 def _unreached(account: str, device: str, harness: Harness, detail: str) -> Probe:
     return Probe(account, device, harness, False, False, None, None, None, detail)
 
@@ -419,8 +470,10 @@ def ssh_argv(device: Device, harness: str, script: str, *, tty: bool = False) ->
             device.ssh_alias_for(harness), script]
 
 
-def probe(transport: ByteTransport, config: MachinesConfig, device: Device, harness: Harness) -> list[Probe]:
-    return _probe_accounts(transport, config, device, harness, config.accounts_on(device.name, harness))
+def probe(
+    transport: ByteTransport, config: MachinesConfig, device: Device, harness: Harness, *, repo: str | None = None
+) -> list[Probe]:
+    return _probe_accounts(transport, config, device, harness, config.accounts_on(device.name, harness), repo=repo)
 
 
 def _probe_accounts(
@@ -431,6 +484,7 @@ def _probe_accounts(
     accounts: Sequence[str],
     *,
     drop_profile_login: bool = True,
+    repo: str | None = None,
 ) -> list[Probe]:
     if not accounts:
         return []
@@ -438,14 +492,20 @@ def _probe_accounts(
     if detail is not None:
         return [_unreached(account, device.name, harness, detail) for account in accounts]
     script = status_script(
-        harness, [config.account_home(device.name, harness, account) for account in accounts], drop_profile_login=drop_profile_login
+        harness,
+        [config.account_home(device.name, harness, account) for account in accounts],
+        drop_profile_login=drop_profile_login,
+        bot=device.harnesses.get(harness),
+        repo=repo,
     )
     exchanged = transport.exchange(ssh_argv(device, harness, script), timeout=PROBE_TIMEOUT_SECONDS)
     if exchanged.timed_out or exchanged.code == SSH_UNREACHABLE:
         return [_unreached(account, device.name, harness, SSH_DOWN) for account in accounts]
     replies = _replies(exchanged.stdout, len(accounts), split=_STATUS[harness].stderr == "split")
+    gh_frame = _gh_reply(exchanged.stdout, len(accounts)) if repo else None
+    gh = parse_gh(*gh_frame) if gh_frame is not None else ""
     return [
-        _read(harness, account, device.name, *replies[index]) if index in replies
+        replace(_read(harness, account, device.name, *replies[index]), gh=gh) if index in replies
         else _unreached(account, device.name, harness, NO_REPLY)
         for index, account in enumerate(accounts)
     ]
@@ -554,9 +614,14 @@ def judge(probes: Sequence[Probe], now: float) -> list[SignIn]:
     for row in identified:
         accounts[row.fingerprint].add(row.account)
         devices[row.account][row.device] = row.fingerprint
-    return [
+    checked = [
         _mismatch(row, accounts, devices) if row.status == "ok" and row.fingerprint is not None else row
         for row in rows
+    ]
+    return [
+        replace(row, status="signed-out", fingerprint=None, detail=probe.gh)
+        if row.status == "ok" and probe.gh else row
+        for probe, row in zip(probes, checked)
     ]
 
 
@@ -575,6 +640,12 @@ _STEP: dict[Status, str] = {
 _DETAIL_STEP = {
     TOKEN_AUTH: "remove the token export from {login}'s login profile on {device}" + _THEN,
     CLI_NOT_FOUND: "install the {harness} CLI for {login} on {device}" + _THEN,
+    GH_NOT_LOGGED_IN: (
+        f"sign {{login}} in to gh on {{device}}: env{_GH_UNSET} gh auth login; "
+        "a bot on the GitHub App instead needs its app-token gh wrapper and an unexpired token "
+        "(deploy/app-token-service.sh install-harness, factory-app-token.timer)"
+    ) + _THEN,
+    GH_CLI_NOT_FOUND: "install gh for {login} on {device}" + _THEN,
 }
 
 
@@ -825,7 +896,7 @@ def write(
         )
         connection.executemany(_HOLD, [
             (row.account, row.device, probed_at, "doctor", row.detail)
-            for row in rows if row.status == "signed-out" and row.detail == NOT_LOGGED_IN
+            for row in rows if row.status == "signed-out" and row.detail in _HOLD_DETAILS
         ])
         connection.executemany(
             f"DELETE FROM {HOLDS} WHERE account = ? AND device = ? AND seen < ?",
@@ -864,10 +935,10 @@ def take_unannounced(connection: sqlite3.Connection, config: MachinesConfig) -> 
     ]
 
 
-def observe(config: MachinesConfig, transport: ByteTransport, now: float) -> list[SignIn]:
+def observe(config: MachinesConfig, transport: ByteTransport, now: float, *, repo: str | None = None) -> list[SignIn]:
     pairs = [(device, harness) for device in config.devices for harness in _STATUS]
     with ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
-        probed = list(pool.map(lambda pair: probe(transport, config, *pair), pairs))
+        probed = list(pool.map(lambda pair: probe(transport, config, *pair, repo=repo), pairs))
     return judge([item for items in probed for item in items], now)
 
 
@@ -880,6 +951,6 @@ def run(
     *,
     deliberate: tuple[str, str] | None = None,
 ) -> list[SignIn]:
-    rows = observe(config, transport, now)
+    rows = observe(config, transport, now, repo=repo)
     write(connection, rows, config, repo, now, deliberate=deliberate)
     return rows

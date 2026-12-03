@@ -110,7 +110,9 @@ class Runner:
         config, _ = load_machines_yml(self.machines)
         if config is None:
             raise ValueError("machines.yml is invalid")
-        before = self._others(config, attempt, account_doctor.observe(config, self.transport, self.clock()))
+        before = self._others(
+            config, attempt, account_doctor.observe(config, self.transport, self.clock(), repo=self.repo)
+        )
         end = self._session(attempt)
         self._publish(attempt.request.id, {"state": "verifying"})
         outcome, new = self._verdict(config, attempt, before, end)
@@ -176,7 +178,7 @@ class Runner:
     def _verdict(self, config: MachinesConfig, attempt: Attempt, before: Mapping[str, SignIn],
                  end: End) -> tuple[Outcome, str | None]:
         now = self.clock()
-        rows = account_doctor.observe(config, self.transport, now)
+        rows = account_doctor.observe(config, self.transport, now, repo=self.repo)
         after = self._others(config, attempt, rows)
         at = next((index for index, row in enumerate(rows) if (row.account, row.device) ==
                    (attempt.request.account, attempt.device.name)), None)

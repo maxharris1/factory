@@ -106,7 +106,7 @@ def test_the_scheduled_pass_runs_no_login_command_and_moves_no_reply(tmp_path: P
             accounts = config.accounts_on(device.name, harness)
             homes = [config.account_home(device.name, harness, account) for account in accounts]
             if accounts:
-                script = account_doctor.status_script(harness, homes)
+                script = account_doctor.status_script(harness, homes, bot=device.harnesses.get(harness), repo=REPO)
                 allowed.add((tuple(account_doctor.ssh_argv(device, harness, script)), b""))
             if harness in usage_refresh.READERS:
                 reader = usage_refresh.READERS[harness]
