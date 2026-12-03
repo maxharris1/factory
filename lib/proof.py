@@ -64,14 +64,6 @@ _CODE_CUE_PREFIX = re.compile(
     r"\b(?:tests?|assertions?|cases?|specs?|checks?|asserts|verifies|confirms)\s*[:=\-(]?\s*$",
     re.IGNORECASE,
 )
-_TEST_IDENT = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"test_[A-Za-z0-9_]+"
-    r"|[A-Za-z0-9_]+_test"
-    r"|Test[A-Z][A-Za-z0-9_]*"
-    r"|test[A-Z][A-Za-z0-9_]*"
-    r")(?![A-Za-z0-9_])"
-)
 _BARE_TEST_OR_FILE = re.compile(
     r"(?<![A-Za-z0-9_])(?:"
     r"[A-Za-z0-9_./-]+::[A-Za-z0-9_.:-]+"
@@ -82,8 +74,13 @@ _BARE_TEST_OR_FILE = re.compile(
     r"|test[A-Z][A-Za-z0-9_]*"
     r")(?![A-Za-z0-9_])"
 )
-_CLAUSE_BREAK = re.compile(r"[.;,!?\n—–]")
-_PROSE_CLAUSE = re.compile(r"[.;!?\n—–]+")
+_PROSE_CLAUSE = re.compile(r"[.;!?\n—–]+|:\s+")
+_EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]")
+_QUOTED_TITLE = re.compile(r'(?<!\w)"([^"\n]{2,})"|(?<!\w)\'([^\'\n]{2,})\'(?!\w)|“([^”\n]{2,})”')
+_QUOTED_CUE_PREFIX = re.compile(
+    r"\b(?:tests?|assertions?|cases?|specs?|checks?|it|describe)\s*[:=\-(]?\s*$",
+    re.IGNORECASE,
+)
 _HEADING = "proof"
 _MARKDOWN = MarkdownIt("commonmark")
 
@@ -115,25 +112,52 @@ _SHARED_REF = re.compile(
 _SHARED_REF_BRIDGE = re.compile(
     r"(?:\b(?:same(?:\s+as)?|"
     r"(?:covered|proven|proved|verified|tested|shown|validated|included)\s+(?:by|in|under|with)|"
-    r"see|reuses?|shares?|shared|from|in|per|via)\s+)?"
+    r"see|reuses?|shares?|shared|using|uses?|from|in|per|via|with|under|by)\s+)?"
     r"(?:\bthe\s+)?$",
     re.IGNORECASE,
 )
+_REF_BRIDGE_VERB = (
+    r"(?:covered|covers?|cover|verified|verif(?:y|ies)|tested|tests?|test|"
+    r"proven|proved|proves?|prove|validated|validates?|validate|shown|shows?|show|"
+    r"included|includes?|include|uses?|using|used|reuses?|reusing|reused|"
+    r"shares?|sharing|shared|checks?|checked|checking|part)"
+)
+_REF_BRIDGE_PREP = r"(?:by|in|from|with|under|into|of|as|via|per|for)"
+_REF_DET = r"(?:the|a|an|this|that)"
 _REF_NEG_PREFIX = re.compile(
     r"\b(?:"
-    r"not|no|never|neither|nor|without|none|cannot|"
-    r"(?:can|doesn|don|didn|isn|aren|wasn|weren|won|wouldn|shouldn|couldn|hasn|haven|hadn)['’]t|"
-    r"unable\s+to|fails?\s+to|failed\s+to|"
-    r"excluded|omitted|missing\s+from|absent\s+from|"
-    r"separate|different|unlike|outside|skipped|failed|failing|"
-    r"uncovered|untested|unproven|unproved"
-    r")\b",
+    r"(?:"
+    r"not(?:\s+(?:yet|still|currently|actually|really))?"
+    r"|never(?:\s+(?:been|yet))?"
+    r"|no(?:\s+longer)?"
+    r"|neither|nor|without"
+    r"|(?:does|did|do|is|are|was|were|has|have|had|can|could|will|would|should|may|might)\s+not"
+    r"(?:\s+(?:yet|still|currently|actually|really|be|been|have))?"
+    r"|cannot(?:\s+(?:be|have))?"
+    r"|(?:can|doesn|don|didn|isn|aren|wasn|weren|won|wouldn|shouldn|couldn|hasn|haven|hadn)['’]t"
+    r"(?:\s+(?:yet|still|currently|be|been|have))?"
+    r"|(?:unable|fails?|failed|failing)\s+to(?:\s+(?:be|have))?"
+    r")(?:\s+" + _REF_BRIDGE_VERB + r")?(?:\s+" + _REF_BRIDGE_PREP + r")?(?:\s+" + _REF_DET + r")?"
+    r"|(?:excluded|omitted|missing|absent|separate|different|removed|dropped)\s+(?:from|in|of)(?:\s+" + _REF_DET + r")?"
+    r"|(?:failed|failing|skipped|untested|uncovered|unverified|unproven|unproved)\s+(?:in|by|under|during|on|from)(?:\s+" + _REF_DET + r")?"
+    r"|(?:separate|different|unlike|outside(?:\s+of)?)(?:\s+" + _REF_DET + r")?"
+    r")\s+$",
     re.IGNORECASE,
+)
+_REF_STATUS_END = (
+    r"(?=\s*(?:$|[)\]\.,;!\n—–]|-(?!\w))"
+    r"|\s+(?:from|in|by|here|yet|above|because|since|due\s+to)\b)"
 )
 _REF_NEG_SUFFIX = re.compile(
     r"^\s*(?:"
     r"(?:[^.,;!\n]*?)\?(?=\s|$)"
-    r"|(?:[\(\[,]\s*|[—–-]\s*)(?:(?:not\s+(?:yet\s+)?|(?:does|did|do|can|will|would|could|should)\s+not\s+|(?:doesn|didn|don|can|won|wouldn|couldn|shouldn)['’]t\s+|cannot\s+|never\s+)(?:covered|covers?|verified|verif(?:y|ies)|tested|tests?|proven|proved|proves?|included|includes?|applicable|runs?|ran|in\b)|uncovered|untested|unverified|skipped|failed|failing|omitted|excluded|missing)\b"
+    r"|(?:[\(\[,]\s*|[—–-]\s*)(?:"
+    r"(?:not\s+(?:yet\s+)?|(?:does|did|do|can|will|would|could|should)\s+not\s+"
+    r"|(?:doesn|didn|don|can|won|wouldn|couldn|shouldn)['’]t\s+|cannot\s+|never\s+)"
+    r"(?:covered|covers?|verified|verif(?:y|ies)|tested|tests?|proven|proved|proves?|"
+    r"included|includes?|applicable|runs?|ran|in)\b"
+    r"|(?:uncovered|untested|unverified|skipped|failed|failing|omitted|excluded|missing)" + _REF_STATUS_END
+    + r")"
     r"|(?:\([^)]*\)\s*)?(?:"
     r"(?:does|did|do|will|would|could|should|can|may|might)\s+not"
     r"|cannot"
@@ -145,56 +169,176 @@ _REF_NEG_SUFFIX = re.compile(
     r")",
     re.IGNORECASE,
 )
-_META_CUE_WORDS = frozenset({
-    "asserts", "asserting", "assertion",
-    "checks", "checking",
-    "verifies", "verifying",
-    "tests", "testing", "test",
-    "confirms", "confirming",
-    "validates", "validating",
-    "proves", "proving",
-    "ensures", "ensuring",
-    "covers", "covering",
-    "exercises", "exercising",
-    "case", "spec",
-})
-_BEHAVIORAL_CUE_WORDS = frozenset({
-    "rejects", "accepts", "blocks", "allows", "requires", "returns",
-    "raises", "throws", "prevents", "enforces", "preserves",
-})
-_ASSERTION_CUE = re.compile(
-    r"\b(?:" + "|".join(sorted(_META_CUE_WORDS | _BEHAVIORAL_CUE_WORDS)) + r")\b",
+_RUNNER_CMD = re.compile(
+    r"^\s*(?:(?:env\s+)?(?:[A-Z_][A-Z0-9_]*=\S+\s+)*)?"
+    r"(?:"
+    r"(?:pytest|vitest|jest|mocha|unittest|rspec|phpunit|tox|nox|ctest)(?:\s*(?:$|(?:-\S+|\b(?:run|test|exec|check)\b).*))"
+    r"|(?:python3?|uv|pip|npm|npx|yarn|pnpm|node|cargo|go|make|bundle|dotnet|mvn|gradle|bazel|sh|bash)"
+    r"\s+(?:-\S+|\b(?:run|test|exec|check|build|lint|pytest|vitest|jest|mocha)\b).*"
+    r")\s*$",
     re.IGNORECASE,
 )
-_SHARED_FILLER = _META_CUE_WORDS | frozenset({
-    "assert", "assertions", "check", "verify", "confirm", "confirmed", "validate", "validated",
-    "prove", "ensure", "cover", "exercise", "cases", "specs", "suite", "suites",
+_ENV_ONLY_PHRASE = re.compile(
+    r"^(?:"
+    r"(?:on|in|at|from|under|with)\s+(?:(?:my|the|a|an|our|this|local|remote|ci|github|dev|staging|prod)\s+)*"
+    r"(?:machine|laptop|box|host|mac|linux|windows|pc|computer|desktop|workstation|ci|pipeline|runner|workflow|env|environment|branch|setup)"
+    r"|locally|here|above|below|cleanly|properly|correctly|successfully|fine|well|ok|okay"
+    r")$",
+    re.IGNORECASE,
+)
+_GENERIC_SUBJECT = (
+    r"(?:(?:all|both|every|each|the|this|that|these|those|our|my|whole|full|entire|"
+    r"new|existing|relevant|associated|above|shared|unit|integration|e2e|end-to-end|automated|local|ci|\d+)\s+){0,4}"
+    r"(?:tests?|test\s+suites?|suites?|checks?|specs?|cases?|assertions?|runs?|commands?|builds?|"
+    r"linters?|workflows?|pipelines?|verifications?|validations?|proofs?|results?|outputs?|ci|"
+    r"everything|nothing|it|this|that|they|all|both|none|"
+    r"(?:no|zero|0)\s+(?:errors?|failures?|issues?|warnings?|regressions?|problems?))"
+)
+_STATUS_COPULA_ADJS = (
+    r"(?:good|fine|great|nice|awesome|solid|ok|okay|green|clean(?:ly)?|done|ready|"
+    r"passing|passed|failing|failed|working|successful(?:ly)?|complete(?:d)?|finished|"
+    r"verified|validated|confirmed|checked|tested|covered|proven|proved|satisfied|met|handled|"
+    r"free\s+of\s+(?:errors?|failures?|issues?|regressions?)|"
+    r"here|above|locally|in\s+ci|on\s+(?:my|the|a|local)\s+\w+)"
+)
+_GENERIC_STATUS_CLAUSE = re.compile(
+    r"^" + _GENERIC_SUBJECT +
+    r"(?:\s+(?:on|in|for|from|of|with|during|under|at)\s+(?:[A-Za-z0-9_./'-]+\s+){0,4}[A-Za-z0-9_./'-]+)?"
+    r"(?:"
+    r"(?:\s+(?:have|has|had|are|is|was|were|be|been|can|could|will|would|should|did|do|does|"
+    r"not|never|all|also|already|just|still|now|cleanly|properly|correctly|completely|fully|successfully|locally|fine|well|ok|okay)){0,3}"
+    r"\s+(?:pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|succeed(?:s|ed|ing)?|complet(?:e|es|ed|ing)|finish(?:es|ed|ing)?|"
+    r"ran|runs?|running|execut(?:e|es|ed|ing)|work(?:s|ed|ing)?|occur(?:s|red|ring)?|"
+    r"verified|validated|confirmed|checked|tested|covered|proven|proved|satisfied|met|handled)"
+    r"|(?:\s+(?:have|has|had|can|could|will|would|should|all|also|already|just|still|now)){0,2}"
+    r"\s+(?:is|are|was|were|be|been|stay(?:s|ed)?|remain(?:s|ed)?|look(?:s|ed)?|seem(?:s|ed)?|appear(?:s|ed)?)"
+    r"\s+(?:all\s+)?(?:not\s+)?" + _STATUS_COPULA_ADJS +
+    r")\b",
+    re.IGNORECASE,
+)
+_SUBJECTLESS_STATUS_CLAUSE = re.compile(
+    r"^(?:"
+    r"(?:ran|runs?|running|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|succeed(?:s|ed|ing)?|"
+    r"complet(?:e|es|ed|ing)|finish(?:es|ed|ing)?|execut(?:e|es|ed|ing)|work(?:s|ed|ing)?|"
+    r"verified|validated|confirmed|checked|tested|covered|proven|proved|skipped|done|ok|okay|green|clean(?:ly)?)"
+    r"(?=\s*(?:$|(?:cleanly|properly|correctly|completely|fully|successfully|well|fine|ok|okay|"
+    r"locally|here|above|now|already|again|with\s+(?:no|zero|0|\d+)\s+(?:errors?|failures?|issues?|warnings?)|"
+    r"without\s+(?:errors?|failures?|issues?|warnings?)|"
+    r"in\s+(?:ci|local|prod|staging|dev|docker|github|actions)|"
+    r"on\s+(?:my|the|a|our|local|ci)\s+\w+|at\s+all)\b))"
+    r"|looks?\s+(?:good|fine|great|ok|okay|clean|solid)|lgtm|sounds?\s+good|all\s+good|good\s+to\s+go|"
+    r"ready\s+(?:to\s+(?:merge|ship|land|go)|for\s+review)\b|"
+    r"(?:totally|very|pretty|super)\s+(?:good|fine|great|nice|awesome|clean|ok|okay|solid)|"
+    r"(?:awesome|great|nice|perfect|sweet)(?:\s*$|\s+(?:on|in|locally|here)\b)"
+    r"|(?:with\s+)?(?:no|zero|0)\s+(?:errors?|failures?|issues?|warnings?|regressions?|problems?)"
+    r"(?=\s*(?:$|(?:(?:were|was|are|is|have\s+been|had\s+been)\s+)?(?:found|reported|seen|detected|observed|occurred)\b|"
+    r"locally\b|here\b|in\s+ci\b|on\s+(?:my|the|a|local)\s+\w+|at\s+all\b))"
+    r"|\d+\s+(?:passed|passing|failed|failing|tests?|checks?|specs?|cases?|assertions?)\b"
+    r"|see\s+(?:the\s+)?(?:output|above|below|logs?|results?|run|command|tests?|suite)\b"
+    r"|as\s+shown\s+above\b"
+    r")",
+    re.IGNORECASE,
+)
+_META_LEAD = re.compile(
+    r"^(?:(?:(?:the|this|these|our|above|shared)\s+)?(?:tests?|test\s+suite|suite|checks?|specs?|cases?|assertions?|it)\s+)?"
+    r"(?:asserts?|asserting|checks?|checking|verif(?:y|ies|ying)|confirms?|confirming|"
+    r"validat(?:e|es|ing)|prov(?:e|es|ing)|ensur(?:e|es|ing)|covers?|covering|"
+    r"exercis(?:e|es|ing)|tests?|testing)"
+    r"(?:\s+(?:that|whether|how|for))?\s+",
+    re.IGNORECASE,
+)
+_NON_ASSERTION_OBJECT_START = re.compile(
+    r"^(?:on|in|at|locally|here|above|is|are|was|were|be|been|have|has|had|do|does|did|"
+    r"can|could|will|would|should|passed|failed|completed|finished|succeeded|ran|worked|looked)\b",
+    re.IGNORECASE,
+)
+_IRREGULAR_PARTICIPLES = (
+    r"kept|sent|built|bound|found|caught|hidden|written|thrown|shown|taken|given|"
+    r"chosen|frozen|broken|spoken|stolen|driven|drawn|held|left|lost|read|set|reset|"
+    r"cut|split|shut|hit|put|paid|made|sold|told|spent|lent|meant|dealt|felt|swept|"
+    r"undone|overridden|forgiven|forbidden|forgotten|withdrawn|rebuilt|rewritten|unset|upheld"
+)
+_STATUS_PARTICIPLES = frozenset({
+    "passed", "failed", "succeeded", "completed", "finished", "verified", "tested",
+    "checked", "validated", "confirmed", "covered", "proven", "proved", "satisfied",
+    "met", "handled", "done", "green", "clean", "good", "fine", "great", "nice",
+    "awesome", "ready", "working", "passing", "failing", "running", "executed",
+})
+_PASSIVE_PREDICATE = re.compile(
+    r"\b(?:is|are|was|were|be|been|gets?|remains?)\s+"
+    r"(?:(?:not|never|still|always|properly|correctly|automatically|safely|cleanly|silently|explicitly|strictly|only)\s+){0,2}"
+    r"([a-z]{3,}(?:ed|en)|" + _IRREGULAR_PARTICIPLES + r")\b",
+    re.IGNORECASE,
+)
+_OUTCOME_VERBS = frozenset({
+    "pass", "fail", "succeed", "complete", "finish", "work", "run", "execute",
+    "stay", "remain", "look", "seem", "appear", "be", "have", "do",
+})
+_DOMAIN_FAIL_VERB = re.compile(r"\bfails?\b", re.IGNORECASE)
+_DOMAIN_OVERLAP_NOUNS = frozenset({
+    "output", "outputs", "entry", "entries", "block", "blocks", "command", "commands",
+    "section", "sections", "criterion", "criteria", "proof", "proofs",
+    "error", "errors", "failure", "failures", "issue", "issues", "result", "results",
+})
+_MODAL_PREDICATE = re.compile(
+    r"\b(?:cannot|can['’]t|must(?:\s+not)?|mustn['’]t|should(?:\s+not)?|shouldn['’]t|"
+    r"will(?:\s+not)?|won['’]t|may(?:\s+not)?|shall(?:\s+not)?|"
+    r"(?:do|does|did)\s+not|(?:don|doesn|didn)['’]t|never)\s+"
+    r"(?:(?:be|have|still|also|only|always)\s+){0,2}([a-z]{2,})\b",
+    re.IGNORECASE,
+)
+_BEHAVIORAL_VERB = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|accept(?:s|ed|ing)?|block(?:s|ed|ing)?|"
+    r"allow(?:s|ed|ing)?|den(?:y|ies|ied|ying)|forbid(?:s|den|ding)?|requir(?:e|es|ed|ing)|"
+    r"return(?:s|ed|ing)?|rais(?:e|es|ed|ing)|throw(?:s|n|ing)?|threw|prevent(?:s|ed|ing)?|"
+    r"enforc(?:e|es|ed|ing)|preserv(?:e|es|ed|ing)|strip(?:s|ped|ping)?|ignor(?:e|es|ed|ing)|"
+    r"skip(?:s|ped|ping)?|pars(?:e|es|ed|ing)|bind(?:s|ing)?|bound|resolv(?:e|es|ed|ing)|"
+    r"exclud(?:e|es|ed|ing)|includ(?:e|es|ed|ing)|omit(?:s|ted|ting)?|drop(?:s|ped|ping)?|"
+    r"keep(?:s|ing)?|kept|redirect(?:s|ed|ing)?|expir(?:e|es|ed|ing)|retr(?:y|ies|ied|ying)|"
+    r"persist(?:s|ed|ing)?|hash(?:es|ed|ing)?|encrypt(?:s|ed|ing)?|decrypt(?:s|ed|ing)?|"
+    r"filter(?:s|ed|ing)?|sort(?:s|ed|ing)?|limit(?:s|ed|ing)?|waiv(?:e|es|ed|ing)|"
+    r"sanitiz(?:e|es|ed|ing)|escap(?:e|es|ed|ing)|truncat(?:e|es|ed|ing)|normaliz(?:e|es|ed|ing)|"
+    r"dedup(?:e|es|ed|ing|licat(?:e|es|ed|ing))|invalidat(?:e|es|ed|ing)|throttl(?:e|es|ed|ing)|"
+    r"emit(?:s|ted|ting)?|revok(?:e|es|ed|ing)|rotat(?:e|es|ed|ing)|merg(?:e|es|ed|ing)|"
+    r"encod(?:e|es|ed|ing)|decod(?:e|es|ed|ing)|serializ(?:e|es|ed|ing)|deserializ(?:e|es|ed|ing)"
+    r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_SHARED_FILLER = frozenset({
+    "assert", "asserts", "asserting", "assertion", "assertions",
+    "check", "checks", "checking", "verify", "verifies", "verifying",
+    "confirm", "confirms", "confirming", "confirmed", "validate", "validates", "validating", "validated",
+    "prove", "proves", "proving", "ensure", "ensures", "ensuring",
+    "cover", "covers", "covering", "exercise", "exercises", "exercising",
+    "test", "tests", "testing", "case", "cases", "spec", "specs", "suite", "suites",
     "covered", "verified", "proven", "proved", "tested", "same", "see", "uses", "using",
     "reuses", "reuse", "shares", "share", "shared", "included", "shown",
-    "run", "runs", "block", "command", "output", "above", "below", "top", "level",
+    "run", "runs", "ran", "block", "command", "output", "above", "below", "top", "level",
     "review", "qa", "proof", "entry", "entries", "section", "criterion", "criteria",
-    "verification", "execution",
+    "verification", "execution", "execute", "executed", "complete", "completed", "finish", "finished",
     "all", "everything", "nothing", "something", "anything", "both", "each", "every",
     "either", "neither", "none", "zero", "whole", "full", "entire", "some", "any",
     "many", "much", "most", "more", "other", "others", "such", "here", "there",
-    "also", "too", "still", "just", "only", "very", "well",
+    "also", "too", "still", "just", "only", "very", "well", "local", "locally", "ready",
     "passed", "passes", "pass", "passing", "failed", "fails", "fail", "failing",
     "failure", "failures", "error", "errors", "regression", "regressions",
     "ok", "okay", "green", "works", "working", "done", "clean", "cleanly",
     "succeeded", "succeeds", "success", "successfully", "result", "results",
     "properly", "correctly", "completely", "fully", "totally", "overall",
     "handled", "satisfied", "met", "issues", "issue", "looks", "good", "fine",
-    "great", "nice", "awesome", "lgtm",
+    "great", "nice", "awesome", "solid", "perfect", "sweet", "lgtm",
     "pytest", "jest", "vitest", "unittest", "mocha", "cargo", "npm", "npx",
     "yarn", "pnpm", "python", "python3", "node", "go", "make", "tox", "nox",
     "rspec", "phpunit",
     "from", "by", "in", "for", "with", "without", "per", "as", "of", "on", "to", "at",
     "into", "out", "up", "over", "under", "about", "through",
-    "the", "this", "that", "these", "those", "it", "its", "they", "them", "their", "we", "our",
+    "the", "this", "that", "these", "those", "it", "its", "they", "them", "their",
+    "we", "our", "us", "my", "me", "you", "your",
     "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
     "has", "have", "had", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
     "and", "or", "but", "nor", "not", "no", "if", "when", "while", "where",
-    "which", "who", "what", "how", "than", "then", "so", "a", "an",
+    "which", "who", "what", "how", "than", "then", "so", "a", "an", "even", "often", "between", "indeed",
 })
 
 
@@ -563,12 +707,7 @@ def _is_unverified_status(status_text: str) -> bool:
 
 
 def _is_affirmative_ref(text: str, match: re.Match[str]) -> bool:
-    prefix = text[:match.start()]
-    last_break = None
-    for brk in _CLAUSE_BREAK.finditer(prefix):
-        last_break = brk
-    clause_prefix = prefix[last_break.end():] if last_break is not None else prefix
-    if _REF_NEG_PREFIX.search(clause_prefix):
+    if _REF_NEG_PREFIX.search(text[:match.start()]):
         return False
     return _REF_NEG_SUFFIX.search(text[match.end():]) is None
 
@@ -608,16 +747,19 @@ def _extract_shared_assertion(
         found = _code_span_assertion(span.content, span.preceded_by_cue)
         if found:
             return found
-    prose = _AC_ID.sub(" ", _strip_shared_refs(body, shared_refs))
+    prose = _EMPTY_BRACKETS.sub(" ", _AC_ID.sub(" ", _strip_shared_refs(body, shared_refs)))
     bare = _BARE_TEST_OR_FILE.search(prose)
     if bare is not None:
         return bare.group(0)
+    for quoted in _QUOTED_TITLE.finditer(prose):
+        title = next(group for group in quoted.groups() if group is not None).strip()
+        preceded = bool(_QUOTED_CUE_PREFIX.search(prose[:quoted.start()]))
+        if _quoted_title_assertion(title, preceded):
+            return title
     for clause in _PROSE_CLAUSE.split(prose):
-        if not _ASSERTION_CUE.search(clause):
-            continue
-        words = list(dict.fromkeys(_substantive_words(clause)))
-        if len(words) >= 2:
-            return " ".join(words)
+        found = _prose_assertion(clause)
+        if found:
+            return found
     return ""
 
 
@@ -625,21 +767,81 @@ def _code_span_assertion(code: str, preceded_by_cue: bool) -> str:
     stripped = code.strip()
     if not stripped or _ID.fullmatch(stripped.lower()) or stripped.lower() == "unverified":
         return ""
-    if _TEST_IDENT.search(stripped):
+    if _BARE_TEST_OR_FILE.search(stripped):
         return stripped
     words = _substantive_words(stripped)
-    if (
-        not any(char.isspace() for char in stripped)
-        and not stripped.startswith("-")
-        and (_IDENT_SEP.search(stripped) or _CAMEL_CASE.search(stripped))
-        and words
-    ):
-        return stripped
-    if len(set(words)) >= 2:
-        return stripped
-    if preceded_by_cue and words:
-        return stripped
+    if not any(char.isspace() for char in stripped):
+        if stripped.startswith("-"):
+            return ""
+        if (_IDENT_SEP.search(stripped) or _CAMEL_CASE.search(stripped) or stripped.endswith("()")) and words:
+            return stripped
+        if preceded_by_cue and words:
+            return stripped
+        return ""
+    if _is_runner_command(stripped):
+        return ""
+    return stripped if _prose_assertion(stripped) else ""
+
+
+def _quoted_title_assertion(title: str, preceded_by_cue: bool = False) -> bool:
+    if not title or _is_runner_command(title) or _is_run_status_clause(title) or _ENV_ONLY_PHRASE.match(title):
+        return False
+    if _BARE_TEST_OR_FILE.search(title) or _prose_assertion(title):
+        return True
+    return preceded_by_cue and bool(_substantive_words(title))
+
+
+def _prose_assertion(clause: str) -> str:
+    cleaned = clause.strip(" \t\r\n:,-—–()[]\"'“”")
+    if not cleaned or _is_runner_command(cleaned) or _is_run_status_clause(cleaned) or _ENV_ONLY_PHRASE.match(cleaned):
+        return ""
+    meta = _META_LEAD.match(cleaned)
+    if meta is not None:
+        obj = cleaned[meta.end():].strip(" \t\r\n:,-—–()[]\"'“”")
+        if (
+            not obj
+            or _NON_ASSERTION_OBJECT_START.match(obj)
+            or _is_runner_command(obj)
+            or _is_run_status_clause(obj)
+            or _ENV_ONLY_PHRASE.match(obj)
+        ):
+            return ""
+        if _substantive_words(obj):
+            return obj
+        return ""
+    for passive in _PASSIVE_PREDICATE.finditer(cleaned):
+        participle = passive.group(1).lower()
+        if participle not in _STATUS_PARTICIPLES and participle not in _SHARED_FILLER:
+            if _has_domain_subject(cleaned[:passive.start()]):
+                return cleaned
+    for modal in _MODAL_PREDICATE.finditer(cleaned):
+        verb = modal.group(1).lower()
+        if verb not in _OUTCOME_VERBS and verb not in _SHARED_FILLER:
+            if _has_domain_subject(cleaned[:modal.start()]):
+                return cleaned
+    behavioral = _BEHAVIORAL_VERB.search(cleaned)
+    if behavioral is not None:
+        verb_word = behavioral.group(0).lower()
+        if any(word != verb_word for word in _substantive_words(cleaned)):
+            return cleaned
+    fail_match = _DOMAIN_FAIL_VERB.search(cleaned)
+    if fail_match is not None and _has_domain_subject(cleaned[:fail_match.start()]):
+        return cleaned
     return ""
+
+
+def _has_domain_subject(subject: str) -> bool:
+    if _substantive_words(subject):
+        return True
+    return any(word in _DOMAIN_OVERLAP_NOUNS for word in _WORD_PART.findall(subject.lower()))
+
+
+def _is_runner_command(text: str) -> bool:
+    return _RUNNER_CMD.match(text) is not None
+
+
+def _is_run_status_clause(text: str) -> bool:
+    return _GENERIC_STATUS_CLAUSE.search(text) is not None or _SUBJECTLESS_STATUS_CLAUSE.search(text) is not None
 
 
 def _strip_shared_refs(body: str, refs: list[re.Match[str]]) -> str:

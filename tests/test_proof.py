@@ -685,6 +685,21 @@ def test_code_formatted_unverified_status_works_for_qa_and_does_not_count_as_doc
         "- ac-1 (review): Covered by the shared run above; verifies everything passed.",
         "- ac-1 (review): Shared run above (`everything`).",
         "- ac-1 (review): Shared run above (`pytest -q`).",
+        "- ac-1 (review): Shared run above. Tests completed successfully on my machine.",
+        "- ac-1 (review): Shared run above. The test suite ran cleanly in CI.",
+        "- ac-1 (review): Shared run above. Checks finished with zero errors locally.",
+        "- ac-1 (review): Shared run above. Verified on my machine.",
+        "- ac-1 (review): Shared run above. Looks good to me on my laptop.",
+        "- ac-1 (review): Shared run above; verifies tests completed successfully on my machine.",
+        "- ac-1 (review): Shared run above (`tests completed successfully on my machine`).",
+        "- ac-1 (review): Shared run above (`pytest -q --tb=short`).",
+        '- ac-1 (review): Shared run above ("tests completed on my machine").',
+        "- ac-1 (review): Shared run above; confirms local tests on my Linux machine passed.",
+        "- ac-1 (review): Shared run above; verifies the tests on my Linux machine are green.",
+        "- ac-1 (review): Shared run above. The build will stay green.",
+        "- ac-1 (review): Shared run above. Ready to merge, all tests passed.",
+        "- ac-1 (review): Shared run above. No errors were reported.",
+        '- ac-1 (review): Shared run above ("my laptop build").',
     ],
     ids=[
         "everything-passed",
@@ -694,6 +709,21 @@ def test_code_formatted_unverified_status_works_for_qa_and_does_not_count_as_doc
         "verifies-everything-passed",
         "filler-code-span",
         "runner-only-code-span",
+        "tests-completed-on-machine",
+        "suite-ran-in-ci",
+        "checks-finished-locally",
+        "verified-on-machine",
+        "looks-good-on-laptop",
+        "verifies-tests-completed-on-machine",
+        "code-span-tests-completed",
+        "code-span-runner-flags",
+        "quoted-tests-completed",
+        "confirms-tests-on-linux-passed",
+        "verifies-tests-on-linux-green",
+        "build-will-stay-green",
+        "ready-to-merge",
+        "no-errors-were-reported",
+        "quoted-laptop-build",
     ],
 )
 def test_shared_reference_rejects_vague_outcome_prose_without_assertion_or_test(entry: str) -> None:
@@ -760,6 +790,11 @@ def test_ac_id_code_span_in_shared_header_is_not_a_command() -> None:
         "- ac-2 (review): Is this covered by ac-1?",
         "- ac-2 (review): The run from ac-1 did not test this.",
         "- ac-2 (review): See ac-1, not covered.",
+        "- ac-2 (review): Same run as ac-1 (unverified).",
+        "- ac-2 (review): Same run as ac-1 (failed).",
+        "- ac-2 (review): Same run as ac-1 (skipped).",
+        "- ac-2 (review): Same run as ac-1 (missing).",
+        "- ac-2 (review): Does not use the same run as ac-1.",
     ],
     ids=[
         "not-covered-by",
@@ -770,6 +805,11 @@ def test_ac_id_code_span_in_shared_header_is_not_a_command() -> None:
         "question-only",
         "did-not-test",
         "comma-not-covered",
+        "paren-unverified",
+        "paren-failed",
+        "paren-skipped",
+        "paren-missing",
+        "does-not-use-same-run",
     ],
 )
 def test_denied_or_negated_entry_references_are_rejected(second_entry: str) -> None:
@@ -784,13 +824,77 @@ def test_denied_or_negated_entry_references_are_rejected(second_entry: str) -> N
 @pytest.mark.parametrize(
     "entry",
     [
+        "- ac-1 (review): Shared run above. Missing IDs are rejected.",
+        "- ac-1 (review): Shared run above. Empty output blocks are refused.",
+        "- ac-1 (review): Shared run above. Cycles are rejected.",
+        "- ac-1 (review): Shared run above. Disabled users cannot sign in.",
+        "- ac-1 (review): Shared run above. Passwords are hashed.",
+        "- ac-1 (review): Shared run above. Disabled machines are skipped.",
+        "- ac-1 (review): Shared run above. Circular references return an error.",
+        "- ac-1 (review): Shared run above: missing IDs rejected.",
+        '- ac-1 (review): Shared run above ("rejects missing IDs").',
+        "- ac-1 (review): Shared run above (`missing IDs are rejected`).",
+        "- ac-1 (review): Shared run above; tests verify missing IDs are rejected.",
+        "- ac-1 (review): Shared run above; checks for empty fences.",
+        "- ac-1 (review): Shared run above. Output is escaped.",
+        "- ac-1 (review): Shared run above. Entries are deduplicated.",
+        "- ac-1 (review): Shared run above. CI tokens are rotated.",
+        "- ac-1 (review): Shared run above. Dangling references fail validation.",
+        "- ac-1 (review): Shared run above. Empty fences fail.",
+        "- ac-1 (review): Shared run above; covers pagination.",
+        '- ac-1 (review): Shared run above; test "missing IDs".',
+    ],
+    ids=[
+        "passive-missing-ids",
+        "passive-empty-output-blocks",
+        "passive-cycles",
+        "modal-disabled-users",
+        "passive-passwords-hashed",
+        "passive-disabled-machines",
+        "active-circular-references",
+        "colon-participle",
+        "quoted-assertion-title",
+        "code-span-assertion",
+        "tests-verify-clause",
+        "checks-for-clause",
+        "passive-output-domain-noun",
+        "passive-entry-domain-noun",
+        "passive-ci-domain-noun",
+        "domain-subject-fail-validation",
+        "domain-subject-fail",
+        "meta-covers-single-domain-noun",
+        "cued-quoted-test-name",
+    ],
+)
+def test_shared_reference_accepts_clear_covering_assertions(entry: str) -> None:
+    ready = f"Done.\n\n## Proof\nShared run: `pytest -q`\n```\n2 passed\n```\n{entry}\n"
+    assert missing(REVIEW_ITEMS[:1], ready) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
         "- ac-1 (review): This case is not covered by the shared run above (`test_login`).",
         "- ac-1 (review): The shared run above does not cover this (`test_login`).",
         "- ac-1 (review): Excluded from the shared run above (`test_login`).",
         "- ac-1 (review): Failed in the shared run above (`test_login`).",
         "- ac-1 (review): Shared run above (does not cover `test_login`).",
+        "- ac-1 (review): Shared run above (excluded).",
+        "- ac-1 (review): Without using the shared run above (`test_login`).",
+        "- ac-1 (review): Shared run above (missing from suite).",
+        "- ac-1 (review): Shared run above — failed in CI.",
     ],
-    ids=["not-covered-shared", "shared-does-not-cover", "excluded-from-shared", "failed-in-shared", "paren-does-not-cover"],
+    ids=[
+        "not-covered-shared",
+        "shared-does-not-cover",
+        "excluded-from-shared",
+        "failed-in-shared",
+        "paren-does-not-cover",
+        "paren-excluded",
+        "without-using-shared",
+        "paren-missing-from-suite",
+        "dash-failed-in-ci",
+    ],
 )
 def test_denied_or_negated_shared_references_are_rejected(entry: str) -> None:
     ready = f"Done.\n\n## Proof\nShared run: `pytest -q`\n```\n2 passed\n```\n{entry}\n"
@@ -798,15 +902,60 @@ def test_denied_or_negated_shared_references_are_rejected(entry: str) -> None:
     assert "ac-1 (review)" in problem
 
 
-def test_affirmative_references_with_negated_assertion_clauses_still_pass() -> None:
-    entry_ref = _ready(
-        "- ac-1 (review): `pytest -q tests/test_login.py`\n  ```\n  2 passed\n  ```",
+@pytest.mark.parametrize(
+    "second_entry",
+    [
         "- ac-2 (review): Covered by ac-1; confirms disabled users cannot sign in.",
+        "- ac-2 (review): Confirms disabled users cannot sign in using the same run as ac-1.",
+        "- ac-2 (review): Verifies empty fences are not accepted in the same run as ac-1.",
+        "- ac-2 (review): Disabled users cannot sign in (same run as ac-1).",
+        "- ac-2 (review): Same run as ac-1 (missing IDs rejected).",
+        "- ac-2 (review): Same run as ac-1 (unverified users cannot sign in).",
+        "- ac-2 (review): Covered by ac-1, missing IDs are rejected.",
+        "- ac-2 (review): Confirms skipped jobs do not run in the same run as ac-1.",
+        "- ac-2 (review): Confirms disabled accounts are not found in the same run as ac-1.",
+    ],
+    ids=[
+        "semicolon-cannot",
+        "prefix-cannot-using",
+        "prefix-are-not-accepted",
+        "prefix-cannot-paren-ref",
+        "suffix-paren-missing-ids",
+        "suffix-paren-unverified-users",
+        "suffix-comma-missing-ids",
+        "prefix-do-not-run",
+        "prefix-not-found",
+    ],
+)
+def test_affirmative_entry_references_with_negative_conditions_still_pass(second_entry: str) -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q tests/test_login.py`\n  ```\n  2 passed\n  ```",
+        second_entry,
     )
-    assert missing(REVIEW_ITEMS[:2], entry_ref) == []
+    assert missing(REVIEW_ITEMS[:2], ready) == []
 
-    shared_ref = (
-        "Done.\n\n## Proof\nShared run: `pytest -q tests/test_login.py`\n```\n2 passed\n```\n"
-        "- ac-1 (review): Covered by the shared run above (`test_login`); confirms disabled users do not sign in.\n"
-    )
-    assert missing(REVIEW_ITEMS[:1], shared_ref) == []
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "- ac-1 (review): Covered by the shared run above (`test_login`); confirms disabled users do not sign in.",
+        "- ac-1 (review): Confirms disabled users cannot sign in using the shared run above.",
+        "- ac-1 (review): Verifies empty fences are not accepted in the shared run above.",
+        "- ac-1 (review): Disabled users cannot sign in (shared run above).",
+        "- ac-1 (review): Shared run above (missing IDs rejected).",
+        "- ac-1 (review): Shared run above — failed logins are blocked.",
+        "- ac-1 (review): Shared run above (skipped jobs do not merge).",
+    ],
+    ids=[
+        "semicolon-do-not",
+        "prefix-cannot-using",
+        "prefix-are-not-accepted",
+        "prefix-cannot-paren-ref",
+        "suffix-paren-missing-ids",
+        "suffix-dash-failed-logins",
+        "suffix-paren-skipped-jobs",
+    ],
+)
+def test_affirmative_shared_references_with_negative_conditions_still_pass(entry: str) -> None:
+    ready = f"Done.\n\n## Proof\nShared run: `pytest -q tests/test_login.py`\n```\n2 passed\n```\n{entry}\n"
+    assert missing(REVIEW_ITEMS[:1], ready) == []
