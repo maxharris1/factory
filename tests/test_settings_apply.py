@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -26,6 +27,8 @@ import yaml
 
 from lib import (
     attention,
+    cli,
+    dashboard_push,
     heal,
     health,
     intake_pause,
@@ -35,7 +38,9 @@ from lib import (
     routing_settings,
     settings_apply,
 )
+from lib.commands import poll as poll_command
 from lib.dashboard import collect_snapshot
+from lib.dashboard_config import PushConfig, SettingsConfig
 from lib.dashboard_page import render_pages
 from lib.dashboard_pages import inbox, machine, mc_shell, shell, system
 from lib.dispatch.schema import StateSchema
@@ -3162,3 +3167,851 @@ def test_settings_only_down_attention_links_land_on_broken_row(
         assert "broken-health-settings-apply-box" in fragments
         for fragment in fragments:
             assert fragment in health_ids, fragment
+
+
+class _FakeWatcherChild:
+    def __init__(self, returncode: int | None = None) -> None:
+        self.returncode = returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+
+class _FakeWatcherSpawn:
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        finish: int | None = None,
+    ) -> None:
+        self.calls: list[tuple[list[str], dict]] = []
+        self.children: list[_FakeWatcherChild] = []
+        self.error = error
+        self.finish = finish
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        if self.error is not None:
+            raise self.error
+        child = _FakeWatcherChild(self.finish)
+        self.children.append(child)
+        return child
+
+
+class _FakeClock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _write_spool_request(
+    spool: Path, rid: str, body: dict[str, object], *, mode: int = 0o640
+) -> Path:
+    path = spool / f"{rid}.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _device_request_body(
+    rid: str, *, device: str = "box", field: str = "slot_max", expect: int = 3, value: int = 5
+) -> dict[str, object]:
+    return {
+        "id": rid,
+        "actor": "maxharris1",
+        "requested_at": "2026-11-17T10:00:00Z",
+        "device": device,
+        "field": field,
+        "expect": expect,
+        "value": value,
+    }
+
+
+def _mark_all_services_owned_and_held(config_dir: Path, state_dir: Path) -> None:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "poller-autostart").write_text("1\n", encoding="utf-8")
+    (state_dir / "poller.stopped").write_text("1\n", encoding="utf-8")
+    for bot in settings_apply.OWNING_BOTS:
+        (config_dir / f"waiter-autostart-{bot}").write_text("1\n", encoding="utf-8")
+        (state_dir / f"waiter-{bot}.stopped").write_text("1\n", encoding="utf-8")
+
+
+def test_settings_watcher_constants_and_factory_selection(tmp_path: Path) -> None:
+    assert settings_apply.LOCAL_WATCH_SECONDS == 3.0
+    assert settings_apply.SSH_WATCH_SECONDS == 10.0
+
+    db = tmp_path / "orch.db"
+    state = tmp_path / "state"
+    state.mkdir()
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spool.chmod(0o750)
+    logs: list[str] = []
+
+    assert (
+        settings_apply.settings_watcher_for(
+            None,
+            PushConfig(),
+            db=db,
+            state_dir=state,
+            environ={"HOME": str(tmp_path)},
+            log=logs.append,
+        )
+        is None
+    )
+
+    cfg = SettingsConfig(spool=str(spool), spool_owner=OWNER, approver="maxharris1")
+    local_spawn = _FakeWatcherSpawn(finish=0)
+    local_watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        state_dir=state,
+        environ={"HOME": str(tmp_path)},
+        spawn=local_spawn,
+        log=logs.append,
+    )
+    assert local_watcher is not None
+    assert local_watcher.interval == 3.0
+    assert local_watcher.has_work is not None
+
+    local_watcher.tick()
+    assert local_spawn.calls == []
+
+    rid_done = "audited-request-0001"
+    _write_spool_request(spool, rid_done, _device_request_body(rid_done))
+    settings_apply.append_audit(
+        state / settings_apply.AUDIT_NAME,
+        settings_apply.AuditEntry(
+            rid_done, "maxharris1", "2026-11-17T10:00:00Z", "2026-11-17T10:00:01Z",
+            "box", "slot_max", 3, 5, settings_apply.APPLIED,
+        ),
+    )
+    local_watcher.tick()
+    assert local_spawn.calls == []
+
+    rid_new = "pending-request-0002"
+    _write_spool_request(spool, rid_new, _device_request_body(rid_new))
+    local_watcher.tick()
+    assert len(local_spawn.calls) == 1
+
+    ssh_spawn = _FakeWatcherSpawn(finish=0)
+    ssh_watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="ssh", host="pc-wsl-cursor-bot", remote_dir="factory-dashboard"),
+        db=db,
+        state_dir=state,
+        environ={"HOME": str(tmp_path)},
+        spawn=ssh_spawn,
+        log=logs.append,
+    )
+    assert ssh_watcher is not None
+    assert ssh_watcher.interval == 10.0
+    assert ssh_watcher.has_work is None
+    ssh_watcher.tick()
+    assert len(ssh_spawn.calls) == 1
+    assert logs == []
+
+
+def test_settings_watcher_local_probe_skips_broker_and_handles_edge_cases(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    audit = box.state / settings_apply.AUDIT_NAME
+    spool = box.spool
+
+    def make_watcher(spool_path: Path) -> tuple[settings_apply.SettingsWatcher, _FakeWatcherSpawn]:
+        spawn = _FakeWatcherSpawn(finish=0)
+        cfg = SettingsConfig(spool=str(spool_path), spool_owner=OWNER, approver="maxharris1")
+        watcher = settings_apply.settings_watcher_for(
+            cfg,
+            PushConfig(transport="none"),
+            db=tmp_path / "orch.db",
+            state_dir=box.state,
+            environ={"HOME": str(tmp_path)},
+            spawn=spawn,
+            log=lambda _line: None,
+        )
+        assert watcher is not None
+        return watcher, spawn
+
+    rid_broker = "broker-signin-000001"
+    _write_spool_request(
+        spool,
+        rid_broker,
+        {
+            "id": rid_broker,
+            "actor": "maxharris1",
+            "requested_at": "2026-11-17T10:00:00Z",
+            "target": "account",
+            "op": "signin",
+            "account": "claude-b",
+            "device": "box",
+        },
+    )
+    watcher, spawn = make_watcher(spool)
+    watcher.tick()
+    assert spawn.calls == []
+
+    rid_real = "device-setting-00001"
+    real_path = _write_spool_request(spool, rid_real, _device_request_body(rid_real))
+    watcher.tick()
+    assert len(spawn.calls) == 1
+    real_path.unlink()
+    (spool / f"{rid_broker}.json").unlink()
+
+    missing_watcher, missing_spawn = make_watcher(tmp_path / "missing-spool")
+    missing_watcher.tick()
+    assert len(missing_spawn.calls) == 1
+
+    try:
+        spool.chmod(0o000)
+        unreadable_dir_watcher, unreadable_dir_spawn = make_watcher(spool)
+        unreadable_dir_watcher.tick()
+        assert len(unreadable_dir_spawn.calls) == 1
+    finally:
+        spool.chmod(0o750)
+
+    rid_unreadable = "unreadable-req-00001"
+    unreadable_file = _write_spool_request(
+        spool, rid_unreadable, _device_request_body(rid_unreadable), mode=0o000
+    )
+    try:
+        unreadable_file_watcher, unreadable_file_spawn = make_watcher(spool)
+        unreadable_file_watcher.tick()
+        assert len(unreadable_file_spawn.calls) == 1
+    finally:
+        unreadable_file.chmod(0o640)
+        unreadable_file.unlink()
+
+    rid_for_audit = "audit-err-request-01"
+    audit_req_path = _write_spool_request(spool, rid_for_audit, _device_request_body(rid_for_audit))
+    audit.write_text("", encoding="utf-8")
+    try:
+        audit.chmod(0o000)
+        bad_audit_watcher, bad_audit_spawn = make_watcher(spool)
+        bad_audit_watcher.tick()
+        assert len(bad_audit_spawn.calls) == 1
+    finally:
+        audit.chmod(0o640)
+        audit.unlink()
+        audit_req_path.unlink()
+
+    spool_symlink = tmp_path / "spool-symlink"
+    spool_symlink.symlink_to(spool)
+    symlink_spool_watcher, symlink_spool_spawn = make_watcher(spool_symlink)
+    symlink_spool_watcher.tick()
+    assert symlink_spool_spawn.calls == []
+
+    spool_file = tmp_path / "spool-as-file"
+    spool_file.write_text("not a dir", encoding="utf-8")
+    file_spool_watcher, file_spool_spawn = make_watcher(spool_file)
+    file_spool_watcher.tick()
+    assert file_spool_spawn.calls == []
+
+    target_file = tmp_path / "outside.json"
+    target_file.write_text("{}", encoding="utf-8")
+    rid_link = "symlink-entry-000001"
+    (spool / f"{rid_link}.json").symlink_to(target_file)
+    link_watcher, link_spawn = make_watcher(spool)
+    link_watcher.tick()
+    assert len(link_spawn.calls) == 1
+
+    entries = run_pass(box.applier, LocalSpool(spool), OWNER)
+    assert [(e.id, e.result, e.error) for e in entries] == [
+        (rid_link, settings_apply.REFUSED, "not-a-regular-file")
+    ]
+    link_watcher.tick()
+    assert len(link_spawn.calls) == 1
+
+
+def test_settings_watcher_child_env_isolates_secrets_and_propagates_cli_flags(
+    tmp_path: Path,
+) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    _write_spool_request(spool, "secret-check-0000001", _device_request_body("secret-check-0000001"))
+    db = tmp_path / "custom" / "orch.db"
+    orch_path = tmp_path / "custom" / "orch.yml"
+    machines_path = tmp_path / "custom" / "machines.yml"
+    state_dir = tmp_path / "custom" / "state"
+    env_state = tmp_path / "env-state"
+    home_dir = tmp_path / "home"
+    secrets = {
+        "GH_TOKEN": TOKEN,
+        "GITHUB_TOKEN": "gho_FAKEtokenFAKEtokenFAKEtokenFAKE5678",
+        "FACTORY_WEBHOOK_URL": f"https://hooks.example.test/{WEBHOOK}",
+        "FACTORY_WEBHOOK_SECRET": WEBHOOK,
+        "LINEAR_API_KEY": "lin_api_FAKEKEYFAKEKEYFAKEKEY123456",
+        "ANTHROPIC_API_KEY": "sk-ant-FAKEKEYFAKEKEYFAKEKEY123456",
+    }
+    environ = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home_dir),
+        "USER": OWNER,
+        "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "ORCH_STATE_DIR": str(env_state),
+        "ORCH_DB": str(tmp_path / "stale-orch.db"),
+        "PYTHONPATH": "/should/not/leak",
+        **secrets,
+    }
+    cfg = SettingsConfig(spool=str(spool), spool_owner=OWNER, approver="maxharris1")
+    spawn = _FakeWatcherSpawn(finish=0)
+    logs: list[str] = []
+    watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        orch=orch_path,
+        machines=machines_path,
+        state_dir=state_dir,
+        environ=environ,
+        spawn=spawn,
+        log=logs.append,
+    )
+    assert watcher is not None
+    assert watcher.argv == [
+        sys.executable,
+        str(ROOT / "bin" / "orch"),
+        "settings",
+        "apply",
+        "--state",
+        str(state_dir),
+        "--orch",
+        str(orch_path),
+        "--machines",
+        str(machines_path),
+    ]
+    assert set(watcher.env) <= set(dashboard_push.CHILD_ENV) | {"PYTHONUNBUFFERED"}
+    assert watcher.env == {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home_dir),
+        "USER": OWNER,
+        "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "ORCH_STATE_DIR": str(env_state),
+        "ORCH_DB": str(db),
+        "PYTHONUNBUFFERED": "1",
+    }
+    for key, value in secrets.items():
+        assert key not in watcher.env
+        assert value not in repr(watcher.env)
+    assert "PYTHONPATH" not in watcher.env
+
+    from_env_state = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        environ=environ,
+        spawn=spawn,
+        log=logs.append,
+    )
+    assert from_env_state is not None
+    assert from_env_state.argv == [
+        sys.executable,
+        str(ROOT / "bin" / "orch"),
+        "settings",
+        "apply",
+        "--state",
+        str(env_state),
+    ]
+
+    from_home = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        environ={"HOME": str(home_dir)},
+        spawn=spawn,
+        log=logs.append,
+    )
+    assert from_home is not None
+    assert from_home.argv == [
+        sys.executable,
+        str(ROOT / "bin" / "orch"),
+        "settings",
+        "apply",
+        "--state",
+        str(home_dir / ".local/state/factory"),
+    ]
+
+    error_spawn = _FakeWatcherSpawn(error=OSError(f"exec failed with {TOKEN} and {secrets['FACTORY_WEBHOOK_URL']}"))
+    err_logs: list[str] = []
+    err_watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        state_dir=state_dir,
+        environ=environ,
+        spawn=error_spawn,
+        log=err_logs.append,
+    )
+    assert err_watcher is not None
+    err_watcher.tick()
+    assert len(err_logs) == 1
+    assert TOKEN not in err_logs[0]
+    assert WEBHOOK not in err_logs[0]
+
+
+def test_settings_watcher_single_in_flight_and_spawn_kwargs() -> None:
+    pending = [True]
+    spawn = _FakeWatcherSpawn()
+    clock = _FakeClock()
+    logs: list[str] = []
+    watcher = settings_apply.SettingsWatcher(
+        ["orch", "settings", "apply"],
+        {"ORCH_DB": "/tmp/orch.db"},
+        3.0,
+        has_work=lambda: pending[0],
+        spawn=spawn,
+        clock=clock,
+        log=logs.append,
+    )
+
+    watcher.tick()
+    assert len(spawn.calls) == 1
+    argv, kwargs = spawn.calls[0]
+    assert argv == ["orch", "settings", "apply"]
+    assert kwargs["env"] == {"ORCH_DB": "/tmp/orch.db"}
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["close_fds"] is True
+    assert kwargs["start_new_session"] is True
+    assert kwargs["shell"] is False
+
+    clock.now += 3.0
+    watcher.tick()
+    clock.now += 3.0
+    watcher.tick()
+    assert len(spawn.calls) == 1
+
+    spawn.children[0].returncode = 0
+    clock.now += 3.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+
+    pending[0] = False
+    spawn.children[1].returncode = 0
+    clock.now += 3.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+    clock.now += 3.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+    assert logs == []
+
+
+def test_settings_watcher_lifecycle_stop_while_probing_does_not_deadlock() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    spawn = _FakeWatcherSpawn(finish=0)
+
+    def blocking_probe() -> bool:
+        entered.set()
+        release.wait(timeout=5.0)
+        return True
+
+    watcher = settings_apply.SettingsWatcher(
+        ["orch", "settings", "apply"],
+        {},
+        0.05,
+        has_work=blocking_probe,
+        spawn=spawn,
+        log=lambda _line: None,
+    )
+    assert watcher.watching is False
+    watcher.start()
+    watcher.start()
+    assert watcher.watching is True
+    assert entered.wait(timeout=5.0)
+
+    stopper = threading.Thread(target=watcher.stop)
+    stopper.start()
+    time.sleep(0.05)
+    release.set()
+    stopper.join(timeout=5.0)
+    assert not stopper.is_alive()
+    assert watcher.watching is False
+    watcher.stop()
+    assert spawn.calls == []
+
+
+def _record_real_popen() -> tuple[list[subprocess.Popen], settings_apply.dashboard_push.Spawn]:
+    spawned: list[subprocess.Popen] = []
+
+    def spawn(*args, **kwargs):
+        child = subprocess.Popen(*args, **kwargs)
+        spawned.append(child)
+        return child
+
+    return spawned, spawn
+
+
+def test_settings_watcher_detached_real_subprocess_survives_stop_with_unblocked_sigterm(
+    tmp_path: Path,
+) -> None:
+    ready_file = tmp_path / "child-ready.json"
+    release_file = tmp_path / "release"
+    leaked_fd = os.open(tmp_path / "parent-lock", os.O_CREAT | os.O_RDWR, 0o600)
+    os.set_inheritable(leaked_fd, True)
+    script = (
+        "import json, os, signal, time\n"
+        "from pathlib import Path\n"
+        f"ready = Path({str(ready_file)!r})\n"
+        f"release = Path({str(release_file)!r})\n"
+        "blocked = signal.pthread_sigmask(signal.SIG_BLOCK, set())\n"
+        "try:\n"
+        f"    os.fstat({leaked_fd})\n"
+        "    inherited_fd = True\n"
+        "except OSError:\n"
+        "    inherited_fd = False\n"
+        "info = {'pid': os.getpid(), 'sid': os.getsid(os.getpid()), "
+        "'sigterm_blocked': int(signal.SIGTERM) in blocked, 'inherited_fd': inherited_fd}\n"
+        "ready.write_text(json.dumps(info), encoding='utf-8')\n"
+        "deadline = time.monotonic() + 15.0\n"
+        "while not release.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
+    )
+    spawned_flag = [False]
+
+    def once() -> bool:
+        if spawned_flag[0]:
+            return False
+        spawned_flag[0] = True
+        return True
+
+    children, spawn = _record_real_popen()
+    watcher = settings_apply.SettingsWatcher(
+        [sys.executable, "-c", script],
+        {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        0.05,
+        has_work=once,
+        spawn=spawn,
+        log=lambda _line: None,
+    )
+    try:
+        watcher.start()
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready_file.exists(), "detached child did not report readiness"
+        info = json.loads(ready_file.read_text(encoding="utf-8"))
+        child_pid = info["pid"]
+        assert info["sid"] == child_pid
+        assert info["sigterm_blocked"] is False
+        assert info["inherited_fd"] is False
+
+        watcher.stop()
+        assert watcher.watching is False
+        os.kill(child_pid, 0)
+
+        release_file.write_text("go\n", encoding="utf-8")
+        assert len(children) == 1
+        assert children[0].wait(timeout=10.0) == 0
+    finally:
+        os.close(leaked_fd)
+        release_file.write_text("go\n", encoding="utf-8")
+        if watcher.watching:
+            watcher.stop()
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5.0)
+
+
+def test_settings_watcher_orch_poll_wiring(tmp_path: Path, monkeypatch) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    orch_path = _orch_yml(tmp_path, spool)
+    machines_path = _box_codex_machines(tmp_path)
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"")
+
+    def run_poll(*flags: str) -> tuple[list[str], list[settings_apply.SettingsWatcher]]:
+        events: list[str] = []
+        started: list[settings_apply.SettingsWatcher] = []
+
+        class FakeLoop:
+            def __init__(self, dispatcher, source, **_kwargs) -> None:
+                pass
+
+            def cycle_state(self):
+                return None, None
+
+            def run(self, **_kwargs) -> None:
+                events.append("run")
+
+        class FakeBeats:
+            def start(self):
+                return self
+
+            def stop(self) -> None:
+                pass
+
+        monkeypatch.delenv("ORCH_DB", raising=False)
+        monkeypatch.setattr(cli.signal, "signal", lambda *_args: None)
+        monkeypatch.setattr(poll_command, "_runtime", lambda *_a, **_kw: (object(), object()))
+        monkeypatch.setattr(poll_command, "PollLoop", FakeLoop)
+        monkeypatch.setattr(poll_command.health, "poller_beats", lambda *_a, **_kw: FakeBeats())
+        monkeypatch.setattr(poll_command, "_migrate_usage", lambda _path: False)
+        monkeypatch.setattr(
+            settings_apply.SettingsWatcher,
+            "start",
+            lambda self: (started.append(self), events.append("start")),
+        )
+        monkeypatch.setattr(
+            settings_apply.SettingsWatcher,
+            "stop",
+            lambda self: events.append("stop"),
+        )
+        code = cli.main(
+            [
+                "poll",
+                "--db",
+                str(db),
+                "--orch",
+                str(orch_path),
+                "--machines",
+                str(machines_path),
+                "--pidfile",
+                str(tmp_path / "poller.pid"),
+                *flags,
+            ]
+        )
+        assert code == 0
+        return events, started
+
+    events, started = run_poll()
+    assert events == ["start", "run", "stop"]
+    assert len(started) == 1
+    assert "--orch" in started[0].argv and str(orch_path) in started[0].argv
+    assert "--machines" in started[0].argv and str(machines_path) in started[0].argv
+    assert started[0].env["ORCH_DB"] == str(db)
+
+    once_events, once_started = run_poll("--once")
+    assert once_events == ["run"]
+    assert once_started == []
+
+
+def test_settings_watcher_respects_settings_apply_lock_integration(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    config_dir = tmp_path / ".config" / "factory"
+    _mark_all_services_owned_and_held(config_dir, state)
+    db = state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW - 30)
+    machines_path = _box_codex_machines(tmp_path)
+    original_machines = machines_path.read_text(encoding="utf-8")
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spool.chmod(0o750)
+    orch_path = _orch_yml(tmp_path, spool)
+    rid = "lock-test-request-01"
+    _write_spool_request(spool, rid, _device_request_body(rid, expect=3, value=5))
+
+    children, spawn = _record_real_popen()
+    cfg = SettingsConfig(spool=str(spool), spool_owner=OWNER, approver="maxharris1")
+    watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        orch=orch_path,
+        machines=machines_path,
+        state_dir=state,
+        environ={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        spawn=spawn,
+        log=lambda _line: None,
+    )
+    assert watcher is not None
+
+    with open(state / settings_apply.LOCK_NAME, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        watcher.tick()
+        assert len(children) == 1
+        assert children[0].wait(timeout=30.0) == 0
+        assert machines_path.read_text(encoding="utf-8") == original_machines
+        assert not (state / settings_apply.AUDIT_NAME).exists()
+
+    watcher.tick()
+    assert len(children) == 2
+    assert children[1].wait(timeout=30.0) == 0
+    updated, _ = load_machines_yml(machines_path)
+    assert updated is not None and updated.device("box").slot_max == 5
+    audit_lines = (state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8").splitlines()
+    assert len(audit_lines) == 1
+    entry = json.loads(audit_lines[0])
+    assert (entry["id"], entry["result"], entry["new"]) == (rid, settings_apply.APPLIED, 5)
+
+
+def test_settings_watcher_backoff_on_nonzero_and_spawn_error() -> None:
+    spawn = _FakeWatcherSpawn()
+    clock = _FakeClock(100.0)
+    logs: list[str] = []
+    watcher = settings_apply.SettingsWatcher(
+        ["orch", "settings", "apply"],
+        {},
+        3.0,
+        has_work=lambda: True,
+        spawn=spawn,
+        clock=clock,
+        log=logs.append,
+    )
+
+    watcher.tick()
+    assert len(spawn.calls) == 1
+    spawn.children[0].returncode = 1
+
+    clock.now = 103.0
+    watcher.tick()
+    assert len(spawn.calls) == 1
+    assert len(logs) == 1 and "30s" in logs[0]
+
+    clock.now = 132.9
+    watcher.tick()
+    assert len(spawn.calls) == 1
+
+    clock.now = 133.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+    spawn.children[1].returncode = 1
+
+    clock.now = 136.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+    assert len(logs) == 2 and "60s" in logs[1]
+
+    clock.now = 195.9
+    watcher.tick()
+    assert len(spawn.calls) == 2
+
+    clock.now = 196.0
+    watcher.tick()
+    assert len(spawn.calls) == 3
+    spawn.children[2].returncode = 1
+
+    clock.now = 199.0
+    watcher.tick()
+    assert len(spawn.calls) == 3
+    assert len(logs) == 3 and "60s" in logs[2]
+
+    clock.now = 258.9
+    watcher.tick()
+    assert len(spawn.calls) == 3
+    clock.now = 259.0
+    watcher.tick()
+    assert len(spawn.calls) == 4
+
+    err_clock = _FakeClock(500.0)
+    err_logs: list[str] = []
+    err_spawn = _FakeWatcherSpawn(error=OSError(f"cannot spawn using {TOKEN}"))
+    err_watcher = settings_apply.SettingsWatcher(
+        ["orch", "settings", "apply"],
+        {},
+        3.0,
+        has_work=lambda: True,
+        spawn=err_spawn,
+        clock=err_clock,
+        log=err_logs.append,
+    )
+
+    err_watcher.tick()
+    assert len(err_spawn.calls) == 1
+    assert len(err_logs) == 1 and TOKEN not in err_logs[0] and "30s" in err_logs[0]
+
+    err_clock.now = 529.9
+    err_watcher.tick()
+    assert len(err_spawn.calls) == 1
+
+    err_clock.now = 530.0
+    err_watcher.tick()
+    assert len(err_spawn.calls) == 2
+    assert len(err_logs) == 2 and TOKEN not in err_logs[1] and "60s" in err_logs[1]
+
+    err_clock.now = 589.9
+    err_watcher.tick()
+    assert len(err_spawn.calls) == 2
+
+    err_clock.now = 590.0
+    err_watcher.tick()
+    assert len(err_spawn.calls) == 3
+
+
+def test_settings_watcher_empty_spool_recovery_clears_health_down_integration(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW - 30)
+    machines_path = _box_codex_machines(tmp_path)
+    machines_config, _ = load_machines_yml(machines_path)
+    spool = tmp_path / "spool"
+    orch_path = _orch_yml(tmp_path, spool)
+    orch_config, _ = load_orch_yml(orch_path, allow_placeholders=True)
+
+    clock = _FakeClock(100.0)
+    logs: list[str] = []
+    children, spawn = _record_real_popen()
+    cfg = SettingsConfig(spool=str(spool), spool_owner=OWNER, approver="maxharris1")
+    watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        orch=orch_path,
+        machines=machines_path,
+        state_dir=state,
+        environ={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        spawn=spawn,
+        clock=clock,
+        log=logs.append,
+    )
+    assert watcher is not None
+
+    watcher.tick()
+    assert len(children) == 1
+    assert children[0].wait(timeout=30.0) == 1
+
+    clock.now = 103.0
+    watcher.tick()
+    assert len(children) == 1
+    assert len(logs) == 1
+
+    clock.now = 132.0
+    watcher.tick()
+    assert len(children) == 1
+
+    clock.now = 133.0
+    watcher.tick()
+    assert len(children) == 2
+    assert children[1].wait(timeout=30.0) == 1
+
+    status = health.read_settings_apply(db)
+    assert status is not None and status.status == "error" and status.failures == 2
+    report = health.load_report(db, time.time(), machines=machines_config, orch=orch_config)
+    assert [c.component for c in report.down] == [health.SETTINGS_APPLY]
+
+    clock.now = 136.0
+    watcher.tick()
+    assert len(children) == 2
+    assert len(logs) == 2
+
+    spool.mkdir()
+    spool.chmod(0o750)
+
+    clock.now = 195.0
+    watcher.tick()
+    assert len(children) == 2
+
+    clock.now = 196.0
+    watcher.tick()
+    assert len(children) == 3
+    assert children[2].wait(timeout=30.0) == 0
+
+    recovered = health.read_settings_apply(db)
+    assert recovered is not None and recovered.status == "ok" and recovered.failures == 0
+
+    clock.now = 199.0
+    watcher.tick()
+    assert len(children) == 3
+
+    clock.now = 202.0
+    watcher.tick()
+    assert len(children) == 3
