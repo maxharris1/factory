@@ -26,6 +26,7 @@ from lib.dispatch.helpers import (
     _post_to,
     _scope,
     failed_checks,
+    plan_mode_of,
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import CIResult, Comment, TrackedTicket
@@ -792,6 +793,7 @@ class DetailMixin:
         rebase: RebaseScope | None = None,
         rebase_step: RebaseStep | None = None,
         plan_round: int | None = None,
+        plan_mode: str | None = None,
         ci_failure: tuple[str, ...] = (),
         unmapped: str | None = None,
         qa_findings: QaFix | None = None,
@@ -849,6 +851,10 @@ class DetailMixin:
             context["kind"] = kind
         if plan_round is not None:
             context["plan_round"] = plan_round
+        if action == "plan":
+            context["plan_mode"] = plan_mode or plan_mode_of(
+                None if ticket.brief_comment is None else ticket.brief_comment.body
+            )
         if unmapped is not None:
             context["unmapped"] = unmapped
         if update is not None:

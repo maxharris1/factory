@@ -9,6 +9,7 @@ import sqlite3
 import zlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from typing import Literal
 
 from lib.dispatch.constants import (
     OWN_CLOSE_SETTLE_SECONDS,
@@ -416,6 +417,25 @@ def _ticket_facts(ticket: TrackedTicket) -> TicketFacts:
     )
 
 
+_PLAN_MODE_FACT = re.compile(r"^- Plan mode: (?P<value>light|full)$")
+
+
+def plan_mode_of(brief: str | None) -> Literal["light", "full"]:
+    if brief is None:
+        return "full"
+    for line in brief.splitlines():
+        if line.startswith("#"):
+            break
+        match = _PLAN_MODE_FACT.fullmatch(line)
+        if match:
+            return "light" if match.group("value") == "light" else "full"
+    return "full"
+
+
+def plan_slot_for(mode: str | None) -> Literal["plan", "plan:light"]:
+    return "plan:light" if mode == "light" else "plan"
+
+
 def _router_picks(
     ticket: TrackedTicket,
     refused: frozenset[str],
@@ -499,10 +519,11 @@ def _router_picks(
             builder_family=family_for(builder.harness, builder.model)[0],
         ),
     )
+    plan_slot = plan_slot_for(plan_mode_of(None if brief is None else brief.body))
     return RouterPicks(
         builder,
         reviewer,
-        _plan_pick(central, base, refused, on=builder.harness),
+        _plan_pick(central, base, refused, on=builder.harness, slot=plan_slot),
         sample=None if build_draw is None and review_draw is None else Sample(build_draw, review_draw),
     )
 
@@ -534,10 +555,11 @@ def _plan_pick(
     refused: frozenset[str],
     *,
     on: str,
+    slot: str = "plan",
 ) -> Candidate | None:
     try:
-        slot = resolve_slot(
-            "plan",
+        resolved = resolve_slot(
+            slot,
             routing=central,
             factory=base,
             refused_harnesses=refused,
@@ -545,7 +567,7 @@ def _plan_pick(
         )
     except RoutingError:
         return None
-    return Candidate(slot.harness, slot.model, slot.effort)
+    return Candidate(resolved.harness, resolved.model, resolved.effort)
 
 
 def _route_go(
