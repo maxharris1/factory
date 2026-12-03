@@ -108,7 +108,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILDER_MOVED_TO_ROUTER = (
     ("Write tests first, as the `tdd` skill says", BUILDER_ROUTER, "writes each test first with"),
     ("Never poll, watch or wait on GitHub Actions", BUILDER_ROUTER, "Never babysit, merge or wait on CI"),
-    ("Start with an architect scaffold", BUILDER_ROUTER, "A plan job also runs"),
+    ("Start with an architect scaffold", BUILDER_ROUTER, "A full plan job also runs"),
     (
         "Before `ready`: `git fetch origin",
         BUILDER_ROUTER,
@@ -347,6 +347,15 @@ def check_moved_prose(kind: str, brief: str) -> None:
 @pytest.mark.parametrize("phrase,router,anchor", BUILDER_MOVED_TO_ROUTER, ids=[row[0] for row in BUILDER_MOVED_TO_ROUTER])
 def test_each_moved_rule_still_lives_in_its_router(phrase: str, router: str, anchor: str) -> None:
     assert anchor in (ROOT / router).read_text(encoding="utf-8"), (router, anchor)
+
+
+def test_full_plan_rule_names_the_architect_skill() -> None:
+    _, router, anchor = next(
+        row for row in BUILDER_MOVED_TO_ROUTER if row[0] == "Start with an architect scaffold"
+    )
+    sentences = re.split(r"\.\s+", (ROOT / router).read_text(encoding="utf-8"))
+    architect = "`<pstack>/skills/architect/SKILL.md`"
+    assert any(sentence.startswith(anchor) and architect in sentence for sentence in sentences)
 
 
 @pytest.mark.parametrize("kind", sorted(CASES))
