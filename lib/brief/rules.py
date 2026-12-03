@@ -5,7 +5,6 @@ from __future__ import annotations
 from lib.brief.common import GH
 from lib.brief.review import filing_active
 from lib.brief.skills import deployed_path
-from lib.followups import followups_active
 from lib.harness_env import TEST_WORKERS
 from lib.queue import Job
 from lib.suite_slot import HELPER
@@ -42,23 +41,14 @@ def finish_section(
 
 
 def review_rules(facts: dict) -> str:
-    followup_from = facts["followup_from"]
     user_impact = facts["block_on"] == "user-impact"
-    variant = (
-        f"- From round {followup_from} (`review.followup_from_round`), variants of an already-raised "
-        "rule are follow-ups, not blockers. A real new failure still blocks at any round.\n"
-        if followups_active(followup_from, facts["round_number"])
-        else ""
-    )
     if user_impact and filing_active(facts):
         followup = (
-            f"{variant}"
             "- A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`; "
             "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.\n"
         )
     elif filing_active(facts):
         followup = (
-            f"{variant}"
             "- A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`; "
             "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.\n"
         )
@@ -66,11 +56,12 @@ def review_rules(facts: dict) -> str:
         followup = ""
     auto_extra = facts["auto_extra"]
     if facts["stop_on"] == "convergence":
-        high_risk = (
-            "Risk high: three rounds, then rounds continue while the open blocking findings shrink to a new low "
-            "(factory.md `review.stop_on: convergence`), and one flat round (no new low) may still continue. Two "
+        high_risk = "Risk high: three rounds."
+        convergence = (
+            "- Under factory.md `review.stop_on: convergence`, for both risks, rounds continue while the open "
+            "blocking findings shrink to a new low, and one flat round (no new low) may still continue. Two "
             "flat rounds in a row, or a flat round that carries a blocker from the round before, stop the review "
-            "and ask Max."
+            "and ask Max.\n"
         )
     else:
         high_risk = (
@@ -79,12 +70,14 @@ def review_rules(facts: dict) -> str:
             if auto_extra
             else "Risk high: up to three rounds; every extra round needs Max's own words."
         )
+        convergence = ""
     return (
         "## Review rules (docs/SPEC.md section 8)\n"
         "- One reviewer, from a different model family than the builder, gives the final factory verdict.\n"
         "- There is no second factory reviewer and no factory Judge.\n"
         "- Risk low: one review round; leftover minors are batched into a follow-up ticket. "
         f"{high_risk}\n"
+        f"{convergence}"
         "- Gate retries (CI red, then fix) are not review rounds. Three CI-red cycles in a row mark the ticket stuck.\n"
         f"{followup}"
         "- Ship is pinned to the covered head. A reviewer never merges.\n"
@@ -151,8 +144,9 @@ RULE_PHRASES = {
     "review-no-judge": "There is no second factory reviewer and no factory Judge.",
     "review-low-risk-rounds": "Risk low: one review round;",
     "review-high-risk-rounds": "Risk high: up to three rounds;",
+    "review-convergence": "rounds continue while the open blocking findings shrink",
     "review-gate-retries": "Gate retries (CI red, then fix) are not review rounds.",
-    "review-follow-ups": "variants of an already-raised rule are follow-ups, not blockers.",
+    "review-follow-ups": "a rule an earlier round already raised",
     "review-follow-ups-approve": "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;",
     "review-user-impact-bar": "Mark every other finding `[follow-up]`, not `[blocking]`.",
     "review-user-impact-approve": "A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`;",
@@ -189,5 +183,5 @@ CONTRADICTIONS = (
     ("decided-builder-vs-reviewer", "build to them and do not ask them again", "is not raised again as a `[blocking]` finding"),
     ("proof-ready-vs-verdict", "The ready names the pushed head", "The verdict names each `ac-<n>`"),
     ("questions-only-vs-ready", "The questions handoff is this job's only output.", "Push, then post the ready handoff below"),
-    ("stop-on-rounds-vs-convergence", "ask Max what to do, and stop.", "Rounds continue while the open blocking findings shrink"),
+    ("stop-on-rounds-vs-convergence", "ask Max what to do, and stop.", "rounds continue while the open blocking findings shrink"),
 )

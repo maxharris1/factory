@@ -229,16 +229,16 @@ def test_every_header_in_a_brief_parses_once_its_choices_are_filled(
 
 
 def test_factory_md_is_appended_as_an_additional_context_section() -> None:
-    text = render_brief(job(), bot="claude-bot", factory_root=FACTORY_ROOT, context=context(), context_ref="dev")
-    section = text.index("## Additional context from factory.md")
-    assert "owner/repo factory.md at dev" in text[section:]
-    assert "Never apply migrations on a hosted Supabase project" in text[section:]
-    assert "The reviewer runs `verify-cleffy`." not in text[section:]
-    # The standard parts come first; the repo's prose only adds to them.
-    assert text.index("## Rules") < section
-    assert text.index("orch job done") < section
-    # Front matter is policy the dispatcher already applied, not prose.
-    assert "base_branch: dev" not in text[section:]
+    for item, bot in ((job(), "claude-bot"), (job("review", "codex", round="2/3"), "codex-bot")):
+        text = render_brief(item, bot=bot, factory_root=FACTORY_ROOT, context=context(), context_ref="dev")
+        section = text.index("## Additional context from factory.md")
+        assert "owner/repo factory.md at dev" in text[section:]
+        assert "Never apply migrations on a hosted Supabase project" in text[section:]
+        assert "The reviewer runs `verify-cleffy`." not in text[section:]
+        assert "### Review" not in text[section:]
+        assert text.index("## Rules") < section
+        assert text.index("orch job done") < section
+        assert "base_branch: dev" not in text[section:]
 
 
 def test_before_factory_md_the_brief_says_so_and_points_at_the_base_branch() -> None:
@@ -551,32 +551,45 @@ def _corpus() -> dict[str, str]:
     texts["build/questions-only"] = _variant(BUILD, factory_root=None)
     texts["review/questions-only"] = _variant(REVIEW, factory_root=None)
     texts["review/convergence"] = _variant(REVIEW, factory_md=CONVERGENCE_FACTORY_MD, round="2/3")
+    texts["review/convergence-low"] = _variant(REVIEW, factory_md=CONVERGENCE_FACTORY_MD, risk="low", round="2/2")
     texts["review-fix/convergence"] = _variant(REVIEW_FIX, factory_md=CONVERGENCE_FACTORY_MD)
     return {name: _instructions(text) for name, text in texts.items()}
 
 
 ROUNDS_STOP = "ask Max what to do, and stop."
-CONVERGENCE_STOP = "Rounds continue while the open blocking findings shrink to a new low"
+CONVERGENCE_STOP = "a `repeat=` that names an older round does not stop the review alone."
 ROUNDS_HIGH_RISK = "Risk high: up to three rounds;"
-CONVERGENCE_HIGH_RISK = (
-    "Risk high: three rounds, then rounds continue while the open blocking findings shrink to a new low "
-    "(factory.md `review.stop_on: convergence`), and one flat round (no new low) may still continue."
+CONVERGENCE_HIGH_RISK_ONLY = "Risk high: three rounds, then"
+CONVERGENCE_RULE = (
+    "- Under factory.md `review.stop_on: convergence`, for both risks, rounds continue while the open "
+    "blocking findings shrink to a new low, and one flat round (no new low) may still continue. Two "
+    "flat rounds in a row, or a flat round that carries a blocker from the round before, stop the review "
+    "and ask Max."
 )
 
 
+@pytest.mark.parametrize(("risk", "round_text"), [("high", "2/3"), ("low", "2/2")], ids=["high", "low"])
 @pytest.mark.parametrize(
     ("factory_md", "said", "unsaid"),
     [
-        (SNAPSHOT_FACTORY_MD, (ROUNDS_STOP, ROUNDS_HIGH_RISK), (CONVERGENCE_STOP, CONVERGENCE_HIGH_RISK)),
-        (CONVERGENCE_FACTORY_MD, (CONVERGENCE_STOP, CONVERGENCE_HIGH_RISK), (ROUNDS_STOP, ROUNDS_HIGH_RISK)),
+        (
+            SNAPSHOT_FACTORY_MD,
+            (ROUNDS_STOP, ROUNDS_HIGH_RISK),
+            (CONVERGENCE_STOP, CONVERGENCE_RULE, CONVERGENCE_HIGH_RISK_ONLY),
+        ),
+        (
+            CONVERGENCE_FACTORY_MD,
+            (CONVERGENCE_STOP, CONVERGENCE_RULE),
+            (ROUNDS_STOP, ROUNDS_HIGH_RISK, CONVERGENCE_HIGH_RISK_ONLY),
+        ),
     ],
     ids=["rounds", "convergence"],
 )
 def test_a_later_review_round_states_the_stop_rule_factory_md_sets(
-    factory_md: str, said: tuple[str, ...], unsaid: tuple[str, ...]
+    factory_md: str, said: tuple[str, ...], unsaid: tuple[str, ...], risk: str, round_text: str
 ) -> None:
-    text = _instructions(_variant(REVIEW, factory_md=factory_md, round="2/3"))
-    assert [phrase for phrase in said if phrase not in text] == []
+    text = _instructions(_variant(REVIEW, factory_md=factory_md, risk=risk, round=round_text))
+    assert [phrase for phrase in said if text.count(phrase) != 1] == []
     assert [phrase for phrase in unsaid if phrase in text] == []
 
 
@@ -605,6 +618,25 @@ def test_convergence_instructions_allow_one_flat_round_before_the_stop(text) -> 
     said = text().lower()
     assert [phrase for phrase in CONVERGENCE_FLAT_ROUNDS if phrase not in said] == []
     assert STOPS_AT_THE_FIRST_FLAT_ROUND.findall(said) == []
+
+
+@pytest.mark.parametrize(("risk", "round_text"), [("high", "2/3"), ("low", "2/2")], ids=["high", "low"])
+def test_convergence_flat_round_rules_appear_once_and_outside_method(risk: str, round_text: str) -> None:
+    text = _instructions(_variant(REVIEW, factory_md=CONVERGENCE_FACTORY_MD, risk=risk, round=round_text))
+    method = text.split("\n## Method\n", 1)[1].split("\n## ", 1)[0].lower()
+    rules = text.split("\n## Review rules", 1)[1].split("\n## ", 1)[0]
+    lowered = text.lower()
+    assert [(phrase, lowered.count(phrase)) for phrase in CONVERGENCE_FLAT_ROUNDS if lowered.count(phrase) != 1] == []
+    assert [phrase for phrase in CONVERGENCE_FLAT_ROUNDS if phrase in method] == []
+    assert rules.count(CONVERGENCE_RULE) == 1
+    assert CONVERGENCE_HIGH_RISK_ONLY not in text
+    flat_lines = [line for line in text.splitlines() if "flat round" in line.lower()]
+    assert flat_lines
+    rules_lines = rules.splitlines()
+    for line in flat_lines:
+        assert line in rules_lines
+        assert "for both risks" in line
+        assert "Risk high:" not in line
 
 
 def contradictions_in(text: str) -> list[str]:

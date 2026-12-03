@@ -1,4 +1,4 @@
-"""factory.md as reference notes, filtered by role (#181)."""
+"""factory.md as reference notes (#181)."""
 
 from __future__ import annotations
 
@@ -61,23 +61,18 @@ def section(action: str, recipient: str, ctx: FactoryContext | None, **kw: objec
 
 
 BUILDERS = [("build", "claude"), ("plan", "claude"), ("fix", "claude"), ("update-from-main", "claude")]
+ROLES = [*BUILDERS, ("review", "codex")]
 
 
-@pytest.mark.parametrize(("action", "recipient"), BUILDERS)
-def test_a_builder_brief_has_no_review_section(action: str, recipient: str) -> None:
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
+def test_no_brief_has_the_review_section(action: str, recipient: str) -> None:
     text = section(action, recipient, context())
     assert "The reviewer runs `verify-cleffy`." not in text
     assert "Review\n" not in text
     assert "Never apply migrations" in text
 
 
-def test_a_reviewer_brief_has_the_review_section() -> None:
-    text = section("review", "codex", context())
-    assert "### Review\nThe reviewer runs `verify-cleffy`." in text
-    assert "Never apply migrations" in text
-
-
-@pytest.mark.parametrize(("action", "recipient"), [*BUILDERS, ("review", "codex")])
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
 def test_both_roles_carry_the_framing(action: str, recipient: str) -> None:
     assert FRAMING in section(action, recipient, context())
     assert FRAMING in section(action, recipient, None, context_note="gh api failed")
@@ -110,28 +105,31 @@ def test_ship_line_is_present_when_factory_md_has_no_ship_section() -> None:
 
 
 def test_other_sections_and_lead_prose_reach_every_role() -> None:
-    prose = "Lead note.\n" + PROSE + "\n## Glossary\nA PR is a pull request.\n"
+    prose = "Lead note.\n" + PROSE + "\n## QA\nRun the smoke journey.\n\n## Glossary\nA PR is a pull request.\n"
     for action, recipient in [("build", "claude"), ("review", "codex")]:
         text = section(action, recipient, context(prose=prose))
         assert "Lead note." in text
+        assert "### Context\n- Never apply migrations" in text
+        assert "### QA\nRun the smoke journey." in text
         assert "### Glossary\nA PR is a pull request." in text
+        assert sum(line.startswith("Ship: ") for line in text.splitlines()) == 1
 
 
-def test_a_cut_note_survives_when_its_section_is_dropped() -> None:
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
+def test_a_cut_note_survives_when_its_section_is_dropped(action: str, recipient: str) -> None:
     prose = "\n## Context\n- Context.\n\n## Review\n" + "x" * (CONTEXT_LIMIT * 2) + "\n"
     ctx = context(prose=prose)
     assert ctx.truncated
-    text = section("build", "claude", ctx)
+    text = section(action, recipient, ctx)
     assert "xxxx" not in text
     assert f"cut to its first {CONTEXT_LIMIT} characters" in text
 
 
-def test_the_fallback_names_only_the_sections_the_role_reads() -> None:
-    builder = section("build", "claude", None, context_note="x")
-    reviewer = section("review", "codex", None, context_note="x")
-    assert "follow its Context section" in builder
-    assert "Review" not in builder
-    assert "follow its Review and Context sections" in reviewer
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
+def test_the_fallback_names_only_the_context_section(action: str, recipient: str) -> None:
+    text = section(action, recipient, None, context_note="x")
+    assert "follow its Context section" in text
+    assert "Review" not in text
 
 
 def test_factory_md_no_longer_claims_queue_less_builds() -> None:
@@ -141,17 +139,17 @@ def test_factory_md_no_longer_claims_queue_less_builds() -> None:
     assert "Factory PR titles start with the source issue number." in text
 
 
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
 @pytest.mark.parametrize(
     "heading",
     ["## Review ##", "## Review #", "## REVIEW ###   ", "   ## Review", "##\tReview", "## Review\t##"],
 )
-def test_every_atx_form_of_review_is_kept_from_a_builder(heading: str) -> None:
+def test_every_atx_form_of_review_is_omitted(action: str, recipient: str, heading: str) -> None:
     prose = f"\n## Context\nShared.\n\n{heading}\nREVIEW_ONLY\n\n## Glossary\nAfter.\n"
-    builder = section("build", "claude", context(prose=prose))
-    assert "REVIEW_ONLY" not in builder
-    assert "Shared." in builder
-    assert "After." in builder
-    assert "REVIEW_ONLY" in section("review", "codex", context(prose=prose))
+    text = section(action, recipient, context(prose=prose))
+    assert "REVIEW_ONLY" not in text
+    assert "Shared." in text
+    assert "After." in text
 
 
 @pytest.mark.parametrize("heading", ["## Ship ##", "  ## ship #"])
@@ -163,17 +161,19 @@ def test_every_atx_form_of_ship_is_replaced(heading: str) -> None:
     assert "After." in text
 
 
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
 @pytest.mark.parametrize(
     ("open_fence", "close_fence"),
     [("```md", "```"), ("~~~", "~~~"), ("````", "````"), ("  ```", "```"), ("````", "`````")],
 )
-def test_headings_inside_a_fence_stay_in_their_section(open_fence: str, close_fence: str) -> None:
+def test_headings_inside_a_fence_stay_in_their_section(
+    action: str, recipient: str, open_fence: str, close_fence: str
+) -> None:
     fenced = f"{open_fence}\n## Ship\n## Review\n``` x\n~~~ x\n# Title\n{close_fence}\n"
     prose = f"\n## Context\nExample:\n{fenced}KEEP_CONTEXT\n\n## Review\nREVIEW_ONLY\n"
-    for action, recipient in [("build", "claude"), ("review", "codex")]:
-        text = section(action, recipient, context(prose=prose))
-        assert f"Example:\n{fenced}KEEP_CONTEXT" in text
-    assert "REVIEW_ONLY" not in section("build", "claude", context(prose=prose))
+    text = section(action, recipient, context(prose=prose))
+    assert f"Example:\n{fenced}KEEP_CONTEXT" in text
+    assert "REVIEW_ONLY" not in text
 
 
 def test_an_indented_code_block_is_not_a_heading() -> None:

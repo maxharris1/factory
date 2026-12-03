@@ -290,10 +290,7 @@ def lead(facts: dict) -> Lead:
         + (
             (
                 " When a blocker breaks the same rule as an earlier round's blocker, set `repeat=<id>` in the "
-                "header with that earlier id. Rounds continue while the open blocking findings shrink to a new "
-                "low, and one flat round (no new low) may still continue. Two flat rounds in a row, or a flat "
-                "round that carries a blocker from the round before, stop the review, and the poller asks Max; "
-                "a `repeat=` that names an older round does not stop it alone."
+                "header with that earlier id; a `repeat=` that names an older round does not stop the review alone."
                 if facts["stop_on"] == "convergence"
                 else " When a blocker breaks the same rule as an earlier round's blocker, set `repeat=<id>` in "
                 "the header with that earlier id, ask Max what to do, and stop."
@@ -305,7 +302,8 @@ def lead(facts: dict) -> Lead:
             [
                 "Mark a finding `[follow-up]` instead of `[blocking]` when it breaks a rule an earlier round "
                 "already raised (a variant of it), sits in code this PR did not change in the last round, or is "
-                "an edge case outside the acceptance criteria. Each finding names the rule it breaks."
+                "an edge case outside the acceptance criteria. A real new failure still blocks at any round. "
+                "Each finding names the rule it breaks."
             ]
             if variant and not user_impact
             else []
