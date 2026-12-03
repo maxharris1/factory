@@ -836,17 +836,29 @@ def test_build_queued_before_routing_keeps_its_actual_builder(tmp_path: Path) ->
     assert (restored.builder_harness, restored.reviewer_harness) == ("claude", "codex")
 
 
-def _strip_builder_model(queue: SQLiteJobQueue, job_id: str) -> None:
-    with queue.connect() as connection:
-        raw = connection.execute(
-            "SELECT detail FROM jobs WHERE id = ?", (job_id,)
-        ).fetchone()[0]
-        detail = json.loads(raw)
-        detail.pop("builder_model", None)
-        connection.execute(
-            "UPDATE jobs SET detail = ? WHERE id = ?",
-            (json.dumps(detail, separators=(",", ":"), sort_keys=True), job_id),
-        )
+def _record_launch_exposure(
+    queue: SQLiteJobQueue,
+    job_id: str,
+    argv: list[str],
+    harness: str,
+) -> None:
+    from lib import exposure
+
+    recorded = exposure.record(
+        queue.connect,
+        job_id,
+        lambda: exposure.gather(
+            argv=argv,
+            harness=harness,
+            brief=None,
+            host="test-host",
+            factory_root=None,
+            shell=lambda _script, _args: None,
+            launch_dir=None,
+        ),
+        lambda _msg: None,
+    )
+    assert recorded is not None
 
 
 @pytest.mark.parametrize(
@@ -880,6 +892,7 @@ def test_legacy_cursor_build_keeps_actual_builder_model_when_routing_turns_on(
         detail=build.request.detail,
     )
     assert argv[3] == old.builder_model
+    _record_launch_exposure(queue, build.id, argv, "cursor")
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     dispatcher.refused_harnesses = frozenset({"codex"})
@@ -947,7 +960,6 @@ def test_legacy_cursor_build_with_unknown_historical_model_fails_closed(
     dispatcher.process(ticket(go, factory_config=old))
     build = queue.claim("cursor")
     assert build is not None and "routing" not in json.loads(build.request.detail)
-    _strip_builder_model(queue, build.id)
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     drifted = replace(
@@ -970,6 +982,7 @@ def test_explicit_go_cursor_build_keeps_actual_builder_model_on_reviewer_refusal
     tmp_path: Path,
 ) -> None:
     from lib.factory_md import FactoryRouting
+    from lib.role_router import routing_argv_for_detail
 
     dispatcher, queue = setup(tmp_path)
     dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
@@ -988,6 +1001,12 @@ def test_explicit_go_cursor_build_keeps_actual_builder_model_on_reviewer_refusal
         "builder": "cursor",
         "reviewer": "codex",
     }
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "claude-opus-4-6", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    _record_launch_exposure(queue, build.id, argv, "cursor")
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     dispatcher.refused_harnesses = frozenset({"codex"})
@@ -1038,7 +1057,6 @@ def test_legacy_explicit_go_cursor_without_builder_model_fails_closed_on_refusal
     dispatcher.process(ticket(go, factory_config=old))
     build = queue.claim("cursor")
     assert build is not None
-    _strip_builder_model(queue, build.id)
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     dispatcher.refused_harnesses = frozenset({"codex"})
@@ -1057,6 +1075,8 @@ def test_legacy_explicit_go_cursor_without_builder_model_fails_closed_on_refusal
 def test_explicit_go_cursor_pair_fails_closed_when_factory_md_swaps_families(
     tmp_path: Path,
 ) -> None:
+    from lib.role_router import routing_argv_for_detail
+
     dispatcher, queue = setup(tmp_path)
     dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
     old = replace(
@@ -1071,6 +1091,12 @@ def test_explicit_go_cursor_pair_fails_closed_when_factory_md_swaps_families(
     dispatcher.process(ticket(go, factory_config=old))
     build = queue.claim("cursor")
     assert build is not None
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "claude-opus-4-6", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    _record_launch_exposure(queue, build.id, argv, "cursor")
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
@@ -1085,6 +1111,8 @@ def test_explicit_go_cursor_pair_fails_closed_when_factory_md_swaps_families(
 def test_unrouted_cursor_build_fails_closed_when_factory_md_drifts_to_same_family_reviewer(
     tmp_path: Path,
 ) -> None:
+    from lib.role_router import routing_argv_for_detail
+
     dispatcher, queue = setup(tmp_path)
     dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
     old = replace(
@@ -1099,6 +1127,12 @@ def test_unrouted_cursor_build_fails_closed_when_factory_md_drifts_to_same_famil
     dispatcher.process(ticket(go, factory_config=old))
     build = queue.claim("cursor")
     assert build is not None and "routing" not in json.loads(build.request.detail)
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "claude-opus-4-6", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    _record_launch_exposure(queue, build.id, argv, "cursor")
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
@@ -1142,7 +1176,6 @@ def test_legacy_unrouted_cursor_build_without_builder_model_fails_closed(
     dispatcher.process(ticket(go, factory_config=old))
     build = queue.claim("cursor")
     assert build is not None and "routing" not in json.loads(build.request.detail)
-    _strip_builder_model(queue, build.id)
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
@@ -1290,3 +1323,270 @@ def test_a_plan_routed_to_another_harness_takes_that_harness_plan_candidate(tmp_
     assert job is not None and job.request.action == "plan"
     routing = json.loads(job.request.detail)["routing"]
     assert (routing["plan_model"], routing["plan_effort"]) == (plan.model, plan.effort)
+
+
+@pytest.mark.parametrize(
+    "record_exposure",
+    [True, False],
+    ids=["with-launch-exposure", "without-launch-exposure"],
+)
+def test_legacy_cursor_mismatched_waiter_pin_never_queues_claude_review_when_routing_turns_on(
+    tmp_path: Path,
+    record_exposure: bool,
+) -> None:
+    from lib.factory_md import FactoryRouting, family_findings
+    from lib.role_router import routing_argv_for_detail
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="gpt-5.4",
+        reviewer_harness="claude",
+        reviewer_model=None,
+    )
+    assert not family_findings("cursor", old.builder_model, "claude", None)
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None and "routing" not in json.loads(build.request.detail)
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "claude-opus-4-6", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    assert argv[3] == "claude-opus-4-6"
+    if record_exposure:
+        _record_launch_exposure(queue, build.id, argv, "cursor")
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    new = replace(old, routing=FactoryRouting(budget="medium"))
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=new)
+    )
+
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT recipient, detail FROM jobs WHERE action = 'review'"
+        ).fetchone()
+    if record_exposure:
+        assert row is not None
+        route = json.loads(row["detail"])["routing"]
+        assert row["recipient"] != "claude"
+        assert route["builder_model"] == "claude-opus-4-6"
+        assert not family_findings("cursor", argv[3], row["recipient"], route["reviewer_model"])
+    else:
+        assert row is None
+        assert _is_stuck(queue)
+
+
+@pytest.mark.parametrize(
+    ("mode", "waiter_argv", "expect_codex_review"),
+    [
+        ("mismatched-gpt-exposure", ["cursor-agent", "-p", "--model", "gpt-5.4", "-"], False),
+        ("missing-exposure", ["cursor-agent", "-p", "--model", "gpt-5.4", "-"], False),
+        ("unknown-wrapper-exposure", ["/usr/local/bin/cursor-wrapper", "-"], False),
+        ("matching-grok-exposure", ["cursor-agent", "-p", "--model", "grok-4.7-xhigh", "-"], True),
+    ],
+    ids=[
+        "mismatched-gpt-exposure",
+        "missing-exposure",
+        "unknown-wrapper-exposure",
+        "matching-grok-exposure",
+    ],
+)
+def test_legacy_grok_hint_with_mismatched_or_unknown_waiter_refuses_codex_review(
+    tmp_path: Path,
+    mode: str,
+    waiter_argv: list[str],
+    expect_codex_review: bool,
+) -> None:
+    from lib.factory_md import parse_factory_md
+    from lib.role_router import routing_argv_for_detail
+
+    cfg, findings = parse_factory_md(
+        "---\nbase_branch: main\ntickets: github\nship: handoff\n"
+        "builder:\n  harness: cursor\n  model: grok-4.7-xhigh\n"
+        "reviewer:\n  harness: codex\n"
+        "review:\n  rounds:\n    low: 1\n    high: 2\n  verify: always\n"
+        "skills: []\n---\n"
+    )
+    assert cfg is not None and not findings, findings
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=cfg))
+    build = queue.claim("cursor")
+    assert build is not None and "routing" not in json.loads(build.request.detail)
+    argv = routing_argv_for_detail(waiter_argv, harness="cursor", detail=build.request.detail)
+    if mode != "missing-exposure":
+        _record_launch_exposure(queue, build.id, argv, "cursor")
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=cfg)
+    )
+
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT recipient FROM jobs WHERE action = 'review'"
+        ).fetchone()
+    if expect_codex_review:
+        assert row is not None and row["recipient"] == "codex"
+        assert not _is_stuck(queue)
+    else:
+        assert row is None
+        assert _is_stuck(queue)
+
+
+def test_unannounced_green_legacy_cursor_mismatched_waiter_refuses_codex_review(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import parse_factory_md
+    from lib.role_router import routing_argv_for_detail
+
+    cfg, findings = parse_factory_md(
+        "---\nbase_branch: main\ntickets: github\nship: handoff\n"
+        "builder:\n  harness: cursor\n  model: grok-4.7-xhigh\n"
+        "reviewer:\n  harness: codex\n"
+        "review:\n  rounds:\n    low: 1\n    high: 2\n  verify: always\n"
+        "skills: []\n---\n"
+    )
+    assert cfg is not None and not findings, findings
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, head="0" * 40, factory_config=cfg))
+    build = queue.claim("cursor")
+    assert build is not None
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "gpt-5.4", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    _record_launch_exposure(queue, build.id, argv, "cursor")
+    queue.finish(build.id, owner="cursor", handoff_comment_id=None)
+    queue.mark_failure_handled(build.id)
+
+    dispatcher.process(
+        ticket(go, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=cfg)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+def test_routed_cursor_build_with_opaque_wrapper_exposure_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import FactoryRouting
+    from lib.role_router import routing_argv_for_detail
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    cfg = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="grok-4.7-xhigh",
+        reviewer_harness="codex",
+        reviewer_model=None,
+        routing=FactoryRouting(
+            budget="medium",
+            slots={
+                "build": (("cursor", "grok-4.7-xhigh", None),),
+                "review": (("codex", "gpt-5.4", "high"),),
+            },
+        ),
+    )
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=cfg))
+    build = queue.claim("cursor")
+    assert build is not None
+    argv = routing_argv_for_detail(
+        ["/usr/local/bin/cursor-wrapper", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    assert argv == ["/usr/local/bin/cursor-wrapper", "-"]
+    _record_launch_exposure(queue, build.id, argv, "cursor")
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=cfg)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+def test_retried_legacy_cursor_build_uses_finishing_attempt_exposure(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import FactoryRouting, family_findings
+    from lib.role_router import routing_argv_for_detail
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="gpt-5.4",
+        reviewer_harness="claude",
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    first = queue.claim("cursor")
+    assert first is not None
+    _record_launch_exposure(
+        queue, first.id, ["cursor-agent", "-p", "--model", "gpt-5.4", "-"], "cursor"
+    )
+    queue.finish(first.id, owner="cursor", handoff_comment_id=None)
+    dispatcher.reconcile_jobs()
+    second = queue.claim("cursor")
+    assert second is not None and second.request.attempt == 2
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "claude-opus-4-6", "-"],
+        harness="cursor",
+        detail=second.request.detail,
+    )
+    _record_launch_exposure(queue, second.id, argv, "cursor")
+    queue.finish(second.id, owner="cursor", handoff_comment_id="ready-1")
+
+    new = replace(old, routing=FactoryRouting(budget="medium"))
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=new)
+    )
+
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT recipient, detail FROM jobs WHERE action = 'review'"
+        ).fetchone()
+    assert row is not None
+    route = json.loads(row["detail"])["routing"]
+    assert row["recipient"] != "claude"
+    assert route["builder_model"] == "claude-opus-4-6"
+    assert not family_findings("cursor", argv[3], row["recipient"], route["reviewer_model"])
+
+
+def test_explicit_go_queued_cursor_build_survives_intermediate_poll_before_launch(
+    tmp_path: Path,
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    cfg = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="grok-4.7-xhigh",
+        reviewer_harness="codex",
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go("builder=cursor reviewer=codex "), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=cfg))
+    dispatcher.process(ticket(go, factory_config=cfg))
+
+    assert _queued(queue) == [("build", "cursor")]
+    assert not _is_stuck(queue)

@@ -37,7 +37,7 @@ from lib.dispatch.helpers import (
 from lib.dispatch.plan import gap_of
 from lib.dispatch.rebase import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, PausedStep, Registration, RoundGrant, TrackedTicket
+from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 from lib.queue import Job, JobRequest, _job
 from lib.queue import plan_round as _plan_round
@@ -877,6 +877,13 @@ class QuestionsMixin:
             return
         job, source = owed
         ticket = self._fresh_issue(ticket)
+        try:
+            self._require_cross_family_review(
+                ticket, source.id, reviewer_harness=job.request.recipient
+            )
+        except RouteError as error:
+            self._reject_route(ticket, error)
+            return
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._enqueue_step(

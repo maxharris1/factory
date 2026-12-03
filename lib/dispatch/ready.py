@@ -43,7 +43,6 @@ from lib.dispatch.helpers import (
     _matching_head,
     _round_number,
     _scope,
-    _stored_builder,
     failed_checks,
     own_close_at_head,
     record_own_close,
@@ -65,7 +64,7 @@ from lib.dispatch.types import (
 )
 from lib.dispatch.verdict.carry import carries
 from lib.dispatch.verdict.shipped import _approved_round
-from lib.factory_md import family_findings, padded_estimate
+from lib.factory_md import padded_estimate
 from lib.handoff import HandoffError, parse_comment
 from lib.pre_ready import planned
 from lib.queue import (
@@ -200,25 +199,7 @@ class ReadyMixin:
             return True, "rejected-unregistered-ready"
         if registration is Registration.PENDING:
             return False, "ready-awaiting-registration"
-        if ticket.factory_md is None and (row := self._stored_route(ticket)) is not None:
-            built_by = _stored_builder(row)
-            errors = [
-                finding.message
-                for finding in family_findings(
-                    built_by.harness,
-                    built_by.model,
-                    ticket.factory.reviewer_harness,
-                    ticket.factory.reviewer_model,
-                )
-                if finding.severity == "error"
-            ]
-            if errors:
-                raise RouteError(
-                    f"{ticket.repo}#{ticket.ticket_id} routing "
-                    f"{built_by.harness} / {ticket.factory.reviewer_harness}: "
-                    f"{'; '.join(errors)}",
-                    comment.id,
-                )
+        self._require_cross_family_review(ticket, comment.id)
         if self._superseded_by_rebase(ticket, comment):
             return True, "ready-superseded-by-rebase"
         state, review_round = self._review_context(ticket)
@@ -1132,6 +1113,11 @@ class ReadyMixin:
             )
             outcome = f"review round {review_round} is past the cap; flagged"
         else:
+            try:
+                self._require_cross_family_review(ticket, source.id)
+            except RouteError as error:
+                self._reject_route(ticket, error)
+                return
             self._record_ci_result(ticket, head, "success")
             self._queue_review(
                 ticket,
@@ -1680,6 +1666,7 @@ class ReadyMixin:
         """Queue the next review round for comment, with the later trusted
         verdict that already answered it (_enqueue_step); (False, None), with
         nothing queued, past the cap."""
+        self._require_cross_family_review(ticket, comment.id)
         _state, completed_rounds = self._review_context(ticket)
         review_round = completed_rounds + 1
         if source != "rebase" and review_round > self._effective_cap(ticket):
@@ -1898,13 +1885,17 @@ class ReadyMixin:
         comment: Comment,
         current_head: str,
     ) -> tuple[bool, str]:
-        queued, _answered = self._queue_review(
-            ticket,
-            comment,
-            head=current_head,
-            generation=self._generation(ticket.repo, ticket.ticket_id),
-            detail=f"Approval does not cover current head {current_head}",
-        )
+        try:
+            queued, _answered = self._queue_review(
+                ticket,
+                comment,
+                head=current_head,
+                generation=self._generation(ticket.repo, ticket.ticket_id),
+                detail=f"Approval does not cover current head {current_head}",
+            )
+        except RouteError as error:
+            self._reject_route(ticket, error)
+            return False, "patch-review-route-rejected"
         if not queued:
             return True, "capped-patch-review"
         self._set_workflow_state(ticket, "review")

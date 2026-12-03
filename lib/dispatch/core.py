@@ -31,7 +31,6 @@ from lib.dispatch.helpers import (
     _route_picks,
     _review_pick,
     _router_picks,
-    _stored_builder,
     trusted_bots,
 )
 from lib.dispatch.eval_log import EvalLog
@@ -46,7 +45,7 @@ from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.schema import StateSchema
 from lib.dispatch.ship import ShipCoordinator
 from lib.dispatch.transitions import write_workflow_state
-from lib import routing_settings
+from lib import exposure, routing_settings
 from lib.factory_md import family_findings
 from lib.followups import OpenTicketRef
 from lib.role_router import Candidate, RoutingConfig, RoutingError, ShareTable
@@ -282,11 +281,18 @@ class DispatcherBase:
             return None
         routing = _detail_routing(job["detail"])
         model = routing[2].reviewer.model if routing is not None and routing[2] else None
+        built_harness, built_model = (
+            ticket.factory.builder_harness,
+            ticket.factory.builder_model,
+        )
+        if ticket.factory_md is None and (row := self._stored_route(ticket)) is not None:
+            built_by = self._stored_builder(ticket, row, require_proven=True)
+            built_harness, built_model = built_by.harness, built_by.model
         if any(
             finding.severity == "error"
             for finding in family_findings(
-                ticket.factory.builder_harness,
-                ticket.factory.builder_model,
+                built_harness,
+                built_model,
                 reviewer_harness=harness,
                 reviewer_model=model,
             )
@@ -494,7 +500,7 @@ class DispatcherBase:
         row = self._stored_route(ticket)
         routing = _detail_routing(None if row is None else row["detail"])
         if routing is None:
-            built_by = None if row is None else _stored_builder(row)
+            built_by = None if row is None else self._stored_builder(ticket, row)
             return self._fresh_route(ticket, built_by)
         builder, reviewer, picks = routing
         if (
@@ -503,7 +509,7 @@ class DispatcherBase:
             and _is_planner_only_picks(picks)
         ):
             picks = None
-        built_by = _stored_builder(row, builder, picks)
+        built_by = self._stored_builder(ticket, row, builder, picks)
         if reviewer in self.refused_harnesses:
             fresh = _review_pick(
                 ticket,
@@ -516,7 +522,7 @@ class DispatcherBase:
                 picks = (
                     RouterPicks(built_by, fresh, None)
                     if picks is None
-                    else replace(picks, builder=built_by, reviewer=fresh)
+                    else replace(picks, reviewer=fresh)
                 )
         if picks is None:
             routed = _route(ticket, builder, reviewer)
@@ -534,32 +540,151 @@ class DispatcherBase:
             )
         return routed
 
-    def _stored_route(self, ticket: TrackedTicket) -> sqlite3.Row | None:
+    def _stored_route(
+        self,
+        ticket: TrackedTicket,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> sqlite3.Row | None:
         """The latest plan, build or fix job, else the latest review job that
         names its routing: a ticket built outside the queue stores its route
         on its first review."""
-        with self._connect() as connection:
-            row = connection.execute(
-                """
-                SELECT detail, recipient, source_comment_id FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ?
-                  AND action IN ('plan', 'build', 'fix') AND attempt = 1
-                ORDER BY created_at DESC, id DESC
-                LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-            if row is not None:
-                return row
-            reviews = connection.execute(
-                """
-                SELECT detail, recipient, source_comment_id FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
-                ORDER BY created_at DESC, id DESC
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchall()
-        return next((review for review in reviews if _detail_routing(review["detail"]) is not None), None)
+        if connection is None:
+            with self._connect() as owned:
+                return self._stored_route(ticket, connection=owned)
+        row = connection.execute(
+            """
+            SELECT detail, recipient, source_comment_id FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND action IN ('plan', 'build', 'fix') AND attempt = 1
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchone()
+        if row is not None:
+            return row
+        reviews = connection.execute(
+            """
+            SELECT detail, recipient, source_comment_id FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
+            ORDER BY created_at DESC, id DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+        return next(
+            (review for review in reviews if _detail_routing(review["detail"]) is not None),
+            None,
+        )
+
+    def _builder_job_provenance(
+        self,
+        ticket: TrackedTicket,
+        *,
+        comment_id: str | None = None,
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[bool, bool, str | None]:
+        if connection is None:
+            with self._connect() as owned:
+                return self._builder_job_provenance(
+                    ticket, comment_id=comment_id, connection=owned
+                )
+        rows = connection.execute(
+            """
+            SELECT id, state, handoff_comment_id FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND action IN ('build', 'fix', 'update-from-main')
+            ORDER BY
+              CASE WHEN ? IS NOT NULL AND handoff_comment_id = ? THEN 1 ELSE 0 END DESC,
+              CASE WHEN state = 'done' THEN 1 ELSE 0 END DESC,
+              created_at DESC,
+              rowid DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment_id, comment_id),
+        ).fetchall()
+        for row in rows:
+            found = exposure.read(connection, str(row["id"]))
+            if (
+                (comment_id is not None and row["handoff_comment_id"] == comment_id)
+                or row["state"] == "done"
+                or found is not None
+            ):
+                if found is None:
+                    return True, False, None
+                return True, True, None if found.model == exposure.UNKNOWN else found.model
+        return False, False, None
+
+    def _stored_builder(
+        self,
+        ticket: TrackedTicket,
+        row: sqlite3.Row,
+        builder: str | None = None,
+        picks: RouterPicks | None = None,
+        *,
+        comment_id: str | None = None,
+        require_proven: bool = False,
+        connection: sqlite3.Connection | None = None,
+    ) -> Candidate:
+        harness = picks.builder.harness if picks is not None else (builder or str(row["recipient"]))
+        effort = picks.builder.effort if picks is not None else None
+        routed_model = picks.builder.model if picks is not None else None
+        executed, has_exposure, observed = self._builder_job_provenance(
+            ticket, comment_id=comment_id, connection=connection
+        )
+        if executed:
+            if has_exposure:
+                model = routed_model if routed_model is not None and harness != "cursor" else observed
+            else:
+                model = routed_model
+        elif require_proven or routed_model is not None:
+            model = routed_model
+        else:
+            base = ticket.factory_md or ticket.factory
+            model = base.builder_model if harness == base.builder_harness else None
+        return Candidate(harness, model, effort)
+
+    def _require_cross_family_review(
+        self,
+        ticket: TrackedTicket,
+        comment_id: str,
+        *,
+        reviewer_harness: str | None = None,
+        connection: sqlite3.Connection | None = None,
+    ) -> None:
+        if ticket.factory_md is not None:
+            return
+        row = self._stored_route(ticket, connection=connection)
+        if row is None:
+            return
+        built_by = self._stored_builder(
+            ticket,
+            row,
+            comment_id=comment_id,
+            require_proven=True,
+            connection=connection,
+        )
+        target_harness = reviewer_harness or ticket.factory.reviewer_harness
+        target_model = (
+            ticket.factory.reviewer_model
+            if target_harness == ticket.factory.reviewer_harness
+            else None
+        )
+        errors = [
+            finding.message
+            for finding in family_findings(
+                built_by.harness,
+                built_by.model,
+                target_harness,
+                target_model,
+            )
+            if finding.severity == "error"
+        ]
+        if errors:
+            raise RouteError(
+                f"{ticket.repo}#{ticket.ticket_id} routing "
+                f"{built_by.harness} / {target_harness}: {'; '.join(errors)}",
+                comment_id,
+            )
 
     def _fresh_route(
         self, ticket: TrackedTicket, built_by: Candidate | None, *, built_outside: bool = False
