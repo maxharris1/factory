@@ -2729,3 +2729,185 @@ def test_refusals_count_as_ok_and_failed_or_unexpected_exceptions_count_as_error
     assert health.read_settings_apply(db) == health.SettingsApplyStatus(
         "error", NOW + 20, 2, NOW + 10, NOW, "RuntimeError"
     )
+
+
+def _box_codex_machines(tmp_path: Path) -> Path:
+    path = tmp_path / "machines-box-codex.yml"
+    path.write_text(
+        "orch_host: box\ndevices:\n  - name: box\n    local: true\n    slot_max: 3\n"
+        "    harnesses:\n      codex: codex-bot\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _safe_box_storage(monkeypatch) -> None:
+    monkeypatch.setattr(
+        health,
+        "box_storage",
+        functools.partial(
+            health.box_storage,
+            statvfs=lambda _path: SimpleNamespace(
+                f_blocks=1000, f_bfree=700, f_bavail=700, f_frsize=4096, f_files=1000, f_ffree=900
+            ),
+        ),
+    )
+
+
+def test_scoped_health_forget_refuses_settings_apply_and_preserves_down_alert(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    _safe_box_storage(monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW - 30)
+    machines_path = _box_codex_machines(tmp_path)
+    machines_config, findings = load_machines_yml(machines_path)
+    assert machines_config is not None
+    assert not any(item.severity == "error" for item in findings), findings
+    orch_path = _orch_yml(tmp_path, tmp_path / "absent-spool")
+    orch_config, _ = load_orch_yml(orch_path, allow_placeholders=True)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    environ = {"HOME": str(tmp_path), "ORCH_DB": str(db)}
+    clock = [NOW]
+
+    writer = health.HealthStore(db, devices={"box"}, clock=lambda: clock[0])
+    writer.beat("poller", "box", pid=101, version="unknown")
+    writer.beat("waiter", "box", bot="codex-bot", pid=102, version="unknown")
+
+    for offset in (0, 10):
+        clock[0] = NOW + offset
+        assert (
+            settings_apply.main(
+                [
+                    "apply",
+                    "--state",
+                    str(state),
+                    "--orch",
+                    str(orch_path),
+                    "--machines",
+                    str(machines_path),
+                    "--config",
+                    str(config_dir),
+                ],
+                environ=environ,
+                clock=lambda: clock[0],
+            )
+            == 1
+        )
+        capsys.readouterr()
+
+    report = health.load_report(db, clock[0], machines=machines_config, orch=orch_config)
+    assert [(c.component, c.device) for c in report.down] == [(health.SETTINGS_APPLY, "box")]
+
+    for extra_args in (
+        ["--device", "retired-box"],
+        ["--device", "box"],
+        ["--bot", "codex-bot"],
+    ):
+        assert health.main(["forget", "settings-apply", "--db", str(db), *extra_args]) == 2
+        captured = capsys.readouterr()
+        assert "settings-apply" in captured.err
+        status = health.read_settings_apply(db)
+        assert status is not None and status.status == "error" and status.failures == 2
+        still_down = health.load_report(db, clock[0], machines=machines_config, orch=orch_config)
+        assert [(c.component, c.device) for c in still_down.down] == [(health.SETTINGS_APPLY, "box")]
+
+    assert health.main(["forget", "settings-apply", "--db", str(db)]) == 0
+    capsys.readouterr()
+    assert health.read_settings_apply(db) is None
+    cleared = health.load_report(db, clock[0], machines=machines_config, orch=orch_config)
+    assert cleared.down == ()
+
+
+def test_settings_apply_without_heartbeats_never_fabricates_unrelated_down_alerts(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    _safe_box_storage(monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW - 30)
+    machines_path = _box_codex_machines(tmp_path)
+    machines_config, findings = load_machines_yml(machines_path)
+    assert machines_config is not None
+    assert not any(item.severity == "error" for item in findings), findings
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spool.chmod(0o750)
+    orch_path = _orch_yml(tmp_path, spool)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    environ = {"HOME": str(tmp_path), "ORCH_DB": str(db)}
+    clock = [NOW]
+
+    def run_health_json() -> tuple[int, dict]:
+        out = io.StringIO()
+        code = health.main(
+            [
+                "--db",
+                str(db),
+                "--orch",
+                str(orch_path),
+                "--machines",
+                str(machines_path),
+                "--json",
+            ],
+            stdout=out,
+            clock=lambda: clock[0],
+        )
+        return code, json.loads(out.getvalue())
+
+    def run_apply() -> int:
+        code = settings_apply.main(
+            [
+                "apply",
+                "--state",
+                str(state),
+                "--orch",
+                str(orch_path),
+                "--machines",
+                str(machines_path),
+                "--config",
+                str(config_dir),
+            ],
+            environ=environ,
+            clock=lambda: clock[0],
+        )
+        capsys.readouterr()
+        return code
+
+    code, data = run_health_json()
+    assert (code, data["known"], data["components"]) == (0, False, [])
+
+    assert run_apply() == 0
+    code, data = run_health_json()
+    assert (code, data["known"], data["components"]) == (0, False, [])
+    assert health.read_heartbeats(db) is None
+
+    spool.rmdir()
+    clock[0] = NOW + 10
+    assert run_apply() == 1
+    code, data = run_health_json()
+    assert (code, data["known"], data["components"]) == (0, False, [])
+    assert health.read_heartbeats(db) is None
+
+    clock[0] = NOW + 20
+    assert run_apply() == 1
+    code, data = run_health_json()
+    assert code == 3
+    assert data["known"] is True
+    assert [(c["component"], c["state"]) for c in data["components"]] == [
+        (health.SETTINGS_APPLY, health.DOWN)
+    ]
+    assert data["no_waiter"] == []
+
+    spool.mkdir()
+    spool.chmod(0o750)
+    clock[0] = NOW + 30
+    assert run_apply() == 0
+    code, data = run_health_json()
+    assert (code, data["known"], data["components"]) == (0, False, [])
+    assert health.read_heartbeats(db) is None

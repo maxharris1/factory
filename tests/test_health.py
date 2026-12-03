@@ -2957,3 +2957,114 @@ def test_settings_apply_one_failure_adds_no_row_and_recovers(tmp_path: Path) -> 
     with sqlite3.connect(health.health_path(old_db)) as connection:
         connection.execute(health._SCHEMA)
     assert health.read_settings_apply(old_db) is None
+
+
+def test_forget_settings_apply_rejects_device_or_bot_filters(tmp_path: Path, capsys) -> None:
+    db, _ = make_db(tmp_path)
+    for kwargs in ({"device": "box"}, {"bot": "codex-bot"}):
+        with pytest.raises(health.HealthError):
+            store(db).forget(health.SETTINGS_APPLY, **kwargs)
+    assert not health.health_path(db).exists()
+
+    for extra_args in (["--device", "box"], ["--bot", "codex-bot"]):
+        assert health.main(["forget", "settings-apply", "--db", str(db), *extra_args]) == 2
+        assert "settings-apply" in capsys.readouterr().err
+    assert not health.health_path(db).exists()
+
+    assert health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW)
+    before = health.read_settings_apply(db)
+    assert before is not None
+    for kwargs in ({"device": "box"}, {"bot": "codex-bot"}):
+        with pytest.raises(health.HealthError):
+            store(db).forget(health.SETTINGS_APPLY, **kwargs)
+        assert health.read_settings_apply(db) == before
+
+    assert store(db).forget(health.SETTINGS_APPLY) == 1
+    assert health.read_settings_apply(db) is None
+
+
+def test_non_heartbeat_writes_and_forget_keep_heartbeats_unknown_until_first_beat(
+    tmp_path: Path,
+) -> None:
+    db, _ = make_db(tmp_path)
+    machines = machines_config(tmp_path, ONLY_CODEX)
+    configured = orch(settings=SimpleNamespace(relay=None))
+
+    assert store(db).forget("poller") == 0
+    assert not health.health_path(db).exists()
+    assert health.read_heartbeats(db) is None
+
+    assert health.record_settings_apply(db, ok=True, now=NOW - 300)
+    assert health.read_heartbeats(db) is None
+    assert health.load_report(db, NOW, machines=machines, orch=configured).known is False
+
+    assert health.record_settings_apply(db, ok=False, reason="err one", now=NOW - 120)
+    assert health.read_heartbeats(db) is None
+    assert health.load_report(db, NOW, machines=machines, orch=configured).known is False
+
+    assert health.record_settings_apply(db, ok=False, reason="err two", now=NOW - 10)
+    assert health.read_heartbeats(db) is None
+    down_report = health.load_report(db, NOW, machines=machines, orch=configured)
+    assert down_report.known is True
+    assert [c.component for c in down_report.components] == [health.SETTINGS_APPLY]
+    assert [c.component for c in down_report.down] == [health.SETTINGS_APPLY]
+
+    assert health.record_settings_apply(db, ok=True, now=NOW)
+    assert health.read_heartbeats(db) is None
+    recovered = health.load_report(db, NOW, machines=machines, orch=configured)
+    assert (recovered.known, recovered.components) == (False, ())
+
+    assert store(db).forget("poller") == 0
+    assert health.read_heartbeats(db) is None
+
+    store(db, NOW).beat("poller", "box", pid=101, version="unknown")
+    rows = health.read_heartbeats(db)
+    assert rows is not None and [(r.component, r.device, r.pid) for r in rows] == [
+        ("poller", "box", 101)
+    ]
+
+    disk_dir = tmp_path / "disk-only"
+    disk_dir.mkdir()
+    disk_db, _ = make_db(disk_dir)
+    writer = store(disk_db, NOW)
+    writer.record_disk([disk("box", "device", free=50 * health.GIB, used=20, at=NOW)])
+    assert health.read_heartbeats(disk_db) is None
+    assert health.load_report(disk_db, NOW, machines=machines).known is False
+
+    writer.beat("poller", "box", pid=202, version="unknown")
+    disk_rows = health.read_heartbeats(disk_db)
+    assert disk_rows is not None and [(r.component, r.device, r.pid) for r in disk_rows] == [
+        ("poller", "box", 202)
+    ]
+
+
+def test_build_report_with_only_settings_apply_down_fabricates_no_slots_or_waiter_flags(
+    tmp_path: Path,
+) -> None:
+    machines = machines_config(tmp_path, ONLY_CODEX)
+    down_status = health.SettingsApplyStatus("error", NOW, 2, NOW - 120, None, "spool unreadable")
+
+    configured = health.build_report(
+        None,
+        NOW,
+        queued=[("j1", "codex")],
+        expected=health.expected_components(machines, orch(settings=SimpleNamespace(relay=None))),
+        settings_apply=down_status,
+    )
+    assert configured.known is True
+    assert [c.component for c in configured.components] == [health.SETTINGS_APPLY]
+    assert [c.component for c in configured.down] == [health.SETTINGS_APPLY]
+    assert configured.no_waiter == ()
+
+    unconfigured = health.build_report(
+        None,
+        NOW,
+        queued=[("j1", "codex")],
+        expected=health.expected_components(machines, orch(settings=None)),
+        settings_apply=down_status,
+    )
+    assert unconfigured.known is True
+    assert [c.component for c in unconfigured.components] == [health.SETTINGS_APPLY]
+    assert unconfigured.components[0].configured is False
+    assert unconfigured.down == ()
+    assert unconfigured.no_waiter == ()

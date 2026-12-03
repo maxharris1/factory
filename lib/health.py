@@ -475,43 +475,68 @@ class HealthStore:
         self.devices = frozenset(devices)
         self.clock = clock
         self.uptime = uptime if uptime is not None else (lambda: read_uptime(clock))
-        self._prepared = False
+        self._prepared: set[str] = set()
         self._prepare_lock = threading.Lock()
 
-    def _connect(self, busy: float = BUSY_SECONDS) -> sqlite3.Connection:
+    def _connect(self, busy: float = BUSY_SECONDS, *, table: str | None = TABLE) -> sqlite3.Connection:
         if not self.path.exists():
             _create(self.path, self.db)
         connection = sqlite3.connect(self.path, timeout=busy)
         try:
             with self._prepare_lock:
-                if not self._prepared:
-                    self._prepare(connection)
-                    self._prepared = True
+                if "wal" not in self._prepared or (table is not None and table not in self._prepared):
+                    self._prepare(connection, table)
         except BaseException:
             connection.close()
             raise
         return connection
 
-    def _prepare(self, connection: sqlite3.Connection) -> None:
-        """First open: WAL, so a reader never blocks a beat, and the columns an
-        older file lacks."""
-        connection.execute("PRAGMA journal_mode = WAL")
-        share_sidecars(self.path)
+    def _prepare(self, connection: sqlite3.Connection, table: str | None) -> None:
+        if "wal" not in self._prepared:
+            connection.execute("PRAGMA journal_mode = WAL")
+            share_sidecars(self.path)
+            self._prepared.add("wal")
+        if table is None or table in self._prepared:
+            return
         with connection:
-            connection.execute(_SCHEMA)
-            connection.execute(_DISK_SCHEMA)
-            connection.execute(_SETTINGS_APPLY_SCHEMA)
-            have = {row[1] for row in connection.execute(f"PRAGMA table_info({TABLE})")}
-            for column, kind in _ADDED.items():
-                if column not in have:
-                    connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN {column} {kind}")
-                    if column in _BACKFILL:
-                        connection.execute(f"UPDATE {TABLE} SET {column} = {_BACKFILL[column]}")
+            if table == TABLE:
+                connection.execute(_SCHEMA)
+                have = {row[1] for row in connection.execute(f"PRAGMA table_info({TABLE})")}
+                for column, kind in _ADDED.items():
+                    if column not in have:
+                        connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN {column} {kind}")
+                        if column in _BACKFILL:
+                            connection.execute(f"UPDATE {TABLE} SET {column} = {_BACKFILL[column]}")
+            elif table == DISK_TABLE:
+                connection.execute(_DISK_SCHEMA)
+            elif table == SETTINGS_APPLY_TABLE:
+                connection.execute(_SETTINGS_APPLY_SCHEMA)
+            else:
+                raise HealthError(f"unknown table {table!r}")
+        self._prepared.add(table)
 
-    def _write(self, sql: str, params: tuple, busy: float = BUSY_SECONDS) -> int:
-        connection = self._connect(busy)
+    def _write(self, sql: str, params: tuple, busy: float = BUSY_SECONDS, *, table: str = TABLE) -> int:
+        connection = self._connect(busy, table=table)
         try:
             with connection:
+                return connection.execute(sql, params).rowcount
+        finally:
+            connection.close()
+
+    def _delete_if_table(
+        self, table: str, sql: str, params: tuple, busy: float = BUSY_SECONDS
+    ) -> int:
+        if not self.path.is_file():
+            return 0
+        connection = self._connect(busy, table=None)
+        try:
+            with connection:
+                exists = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (table,),
+                ).fetchone()
+                if not exists:
+                    return 0
                 return connection.execute(sql, params).rowcount
         finally:
             connection.close()
@@ -610,7 +635,7 @@ class HealthStore:
         readings = tuple(readings)
         for reading in readings:
             _check_disk(reading, self.devices)
-        connection = self._connect(busy)
+        connection = self._connect(busy, table=DISK_TABLE)
         try:
             with connection:
                 connection.executemany(
@@ -642,6 +667,7 @@ class HealthStore:
                 "last_ok_at = excluded.last_ok_at, reason = ''",
                 (at, at),
                 busy=busy,
+                table=SETTINGS_APPLY_TABLE,
             )
             return
         cleaned = _settings_apply_reason(reason)
@@ -659,6 +685,7 @@ class HealthStore:
             "reason = excluded.reason",
             (at, at, cleaned),
             busy=busy,
+            table=SETTINGS_APPLY_TABLE,
         )
 
     def stop(self, component: str, device: str, *, bot: str = "", pid: int) -> None:
@@ -681,7 +708,11 @@ class HealthStore:
         if component not in COMPONENTS:
             raise HealthError(f"unknown component {component!r}")
         if component == SETTINGS_APPLY:
-            return self._write(f"DELETE FROM {SETTINGS_APPLY_TABLE}", ())
+            if device is not None or bot is not None:
+                raise HealthError("settings-apply does not accept device or bot filters")
+            return self._delete_if_table(
+                SETTINGS_APPLY_TABLE, f"DELETE FROM {SETTINGS_APPLY_TABLE}", ()
+            )
         sql = f"DELETE FROM {TABLE} WHERE component = ?"
         params: list = [component]
         if device is not None:
@@ -690,7 +721,7 @@ class HealthStore:
         if bot is not None:
             sql += " AND bot = ?"
             params.append(bot)
-        return self._write(sql, tuple(params))
+        return self._delete_if_table(TABLE, sql, tuple(params))
 
     def keep_only(self, component: str, devices: Collection[str]) -> None:
         """Remove `component` rows for devices no longer listed (retired probes)."""
@@ -1244,7 +1275,7 @@ def read_heartbeats(db: Path) -> tuple[Heartbeat, ...] | None:
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (TABLE,)
         ).fetchone()
         if not exists:
-            return ()
+            return None
         have = {row[1] for row in connection.execute(f"PRAGMA table_info({TABLE})")}
         columns = ", ".join(
             name if name in have else f"{_BACKFILL.get(name, 'NULL')} AS {name}"
@@ -1630,7 +1661,8 @@ def build_report(
         and settings_apply.status == "error"
         and settings_apply.failures >= SETTINGS_APPLY_DOWN_FAILURES
     )
-    if rows is None and not tunnel_held and not settings_down:
+    has_heartbeats = rows is not None or bool(tunnel_held)
+    if not has_heartbeats and not settings_down:
         return HealthReport(known=False, code_version=checkout, devices=checkouts)
     registry = expected if expected is not None else Expected(
         (Slot(POLLER, (DEFAULT_ORCH_HOST,)),), frozenset({POLLER}))
@@ -1659,11 +1691,12 @@ def build_report(
         if key not in best or _better(item, best[key]):
             best[key] = item
     components = list(best.values())
-    for slot in registry.slots:
-        if not any(c.component == slot.component and c.bot == slot.bot
-                   and c.device in slot.devices for c in components):
-            components.append(Component(slot.component, slot.devices[0], slot.bot, None, DOWN,
-                                        _never(slot.component), None, None, "unknown"))
+    if has_heartbeats:
+        for slot in registry.slots:
+            if not any(c.component == slot.component and c.bot == slot.bot
+                       and c.device in slot.devices for c in components):
+                components.append(Component(slot.component, slot.devices[0], slot.bot, None, DOWN,
+                                            _never(slot.component), None, None, "unknown"))
     if tunnel_held:
         components = [replace(c, state=DOWN, reason=f"{PORT_HELD}: {tunnel_held}")
                       if c.component == TUNNEL else c for c in components]
@@ -1699,21 +1732,22 @@ def build_report(
             )
         )
     components.sort(key=lambda c: (COMPONENTS.index(c.component), c.bot, c.device))
-    jobs: dict[str, list[str]] = {}
-    for job_id, recipient in queued:
-        if recipient in _HARNESS_BOT:
-            jobs.setdefault(recipient, []).append(job_id)
     flags = []
-    for harness in sorted(jobs):
-        bot = _HARNESS_BOT[harness]
-        devices = None if eligible is None else eligible.get(harness, frozenset())
-        live = any(
-            c.component == WAITER and c.bot == bot and c.state != DOWN
-            and (devices is None or c.device in devices)
-            for c in components
-        )
-        if not live:
-            flags.append(NoWaiter(harness, bot, tuple(jobs[harness])))
+    if has_heartbeats:
+        jobs: dict[str, list[str]] = {}
+        for job_id, recipient in queued:
+            if recipient in _HARNESS_BOT:
+                jobs.setdefault(recipient, []).append(job_id)
+        for harness in sorted(jobs):
+            bot = _HARNESS_BOT[harness]
+            devices = None if eligible is None else eligible.get(harness, frozenset())
+            live = any(
+                c.component == WAITER and c.bot == bot and c.state != DOWN
+                and (devices is None or c.device in devices)
+                for c in components
+            )
+            if not live:
+                flags.append(NoWaiter(harness, bot, tuple(jobs[harness])))
     attention = []
     for c in components:
         if c.component == DEVICE_PROBE and c.device in unreachable:
@@ -2579,11 +2613,16 @@ def _forget(argv: list[str]) -> int:
     parser = _Parser(prog="orch health forget", usage=USAGE)
     _identity(parser)
     args = parser.parse_args(argv)
+    if args.component == SETTINGS_APPLY and (args.device is not None or args.bot is not None):
+        parser.error("settings-apply does not accept --device or --bot")
     db = _db(args.db)
     if not health_path(db).is_file():
         return 0
     try:
         removed = HealthStore(db, devices=()).forget(args.component, device=args.device, bot=args.bot)
+    except HealthError as exc:
+        print(f"orch health forget: {exc}", file=sys.stderr)
+        return 2
     except (OSError, sqlite3.Error) as exc:
         print(f"orch health forget: {type(exc).__name__}", file=sys.stderr)
         return 1
