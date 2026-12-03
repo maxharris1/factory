@@ -1865,10 +1865,28 @@ def _attention(
             "detail": f"{row['recipient']} {row['action']} {what}, "
                       f"no heartbeat for {_duration(row['age_seconds'])}",
         })
+    seen_signin_pairs: set[tuple[str, str]] = set()
     for row in flags:
+        link: str | None = None
+        if row["reason"] == account_doctor.REASON:
+            from lib import signin_broker
+
+            pair = signin_broker.parse_pair_id(row.get("ticket_id"))
+            if pair is not None:
+                if pair in seen_signin_pairs:
+                    continue
+                seen_signin_pairs.add(pair)
+                link = signin_broker.action_href(*pair)
         detail = row["reason"] + (f": {row['detail']}" if row["detail"] else "")
-        items.append({"kind": "needs-attention", **_same_ref(row), "detail": detail,
-                      **acting.get((row["repo"], row["ticket_id"]), {})})
+        item = {
+            "kind": "needs-attention",
+            **_same_ref(row),
+            "detail": detail,
+            **acting.get((row["repo"], row["ticket_id"]), {}),
+        }
+        if link is not None:
+            item["link"] = link
+        items.append(item)
     listed = {(row["repo"], row["ticket_id"]) for row in stuck}
     listed |= {(row["repo"], row["ticket_id"]) for row in flags}
     for row in paused:

@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, usage_readings, usage_record
+from lib import account_doctor, usage_readings, usage_record, usage_refresh
 from lib.account_doctor import SignIn
 from lib.dashboard import collect_snapshot
-from lib.dashboard_accounts import read_accounts
+from lib.dashboard_accounts import attention_count, attention_pairs, needs_pair_attention, read_accounts
 from lib.device_pool import FLOOR
 from lib.usage_readings import UNREAD, Freshness, Reading, StoredRow, freshness_by_pair
 from tests.test_dashboard import add_job, make_db
@@ -237,6 +237,14 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
             "reading": "no reading",
             "reading_age": None,
             "reading_reason": None,
+            "held": False,
+            "hold_reason": None,
+            "signin_supported": True,
+            "signin_href": "settings.html#signin=claude-b@pc",
+            "refreshed_at": None,
+            "headroom_pct": None,
+            "resets_at": None,
+            "refresh_failure": None,
         },
         {
             "device": "mac",
@@ -250,6 +258,14 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
             "reading": "no reading",
             "reading_age": None,
             "reading_reason": None,
+            "held": True,
+            "hold_reason": account_doctor.NOT_LOGGED_IN,
+            "signin_supported": True,
+            "signin_href": "settings.html#signin=claude-b@mac",
+            "refreshed_at": None,
+            "headroom_pct": None,
+            "resets_at": None,
+            "refresh_failure": None,
         },
     ]
     default = accounts["claude-default"]["signed_in_on"]
@@ -265,8 +281,12 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
     ]
 
 
-ENTRY_KEYS = ["device", "status", "auth_method", "subscription_type", "checked_at", "same_login_as", "command",
-              "login", "reading", "reading_age", "reading_reason"]
+ENTRY_KEYS = [
+    "device", "status", "auth_method", "subscription_type", "checked_at", "same_login_as", "command",
+    "login", "reading", "reading_age", "reading_reason",
+    "held", "hold_reason", "signin_supported", "signin_href",
+    "refreshed_at", "headroom_pct", "resets_at", "refresh_failure",
+]
 ACCOUNT_KEYS = ["id", "harness", "plan", "not_tracked", "max_jobs", "paused", "read_only", "signed_in_on",
                 "five_hour_used", "seven_day_used", "headroom", "floor", "running"]
 
@@ -383,10 +403,16 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
         {"device": "box", "status": "signed-out", "auth_method": None, "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot",
          "command": "env -u CURSOR_API_KEY -u CURSOR_AUTH_TOKEN -u CURSOR_CONFIG_DIR cursor-agent login",
-         "reading": None, "reading_age": None, "reading_reason": None},
+         "reading": None, "reading_age": None, "reading_reason": None,
+         "held": False, "hold_reason": None, "signin_supported": False,
+         "signin_href": "settings.html#signin=cursor-default@box",
+         "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None},
         {"device": "pc", "status": "ok", "auth_method": "login", "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot", "command": None,
-         "reading": None, "reading_age": None, "reading_reason": None},
+         "reading": None, "reading_age": None, "reading_reason": None,
+         "held": False, "hold_reason": None, "signin_supported": False,
+         "signin_href": "settings.html#signin=cursor-default@pc",
+         "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None},
     ]
 
 
@@ -507,7 +533,10 @@ def test_a_device_that_stops_taking_work_keeps_its_account_sign_in_and_running_j
         [{"device": "box", "status": "signed-out", "auth_method": "none", "subscription_type": None,
           "checked_at": NOW - 300, "same_login_as": [], "command": "env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude auth login",
           "login": "claude-bot", "reading": "no reading", "reading_age": None,
-          "reading_reason": None}],
+          "reading_reason": None,
+          "held": True, "hold_reason": account_doctor.NOT_LOGGED_IN,
+          "signin_supported": False, "signin_href": "settings.html#signin=claude-default@box",
+          "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None}],
         [{"ticket": "17", "kind": "build", "device": "box"}],
     )]
 
@@ -604,3 +633,403 @@ def test_dashboard_accounts_shows_gh_repair_command_for_gh_failure_and_survives_
         missing_cli = by_id(read_accounts(connection, NOW + 240, config))["claude-b"]["signed_in_on"][0]
         assert missing_cli["status"] == "signed-out"
         assert missing_cli["command"] is None
+
+
+MULTI_HARNESS_MACHINES = """\
+accounts:
+  - {id: claude-b, harness: claude, signed_in_on: [box, pc, mac]}
+  - {id: codex-b, harness: codex, signed_in_on: [pc]}
+  - {id: cursor-b, harness: cursor}
+  - {id: gemini-b, harness: gemini}
+  - {id: ext-grok, harness: external}
+devices:
+  - name: box
+    local: true
+    slot_max: 2
+    harnesses: {claude: claude-bot}
+    home: /home/{bot}
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 2
+    harnesses:
+      claude: claude-bot
+      codex: codex-bot
+      cursor: {bot: cursor-bot, account: cursor-b}
+      gemini: {bot: gemini-bot, account: gemini-b}
+    workdir_root: /home/{bot}/work
+    ssh_alias: pc-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+  - name: mac
+    tailscale_name: mac.example.ts.net
+    slot_max: 1
+    harnesses: {claude: claude-bot}
+    workdir_root: /Users/{bot}/work
+    ssh_alias: mac-{bot}
+    factory_root: /srv/factory
+    home: /Users/{bot}
+"""
+
+
+def _entry(accounts: dict[str, dict], account_id: str, device: str) -> dict:
+    return next(item for item in accounts[account_id]["signed_in_on"] if item["device"] == device)
+
+
+def test_signed_in_on_publishes_health_eligibility_and_refresh_fields(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(MULTI_HARNESS_MACHINES, encoding="utf-8")
+    config = config_of(machines)
+    long_failure = "probe failed: " + "x" * 130
+    assert 100 < len(long_failure) <= usage_refresh.FAILURE_REASON_MAX
+
+    rows = (
+        sign_in("claude-default", "pc", "ok"),
+        sign_in("claude-b", "box", "ok"),
+        sign_in("claude-b", "pc", "signed-out", account_doctor.NOT_LOGGED_IN, method="none", subscription=None),
+        sign_in("claude-b", "mac", "signed-out", account_doctor.GH_NOT_LOGGED_IN, method="claude.ai", subscription="max"),
+        sign_in("codex-default", "pc", "ok", method="chatgpt", subscription=None),
+        sign_in("codex-b", "pc", "ok", method="chatgpt", subscription=None),
+        sign_in("cursor-b", "pc", "ok", method="login", subscription=None),
+        sign_in("gemini-b", "pc", "ok", method="login", subscription=None),
+    )
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor.write(
+            connection,
+            rows,
+            config,
+            "owner/repo",
+            NOW - 300,
+            gh={("claude-b", "mac"): account_doctor.GH_NOT_LOGGED_IN},
+        )
+        connection.execute(
+            f"INSERT INTO {account_doctor.HOLDS} "
+            "(account, device, since, seen, source, reason, harness_seen, harness_source, harness_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("codex-b", "pc", NOW - 200, NOW - 200, "runtime", "custom raw reason",
+             NOW - 200, "runtime", "custom raw reason"),
+        )
+        without_refresh = by_id(read_accounts(connection, NOW, config))
+        assert all(
+            (e["refreshed_at"], e["headroom_pct"], e["resets_at"], e["refresh_failure"]) == (None, None, None, None)
+            for account in without_refresh.values()
+            for e in account["signed_in_on"]
+        )
+
+        connection.execute(usage_refresh._STATUS_SCHEMA)
+        connection.executemany(
+            f"INSERT INTO {usage_refresh.STATUS_TABLE} "
+            "(account, device, harness, refreshed_at, outcome, headroom_pct, resets_at, failure_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("claude-default", "pc", "claude", NOW - 45, "read", 62.5, FIVE_HOUR_RESET, ""),
+                ("claude-b", "pc", "claude", NOW - 90, "probe failed", None, None, long_failure),
+                ("codex-b", "pc", "codex", NOW - 120, "read", 100.0, SEVEN_DAY_RESET, ""),
+            ],
+        )
+        accounts = by_id(read_accounts(connection, NOW, config))
+
+    assert all(list(e) == ENTRY_KEYS for account in accounts.values() for e in account["signed_in_on"])
+
+    claude_default_pc = _entry(accounts, "claude-default", "pc")
+    assert (
+        claude_default_pc["status"],
+        claude_default_pc["held"],
+        claude_default_pc["hold_reason"],
+        claude_default_pc["signin_supported"],
+        claude_default_pc["signin_href"],
+        claude_default_pc["refreshed_at"],
+        claude_default_pc["headroom_pct"],
+        claude_default_pc["resets_at"],
+        claude_default_pc["refresh_failure"],
+    ) == (
+        "ok", False, None, False, "settings.html#signin=claude-default@pc",
+        NOW - 45, 62.5, FIVE_HOUR_RESET, None,
+    )
+
+    claude_b_box = _entry(accounts, "claude-b", "box")
+    assert (claude_b_box["signin_supported"], claude_b_box["signin_href"]) == (
+        False, "settings.html#signin=claude-b@box",
+    )
+
+    claude_b_pc = _entry(accounts, "claude-b", "pc")
+    assert (
+        claude_b_pc["status"],
+        claude_b_pc["held"],
+        claude_b_pc["hold_reason"],
+        claude_b_pc["signin_supported"],
+        claude_b_pc["signin_href"],
+        claude_b_pc["refreshed_at"],
+        claude_b_pc["headroom_pct"],
+        claude_b_pc["resets_at"],
+        claude_b_pc["refresh_failure"],
+    ) == (
+        "signed-out", True, account_doctor.NOT_LOGGED_IN, True, "settings.html#signin=claude-b@pc",
+        NOW - 90, None, None, long_failure,
+    )
+
+    claude_b_mac = _entry(accounts, "claude-b", "mac")
+    assert (
+        claude_b_mac["status"],
+        claude_b_mac["held"],
+        claude_b_mac["hold_reason"],
+        claude_b_mac["signin_supported"],
+        claude_b_mac["signin_href"],
+        claude_b_mac["command"],
+    ) == (
+        "signed-out", True, account_doctor.GH_NOT_LOGGED_IN, False, "settings.html#signin=claude-b@mac",
+        account_doctor.gh_login_command(),
+    )
+
+    codex_b_pc = _entry(accounts, "codex-b", "pc")
+    assert (
+        codex_b_pc["status"],
+        codex_b_pc["held"],
+        codex_b_pc["hold_reason"],
+        codex_b_pc["signin_supported"],
+        codex_b_pc["signin_href"],
+        codex_b_pc["headroom_pct"],
+        codex_b_pc["resets_at"],
+        codex_b_pc["refresh_failure"],
+    ) == (
+        "signed-out", True, "signed-out", True, "settings.html#signin=codex-b@pc",
+        100.0, SEVEN_DAY_RESET, None,
+    )
+
+    assert (_entry(accounts, "cursor-b", "pc")["signin_supported"], _entry(accounts, "cursor-b", "pc")["signin_href"]) == (
+        False, "settings.html#signin=cursor-b@pc",
+    )
+    assert (_entry(accounts, "gemini-b", "pc")["signin_supported"], _entry(accounts, "gemini-b", "pc")["signin_href"]) == (
+        False, "settings.html#signin=gemini-b@pc",
+    )
+
+
+def test_attention_helpers_dedupe_and_filter_pairs() -> None:
+    assert needs_pair_attention({"status": "ok", "held": False}) is False
+    assert needs_pair_attention({"status": "unreachable", "held": False}) is False
+    assert needs_pair_attention({"status": "mismatch", "held": False}) is False
+    assert needs_pair_attention({"status": "signed-out", "held": False}) is True
+    assert needs_pair_attention({"status": "ok", "held": True}) is True
+    assert needs_pair_attention({"status": "signed-out", "held": True}) is True
+
+    accounts = [
+        {
+            "id": "claude-b",
+            "harness": "claude",
+            "signed_in_on": [
+                {
+                    "device": "pc",
+                    "status": "signed-out",
+                    "held": True,
+                    "hold_reason": account_doctor.NOT_LOGGED_IN,
+                    "signin_supported": True,
+                    "signin_href": "settings.html#signin=claude-b@pc",
+                    "secret_extra": "must-not-leak",
+                },
+                {
+                    "device": "pc",
+                    "status": "signed-out",
+                    "held": True,
+                    "hold_reason": account_doctor.NOT_LOGGED_IN,
+                    "signin_supported": True,
+                    "signin_href": "settings.html#signin=claude-b@pc",
+                },
+                {
+                    "device": "mac",
+                    "status": "unreachable",
+                    "held": False,
+                    "hold_reason": None,
+                    "signin_supported": True,
+                    "signin_href": "settings.html#signin=claude-b@mac",
+                },
+                {
+                    "device": "box",
+                    "status": "ok",
+                    "held": False,
+                    "hold_reason": None,
+                    "signin_supported": False,
+                    "signin_href": "settings.html#signin=claude-b@box",
+                },
+            ],
+        },
+        {
+            "id": "cursor-default",
+            "harness": "cursor",
+            "signed_in_on": [
+                {
+                    "device": "box",
+                    "status": "signed-out",
+                    "held": False,
+                    "hold_reason": None,
+                    "signin_supported": False,
+                    "signin_href": "settings.html#signin=cursor-default@box",
+                },
+            ],
+        },
+    ]
+
+    pairs = attention_pairs(accounts)
+    assert pairs == [
+        {
+            "account": "claude-b",
+            "harness": "claude",
+            "device": "pc",
+            "status": "signed-out",
+            "held": True,
+            "hold_reason": account_doctor.NOT_LOGGED_IN,
+            "signin_supported": True,
+            "signin_href": "settings.html#signin=claude-b@pc",
+        },
+        {
+            "account": "cursor-default",
+            "harness": "cursor",
+            "device": "box",
+            "status": "signed-out",
+            "held": False,
+            "hold_reason": None,
+            "signin_supported": False,
+            "signin_href": "settings.html#signin=cursor-default@box",
+        },
+    ]
+    assert attention_count(accounts) == 2
+
+
+def test_attention_adds_signin_links_dedupes_pairs_and_leaves_malformed_or_other_rows_alone(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(MACHINES, encoding="utf-8")
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS needs_attention ("
+            "repo TEXT NOT NULL, ticket_id TEXT NOT NULL, reason TEXT NOT NULL, "
+            "detail TEXT NOT NULL, raised_at REAL NOT NULL, "
+            "PRIMARY KEY (repo, ticket_id, reason))"
+        )
+        connection.executemany(
+            "INSERT INTO needs_attention (repo, ticket_id, reason, detail, raised_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("owner/repo-a", "claude-b@pc", account_doctor.REASON, "first detail", NOW - 200),
+                ("owner/repo-b", "claude-b@pc", account_doctor.REASON, "duplicate later detail", NOW - 100),
+                ("owner/repo-a", "not-a-pair", account_doctor.REASON, "bad 1", NOW - 190),
+                ("owner/repo-a", "claude-b@external", account_doctor.REASON, "bad 2", NOW - 180),
+                ("owner/repo-a", "../bad@pc", account_doctor.REASON, "bad 3", NOW - 170),
+                ("owner/repo-a", "a@b@c", account_doctor.REASON, "bad 4", NOW - 160),
+                ("owner/repo-a", "99", "ship-failed", "merge conflict", NOW - 150),
+            ],
+        )
+
+    snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
+    items = snapshot["attention"]["items"]
+    assert snapshot["attention"]["count"] == 6
+
+    valid_items = [item for item in items if item["ticket_id"] == "claude-b@pc"]
+    assert len(valid_items) == 1
+    assert valid_items[0]["repo"] == "owner/repo-a"
+    assert valid_items[0]["link"] == "settings.html#signin=claude-b@pc"
+    assert "component" not in valid_items[0]
+    assert "first detail" in valid_items[0]["detail"]
+
+    malformed = [item for item in items if item["ticket_id"] in {"not-a-pair", "claude-b@external", "../bad@pc", "a@b@c"}]
+    assert [item["ticket_id"] for item in malformed] == ["not-a-pair", "claude-b@external", "../bad@pc", "a@b@c"]
+    assert all("link" not in item and "component" not in item for item in malformed)
+
+    other = [item for item in items if item["ticket_id"] == "99"]
+    assert len(other) == 1
+    assert "link" not in other[0]
+
+
+def test_account_doctor_ok_clears_hold_attention_count_and_signin_attention_row(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(MACHINES, encoding="utf-8")
+    config = config_of(machines)
+
+    bad_rows = (
+        sign_in("claude-default", "box", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-default", "pc", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-default", "mac", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-b", "pc", "ok", fingerprint="bbbbbbbbbbbb"),
+        sign_in("claude-b", "mac", "signed-out", account_doctor.NOT_LOGGED_IN, method="none", subscription=None),
+        sign_in("codex-default", "box", "ok", method="chatgpt", subscription=None),
+        sign_in("codex-default", "pc", "ok", method="chatgpt", subscription=None),
+    )
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor.write(connection, bad_rows, config, "owner/repo", NOW - 300)
+        before_accounts = read_accounts(connection, NOW, config)
+
+    before_entry = _entry(by_id(before_accounts), "claude-b", "mac")
+    assert (before_entry["status"], before_entry["held"], before_entry["hold_reason"]) == (
+        "signed-out", True, account_doctor.NOT_LOGGED_IN,
+    )
+    assert attention_count(before_accounts) == 1
+    before_snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
+    before_signin_items = [
+        item for item in before_snapshot["attention"]["items"] if item["ticket_id"] == "claude-b@mac"
+    ]
+    assert len(before_signin_items) == 1
+    assert before_signin_items[0]["link"] == "settings.html#signin=claude-b@mac"
+
+    ok_rows = (
+        sign_in("claude-default", "box", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-default", "pc", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-default", "mac", "ok", fingerprint="aaaaaaaaaaaa"),
+        sign_in("claude-b", "pc", "ok", fingerprint="bbbbbbbbbbbb"),
+        SignIn("claude-b", "mac", "ok", "claude.ai", "max", "bbbbbbbbbbbb", NOW - 60, ""),
+        sign_in("codex-default", "box", "ok", method="chatgpt", subscription=None),
+        sign_in("codex-default", "pc", "ok", method="chatgpt", subscription=None),
+    )
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor.write(connection, ok_rows, config, "owner/repo", NOW - 60)
+        after_accounts = read_accounts(connection, NOW, config)
+
+    after_entry = _entry(by_id(after_accounts), "claude-b", "mac")
+    assert (after_entry["status"], after_entry["held"], after_entry["hold_reason"]) == ("ok", False, None)
+    assert attention_count(after_accounts) == 0
+    after_snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
+    assert [item for item in after_snapshot["attention"]["items"] if item["ticket_id"] == "claude-b@mac"] == []
+
+
+def test_planted_secrets_in_holds_and_refresh_status_never_reach_read_accounts_or_snapshot(
+    tmp_path: Path,
+) -> None:
+    secret_url = "https://secret.example.com/oauth/callback?code=abc"
+    bearer_secret = "CanaryBearerSecret998877"
+    all_secrets = (*PLANTED, secret_url, bearer_secret)
+
+    db, machines = world(tmp_path, sign_ins=PLANTED_SIGN_INS)
+    plant(db)
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor._ensure_holds(connection)
+        connection.execute(
+            f"INSERT OR REPLACE INTO {account_doctor.HOLDS} "
+            "(account, device, since, seen, source, reason, harness_seen, harness_source, harness_reason, "
+            "gh_seen, gh_source, gh_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "claude-b", "mac", NOW - 200, NOW - 200, "runtime",
+                f"{EMAIL} {ORG} {FINGERPRINT} {TOKEN} {secret_url} Bearer {bearer_secret}",
+                NOW - 200, "runtime", f"harness {EMAIL} {ORG} {FINGERPRINT} {TOKEN}",
+                NOW - 200, "doctor", f"gh {secret_url} Bearer {bearer_secret}",
+            ),
+        )
+        connection.execute(usage_refresh._STATUS_SCHEMA)
+        connection.execute(
+            f"INSERT OR REPLACE INTO {usage_refresh.STATUS_TABLE} "
+            "(account, device, harness, refreshed_at, outcome, headroom_pct, resets_at, failure_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "claude-b", "pc", "claude", NOW - 50, "probe failed", None, None,
+                f"err {EMAIL} {TOKEN} {secret_url} Bearer {bearer_secret} token={ORG} credential={FINGERPRINT}",
+            ),
+        )
+        unscrubbed = json.dumps(read_accounts(connection, NOW, config_of(machines)))
+
+    snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
+    published = json.dumps(snapshot)
+    for secret in all_secrets:
+        assert secret not in unscrubbed
+        assert secret not in published
