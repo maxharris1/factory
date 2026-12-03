@@ -8,8 +8,10 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
+from email.utils import formatdate
 
 import pytest
 
@@ -866,3 +868,977 @@ def test_a_reporting_read_sent_before_the_first_window_does_not_mask_a_later_hea
     assert not errors, errors
     line = clock.end()
     assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+
+
+class _StagedRead:
+    def __init__(self, thread: threading.Thread, errors: list[BaseException]) -> None:
+        self._thread = thread
+        self._errors = errors
+
+    def join(self) -> None:
+        self._thread.join(timeout=5.0)
+        assert not self._thread.is_alive()
+        if self._errors:
+            raise self._errors[0]
+
+
+_FACTORY_BODY = json.dumps(FakeGh(FACTORY.format(tickets="github", ship="merge")).factory)
+_FACTORY_ETAG = '"factory-etag"'
+
+
+class _StagedQuotaHarness:
+    def __init__(self, initial_remaining: int = 5000, *, now: float = WALL) -> None:
+        self.lock = threading.Lock()
+        self.remaining = initial_remaining
+        self.now = now
+        self.reset_epoch = int(WALL) + 600
+        self.fail_probe = False
+        self._handlers: dict[tuple[bool, str], Callable[[], GhResult]] = {}
+        self._factory_handler: Callable[[list[str]], GhResult] | None = None
+        self._events: list[threading.Event] = []
+        self._reads: list[_StagedRead] = []
+        self.poller = LivePollSource(
+            config(),
+            gh_runner=self._run,
+            wall=self._wall,
+            sleep=lambda _: None,
+        )
+        self.next_cycle()
+
+    def __enter__(self) -> _StagedQuotaHarness:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        for event in self._events:
+            event.set()
+        for read in self._reads:
+            read._thread.join(timeout=5.0)
+
+    def _wall(self) -> float:
+        with self.lock:
+            return self.now
+
+    def set_wall(self, value: float) -> None:
+        with self.lock:
+            self.now = value
+
+    def reset_window(self, remaining: int, reset_epoch: int) -> None:
+        with self.lock:
+            self.remaining = remaining
+            self.reset_epoch = reset_epoch
+
+    def next_cycle(self) -> CycleClock:
+        self.clock = CycleClock(wall=self._wall, monotonic=lambda: 0.0)
+        self.poller.cycle_clock = self.clock
+        self.clock.start()
+        self.poller.begin_cycle()
+        return self.clock
+
+    def event(self) -> threading.Event:
+        ev = threading.Event()
+        self._events.append(ev)
+        return ev
+
+    def wait(self, event: threading.Event) -> None:
+        assert event.wait(timeout=5.0)
+
+    def _run(self, argv: list[str], timeout: float) -> GhResult:
+        del timeout
+        if "rate_limit" in argv:
+            with self.lock:
+                fail = self.fail_probe
+                remaining = self.remaining
+                reset = self.reset_epoch
+            if fail:
+                return GhResult(1, "", "gh: HTTP 500")
+            body = json.dumps(
+                {"resources": {"core": {"limit": 5000, "remaining": remaining, "reset": reset}}}
+            )
+            return GhResult(0, body, "")
+        endpoint = next(part for part in argv if part.startswith("repos/"))
+        if "/contents/factory.md" in endpoint:
+            assert self._factory_handler is not None
+            return self._factory_handler(argv)
+        number = endpoint.split("/issues/")[1].split("/")[0]
+        is_write = "-X" in argv and "POST" in argv
+        return self._handlers[(is_write, number)]()
+
+    def factory_reply(
+        self,
+        status: int,
+        argv: list[str],
+        *,
+        replayed: bool | None = None,
+        remaining: int | None = None,
+        date_wall: float | None = None,
+    ) -> GhResult:
+        if status == 304:
+            assert f"If-None-Match: {_FACTORY_ETAG}" in argv
+        with self.lock:
+            if remaining is None:
+                if status == 200 and not replayed:
+                    self.remaining -= 1
+                reported = self.remaining
+            else:
+                reported = remaining
+            reset = self.reset_epoch
+        lines = [
+            f"HTTP/2.0 {status} {'Not Modified' if status == 304 else 'OK'}",
+            *([] if status == 304 else [f"ETag: {_FACTORY_ETAG}"]),
+            *([] if date_wall is None else [f"Date: {formatdate(date_wall, usegmt=True)}"]),
+            "x-ratelimit-limit: 5000",
+            f"x-ratelimit-remaining: {reported}",
+            f"x-ratelimit-reset: {reset}",
+        ]
+        head = "\n".join(lines) + "\n\n"
+        if status == 304:
+            return GhResult(1, head, "gh: HTTP 304\n", replayed=replayed)
+        return GhResult(0, head + _FACTORY_BODY, "", replayed=replayed)
+
+    def charge(self, *, headered: bool, reset_epoch: int | None = None) -> GhResult:
+        with self.lock:
+            self.remaining -= 1
+            remaining = self.remaining
+            reset = self.reset_epoch if reset_epoch is None else reset_epoch
+        if not headered:
+            return GhResult(0, "[]", "")
+        return GhResult(
+            0,
+            "[]",
+            "",
+            rate_headers={
+                "x-ratelimit-limit": "5000",
+                "x-ratelimit-remaining": str(remaining),
+                "x-ratelimit-reset": str(reset),
+            },
+        )
+
+    def _spawn(self, call: Callable[[], object]) -> _StagedRead:
+        errors: list[BaseException] = []
+
+        def target() -> None:
+            try:
+                call()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=target, daemon=True)
+        read = _StagedRead(thread, errors)
+        self._reads.append(read)
+        thread.start()
+        return read
+
+    def spawn(self, number: str, handler: Callable[[], GhResult]) -> _StagedRead:
+        self._handlers[(False, number)] = handler
+        return self._spawn(lambda: self.poller.github.list_comments("acme/widgets", number))
+
+    def spawn_write(self, number: int | str, handler: Callable[[], GhResult]) -> _StagedRead:
+        self._handlers[(True, str(number))] = handler
+        return self._spawn(
+            lambda: self.poller.github.post_issue_comment("acme/widgets", int(number), "body")
+        )
+
+    def spawn_factory(self, handler: Callable[[list[str]], GhResult]) -> _StagedRead:
+        self._factory_handler = handler
+        return self._spawn(lambda: self.poller.factory_context(self.poller.config.projects[0]))
+
+    def baseline(self) -> None:
+        self.spawn("100", lambda: self.charge(headered=True)).join()
+
+
+def test_overlapping_headerless_read_debits_conservatively_and_heals_on_next_headered_read() -> None:
+    with _StagedQuotaHarness() as h:
+        h.baseline()
+        s_admitted = h.event()
+        f_charged = h.event()
+        s_observed = h.event()
+
+        def run_s() -> GhResult:
+            s_admitted.set()
+            h.wait(f_charged)
+            return h.charge(headered=True)
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(s_observed)
+            return result
+
+        s_read = h.spawn("1", run_s)
+        h.wait(s_admitted)
+        f_read = h.spawn("2", run_f)
+
+        s_read.join()
+        s_observed.set()
+        f_read.join()
+
+        assert h.remaining == 4997
+        assert h.clock.end().endswith("; core 4996/5000 resets 10m")
+
+        h.next_cycle()
+        h.spawn("3", lambda: h.charge(headered=True)).join()
+
+        assert h.remaining == 4996
+        assert h.clock.end().endswith("; core 4996/5000 resets 10m")
+
+
+def test_headerless_charged_after_headered_read_sent_first_is_still_charged() -> None:
+    with _StagedQuotaHarness() as h:
+        h.baseline()
+        s_admitted = h.event()
+        f_admitted = h.event()
+        s_observed = h.event()
+
+        def run_s() -> GhResult:
+            s_admitted.set()
+            h.wait(f_admitted)
+            return h.charge(headered=True)
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(s_observed)
+            return h.charge(headered=False)
+
+        s_read = h.spawn("1", run_s)
+        h.wait(s_admitted)
+        f_read = h.spawn("2", run_f)
+
+        s_read.join()
+        s_observed.set()
+        f_read.join()
+
+        assert h.remaining == 4997
+        assert h.clock.end().endswith("; core 4997/5000 resets 10m")
+
+
+def test_headered_read_returning_after_later_headerless_read_keeps_both_charges() -> None:
+    with _StagedQuotaHarness() as h:
+        h.baseline()
+        s_charged = h.event()
+        f_observed = h.event()
+
+        def run_s() -> GhResult:
+            result = h.charge(headered=True)
+            s_charged.set()
+            h.wait(f_observed)
+            return result
+
+        s_read = h.spawn("1", run_s)
+        h.wait(s_charged)
+        h.spawn("2", lambda: h.charge(headered=False)).join()
+
+        f_observed.set()
+        s_read.join()
+
+        assert h.remaining == 4997
+        assert h.clock.end().endswith("; core 4997/5000 resets 10m")
+
+
+@pytest.mark.parametrize("server_order", [("H1", "F", "H2"), ("H1", "H2", "F")])
+@pytest.mark.parametrize("finish_order", [("H2", "H1", "F"), ("H2", "F", "H1")])
+def test_stale_headered_read_is_ignored_and_overlapping_headerless_heals(
+    server_order: tuple[str, str, str], finish_order: tuple[str, str, str]
+) -> None:
+    with _StagedQuotaHarness() as h:
+        h.baseline()
+        names = ("H1", "H2", "F")
+        admitted = {name: h.event() for name in names}
+        charge_go = {name: h.event() for name in names}
+        charged = {name: h.event() for name in names}
+        return_go = {name: h.event() for name in names}
+
+        def make_handler(name: str) -> Callable[[], GhResult]:
+            def run() -> GhResult:
+                admitted[name].set()
+                h.wait(charge_go[name])
+                result = h.charge(headered=name != "F")
+                charged[name].set()
+                h.wait(return_go[name])
+                return result
+
+            return run
+
+        reads: dict[str, _StagedRead] = {}
+        for index, name in enumerate(names, start=1):
+            reads[name] = h.spawn(str(index), make_handler(name))
+            h.wait(admitted[name])
+
+        for name in server_order:
+            charge_go[name].set()
+            h.wait(charged[name])
+
+        for name in finish_order:
+            return_go[name].set()
+            reads[name].join()
+
+        assert h.remaining == 4996
+        if server_order == ("H1", "H2", "F"):
+            assert h.clock.end().endswith("; core 4996/5000 resets 10m")
+        else:
+            assert h.clock.end().endswith("; core 4995/5000 resets 10m")
+            h.next_cycle()
+            h.spawn("4", lambda: h.charge(headered=True)).join()
+            assert h.remaining == 4995
+            assert h.clock.end().endswith("; core 4995/5000 resets 10m")
+
+
+@pytest.mark.parametrize("with_in_flight", [False, True])
+def test_external_spend_between_reports_does_not_exempt_a_later_headerless_read(
+    with_in_flight: bool,
+) -> None:
+    with _StagedQuotaHarness() as h:
+        h.baseline()
+        x_admitted = h.event()
+        x_release = h.event()
+        x_read: _StagedRead | None = None
+        if with_in_flight:
+            def run_x() -> GhResult:
+                x_admitted.set()
+                h.wait(x_release)
+                return GhResult(0, "[]", "")
+
+            x_read = h.spawn("1", run_x)
+            h.wait(x_admitted)
+
+        with h.lock:
+            h.remaining -= 5
+
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+        h.spawn("3", lambda: h.charge(headered=False)).join()
+
+        line = h.clock.end()
+        if x_read is not None:
+            x_release.set()
+            x_read.join()
+
+        assert h.remaining == 4992
+        assert line.endswith("; core 4992/5000 resets 10m")
+
+
+def test_cold_start_overlapping_headerless_read_reaches_floor_and_defers() -> None:
+    with _StagedQuotaHarness(initial_remaining=52) as h:
+        h_charged = h.event()
+        f_admitted = h.event()
+        h_done = h.event()
+
+        def run_h() -> GhResult:
+            result = h.charge(headered=True)
+            h_charged.set()
+            h.wait(f_admitted)
+            return result
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(h_done)
+            return h.charge(headered=False)
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_charged)
+        f_read = h.spawn("2", run_f)
+
+        h_read.join()
+        h_done.set()
+        f_read.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 10m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+def test_cold_start_headerless_finishing_before_headered_reaches_floor_and_defers() -> None:
+    with _StagedQuotaHarness(initial_remaining=52) as h:
+        h_charged = h.event()
+        f_done = h.event()
+
+        def run_h() -> GhResult:
+            result = h.charge(headered=True)
+            h_charged.set()
+            h.wait(f_done)
+            return result
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_charged)
+        h.spawn("2", lambda: h.charge(headered=False)).join()
+
+        f_done.set()
+        h_read.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 10m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+def test_external_spend_with_overlapping_headerless_read_reaches_floor_and_defers() -> None:
+    with _StagedQuotaHarness(initial_remaining=58) as h:
+        h.baseline()
+        h_admitted = h.event()
+        f_admitted = h.event()
+        h_charge_go = h.event()
+        f_charge_go = h.event()
+
+        def run_h() -> GhResult:
+            h_admitted.set()
+            h.wait(h_charge_go)
+            return h.charge(headered=True)
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(f_charge_go)
+            return h.charge(headered=False)
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_admitted)
+        f_read = h.spawn("2", run_f)
+        h.wait(f_admitted)
+
+        with h.lock:
+            h.remaining -= 5
+
+        h_charge_go.set()
+        h_read.join()
+        f_charge_go.set()
+        f_read.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 10m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+@pytest.mark.parametrize("with_baseline", [False, True])
+def test_overlapping_write_reaches_floor_and_defers(with_baseline: bool) -> None:
+    with _StagedQuotaHarness(initial_remaining=58 if with_baseline else 52) as h:
+        if with_baseline:
+            h.baseline()
+            h_admitted = h.event()
+            w_admitted = h.event()
+            h_charge_go = h.event()
+            w_charge_go = h.event()
+
+            def run_h() -> GhResult:
+                h_admitted.set()
+                h.wait(h_charge_go)
+                return h.charge(headered=True)
+
+            def run_w() -> GhResult:
+                w_admitted.set()
+                h.wait(w_charge_go)
+                return h.charge(headered=False)
+
+            h_read = h.spawn("1", run_h)
+            h.wait(h_admitted)
+            w_call = h.spawn_write(2, run_w)
+            h.wait(w_admitted)
+
+            with h.lock:
+                h.remaining -= 5
+
+            h_charge_go.set()
+            h_read.join()
+            w_charge_go.set()
+            w_call.join()
+        else:
+            h_charged = h.event()
+            w_admitted = h.event()
+            h_done = h.event()
+
+            def run_h() -> GhResult:
+                result = h.charge(headered=True)
+                h_charged.set()
+                h.wait(w_admitted)
+                return result
+
+            def run_w() -> GhResult:
+                w_admitted.set()
+                h.wait(h_done)
+                return h.charge(headered=False)
+
+            h_read = h.spawn("1", run_h)
+            h.wait(h_charged)
+            w_call = h.spawn_write(2, run_w)
+
+            h_read.join()
+            h_done.set()
+            w_call.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 10m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+def test_headerless_read_from_expired_window_does_not_debit_new_window() -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        h.baseline()
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(5000, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True, reset_epoch=int(WALL) + 4200)).join()
+
+        h_done.set()
+        f_read.join()
+
+        assert h.remaining == 4999
+        assert h.clock.end().endswith("; core 4999/5000 resets 60m")
+
+        h.next_cycle()
+        h.spawn("3", lambda: h.charge(headered=True, reset_epoch=int(WALL) + 4200)).join()
+
+        assert h.remaining == 4998
+        assert h.clock.end().endswith("; core 4998/5000 resets 60m")
+
+
+def test_write_from_expired_window_does_not_debit_new_window() -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        h.baseline()
+        w_charged = h.event()
+        h_done = h.event()
+
+        def run_w() -> GhResult:
+            result = h.charge(headered=False)
+            w_charged.set()
+            h.wait(h_done)
+            return result
+
+        w_call = h.spawn_write(1, run_w)
+        h.wait(w_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(5000, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True, reset_epoch=int(WALL) + 4200)).join()
+
+        h_done.set()
+        w_call.join()
+
+        assert h.remaining == 4999
+        assert h.clock.end().endswith("; core 4999/5000 resets 60m")
+
+        h.next_cycle()
+        h.spawn("3", lambda: h.charge(headered=True, reset_epoch=int(WALL) + 4200)).join()
+
+        assert h.remaining == 4998
+        assert h.clock.end().endswith("; core 4998/5000 resets 60m")
+
+
+@pytest.mark.parametrize("is_write", [False, True])
+def test_call_admitted_before_reset_and_billed_in_new_window_reaches_floor_and_defers(
+    is_write: bool,
+) -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        h.baseline()
+        h_admitted = h.event()
+        f_admitted = h.event()
+        h_charge_go = h.event()
+        f_charge_go = h.event()
+
+        def run_h() -> GhResult:
+            h_admitted.set()
+            h.wait(h_charge_go)
+            return h.charge(headered=True)
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(f_charge_go)
+            return h.charge(headered=False)
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_admitted)
+        f_call = h.spawn_write(2, run_f) if is_write else h.spawn("2", run_f)
+        h.wait(f_admitted)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(52, int(WALL) + 4200)
+
+        h_charge_go.set()
+        h_read.join()
+        f_charge_go.set()
+        f_call.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 60m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+def test_call_admitted_before_reset_and_billed_in_full_new_window_is_counted() -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        h.baseline()
+        h_admitted = h.event()
+        f_admitted = h.event()
+        h_charge_go = h.event()
+        f_charge_go = h.event()
+
+        def run_h() -> GhResult:
+            h_admitted.set()
+            h.wait(h_charge_go)
+            return h.charge(headered=True)
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(f_charge_go)
+            return h.charge(headered=False)
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_admitted)
+        f_read = h.spawn("2", run_f)
+        h.wait(f_admitted)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(5000, int(WALL) + 4200)
+
+        h_charge_go.set()
+        h_read.join()
+        f_charge_go.set()
+        f_read.join()
+
+        assert h.remaining == 4998
+        assert h.clock.end().endswith("; core 4998/5000 resets 60m")
+
+
+@pytest.mark.parametrize("rollover_wall", [WALL + 601, WALL + 599])
+def test_call_admitted_before_reset_finishing_before_headered_reaches_floor_and_defers(
+    rollover_wall: float,
+) -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        h.baseline()
+        h_admitted = h.event()
+        f_admitted = h.event()
+        h_charge_go = h.event()
+        h_charged = h.event()
+        h_return_go = h.event()
+        f_charge_go = h.event()
+
+        def run_h() -> GhResult:
+            h_admitted.set()
+            h.wait(h_charge_go)
+            result = h.charge(headered=True)
+            h_charged.set()
+            h.wait(h_return_go)
+            return result
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(f_charge_go)
+            return h.charge(headered=False)
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_admitted)
+        f_read = h.spawn("2", run_f)
+        h.wait(f_admitted)
+
+        h.set_wall(rollover_wall)
+        h.reset_window(52, int(WALL) + 4200)
+
+        h_charge_go.set()
+        h.wait(h_charged)
+        f_charge_go.set()
+        f_read.join()
+        h_return_go.set()
+        h_read.join()
+
+        expected_minutes = 60 if rollover_wall > WALL + 600 else 61
+        assert h.remaining == 50
+        assert h.clock.end().endswith(f"; core 50/5000 resets {expected_minutes}m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+def test_call_admitted_before_reset_reaches_floor_even_when_probe_fails() -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        h.baseline()
+        h_admitted = h.event()
+        f_admitted = h.event()
+        h_charge_go = h.event()
+        f_charge_go = h.event()
+
+        def run_h() -> GhResult:
+            h_admitted.set()
+            h.wait(h_charge_go)
+            return h.charge(headered=True)
+
+        def run_f() -> GhResult:
+            f_admitted.set()
+            h.wait(f_charge_go)
+            return h.charge(headered=False)
+
+        h_read = h.spawn("1", run_h)
+        h.wait(h_admitted)
+        f_read = h.spawn("2", run_f)
+        h.wait(f_admitted)
+
+        h.fail_probe = True
+        h.set_wall(WALL + 601)
+        h.reset_window(52, int(WALL) + 4200)
+
+        h_charge_go.set()
+        h_read.join()
+        f_charge_go.set()
+        f_read.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 60m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+@pytest.mark.parametrize("is_write", [False, True])
+def test_expired_window_call_without_baseline_does_not_debit_new_window(
+    is_write: bool,
+) -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_call = h.spawn_write(1, run_f) if is_write else h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(53, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        f_call.join()
+
+        assert h.remaining == 52
+        assert h.clock.end().endswith("; core 52/5000 resets 60m")
+
+        h.next_cycle()
+        h.spawn("3", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 51
+
+        h.spawn("4", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 60m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("5", lambda: h.charge(headered=False)).join()
+
+
+def test_expired_window_call_without_baseline_finishing_before_headered_does_not_debit_new_window() -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        f_charged = h.event()
+        f_release = h.event()
+        h_charged = h.event()
+        h_release = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(f_release)
+            return result
+
+        def run_h() -> GhResult:
+            result = h.charge(headered=True)
+            h_charged.set()
+            h.wait(h_release)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(5000, int(WALL) + 4200)
+        h_read = h.spawn("2", run_h)
+        h.wait(h_charged)
+
+        f_release.set()
+        f_read.join()
+        h_release.set()
+        h_read.join()
+
+        assert h.remaining == 4999
+        assert h.clock.end().endswith("; core 4999/5000 resets 60m")
+
+
+def test_expired_window_probe_failure_heals_in_admit_before_deferring() -> None:
+    with _StagedQuotaHarness(now=WALL + 599) as h:
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.fail_probe = True
+        h.set_wall(WALL + 601)
+        h.reset_window(52, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        f_read.join()
+
+        assert h.remaining == 51
+        assert h.clock.end().endswith("; core 50/5000 resets 60m")
+
+        h.fail_probe = False
+        h.next_cycle()
+        h.spawn("3", lambda: h.charge(headered=False)).join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 60m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("4", lambda: h.charge(headered=False)).join()
+
+
+def test_fresh_equal_remaining_304_heals_overlap_debit_near_floor() -> None:
+    with _StagedQuotaHarness(initial_remaining=55) as h:
+        h.spawn_factory(lambda argv: h.factory_reply(200, argv)).join()
+        assert h.remaining == 54
+
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+        h_done.set()
+        f_read.join()
+
+        assert h.remaining == 52
+        assert h.clock.end().endswith("; core 51/5000 resets 10m")
+
+        h.set_wall(WALL + 61)
+        h.next_cycle()
+        h.spawn_factory(lambda argv: h.factory_reply(304, argv, replayed=False)).join()
+
+        assert h.remaining == 52
+        assert h.clock.end().endswith("; core 52/5000 resets 9m")
+
+        h.next_cycle()
+        h.spawn("3", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 51
+
+        h.spawn("4", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 50
+        with pytest.raises(QuotaDeferred):
+            h.spawn("5", lambda: h.charge(headered=False)).join()
+
+
+def test_fresh_equal_remaining_304_heals_overlap_debit_at_shed_threshold() -> None:
+    with _StagedQuotaHarness(initial_remaining=1003) as h:
+        h.spawn_factory(lambda argv: h.factory_reply(200, argv)).join()
+        assert h.remaining == 1002
+
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+        h_done.set()
+        f_read.join()
+
+        assert h.remaining == 1000
+        assert h.clock.end().endswith("; core 999/5000 resets 10m")
+
+        h.set_wall(WALL + 61)
+        h.next_cycle()
+        h.spawn_factory(lambda argv: h.factory_reply(304, argv, replayed=False)).join()
+
+        assert h.remaining == 1000
+        assert h.clock.end().endswith("; core 1000/5000 resets 9m")
+
+        h.next_cycle()
+        with h.clock.phase("github-candidates"):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 999
+
+
+@pytest.mark.parametrize("replay_mode", ["flag", "ttl_cache", "stale_date"])
+def test_replayed_equal_remaining_report_does_not_erase_legitimate_spend(
+    replay_mode: str,
+) -> None:
+    with _StagedQuotaHarness(initial_remaining=53) as h:
+        h.spawn_factory(lambda argv: h.factory_reply(200, argv)).join()
+        assert h.remaining == 52
+
+        h.spawn("1", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 51
+
+        replayed_called = False
+        if replay_mode in ("flag", "stale_date"):
+            h.set_wall(WALL + 61)
+
+        def run_replay(argv: list[str]) -> GhResult:
+            nonlocal replayed_called
+            replayed_called = True
+            if replay_mode == "flag":
+                return h.factory_reply(304, argv, replayed=True, remaining=52)
+            if replay_mode == "ttl_cache":
+                return h.factory_reply(304, argv, replayed=None, remaining=52)
+            return h.factory_reply(304, argv, replayed=None, remaining=52, date_wall=WALL)
+
+        h.spawn_factory(run_replay).join()
+        assert replayed_called
+
+        h.spawn("2", lambda: h.charge(headered=False)).join()
+        expected_minutes = 10 if replay_mode == "ttl_cache" else 9
+        assert h.remaining == 50
+        assert h.clock.end().endswith(f"; core 50/5000 resets {expected_minutes}m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+def test_stale_in_flight_304_does_not_erase_legitimate_spend() -> None:
+    with _StagedQuotaHarness(initial_remaining=53) as h:
+        h.spawn_factory(lambda argv: h.factory_reply(200, argv)).join()
+        assert h.remaining == 52
+
+        h.set_wall(WALL + 61)
+        read_304 = h.event()
+        release_304 = h.event()
+
+        def run_stale_304(argv: list[str]) -> GhResult:
+            result = h.factory_reply(304, argv, replayed=False)
+            read_304.set()
+            h.wait(release_304)
+            return result
+
+        stale_304 = h.spawn_factory(run_stale_304)
+        h.wait(read_304)
+
+        h.spawn("1", lambda: h.charge(headered=False)).join()
+        h.spawn("2", lambda: h.charge(headered=False)).join()
+
+        release_304.set()
+        stale_304.join()
+
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 9m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
