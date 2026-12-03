@@ -181,6 +181,25 @@ def expected_from_brief(brief_text: str, job_id: str) -> Expected:
     head = payload.get("head")
     if head is not None and not isinstance(head, str):
         raise ExpectedError("brief ## Job data 'head' must be a string or null")
+    has_job_id = "job_id" in payload
+    has_recipient = "recipient" in payload
+    if has_job_id and not has_recipient:
+        request, bot = _slim_job_request(payload, meta, job_id, action, head)
+        job = Job(job_id, "", request, "running", 0.0, 0.0, None, None)
+    elif has_recipient and not has_job_id:
+        request = _legacy_job_request(payload, action, head)
+        job = Job(job_id, "", request, "running", 0.0, 0.0, None, None)
+        bot = bot_for_job(job)
+        if "bot" in meta and meta["bot"] != bot:
+            raise ExpectedError(f"brief ## Job bot {meta['bot']!r} does not match {bot!r}")
+    else:
+        raise ExpectedError(
+            "brief ## Job data must carry either 'job_id' (slim) or 'recipient' (legacy), not both or neither"
+        )
+    return _expected_for_resolved(job, bot, "brief")
+
+
+def _legacy_job_request(payload: Mapping[str, object], action: str, head: str | None) -> JobRequest:
     raw_detail = payload.get("detail")
     if raw_detail is None or isinstance(raw_detail, str):
         detail: str | None = raw_detail
@@ -191,7 +210,7 @@ def expected_from_brief(brief_text: str, job_id: str) -> Expected:
             raise ExpectedError(f"brief ## Job data 'detail' cannot be serialized: {exc}") from exc
     else:
         raise ExpectedError("brief ## Job data 'detail' must be an object, string, or null")
-    request = JobRequest(
+    return JobRequest(
         repo=_str_field(payload, "repo", required=True),
         ticket_id=_str_field(payload, "ticket_id"),
         action=action,
@@ -203,11 +222,78 @@ def expected_from_brief(brief_text: str, job_id: str) -> Expected:
         head=head,
         detail=detail,
     )
-    job = Job(job_id, "", request, "running", 0.0, 0.0, None, None)
-    bot = bot_for_job(job)
-    if "bot" in meta and meta["bot"] != bot:
-        raise ExpectedError(f"brief ## Job bot {meta['bot']!r} does not match {bot!r}")
-    return _expected_for_resolved(job, bot, "brief")
+
+
+def _slim_job_request(
+    payload: Mapping[str, object],
+    meta: Mapping[str, str],
+    job_id: str,
+    action: str,
+    head: str | None,
+) -> tuple[JobRequest, str]:
+    payload_job_id = _str_field(payload, "job_id", required=True)
+    if payload_job_id != job_id:
+        raise ExpectedError(f"brief ## Job data 'job_id' {payload_job_id!r} does not match {job_id!r}")
+    if "detail" in payload:
+        raise ExpectedError("brief ## Job data slim payload must not contain 'detail'")
+    bot = meta.get("bot")
+    if action == "qa":
+        if bot != "grok-bot":
+            raise ExpectedError(f"brief ## Job bot {bot!r} must be 'grok-bot' for qa")
+        recipient = "qa"
+    else:
+        if not isinstance(bot, str) or bot not in BOTS:
+            raise ExpectedError(f"brief ## Job bot {bot!r} is not a harness bot")
+        recipient = bot.removesuffix("-bot")
+    detail_map: dict[str, object] = {}
+    pr = payload.get("pr")
+    if pr is not None:
+        if isinstance(pr, bool) or not isinstance(pr, (int, str)):
+            raise ExpectedError("brief ## Job data 'pr' must be an int, string, or null")
+        detail_map["pr_number"] = pr
+    base = payload.get("base")
+    if base is not None:
+        if not isinstance(base, str):
+            raise ExpectedError("brief ## Job data 'base' must be a string or null")
+        detail_map["base_branch"] = base
+    branch = payload.get("gitBranchName")
+    if branch is not None:
+        if not isinstance(branch, str):
+            raise ExpectedError("brief ## Job data 'gitBranchName' must be a string or null")
+        detail_map["gitBranchName"] = branch
+    round_text = payload.get("round")
+    if round_text is not None:
+        if not isinstance(round_text, str):
+            raise ExpectedError("brief ## Job data 'round' must be a string or null")
+        if action == "plan":
+            if round_text not in ("1/2", "2/2"):
+                raise ExpectedError(f"brief ## Job data 'round' {round_text!r} is not valid for plan")
+            detail_map["plan_round"] = int(round_text[0])
+        else:
+            detail_map["round"] = round_text
+    proof = payload.get("proof")
+    if proof is not None:
+        if not isinstance(proof, list):
+            raise ExpectedError("brief ## Job data 'proof' must be a list or null")
+        detail_map["proof"] = proof
+    if detail_map:
+        try:
+            detail: str | None = json.dumps(detail_map)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ExpectedError(f"brief ## Job data cannot be serialized: {exc}") from exc
+    else:
+        detail = None
+    request = JobRequest(
+        repo=_str_field(payload, "repo", required=True),
+        ticket_id=_str_field(payload, "ticket_id"),
+        action=action,
+        recipient=recipient,
+        source_comment_id="",
+        timeout_seconds=1,
+        head=head,
+        detail=detail,
+    )
+    return request, bot
 
 
 def resolve_expected(job_id: str, *, db: Path | None = None, brief: Path | None = None) -> Expected:

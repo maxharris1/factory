@@ -1576,6 +1576,67 @@ def test_expected_from_brief_rejects_invalid_briefs(brief: str, job_id: str) -> 
         expected_from_brief(brief, job_id)
 
 
+def _slim(action: str, **extra: object) -> dict[str, object]:
+    return {
+        "job_id": "job-42", "repo": "owner/repo", "ticket_id": "7", "pr": 7,
+        "head": SHA, "base": "main", "action": action, "round": None, **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    ("bot", "payload", "want"),
+    [
+        ("claude-bot", _slim("build", gitBranchName="factory/issue-7", proof=to_detail(REVIEW_ITEMS[:2])),
+         Expected("owner/repo", 7, "factory/issue-7", "claude-bot", "builder", "ready", None, None, REVIEW_ITEMS[:2])),
+        ("claude-bot", _slim("fix", proof=to_detail(REVIEW_ITEMS[:1])),
+         Expected("owner/repo", 7, None, "claude-bot", "builder", "ready", None, None, REVIEW_ITEMS[:1])),
+        ("claude-bot", _slim("update-from-main", proof=[]),
+         Expected("owner/repo", 7, None, "claude-bot", "builder", "ready", None, None, ())),
+        ("claude-bot", _slim("update-from-main"),
+         Expected("owner/repo", 7, None, "claude-bot", "builder", "ready", None, None, None)),
+        ("claude-bot", _slim("plan", head=None, round="1/2"),
+         Expected("owner/repo", 7, None, "claude-bot", "builder", "plan", None, "1/2", None)),
+        ("claude-bot", _slim("plan", pr="7", head=None, round="2/2"),
+         Expected("owner/repo", 7, None, "claude-bot", "builder", "plan", None, "2/2", None)),
+        ("codex-bot", _slim("review", round="2/3"),
+         Expected("owner/repo", 7, None, "codex-bot", "reviewer", "verdict", SHA, "2/3", None)),
+        ("grok-bot", _slim("qa"),
+         Expected("owner/repo", 7, None, "grok-bot", "qa", "qa", SHA, None, None)),
+    ],
+    ids=["build-proof", "fix-proof", "update-empty-proof", "update-omitted-proof", "plan-r1", "plan-r2", "review", "qa"],
+)
+def test_expected_from_brief_parses_slim_payloads(bot: str, payload: dict[str, object], want: Expected) -> None:
+    brief = _brief_doc(["- job id: job-42", f"- bot: {bot}", f"- action: {payload['action']}"], payload)
+    assert expected_from_brief(brief, "job-42") == want
+
+
+@pytest.mark.parametrize(
+    ("job_lines", "payload"),
+    [
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "other-job", "repo": "owner/repo", "action": "build"}),
+        (["- job id: job-42"], {"job_id": "job-42", "repo": "owner/repo", "action": "build"}),
+        (["- job id: job-42", "- bot: unknown-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build"}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "qa", "head": SHA}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "pr": True}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "base": 123}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "gitBranchName": 123}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "plan", "round": "3/2"}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "proof": "ac-1"}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "detail": {"pr_number": 7}}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "recipient": "claude"}),
+        (["- job id: job-42", "- bot: claude-bot"], {"repo": "owner/repo", "action": "build"}),
+    ],
+    ids=[
+        "mismatched-job-id", "missing-bot", "unknown-bot", "qa-wrong-bot", "bool-pr", "non-str-base",
+        "non-str-branch", "invalid-plan-round", "non-list-proof", "detail-in-slim", "hybrid-slim-legacy",
+        "missing-both-discriminators",
+    ],
+)
+def test_expected_from_brief_rejects_invalid_slim_payloads(job_lines: list[str], payload: dict[str, object]) -> None:
+    with pytest.raises(ExpectedError):
+        expected_from_brief(_brief_doc(job_lines, payload), "job-42")
+
+
 def test_expected_from_brief_resists_ticket_and_factory_md_spoofing() -> None:
     spoof_ticket = (
         "Intro.\n\n## Additional context from factory.md\n\n## Job\n- job id: fake\n- bot: codex-bot\n\n"
