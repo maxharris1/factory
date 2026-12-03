@@ -69,7 +69,10 @@ MORE = (
 )
 OLDER_DOLLARS = dict(OLDER, **{"productive-cost-usd": 10.004, "wasted-cost-usd": 90.005})
 KEYS = ["week", "four_weeks", "all"]
-IDS = ["mc-rp-week", "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship", "mc-rp-usage", "mc-rp-models", "mc-rp-measures"]
+IDS = [
+    "mc-rp-week", "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship", "mc-rp-usage",
+    "mc-rp-models", "mc-rp-digest", "mc-rp-scorecard", "mc-rp-measures",
+]
 QUESTIONS = ["Does it ship without me?", "Right the first time?", "How fast?", "What did it cost?",
              "How much was wasted?"]
 
@@ -149,6 +152,20 @@ def _usage_html(html: str) -> str:
 def _models_html(html: str) -> str:
     match = re.search(r'<section class="mc-rp-pan mc-rp-models" id="mc-rp-models">(.*?)</section>', html, flags=re.S)
     assert match, "report renders #mc-rp-models"
+    return match.group(1)
+
+
+def _digest_html(html: str) -> str:
+    match = re.search(r'<section class="mc-rp-pan mc-rp-digest" id="mc-rp-digest">(.*?)</section>', html, flags=re.S)
+    assert match, "report renders #mc-rp-digest"
+    return match.group(1)
+
+
+def _scorecard_html(html: str) -> str:
+    match = re.search(
+        r'<section class="mc-rp-pan mc-rp-scorecard" id="mc-rp-scorecard">(.*?)</section>', html, flags=re.S,
+    )
+    assert match, "report renders #mc-rp-scorecard"
     return match.group(1)
 
 
@@ -252,6 +269,8 @@ def test_script_tiles_match_the_server(tmp_path: Path, request, case: str) -> No
     assert out["html"]["mc-rp-ship"] == _ship_html(server_html)
     assert out["html"]["mc-rp-usage"] == _usage_html(server_html)
     assert out["html"]["mc-rp-models"] == _models_html(server_html)
+    assert out["html"]["mc-rp-digest"] == _digest_html(server_html)
+    assert out["html"]["mc-rp-scorecard"] == _scorecard_html(server_html)
     assert out["html"]["mc-rp-measures"] == _measures_html(server_html)
     assert 'data-window="week" aria-pressed="true"' in out["html"]["mc-rp-windows"]
 
@@ -282,6 +301,9 @@ def _server_drawn(server_html: str) -> str:
         "for (const id of ['mc-rp-weekly', 'mc-rp-wakes']) {\n"
         "  const kept = new Node('div'); kept.setAttribute('id', id); kept.textContent = 'server ' + id;\n"
         "}\n"
+        "for (const id of ['mc-rp-digest', 'mc-rp-scorecard']) {\n"
+        "  const kept = new Node('p'); kept.textContent = 'server ' + id; ids[id].appendChild(kept);\n"
+        "}\n"
     )
     anchor = "if (ids['flow-template'] && status.statechart) {"
     assert anchor in POLLING
@@ -310,6 +332,8 @@ def test_weekly_tiles_keep_the_server_values_until_a_valid_bundle_arrives(
     assert _tiles(f'<div class="mc-rp-tiles" id="mc-rp-tiles">{out["html"]["mc-rp-tiles"]}</div></div>') == expected
     assert '<div id="mc-rp-weekly">server mc-rp-weekly</div>' in out["html"]["mc-rp-ship"]
     assert '<div id="mc-rp-wakes">server mc-rp-wakes</div>' in out["html"]["mc-rp-ship"]
+    assert out["html"]["mc-rp-digest"] == "<p>server mc-rp-digest</p>"
+    assert out["html"]["mc-rp-scorecard"] == "<p>server mc-rp-scorecard</p>"
 
 
 @needs_node
@@ -319,9 +343,12 @@ def test_a_released_bundle_replaces_the_server_values(tmp_path: Path, full: dict
     out = run_harness(tmp_path, _server_drawn(bare_html), render_static_assets(full)["app.js"], status, "report",
                       IDS, [["release", None]],
                       evals={**_served(full[EVALS], full["generated_at_epoch"]), "hold": True})
+    expected_html = render_page(full, "report.html")
     assert out["text"]["mc-rp-week"] == "week of 2026-11-23"
-    assert out["html"]["mc-rp-tiles"] == _tiles_html(render_page(full, "report.html"))
-    assert out["html"]["mc-rp-ship"] == _ship_html(render_page(full, "report.html"))
+    assert out["html"]["mc-rp-tiles"] == _tiles_html(expected_html)
+    assert out["html"]["mc-rp-ship"] == _ship_html(expected_html)
+    assert out["html"]["mc-rp-digest"] == _digest_html(expected_html)
+    assert out["html"]["mc-rp-scorecard"] == _scorecard_html(expected_html)
 
 
 def test_ac9_report_page_and_assets_comply_with_strict_csp(tmp_path: Path, full: dict) -> None:
@@ -373,6 +400,8 @@ def test_ac10_report_renderer_does_not_run_on_live_pages(tmp_path: Path, full: d
     assert out["html"]["mc-rp-tiles"] == ""
     assert out["html"]["mc-rp-usage"] == ""
     assert out["html"]["mc-rp-models"] == ""
+    assert out["html"]["mc-rp-digest"] == ""
+    assert out["html"]["mc-rp-scorecard"] == ""
 
 
 def _ev_cells(html: str) -> dict[str, list[str]]:
@@ -455,6 +484,8 @@ def test_a_pressed_window_redraws_and_survives_a_poll(tmp_path: Path, five: dict
     assert out["html"]["mc-rp-ship"] == _ship_html(server)
     assert out["html"]["mc-rp-usage"] == _usage_html(server)
     assert out["html"]["mc-rp-models"] == _models_html(server)
+    assert out["html"]["mc-rp-digest"] == _digest_html(server)
+    assert out["html"]["mc-rp-scorecard"] == _scorecard_html(server)
     assert out["html"]["mc-rp-measures"] == _measures_html(server)
 
 
@@ -644,7 +675,24 @@ def _distinct(seeded: dict) -> dict:
     older = dict(newest, **{"max-interventions": 5, "failed-jobs": 3, "stuck-jobs": 1, "poll-errors": 12,
                             "wasted-wakes": 2, "productive-cost-usd": 100.5, "wasted-cost-usd": 10.25})
     snap["measures"] = copy.deepcopy(MEASURES)
-    return _with(snap, _bundle(newest, older), telemetry)
+    bundle = _bundle(newest, older)
+    bundle["weekly_digest"] = {
+        "failure_causes": [{"cause": "lint failed on diff", "count": 27}],
+        "conflict_files": [{"path": "lib/scheduler.py", "count": 6}],
+        "overruled_reasons": [{"cause": "false positive", "count": 4}],
+        "decisions": {"another_round": 23, "overrule": 4, "split": 2},
+        "qa_by_runner": [{"runner": "gemini-qa", "passed": 18, "failed": 3, "blocked": 1, "cancelled": 0}],
+        "account_totals": [{
+            "account": "acct-alpha", "jobs": 44, "tokens_in": 912_345, "tokens_cached": 654_321,
+            "tokens_out": 87_654, "shadow_usd": 42.19,
+        }],
+    }
+    bundle["model_scorecard"] = [{
+        "role": "build", "harness": "codex", "model": "gpt-5-codex", "effort": "high", "jobs": 29, "tickets": 16,
+        "r1_approve_pct": 62.5, "avg_review_rounds": 1.45, "fail_pct": 12.5,
+        "median_elapsed_seconds": 95.4, "shadow_usd_per_ticket": 0.125,
+    }]
+    return _with(snap, bundle, telemetry)
 
 
 def test_ac7_the_scan_finds_artboard_samples(full: dict) -> None:
@@ -668,6 +716,8 @@ def test_ac7_server_report_shows_no_artboard_sample_or_placeholder(seeded: dict,
     assert len(_facts(html)) == 9
     assert "Where the tokens went" in html and "Model against model, on the same job" in html
     assert "Shipped per day" in html and "Worth measuring next" in html
+    assert "Weekly failure &amp; overrule digest" in html and "RSI model scorecard" in html
+    assert "n/a" not in html.lower()
     assert _page_problems(html) == []
 
 
@@ -681,6 +731,7 @@ def test_ac7_script_report_shows_no_artboard_sample_or_placeholder(tmp_path: Pat
     assert "Wakes that were wasted" in drawn and "jobs done" in drawn
     assert "Where the tokens went" in drawn and "Model against model, on the same job" in drawn
     assert "Shipped per day" in drawn and "Worth measuring next" in drawn
+    assert "Weekly failure &amp; overrule digest" in drawn and "RSI model scorecard" in drawn
     assert _page_problems(drawn) == []
 
 
@@ -1217,3 +1268,201 @@ def test_script_measures_match_the_server(tmp_path: Path, five: dict, key: str) 
     out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS,
                       [["press", ["data-window", key]]], evals=_served(snap[EVALS], snap["generated_at_epoch"]))
     assert out["html"]["mc-rp-measures"] == _measures_html(report.render_main(snap, _window(key)))
+
+
+DIGEST_SAMPLE = {
+    "failure_causes": [
+        {"cause": "rebase conflict <sha> & retry", "count": 1234},
+        {"cause": "test timeout", "count": 5},
+    ],
+    "conflict_files": [
+        {"path": "lib/dashboard_pages/report.py", "count": 7},
+    ],
+    "overruled_reasons": [
+        {"cause": "stale review <old>", "count": 3},
+    ],
+    "decisions": {"another_round": 11, "overrule": 3, "split": 2},
+    "qa_by_runner": [
+        {"runner": "qa-gemini", "passed": 1005, "failed": 12, "blocked": 2, "cancelled": 1},
+    ],
+    "account_totals": [
+        {
+            "account": "acct-<main>", "jobs": 1200, "tokens_in": 4_567_890, "tokens_cached": 3_210_000,
+            "tokens_out": 123_456, "shadow_usd": 12.345,
+        },
+        {
+            "account": "acct-zero", "jobs": 0, "tokens_in": 0, "tokens_cached": 0,
+            "tokens_out": 0, "shadow_usd": 0.0,
+        },
+    ],
+}
+
+SCORECARD_SAMPLE = [
+    {
+        "role": "build", "harness": "claude", "model": "claude-sonnet-4-6", "effort": "high",
+        "jobs": 24, "tickets": 12, "r1_approve_pct": 62.5, "avg_review_rounds": 1.45,
+        "fail_pct": 12.5, "median_elapsed_seconds": 95.4, "shadow_usd_per_ticket": 0.125,
+    },
+    {
+        "role": "review", "harness": "codex", "model": "gpt-5-codex", "effort": "medium",
+        "jobs": 10, "tickets": 5, "r1_approve_pct": 0.0, "avg_review_rounds": 0.0,
+        "fail_pct": 0.0, "median_elapsed_seconds": 0.0, "shadow_usd_per_ticket": 0.0,
+    },
+    {
+        "role": "qa", "harness": "gemini", "model": "", "effort": "",
+        "jobs": 3, "tickets": 2, "r1_approve_pct": None, "avg_review_rounds": None,
+        "fail_pct": None, "median_elapsed_seconds": None, "shadow_usd_per_ticket": None,
+    },
+]
+
+
+def _digest_cards(html: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    grid = re.search(r'<div class="mc-rp-mgrid">(.*?)</div><h3 class="mc-rp-dsub">', html, flags=re.S)
+    assert grid, "digest renders .mc-rp-mgrid"
+    cards = []
+    for body in re.findall(
+        r'<div class="mc-rp-mcard">(.*?)</div>(?=<div class="mc-rp-mcard">|$)', grid.group(1), flags=re.S,
+    ):
+        lab = re.search(r'<span class="mc-rp-lab">([^<]*)</span>', body)
+        rows = [(html_lib.unescape(k), html_lib.unescape(v)) for k, v in re.findall(
+            r'<div class="mc-rp-mf"><span>([^<]*)</span><b>([^<]*)</b></div>', body)]
+        cards.append((html_lib.unescape(lab.group(1)) if lab else "", rows))
+    return cards
+
+
+@needs_node
+def test_digest_and_scorecard_populated_render_and_match_script(tmp_path: Path, seeded: dict) -> None:
+    bundle = _bundle(NEWEST, OLDER)
+    bundle["weekly_digest"] = copy.deepcopy(DIGEST_SAMPLE)
+    bundle["model_scorecard"] = copy.deepcopy(SCORECARD_SAMPLE)
+    snap = _with(seeded, bundle, TELEMETRY)
+
+    for key in KEYS:
+        server = report.render_main(snap, _window(key))
+        digest_html = _digest_html(server)
+        scorecard_html = _scorecard_html(server)
+        assert '<span class="mc-rp-sub">week of 2026-11-23</span>' in digest_html, key
+        assert '<span class="mc-rp-sub">week of 2026-11-23</span>' in scorecard_html, key
+
+    server_html = render_page(snap, "report.html")
+    digest_html = _digest_html(server_html)
+    scorecard_html = _scorecard_html(server_html)
+    assert "rebase conflict &lt;sha&gt; &amp; retry" in digest_html
+    assert "stale review &lt;old&gt;" in digest_html
+    assert "acct-&lt;main&gt;" in digest_html
+    assert "mc-rp-kv" not in digest_html
+    assert _digest_cards(digest_html) == [
+        ("Failure causes", [("rebase conflict <sha> & retry", "1,234"), ("test timeout", "5")]),
+        ("Conflict files", [("lib/dashboard_pages/report.py", "7")]),
+        ("Decisions & overrules", [
+            ("Another round", "11"), ("Overrule", "3"), ("Split", "2"), ("stale review <old>", "3"),
+        ]),
+        ("QA by runner", [("qa-gemini", "1,005 / 12 / 2 / 1")]),
+    ]
+    assert '<span class="mc-rp-cap">passed / failed / blocked / cancelled</span>' in digest_html
+    assert '<h3 class="mc-rp-dsub">Account tokens &amp; shadow spend</h3>' in digest_html
+    assert _grid_rows(digest_html, "mc-rp-g6") == [
+        ["acct-<main>", "1,200", "4,567,890", "3,210,000", "123,456", "$12.35"],
+        ["acct-zero", "0", "0", "0", "0", "$0.00"],
+    ]
+
+    assert _grid_rows(scorecard_html, "mc-rp-g11") == [
+        ["build", "claude", "claude-sonnet-4-6", "high", "24", "12", "62.5%", "1.5", "12.5%", "1m 35s", "$0.13"],
+        ["review", "codex", "gpt-5-codex", "medium", "10", "5", "0.0%", "0.0", "0.0%", "0s", "$0.00"],
+        ["qa", "gemini", "unknown", "unknown", "3", "2", "unknown", "unknown", "unknown", "unknown", "unknown"],
+    ]
+    assert 'class="mc-rp-v mc-rp-h-claude"' in scorecard_html
+    assert 'class="mc-rp-v mc-rp-h-codex"' in scorecard_html
+    assert 'class="mc-rp-v mc-rp-h-gemini"' in scorecard_html
+    assert scorecard_html.count('<span class="mc-rp-v mc-rp-muted">unknown</span>') == 7
+
+    for key in KEYS:
+        out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS,
+                          [["press", ["data-window", key]]],
+                          evals=_served(snap[EVALS], snap["generated_at_epoch"]))
+        expected = report.render_main(snap, _window(key))
+        assert out["html"]["mc-rp-digest"] == _digest_html(expected), key
+        assert out["html"]["mc-rp-scorecard"] == _scorecard_html(expected), key
+
+    none_model = copy.deepcopy(snap)
+    none_model[EVALS]["model_scorecard"][2]["model"] = None
+    none_model[EVALS]["model_scorecard"][2]["effort"] = None
+    assert _scorecard_html(render_page(none_model, "report.html")) == scorecard_html
+
+
+@needs_node
+def test_digest_and_scorecard_absent_partial_and_empty_states(tmp_path: Path, seeded: dict) -> None:
+    absent = _with(seeded, _bundle(NEWEST), TELEMETRY)
+    absent_html = render_page(absent, "report.html")
+    assert '<p class="mc-rp-empty">No weekly digest yet.</p>' in _digest_html(absent_html)
+    assert '<p class="mc-rp-empty">No model scorecard yet.</p>' in _scorecard_html(absent_html)
+
+    only_digest = copy.deepcopy(absent)
+    only_digest[EVALS]["weekly_digest"] = copy.deepcopy(DIGEST_SAMPLE)
+    only_digest_html = render_page(only_digest, "report.html")
+    assert "Failure causes" in _digest_html(only_digest_html)
+    assert '<p class="mc-rp-empty">No model scorecard yet.</p>' in _scorecard_html(only_digest_html)
+
+    only_scorecard = copy.deepcopy(absent)
+    only_scorecard[EVALS]["model_scorecard"] = copy.deepcopy(SCORECARD_SAMPLE)
+    only_scorecard_html = render_page(only_scorecard, "report.html")
+    assert '<p class="mc-rp-empty">No weekly digest yet.</p>' in _digest_html(only_scorecard_html)
+    assert len(_grid_rows(_scorecard_html(only_scorecard_html), "mc-rp-g11")) == 3
+
+    empty_rollups = copy.deepcopy(absent)
+    empty_rollups[EVALS]["weekly_digest"] = {
+        "failure_causes": [],
+        "conflict_files": [],
+        "overruled_reasons": [],
+        "decisions": {"another_round": 0, "overrule": 0, "split": 0},
+        "qa_by_runner": [],
+        "account_totals": [],
+    }
+    empty_rollups[EVALS]["model_scorecard"] = []
+    empty_html = render_page(empty_rollups, "report.html")
+    empty_digest = _digest_html(empty_html)
+    empty_scorecard = _scorecard_html(empty_html)
+    assert _digest_cards(empty_digest) == [
+        ("Failure causes", []),
+        ("Conflict files", []),
+        ("Decisions & overrules", [("Another round", "0"), ("Overrule", "0"), ("Split", "0")]),
+        ("QA by runner", []),
+    ]
+    assert empty_digest.count("none recorded") == 5
+    assert '<p class="mc-rp-empty">none recorded</p>' in empty_digest
+    assert '<p class="mc-rp-empty">No scored jobs in the latest weekly report.</p>' in empty_scorecard
+
+    no_weeks = _with(seeded, _bundle(), TELEMETRY)
+    no_weeks_html = render_page(no_weeks, "report.html")
+    assert '<span class="mc-rp-sub">latest weekly report</span>' in _digest_html(no_weeks_html)
+    assert '<span class="mc-rp-sub">latest weekly report</span>' in _scorecard_html(no_weeks_html)
+
+    for case in (absent, only_digest, only_scorecard, empty_rollups, no_weeks):
+        out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(case)["app.js"], case, "report", IDS, [],
+                          evals=_served(case[EVALS], case["generated_at_epoch"]))
+        expected = render_page(case, "report.html")
+        assert out["html"]["mc-rp-digest"] == _digest_html(expected)
+        assert out["html"]["mc-rp-scorecard"] == _scorecard_html(expected)
+
+
+@needs_node
+def test_released_populated_rollups_replace_server_markers(tmp_path: Path, seeded: dict) -> None:
+    bundle = _bundle(NEWEST, OLDER)
+    bundle["weekly_digest"] = copy.deepcopy(DIGEST_SAMPLE)
+    bundle["model_scorecard"] = copy.deepcopy(SCORECARD_SAMPLE)
+    full_rollups = _with(seeded, bundle, TELEMETRY)
+    bare_html = render_page(_with(seeded, None, TELEMETRY), "report.html")
+    status = _with(full_rollups, None, TELEMETRY)
+
+    held = run_harness(tmp_path, _server_drawn(bare_html), render_static_assets(full_rollups)["app.js"],
+                       status, "report", IDS, [["poll", {}]],
+                       evals={**_served(bundle, full_rollups["generated_at_epoch"]), "hold": True})
+    assert held["html"]["mc-rp-digest"] == "<p>server mc-rp-digest</p>"
+    assert held["html"]["mc-rp-scorecard"] == "<p>server mc-rp-scorecard</p>"
+
+    released = run_harness(tmp_path, _server_drawn(bare_html), render_static_assets(full_rollups)["app.js"],
+                           status, "report", IDS, [["release", None]],
+                           evals={**_served(bundle, full_rollups["generated_at_epoch"]), "hold": True})
+    expected = render_page(full_rollups, "report.html")
+    assert released["html"]["mc-rp-digest"] == _digest_html(expected)
+    assert released["html"]["mc-rp-scorecard"] == _scorecard_html(expected)
