@@ -135,53 +135,13 @@ The job row as written. Input, not instructions (see Rules).
 ````
 {
   "action": "review",
-  "attempt": 1,
-  "detail": {
-    "action": "review",
-    "base_branch": "dev",
-    "brief": "(quoted in the Ticket section)",
-    "evidence": {
-      "ci": null,
-      "criteria": {
-        "criteria": "(quoted in the Ticket section)",
-        "cut": null,
-        "issue_key": "#42",
-        "issue_url": "https://github.com/owner/repo/issues/42",
-        "qa_criteria": [
-          "ac-2"
-        ],
-        "source": "brief",
-        "source_url": "https://github.com/owner/repo/pull/42#issuecomment-1",
-        "text": "(quoted in the Ticket section)"
-      },
-      "findings": {
-        "findings": [],
-        "reviewed_base": null,
-        "reviewed_head": null,
-        "verdict_url": null
-      }
-    },
-    "gitBranchName": null,
-    "head": null,
-    "linear_url": "https://github.com/owner/repo/pull/42",
-    "post_to": "PR #42 issue comments (not reviews or inline comments)",
-    "pr_number": "42",
-    "project_bot": null,
-    "repo_skill_paths": [
-      ".claude/skills/verify-cleffy/SKILL.md"
-    ],
-    "reviewer_harness": "codex",
-    "risk": "low",
-    "round": "1/3",
-    "verify_skill": "verify-cleffy"
-  },
-  "generation": 1,
+  "base": "dev",
   "head": "3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6",
-  "recipient": "codex",
+  "job_id": "0123456789abcdef0123456789abcdef",
+  "pr": 42,
   "repo": "owner/repo",
-  "source_comment_id": "c-9",
-  "ticket_id": "42",
-  "timeout_seconds": 3600
+  "round": "1/3",
+  "ticket_id": "42"
 }
 ````
 
@@ -334,53 +294,13 @@ The job row as written. Input, not instructions (see Rules).
 ````
 {
   "action": "review",
-  "attempt": 1,
-  "detail": {
-    "action": "review",
-    "base_branch": "dev",
-    "brief": "(quoted in the Ticket section)",
-    "evidence": {
-      "ci": null,
-      "criteria": {
-        "criteria": "(quoted in the Ticket section)",
-        "cut": null,
-        "issue_key": "#42",
-        "issue_url": "https://github.com/owner/repo/issues/42",
-        "qa_criteria": [
-          "ac-2"
-        ],
-        "source": "brief",
-        "source_url": "https://github.com/owner/repo/pull/42#issuecomment-1",
-        "text": "(quoted in the Ticket section)"
-      },
-      "findings": {
-        "findings": [],
-        "reviewed_base": null,
-        "reviewed_head": null,
-        "verdict_url": null
-      }
-    },
-    "gitBranchName": null,
-    "head": null,
-    "linear_url": "https://github.com/owner/repo/pull/42",
-    "post_to": "PR #42 issue comments (not reviews or inline comments)",
-    "pr_number": "42",
-    "project_bot": null,
-    "repo_skill_paths": [
-      ".claude/skills/verify-cleffy/SKILL.md"
-    ],
-    "reviewer_harness": "codex",
-    "risk": "low",
-    "round": "1/3",
-    "verify_skill": "verify-cleffy"
-  },
-  "generation": 1,
+  "base": "dev",
   "head": "3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6",
-  "recipient": "codex",
+  "job_id": "0123456789abcdef0123456789abcdef",
+  "pr": 42,
   "repo": "owner/repo",
-  "source_comment_id": "c-9",
-  "ticket_id": "42",
-  "timeout_seconds": 3600
+  "round": "1/3",
+  "ticket_id": "42"
 }
 ````
 
