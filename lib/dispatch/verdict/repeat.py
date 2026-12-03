@@ -12,7 +12,14 @@ from lib import job_detail
 from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
 from lib.dispatch.qa import QaFix, failed_column
-from lib.dispatch.helpers import _comment_link, _comment_order, _matching_head, _round_number, _scope
+from lib.dispatch.helpers import (
+    _comment_link,
+    _comment_order,
+    _matching_head,
+    _round_number,
+    _scope,
+    verdict_blocking,
+)
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, RoundGrant, TrackedTicket
 from lib.dispatch.verdict.convergence import Convergence, Repeated, RoundFindings, review_step, stop_policy
@@ -74,7 +81,7 @@ _STOP_OPENINGS: dict[Stop, str] = {
 }
 _QUOTE_LIMIT = 800
 
-_ACCEPTED_REVISE = (
+ACCEPTED_REVISE_OUTCOMES = (
     "queued-review-fix",
     "answered-fix",
     "capped-review",
@@ -264,8 +271,6 @@ class RepeatBlockMixin:
         reported_round: int | None,
         qa_ids: frozenset[str] = frozenset(),
     ) -> Convergence:
-        from lib.evidence.findings import blocking_ids
-
         handoff = parse_comment(comment.body)
         named = repeat_id(handoff)
         earlier = [
@@ -274,7 +279,7 @@ class RepeatBlockMixin:
         ]
         current = RoundFindings(
             reported_round or 0,
-            frozenset(blocking_ids(handoff.body) | qa_ids | ({named} if named else set())),
+            verdict_blocking(comment, qa_ids),
             named,
         )
         return review_step(
@@ -284,8 +289,6 @@ class RepeatBlockMixin:
     def _accepted_revises(
         self, ticket: TrackedTicket, reported_round: int | None
     ) -> list[_EarlierRevise]:
-        from lib.evidence.findings import blocking_ids
-
         with self._connect() as connection:
             accepted = {
                 str(row["comment_id"]): set(json.loads(row["qa_failed"] or "[]"))
@@ -293,9 +296,9 @@ class RepeatBlockMixin:
                     f"""
                     SELECT comment_id, qa_failed FROM review_events
                     WHERE repo = ? AND ticket_id = ?
-                      AND outcome IN ({",".join("?" * len(_ACCEPTED_REVISE))})
+                      AND outcome IN ({",".join("?" * len(ACCEPTED_REVISE_OUTCOMES))})
                     """,
-                    (ticket.repo.lower(), ticket.ticket_id, *_ACCEPTED_REVISE),
+                    (ticket.repo.lower(), ticket.ticket_id, *ACCEPTED_REVISE_OUTCOMES),
                 )
             }
         found = []
@@ -308,9 +311,7 @@ class RepeatBlockMixin:
                 continue
             number = _round_number(handoff.as_dict().get("round"))
             if number is not None and number < (reported_round or 0):
-                named = repeat_id(handoff)
-                blocking = blocking_ids(handoff.body) | ({named} if named else set()) | accepted[item.id]
-                found.append(_EarlierRevise(number, item, blocking))
+                found.append(_EarlierRevise(number, item, verdict_blocking(item, accepted[item.id])))
         return sorted(found, key=lambda entry: (entry.round, _comment_order(entry.comment)), reverse=True)
 
     def _stop_question(
@@ -504,8 +505,16 @@ class RepeatBlockMixin:
         repeated_ids = frozenset(
             {repeated.rule_id, *blocking_ids(_handoff(comment.body)[1]), *(qa.failed if qa is not None else ())}
         )
+        snapshot = None
         if engine:
             ticket = self._fresh_issue(ticket)
+            snapshot = self.review.verdict_snapshot(
+                ticket,
+                comment,
+                round_number=reported_round,
+                current_blocking=repeated_ids,
+                check_patch=True,
+            )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute(
@@ -563,7 +572,14 @@ class RepeatBlockMixin:
                 (*key, comment.id, failed_column(qa), json.dumps(sorted(repeated_ids))),
             )
             granted = engine and self.review.on_repeat(
-                connection, ticket, comment, repeated_ids, stops, prior_grant, reported_round
+                connection,
+                ticket,
+                comment,
+                repeated_ids,
+                stops,
+                prior_grant,
+                reported_round,
+                snapshot=snapshot,
             )
             if granted:
                 self._resume_step(

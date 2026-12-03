@@ -450,11 +450,24 @@ class StateSchema:
                     finding_ids TEXT NOT NULL,
                     header TEXT,
                     decided_at REAL NOT NULL,
+                    notice_status TEXT,
+                    head TEXT,
+                    prior_blocking_count INTEGER,
+                    current_blocking_count INTEGER,
                     PRIMARY KEY (repo, ticket_id, site, subject)
                 )
                 """
             )
-            _add_missing_columns(connection, "engine_decisions", {"notice_status": "TEXT"})
+            _add_missing_columns(
+                connection,
+                "engine_decisions",
+                {
+                    "notice_status": "TEXT",
+                    "head": "TEXT",
+                    "prior_blocking_count": "INTEGER",
+                    "current_blocking_count": "INTEGER",
+                },
+            )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ticket_retries (

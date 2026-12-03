@@ -23,6 +23,7 @@ from lib.eval_report import (
     Unrecorded,
     build_metrics,
     render_metrics,
+    render_metrics_json,
 )
 from lib.factory_md import HoldConfig
 from lib.queue import JobRequest
@@ -873,6 +874,13 @@ def test_an_empty_window_prints_zero_counts_and_no_ratio(seed, tmp_path: Path) -
     counts |= {
         "poll-errors", "stuck-jobs", "failed-jobs", "ci-reruns",
         "max-interventions", "wasted-wakes", "productive-cost-usd", "wasted-cost-usd",
+        "engine-grants-total",
+        "engine-escalations-total",
+        "engine-grants-first-cap-grant",
+        "engine-grants-convergence-cap-grant",
+        "engine-escalations-first-cap-grant",
+        "engine-escalations-convergence-cap-grant",
+        "engine-escalations-moved-head-lands",
     }
     for name, value in windowed.items():
         if name in counts:
@@ -902,3 +910,89 @@ def test_cli_windows_both_snapshots(tmp_path: Path, capsys) -> None:
     out = capsys.readouterr().out
     assert "verdicts-per-merged-pr - -\n" in out
     assert "ci-fix-without-log 0 0\n" in out
+
+
+def _engine_decision(
+    connection: sqlite3.Connection,
+    ticket_id: str,
+    site: str,
+    subject: str,
+    rule: str,
+    outcome: str,
+    *,
+    day: int,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO engine_decisions (
+            repo, ticket_id, site, subject, rule, outcome, reason, checks,
+            finding_ids, header, decided_at
+        ) VALUES ('owner/repo', ?, ?, ?, ?, ?, NULL, '[]', '[]', NULL, ?)
+        """,
+        (ticket_id, site, subject, rule, outcome, _day(day)),
+    )
+
+
+def test_engine_decision_metrics_are_windowed_in_text_and_json(tmp_path: Path) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    with sqlite3.connect(queue.path) as connection:
+        _engine_decision(connection, "1", "cap", "revise-3", "first-cap-grant", "granted", day=3)
+        _engine_decision(connection, "2", "repeat", "revise-2", "first-cap-grant", "granted", day=4)
+        _engine_decision(connection, "3", "cap", "revise-3", "convergence-cap-grant", "granted", day=5)
+        _engine_decision(connection, "4", "cap", "revise-3", "first-cap-grant", "escalated", day=6)
+        _engine_decision(connection, "5", "moved-head", "a..b", "moved-head-lands", "escalated", day=7)
+        _engine_decision(connection, "6", "moved-head", "a..c", "moved-head-lands", "landed", day=7)
+        _engine_decision(connection, "7", "moved-head", "a..d", "moved-head-lands", "waiting", day=8)
+        _engine_decision(connection, "8", "cap", "revise-3", "first-cap-grant", "granted", day=1)
+        _engine_decision(connection, "9", "cap", "revise-3", "convergence-cap-grant", "escalated", day=12)
+
+    windowed = build_metrics(queue.path, since=SINCE, until=UNTIL)
+    values = _values(windowed)
+    expected = {
+        "engine-grants-total": 3,
+        "engine-escalations-total": 2,
+        "engine-grants-first-cap-grant": 2,
+        "engine-grants-convergence-cap-grant": 1,
+        "engine-escalations-first-cap-grant": 1,
+        "engine-escalations-convergence-cap-grant": 0,
+        "engine-escalations-moved-head-lands": 1,
+    }
+    for name, count in expected.items():
+        assert values[name] == count, name
+
+    text = render_metrics(windowed)
+    for name, count in expected.items():
+        assert f"{name} {count}\n" in text
+    payload = json.loads(render_metrics_json(windowed))
+    for name, count in expected.items():
+        assert name in payload["windowed_metrics"]
+        assert payload["metrics"][name] == count
+
+    lifetime = _values(build_metrics(queue.path))
+    assert lifetime["engine-grants-total"] == 4
+    assert lifetime["engine-escalations-total"] == 3
+    assert lifetime["engine-grants-first-cap-grant"] == 3
+    assert lifetime["engine-escalations-convergence-cap-grant"] == 1
+
+
+def test_engine_decision_metrics_report_unrecorded_without_engine_decisions_table(
+    tmp_path: Path,
+) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute("DROP TABLE engine_decisions")
+
+    metrics = build_metrics(queue.path)
+    values = _values(metrics)
+    payload = json.loads(render_metrics_json(metrics))
+    for name in (
+        "engine-grants-total",
+        "engine-escalations-total",
+        "engine-grants-first-cap-grant",
+        "engine-grants-convergence-cap-grant",
+        "engine-escalations-first-cap-grant",
+        "engine-escalations-convergence-cap-grant",
+        "engine-escalations-moved-head-lands",
+    ):
+        assert values[name] == Unrecorded("no-engine_decisions-table"), name
+        assert payload["metrics"][name] == {"unrecorded": "no-engine_decisions-table"}

@@ -130,10 +130,48 @@ def observed(flow: EngineFlow, result: str) -> tuple:
 def test_a_new_low_at_the_cap_spends_a_round(tmp_path: Path, auto_extra_rounds: int) -> None:
     flow, result = new_low(tmp_path, auto_extra_rounds)
     result, state, round_number, cap_extra, engine, bodies, posted, grok = observed(flow, result)
-    assert (result, state, round_number, cap_extra, engine, grok) == ("queued-review-fix", "fixing", 3, 1, [], [])
+    assert (result, state, round_number, cap_extra, engine, grok) == (
+        "queued-review-fix",
+        "fixing",
+        3,
+        1,
+        [("cap", "revise-3", "granted", None)],
+        [],
+    )
     [notice] = posted
     assert notice.startswith("Extra round 1: this round cut the open blocking findings to a new low")
     assert bodies == [notice]
+    [row] = rows(flow)
+    assert (row["rule"], row["notice_status"], row["head"]) == ("convergence-cap-grant", None, flow.head)
+    assert (row["prior_blocking_count"], row["current_blocking_count"]) == (2, 1)
+
+    flow.dispatcher.review.apply_engine_grants(flow.snapshot())
+    assert flow.actions.posted == [notice]
+    assert flow.state()["cap_extra"] == 1
+    assert rows(flow) == [row]
+
+
+@pytest.mark.parametrize("legacy_null_finding_ids", [False, True])
+def test_a_later_convergence_cap_grant_keeps_prior_blocking_count_when_earlier_verdict_is_removed(
+    tmp_path: Path, legacy_null_finding_ids: bool
+) -> None:
+    flow, result = new_low(tmp_path, 0)
+    assert result == "queued-review-fix"
+    flow.finish("claude")
+    flow.review(4, cap=4)
+    if legacy_null_finding_ids:
+        with flow.queue.connect() as connection:
+            connection.execute("UPDATE review_events SET finding_ids = NULL WHERE comment_id = 'revise-3'")
+            connection.commit()
+    flow.comments = [item for item in flow.comments if item.id != "revise-3"]
+
+    assert flow.revise_with("4/4", flow.fresh(1)) == "queued-review-fix"
+
+    recorded = [
+        (row["subject"], row["prior_blocking_count"], row["current_blocking_count"])
+        for row in rows(flow)
+    ]
+    assert recorded == [("revise-3", 2, 1), ("revise-4", 1, 1)]
 
 
 @ROUNDS

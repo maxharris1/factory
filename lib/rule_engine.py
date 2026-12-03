@@ -12,6 +12,7 @@ from lib.hold import glob_matches
 
 Site = Literal["cap", "repeat", "moved-head"]
 StopKind = Literal["capped", "stalled", "repeat"]
+PatchState = Literal["first-round", "changed", "same-head", "same-patch"]
 ScanResult = Literal["clean", "found", "too-large"]
 CIState = Literal["success", "pending", "failure", "not-run", "unknown"]
 
@@ -60,6 +61,7 @@ class StopFacts:
     cap: int
     stuck: bool
     policy: Literal["rounds", "convergence"]
+    patch_state: PatchState = "changed"
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,7 @@ class FirstCapGrant:
             Check("finding-ids", bool(facts.finding_ids), len(facts.finding_ids)),
             *((Check("repeat-stops", facts.repeat_stops == 1, facts.repeat_stops),) if facts.site == "repeat" else ()),
             Check("stuck", not facts.stuck, int(facts.stuck)),
+            Check("patch-changed", facts.patch_state in ("first-round", "changed"), facts.patch_state),
             Check("earlier-round", not repeated, repeated[0] if repeated else None),
             policy,
         )
@@ -188,6 +191,20 @@ class MovedHeadLands:
 
 
 RULES: tuple[Rule, ...] = (FirstCapGrant(), MovedHeadLands())
+CONVERGENCE_CAP_RULE = "convergence-cap-grant"
+GRANT_RULES: tuple[str, ...] = (FirstCapGrant.name, CONVERGENCE_CAP_RULE)
+RULE_NAMES: tuple[str, ...] = (FirstCapGrant.name, CONVERGENCE_CAP_RULE, MovedHeadLands.name)
+
+
+def convergence_cap_ruling(*, reduced: bool, round: int, cap: int) -> Ruling:
+    checks = (
+        Check("policy", True, "convergence"),
+        Check("convergence", True, "reduced" if reduced else "flat"),
+    )
+    header = go_header(round + 1, cap)
+    if isinstance(header, Escalate):
+        return Ruling(CONVERGENCE_CAP_RULE, header, (*checks, Check("header", False, None)))
+    return Ruling(CONVERGENCE_CAP_RULE, Grant(header), (*checks, Check("header", True, header)))
 
 
 def decide(facts: Facts, rules: Sequence[Rule] = RULES) -> Ruling:

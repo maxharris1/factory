@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 
 from lib.dispatch.constants import (
@@ -28,7 +28,7 @@ from lib.dispatch.types import (
 )
 from lib.factory_md import FactoryConfig, family_findings
 from lib.feeder_gates import parse_gate_lines
-from lib.handoff import matching_head as _matching_head
+from lib.handoff import HandoffError, matching_head as _matching_head, parse_comment, repeat_id
 from lib.queue import RECIPIENTS, Job
 from lib.role_router import (
     Candidate,
@@ -815,3 +815,14 @@ def _post_to(pr_number: str | None) -> str:
     if pr_number is None:
         return "the linked PR issue comments (not reviews or inline comments)"
     return f"PR #{pr_number} issue comments (not reviews or inline comments)"
+
+
+def verdict_blocking(comment: Comment, qa_failed: Iterable[str] = ()) -> frozenset[str]:
+    from lib.evidence.findings import blocking_ids
+
+    try:
+        handoff = parse_comment(comment.body)
+    except HandoffError:
+        return frozenset(qa_failed)
+    named = repeat_id(handoff)
+    return frozenset(blocking_ids(handoff.body) | frozenset(qa_failed) | ({named} if named else set()))

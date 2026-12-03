@@ -7,13 +7,19 @@ from dataclasses import dataclass
 
 from lib import job_detail
 from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
-from lib.dispatch.helpers import _comment_link, _matching_head, _round_number, _scope, red_checks
+from lib.dispatch.helpers import (
+    _comment_link,
+    _matching_head,
+    _round_number,
+    _scope,
+    red_checks,
+    verdict_blocking,
+)
 from lib.dispatch.qa import QaFix, ReviewFix, Wait, failed_column
 from lib.dispatch.rebase import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, Registration, TrackedTicket
 from lib.dispatch.verdict.convergence import Continue, Repeated, Stalled
-from lib.handoff import parse_comment
 from lib.queue import JobRequest
 
 
@@ -104,8 +110,6 @@ class T3Mixin:
         *,
         convergence: Continue | Stalled,
     ) -> tuple[str, str | None]:
-        from lib.evidence.findings import blocking_ids
-
         ticket = self._fresh_issue(ticket)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -223,15 +227,19 @@ class T3Mixin:
                     outcome,
                     failed_column(qa),
                     "stalled" if next_state == "capped" and isinstance(convergence, Stalled) else None,
-                    (
-                        json.dumps(sorted(blocking_ids(parse_comment(comment.body).body)))
-                        if next_state == "capped"
-                        else None
-                    ),
+                    json.dumps(sorted(verdict_blocking(comment))),
                 ),
             )
             if granted is not None:
-                self.review.record_auto_extra(connection, ticket, comment, granted, convergence)
+                self.review.record_auto_extra(
+                    connection,
+                    ticket,
+                    comment,
+                    granted,
+                    convergence,
+                    round_number=round_number,
+                    cap=cap,
+                )
             self.followups.record(connection, ticket, comment, round_number)
             connection.commit()
         return outcome, next_state
@@ -291,10 +299,10 @@ class T3Mixin:
             )
             connection.execute(
                 """
-                INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
-                VALUES (?, ?, ?, 'waiting-max-unsat')
+                INSERT INTO review_events (repo, ticket_id, comment_id, outcome, finding_ids)
+                VALUES (?, ?, ?, 'waiting-max-unsat', ?)
                 """,
-                (*key, comment.id),
+                (*key, comment.id, json.dumps(sorted(verdict_blocking(comment)))),
             )
             self.queue.enqueue_in_transaction(
                 connection,
