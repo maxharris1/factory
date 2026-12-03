@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import shlex
+import shutil
 import sqlite3
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -18,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor
+from lib import account_doctor, github_app_token
+from lib.device_pool import account_loads
 from lib.job_state import MAX_FREE_REQUEUES, free_requeues
 from lib.machines_yml import load_machines_yml
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -190,7 +192,15 @@ class ShellTransport:
         return Exchanged(done.returncode, done.stdout, done.stderr.decode())
 
 
-def fake_harnesses(folder: Path, signed_in: str | None) -> Path:
+def fake_harnesses(
+    folder: Path,
+    signed_in: str | None,
+    *,
+    gh_state: str | None = "success",
+    gh_env_log: Path | None = None,
+    gh_stderr: str = "",
+    gh_legacy: str | None = None,
+) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     for name, home, tokens, yes, no in (
         ("claude", "CLAUDE_CONFIG_DIR", "$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN",
@@ -206,6 +216,50 @@ def fake_harnesses(folder: Path, signed_in: str | None) -> Path:
             encoding="utf-8",
         )
         fake.chmod(0o755)
+    gh_path = folder / "gh"
+    if gh_state is None and gh_legacy is None:
+        gh_path.unlink(missing_ok=True)
+        return folder
+    log_line = (
+        f"printf '%s|%s|%s\\n' \"${{ORCH_JOB_BOT:-}}\" \"${{GH_REPO:-}}\" "
+        f"\"$(env | cut -d= -f1 | tr '\\n' ' ')\" >> {shlex.quote(str(gh_env_log))}\n"
+        if gh_env_log is not None
+        else ""
+    )
+    err_line = f"printf '%s\\n' {shlex.quote(gh_stderr)} >&2\n" if gh_stderr else ""
+    if gh_legacy is not None:
+        legacy_replies = {
+            "none": (
+                "printf 'You are not logged into any GitHub hosts. To log in, run: gh auth login\\n' >&2\n"
+                f"{err_line}exit 1\n"
+            ),
+            "error": (
+                "printf 'github.com\\n  X Failed to log in to github.com account claude-bot (hosts.yml)\\n"
+                "  - The token in hosts.yml is invalid.\\n' >&2\n"
+                f"{err_line}exit 1\n"
+            ),
+            "success": "printf 'github.com\\n  Logged in to github.com account claude-bot\\n'\nexit 0\n",
+        }
+        gh_path.write_text(
+            "#!/bin/sh\n"
+            f"{log_line}"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "--json" ]; then\n'
+            "    printf 'unknown flag: --json\\n' >&2\n"
+            f"    {err_line}exit 1\n"
+            "  fi\n"
+            '  if [ "$arg" = "--help" ]; then\n'
+            "    printf 'FLAGS\\n  -a, --active\\n  -h, --hostname string\\n'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            f"{legacy_replies[gh_legacy]}",
+            encoding="utf-8",
+        )
+    else:
+        out_line = f"printf '%s\\n' {shlex.quote(gh_state)}\n" if gh_state else ""
+        gh_path.write_text(f"#!/bin/sh\n{log_line}{out_line}{err_line}exit 0\n", encoding="utf-8")
+    gh_path.chmod(0o755)
     return folder
 
 
@@ -337,15 +391,39 @@ def test_the_gemini_preflight_runs_agy_models_with_every_profile_override_unset(
     assert [names & set(PLANTED_LOGIN) for names, _ in calls] == [set(), set()]
 
 
-def box_waiter(tmp_path: Path, signed_in: str | None):
+def box_waiter(tmp_path: Path, signed_in: str | None, *, gh_state: str | None = "success"):
     spawn = FakeSpawn()
-    bin_dir = fake_harnesses(tmp_path / "bin", signed_in)
+    bin_dir = fake_harnesses(tmp_path / "bin", signed_in, gh_state=gh_state)
     waiter, queue, db = make_waiter(
         tmp_path, remote_machines(tmp_path, pc=False), spawn,
         environ={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)}, transport=LoginTransport(b""),
     )
     with_job_events(db)
     return waiter, queue, db, spawn
+
+
+def hold_details(db: Path) -> list[tuple[str, str, str, str, str | None, str | None]]:
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        account_doctor._ensure_holds(connection)
+        return [
+            tuple(row)
+            for row in connection.execute(
+                f"SELECT account, device, source, reason, harness_reason, gh_reason "
+                f"FROM {account_doctor.HOLDS} ORDER BY account, device"
+            )
+        ]
+
+
+def minimal_tools_dir(tmp_path: Path) -> Path:
+    tools = tmp_path / "no-gh-tools"
+    tools.mkdir(exist_ok=True)
+    for tool in ("sh", "bash", "env", "cat", "cut", "tr"):
+        resolved = shutil.which(tool)
+        assert resolved is not None
+        link = tools / tool
+        if not link.exists():
+            link.symlink_to(resolved)
+    return tools
 
 
 def test_a_signed_out_local_login_does_not_launch_or_charge_a_retry(tmp_path: Path) -> None:
@@ -372,3 +450,251 @@ def test_a_signed_in_local_login_launches(tmp_path: Path) -> None:
 
     assert len(spawn.calls) == 1
     assert holds(db) == set()
+
+
+@pytest.mark.parametrize("gh_frame, expected_detail", [
+    ((0, "none"), account_doctor.GH_NOT_LOGGED_IN),
+    ((0, "error"), account_doctor.GH_NOT_LOGGED_IN),
+    ((127, "unclear"), account_doctor.GH_CLI_NOT_FOUND),
+], ids=["gh-none", "gh-error", "gh-cli-not-found"])
+def test_remote_check_login_raises_signed_out_on_definite_gh_failure(
+    tmp_path: Path, gh_frame: tuple[int, str], expected_detail: str
+) -> None:
+    config = pc_config(tmp_path)
+    pc = config.device("pc")
+    account = pc.account_for("claude")
+    transport = LoginTransport(framed((0, 0, claude_reply()), gh=gh_frame))
+
+    with pytest.raises(account_doctor.SignedOut) as raised:
+        account_doctor.check_login(transport, config, pc, "claude", account, {}, repo="owner/repo")
+
+    assert (raised.value.account, raised.value.device, raised.value.detail) == (account, "pc", expected_detail)
+
+
+@pytest.mark.parametrize("gh_frame, repo", [
+    ((0, "timeout"), "owner/repo"),
+    ((0, "unclear"), "owner/repo"),
+    ((1, "error"), "owner/repo"),
+    (None, "owner/repo"),
+    ((0, "none"), None),
+], ids=["timeout", "unclear", "nonzero", "missing-frame", "repo-none"])
+def test_remote_check_login_passes_on_inconclusive_or_unprobed_gh(
+    tmp_path: Path, gh_frame: tuple[int, str] | None, repo: str | None
+) -> None:
+    config = pc_config(tmp_path)
+    pc = config.device("pc")
+    transport = LoginTransport(framed((0, 0, claude_reply()), gh=gh_frame))
+
+    account_doctor.check_login(transport, config, pc, "claude", pc.account_for("claude"), {}, repo=repo)
+    assert len(transport.aliases) == 1
+
+
+def test_remote_check_login_precedence_between_harness_and_gh(tmp_path: Path) -> None:
+    config = pc_config(tmp_path)
+    pc = config.device("pc")
+    account = pc.account_for("claude")
+
+    with pytest.raises(account_doctor.SignedOut) as both:
+        account_doctor.check_login(
+            LoginTransport(framed((0, 1, SIGNED_OUT_CLAUDE), gh=(0, "none"))),
+            config, pc, "claude", account, {}, repo="owner/repo",
+        )
+    assert both.value.detail == account_doctor.NOT_LOGGED_IN
+
+    with pytest.raises(account_doctor.SignedOut) as gh_only:
+        account_doctor.check_login(
+            LoginTransport(framed((0, 0, b"not json"), gh=(0, "none"))),
+            config, pc, "claude", account, {}, repo="owner/repo",
+        )
+    assert gh_only.value.detail == account_doctor.GH_NOT_LOGGED_IN
+
+
+@pytest.mark.parametrize("where", ["local", "remote"])
+def test_shell_check_login_detects_gh_auth_states_and_missing_cli(tmp_path: Path, where: str) -> None:
+    config = account_config(tmp_path)
+    device = config.device("box" if where == "local" else "pc")
+    account = "claude-b"
+    folder = config.account_home(device.name, "claude", account)
+    tools = minimal_tools_dir(tmp_path)
+
+    def run_with(*, gh_state: str | None) -> None:
+        bin_dir = fake_harnesses(tmp_path / "bin", folder, gh_state=gh_state)
+        environment = {"PATH": f"{bin_dir}:{tools}", "HOME": str(tmp_path / "home")}
+        transport = remote_transport(tmp_path, environment) if where == "remote" else LoginTransport(b"")
+        account_doctor.check_login(transport, config, device, "claude", account, environment, repo="owner/repo")
+
+    for failing in ("none", "error"):
+        with pytest.raises(account_doctor.SignedOut) as raised:
+            run_with(gh_state=failing)
+        assert raised.value.detail == account_doctor.GH_NOT_LOGGED_IN
+
+    run_with(gh_state="success")
+
+    with pytest.raises(account_doctor.SignedOut) as missing:
+        run_with(gh_state=None)
+    assert missing.value.detail == account_doctor.GH_CLI_NOT_FOUND
+
+
+@pytest.mark.parametrize("where", ["local", "remote"])
+def test_shell_check_login_strips_gh_tokens_sets_bot_and_repo_and_hides_canaries(
+    tmp_path: Path, where: str
+) -> None:
+    config = account_config(tmp_path)
+    device = config.device("box" if where == "local" else "pc")
+    account = "claude-b"
+    folder = config.account_home(device.name, "claude", account)
+    gh_log = tmp_path / "gh-env.log"
+    stderr_canary = "gh-stderr-canary-secret-42"
+    stdout_canary = "gh-stdout-canary-secret-99"
+    planted_tokens = {name: f"ghp_canary_{name.lower()}" for name in github_app_token.TOKEN_VARIABLES}
+
+    bin_dir = fake_harnesses(
+        tmp_path / "bin", folder, gh_state="none", gh_env_log=gh_log, gh_stderr=stderr_canary
+    )
+    environment = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"), **planted_tokens}
+    transport = remote_transport(tmp_path, environment) if where == "remote" else LoginTransport(b"")
+
+    with pytest.raises(account_doctor.SignedOut) as raised:
+        account_doctor.check_login(transport, config, device, "claude", account, environment, repo="owner/repo")
+    assert raised.value.detail == account_doctor.GH_NOT_LOGGED_IN
+    for canary in (stderr_canary, *planted_tokens.values()):
+        assert canary not in str(raised.value)
+
+    lines = gh_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    bot, repo, names = lines[0].split("|", 2)
+    assert (bot, repo) == ("claude-bot", "owner/repo")
+    assert not set(names.split()) & set(github_app_token.TOKEN_VARIABLES)
+
+    fake_harnesses(tmp_path / "bin", folder, gh_state=stdout_canary, gh_stderr=stderr_canary)
+    account_doctor.check_login(transport, config, device, "claude", account, environment, repo="owner/repo")
+
+
+@pytest.mark.parametrize("where", ["local", "remote"])
+def test_shell_check_login_supports_legacy_gh_without_json(tmp_path: Path, where: str) -> None:
+    config = account_config(tmp_path)
+    device = config.device("box" if where == "local" else "pc")
+    account = "claude-b"
+    folder = config.account_home(device.name, "claude", account)
+    canary = "legacy-gh-secret-canary-88"
+
+    for state_name in ("none", "error"):
+        bin_dir = fake_harnesses(tmp_path / "bin", folder, gh_state=None, gh_legacy=state_name, gh_stderr=canary)
+        environment = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+        transport = remote_transport(tmp_path, environment) if where == "remote" else LoginTransport(b"")
+        with pytest.raises(account_doctor.SignedOut) as raised:
+            account_doctor.check_login(transport, config, device, "claude", account, environment, repo="owner/repo")
+        assert raised.value.detail == account_doctor.GH_NOT_LOGGED_IN
+        assert canary not in str(raised.value)
+
+    bin_dir = fake_harnesses(tmp_path / "bin", folder, gh_state=None, gh_legacy="success")
+    environment = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+    transport = remote_transport(tmp_path, environment) if where == "remote" else LoginTransport(b"")
+    account_doctor.check_login(transport, config, device, "claude", account, environment, repo="owner/repo")
+
+
+@pytest.mark.parametrize("gh_frame, expected_detail", [
+    ((0, "none"), account_doctor.GH_NOT_LOGGED_IN),
+    ((0, "error"), account_doctor.GH_NOT_LOGGED_IN),
+    ((127, "unclear"), account_doctor.GH_CLI_NOT_FOUND),
+], ids=["gh-none", "gh-error", "gh-cli-not-found"])
+def test_remote_waiter_gh_failure_holds_pair_and_never_burns_a_retry(
+    tmp_path: Path, gh_frame: tuple[int, str], expected_detail: str
+) -> None:
+    transport = LoginTransport(framed((0, 0, claude_reply()), gh=gh_frame))
+    waiter, queue, db, spawn, _ = pc_waiter(tmp_path, transport)
+    job_id = enqueue(queue, "a")
+    before = counters(db, job_id)
+
+    for _ in range(MAX_FREE_REQUEUES + 1):
+        assert waiter.step() is None
+
+    assert spawn.calls == []
+    assert state(db, job_id) == "queued"
+    assert counters(db, job_id) == before
+    assert slots(db) == {}
+    with sqlite3.connect(db) as connection:
+        assert free_requeues(connection, job_id) == 0
+    [(event, detail)] = events_of(db, job_id)
+    assert event == "requeued-signed-out"
+    assert expected_detail in detail
+    assert hold_details(db) == [("claude-default", "pc", "preflight", expected_detail, None, expected_detail)]
+
+
+def test_local_waiter_gh_failure_holds_pair_and_never_burns_a_retry(tmp_path: Path) -> None:
+    waiter, queue, db, spawn = box_waiter(tmp_path, signed_in=None, gh_state="none")
+    job_id = enqueue(queue, "a")
+    before = counters(db, job_id)
+
+    for _ in range(MAX_FREE_REQUEUES + 1):
+        assert waiter.step() is None
+
+    assert spawn.calls == []
+    assert state(db, job_id) == "queued"
+    assert counters(db, job_id) == before
+    assert slots(db) == {}
+    with sqlite3.connect(db) as connection:
+        assert free_requeues(connection, job_id) == 0
+    [(event, detail)] = events_of(db, job_id)
+    assert event == "requeued-signed-out"
+    assert account_doctor.GH_NOT_LOGGED_IN in detail
+    assert hold_details(db) == [
+        ("claude-default", "box", "preflight", account_doctor.GH_NOT_LOGGED_IN, None, account_doctor.GH_NOT_LOGGED_IN)
+    ]
+
+
+def test_gh_preflight_failure_fails_over_to_healthy_device(tmp_path: Path) -> None:
+    spawn = FakeSpawn()
+    bin_dir = fake_harnesses(tmp_path / "bin", signed_in=None, gh_state="success")
+    transport = LoginTransport(framed((0, 0, claude_reply()), gh=(0, "none")))
+    waiter, queue, db = make_waiter(
+        tmp_path,
+        remote_machines(tmp_path, box_enabled=True, pc=True),
+        spawn,
+        environ={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        transport=transport,
+    )
+    with_job_events(db)
+    job_id = enqueue(queue, "a")
+    before = counters(db, job_id)
+
+    assert waiter.step() is None
+    assert spawn.calls == []
+    assert state(db, job_id) == "queued"
+    assert counters(db, job_id) == before
+    with sqlite3.connect(db) as connection:
+        assert free_requeues(connection, job_id) == 0
+    assert hold_details(db) == [
+        ("claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, None, account_doctor.GH_NOT_LOGGED_IN)
+    ]
+
+    assert waiter.step() == job_id
+    assert len(spawn.calls) == 1
+    assert slots(db) == {job_id: "box"}
+
+
+def test_gh_preflight_holds_on_all_devices_leave_no_signed_in_capacity_for_harness(tmp_path: Path) -> None:
+    spawn = FakeSpawn()
+    bin_dir = fake_harnesses(tmp_path / "bin", signed_in=None, gh_state="none")
+    transport = LoginTransport(framed((0, 0, claude_reply()), gh=(0, "none")))
+    machines = remote_machines(tmp_path, box_enabled=True, pc=True)
+    waiter, queue, db = make_waiter(
+        tmp_path,
+        machines,
+        spawn,
+        environ={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        transport=transport,
+    )
+    with_job_events(db)
+    enqueue(queue, "a")
+
+    assert waiter.step() is None
+    assert waiter.step() is None
+    assert spawn.calls == []
+
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        loads = account_loads(connection, config, queue.now())
+        assert loads.signed_in_on(config, "pc", "claude") == []
+        assert loads.signed_in_on(config, "box", "claude") == []

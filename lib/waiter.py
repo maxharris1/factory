@@ -1036,7 +1036,8 @@ class Waiter:
             )
             if placed:
                 account_doctor.check_login(
-                    self.transport, self.pool.config, device, placement.harness, account, self.environ
+                    self.transport, self.pool.config, device, placement.harness, account, self.environ,
+                    repo=request.repo,
                 )
             marker_finish = remote or codex_sandbox.is_sandboxed_exec(self.harness.command)
             job_dir = self._job_dir(job.id)
@@ -1219,7 +1220,8 @@ class Waiter:
                 require_proof(connection, job.id, proof)
                 result = requeue_signed_out(
                     connection, job.id, account=exc.account, device=exc.device, now=self.queue.now(),
-                    reason=reason, slot_guard=UNSTARTED_CLAIM, slot_params=(self.recipient, claimer),
+                    reason=reason, detail=exc.detail, slot_guard=UNSTARTED_CLAIM,
+                    slot_params=(self.recipient, claimer),
                 )
                 connection.commit()
                 return result
