@@ -457,6 +457,9 @@ def test_orchestrator_skill_pinned_and_matches_full_wake_table() -> None:
     maint = next(line for line in text.splitlines() if line.startswith("| `maint-weekly-failed` |"))
     for phrase in ("`maint-weekly`", "db-backup", "One wake per run", "Tell Max once", "`wsl --shutdown`"):
         assert phrase in maint
+    passed = next(line for line in text.splitlines() if line.startswith("| `passed-to-driver` |"))
+    for phrase in ("`subject`", "`state`", "`why`", "`comment_id`", "`note`", "`by`", "`detail.note`", "normal handoffs"):
+        assert phrase in passed
 
     unit = ROOT / "deploy" / "orch-orchestrator.service"
     assert unit.is_file()
