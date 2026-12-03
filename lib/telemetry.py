@@ -656,6 +656,8 @@ class EventLog:
 # --- parsing: one summary from either CLI's events ------------------------------------
 
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_GEMINI_USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
+_AGY_ERROR_STATES = frozenset({"ERROR", "FAILED", "CANCELLED", "CANCELED", "DENIED"})
 _CLAUDE_REASONS = {
     "success": "success",
     "error_max_turns": "max turns reached",
@@ -1240,6 +1242,7 @@ class Summary:
         self._open: dict[str, tuple[dict, str | None]] = {}
         self._seen_items: set[str] = set()
         self._messages: dict[str, tuple[int, int, int]] = {}
+        self._step_usage: dict[str, tuple[int, int, int]] = {}
         self._totals = False
         self._last_total_by_thread: dict[str, dict] = {}
         self.thread_id: str | None = None
@@ -1301,6 +1304,15 @@ class Summary:
         if counts is not None:
             self.tests_passed, self.tests_failed = counts
 
+    def _record_usage(
+        self, bucket: dict[str, tuple[int, int, int]], key: str, totals: tuple[int, int, int]
+    ) -> None:
+        self.usage_seen = True
+        bucket[key] = totals
+        self.tokens_in = sum(item[0] for item in bucket.values())
+        self.tokens_cached = sum(item[1] for item in bucket.values())
+        self.tokens_out = sum(item[2] for item in bucket.values())
+
     def _error(self, now: float, reason: str) -> None:
         self._step(now, "error", reason, "error")
         self.cli_reason = reason
@@ -1329,11 +1341,7 @@ class Summary:
                 self.turns += 1
             usage = message.get("usage")
             if isinstance(usage, dict) and not self._totals:
-                self.usage_seen = True
-                self._messages[ident] = self._claude_usage(usage)
-                self.tokens_in = sum(item[0] for item in self._messages.values())
-                self.tokens_cached = sum(item[1] for item in self._messages.values())
-                self.tokens_out = sum(item[2] for item in self._messages.values())
+                self._record_usage(self._messages, ident, self._claude_usage(usage))
             else:
                 self._messages.setdefault(ident, (0, 0, 0))
             for block in blocks:
@@ -1475,6 +1483,22 @@ class Summary:
                     output = _text_of(result["error"].get("message") or "")
             self._finished(call_id, error, output)
 
+    @staticmethod
+    def _agy_usage(usage: object) -> tuple[int, int, int] | None:
+        if not isinstance(usage, dict):
+            return None
+        has_number = any(
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and (not isinstance(value, float) or math.isfinite(value))
+            for key in _GEMINI_USAGE_KEYS
+            if (value := usage.get(key)) is not None
+        )
+        if not has_number:
+            return None
+        cached = _int(usage.get("cache_read_tokens"))
+        return _int(usage.get("input_tokens")) + cached, cached, _int(usage.get("output_tokens"))
+
     def _gemini(self, kind: str, event: dict, now: float) -> None:
         payload = event.get(kind)
         if not isinstance(payload, dict):
@@ -1486,12 +1510,10 @@ class Summary:
             self._agy_step(payload, now)
         elif kind == "result":
             self._totals = True
-            usage = payload.get("usage")
-            if isinstance(usage, dict):
+            totals = self._agy_usage(payload.get("usage"))
+            if totals is not None and (any(totals) or not self.usage_seen):
                 self.usage_seen = True
-                self.tokens_in = _int(usage.get("input_tokens"))
-                self.tokens_cached = _int(usage.get("cache_read_tokens"))
-                self.tokens_out = _int(usage.get("output_tokens"))
+                self.tokens_in, self.tokens_cached, self.tokens_out = totals
             if payload.get("status") == "SUCCESS":
                 self.cli_reason = "success"
             else:
@@ -1499,14 +1521,20 @@ class Summary:
                 self._step(now, "error", "error", "error")
 
     def _agy_step(self, step: dict, now: float) -> None:
-        call_id = f"agy-step-{step.get('step_index')}"
-        done = step.get("state") == "DONE"
-        usage = step.get("usage")
-        if done and isinstance(usage, dict) and not self._totals:
-            self.usage_seen = True
-            self.tokens_in += _int(usage.get("input_tokens"))
-            self.tokens_cached += _int(usage.get("cache_read_tokens"))
-            self.tokens_out += _int(usage.get("output_tokens"))
+        step_index = step.get("step_index")
+        if (isinstance(step_index, int) and not isinstance(step_index, bool)) or (
+            isinstance(step_index, str) and step_index.strip()
+        ):
+            call_id = f"agy-step-{step_index}"
+        else:
+            call_id = f"agy-step-anon-{self.events}"
+        state = step.get("state")
+        done = state == "DONE"
+        failed_state = isinstance(state, str) and state.upper() in _AGY_ERROR_STATES
+        if (done or failed_state) and not self._totals:
+            totals = self._agy_usage(step.get("usage"))
+            if totals is not None:
+                self._record_usage(self._step_usage, call_id, totals)
         step_type = step.get("step_type")
         if step_type == "agent_response":
             if done and call_id not in self._seen_items:

@@ -23,6 +23,7 @@ from lib import (
     harnesses,
     lane_limit,
     orch_yml,
+    pricing,
     pstack_models,
     pstack_pin,
     queue,
@@ -171,7 +172,7 @@ def test_an_agy_stream_fills_the_summary_and_relays_the_handoff(tmp_path: Path) 
         ("tool", "write_to_file", "ok"),
         ("tool", "view_file", "error"),
     ]
-    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10418, 8113, 589)
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10418 + 8113, 8113, 589)
     assert summary.usage_seen
     assert summary.cli_reason == "success"
     assert out.getvalue() == b"ORCH-HANDOFF: 4242424242\n"
@@ -184,8 +185,166 @@ def test_an_agy_run_killed_before_its_result_still_reports_step_usage(tmp_path: 
     summary = session.summary
 
     assert summary.usage_seen
-    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10302 + 116, 8113, 582 + 7)
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10302 + 8113 + 116, 8113, 582 + 7)
     assert summary.cli_reason is None
+
+
+def test_agy_input_tokens_include_cache_reads_and_price_accurately() -> None:
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    summary.feed(
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "usage": {"input_tokens": 2000, "cache_read_tokens": 50000, "output_tokens": 1500},
+            },
+        },
+        NOW,
+    )
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (52000, 50000, 1500)
+    assert summary.tokens_in >= summary.tokens_cached
+    in_rate, cached_rate, _, out_rate = pricing.DEFAULT_PRICING["gemini"]
+    expected_cost = round((2000 * in_rate + 50000 * cached_rate + 1500 * out_rate) / 1_000_000.0, 6)
+    assert (
+        pricing.estimate_cost_usd(
+            "gemini",
+            tokens_in=summary.tokens_in,
+            tokens_cached=summary.tokens_cached,
+            tokens_out=summary.tokens_out,
+        )
+        == expected_cost
+    )
+
+
+def test_agy_step_usage_deduplicates_by_step_index_and_separates_anonymous_steps() -> None:
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    for event in (
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 100, "cache_read_tokens": 200, "output_tokens": 10},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 150, "cache_read_tokens": 250, "output_tokens": 20},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "ERROR",
+                "step_type": "tool",
+                "usage": {"input_tokens": 30, "cache_read_tokens": 40, "output_tokens": 5},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "ERROR",
+                "step_type": "tool",
+                "usage": {"input_tokens": 30, "cache_read_tokens": 40, "output_tokens": 5},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "usage": {"input_tokens": 10, "cache_read_tokens": 5, "output_tokens": 2},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": None,
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "usage": {"input_tokens": 20, "cache_read_tokens": 15, "output_tokens": 3},
+            },
+        },
+    ):
+        summary.feed(event, NOW)
+
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (
+        (150 + 250) + (30 + 40) + (10 + 5) + (20 + 15),
+        250 + 40 + 5 + 15,
+        20 + 5 + 2 + 3,
+    )
+
+
+@pytest.mark.parametrize(
+    "result_usage",
+    [
+        None,
+        {},
+        {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0},
+    ],
+    ids=["missing", "empty", "all-zero"],
+)
+def test_agy_result_without_nonzero_usage_preserves_step_totals_and_blocks_late_steps(
+    result_usage: dict[str, int] | None,
+) -> None:
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    summary.feed(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 120, "cache_read_tokens": 300, "output_tokens": 45},
+            },
+        },
+        NOW,
+    )
+    payload: dict[str, object] = {"status": "SUCCESS"}
+    if result_usage is not None:
+        payload["usage"] = result_usage
+    summary.feed({"event": "result", "result": payload}, NOW)
+    summary.feed(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "usage": {"input_tokens": 999, "cache_read_tokens": 999, "output_tokens": 999},
+            },
+        },
+        NOW,
+    )
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (420, 300, 45)
+
+
+def test_agy_all_zero_result_usage_without_prior_steps_marks_usage_seen() -> None:
+    zero = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    zero.feed(
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "usage": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}},
+        },
+        NOW,
+    )
+    assert zero.usage_seen
+    assert (zero.tokens_in, zero.tokens_cached, zero.tokens_out) == (0, 0, 0)
+
+    empty = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    empty.feed({"event": "result", "result": {"status": "SUCCESS", "usage": {}}}, NOW)
+    assert not empty.usage_seen
+    assert (empty.tokens_in, empty.tokens_cached, empty.tokens_out) == (0, 0, 0)
 
 
 def test_an_agy_error_result_is_an_error_and_its_quota_message_a_lane_limit() -> None:
