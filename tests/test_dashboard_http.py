@@ -1500,6 +1500,30 @@ def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) 
     }]
 
 
+def test_server_drains_posted_action_before_closing_audit(
+    act_client: Client, fake_github, audit: Path, monkeypatch,
+) -> None:
+    server = act_client.server
+    close = threading.Thread(target=server.server_close)
+    reply = FakeGitHubHandler._reply
+
+    def reply_during_shutdown(handler, status, payload):
+        if status == 201:
+            server.shutdown()
+            close.start()
+            _wait_until(lambda: server.fileno() == -1, timeout=3)
+        reply(handler, status, payload)
+
+    monkeypatch.setattr(FakeGitHubHandler, "_reply", reply_during_shutdown)
+    status, answer = act(act_client, "43", "answer")
+    close.join(timeout=5)
+    assert not close.is_alive()
+    assert status == 201
+    assert len(fake_github.posts) == 1
+    entry, = audit_lines(audit)
+    assert (entry["result"], entry["url"]) == ("posted", answer["url"])
+
+
 def test_words_are_quoted_line_by_line_and_blank_lines_kept(act_client, fake_github) -> None:
     assert act(act_client, "43", "answer", "  one  \n\n  two\r\nthree   \n\n")[0] == 201
     assert fake_github.posts[0][2].endswith(

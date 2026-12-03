@@ -185,6 +185,7 @@ def test_the_server_reaches_the_dispatcher_database_only_through_direct_mode() -
     ]
     assert not [module for _, module in imports if module.split(".")[0] == "sqlite3"]
     assert [(owner, module) for owner, module in imports if module.split(".")[0] == "lib"] == [
+        ("DirectCheckout", "lib.health.checkout_sha"),
         ("DirectSource", "lib.dashboard_direct"),
     ]
 

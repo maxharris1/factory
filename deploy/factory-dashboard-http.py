@@ -3739,7 +3739,8 @@ SIGNIN_ROUTES = {
 
 
 class SnapshotServer(ThreadingHTTPServer):
-    daemon_threads = True
+    # server_close() joins handlers before their audit and snapshot resources close.
+    daemon_threads = False
 
     def __init__(
         self,
