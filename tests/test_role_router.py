@@ -11,6 +11,8 @@ from typing import get_args
 import pytest
 
 from lib import cli, exposure, job_detail
+from lib.brief import render_brief
+from lib.brief.skills import pinned_paths
 from lib.factory_md import FactoryConfig, parse_factory_md, trust_front_matter_changed
 from lib.orchestrate import RouteError, RouteRequest, choose_route
 from lib.pstack_pin import ROOT
@@ -45,11 +47,14 @@ from lib.role_router import (
     resolve_pair,
     resolve_slot,
     review_chances,
+    role_matrix,
     routing_argv_for_detail,
     sample_json,
     slot_pool,
     slot_source,
 )
+from tests.test_brief import FACTORY_ROOT, job
+from tests.test_brief_variants import JOURNEYS_BRIEF
 from tests.test_dispatcher import factory
 
 
@@ -98,6 +103,86 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
         "gemini": HarnessShares(build=0.25, review=0, min_headroom=0.15, max_builds_in_flight=0)
     }
     assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
+
+
+@pytest.mark.parametrize(("slot", "effort"), [("plan", "high"), ("plan:light", "medium")])
+def test_shipped_planning_slots_resolve_on_each_harness(slot: str, effort: str) -> None:
+    routing, findings = load_routing_yml(ROOT / ROUTING_PATH)
+    assert routing is not None and not findings
+    candidates = [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("gemini", "gemini-4-neon")]
+    pool, _ = slot_pool(slot, routing=routing)
+    assert [(cand.harness, cand.model) for cand in pool] == candidates
+    for harness, model in candidates:
+        picked = resolve_slot(slot, routing=routing, unavailable_harnesses=set(KNOWN_HARNESSES) - {harness})
+        assert (picked.harness, picked.model, picked.effort) == (harness, model, effort)
+
+
+def test_light_plan_dashboard_matches_builders_to_its_own_candidates(tmp_path: Path) -> None:
+    config = tmp_path / "routing.yml"
+    config.write_text(
+        "roles:\n"
+        "  build: [{harness: codex}]\n"
+        "  plan: [{harness: claude}, {harness: codex}]\n"
+        "  plan:light: [{harness: codex}, {harness: claude}]\n",
+        encoding="utf-8",
+    )
+    rows = {row["role"]: row for row in role_matrix(config)["roles"]}
+    light = rows["plan:light"]
+    assert light["launch"] == "dispatcher"
+    assert "build" in light["candidates"][0]["plans_for"]
+    assert "build" not in light["candidates"][1]["plans_for"]
+
+
+def _planning_brief(risk: str, files: tuple[str, ...], **detail: object) -> str:
+    ticket = "Touches: " + ", ".join(files) + "\n\n" + JOURNEYS_BRIEF
+    return render_brief(
+        job("plan", "codex", risk=risk, brief_text=ticket, **detail),
+        bot="codex-bot", context=None, factory_root=FACTORY_ROOT,
+    )
+
+
+def test_two_file_light_plan_maps_criteria_and_checks_an_edge_case_in_one_pass() -> None:
+    text = _planning_brief("low", ("lib/view.py", "tests/test_view.py"), plan_mode="light")
+    method = text.split("## Method\n", 1)[1].split("\n## ", 1)[0]
+    assert "one pass" in method
+    assert "Map each acceptance criterion to the affected file, edit and proof" in method
+    assert "check one concrete edge case" in method
+    assert "QA runs the brief's `### QA journeys`" in method
+    assert pinned_paths(text) == (
+        f"{FACTORY_ROOT}/skills/factory/factory-builder/SKILL.md",
+        f"{FACTORY_ROOT}/skills/factory/harness/codex.md",
+    )
+    for instruction in ("architect", "Helper models", "start helper agents"):
+        assert instruction not in text
+    assert "Estimate: <n>" in method and "## Proposed split" in method
+    assert "<!-- orch:v1 kind=plan from=codex-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->" in text
+
+
+def test_second_light_plan_keeps_the_unmapped_criterion_and_estimate() -> None:
+    text = _planning_brief(
+        "low", ("lib/view.py", "tests/test_view.py"), plan_mode="light",
+        plan_round=2, unmapped="ac-2", plan_text="The first plan covers ac-1.",
+    )
+    assert "one pass" in text
+    assert "The first plan left `ac-2` unmapped" in text and "## First plan" in text
+    assert "Estimate: <n>" in text and "round=2/2 unsat=<id> -->" in text
+
+
+@pytest.mark.parametrize(("risk", "files"), [
+    ("low", ("a.py", "b.py", "c.py", "d.py")),
+    ("high", ("a.py", "b.py")),
+])
+@pytest.mark.parametrize("mode", [{}, {"plan_mode": "full"}], ids=["implicit-full", "explicit-full"])
+def test_complex_tickets_keep_the_full_plan_even_at_medium_effort(
+    risk: str, files: tuple[str, ...], mode: dict,
+) -> None:
+    text = _planning_brief(risk, files, routing={"planner": "codex", "plan_effort": "medium"}, **mode)
+    assert "Map every acceptance criterion to the work that meets it" in text
+    paths = pinned_paths(text)
+    assert paths is not None
+    assert f"{FACTORY_ROOT}/skills/pstack/skills/architect/SKILL.md" in paths
+    assert f"{FACTORY_ROOT}/skills/pstack/skills/poteto-mode/playbooks/feature.md" in paths
+    assert "architect runners:" in text and "You may start helper agents" in text
 
 
 def test_role_slot_selection_across_ticket_types() -> None:

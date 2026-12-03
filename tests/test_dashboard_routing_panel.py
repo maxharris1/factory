@@ -38,6 +38,10 @@ roles:
   plan:
     - harness: claude
       model: claude-sonnet-4-6
+  plan:light:
+    - harness: claude
+      model: claude-sonnet-4-6
+      effort: medium
   qa: inherit
 budget_overrides:
   small:

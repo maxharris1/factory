@@ -134,7 +134,11 @@ def render_brief(
     detail = detail_of(job)
     facts = facts_of(job, detail, context)
     role = "reviewer" if kind == "review" else "builder"
-    mode = review.review_mode(facts)[0] if kind == "review" else None
+    mode = None
+    if kind == "review":
+        mode = review.review_mode(facts)[0]
+    elif _is_plan(job, kind) and detail.get("plan_mode") == "light":
+        mode = "light"
     router = (
         None
         if kind in _NO_ROUTER
@@ -162,7 +166,7 @@ def render_brief(
         lead = blocked_lead(router)
         middle = [questions_handoff_section(bot, role, facts)]
     else:
-        lead = _lead(job, kind, facts)
+        lead = _lead(job, kind, facts, mode)
         if kind in _NO_ROUTER:
             lead = replace(lead, method=(*lead.method, skills.method_only_note(factory_root)))
         middle = [
@@ -210,9 +214,9 @@ def _is_plan(job: Job, kind: str) -> bool:
     return kind == "implement" and job.request.action == "plan"
 
 
-def _lead(job: Job, kind: str, facts: dict) -> Lead:
+def _lead(job: Job, kind: str, facts: dict, mode: str | None) -> Lead:
     if _is_plan(job, kind):
-        return plan.lead(job, facts)
+        return plan.lead(job, facts, mode)
     if kind == "implement":
         return build.lead(job, facts)
     if kind == "fix":

@@ -5,7 +5,9 @@ description: Route a factory plan, build or fix job through pstack. The builder 
 
 # Factory builder
 
-Read `<pstack>/skills/poteto-mode/SKILL.md` in full, then the playbook it picks, at the absolute paths the brief gives. `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`, never the job's worktree. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
+For a light plan (`detail.plan_mode="light"`), read your harness adapter and do the brief's Method yourself in one pass. The light plan needs only this router and the adapter. Post the plan handoff when you finish.
+
+For a full plan, build or fix, read `<pstack>/skills/poteto-mode/SKILL.md` in full, then the playbook it picks, at the absolute paths the brief gives. `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`, never the job's worktree. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
 
 This skill routes to pstack and never replaces it. In headless factory mode, the brief and this router take precedence over interactive IDE triggers in vendored pstack skills: never invoke `arena` bakeoffs, `shipping.md`, `in-your-own-words`, or `AskQuestion` when operating as a factory worker. The brief wins over this skill where the two differ.
 
@@ -15,7 +17,7 @@ The builder is the owner of one PR, as `<pstack>/skills/poteto-mode/playbooks/au
 
 ## Playbook
 
-The brief names one playbook, picked by the ticket's `Type:` line. No line means Feature. Feature (`<pstack>/skills/poteto-mode/playbooks/feature.md`) is for new or changed behavior. Bug fix (`<pstack>/skills/poteto-mode/playbooks/bug-fix.md`) is for a defect. Refactoring (`<pstack>/skills/poteto-mode/playbooks/refactoring.md`) is for a change of structure. Perf issue (`<pstack>/skills/poteto-mode/playbooks/perf-issue.md`) is for a measured slowness. `<pstack>/skills/figure-it-out/SKILL.md` is for large or cross-cutting work. A plan job also runs `<pstack>/skills/how/SKILL.md` and `<pstack>/skills/architect/SKILL.md`, stops after the playbook's design steps and posts the plan. A build or fix job writes each test first with `<pstack>/skills/tdd/SKILL.md`. A fix or CI-fix job keeps the plan's criteria and runs the same playbook from its verify step. A merge-only or rebase job runs no playbook and starts no helper: its brief's Method is the whole job.
+A full plan, build or fix brief names one playbook, picked by the ticket's `Type:` line. No line means Feature. Feature (`<pstack>/skills/poteto-mode/playbooks/feature.md`) is for new or changed behavior. Bug fix (`<pstack>/skills/poteto-mode/playbooks/bug-fix.md`) is for a defect. Refactoring (`<pstack>/skills/poteto-mode/playbooks/refactoring.md`) is for a change of structure. Perf issue (`<pstack>/skills/poteto-mode/playbooks/perf-issue.md`) is for a measured slowness. `<pstack>/skills/figure-it-out/SKILL.md` is for large or cross-cutting work. A full plan job also runs `<pstack>/skills/how/SKILL.md` and `<pstack>/skills/architect/SKILL.md`, stops after the playbook's design steps and posts the plan. A build or fix job writes each test first with `<pstack>/skills/tdd/SKILL.md`. A fix or CI-fix job keeps the plan's criteria and runs the same playbook from its verify step. A merge-only or rebase job runs no playbook and starts no helper: its brief's Method is the whole job.
 
 ## Owner duties
 
