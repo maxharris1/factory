@@ -152,6 +152,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -171,7 +172,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, NamedTuple, TextIO
+from typing import TYPE_CHECKING, Literal, NamedTuple, TextIO, TypeVar
 
 from lib import device_sync, job_times, usage_refresh
 from lib.dashboard_config import EVERY_MINUTES_MAX
@@ -1868,13 +1869,57 @@ def _read_held(db: Path) -> tuple[str, float] | None:
     return (f"{match[1]} on {match[2]}", written) if match else None
 
 
+_T = TypeVar("_T")
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_IDLE_READ_ATTEMPTS = 4
+_HASH_CHUNK_BYTES = 65536
+_IdleWalMode = Literal["active", "non_wal", "idle_wal"]
+
+
+class _IdleWalFingerprint(NamedTuple):
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    digest: bytes
+
+
+def _sidecars_exist(resolved: Path) -> bool:
+    return Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
+
+
+def _idle_wal_fingerprint(resolved: Path) -> tuple[_IdleWalMode, _IdleWalFingerprint | None]:
+    if _sidecars_exist(resolved):
+        return ("active", None)
+    with open(resolved, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        first = handle.read(_HASH_CHUNK_BYTES)
+        if len(first) < 20 or first[:16] != _SQLITE_MAGIC or first[18:20] != b"\x02\x02":
+            return ("non_wal", None)
+        hasher = hashlib.blake2b(first, digest_size=32)
+        while chunk := handle.read(_HASH_CHUNK_BYTES):
+            hasher.update(chunk)
+    if _sidecars_exist(resolved):
+        return ("active", None)
+    return (
+        "idle_wal",
+        _IdleWalFingerprint(
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            hasher.digest(),
+        ),
+    )
+
+
 @contextlib.contextmanager
-def _open_orch_ro(db: Path) -> Iterator[sqlite3.Connection]:
-    # As `orch status` reads it: immutable while no writer holds a -wal, so a
-    # read never creates the -shm beside a WAL database.
-    query = "?mode=ro" if Path(f"{db}-wal").exists() else "?mode=ro&immutable=1"
+def _open_orch_direct(resolved: Path, *, immutable: bool) -> Iterator[sqlite3.Connection]:
+    query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
     connection = sqlite3.connect(
-        db.resolve().as_uri() + query,
+        resolved.as_uri() + query,
         uri=True,
         timeout=DB_BUSY_SECONDS,
         isolation_level=None,
@@ -1886,13 +1931,36 @@ def _open_orch_ro(db: Path) -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
+def _read_orch_ro(db: Path, read: Callable[[sqlite3.Connection], _T]) -> _T:
+    for _ in range(_IDLE_READ_ATTEMPTS):
+        resolved = db.resolve()
+        mode, before = _idle_wal_fingerprint(resolved)
+        if mode != "idle_wal":
+            with _open_orch_direct(resolved, immutable=False) as connection:
+                return read(connection)
+        try:
+            with _open_orch_direct(resolved, immutable=True) as connection:
+                result = read(connection)
+        except (sqlite3.Error, ValueError):
+            after_resolved = db.resolve()
+            after_mode, after = _idle_wal_fingerprint(after_resolved)
+            if after_resolved == resolved and after_mode == "idle_wal" and after == before:
+                raise
+            continue
+        after_resolved = db.resolve()
+        after_mode, after = _idle_wal_fingerprint(after_resolved)
+        if after_resolved == resolved and after_mode == "idle_wal" and after == before:
+            return result
+    with _open_orch_direct(db.resolve(), immutable=False) as connection:
+        return read(connection)
+
+
 def read_device_sync(db: Path) -> list[device_sync.Row]:
     """orch.db's `device_sync` rows, read-only; none when the database or table is unreadable."""
     if not db.is_file():
         return []
     try:
-        with _open_orch_ro(db) as connection:
-            return device_sync.read(connection)
+        return _read_orch_ro(db, device_sync.read)
     except (sqlite3.Error, OSError, ValueError):
         return []
 
@@ -1908,8 +1976,9 @@ def read_usage_staleness(
     if machines is None or not db.is_file():
         return ()
     try:
-        with _open_orch_ro(db) as connection:
-            return tuple(
+        return _read_orch_ro(
+            db,
+            lambda connection: tuple(
                 usage_refresh.stale_accounts(
                     connection,
                     machines,
@@ -1917,7 +1986,8 @@ def read_usage_staleness(
                     max_age_seconds=max_age_seconds,
                     refused_harnesses=refused_harnesses,
                 )
-            )
+            ),
+        )
     except (sqlite3.Error, OSError, ValueError):
         return ()
 
