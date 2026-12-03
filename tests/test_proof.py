@@ -623,3 +623,190 @@ def test_a_qa_entry_cannot_use_shared_or_earlier_entry_references_or_empty_fence
     )
     (empty_problem,) = missing(items, empty_fence_ready)
     assert "ac-2 (qa)" in empty_problem
+
+
+@pytest.mark.parametrize(
+    "first_entry",
+    [
+        "- ac-1 (review): Confirms unverified users cannot sign in: `pytest -q tests/test_login.py`\n  ```\n  1 passed\n  ```",
+        "- ac-1 (review): Unverified users cannot sign in: `pytest -q tests/test_login.py`\n  ```\n  1 passed\n  ```",
+        "- ac-1 (review): Rejects `unverified` entries: `pytest -q tests/test_proof.py`\n  ```\n  1 passed\n  ```",
+    ],
+    ids=["mid-sentence-subject", "leading-adjective-subject", "code-formatted-subject"],
+)
+def test_unverified_as_assertion_subject_does_not_mark_review_entry_unverified(first_entry: str) -> None:
+    ready = _ready(first_entry, "- ac-2 (review): Same run as ac-1.")
+    assert missing(REVIEW_ITEMS[:2], ready) == []
+
+
+def test_unverified_as_assertion_subject_does_not_waive_qa_journeys() -> None:
+    ready = _ready(
+        "- ac-2 (qa): Confirms unverified users cannot sign in: `verify run upload-file`\n"
+        "  ```\n  upload-file PASS\n  ```"
+    )
+    (problem,) = missing(ITEMS[1:2], ready)
+    assert "does not name journey search" in problem
+
+
+@pytest.mark.parametrize(
+    "first_entry",
+    [
+        "- ac-1 (review): `unverified`. The doctor failed: `verify doctor`\n  ```\n  doctor failed\n  ```",
+        "- ac-1 (review): **unverified**. `verify doctor`\n  ```\n  doctor failed\n  ```",
+        "- ac-1 (review): *unverified*: `verify doctor`\n  ```\n  doctor failed\n  ```",
+        "- ac-1 (review): Status: `unverified`. `verify doctor`\n  ```\n  doctor failed\n  ```",
+        "- ac-1 (review): This entry is marked unverified. `verify doctor`\n  ```\n  doctor failed\n  ```",
+        "- ac-1 (review) [unverified]: `verify doctor`\n  ```\n  doctor failed\n  ```",
+    ],
+    ids=["code-span", "bold", "italic", "status-label", "marked-unverified", "bracket-tag"],
+)
+def test_unverified_status_blocks_reference_across_markdown_formatting(first_entry: str) -> None:
+    ready = _ready(first_entry, "- ac-2 (review): Same run as ac-1.")
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-2 (review)" in problem and "unverified" in problem and "ac-1" in problem
+
+
+def test_code_formatted_unverified_status_works_for_qa_and_does_not_count_as_doctor_command() -> None:
+    valid = _ready("- ac-3 (qa): `unverified`. Doctor failed: `verify doctor`\n  ```\n  chrome not found\n  ```")
+    assert missing(ITEMS[2:], valid) == []
+
+    no_cmd = _ready("- ac-3 (qa): `unverified`. Doctor failed.\n  ```\n  chrome not found\n  ```")
+    (problem,) = missing(ITEMS[2:], no_cmd)
+    assert "ac-3 (qa)" in problem and "unverified" in problem
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "- ac-1 (review): Covered by the shared run above. Everything passed.",
+        "- ac-1 (review): Covered by the shared run above. Nothing failed.",
+        "- ac-1 (review): Covered by the shared run above. Both checks succeeded cleanly.",
+        "- ac-1 (review): Covered by the shared run above. Totally awesome!",
+        "- ac-1 (review): Covered by the shared run above; verifies everything passed.",
+        "- ac-1 (review): Shared run above (`everything`).",
+        "- ac-1 (review): Shared run above (`pytest -q`).",
+    ],
+    ids=[
+        "everything-passed",
+        "nothing-failed",
+        "both-checks-succeeded",
+        "praise-without-assertion",
+        "verifies-everything-passed",
+        "filler-code-span",
+        "runner-only-code-span",
+    ],
+)
+def test_shared_reference_rejects_vague_outcome_prose_without_assertion_or_test(entry: str) -> None:
+    ready = f"Done.\n\n## Proof\nShared run: `pytest -q`\n```\n2 passed\n```\n{entry}\n"
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem and "assertion" in problem
+
+
+@pytest.mark.parametrize(
+    "shared_header",
+    [
+        "> Shared run: `pytest -q`\n> ```\n> 2 passed\n> ```\n\n",
+        "> Shared run: `pytest -q`\n\n```\n2 passed\n```\n",
+        "Shared run: `pytest -q`\n\n> ```\n> 2 passed\n> ```\n\n",
+        "> > Shared run: `pytest -q`\n> > ```\n> > 2 passed\n> > ```\n\n",
+    ],
+    ids=["whole-blockquote", "command-in-blockquote", "output-in-blockquote", "nested-blockquote"],
+)
+def test_shared_block_inside_a_blockquote_does_not_count(shared_header: str) -> None:
+    ready = f"Done.\n\n## Proof\n{shared_header}- ac-1 (review): Shared run above (`test_login`).\n"
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem
+
+
+@pytest.mark.parametrize("blank_span", ["` `", "`   `"])
+def test_whitespace_only_command_code_spans_are_rejected(blank_span: str) -> None:
+    shared_ready = (
+        f"Done.\n\n## Proof\nShared run: {blank_span}\n```\n2 passed\n```\n"
+        "- ac-1 (review): Shared run above (`test_example`).\n"
+    )
+    (shared_problem,) = missing(REVIEW_ITEMS[:1], shared_ready)
+    assert "ac-1 (review)" in shared_problem and "command" in shared_problem
+
+    direct_review = _ready(f"- ac-1 (review): {blank_span}\n  ```\n  1 passed\n  ```")
+    (review_problem,) = missing(REVIEW_ITEMS[:1], direct_review)
+    assert "ac-1 (review)" in review_problem and "command" in review_problem
+
+    direct_qa = _ready(f"- ac-3 (qa): {blank_span} search\n  ```\n  search PASS\n  ```")
+    (qa_problem,) = missing(ITEMS[2:], direct_qa)
+    assert "ac-3 (qa)" in qa_problem and "command" in qa_problem
+
+    unverified_qa = _ready(f"- ac-3 (qa): unverified. {blank_span}\n  ```\n  chrome not found\n  ```")
+    (unverified_problem,) = missing(ITEMS[2:], unverified_qa)
+    assert "ac-3 (qa)" in unverified_problem and "unverified" in unverified_problem
+
+
+def test_ac_id_code_span_in_shared_header_is_not_a_command() -> None:
+    ready = (
+        "Done.\n\n## Proof\nShared run for `ac-1`:\n```\n2 passed\n```\n"
+        "- ac-1 (review): Shared run above (`test_example`).\n"
+    )
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem and "command" in problem
+
+
+@pytest.mark.parametrize(
+    "second_entry",
+    [
+        "- ac-2 (review): This case is not covered by ac-1.",
+        "- ac-2 (review): Not the same run as ac-1.",
+        "- ac-2 (review): Does not reuse ac-1.",
+        "- ac-2 (review): Excluded from the run in ac-1.",
+        "- ac-2 (review): Needs a separate run from ac-1.",
+        "- ac-2 (review): Is this covered by ac-1?",
+        "- ac-2 (review): The run from ac-1 did not test this.",
+        "- ac-2 (review): See ac-1, not covered.",
+    ],
+    ids=[
+        "not-covered-by",
+        "not-same-run",
+        "does-not-reuse",
+        "excluded-from-run",
+        "separate-run",
+        "question-only",
+        "did-not-test",
+        "comma-not-covered",
+    ],
+)
+def test_denied_or_negated_entry_references_are_rejected(second_entry: str) -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q`\n  ```\n  1 passed\n  ```",
+        second_entry,
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-2 (review)" in problem
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "- ac-1 (review): This case is not covered by the shared run above (`test_login`).",
+        "- ac-1 (review): The shared run above does not cover this (`test_login`).",
+        "- ac-1 (review): Excluded from the shared run above (`test_login`).",
+        "- ac-1 (review): Failed in the shared run above (`test_login`).",
+        "- ac-1 (review): Shared run above (does not cover `test_login`).",
+    ],
+    ids=["not-covered-shared", "shared-does-not-cover", "excluded-from-shared", "failed-in-shared", "paren-does-not-cover"],
+)
+def test_denied_or_negated_shared_references_are_rejected(entry: str) -> None:
+    ready = f"Done.\n\n## Proof\nShared run: `pytest -q`\n```\n2 passed\n```\n{entry}\n"
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem
+
+
+def test_affirmative_references_with_negated_assertion_clauses_still_pass() -> None:
+    entry_ref = _ready(
+        "- ac-1 (review): `pytest -q tests/test_login.py`\n  ```\n  2 passed\n  ```",
+        "- ac-2 (review): Covered by ac-1; confirms disabled users cannot sign in.",
+    )
+    assert missing(REVIEW_ITEMS[:2], entry_ref) == []
+
+    shared_ref = (
+        "Done.\n\n## Proof\nShared run: `pytest -q tests/test_login.py`\n```\n2 passed\n```\n"
+        "- ac-1 (review): Covered by the shared run above (`test_login`); confirms disabled users do not sign in.\n"
+    )
+    assert missing(REVIEW_ITEMS[:1], shared_ref) == []

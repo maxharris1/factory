@@ -36,11 +36,54 @@ _ID = re.compile(r"^ac-\d+$")
 _AC_ID = re.compile(r"\bac-\d+\b", re.IGNORECASE)
 _PREFIX = re.compile(r"^(ac-\d+)\s*:\s*", re.IGNORECASE)
 _ENTRY_ID = re.compile(r"^\s*(ac-\d+)\b", re.IGNORECASE)
-_UNVERIFIED = re.compile(r"\bunverified\b", re.IGNORECASE)
+_STATUS_PREFIX = re.compile(
+    r"^\s*ac-\d+\b(?:\s*[:\-—–])?(?:\s*(?:\((?:review|qa)\)|(?:review|qa)(?=\s*[:\-—–])))?\s*(?:[:\-—–]\s*)?",
+    re.IGNORECASE,
+)
+_UNVERIFIED_END = r"(?=\s*(?:$|[.,;:!?—–/()\[\]\n\x00]|-(?!\w))|\s+(?:because|since|due\s+to)\b)"
+_UNVERIFIED_TAG = re.compile(r"[\(\[]\s*unverified\s*[\)\]]", re.IGNORECASE)
+_UNVERIFIED_STATUS = re.compile(r"\bstatus\s*[:=]\s*unverified" + _UNVERIFIED_END, re.IGNORECASE)
+_UNVERIFIED_CLAUSE = re.compile(
+    r"(?:^|[.;!/—–\n\x00]|\s-\s)\s*"
+    r"(?:"
+    r"status\s*(?:is|[:=])\s*"
+    r"|(?:(?:this\s+)?(?:entry|criterion|proof)|ac-\d+|it|this)\s+is\s+(?:(?:still|currently)\s+)?(?:(?:marked|declared)\s+(?:as\s+)?)?"
+    r"|(?:marked|declared|left|remains?|still|currently)\s+(?:as\s+)?"
+    r")?"
+    r"unverified" + _UNVERIFIED_END,
+    re.IGNORECASE,
+)
 _CUT = re.compile(r"\n\[cut at \d+ characters\]\Z")
 _FENCE_CLOSE = re.compile(r"^ *(`{3,}|~{3,})\s*$")
 _LEADING_KIND = re.compile(r"^\s*(?:\((?:review|qa)\)|(?:review|qa))\s*:?\s*", re.IGNORECASE)
-_WORD = re.compile(r"[a-z0-9_]+")
+_WORD_PART = re.compile(r"[a-z0-9]+")
+_CAMEL_SPLIT = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_CASE = re.compile(r"[a-z][A-Z]")
+_IDENT_SEP = re.compile(r"[_.:/#-]")
+_CODE_CUE_PREFIX = re.compile(
+    r"\b(?:tests?|assertions?|cases?|specs?|checks?|asserts|verifies|confirms)\s*[:=\-(]?\s*$",
+    re.IGNORECASE,
+)
+_TEST_IDENT = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"test_[A-Za-z0-9_]+"
+    r"|[A-Za-z0-9_]+_test"
+    r"|Test[A-Z][A-Za-z0-9_]*"
+    r"|test[A-Z][A-Za-z0-9_]*"
+    r")(?![A-Za-z0-9_])"
+)
+_BARE_TEST_OR_FILE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"[A-Za-z0-9_./-]+::[A-Za-z0-9_.:-]+"
+    r"|(?:[A-Za-z0-9_./-]+/)?[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|go|rs|rb|java|kt|cs|cpp|c|sh)"
+    r"|test_[A-Za-z0-9_]+"
+    r"|[A-Za-z0-9_]+_test"
+    r"|Test[A-Z][A-Za-z0-9_]*"
+    r"|test[A-Z][A-Za-z0-9_]*"
+    r")(?![A-Za-z0-9_])"
+)
+_CLAUSE_BREAK = re.compile(r"[.;,!?\n—–]")
+_PROSE_CLAUSE = re.compile(r"[.;!?\n—–]+")
 _HEADING = "proof"
 _MARKDOWN = MarkdownIt("commonmark")
 
@@ -69,15 +112,89 @@ _SHARED_REF = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_SHARED_FILLER = frozenset({
+_SHARED_REF_BRIDGE = re.compile(
+    r"(?:\b(?:same(?:\s+as)?|"
+    r"(?:covered|proven|proved|verified|tested|shown|validated|included)\s+(?:by|in|under|with)|"
+    r"see|reuses?|shares?|shared|from|in|per|via)\s+)?"
+    r"(?:\bthe\s+)?$",
+    re.IGNORECASE,
+)
+_REF_NEG_PREFIX = re.compile(
+    r"\b(?:"
+    r"not|no|never|neither|nor|without|none|cannot|"
+    r"(?:can|doesn|don|didn|isn|aren|wasn|weren|won|wouldn|shouldn|couldn|hasn|haven|hadn)['’]t|"
+    r"unable\s+to|fails?\s+to|failed\s+to|"
+    r"excluded|omitted|missing\s+from|absent\s+from|"
+    r"separate|different|unlike|outside|skipped|failed|failing|"
+    r"uncovered|untested|unproven|unproved"
+    r")\b",
+    re.IGNORECASE,
+)
+_REF_NEG_SUFFIX = re.compile(
+    r"^\s*(?:"
+    r"(?:[^.,;!\n]*?)\?(?=\s|$)"
+    r"|(?:[\(\[,]\s*|[—–-]\s*)(?:(?:not\s+(?:yet\s+)?|(?:does|did|do|can|will|would|could|should)\s+not\s+|(?:doesn|didn|don|can|won|wouldn|couldn|shouldn)['’]t\s+|cannot\s+|never\s+)(?:covered|covers?|verified|verif(?:y|ies)|tested|tests?|proven|proved|proves?|included|includes?|applicable|runs?|ran|in\b)|uncovered|untested|unverified|skipped|failed|failing|omitted|excluded|missing)\b"
+    r"|(?:\([^)]*\)\s*)?(?:"
+    r"(?:does|did|do|will|would|could|should|can|may|might)\s+not"
+    r"|cannot"
+    r"|(?:doesn|didn|don|won|wouldn|couldn|shouldn|can|isn|aren|wasn|weren|hasn|haven|hadn)['’]t"
+    r"|never"
+    r"|(?:is|was|were|are|has|have)\s+(?:not|missing|incomplete|separate|excluded|omitted|skipped|failed|failing|uncovered|untested|unproven|unproved)"
+    r"|skips?|skipped|omits?|omitted|excludes?|excluded|fails?|failed|failing"
+    r")\b"
+    r")",
+    re.IGNORECASE,
+)
+_META_CUE_WORDS = frozenset({
+    "asserts", "asserting", "assertion",
+    "checks", "checking",
+    "verifies", "verifying",
+    "tests", "testing", "test",
+    "confirms", "confirming",
+    "validates", "validating",
+    "proves", "proving",
+    "ensures", "ensuring",
+    "covers", "covering",
+    "exercises", "exercising",
+    "case", "spec",
+})
+_BEHAVIORAL_CUE_WORDS = frozenset({
+    "rejects", "accepts", "blocks", "allows", "requires", "returns",
+    "raises", "throws", "prevents", "enforces", "preserves",
+})
+_ASSERTION_CUE = re.compile(
+    r"\b(?:" + "|".join(sorted(_META_CUE_WORDS | _BEHAVIORAL_CUE_WORDS)) + r")\b",
+    re.IGNORECASE,
+)
+_SHARED_FILLER = _META_CUE_WORDS | frozenset({
+    "assert", "assertions", "check", "verify", "confirm", "confirmed", "validate", "validated",
+    "prove", "ensure", "cover", "exercise", "cases", "specs", "suite", "suites",
     "covered", "verified", "proven", "proved", "tested", "same", "see", "uses", "using",
-    "shared", "run", "block", "command", "output", "above", "below", "top", "level",
-    "review", "qa", "all", "test", "tests", "assertion", "assertions", "check", "checks",
-    "passed", "passes", "pass", "passing", "ok", "green", "works", "working", "done",
-    "clean", "succeeded", "succeeds", "success", "result", "results", "proof", "entry",
-    "section", "criterion", "criteria", "from", "by", "in", "for", "with", "per", "as",
-    "of", "on", "to", "at", "the", "this", "that", "it", "is", "are", "was", "were",
-    "and", "or", "a", "an", "no", "issues", "looks", "good", "fine", "lgtm",
+    "reuses", "reuse", "shares", "share", "shared", "included", "shown",
+    "run", "runs", "block", "command", "output", "above", "below", "top", "level",
+    "review", "qa", "proof", "entry", "entries", "section", "criterion", "criteria",
+    "verification", "execution",
+    "all", "everything", "nothing", "something", "anything", "both", "each", "every",
+    "either", "neither", "none", "zero", "whole", "full", "entire", "some", "any",
+    "many", "much", "most", "more", "other", "others", "such", "here", "there",
+    "also", "too", "still", "just", "only", "very", "well",
+    "passed", "passes", "pass", "passing", "failed", "fails", "fail", "failing",
+    "failure", "failures", "error", "errors", "regression", "regressions",
+    "ok", "okay", "green", "works", "working", "done", "clean", "cleanly",
+    "succeeded", "succeeds", "success", "successfully", "result", "results",
+    "properly", "correctly", "completely", "fully", "totally", "overall",
+    "handled", "satisfied", "met", "issues", "issue", "looks", "good", "fine",
+    "great", "nice", "awesome", "lgtm",
+    "pytest", "jest", "vitest", "unittest", "mocha", "cargo", "npm", "npx",
+    "yarn", "pnpm", "python", "python3", "node", "go", "make", "tox", "nox",
+    "rspec", "phpunit",
+    "from", "by", "in", "for", "with", "without", "per", "as", "of", "on", "to", "at",
+    "into", "out", "up", "over", "under", "about", "through",
+    "the", "this", "that", "these", "those", "it", "its", "they", "them", "their", "we", "our",
+    "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
+    "has", "have", "had", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "and", "or", "but", "nor", "not", "no", "if", "when", "while", "where",
+    "which", "who", "what", "how", "than", "then", "so", "a", "an",
 })
 
 
@@ -92,6 +209,11 @@ class _CutFence(NamedTuple):
     indent: str
     first_cut_line: int
     closing_line: int
+
+
+class _CodeSpan(NamedTuple):
+    content: str
+    preceded_by_cue: bool
 
 
 @dataclass(frozen=True)
@@ -135,7 +257,7 @@ class _Entry:
     outputs: int
     empty_fences: int
     text: list[str]
-    prose: list[str]
+    unverified: bool
     source: _ProofSource
 
 
@@ -234,7 +356,7 @@ def _problems(
         return _review_problems(name, item, entry, section, required_by_id)
     shown = entry.codes > 0 and entry.outputs > 0 and entry.empty_fences == 0
     text = "\n".join(entry.text)
-    if _UNVERIFIED.search("\n".join(entry.prose)):
+    if entry.unverified:
         return [] if shown else [
             f"{name} is unverified but lacks the doctor command in backticks and its output in a fenced block"
         ]
@@ -292,7 +414,7 @@ def _entry_ref_problems(
             found.append(f"{name} cannot forward-reference later Proof entry {target}")
         elif target not in required_by_id or required_by_id[target].kind != "review":
             found.append(f"{name} cannot reference non-review Proof entry {target}")
-        elif _UNVERIFIED.search("\n".join(entries[target].prose)):
+        elif entries[target].unverified:
             found.append(f"{name} cannot reference unverified Proof entry {target}")
         elif not isinstance(entries[target].source, _Direct):
             found.append(
@@ -352,18 +474,25 @@ def _parse_section(body: str) -> _ProofSection:
         outputs = 0
         empty_fences = 0
         text: list[str] = []
-        prose: list[str] = []
-        non_id_codes: list[str] = []
+        status_parts: list[str] = []
+        non_id_codes: list[_CodeSpan] = []
         post_prefix_parts: list[str] = []
         for token in tokens[start:end]:
             if token.type == "inline":
+                entry_id_span = id_span if token is first else None
+                prev_text = ""
                 for child in token.children or ():
-                    if child.type == "code_inline" and child is not id_span:
+                    if _is_command_span(child, entry_id_span):
                         codes += 1
-                        non_id_codes.append(child.content)
+                        non_id_codes.append(_CodeSpan(child.content, bool(_CODE_CUE_PREFIX.search(prev_text))))
+                        prev_text = ""
+                    elif child.type == "text":
+                        prev_text += child.content
+                    elif child.type in ("softbreak", "hardbreak", "code_inline"):
+                        prev_text = ""
                 inline_str = _inline_text(token)
                 text.append(inline_str)
-                prose.append(_inline_text(token, ("text", "softbreak", "hardbreak")))
+                status_parts.append(_status_text(token, entry_id_span))
                 post_prefix_parts.append(inline_str[match.end():] if token is first else inline_str)
             elif token.type in ("fence", "code_block"):
                 if token.content.strip():
@@ -379,7 +508,7 @@ def _parse_section(body: str) -> _ProofSection:
             outputs=outputs,
             empty_fences=empty_fences,
             text=text,
-            prose=prose,
+            unverified=_is_unverified_status("\n".join(status_parts)),
             source=source,
         )
     shared = _shared_block(tokens, section.start, first_entry_start)
@@ -390,27 +519,58 @@ def _shared_block(tokens: list[Token], start: int, stop: int) -> _SharedBlock | 
     codes = 0
     outputs = 0
     empty_fences = 0
-    list_depth = 0
-    in_heading = False
     for index in range(start, stop):
         token = tokens[index]
-        if token.type in ("bullet_list_open", "ordered_list_open"):
-            list_depth += 1
-        elif token.type in ("bullet_list_close", "ordered_list_close"):
-            list_depth -= 1
-        elif token.type == "heading_open":
-            in_heading = True
-        elif token.type == "heading_close":
-            in_heading = False
-        elif list_depth == 0 and not in_heading:
-            if token.type == "inline":
-                codes += sum(child.type == "code_inline" for child in token.children or ())
-            elif token.type in ("fence", "code_block"):
-                if token.content.strip():
-                    outputs += 1
-                else:
-                    empty_fences += 1
+        if token.type == "inline" and token.level == 1 and index > start and tokens[index - 1].type == "paragraph_open":
+            codes += sum(_is_command_span(child) for child in token.children or ())
+        elif token.type in ("fence", "code_block") and token.level == 0:
+            if token.content.strip():
+                outputs += 1
+            else:
+                empty_fences += 1
     return _SharedBlock(codes, outputs, empty_fences) if (codes or outputs or empty_fences) else None
+
+
+def _is_command_span(child: Token, id_span: Token | None = None) -> bool:
+    if child.type != "code_inline" or child is id_span:
+        return False
+    content = child.content.strip()
+    lower = content.lower()
+    return bool(content) and lower != "unverified" and _ID.fullmatch(lower) is None
+
+
+def _status_text(token: Token, id_span: Token | None) -> str:
+    parts: list[str] = []
+    for child in token.children or ():
+        if child.type == "text":
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif child is id_span:
+            parts.append(child.content)
+        elif child.type == "code_inline":
+            parts.append("unverified" if child.content.strip().lower() == "unverified" else "\x00")
+    return "".join(parts)
+
+
+def _is_unverified_status(status_text: str) -> bool:
+    body = _STATUS_PREFIX.sub("", status_text, count=1)
+    return bool(
+        _UNVERIFIED_TAG.search(body)
+        or _UNVERIFIED_STATUS.search(body)
+        or _UNVERIFIED_CLAUSE.search(body)
+    )
+
+
+def _is_affirmative_ref(text: str, match: re.Match[str]) -> bool:
+    prefix = text[:match.start()]
+    last_break = None
+    for brk in _CLAUSE_BREAK.finditer(prefix):
+        last_break = brk
+    clause_prefix = prefix[last_break.end():] if last_break is not None else prefix
+    if _REF_NEG_PREFIX.search(clause_prefix):
+        return False
+    return _REF_NEG_SUFFIX.search(text[match.end():]) is None
 
 
 def _classify_entry(
@@ -418,41 +578,86 @@ def _classify_entry(
     outputs: int,
     empty_fences: int,
     post_prefix: str,
-    non_id_codes: list[str],
+    non_id_codes: list[_CodeSpan],
 ) -> _ProofSource:
     if empty_fences > 0:
         return _Incomplete("has an empty fenced output block")
     if codes > 0 and outputs > 0:
         return _Direct()
+    body = _LEADING_KIND.sub("", post_prefix)
     targets = tuple(dict.fromkeys(
         target.lower()
-        for ref in _ENTRY_REF.finditer(post_prefix)
+        for ref in _ENTRY_REF.finditer(body)
+        if _is_affirmative_ref(body, ref)
         for target in _AC_ID.findall(ref.group(0))
     ))
     if targets:
         return _EntryRef(targets)
-    if _SHARED_REF.search(post_prefix):
-        return _SharedRef(_extract_shared_assertion(post_prefix, non_id_codes))
+    shared_refs = [ref for ref in _SHARED_REF.finditer(body) if _is_affirmative_ref(body, ref)]
+    if shared_refs:
+        return _SharedRef(_extract_shared_assertion(body, shared_refs, non_id_codes))
     return _Incomplete("needs the command in backticks and its output in a fenced block")
 
 
-def _extract_shared_assertion(post_prefix: str, non_id_codes: list[str]) -> str:
-    for code in non_id_codes:
-        stripped = code.strip()
-        if not stripped or _ID.fullmatch(stripped.lower()):
+def _extract_shared_assertion(
+    body: str,
+    shared_refs: list[re.Match[str]],
+    non_id_codes: list[_CodeSpan],
+) -> str:
+    for span in non_id_codes:
+        found = _code_span_assertion(span.content, span.preceded_by_cue)
+        if found:
+            return found
+    prose = _AC_ID.sub(" ", _strip_shared_refs(body, shared_refs))
+    bare = _BARE_TEST_OR_FILE.search(prose)
+    if bare is not None:
+        return bare.group(0)
+    for clause in _PROSE_CLAUSE.split(prose):
+        if not _ASSERTION_CUE.search(clause):
             continue
-        if _meaningful_words(stripped):
-            return stripped
-    prose = _LEADING_KIND.sub("", post_prefix)
-    words = _meaningful_words(prose)
-    return " ".join(words)
+        words = list(dict.fromkeys(_substantive_words(clause)))
+        if len(words) >= 2:
+            return " ".join(words)
+    return ""
 
 
-def _meaningful_words(text: str) -> list[str]:
-    cleaned = _AC_ID.sub(" ", _SHARED_REF.sub(" ", text))
+def _code_span_assertion(code: str, preceded_by_cue: bool) -> str:
+    stripped = code.strip()
+    if not stripped or _ID.fullmatch(stripped.lower()) or stripped.lower() == "unverified":
+        return ""
+    if _TEST_IDENT.search(stripped):
+        return stripped
+    words = _substantive_words(stripped)
+    if (
+        not any(char.isspace() for char in stripped)
+        and not stripped.startswith("-")
+        and (_IDENT_SEP.search(stripped) or _CAMEL_CASE.search(stripped))
+        and words
+    ):
+        return stripped
+    if len(set(words)) >= 2:
+        return stripped
+    if preceded_by_cue and words:
+        return stripped
+    return ""
+
+
+def _strip_shared_refs(body: str, refs: list[re.Match[str]]) -> str:
+    parts: list[str] = []
+    cursor = 0
+    for ref in refs:
+        parts.append(_SHARED_REF_BRIDGE.sub("", body[cursor:ref.start()]))
+        parts.append(" ")
+        cursor = ref.end()
+    parts.append(body[cursor:])
+    return "".join(parts)
+
+
+def _substantive_words(text: str) -> list[str]:
+    split = _CAMEL_SPLIT.sub(r"\1 \2", text).lower()
     return [
-        word for word in _WORD.findall(cleaned.lower())
-        if any(char.isalpha() for char in word) and word not in _SHARED_FILLER
+        word for word in _WORD_PART.findall(split)
+        if len(word) >= 2 and any(char.isalpha() for char in word) and word not in _SHARED_FILLER
     ]
 
 
@@ -533,7 +738,7 @@ def _top_level_items(tokens: list[Token], section: range) -> list[tuple[int, int
 
 
 def _leading_code(token: Token) -> Token | None:
-    first = next((child for child in token.children or () if child.content), None)
+    first = next((child for child in token.children or () if child.content.strip()), None)
     return first if first is not None and first.type == "code_inline" else None
 
 
