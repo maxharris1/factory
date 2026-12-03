@@ -17,14 +17,14 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, Protocol, TypeVar, cast
+from typing import Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import (
     HTTPHandler,
@@ -502,6 +502,70 @@ class _TerminalTicket(RuntimeError):
     pass
 
 
+_DEFERRED: Final = "deferred"
+_TrackedRead = TrackedTicket | None | Literal["deferred"]
+
+
+class _ReadBudget(threading.local):
+    deadline: float | None = None
+    spent: bool = False
+
+
+@dataclass
+class _ProbeChunk:
+    numbers: list[str]
+    seconds: float
+    fingerprints: dict[str, str] | None
+
+
+@dataclass
+class _Prewarm:
+    factory_seconds: float
+    factory_error: Exception | None
+    chunks: list[_ProbeChunk]
+
+
+class _RepoBusyTime:
+    def __init__(self, seconds: float, urgent_seconds: float, clock: Callable[[], float]) -> None:
+        self._seconds = seconds
+        self._urgent_seconds = urgent_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._busy_seconds: dict[str, float] = {}
+        self._in_flight: dict[str, tuple[int, float]] = {}
+
+    def start(self, repo: str, *, urgent: bool = False, carried: float = 0.0) -> float | None:
+        with self._lock:
+            running, since = self._in_flight.get(repo, (0, 0.0))
+            now = self._clock()
+            left = self._left(repo, now)
+            if left <= 0 and not urgent:
+                return None
+            self._busy_seconds[repo] = self._busy_seconds.get(repo, 0.0) + carried
+            self._in_flight[repo] = (running + 1, since if running else now)
+            return now - carried + (self._urgent_seconds if urgent else left)
+
+    def charge(self, repo: str, seconds: float) -> bool:
+        with self._lock:
+            if self._left(repo, self._clock()) <= 0:
+                return False
+            self._busy_seconds[repo] = self._busy_seconds.get(repo, 0.0) + seconds
+            return True
+
+    def _left(self, repo: str, now: float) -> float:
+        running, since = self._in_flight.get(repo, (0, 0.0))
+        busy = self._busy_seconds.get(repo, 0.0)
+        return self._seconds - busy - (now - since if running else 0.0)
+
+    def stop(self, repo: str) -> None:
+        with self._lock:
+            running, since = self._in_flight.pop(repo)
+            if running > 1:
+                self._in_flight[repo] = (running - 1, since)
+            else:
+                self._busy_seconds[repo] = self._busy_seconds.get(repo, 0.0) + self._clock() - since
+
+
 def post_json(
     url: str,
     headers: Mapping[str, str],
@@ -863,6 +927,50 @@ class _ReplayedClock:
             self.add_source(name, self._clock.wall() - began)
 
 
+class _OrderedReads:
+    def __init__(self, source: LivePollSource, workers: int) -> None:
+        self._source = source
+        self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        self._free = threading.Semaphore(workers)
+        self._pending: list[tuple[int, Future[tuple[Effects, Any]]]] = []
+        self.outcomes: dict[int, Any] = {}
+
+    def submit(self, index: int, read: Callable[[_Item], Any], item: _Item) -> None:
+        self.reserve()
+        self.start(index, read, item)
+
+    def reserve(self) -> None:
+        if self._pool is not None:
+            self._free.acquire()
+
+    def start(self, index: int, read: Callable[[_Item], Any], item: _Item) -> None:
+        if self._pool is None:
+            self.outcomes[index] = _outcome(read, item)
+            return
+        self._pending.append((index, self._pool.submit(self._run, read, item)))
+
+    def _run(self, read: Callable[[_Item], Any], item: _Item) -> tuple[Effects, Any]:
+        try:
+            return self._source._recorded(read, item)
+        finally:
+            self._free.release()
+
+    def drain(self) -> None:
+        pending, self._pending = self._pending, []
+        for index, future in pending:
+            effects, outcome = future.result()
+            try:
+                for effect in effects:
+                    effect()
+            except Exception as exc:
+                outcome = exc
+            self.outcomes[index] = outcome
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(cancel_futures=True)
+
+
 class LivePollSource:
     error_sink = _ReplayedSink()
     warning_sink = _ReplayedSink()
@@ -932,6 +1040,7 @@ class LivePollSource:
         self._head_read_last_used: dict[tuple[str, str, str], float] = {}
         self._linear_issue_cache: dict[str, dict[str, Any] | None] = {}
         self._etag_cache: dict[tuple[str, ...], tuple[str, str, bool]] = {}
+        self._etag_entry_turns: dict[tuple[str, ...], threading.RLock] = {}
         self._run_created: dict[tuple[str, str], float] = {}
         self._candidate_comments: dict[tuple[str, str], tuple[str, int, tuple[Comment, ...]]] = {}
         self._last_reads: dict[tuple[str, str], LastRead] = {}
@@ -956,8 +1065,7 @@ class LivePollSource:
         self._linear_states_cursor: tuple[str, int] | None = None
         self._cycle_errors: list[tuple[str, str, str]] = []
         self._cycle_deferrals: dict[str, int] = {}
-        self._budget_deadline: float | None = None
-        self._budget_spent = False
+        self._read_budget = _ReadBudget()
         self._tracked_turns: dict[tuple[str, str], int] = {}
         self._tracked_turn = 0
         # Linear webhook mode (orch.yml linear_webhook). With no webhook
@@ -1021,24 +1129,18 @@ class LivePollSource:
             sink(line)
 
     def fan_out(self, items: Sequence[_Item], read: Callable[[_Item], _Read]) -> list[_Read | Exception]:
-        if self.read_workers == 1 or len(items) <= 1 or self._effects() is not None:
-            return [_outcome(read, item) for item in items]
-        outcomes: list[_Read | Exception] = []
-        with ThreadPoolExecutor(max_workers=min(len(items), self.read_workers)) as pool:
-            futures = [pool.submit(self._recorded, read, item) for item in items]
-            try:
-                for future in futures:
-                    effects, outcome = future.result()
-                    try:
-                        for effect in effects:
-                            effect()
-                    except Exception as exc:
-                        outcome = exc
-                    outcomes.append(outcome)
-            except BaseException:
-                pool.shutdown(cancel_futures=True)
-                raise
-        return outcomes
+        walk = self._ordered_reads(len(items))
+        try:
+            for index, item in enumerate(items):
+                walk.submit(index, read, item)
+            walk.drain()
+        finally:
+            walk.close()
+        return [walk.outcomes[index] for index in range(len(items))]
+
+    def _ordered_reads(self, items: int) -> _OrderedReads:
+        nested = self._effects() is not None
+        return _OrderedReads(self, 1 if nested else min(max(items, 1), self.read_workers))
 
     def _recorded(self, read: Callable[[_Item], _Read], item: _Item) -> tuple[Effects, _Read | Exception]:
         effects: Effects = []
@@ -1531,7 +1633,6 @@ class LivePollSource:
         self,
         tickets: tuple[TicketRef, ...],
     ) -> tuple[TrackedTicket, ...]:
-        found: list[TrackedTicket] = []
         projects = {project.repo.lower(): project for project in self.config.projects}
         urgent = [
             ref for ref in tickets if ref.closed and _closed_key(ref) not in self._closed_reads
@@ -1562,67 +1663,176 @@ class LivePollSource:
                 key=lambda ref: self._tracked_turns.get((ref.repo.lower(), ref.ticket_id), 0),
             )
         )
-        probes: dict[tuple[str, str], str] = {}
-        probed: set[tuple[str, str]] = set()
-        unprobed: set[str] = set()
-        spent: dict[str, float] = {}
-        for index, ref in enumerate(ordered):
+        known: list[tuple[TicketRef, Project]] = []
+        for ref in ordered:
             project = projects.get(ref.repo.lower())
-            if project is None:
-                if ref.tracker == "linear":
-                    # Its repo left orch.yml: never read, so ack its dirty rows.
-                    self._note_unread(ref.ticket_id)
+            if project is not None:
+                known.append((ref, project))
+            elif ref.tracker == "linear":
+                # Its repo left orch.yml: never read, so ack its dirty rows.
+                self._note_unread(ref.ticket_id)
+        busy = _RepoBusyTime(self.tracked_read_budget_seconds, self.read_deadline_seconds, self.clock)
+        prewarms = self._prewarm(known, urgent)
+        walk = self._ordered_reads(len(known))
+        probes: dict[tuple[str, str], str] = {}
+        try:
+            for index, (ref, project) in enumerate(known):
+                first_closed_read = ref in urgent
+                repo = ref.repo.lower()
+                if ref.tracker != "github":
+                    walk.drain()
+                    cursor = self._linear_tracked_cursor
+                    try:
+                        walk.outcomes[index] = _outcome(
+                            lambda item: self._read_tracked(*item),
+                            (ref, project, busy, busy.start(repo, urgent=first_closed_read)),
+                        )
+                    finally:
+                        if first_closed_read:
+                            self._linear_tracked_cursor = cursor
+                    continue
+                warm = prewarms[repo]
+                if warm.chunks and warm.chunks[0].numbers[0] == ref.ticket_id:
+                    chunk = warm.chunks.pop(0)
+                    if not busy.charge(repo, chunk.seconds):
+                        warm.chunks.clear()
+                    elif chunk.fingerprints is None:
+                        warm.chunks.clear()
+                        self._defer(f"GitHub probe failed for {project.repo}, read in full")
+                    else:
+                        probes.update(
+                            ((repo, number), fingerprint)
+                            for number, fingerprint in chunk.fingerprints.items()
+                        )
+                walk.reserve()
+                walk.start(
+                    index,
+                    lambda item: self._read_tracked(*item),
+                    (
+                        ref,
+                        project,
+                        busy,
+                        busy.start(repo, urgent=first_closed_read, carried=warm.factory_seconds),
+                        probes.get((repo, ref.ticket_id)),
+                        warm.factory_seconds,
+                        warm.factory_error,
+                    ),
+                )
+                warm.factory_seconds, warm.factory_error = 0.0, None
+            walk.drain()
+        finally:
+            walk.close()
+        found: list[TrackedTicket] = []
+        for index, (ref, project) in enumerate(known):
+            read = walk.outcomes[index]
+            if read is _DEFERRED:
                 continue
-            repo = ref.repo.lower()
             first_closed_read = ref in urgent
-            if self.tracked_read_budget_seconds - spent.get(repo, 0.0) > 0 and (
-                repo not in unprobed
-                and self._wants_probe(ref)
-                and (repo, ref.ticket_id) not in probed
-            ):
-                started = self.clock()
-                try:
-                    probes.update(self._pull_fingerprints(project, ordered[index:], probed))
-                except Exception:
-                    unprobed.add(repo)
-                    self._defer(f"GitHub probe failed for {project.repo}, read in full")
-                finally:
-                    spent[repo] = spent.get(repo, 0.0) + self.clock() - started
-            left = self.tracked_read_budget_seconds - spent.get(repo, 0.0)
-            if left <= 0 and not first_closed_read:
-                self._defer(f"tracked-read budget deferred {project.repo}")
-                continue
-            started = self.clock()
-            self._budget_deadline = started + (
-                self.read_deadline_seconds if first_closed_read else left
-            )
-            self._budget_spent = False
-            cursor = self._linear_tracked_cursor
-            try:
-                ticket = self._tracked_ticket(ref, project, probes.get((repo, ref.ticket_id)))
-            except Exception as exc:
-                if not isinstance(exc, _TerminalTicket):
-                    self._record(ref.repo, ref.ticket_id, exc)
+            if isinstance(read, _TerminalTicket):
+                if first_closed_read:
+                    self._closed_reads.add(_closed_key(ref))
+            elif isinstance(read, Exception):
+                self._record(ref.repo, ref.ticket_id, read)
+            elif read is not None:
+                found.append(read)
+                if not (read.closed or read.merged):
+                    self._closed_reads.discard(_closed_key(ref))
                 elif first_closed_read:
                     self._closed_reads.add(_closed_key(ref))
-            else:
-                if ticket is not None and not self._budget_spent:
-                    found.append(ticket)
-                    if not (ticket.closed or ticket.merged):
-                        self._closed_reads.discard(_closed_key(ref))
-                    elif first_closed_read:
-                        self._closed_reads.add(_closed_key(ref))
-            finally:
-                self._budget_deadline = None
-                spent[repo] = spent.get(repo, 0.0) + self.clock() - started
-                if first_closed_read:
-                    self._linear_tracked_cursor = cursor
-            if self._budget_spent:
-                self._budget_spent = False
-                self._defer(f"tracked-read budget deferred {project.repo}")
             self._tracked_turn += 1
-            self._tracked_turns[(repo, ref.ticket_id)] = self._tracked_turn
+            self._tracked_turns[(ref.repo.lower(), ref.ticket_id)] = self._tracked_turn
         return tuple(found)
+
+    def _prewarm(
+        self, known: Sequence[tuple[TicketRef, Project]], urgent: Sequence[TicketRef]
+    ) -> dict[str, _Prewarm]:
+        refs: dict[str, tuple[Project, list[TicketRef]]] = {}
+        for ref, project in known:
+            if ref.tracker == "github":
+                refs.setdefault(ref.repo.lower(), (project, []))[1].append(ref)
+        prewarms: dict[str, _Prewarm] = {}
+        for repo, (project, repo_refs) in refs.items():
+            wanted = [ref.ticket_id for ref in repo_refs if self._wants_probe(ref)]
+            chunks = [
+                wanted[at : at + PULL_FINGERPRINT_CHUNK]
+                for at in range(0, len(wanted), PULL_FINGERPRINT_CHUNK)
+            ]
+            warm = prewarms[repo] = _Prewarm(0.0, None, [])
+            spent = 0.0
+            if chunks and chunks[0][0] == repo_refs[0].ticket_id:
+                spent += self._probe(project, chunks.pop(0), warm)
+            left = (
+                self.read_deadline_seconds
+                if repo_refs[0] in urgent
+                else self.tracked_read_budget_seconds - spent
+            )
+            if left > 0:
+                spent += self._prewarm_factory(project, left, warm)
+            for numbers in chunks:
+                if spent >= self.tracked_read_budget_seconds or (
+                    warm.chunks and warm.chunks[-1].fingerprints is None
+                ):
+                    break
+                spent += self._probe(project, numbers, warm)
+        return prewarms
+
+    def _prewarm_factory(self, project: Project, left: float, warm: _Prewarm) -> float:
+        started = self.clock()
+        self._read_budget.deadline = started + left
+        self._read_budget.spent = False
+        try:
+            self._factory(project)
+        except Exception as exc:
+            warm.factory_error = exc
+        finally:
+            self._read_budget.deadline = None
+            warm.factory_seconds = self.clock() - started
+        return warm.factory_seconds
+
+    def _probe(self, project: Project, numbers: list[str], warm: _Prewarm) -> float:
+        started = self.clock()
+        found: dict[str, str] | None
+        try:
+            found = self.github.pull_fingerprints(project.repo, numbers)
+        except Exception:
+            found = None
+        seconds = self.clock() - started
+        warm.chunks.append(_ProbeChunk(numbers, seconds, found))
+        return seconds
+
+    def _read_tracked(
+        self,
+        ref: TicketRef,
+        project: Project,
+        busy: _RepoBusyTime,
+        deadline: float | None,
+        probed: str | None = None,
+        carried: float = 0.0,
+        factory_error: Exception | None = None,
+    ) -> _TrackedRead:
+        repo = ref.repo.lower()
+        if deadline is None:
+            self._defer(f"tracked-read budget deferred {project.repo}")
+            return _DEFERRED
+        self._read_budget.deadline = deadline
+        self._read_budget.spent = isinstance(factory_error, _BudgetSpent)
+        try:
+            if factory_error is not None:
+                raise factory_error
+            if carried:
+                self._require_budget()
+            ticket = self._tracked_ticket(ref, project, probed)
+        except _TerminalTicket:
+            raise
+        except Exception as exc:
+            self._record(ref.repo, ref.ticket_id, exc)
+            ticket = None
+        finally:
+            self._read_budget.deadline = None
+            busy.stop(repo)
+            if self._read_budget.spent:
+                self._defer(f"tracked-read budget deferred {project.repo}")
+        return None if self._read_budget.spent else ticket
 
     def _wants_probe(self, ref: TicketRef) -> bool:
         repo = ref.repo.lower()
@@ -1631,24 +1841,6 @@ class LivePollSource:
             and (repo, ref.ticket_id) in self._last_reads
             and ("github", repo, ref.ticket_id) not in self._ticket_cache
         )
-
-    def _pull_fingerprints(
-        self,
-        project: Project,
-        refs: Sequence[TicketRef],
-        probed: set[tuple[str, str]],
-    ) -> dict[tuple[str, str], str]:
-        repo = project.repo.lower()
-        numbers = [
-            ref.ticket_id
-            for ref in refs
-            if ref.repo.lower() == repo
-            and (repo, ref.ticket_id) not in probed
-            and self._wants_probe(ref)
-        ][:PULL_FINGERPRINT_CHUNK]
-        probed.update((repo, number) for number in numbers)
-        found = self.github.pull_fingerprints(project.repo, numbers)
-        return {(repo, number): fingerprint for number, fingerprint in found.items()}
 
     def closed_pulls(self, refs: tuple[TicketRef, ...]) -> frozenset[tuple[str, str]]:
         projects = {project.repo.lower(): project for project in self.config.projects}
@@ -1795,11 +1987,12 @@ class LivePollSource:
         return LinearStateRead(states, errors)
 
     def _require_budget(self, reserve: float = 0.0) -> float:
-        if self._budget_deadline is None:
+        deadline = self._read_budget.deadline
+        if deadline is None:
             return math.inf
-        left = self._budget_deadline - self.clock()
+        left = deadline - self.clock()
         if left <= reserve:
-            self._budget_spent = True
+            self._read_budget.spent = True
             raise _BudgetSpent("tracked-read budget spent")
         return left
 
@@ -3062,6 +3255,20 @@ class LivePollSource:
         fresh: bool = False,
         _unconditional: bool = False,
         _refetch: str | None = None,
+    ) -> tuple[str, bool]:
+        if "--paginate" in args or fresh:
+            return self._gh_exchange(args, fresh, _unconditional, _refetch)
+        with self._state_lock:
+            turn = self._etag_entry_turns.setdefault(tuple(args), threading.RLock())
+        with turn:
+            return self._gh_exchange(args, fresh, _unconditional, _refetch)
+
+    def _gh_exchange(
+        self,
+        args: tuple[str, ...],
+        fresh: bool,
+        _unconditional: bool,
+        _refetch: str | None,
     ) -> tuple[str, bool]:
         conditional = "--paginate" not in args and not fresh
         cache_key = tuple(args)

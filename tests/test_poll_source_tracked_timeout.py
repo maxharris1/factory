@@ -1,3 +1,4 @@
+import re
 import subprocess
 import time
 from contextlib import redirect_stderr
@@ -122,6 +123,7 @@ def test_a_source_over_its_tracked_read_budget_is_deferred_and_the_cycle_goes_on
         clock=lambda: now[0],
         sleep=lambda seconds: None,
         tracked_read_budget_seconds=120.0,
+        read_workers=1,
     )
 
     dispatcher.poll_once(source)
@@ -132,6 +134,49 @@ def test_a_source_over_its_tracked_read_budget_is_deferred_and_the_cycle_goes_on
     assert deferrals == ["tracked-read budget deferred acme/widgets x3"]
     dispatcher._advance_merge_queues.assert_called_once_with()
     dispatcher.reconcile_jobs.assert_called_once_with()
+
+
+PULL_READ = re.compile(r"repos/acme/widgets/pulls/\d+")
+WIDGETS = tuple(str(number) for number in range(12, 30))
+
+
+@pytest.mark.parametrize("read_workers", [6, 1])
+def test_a_repos_budget_is_the_wall_clock_time_its_reads_run(read_workers: int) -> None:
+    gh = FakeGh(NO_RERUN_PATHS)
+
+    def runner(argv, timeout):
+        if any(PULL_READ.fullmatch(part) for part in argv):
+            time.sleep(min(0.1, timeout))
+            if timeout < 0.1:
+                raise subprocess.TimeoutExpired(argv, timeout)
+        return gh(argv, timeout)
+
+    deferrals: list[str] = []
+    source = LivePollSource(
+        projects("acme/widgets"),
+        gh_runner=runner,
+        deferral_sink=deferrals.append,
+        sleep=lambda seconds: None,
+        tracked_read_budget_seconds=1.5,
+        read_workers=read_workers,
+    )
+    source.begin_cycle()
+
+    tracked = source.tracked_tickets(
+        tuple(TicketRef("acme/widgets", number, "github") for number in WIDGETS)
+    )
+    source.end_cycle()
+
+    read = [ticket.ticket_id for ticket in tracked]
+    if read_workers == 6:
+        assert read == list(WIDGETS)
+        assert deferrals == []
+    else:
+        assert read == list(WIDGETS[: len(read)])
+        assert 0 < len(read) < len(WIDGETS)
+        assert deferrals == [
+            f"tracked-read budget deferred acme/widgets x{len(WIDGETS) - len(read)}"
+        ]
 
 
 REPOS = (
@@ -218,6 +263,7 @@ def test_a_ticket_whose_reads_outlast_the_source_budget_is_cut_off_and_deferred(
         clock=lambda: now[0],
         sleep=lambda seconds: None,
         tracked_read_budget_seconds=120.0,
+        read_workers=1,
     )
     source.begin_cycle()
 
@@ -255,6 +301,7 @@ def test_tickets_deferred_by_the_budget_are_read_in_a_later_cycle(tmp_path: Path
         clock=lambda: now[0],
         sleep=lambda seconds: None,
         tracked_read_budget_seconds=120.0,
+        read_workers=1,
     )
 
     seen: set[tuple[str, str]] = set()
@@ -392,6 +439,7 @@ def test_the_ticket_that_spends_the_budget_yields_its_turn_to_the_next(tmp_path:
         clock=lambda: now[0],
         sleep=lambda seconds: None,
         tracked_read_budget_seconds=120.0,
+        read_workers=1,
     )
 
     for _ in range(6):

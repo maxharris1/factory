@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import subprocess
+import threading
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ import pytest
 from lib.dispatcher import TicketRef, TrackedTicket
 from lib.github_actions import GhResult
 from lib.orch_yml import OrchConfig, Project
-from lib.poll_source import LivePollSource
+from lib.poll_source import POLL_READ_WORKERS, LivePollSource
 from tests.test_live_poll import FACTORY
 
 REPO = "acme/widgets"
@@ -173,6 +174,7 @@ class GitHub:
     def __init__(self, *pulls: Pull):
         self.pulls = {str(pull.number): pull for pull in pulls}
         self.calls: Counter[tuple[str, str]] = Counter()
+        self.calls_lock = threading.Lock()
         self.probe_down = False
         self.unprobed: set[str] = set()
         self.errors: list[dict] = []
@@ -209,7 +211,8 @@ class GitHub:
                 route, value = "status", self.pulls[number].combined_status()
             case _:
                 raise AssertionError(f"unexpected gh call {call}")
-        self.calls[route, number] += 1
+        with self.calls_lock:
+            self.calls[route, number] += 1
         body = json.dumps(value)
         if "--include" in call:
             etag = hashlib.sha1(body.encode()).hexdigest()
@@ -220,7 +223,8 @@ class GitHub:
         return next(number for number, pull in self.pulls.items() if pull.head == sha)
 
     def _probe(self, call: list[str]) -> GhResult:
-        self.calls["probe", "-"] += 1
+        with self.calls_lock:
+            self.calls["probe", "-"] += 1
         if self.probe_down:
             return GhResult(1, "", "boom")
         fields = dict(
@@ -251,7 +255,13 @@ class GitHub:
 
 
 class Poller:
-    def __init__(self, github: GitHub, *numbers: str, allow_merged: bool = False):
+    def __init__(
+        self,
+        github: GitHub,
+        *numbers: str,
+        allow_merged: bool = False,
+        read_workers: int = POLL_READ_WORKERS,
+    ):
         self.github = github
         self.refs = tuple(
             TicketRef(REPO, number, "github", allow_merged=allow_merged) for number in numbers
@@ -272,6 +282,7 @@ class Poller:
             terminal_sink=lambda repo, number, reason, ticket: self.terminal.append(
                 (repo, number, reason)
             ),
+            read_workers=read_workers,
         )
 
     def cycle(self, at: float | None = None) -> dict[str, TrackedTicket]:
@@ -417,7 +428,7 @@ class SlowGitHub(GitHub):
 def test_the_probe_is_charged_to_its_repos_tracked_read_budget() -> None:
     numbers = [str(number) for number in range(12, 19)]
     github = SlowGitHub(*(Pull(int(number), head=f"{int(number):040x}") for number in numbers))
-    poller = Poller(github, *numbers)
+    poller = Poller(github, *numbers, read_workers=1)
     poller.cycle(at=0)
     poller.cycle(at=30)
     for pull in github.pulls.values():
@@ -455,7 +466,7 @@ def test_probes_that_spend_the_budget_still_let_tracked_tickets_progress(
         *(Pull(int(number), head=f"{int(number):040x}") for number in numbers),
         failing_probe=failing_probe,
     )
-    poller = Poller(github, *numbers)
+    poller = Poller(github, *numbers, read_workers=1)
     poller.cycle(at=0)
     poller.cycle(at=30)
     fail_check(github.pulls["12"])
@@ -512,6 +523,7 @@ def test_a_repos_timed_out_probe_costs_no_other_repo_its_reads() -> None:
         gh_runner=github,
         clock=lambda: github.now,
         sleep=lambda seconds: setattr(github, "now", github.now + seconds),
+        read_workers=1,
     )
     refs = tuple(TicketRef(REPO, str(number), "github") for number in numbers) + (
         TicketRef(OTHER, "100", "github"),

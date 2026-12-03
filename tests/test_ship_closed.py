@@ -390,7 +390,7 @@ def test_after_a_restart_a_closed_linear_pr_is_not_read_from_gh_cache(tmp_path: 
 
 
 def slow_source(
-    now, seconds: float, budget: float = 10.0, pull: dict | None = None
+    now, seconds: float, budget: float = 10.0, pull: dict | None = None, read_workers: int = 1
 ) -> LivePollSource:
     gh = FakeGh(FACTORY.format(tickets="github", ship="handoff"))
     gh.pull = {"state": "closed", "merged": False, "commits": 1} if pull is None else pull
@@ -407,6 +407,7 @@ def slow_source(
         clock=lambda: now[0],
         sleep=lambda _: None,
         tracked_read_budget_seconds=budget,
+        read_workers=read_workers,
     )
 
 
@@ -695,3 +696,77 @@ def test_a_closed_ref_whose_read_saw_its_pr_open_keeps_its_exemption() -> None:
     assert read_ids(source, (closed("9"),)) == ["9"]
     pull["state"] = "closed"
     assert read_ids(source, (active("1"), active("2"), closed("9"))) == ["9", "1"]
+
+
+def parallel_source(now: list[float] | None = None, pull: dict | None = None) -> LivePollSource:
+    seconds, workers = 12.0, 6
+    source = slow_source(
+        [100.0] if now is None else now, seconds=seconds, pull=pull, read_workers=workers
+    )
+    source.read_deadline_seconds = seconds * workers
+    return source
+
+
+def test_parallel_reads_read_every_newly_closed_ref_past_a_spent_budget() -> None:
+    source = parallel_source()
+
+    assert read_ids(source, (active("1"), active("2"), closed("8"), closed("9"))) == ["8", "9"]
+
+
+def test_parallel_reads_exempt_a_closed_ref_only_on_its_first_read_after_closure() -> None:
+    source = parallel_source()
+
+    assert read_ids(source, (closed("9"),)) == ["9"]
+    assert read_ids(source, (active("1"), active("2"), closed("9"))) == []
+
+
+def test_parallel_reads_exempt_a_closed_ref_the_state_probe_saw_open() -> None:
+    pull = {"state": "closed", "merged": False, "commits": 1}
+    source = parallel_source(pull=pull)
+    assert read_ids(source, (closed("9"),)) == ["9"]
+
+    pull["state"] = "open"
+    assert source.closed_pulls((active("9"),)) == frozenset()
+    pull["state"] = "closed"
+
+    assert read_ids(source, (active("1"), active("2"), closed("9"))) == ["9"]
+
+
+@pytest.mark.parametrize(
+    "probe", [_probe_failed, lambda repo, numbers: {}], ids=["probe-failed", "number-missing"]
+)
+def test_parallel_reads_keep_the_budget_for_a_closed_ref_the_probe_did_not_observe(probe) -> None:
+    source = parallel_source()
+    assert read_ids(source, (closed("9"),)) == ["9"]
+
+    source.github.pull_states = probe
+    assert source.closed_pulls((active("9"),)) == frozenset()
+
+    assert read_ids(source, (active("1"), active("2"), closed("9"))) == []
+
+
+def test_parallel_reads_exempt_a_closed_ref_whose_read_saw_its_pr_open() -> None:
+    pull = {"state": "open", "merged": False, "commits": 1}
+    source = parallel_source(pull=pull)
+
+    assert read_ids(source, (closed("9"),)) == ["9"]
+    pull["state"] = "closed"
+    assert read_ids(source, (active("1"), active("2"), closed("9"))) == ["9"]
+
+
+def test_parallel_reads_put_refs_the_budget_deferred_first_on_the_next_cycle() -> None:
+    now = [100.0]
+    source = parallel_source(now)
+    pulls = source.gh_runner
+
+    def slow_factory(argv, timeout):
+        if any("factory.md" in part for part in argv):
+            now[0] += 12
+        return pulls(argv, timeout)
+
+    source.gh_runner = slow_factory
+    refs = (active("1"), active("2"), active("3"))
+
+    assert read_ids(source, refs) == []
+    source.tracked_read_budget_seconds = 100.0
+    assert read_ids(source, refs) == ["2", "3", "1"]
