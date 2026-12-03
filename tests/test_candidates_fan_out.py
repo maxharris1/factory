@@ -6,6 +6,7 @@ import json
 import random
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -16,8 +17,18 @@ from email.utils import formatdate
 import pytest
 
 from lib.dispatch.cycle_clock import CycleClock
+from lib.dispatcher import TicketRef
 from lib.github_actions import GhResult
-from lib.poll_source import LivePollSource, PollCycleError, QuotaDeferred, RATE_PAUSE_REMAINING
+from lib.poll_source import (
+    LivePollSource,
+    PollCycleError,
+    QuotaDeferred,
+    RATE_PAUSE_REMAINING,
+    RATE_RESET_GRACE_SECONDS,
+    READ_DEADLINE_SECONDS,
+    SECONDARY_BACKOFF_SECONDS,
+    TRACKED_READ_BUDGET_SECONDS,
+)
 from tests.test_live_poll import FACTORY, FakeGh, config, open_pull, ready_comment
 
 WALL = 1_800_000_000.0
@@ -269,6 +280,7 @@ def test_a_headerless_read_answered_after_newer_headers_is_charged_once(
     with clock.phase("github-candidates"):
         poller.factory_context(cfg.projects[0])
     reconciled = clock.end()
+    assert "(304 1, cached 0)" in reconciled, reconciled
     assert reconciled.endswith(f"; core {server.remaining}/5000 resets 9m"), reconciled
 
 
@@ -887,22 +899,45 @@ _FACTORY_ETAG = '"factory-etag"'
 
 
 class _StagedQuotaHarness:
-    def __init__(self, initial_remaining: int = 5000, *, now: float = WALL) -> None:
+    def __init__(
+        self,
+        initial_remaining: int = 5000,
+        *,
+        now: float = WALL,
+        clock: Callable[[], float] | None = None,
+        tracked_read_budget_seconds: float | None = None,
+        read_deadline_seconds: float | None = None,
+        probe_handler: Callable[[list[str], float], GhResult] | None = None,
+        warning_sink: Callable[[str], None] | None = None,
+    ) -> None:
         self.lock = threading.Lock()
         self.remaining = initial_remaining
         self.now = now
         self.reset_epoch = int(WALL) + 600
         self.fail_probe = False
+        self.probe_handler = probe_handler
         self._handlers: dict[tuple[bool, str], Callable[[], GhResult]] = {}
+        self._pull_handlers: dict[str, Callable[[], GhResult]] = {}
         self._factory_handler: Callable[[list[str]], GhResult] | None = None
         self._events: list[threading.Event] = []
         self._reads: list[_StagedRead] = []
         self.poller = LivePollSource(
             config(),
             gh_runner=self._run,
+            clock=time.monotonic if clock is None else clock,
             wall=self._wall,
             sleep=lambda _: None,
+            read_deadline_seconds=(
+                READ_DEADLINE_SECONDS if read_deadline_seconds is None else read_deadline_seconds
+            ),
+            tracked_read_budget_seconds=(
+                TRACKED_READ_BUDGET_SECONDS
+                if tracked_read_budget_seconds is None
+                else tracked_read_budget_seconds
+            ),
         )
+        if warning_sink is not None:
+            self.poller.warning_sink = warning_sink
         self.next_cycle()
 
     def __enter__(self) -> _StagedQuotaHarness:
@@ -943,12 +978,14 @@ class _StagedQuotaHarness:
         assert event.wait(timeout=5.0)
 
     def _run(self, argv: list[str], timeout: float) -> GhResult:
-        del timeout
         if "rate_limit" in argv:
             with self.lock:
+                handler = self.probe_handler
                 fail = self.fail_probe
                 remaining = self.remaining
                 reset = self.reset_epoch
+            if handler is not None:
+                return handler(argv, timeout)
             if fail:
                 return GhResult(1, "", "gh: HTTP 500")
             body = json.dumps(
@@ -959,6 +996,9 @@ class _StagedQuotaHarness:
         if "/contents/factory.md" in endpoint:
             assert self._factory_handler is not None
             return self._factory_handler(argv)
+        if "/pulls/" in endpoint:
+            number = endpoint.split("/pulls/")[1].split("/")[0]
+            return self._pull_handlers[number]()
         number = endpoint.split("/issues/")[1].split("/")[0]
         is_write = "-X" in argv and "POST" in argv
         return self._handlers[(is_write, number)]()
@@ -1842,3 +1882,322 @@ def test_stale_in_flight_304_does_not_erase_legitimate_spend() -> None:
         assert h.clock.end().endswith("; core 50/5000 resets 9m")
         with pytest.raises(QuotaDeferred):
             h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+@pytest.mark.parametrize(
+    ("tracked_budget", "read_deadline", "expected_max_timeout"),
+    [
+        (2.0, 1.0, 1.0),
+        (0.5, 1.0, 0.5),
+    ],
+)
+def test_admit_reconciliation_probe_respects_read_deadline_and_tracked_budget(
+    tracked_budget: float,
+    read_deadline: float,
+    expected_max_timeout: float,
+) -> None:
+    mono = [1000.0]
+    with _StagedQuotaHarness(
+        now=WALL + 599,
+        clock=lambda: mono[0],
+        tracked_read_budget_seconds=tracked_budget,
+        read_deadline_seconds=read_deadline,
+    ) as h:
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.fail_probe = True
+        h.set_wall(WALL + 601)
+        h.reset_window(52, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        f_read.join()
+
+        assert h.remaining == 51
+        assert h.clock.end().endswith("; core 50/5000 resets 60m")
+
+        probe_timeouts: list[float] = []
+
+        def on_probe(argv: list[str], timeout: float) -> GhResult:
+            probe_timeouts.append(timeout)
+            mono[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        h.fail_probe = False
+        h.probe_handler = on_probe
+        h.next_cycle()
+
+        start = mono[0]
+        tickets = h.poller.tracked_tickets((TicketRef("acme/widgets", "7", "github"),))
+
+        assert tickets == ()
+        assert probe_timeouts, "expected reconciliation probe in _admit"
+        assert all(0 < timeout <= expected_max_timeout + 1e-6 for timeout in probe_timeouts), (
+            f"probe timeouts {probe_timeouts} exceeded bound {expected_max_timeout}"
+        )
+        assert mono[0] - start <= expected_max_timeout + 1e-6, (
+            f"elapsed {mono[0] - start} exceeded bound {expected_max_timeout}"
+        )
+
+
+def _run_completion_reconciliation_with_tracked_budget(
+    read_elapsed: float,
+) -> tuple[list[float], float]:
+    mono = [1000.0]
+    probe_timeouts: list[float] = []
+
+    def on_probe(argv: list[str], timeout: float) -> GhResult:
+        probe_timeouts.append(timeout)
+        mono[0] += timeout
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    with _StagedQuotaHarness(
+        now=WALL + 599,
+        clock=lambda: mono[0],
+        tracked_read_budget_seconds=1.0,
+        read_deadline_seconds=5.0,
+        probe_handler=on_probe,
+    ) as h:
+        h.baseline()
+        h._factory_handler = lambda argv: h.factory_reply(200, argv)
+        pull_charged = h.event()
+        h_done = h.event()
+
+        def run_pull() -> GhResult:
+            with h.lock:
+                h.remaining -= 1
+            pull_charged.set()
+            h.wait(h_done)
+            mono[0] += read_elapsed
+            return GhResult(0, json.dumps({"head": {"sha": "a" * 40}}), "")
+
+        h._pull_handlers["7"] = run_pull
+        start = mono[0]
+        tracked = h._spawn(
+            lambda: h.poller.tracked_tickets((TicketRef("acme/widgets", "7", "github"),))
+        )
+        h.wait(pull_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(55, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        tracked.join()
+        return probe_timeouts, mono[0] - start
+
+
+def test_completion_reconciliation_probe_respects_remaining_tracked_budget() -> None:
+    probe_timeouts, elapsed = _run_completion_reconciliation_with_tracked_budget(0.9)
+
+    assert probe_timeouts, "expected completion reconciliation probe within remaining budget"
+    assert all(0 < timeout <= 0.1 + 1e-6 for timeout in probe_timeouts), (
+        f"probe timeouts {probe_timeouts} exceeded remaining budget 0.1"
+    )
+    assert elapsed <= 1.0 + 1e-6, f"elapsed {elapsed} exceeded tracked budget 1.0"
+
+
+def test_completion_reconciliation_probe_skips_when_tracked_budget_exhausted() -> None:
+    probe_timeouts, elapsed = _run_completion_reconciliation_with_tracked_budget(1.0)
+
+    assert probe_timeouts == [], f"expected no probe when budget exhausted, got {probe_timeouts}"
+    assert elapsed == pytest.approx(1.0), f"elapsed {elapsed} exceeded tracked budget 1.0"
+
+
+def test_reconciliation_probe_rate_limit_triggers_account_backoff() -> None:
+    mono = [1000.0]
+    warnings: list[str] = []
+    rate_limit_429 = GhResult(
+        1, "", "gh: You have exceeded a secondary rate limit (HTTP 429)"
+    )
+
+    with _StagedQuotaHarness(
+        now=WALL + 599,
+        clock=lambda: mono[0],
+        probe_handler=lambda argv, timeout: rate_limit_429,
+        warning_sink=warnings.append,
+    ) as h:
+        h.baseline()
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(55, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        f_read.join()
+
+        assert h.poller._backoffs.get(None) == 1000.0 + SECONDARY_BACKOFF_SECONDS
+        assert any("github throttle:" in line and "rate limit" in line for line in warnings), (
+            warnings
+        )
+
+        dispatched = 0
+
+        def run_next() -> GhResult:
+            nonlocal dispatched
+            dispatched += 1
+            return h.charge(headered=False)
+
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", run_next).join()
+        assert dispatched == 0
+
+        mono[0] = 1059.0
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", run_next).join()
+        assert dispatched == 0
+
+        mono[0] = 1060.0
+        h.spawn("3", run_next).join()
+        assert dispatched == 1
+
+
+@pytest.mark.parametrize(
+    ("reset_remaining", "phase", "expected_wait"),
+    [
+        (1001, "github-candidates", SECONDARY_BACKOFF_SECONDS),
+        (52, None, (int(WALL) + 4200) - (WALL + 601) + RATE_RESET_GRACE_SECONDS),
+    ],
+    ids=["shed", "floor"],
+)
+def test_admit_reconciliation_probe_rate_limit_triggers_account_backoff(
+    reset_remaining: int,
+    phase: str | None,
+    expected_wait: float,
+) -> None:
+    mono = [1000.0]
+    warnings: list[str] = []
+    rate_limit_429 = GhResult(
+        1, "", "gh: You have exceeded a secondary rate limit (HTTP 429)"
+    )
+
+    with _StagedQuotaHarness(
+        now=WALL + 599,
+        clock=lambda: mono[0],
+        warning_sink=warnings.append,
+    ) as h:
+        f_charged = h.event()
+        h_done = h.event()
+
+        def run_f() -> GhResult:
+            result = h.charge(headered=False)
+            f_charged.set()
+            h.wait(h_done)
+            return result
+
+        f_read = h.spawn("1", run_f)
+        h.wait(f_charged)
+
+        h.fail_probe = True
+        h.set_wall(WALL + 601)
+        h.reset_window(reset_remaining, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        f_read.join()
+
+        probe_calls = 0
+
+        def on_probe(argv: list[str], timeout: float) -> GhResult:
+            nonlocal probe_calls
+            probe_calls += 1
+            return rate_limit_429
+
+        h.fail_probe = False
+        h.probe_handler = on_probe
+
+        dispatched = 0
+
+        def run_next() -> GhResult:
+            nonlocal dispatched
+            dispatched += 1
+            return h.charge(headered=False)
+
+        with h.clock.phase(phase) if phase is not None else suppress():
+            with pytest.raises(QuotaDeferred):
+                h.spawn("3", run_next).join()
+
+        assert probe_calls == 1
+        assert dispatched == 0
+        assert h.poller._backoffs.get(None) == 1000.0 + expected_wait
+        assert any("github throttle:" in line and "rate limit" in line for line in warnings), (
+            warnings
+        )
+
+        with h.clock.phase(phase) if phase is not None else suppress():
+            with pytest.raises(QuotaDeferred):
+                h.spawn("4", run_next).join()
+
+        assert probe_calls == 1, "backoff must prevent a repeat reconciliation probe"
+        assert dispatched == 0
+
+
+def test_write_reconciliation_probe_rate_limit_triggers_account_backoff() -> None:
+    mono = [1000.0]
+    warnings: list[str] = []
+    rate_limit_429 = GhResult(
+        1, "", "gh: You have exceeded a secondary rate limit (HTTP 429)"
+    )
+
+    with _StagedQuotaHarness(
+        now=WALL + 599,
+        clock=lambda: mono[0],
+        probe_handler=lambda argv, timeout: rate_limit_429,
+        warning_sink=warnings.append,
+    ) as h:
+        h.baseline()
+        w_charged = h.event()
+        h_done = h.event()
+
+        def run_w() -> GhResult:
+            result = h.charge(headered=False)
+            w_charged.set()
+            h.wait(h_done)
+            return result
+
+        w_call = h.spawn_write(1, run_w)
+        h.wait(w_charged)
+
+        h.set_wall(WALL + 601)
+        h.reset_window(55, int(WALL) + 4200)
+        h.spawn("2", lambda: h.charge(headered=True)).join()
+
+        h_done.set()
+        w_call.join()
+
+        assert h.poller._backoffs.get(None) == 1000.0 + SECONDARY_BACKOFF_SECONDS
+        assert any("github throttle:" in line and "rate limit" in line for line in warnings), (
+            warnings
+        )
+
+        dispatched = 0
+
+        def run_next() -> GhResult:
+            nonlocal dispatched
+            dispatched += 1
+            return h.charge(headered=False)
+
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", run_next).join()
+        assert dispatched == 0
