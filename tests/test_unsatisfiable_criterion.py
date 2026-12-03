@@ -266,7 +266,9 @@ def test_an_approvers_building_go_carries_the_rewrite_into_the_fix_brief(tmp_pat
     assert flow.queue.claim("codex") is None
     fix = flow.queue.claim("claude")
     assert fix is not None
-    assert rewrite in render_brief(fix, bot="claude-bot", context=None)
+    brief = render_brief(fix, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
+    assert "Do not start the work." not in brief
+    assert rewrite in brief
 
 
 @pytest.mark.job_bound

@@ -214,7 +214,8 @@ def test_a_queued_build_follows_the_ticket_to_its_rebound_pr(tmp_path: Path) -> 
     detail = json.loads(job.request.detail or "{}")
     assert detail["pr_number"] == "1462"
     assert detail["post_to"].startswith("PR #1462 ")
-    brief = render_brief(job, bot="claude-bot", context=None)
+    brief = render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
+    assert "Do not start the work." not in brief
     assert "repos/acme/widgets/issues/1462/comments" in brief
     assert "1338" not in brief
 
