@@ -1,4 +1,4 @@
-#mc-accounts,#mc-accounts~#mc-a-scorecard{grid-column:1/-1}
+#mc-accounts,#mc-accounts ~ #mc-a-scorecard{grid-column:1/-1}
 #mc-accounts h2,#mc-accounts~#routing h2,#mc-accounts~#mc-a-scorecard h2,#mc-accounts~#rules h2{flex-wrap:wrap;gap:4px 12px}
 .mc-a-rules{margin:0;padding:0;list-style:none}
 .mc-a-rule{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:8px 0;border-top:1px solid var(--line);font:13px/1.5 var(--sans);color:var(--text-2)}

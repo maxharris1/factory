@@ -18,7 +18,7 @@ from lib.dashboard_static import read_asset
 from tests import test_dashboard_routing_editor as live_editor
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_evals_view import POLLING as EVALS_POLLING
-from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
+from tests.test_dashboard_layout import _full_width_selectors, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import EXTERNAL, _text
 from tests.test_dashboard_report import SCORECARD_SAMPLE, _bundle, _served
 from tests.test_dashboard_tickets2 import _css_selectors
@@ -1246,6 +1246,11 @@ def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
     assert selectors
     for selector in selectors:
         assert re.match(r"\.mc-a-|#mc-accounts\b", selector), selector
+
+
+def test_accounts_stylesheet_gives_the_accounts_and_scorecard_panels_full_width() -> None:
+    full_width = _full_width_selectors(read_asset("css/accounts.css"))
+    assert {"#mc-accounts", f"#{SCORECARD}"} <= full_width
 
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
