@@ -346,11 +346,13 @@ def test_a_stopped_remote_job_gets_sigterm_then_sigkill_after_60s_and_keeps_its_
     assert queue.stop(job_id, actor="max").outcome == "stopped"
     transport = FakeTransport(check=1)
     runner_alive = True
+    clock = [100.0]
     monitor = DeviceMonitor(
         pool,
         config,
         transport,
         alive=lambda pid, _start: runner_alive and pid == RUNNER,
+        clock=lambda: clock[0],
     )
     lost: list[tuple[str, str, str]] = []
 
@@ -371,29 +373,129 @@ def test_a_stopped_remote_job_gets_sigterm_then_sigkill_after_60s_and_keeps_its_
     assert transport.signals == ["TERM"]
     assert pool.placement(job_id) is not None
 
-    at_1030 = monitor.reconcile(1030.0, 600.0, on_lost)
-    assert at_1030.stopped == (job_id,) and at_1030.released == ()
+    clock[0] = 130.0
+    at_wall_jump = monitor.reconcile(5000.0, 600.0, on_lost)
+    assert at_wall_jump.stopped == (job_id,) and at_wall_jump.released == ()
     assert transport.signals == ["TERM", "TERM"]
     assert pool.placement(job_id) is not None
 
-    at_1061 = monitor.reconcile(1061.0, 600.0, on_lost)
-    assert at_1061.stopped == (job_id,) and at_1061.released == ()
+    clock[0] = 160.0
+    at_60s = monitor.reconcile(5030.0, 600.0, on_lost)
+    assert at_60s.stopped == (job_id,) and at_60s.released == ()
     assert transport.signals == ["TERM", "TERM", "KILL"]
     assert pool.placement(job_id) is not None
 
     transport.check = 255
-    at_1062 = monitor.reconcile(1062.0, 600.0, on_lost)
-    assert at_1062.stopped == () and at_1062.released == ()
+    clock[0] = 161.0
+    when_unreachable = monitor.reconcile(5031.0, 600.0, on_lost)
+    assert when_unreachable.stopped == () and when_unreachable.released == ()
     assert transport.signals == ["TERM", "TERM", "KILL"]
     assert pool.placement(job_id) is not None
-    assert monitor._stop_signaled == {job_id: 1000.0}
+    assert monitor._stop_signaled == {job_id: 100.0}
 
     transport.check = 0
-    at_1063 = monitor.reconcile(1063.0, 600.0, on_lost)
-    assert at_1063.released == (job_id,)
+    clock[0] = 162.0
+    when_gone = monitor.reconcile(5032.0, 600.0, on_lost)
+    assert when_gone.released == (job_id,)
     assert pool.placement(job_id) is None
     assert monitor._stop_signaled == {}
     assert lost == []
+
+
+def test_remote_sigkill_waits_60s_after_first_sigterm_completes(tmp_path: Path) -> None:
+    queue, pool, config, job_id = monitor_setup(tmp_path, "codex", box=False)
+    pool.attach_runner(job_id, owner="codex", pid=RUNNER, start="r", alive=lambda *_: False)
+    pool.attach_worker(job_id, owner="codex", remote=True, tag=TAG, runner=RUNNER)
+    assert queue.stop(job_id, actor="max").outcome == "stopped"
+    clock = [100.0]
+
+    class SlowFirstStopTransport(FakeTransport):
+        def run(self, argv, *, timeout: float) -> int:
+            before = len(self.calls)
+            code = super().run(argv, timeout=timeout)
+            kind = self.calls[-1][0]
+            if before == 0 and kind == "check":
+                clock[0] += 40.0
+            elif before == 1 and kind == "stop":
+                clock[0] += 10.0
+            return code
+
+    transport = SlowFirstStopTransport(check=1)
+    monitor = DeviceMonitor(
+        pool,
+        config,
+        transport,
+        alive=lambda *_: False,
+        clock=lambda: clock[0],
+    )
+
+    first = monitor.reconcile(1000.0, 600.0, lambda *_: None)
+    assert first.stopped == (job_id,)
+    assert transport.signals == ["TERM"]
+    assert clock[0] == 150.0
+
+    clock[0] = 180.0
+    at_30s = monitor.reconcile(1080.0, 600.0, lambda *_: None)
+    assert at_30s.stopped == (job_id,)
+    assert transport.signals == ["TERM", "TERM"]
+
+    clock[0] = 209.0
+    at_59s = monitor.reconcile(1109.0, 600.0, lambda *_: None)
+    assert at_59s.stopped == (job_id,)
+    assert transport.signals == ["TERM", "TERM", "TERM"]
+
+    clock[0] = 210.0
+    at_60s = monitor.reconcile(1110.0, 600.0, lambda *_: None)
+    assert at_60s.stopped == (job_id,)
+    assert transport.signals == ["TERM", "TERM", "TERM", "KILL"]
+
+
+def test_failed_remote_sigterm_does_not_start_sigkill_countdown(tmp_path: Path) -> None:
+    queue, pool, config, job_id = monitor_setup(tmp_path, "codex", box=False)
+    pool.attach_runner(job_id, owner="codex", pid=RUNNER, start="r", alive=lambda *_: False)
+    pool.attach_worker(job_id, owner="codex", remote=True, tag=TAG, runner=RUNNER)
+    assert queue.stop(job_id, actor="max").outcome == "stopped"
+    clock = [100.0]
+
+    class FlakyStopTransport(FakeTransport):
+        def __init__(self) -> None:
+            super().__init__(check=1)
+            self.stop_code = 255
+
+        def run(self, argv, *, timeout: float) -> int:
+            code = super().run(argv, timeout=timeout)
+            if self.calls[-1][0] == "stop":
+                return self.stop_code
+            return code
+
+    transport = FlakyStopTransport()
+    monitor = DeviceMonitor(
+        pool,
+        config,
+        transport,
+        alive=lambda *_: False,
+        clock=lambda: clock[0],
+    )
+
+    failed = monitor.reconcile(1000.0, 600.0, lambda *_: None)
+    assert failed.stopped == () and failed.released == ()
+    assert transport.signals == ["TERM"]
+    assert monitor._stop_signaled == {}
+
+    transport.stop_code = 0
+    clock[0] = 200.0
+    first_ok = monitor.reconcile(1100.0, 600.0, lambda *_: None)
+    assert first_ok.stopped == (job_id,)
+    assert transport.signals == ["TERM", "TERM"]
+    assert monitor._stop_signaled == {job_id: 200.0}
+
+    clock[0] = 259.0
+    monitor.reconcile(1159.0, 600.0, lambda *_: None)
+    assert transport.signals == ["TERM", "TERM", "TERM"]
+
+    clock[0] = 260.0
+    monitor.reconcile(1160.0, 600.0, lambda *_: None)
+    assert transport.signals == ["TERM", "TERM", "TERM", "KILL"]
 
 
 def test_stop_signaled_is_pruned_when_a_slot_is_released_externally(tmp_path: Path) -> None:

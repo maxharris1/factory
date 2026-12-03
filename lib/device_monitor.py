@@ -110,6 +110,7 @@ import contextlib
 import os
 import signal
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -300,6 +301,7 @@ class DeviceMonitor:
         device_wake: Callable[[MachinesConfig, float], object] | None = None,
         disk_wake: Callable[[MachinesConfig, float], object] | None = None,
         cgroup_root: Path = CGROUP_ROOT,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.pool = pool
         self.config = config
@@ -314,6 +316,7 @@ class DeviceMonitor:
         self.disk_wake = disk_wake
         self._disk_checked: float | None = None
         self.cgroup_root = cgroup_root
+        self.clock = clock
         self._memory_held: set[str] = set()
         self._memory_notes: dict[str, str] = {}
         self._stamp: str | None = None
@@ -603,10 +606,10 @@ class DeviceMonitor:
                 held -= 1
             elif status == RUNNING:
                 first = self._stop_signaled.get(placement.job_id)
-                kill = first is not None and now - first >= KILL_AFTER_SECONDS
+                kill = first is not None and self.clock() - first >= KILL_AFTER_SECONDS
                 if stop_worker(self.transport, target, kill=kill):
                     if first is None:
-                        self._stop_signaled[placement.job_id] = now
+                        self._stop_signaled[placement.job_id] = self.clock()
                     stopped.append(placement.job_id)
         if answered is None and held and probe is not None:
             answered = probe_device(self.transport, probe)
