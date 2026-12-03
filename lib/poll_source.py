@@ -307,11 +307,15 @@ class RateWindow:
 class _QuotaAnchor:
     observed_at: int
     reported: int
-    spent: int = 0
+    settled_spent: int = 0
+    overlap_debits: list[tuple[int, int]] = field(default_factory=list)
 
     @property
     def remaining(self) -> int:
-        return max(self.reported - self.spent, 0)
+        return max(
+            self.reported - self.settled_spent - sum(amount for _, amount in self.overlap_debits),
+            0,
+        )
 
 
 Account = str | None
@@ -1062,6 +1066,7 @@ class LivePollSource:
         self._rate_windows: dict[Account, RateWindow] = {}
         self._quota_anchors: dict[Account, tuple[RateWindow, list[_QuotaAnchor]]] = {}
         self._quota_inflight: dict[Account, set[int]] = {}
+        self._quota_pending: dict[Account, list[tuple[int, int]]] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
         self._read_seq = 0
@@ -3473,10 +3478,25 @@ class LivePollSource:
                 if not inflight:
                     del self._quota_inflight[account]
                     inflight = None
+            self._prune_pending(account, inflight)
             tracked = self._quota_anchors.get(account)
             if tracked is not None:
                 window, anchors = tracked
                 self._quota_anchors[account] = (window, _prune_anchors(anchors, inflight or ()))
+
+    def _prune_pending(self, account: Account, inflight: set[int] | None) -> None:
+        pending = self._quota_pending.get(account)
+        if pending is None:
+            return
+        if not inflight:
+            del self._quota_pending[account]
+            return
+        cutoff = min(inflight)
+        kept = [(d_seq, amount) for d_seq, amount in pending if d_seq > cutoff]
+        if kept:
+            self._quota_pending[account] = kept
+        else:
+            del self._quota_pending[account]
 
     def _next_seq(self) -> int:
         with self._state_lock:
@@ -3532,7 +3552,7 @@ class LivePollSource:
         requests = _request_count(argv, result)
         billed = requests if kind == "billed" else 0
         with self._state_lock:
-            self._record_quota(account, seq, own, billed)
+            self._record_quota(account, seq, own, billed, replayed=replayed)
             if own is not None:
                 self._restore_floor(account, seq)
             if self.cycle_clock is not None:
@@ -3620,7 +3640,13 @@ class LivePollSource:
         return wait, "secondary"
 
     def _record_quota(
-        self, account: Account, sent_at: int, own: RateWindow | None, billed: int
+        self,
+        account: Account,
+        sent_at: int,
+        own: RateWindow | None,
+        billed: int,
+        *,
+        replayed: bool = False,
     ) -> None:
         inflight = self._quota_inflight.get(account)
         if inflight is not None:
@@ -3629,6 +3655,8 @@ class LivePollSource:
                 del self._quota_inflight[account]
                 inflight = None
         done_seq = self._next_seq()
+        if own is None and billed > 0 and inflight:
+            self._quota_pending.setdefault(account, []).append((done_seq, billed))
         window = self._rate_windows.get(account)
         tracked = self._quota_anchors.get(account)
         if window is None:
@@ -3636,41 +3664,79 @@ class LivePollSource:
             anchors: list[_QuotaAnchor] = []
         elif tracked is None or tracked[0] != window:
             anchors = [_QuotaAnchor(-1, window.remaining)]
+            self._quota_pending.pop(account, None)
         else:
             anchors = tracked[1]
         if own is not None:
             if window is None or own.reset_epoch > window.reset_epoch:
-                anchors = [_QuotaAnchor(done_seq, own.remaining)]
-                self._rate_windows[account] = own
-                self._quota_anchors[account] = (own, anchors)
+                cutoff = -1 if replayed else sent_at
+                overlapped = [
+                    (d_seq, amount)
+                    for d_seq, amount in self._quota_pending.get(account, ())
+                    if d_seq > cutoff
+                ]
+                anchor = _QuotaAnchor(-1, own.remaining, 0, overlapped)
+                self._prune_pending(account, inflight)
+                kept = _prune_anchors([anchor], inflight or ())
+                updated = replace(own, remaining=kept[0].remaining)
+                self._rate_windows[account] = updated
+                self._quota_anchors[account] = (updated, kept)
                 self._note_core()
                 return
             if own.reset_epoch < window.reset_epoch:
+                self._prune_pending(account, inflight)
                 self._quota_anchors[account] = (window, _prune_anchors(anchors, inflight or ()))
                 return
-        if not anchors:
+        if window is None or not anchors:
+            self._prune_pending(account, inflight)
             return
-        live = window.reset_epoch > self.wall()
+        if window.reset_epoch <= self.wall():
+            self._prune_pending(account, inflight)
+            self._quota_anchors[account] = (window, _prune_anchors(anchors, inflight or ()))
+            return
+        best_reported = min(anchor.reported for anchor in anchors)
+        fresh_report = own is not None and not replayed and own.remaining <= best_reported
         spent_any = False
-        if live and billed > 0:
+        if fresh_report:
             for anchor in anchors:
-                if anchor.observed_at < sent_at:
-                    delta = (
-                        billed
-                        if own is None
-                        else min(billed, max(anchor.reported - own.remaining, 0))
-                    )
-                    anchor.spent += delta
-                    spent_any = True
-                elif own is not None and own.remaining < anchor.reported:
-                    anchor.spent += 1
-        if own is not None and own.remaining < min(anchor.remaining for anchor in anchors):
+                pre = anchor.settled_spent + sum(
+                    amount for d_seq, amount in anchor.overlap_debits if d_seq < sent_at
+                )
+                post = [
+                    (d_seq, amount) for d_seq, amount in anchor.overlap_debits if d_seq > sent_at
+                ]
+                own_delta = (
+                    min(billed, max(anchor.reported - own.remaining, 0))
+                    if anchor.observed_at < sent_at or own.remaining < anchor.reported
+                    else 0
+                )
+                anchor.settled_spent = min(pre + own_delta, max(anchor.reported - own.remaining, 0))
+                anchor.overlap_debits = post
             anchors.append(_QuotaAnchor(done_seq, own.remaining))
+        else:
+            if billed > 0:
+                for anchor in anchors:
+                    if anchor.observed_at < sent_at:
+                        delta = (
+                            billed
+                            if own is None
+                            else min(billed, max(anchor.reported - own.remaining, 0))
+                        )
+                    elif own is not None and own.remaining < anchor.reported:
+                        delta = min(billed, max(anchor.reported - own.remaining, 0))
+                    else:
+                        delta = 0
+                    if delta > 0:
+                        anchor.overlap_debits.append((done_seq, delta))
+                        spent_any = True
+            if own is not None and own.remaining < min(anchor.remaining for anchor in anchors):
+                anchors.append(_QuotaAnchor(done_seq, own.remaining))
+        self._prune_pending(account, inflight)
         kept = _prune_anchors(anchors, inflight or ())
-        updated = replace(window, remaining=kept[-1].remaining)
+        updated = replace(window, remaining=min(anchor.remaining for anchor in kept))
         self._rate_windows[account] = updated
         self._quota_anchors[account] = (updated, kept)
-        if updated != window or (own is None and spent_any):
+        if fresh_report or updated != window or (own is None and spent_any):
             self._note_core()
 
     def _note_core(self) -> None:
@@ -3965,16 +4031,42 @@ def _rate_window(limit: object, remaining: object, reset: object) -> RateWindow 
 def _prune_anchors(
     anchors: Sequence[_QuotaAnchor], inflight: Collection[int]
 ) -> list[_QuotaAnchor]:
-    monotone: list[_QuotaAnchor] = []
+    cutoff = min(inflight) if inflight else None
     for anchor in anchors:
-        if not monotone or anchor.remaining < monotone[-1].remaining:
-            monotone.append(anchor)
-    return [
-        anchor
-        for index, anchor in enumerate(monotone)
-        if index + 1 == len(monotone)
-        or any(anchor.observed_at < seq <= monotone[index + 1].observed_at for seq in inflight)
-    ]
+        if not anchor.overlap_debits:
+            continue
+        if cutoff is None:
+            anchor.settled_spent += sum(amount for _, amount in anchor.overlap_debits)
+            anchor.overlap_debits.clear()
+        else:
+            keep_debits: list[tuple[int, int]] = []
+            for d_seq, amount in anchor.overlap_debits:
+                if d_seq < cutoff:
+                    anchor.settled_spent += amount
+                else:
+                    keep_debits.append((d_seq, amount))
+            anchor.overlap_debits = keep_debits
+    kept: list[_QuotaAnchor] = []
+    for index, anchor in enumerate(anchors):
+        if index + 1 < len(anchors):
+            nxt = anchors[index + 1]
+            if not any(anchor.observed_at < seq <= nxt.observed_at for seq in inflight):
+                gap = nxt.remaining - anchor.remaining
+                if gap > 0:
+                    if cutoff is None:
+                        nxt.settled_spent += gap
+                    else:
+                        max_d = max(
+                            (d_seq for d_seq, _ in anchor.overlap_debits),
+                            default=nxt.observed_at,
+                        )
+                        if max_d < cutoff:
+                            nxt.settled_spent += gap
+                        else:
+                            nxt.overlap_debits.append((max_d, gap))
+                continue
+        kept.append(anchor)
+    return kept
 
 
 def _included_response(text: str) -> tuple[int, dict[str, str], str]:
