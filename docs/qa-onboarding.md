@@ -180,7 +180,7 @@ It passes when it exits 0 and prints `<expected health body>`. Never drive an in
 
 Save the index as `.claude/skills/verify-<project>/features/README.md`, and each journey as `features/<journey>.md`. Start with the three to five journeys that users use most. Each journey file has one H1, one paragraph that says what the user sees, the four required H2 sections in the order the templates show (`Sub-features`, `How to get to it (user POV)`, `Driving it with verify-<project>`, `Gotchas`), and an optional fifth H2 section, `Source paths`.
 
-In `## Source paths`, each bullet (`-`, `*`, or `+`) holds one repository-relative file path, directory prefix ending in `/`, or glob using `*` or `**` (optionally wrapped in backticks), matching the same path and glob grammar as `qa.paths` and `hold.paths`, with no leading `/`, no `..`, no spaces, and no trailing prose on the bullet line. Older feature maps without `## Source paths` remain valid and still match through `Features:` associations, direct journey-file edits, or `qa.paths`.
+In `## Source paths`, each bullet (`-`, `*`, or `+`) holds one repository-relative file path, directory prefix ending in `/`, or glob using `*` or `**` (optionally wrapped in backticks), matching the same path and glob grammar as `qa.paths`, with no leading `/`, no `..`, no spaces, and no trailing prose on the bullet line. Older feature maps without `## Source paths` remain valid and still match through `Features:` associations, direct journey-file edits, or `qa.paths`.
 
 If the seed data lacks a precondition that a journey needs, the journey fails, and the reason goes in its `Gotchas`. Do not weaken a journey to make it pass.
 

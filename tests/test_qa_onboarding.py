@@ -529,3 +529,61 @@ def test_onboarding_scopes_the_env_file_override_to_the_shell_service() -> None:
     [override] = _sentences(_worker_section(), "ORCH_QA_CLOUD_ENV_FILE")
     assert "qa-worker-service.sh" in override
     assert "orch-qa-worker.service" in override
+
+
+_PATH_LIST_KEYS = frozenset(
+    {"qa.paths", "hold.paths", "shared_paths", "feeder.exclusive_paths", "ci.force_rerun_paths"}
+)
+
+
+def _path_list_findings(key: str, paths: list[str]) -> list[object]:
+    assert key in _PATH_LIST_KEYS, key
+    raw, body = split_front_matter((ROOT / "examples/aut0/factory.md").read_text(encoding="utf-8"))
+    front = yaml.safe_load(raw)
+    if key == "shared_paths":
+        front["shared_paths"] = paths
+    else:
+        section, field = key.split(".", 1)
+        front[section] = {**front.get(section, {}), field: paths}
+    _, findings = parse_factory_md(f"---\n{yaml.safe_dump(front, sort_keys=False)}---\n{body}", strict=True)
+    return findings
+
+
+def test_onboarding_and_config_docs_match_accepted_path_grammars() -> None:
+    mismatches: list[str] = []
+
+    onboarding = ONBOARDING.read_text(encoding="utf-8")
+    feature_map_section = onboarding.split("\n## 3. The feature map\n", 1)[1].split("\n## 4. ", 1)[0]
+    [grammar_sentence] = _sentences(feature_map_section, "grammar")
+    template_paths: list[str] = []
+    for heading in ("Web journey", "CLI or service journey"):
+        text = _template(heading).replace("<project>", "cleffy").replace("<journey>", "sign-in")
+        template_paths.extend(parse_source_paths(text))
+    assert any(path.endswith("/") for path in template_paths)
+
+    onboarding_keys = [span for span in re.findall(r"`([^`]+)`", grammar_sentence) if span in _PATH_LIST_KEYS]
+    assert "qa.paths" in onboarding_keys
+    assert _path_list_findings("hold.paths", ["src/components/sign-in/"])
+    for key in onboarding_keys:
+        findings = _path_list_findings(key, template_paths)
+        if findings:
+            mismatches.append(f"docs/qa-onboarding.md: {key} rejected template paths: {findings}")
+
+    config_doc = (ROOT / "docs/architecture/config.md").read_text(encoding="utf-8")
+    qa_paths_row = next(line for line in config_doc.splitlines() if line.startswith("  | `qa.paths` |"))
+    row_after_key = qa_paths_row.split("  | `qa.paths` |", 1)[1]
+    compared_keys = [span for span in re.findall(r"`([^`]+)`", row_after_key) if span in _PATH_LIST_KEYS]
+    assert compared_keys
+
+    dir_prefix = ["src/components/search/"]
+    qa_accepts_dir = _path_list_findings("qa.paths", dir_prefix) == []
+    assert qa_accepts_dir
+    for key in compared_keys:
+        key_accepts_dir = _path_list_findings(key, dir_prefix) == []
+        if key_accepts_dir is not qa_accepts_dir:
+            mismatches.append(
+                f"docs/architecture/config.md: qa.paths accepts {dir_prefix!r} ({qa_accepts_dir}) "
+                f"but compared key {key} disagrees ({key_accepts_dir})"
+            )
+
+    assert mismatches == []
