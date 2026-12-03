@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings
+from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, usage_readings
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import accounts, system
@@ -21,6 +21,7 @@ from tests.test_dashboard import add_job, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
+from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_remote_start import config_of
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2892,3 +2893,237 @@ def test_rate_limited_account_row_renders_limit_label_and_css_allows_wrapping(tm
     assert dv_css.get("max-width") == "100%"
     assert dv_css.get("min-width") == "0"
     assert dv_css.get("overflow-wrap") == "anywhere"
+
+
+def _parse_canvases(html: str) -> list[dict[str, str]]:
+    return [
+        {k: unescape(v) for k, v in re.findall(r'([a-z0-9-]+)="([^"]*)"', tag)}
+        for tag in re.findall(r"<canvas\s+([^>]+)>", html)
+    ]
+
+
+@needs_node
+def test_redacted_device_names_keep_distinct_account_squares_and_states(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    dev1 = "factory-workstation-us-east-2026-01"
+    dev2 = "factory-workstation-us-east-2026-02"
+    machines_text = (
+        f"orch_host: {dev1}\n"
+        "devices:\n"
+        f"  - name: {dev1}\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    home: /home/{bot}\n"
+        f"  - name: {dev2}\n"
+        "    tailscale_name: dev2.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: dev2-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        "    home: /home/{bot}\n"
+    )
+
+    repro_dir = tmp_path / "signed-out"
+    repro_dir.mkdir()
+    repro_db = repro_dir / "orch.db"
+    make_db(repro_db)
+    repro_machines = repro_dir / "machines.yml"
+    repro_machines.write_text(machines_text, encoding="utf-8")
+    cfg = config_of(repro_machines)
+    with contextlib.closing(sqlite3.connect(repro_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn("codex-default", dev1, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, ""),
+                account_doctor.SignIn(
+                    "codex-default", dev2, "signed-out", "none", None, None, now - 300, account_doctor.NOT_LOGGED_IN,
+                ),
+            ),
+            cfg,
+            None,
+            now - 300,
+        )
+
+    snap = collect_snapshot(repro_db, repro_dir / "poll.log", now=now, machines_path=repro_machines)
+    assert [d["name"] for d in snap["slots"]["devices"]] == ["[redacted]", "[redacted]"]
+    assert [e["device"] for e in snap["accounts"][0]["signed_in_on"]] == ["[redacted]", "[redacted]"]
+    serialized = json.dumps(snap)
+    assert dev1 not in serialized and dev2 not in serialized
+
+    (row,) = accounts.accounts_model(snap)
+    assert row.squares == (accounts.Square("[redacted]", "ok"), accounts.Square("[redacted]", "signed-out"))
+    ssr = _inner(accounts.main(snap), "mc-accounts")
+    js = _script(repro_dir / "node", snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert js == ssr
+    assert _parse_account_squares(ssr, "codex-default") == [("[redacted]", "ok"), ("[redacted]", "signed-out")]
+    assert _parse_account_squares(js, "codex-default") == [("[redacted]", "ok"), ("[redacted]", "signed-out")]
+
+    down_dir = tmp_path / "probe-down"
+    down_dir.mkdir()
+    down_db = down_dir / "orch.db"
+    make_db(down_db)
+    down_machines = down_dir / "machines.yml"
+    down_machines.write_text(machines_text, encoding="utf-8")
+    down_cfg = config_of(down_machines)
+    with contextlib.closing(sqlite3.connect(down_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn("codex-default", dev1, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, ""),
+                account_doctor.SignIn("codex-default", dev2, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, ""),
+            ),
+            down_cfg,
+            None,
+            now - 300,
+        )
+    health.HealthStore(
+        down_db,
+        devices=frozenset({dev1, dev2}),
+        clock=lambda: now - 30,
+    ).checked(health.DEVICE_PROBE, dev2, pid=101)
+    down_snap = collect_snapshot(down_db, down_dir / "poll.log", now=now, machines_path=down_machines)
+    (down_row,) = accounts.accounts_model(down_snap)
+    assert down_row.squares == (accounts.Square("[redacted]", "ok"), accounts.Square("[redacted]", "unreachable"))
+    down_ssr = _inner(accounts.main(down_snap), "mc-accounts")
+    down_js = _script(down_dir / "node", down_snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert down_js == down_ssr
+    assert _parse_account_squares(down_js, "codex-default") == [("[redacted]", "ok"), ("[redacted]", "unreachable")]
+
+    absent_dir = tmp_path / "absent"
+    absent_dir.mkdir()
+    absent_db = absent_dir / "orch.db"
+    make_db(absent_db)
+    absent_machines = absent_dir / "machines.yml"
+    absent_machines.write_text(
+        f"orch_host: {dev1}\n"
+        "accounts:\n"
+        f"  - {{id: codex-local, harness: codex, signed_in_on: [{dev1}]}}\n"
+        + machines_text.split("\n", 1)[1],
+        encoding="utf-8",
+    )
+    absent_cfg = config_of(absent_machines)
+    with contextlib.closing(sqlite3.connect(absent_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn("codex-local", dev1, "ok", "chatgpt", None, "bbbbbbbbbbbb", now - 300, ""),
+            ),
+            absent_cfg,
+            None,
+            now - 300,
+        )
+    absent_snap = collect_snapshot(absent_db, absent_dir / "poll.log", now=now, machines_path=absent_machines)
+    by_id = {r.id: r for r in accounts.accounts_model(absent_snap)}
+    assert by_id["codex-local"].squares == (
+        accounts.Square("[redacted]", "ok"),
+        accounts.Square("[redacted]", "absent"),
+    )
+    absent_ssr = _inner(accounts.main(absent_snap), "mc-accounts")
+    absent_js = _script(absent_dir / "node", absent_snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert absent_js == absent_ssr
+    assert _parse_account_squares(absent_js, "codex-local") == [("[redacted]", "ok"), ("[redacted]", "absent")]
+
+
+@needs_node
+def test_redacted_account_names_keep_distinct_headroom_and_pixelstrip_meters(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    acc1 = "factory-subscription-us-east-2026-01"
+    acc2 = "factory-subscription-us-east-2026-02"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db = state_dir / "orch.db"
+    make_db(db)
+    assert usage_readings.migrate(db, lambda: sqlite3.connect(db), directory=tmp_path / "backups") is True
+
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        "orch_host: box\n"
+        "accounts:\n"
+        f"  - {{id: {acc1}, harness: codex, signed_in_on: [box]}}\n"
+        f"  - {{id: {acc2}, harness: codex, signed_in_on: [box]}}\n"
+        "devices:\n"
+        "  - name: box\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    home: /home/{bot}\n",
+        encoding="utf-8",
+    )
+    config_of(machines)
+
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        usage_readings.store(
+            conn,
+            harness="codex",
+            bot="codex-bot",
+            device="box",
+            job_id="job-acc1",
+            account=acc1,
+            own_login=False,
+            readings=[
+                usage_readings.Reading("five_hour", 0.20, int(now) + 3600, now - 60),
+                usage_readings.Reading("seven_day", 0.10, int(now) + 86400, now - 60),
+            ],
+        )
+        usage_readings.store(
+            conn,
+            harness="codex",
+            bot="codex-bot",
+            device="box",
+            job_id="job-acc2",
+            account=acc2,
+            own_login=False,
+            readings=[
+                usage_readings.Reading("five_hour", 0.75, int(now) + 3600, now - 60),
+                usage_readings.Reading("seven_day", 0.50, int(now) + 86400, now - 60),
+            ],
+        )
+
+    snap = collect_snapshot(db, tmp_path / "poll.log", now=now, machines_path=machines)
+    assert [a["id"] for a in snap["accounts"]] == ["codex-default", "[redacted]", "[redacted]"]
+    serialized = json.dumps(snap)
+    assert acc1 not in serialized and acc2 not in serialized
+
+    model = accounts.accounts_model(snap)
+    assert [r.room.left for r in model] == ["unknown", "80%", "25%"]
+
+    ssr = _inner(accounts.main(snap), "mc-accounts")
+    js = _script(tmp_path / "node", snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert js == ssr
+    assert acc1 not in ssr and acc2 not in ssr
+    assert re.findall(r'<b class="mc-a-left [^"]+">([^<]+)</b>', ssr) == ["unknown", "80%", "25%"]
+    assert re.findall(r'<b class="mc-a-left [^"]+">([^<]+)</b>', js) == ["unknown", "80%", "25%"]
+
+    attrs = _parse_canvases(ssr)
+    assert len(attrs) == 3
+    keys = [a["data-px-key"] for a in attrs]
+    assert len(set(keys)) == 3
+
+    px_dir = tmp_path / "px"
+    px_dir.mkdir()
+    px_out = _px_node(
+        px_dir,
+        f"""
+        const attrs = {json.dumps(attrs)};
+        found = attrs.map(a => canvas(a, 80, 8));
+        PX.bind();
+        out.painted = found.map(el => rects(el) > 0);
+        out.keys = [...PX.strips().keys()];
+        const before = out.keys.map(k => PX.strips().get(k));
+        const t0s = before.map(s => s._t0);
+        clock = 5000;
+        found = attrs.map(a => canvas(a, 80, 8));
+        PX.bind();
+        out.reboundSame = out.keys.map((k, i) => PX.strips().get(k) === before[i]);
+        out.reboundT0 = out.keys.map((k, i) => PX.strips().get(k)._t0 === t0s[i]);
+        out.reboundPainted = found.map(el => rects(el) > 0);
+        """,
+        reduced=True,
+    )
+    assert px_out["painted"] == [True, True, True]
+    assert len(px_out["keys"]) == 3
+    assert px_out["reboundSame"] == [True, True, True]
+    assert px_out["reboundT0"] == [True, True, True]
+    assert px_out["reboundPainted"] == [True, True, True]

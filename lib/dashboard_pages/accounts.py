@@ -160,6 +160,7 @@ class AccountRow(NamedTuple):
     windows: str
     squares: tuple[Square, ...]
     read_only: str | None
+    strip_key: str
 
 
 class Rule(NamedTuple):
@@ -664,48 +665,56 @@ def _floor():
     return floor
 
 
+def _identity_key(raw_hash: object, fallback: str) -> str:
+    return f"h:{raw_hash}" if isinstance(raw_hash, str) and raw_hash else f"n:{fallback}"
+
+
 def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
     devices = (snapshot.get("slots") or {}).get("devices") or []
     harness = str(account.get("harness") or "")
-    declared: dict[str, object] = {}
+    declared: dict[str, tuple[str, object]] = {}
     for entry in account.get("signed_in_on") or ():
         if isinstance(entry, dict) and entry.get("device"):
-            declared[str(entry["device"])] = entry.get("status")
+            dev_name = str(entry["device"])
+            declared[_identity_key(entry.get("device_hash"), dev_name)] = (dev_name, entry.get("status"))
     probe_down = {
-        str(d["name"])
+        _identity_key(d.get("device_hash"), str(d["name"]))
         for d in devices
         if isinstance(d, dict) and d.get("name") and _reach(d.get("probe"))[0] == "out of reach"
     }
-    ordered: list[str] = []
+    ordered: list[tuple[str, str]] = []
     seen: set[str] = set()
     for d in devices:
         if not isinstance(d, dict) or not d.get("name"):
             continue
         name = str(d["name"])
-        if ((harness and harness in (d.get("harnesses") or ())) or name in declared) and name not in seen:
-            seen.add(name)
-            ordered.append(name)
-    for name in declared:
-        if name not in seen:
-            seen.add(name)
-            ordered.append(name)
+        key = _identity_key(d.get("device_hash"), name)
+        if ((harness and harness in (d.get("harnesses") or ())) or key in declared) and key not in seen:
+            seen.add(key)
+            ordered.append((key, name))
+    for key, (dev_name, _) in declared.items():
+        if key not in seen:
+            seen.add(key)
+            ordered.append((key, dev_name))
     result: list[Square] = []
-    for name in ordered:
-        if name not in declared:
+    for key, name in ordered:
+        if key not in declared:
             state = "absent"
-        elif name in probe_down:
+        elif key in probe_down:
             state = "unreachable"
-        elif declared[name] in SIGN_STATES and declared[name] != "absent":
-            state = str(declared[name])
         else:
-            state = "unchecked"
+            status = declared[key][1]
+            if status in SIGN_STATES and status != "absent":
+                state = str(status)
+            else:
+                state = "unchecked"
         result.append(Square(name, state))
     return tuple(result)
 
 
 def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
-    usage_by_id = {
-        str(entry["account"]): entry
+    usage_by_key = {
+        _identity_key(entry.get("account_hash"), str(entry["account"])): entry
         for entry in ((snapshot.get("usage") or {}).get("accounts") or ())
         if isinstance(entry, dict) and entry.get("account")
     }
@@ -715,9 +724,10 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
         if not isinstance(account, dict):
             continue
         acc_id = str(account.get("id") or account.get("name") or "")
+        acc_hash = _non_empty(account.get("account_hash"))
         harness = str(account.get("harness") or "")
         plan = _non_empty(account.get("plan"))
-        usage_entry = usage_by_id.get(acc_id)
+        usage_entry = usage_by_key.get(_identity_key(acc_hash, acc_id))
         if usage_entry is not None and now is not None:
             fr = _floor()._room(usage_entry, now)
             room = Room(fr.left, fr.tone, fr.lit, fr.note)
@@ -728,14 +738,15 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
         windows = " · ".join(part for part in (plan, detail) if part)
         ro = account.get("read_only")
         read_only = ro if isinstance(ro, str) and ro in READ_ONLY_TEXT else None
-        rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only))
+        strip_key = f"head-{harness}-{acc_hash or acc_id}"
+        rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only, strip_key))
     return tuple(rows)
 
 
 def _account_row_html(row: AccountRow) -> str:
     tints = _floor().TONE_TINT
     meter = px_strip(
-        f"head-{row.harness}-{row.id}",
+        row.strip_key,
         effect="meter",
         tint=tints.get(row.room.tone, tints["muted"]),
         used=row.room.lit,

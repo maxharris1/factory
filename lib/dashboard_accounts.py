@@ -7,6 +7,7 @@ ids of other listed accounts.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import sqlite3
@@ -38,6 +39,10 @@ def _accounts(machines: MachinesConfig) -> list[Account]:
     for declared in machines.accounts:
         ids.setdefault(declared.id)
     return [account for account_id in ids if (account := machines.account(account_id)) is not None]
+
+
+def identity_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
 def safe_text(value: object) -> str | None:
@@ -155,6 +160,7 @@ def _signed_in_on(
         )
         entries.append({
             "device": device.name,
+            "device_hash": identity_hash(device.name),
             "status": status,
             "auth_method": method if method in methods else None,
             "subscription_type": subscription
@@ -238,6 +244,7 @@ def read_accounts(
             read_only = None
         entries.append({
             "id": account.id,
+            "account_hash": identity_hash(account.id),
             "harness": account.harness,
             "plan": safe_text(account.plan),
             "not_tracked": None if readings else usage_readings.NOT_TRACKED.get(account.harness),

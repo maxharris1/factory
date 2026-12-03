@@ -1,4 +1,5 @@
 import gc
+import hashlib
 import json
 import os
 import re
@@ -1143,6 +1144,7 @@ devices:
     assert slots["devices"] == [
         {
             "name": "box",
+            "device_hash": hashlib.sha256(b"box").hexdigest()[:16],
             "slot_max": 3,
             "held": 2,
             "enabled": True,
@@ -1155,6 +1157,7 @@ devices:
         },
         {
             "name": "pc",
+            "device_hash": hashlib.sha256(b"pc").hexdigest()[:16],
             "slot_max": 3,
             "held": 0,
             "enabled": False,

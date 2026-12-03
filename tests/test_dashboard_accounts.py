@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -227,6 +228,7 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
     assert accounts["claude-b"]["signed_in_on"] == [
         {
             "device": "pc",
+            "device_hash": hashlib.sha256(b"pc").hexdigest()[:16],
             "status": "mismatch",
             "auth_method": "claude.ai",
             "subscription_type": "max",
@@ -248,6 +250,7 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
         },
         {
             "device": "mac",
+            "device_hash": hashlib.sha256(b"mac").hexdigest()[:16],
             "status": "signed-out",
             "auth_method": "none",
             "subscription_type": None,
@@ -282,13 +285,13 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
 
 
 ENTRY_KEYS = [
-    "device", "status", "auth_method", "subscription_type", "checked_at", "same_login_as", "command",
+    "device", "device_hash", "status", "auth_method", "subscription_type", "checked_at", "same_login_as", "command",
     "login", "reading", "reading_age", "reading_reason",
     "held", "hold_reason", "signin_supported", "signin_href",
     "refreshed_at", "headroom_pct", "resets_at", "refresh_failure",
 ]
-ACCOUNT_KEYS = ["id", "harness", "plan", "not_tracked", "max_jobs", "paused", "read_only", "signed_in_on",
-                "five_hour_used", "seven_day_used", "headroom", "floor", "running"]
+ACCOUNT_KEYS = ["id", "account_hash", "harness", "plan", "not_tracked", "max_jobs", "paused", "read_only",
+                "signed_in_on", "five_hour_used", "seven_day_used", "headroom", "floor", "running"]
 
 
 def test_an_expected_pair_carries_its_sign_in_state_and_reading_age(tmp_path: Path) -> None:
@@ -400,14 +403,16 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
             ), config, None, NOW - 300)
         accounts = by_id(read_accounts(connection, NOW, config))
     assert accounts["cursor-default"]["signed_in_on"] == [
-        {"device": "box", "status": "signed-out", "auth_method": None, "subscription_type": None,
+        {"device": "box", "device_hash": hashlib.sha256(b"box").hexdigest()[:16], "status": "signed-out",
+         "auth_method": None, "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot",
          "command": "env -u CURSOR_API_KEY -u CURSOR_AUTH_TOKEN -u CURSOR_CONFIG_DIR cursor-agent login",
          "reading": None, "reading_age": None, "reading_reason": None,
          "held": False, "hold_reason": None, "signin_supported": False,
          "signin_href": "settings.html#signin=cursor-default@box",
          "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None},
-        {"device": "pc", "status": "ok", "auth_method": "login", "subscription_type": None,
+        {"device": "pc", "device_hash": hashlib.sha256(b"pc").hexdigest()[:16], "status": "ok",
+         "auth_method": "login", "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot", "command": None,
          "reading": None, "reading_age": None, "reading_reason": None,
          "held": False, "hold_reason": None, "signin_supported": False,
@@ -530,7 +535,8 @@ def test_a_device_that_stops_taking_work_keeps_its_account_sign_in_and_running_j
 
     assert [(a["id"], a["signed_in_on"], a["running"]) for a in accounts] == [(
         "claude-default",
-        [{"device": "box", "status": "signed-out", "auth_method": "none", "subscription_type": None,
+        [{"device": "box", "device_hash": hashlib.sha256(b"box").hexdigest()[:16], "status": "signed-out",
+          "auth_method": "none", "subscription_type": None,
           "checked_at": NOW - 300, "same_login_as": [], "command": "env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude auth login",
           "login": "claude-bot", "reading": "no reading", "reading_age": None,
           "reading_reason": None,

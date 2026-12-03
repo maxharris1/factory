@@ -229,7 +229,7 @@ from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owne
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
-from lib.dashboard_accounts import read_accounts
+from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
 from lib.dashboard_flow import (
@@ -3167,6 +3167,7 @@ def _machines(
         devices.append(
             {
                 "name": _clean(item["name"], DEVICE_NAME_LIMIT),
+                "device_hash": identity_hash(item["name"]),
                 "slot_max": slot_max,
                 "held": held.get(item["name"], 0),
                 "enabled": enabled is True,
