@@ -108,6 +108,7 @@ from lib.followups import (
     FollowupIssueComment,
     FollowupIssueSnapshot,
     OpenTicketRef,
+    has_auto_close_body_marker,
     has_marker,
 )
 from lib.handoff import STATES
@@ -618,13 +619,20 @@ class GitHubReviewActions:
         return tuple(sorted(found))
 
     def close_issue(
-        self, repo: str, number: int, comment: str | None, *, completed: bool = False
+        self,
+        repo: str,
+        number: int,
+        comment: str | None,
+        *,
+        completed: bool = False,
+        body: str | None = None,
     ) -> None:
         if comment is not None:
             self.post_issue_comment(repo, number, comment)
         reason = ("-f", "state_reason=completed") if completed else ()
+        body_arg = ("-f", f"body={body}") if body is not None else ()
         path = f"{_repo_path(repo)}/issues/{_issue_number(number)}"
-        self._call("-X", "PATCH", path, "-f", "state=closed", *reason)
+        self._call("-X", "PATCH", path, "-f", "state=closed", *reason, *body_arg)
 
     def remove_issue_label(self, repo: str, number: int, label: str) -> None:
         try:
@@ -652,8 +660,14 @@ class GitHubReviewActions:
         self._comment_once(ticket.repo, str(_issue_number(number)), body, marker)
 
     def open_issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...] | None:
-        raw = _object(self._json(f"{_repo_path(ticket.repo)}/issues/{_issue_number(number)}"))
+        issue_number = _issue_number(number)
+        raw = _object(self._json(f"{_repo_path(ticket.repo)}/issues/{issue_number}"))
         if raw.get("state") != "open":
+            return None
+        body = raw.get("body")
+        if isinstance(body, str) and has_auto_close_body_marker(
+            body, ticket.repo, issue_number
+        ):
             return None
         return tuple(sorted(_labels([raw.get("labels")])))
 

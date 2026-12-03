@@ -1147,17 +1147,6 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
     )
     connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS followup_close_attempts (
-            repo TEXT NOT NULL,
-            issue_number INTEGER NOT NULL,
-            notice_comment_id TEXT NOT NULL,
-            attempted_at REAL NOT NULL,
-            PRIMARY KEY (repo, issue_number)
-        )
-        """
-    )
-    connection.execute(
-        """
         CREATE TABLE IF NOT EXISTS followup_linear_inventory (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             project_ids TEXT NOT NULL,
@@ -1171,9 +1160,19 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
             delta_started_at REAL,
             delta_after TEXT,
             delta_resumed INTEGER NOT NULL DEFAULT 0,
-            delta_rounds INTEGER NOT NULL DEFAULT 0
+            delta_rounds INTEGER NOT NULL DEFAULT 0,
+            delta_pages INTEGER NOT NULL DEFAULT 0,
+            delta_changed INTEGER NOT NULL DEFAULT 0
         )
         """
+    )
+    _add_missing_columns(
+        connection,
+        "followup_linear_inventory",
+        {
+            "delta_pages": "INTEGER NOT NULL DEFAULT 0",
+            "delta_changed": "INTEGER NOT NULL DEFAULT 0",
+        },
     )
     connection.execute(
         """

@@ -28,7 +28,6 @@ from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
     FollowupCandidateDecision,
-    FollowupCloseAttempt,
     FollowupCloseOutcome,
     FollowupDeferred,
     FollowupFilingGroup,
@@ -55,6 +54,7 @@ from lib.followups import (
     is_auto_close_comment,
     link_comment,
     link_marker,
+    with_auto_close_body_marker,
 )
 from lib.handoff import parse_comment
 from lib.orch_yml import Project
@@ -85,7 +85,13 @@ class FollowupWriteClient(Protocol):
     ) -> str: ...
 
     def close_issue(
-        self, repo: str, number: int, comment: str | None, *, completed: bool = False
+        self,
+        repo: str,
+        number: int,
+        comment: str | None,
+        *,
+        completed: bool = False,
+        body: str | None = None,
     ) -> None: ...
 
 
@@ -965,81 +971,6 @@ class Followups:
                 is not None
             )
 
-    def _close_attempt(
-        self, group: FollowupFilingGroup
-    ) -> FollowupCloseAttempt | None:
-        with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT repo, issue_number, notice_comment_id, attempted_at
-                FROM followup_close_attempts
-                WHERE repo = ? AND issue_number = ?
-                """,
-                (group.repo.lower(), group.issue_number),
-            ).fetchone()
-        if row is None:
-            return None
-        return FollowupCloseAttempt(
-            repo=str(row["repo"]),
-            issue_number=int(row["issue_number"]),
-            notice_comment_id=str(row["notice_comment_id"]),
-            attempted_at=float(row["attempted_at"]),
-        )
-
-    def _record_close_attempt(
-        self,
-        group: FollowupFilingGroup,
-        notice_comment_id: str,
-        attempted_at: float,
-    ) -> bool:
-        repo = group.repo.lower()
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                if self._group_has_unfinished(connection, group):
-                    connection.rollback()
-                    return False
-                if (
-                    connection.execute(
-                        """
-                        SELECT 1 FROM followup_filings
-                        WHERE lower(repo) = ? AND issue_number = ? AND status = 'commented'
-                        LIMIT 1
-                        """,
-                        (repo, group.issue_number),
-                    ).fetchone()
-                    is None
-                ):
-                    connection.rollback()
-                    return False
-                connection.execute(
-                    """
-                    INSERT INTO followup_close_attempts (
-                        repo, issue_number, notice_comment_id, attempted_at
-                    ) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(repo, issue_number) DO UPDATE SET
-                        notice_comment_id = excluded.notice_comment_id,
-                        attempted_at = excluded.attempted_at
-                    """,
-                    (repo, group.issue_number, notice_comment_id, attempted_at),
-                )
-                connection.commit()
-                return True
-            except BaseException:
-                connection.rollback()
-                raise
-
-    def _clear_close_attempt(self, group: FollowupFilingGroup) -> None:
-        with self.connect() as connection:
-            connection.execute(
-                """
-                DELETE FROM followup_close_attempts
-                WHERE repo = ? AND issue_number = ?
-                """,
-                (group.repo.lower(), group.issue_number),
-            )
-            connection.commit()
-
     def _mark_auto_closed(self, group: FollowupFilingGroup) -> int | None:
         repo = group.repo.lower()
         with self.connect() as connection:
@@ -1056,13 +987,6 @@ class Followups:
                     """,
                     (repo, group.issue_number),
                 )
-                connection.execute(
-                    """
-                    DELETE FROM followup_close_attempts
-                    WHERE repo = ? AND issue_number = ?
-                    """,
-                    (repo, group.issue_number),
-                )
                 connection.commit()
                 return cursor.rowcount
             except BaseException:
@@ -1074,21 +998,11 @@ class Followups:
         decision: FollowupCandidateDecision,
         reader: FollowupReadClient,
         *,
-        intake_labels: Collection[str] = (),
         factory_logins: Collection[str] = (),
     ) -> FollowupCloseOutcome | FollowupCandidateDecision | FollowupDeferred:
         group = decision.group
-        attempt = self._close_attempt(group)
-        if attempt is None:
-            return decision
         issue = decision.issue
-        if issue is None or not could_be_auto_closed_by_factory(
-            group,
-            issue,
-            intake_labels=intake_labels,
-            factory_logins=factory_logins,
-        ):
-            self._clear_close_attempt(group)
+        if issue is None or not could_be_auto_closed_by_factory(group, issue):
             return decision
         try:
             comments = reader.list_followup_comments(group.repo, group.issue_number)
@@ -1111,11 +1025,8 @@ class Followups:
             group,
             issue,
             comments,
-            intake_labels=intake_labels,
             factory_logins=factory_logins,
-            close_attempt=attempt,
         ):
-            self._clear_close_attempt(group)
             return decision
         updated = self._mark_auto_closed(group)
         if updated is None:
@@ -1200,13 +1111,9 @@ class Followups:
         deferred: list[FollowupDeferred] = list(selection.deferred)
 
         def record_reconciled(decision: FollowupCandidateDecision) -> None:
-            resolved_labels = self._intake_labels_for(
-                decision.group.repo, label_map, wake_routes
-            )
             outcome = self._reconcile_closed(
                 decision,
                 reader,
-                intake_labels=resolved_labels,
                 factory_logins=factory_logins,
             )
             if isinstance(outcome, FollowupCloseOutcome):
@@ -1240,17 +1147,15 @@ class Followups:
             )
 
         for decision in selection.preserved:
-            if decision.reason == "closed" and decision.issue is not None:
+            if decision.issue is not None and could_be_auto_closed_by_factory(
+                decision.group, decision.issue
+            ):
                 record_reconciled(decision)
             else:
-                if decision.issue is not None and decision.issue.state.lower() == "open":
-                    self._clear_close_attempt(decision.group)
                 preserved.append(decision)
 
         for decision in selection.eligible:
             group = decision.group
-            if decision.issue is not None and decision.issue.state.lower() == "open":
-                self._clear_close_attempt(group)
             writer = _resolve_writer(writer_for, group.repo)
             if writer is None:
                 deferred.append(
@@ -1276,10 +1181,10 @@ class Followups:
             if isinstance(fresh, FollowupDeferred):
                 deferred.append(fresh)
                 continue
-            if fresh.decision.issue is not None and fresh.decision.issue.state.lower() == "open":
-                self._clear_close_attempt(group)
             if not fresh.decision.eligible:
-                if fresh.decision.reason == "closed" and fresh.decision.issue is not None:
+                if fresh.decision.issue is not None and could_be_auto_closed_by_factory(
+                    group, fresh.decision.issue
+                ):
                     record_reconciled(fresh.decision)
                 else:
                     preserved.append(fresh.decision)
@@ -1335,8 +1240,18 @@ class Followups:
                     deferred.append(post_notice)
                     continue
                 if not post_notice.decision.eligible:
-                    preserved.append(post_notice.decision)
+                    if (
+                        post_notice.decision.issue is not None
+                        and could_be_auto_closed_by_factory(
+                            group, post_notice.decision.issue
+                        )
+                    ):
+                        record_reconciled(post_notice.decision)
+                    else:
+                        preserved.append(post_notice.decision)
                     continue
+                assert post_notice.decision.issue is not None
+                latest_issue = post_notice.decision.issue
                 notice_comment_id = posted_comment_id
             else:
                 if not existing_notice.id.strip():
@@ -1349,16 +1264,29 @@ class Followups:
                         )
                     )
                     continue
+                latest_issue = fresh.decision.issue
                 notice_comment_id = existing_notice.id
-            if not self._record_close_attempt(
-                group,
-                notice_comment_id,
-                current_time if now is not None else self.queue.now(),
-            ):
+            if not self._is_group_settled(group):
                 record_unfinished(group)
                 continue
             try:
-                writer.close_issue(group.repo, group.issue_number, None)
+                closed_body = with_auto_close_body_marker(
+                    latest_issue.body, group.repo, group.issue_number, notice_comment_id
+                )
+            except ValueError:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="notice-missing",
+                        detail="auto-close notice comment id is invalid",
+                    )
+                )
+                continue
+            try:
+                writer.close_issue(
+                    group.repo, group.issue_number, None, body=closed_body
+                )
             except Exception as exc:
                 record_write_error(group, exc)
                 continue

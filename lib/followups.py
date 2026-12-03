@@ -83,8 +83,97 @@ def link_marker(comment_id: str) -> str:
     return f"<!-- orch-followup-link verdict={comment_id} -->"
 
 
+_AUTO_CLOSE_NOTICE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+AUTO_CLOSE_BODY_MARKER_PATTERN = re.compile(
+    r"^<!-- orch-followup-autoclosed repo=([^\s]+) issue=([1-9][0-9]*) notice=([A-Za-z0-9_.-]+) -->$"
+)
+_FOLLOWUP_VERDICT_MARKER = re.compile(r"^<!-- orch-followup verdict=\S+ -->$")
+
+
 def auto_close_marker(repo: str, issue_number: int) -> str:
     return f"<!-- orch-followup-autoclose repo={repo.lower()} issue={issue_number} -->"
+
+
+def auto_close_body_marker(repo: str, issue_number: int, notice_comment_id: str) -> str:
+    if (
+        not isinstance(notice_comment_id, str)
+        or _AUTO_CLOSE_NOTICE_ID.fullmatch(notice_comment_id) is None
+    ):
+        raise ValueError(f"invalid auto-close notice comment id: {notice_comment_id!r}")
+    return (
+        f"<!-- orch-followup-autoclosed repo={repo.lower()} "
+        f"issue={issue_number} notice={notice_comment_id} -->"
+    )
+
+
+def auto_close_body_notice_ids(
+    body: str | None, repo: str, issue_number: int
+) -> tuple[str, ...]:
+    expected_repo = repo.lower()
+    found: list[str] = []
+    for line in (body or "").splitlines():
+        match = AUTO_CLOSE_BODY_MARKER_PATTERN.fullmatch(line.strip())
+        if (
+            match is not None
+            and match.group(1) == expected_repo
+            and int(match.group(2)) == issue_number
+        ):
+            found.append(match.group(3))
+    return tuple(dict.fromkeys(found))
+
+
+def has_auto_close_body_marker(body: str | None, repo: str, issue_number: int) -> bool:
+    return bool(auto_close_body_notice_ids(body, repo, issue_number))
+
+
+def with_auto_close_body_marker(
+    body: str, repo: str, issue_number: int, notice_comment_id: str
+) -> str:
+    marker = auto_close_body_marker(repo, issue_number, notice_comment_id)
+    if has_marker(body, marker):
+        return body
+    candidate = f"{body}\n\n{marker}" if body else marker
+    if len(candidate) <= ISSUE_BODY_LIMIT:
+        return candidate
+    lines = body.splitlines()
+    verdict_lines = tuple(
+        dict.fromkeys(
+            line.strip()
+            for line in lines
+            if _FOLLOWUP_VERDICT_MARKER.fullmatch(line.strip()) is not None
+        )
+    )
+    prefix_lines = [
+        line
+        for line in lines
+        if _FOLLOWUP_VERDICT_MARKER.fullmatch(line.strip()) is None
+    ]
+    while prefix_lines and not prefix_lines[-1].strip():
+        prefix_lines.pop()
+    if prefix_lines and prefix_lines[-1].strip() == _CUT_NOTE:
+        prefix_lines.pop()
+        while prefix_lines and not prefix_lines[-1].strip():
+            prefix_lines.pop()
+    prefix = "\n".join(prefix_lines).rstrip()
+    tail_sections = [_CUT_NOTE]
+    if verdict_lines:
+        tail_sections.append("\n".join(verdict_lines))
+    tail_sections.append(marker)
+    tail = "\n\n".join(tail_sections)
+    room = ISSUE_BODY_LIMIT - len(tail) - 2
+    if room <= 0:
+        if len(tail) <= ISSUE_BODY_LIMIT:
+            return tail
+        minimal = (
+            f"{chr(10).join(verdict_lines)}\n\n{marker}" if verdict_lines else marker
+        )
+        return minimal[:ISSUE_BODY_LIMIT]
+    if len(prefix) > room:
+        cut = prefix.rfind("\n", 0, room)
+        trimmed = prefix[: cut if cut > 0 else room].rstrip()
+    else:
+        trimmed = prefix
+    return f"{trimmed}\n\n{tail}" if trimmed else tail
 
 
 def auto_close_comment(repo: str, issue_number: int) -> str:
@@ -392,6 +481,8 @@ class LinearOpenInventoryState:
     delta_after: str | None = None
     delta_resumed: bool = False
     delta_rounds: int = 0
+    delta_pages: int = 0
+    delta_changed: bool = False
 
 
 class LinearOpenInventoryConflict(ValueError):
@@ -404,6 +495,11 @@ class LinearOpenInventoryStore(Protocol):
     def clear(self) -> None: ...
 
     def has_cursor(self, phase: Literal["scan", "delta"], cursor: str) -> bool: ...
+
+    def delta_page_has_changes(
+        self,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+    ) -> bool: ...
 
     def save_state(self, state: LinearOpenInventoryState) -> None: ...
 
@@ -423,7 +519,8 @@ class LinearOpenInventoryStore(Protocol):
         round_number: int,
         cursor: str | None = None,
         reset_cursors: bool = False,
-    ) -> None: ...
+        reset_changed: bool = False,
+    ) -> bool: ...
 
     def finish_scan(
         self,
@@ -490,14 +587,6 @@ class FollowupSweepSchedule:
             retry_at=now + sweep_retry_backoff_seconds(failures),
             failures=failures,
         )
-
-
-@dataclass(frozen=True)
-class FollowupCloseAttempt:
-    repo: str
-    issue_number: int
-    notice_comment_id: str
-    attempted_at: float
 
 
 @dataclass(frozen=True)
@@ -594,62 +683,15 @@ def is_auto_close_comment(
     return comment.author.casefold() in _attributable_logins(issue, factory_logins)
 
 
-def is_auto_close_closer(
-    issue: FollowupIssueSnapshot,
-    comments: Sequence[FollowupIssueComment],
-    group: FollowupFilingGroup,
-    *,
-    factory_logins: Collection[str] = (),
-    own_notice_comment_id: str | None = None,
-) -> bool:
-    if not issue.closed_by or not issue.closed_by.strip():
-        return False
-    closer = issue.closed_by.strip().casefold()
-    if closer in _attributable_logins(issue, factory_logins):
-        return True
-    notice_authors = {
-        comment.author.casefold()
-        for comment in comments
-        if comment.author
-        and (
-            is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
-            or (
-                own_notice_comment_id is not None
-                and comment.id == own_notice_comment_id
-                and _is_exact_auto_close_body(comment.body, group)
-            )
-        )
-    }
-    return closer in notice_authors
-
-
 def could_be_auto_closed_by_factory(
     group: FollowupFilingGroup,
     issue: FollowupIssueSnapshot,
-    *,
-    intake_label: str | None = None,
-    intake_labels: Collection[str] = (),
-    factory_logins: Collection[str] = (),
 ) -> bool:
-    if not has_followup_provenance(group, issue):
-        return False
-    if issue.state.lower() != "closed":
-        return False
-    if issue.comment_count == 0:
-        return False
-    if not issue.closed_by or not issue.closed_by.strip():
-        return False
-    if not (
-        _is_github_bot(issue.closed_by, issue.closed_by_type)
-        or issue.closed_by.strip().casefold() in _attributable_logins(issue, factory_logins)
-    ):
-        return False
-    current_labels = {label.casefold() for label in issue.labels}
-    if current_labels & _promotion_labels(intake_label, intake_labels):
-        return False
-    if current_labels & FOLLOWUP_URGENT_LABELS:
-        return False
-    return True
+    return (
+        has_followup_provenance(group, issue)
+        and has_auto_close_body_marker(issue.body, group.repo, group.issue_number)
+        and issue.comment_count != 0
+    )
 
 
 def can_reconcile_auto_close(
@@ -657,55 +699,20 @@ def can_reconcile_auto_close(
     issue: FollowupIssueSnapshot,
     comments: Sequence[FollowupIssueComment],
     *,
-    intake_label: str | None = None,
-    intake_labels: Collection[str] = (),
     factory_logins: Collection[str] = (),
-    close_attempt: FollowupCloseAttempt | None = None,
 ) -> bool:
-    if (
-        close_attempt is None
-        or close_attempt.repo.lower() != group.repo.lower()
-        or close_attempt.issue_number != group.issue_number
-        or not close_attempt.notice_comment_id.strip()
-    ):
-        return False
-    if not could_be_auto_closed_by_factory(
-        group,
-        issue,
-        intake_label=intake_label,
-        intake_labels=intake_labels,
-        factory_logins=factory_logins,
-    ):
+    if not could_be_auto_closed_by_factory(group, issue):
         return False
     if comment_history_mismatch(issue, comments) is not None:
         return False
-    notice_id = close_attempt.notice_comment_id
-    if not any(
-        comment.id == notice_id and _is_exact_auto_close_body(comment.body, group)
-        for comment in comments
-    ):
+    notice_ids = set(
+        auto_close_body_notice_ids(issue.body, group.repo, group.issue_number)
+    )
+    if not notice_ids:
         return False
-    if not any(
-        is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
-        for comment in comments
-    ):
-        return False
-    if not is_auto_close_closer(
-        issue,
-        comments,
-        group,
-        factory_logins=factory_logins,
-        own_notice_comment_id=notice_id,
-    ):
-        return False
-    return all(
-        is_machine_followup_comment(
-            comment,
-            group,
-            issue,
-            factory_logins=factory_logins,
-            own_notice_comment_id=notice_id,
-        )
+    return any(
+        comment.id in notice_ids
+        and is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
         for comment in comments
     )
 
@@ -808,6 +815,10 @@ def evaluate_followup_issue_guards(
     if github_ref(group.repo, group.issue_number) in referenced_by_open:
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="incoming-dependency", issue=issue
+        )
+    if has_auto_close_body_marker(issue.body, group.repo, group.issue_number):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="already-auto-closed", issue=issue
         )
     return None
 
