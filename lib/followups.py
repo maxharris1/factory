@@ -15,9 +15,9 @@ finds the earlier write instead of repeating it.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
@@ -379,6 +379,66 @@ class OpenTicketRef:
 
 
 @dataclass(frozen=True)
+class LinearOpenInventoryState:
+    project_ids: tuple[str, ...]
+    phase: Literal["scan", "delta"]
+    started_at: float
+    updated_at: float
+    after_cursor: str | None = None
+    pages: int = 0
+    empty_pages: int = 0
+    delta_since: float | None = None
+    delta_started_at: float | None = None
+    delta_after: str | None = None
+    delta_resumed: bool = False
+    delta_rounds: int = 0
+
+
+class LinearOpenInventoryConflict(ValueError):
+    """Raised when a paginated Linear open-ticket inventory repeats a ticket or cursor."""
+
+
+class LinearOpenInventoryStore(Protocol):
+    def load(self) -> LinearOpenInventoryState | None: ...
+
+    def clear(self) -> None: ...
+
+    def has_cursor(self, phase: Literal["scan", "delta"], cursor: str) -> bool: ...
+
+    def save_state(self, state: LinearOpenInventoryState) -> None: ...
+
+    def save_scan_page(
+        self,
+        state: LinearOpenInventoryState,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+        *,
+        cursor: str | None = None,
+    ) -> None: ...
+
+    def save_delta_page(
+        self,
+        state: LinearOpenInventoryState,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+        *,
+        round_number: int,
+        cursor: str | None = None,
+        reset_cursors: bool = False,
+    ) -> None: ...
+
+    def finish_scan(
+        self,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+    ) -> tuple[OpenTicketRef, ...]: ...
+
+    def finish_delta(
+        self,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+        *,
+        round_number: int,
+    ) -> tuple[OpenTicketRef, ...]: ...
+
+
+@dataclass(frozen=True)
 class FollowupCandidateDecision:
     group: FollowupFilingGroup
     eligible: bool
@@ -430,6 +490,14 @@ class FollowupSweepSchedule:
             retry_at=now + sweep_retry_backoff_seconds(failures),
             failures=failures,
         )
+
+
+@dataclass(frozen=True)
+class FollowupCloseAttempt:
+    repo: str
+    issue_number: int
+    notice_comment_id: str
+    attempted_at: float
 
 
 @dataclass(frozen=True)
@@ -532,6 +600,7 @@ def is_auto_close_closer(
     group: FollowupFilingGroup,
     *,
     factory_logins: Collection[str] = (),
+    own_notice_comment_id: str | None = None,
 ) -> bool:
     if not issue.closed_by or not issue.closed_by.strip():
         return False
@@ -542,7 +611,14 @@ def is_auto_close_closer(
         comment.author.casefold()
         for comment in comments
         if comment.author
-        and is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
+        and (
+            is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
+            or (
+                own_notice_comment_id is not None
+                and comment.id == own_notice_comment_id
+                and _is_exact_auto_close_body(comment.body, group)
+            )
+        )
     }
     return closer in notice_authors
 
@@ -584,7 +660,15 @@ def can_reconcile_auto_close(
     intake_label: str | None = None,
     intake_labels: Collection[str] = (),
     factory_logins: Collection[str] = (),
+    close_attempt: FollowupCloseAttempt | None = None,
 ) -> bool:
+    if (
+        close_attempt is None
+        or close_attempt.repo.lower() != group.repo.lower()
+        or close_attempt.issue_number != group.issue_number
+        or not close_attempt.notice_comment_id.strip()
+    ):
+        return False
     if not could_be_auto_closed_by_factory(
         group,
         issue,
@@ -595,17 +679,33 @@ def can_reconcile_auto_close(
         return False
     if comment_history_mismatch(issue, comments) is not None:
         return False
+    notice_id = close_attempt.notice_comment_id
+    if not any(
+        comment.id == notice_id and _is_exact_auto_close_body(comment.body, group)
+        for comment in comments
+    ):
+        return False
     if not any(
         is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
         for comment in comments
     ):
         return False
     if not is_auto_close_closer(
-        issue, comments, group, factory_logins=factory_logins
+        issue,
+        comments,
+        group,
+        factory_logins=factory_logins,
+        own_notice_comment_id=notice_id,
     ):
         return False
     return all(
-        is_machine_followup_comment(comment, group, issue, factory_logins=factory_logins)
+        is_machine_followup_comment(
+            comment,
+            group,
+            issue,
+            factory_logins=factory_logins,
+            own_notice_comment_id=notice_id,
+        )
         for comment in comments
     )
 
@@ -770,6 +870,14 @@ def evaluate_followup_eligibility(
     ):
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="human-comment", issue=issue
+        )
+    if own_notice_comment_id is not None and not any(
+        comment.id == own_notice_comment_id
+        and _is_exact_auto_close_body(comment.body, group)
+        for comment in comments
+    ):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="notice-missing", issue=issue
         )
     return FollowupCandidateDecision(
         group=group, eligible=True, reason="eligible", issue=issue

@@ -272,6 +272,7 @@ def _runtime(
     source.github.warning_sink = source.warn
     source.deferral_sink = dispatcher.record_poll_deferral
     source.terminal_sink = dispatcher.record_terminal
+    source.linear_inventory_store = dispatcher.followups.linear_inventory_store()
     if config.linear_webhook is not None:
         source.linear_dirty = linear_webhook.LinearDirtyQueue(path)
         source.active_tickets = dispatcher.active_job_tickets

@@ -1145,6 +1145,57 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
         )
         """
     )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_close_attempts (
+            repo TEXT NOT NULL,
+            issue_number INTEGER NOT NULL,
+            notice_comment_id TEXT NOT NULL,
+            attempted_at REAL NOT NULL,
+            PRIMARY KEY (repo, issue_number)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_linear_inventory (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            project_ids TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK (phase IN ('scan', 'delta')),
+            started_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            after_cursor TEXT,
+            pages INTEGER NOT NULL DEFAULT 0,
+            empty_pages INTEGER NOT NULL DEFAULT 0,
+            delta_since REAL,
+            delta_started_at REAL,
+            delta_after TEXT,
+            delta_resumed INTEGER NOT NULL DEFAULT 0,
+            delta_rounds INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_linear_inventory_tickets (
+            tracker TEXT NOT NULL,
+            repo TEXT NOT NULL,
+            ticket_key TEXT NOT NULL,
+            body TEXT NOT NULL,
+            delta_round INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tracker, repo, ticket_key)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_linear_inventory_cursors (
+            phase TEXT NOT NULL CHECK (phase IN ('scan', 'delta')),
+            cursor TEXT NOT NULL,
+            PRIMARY KEY (phase, cursor)
+        )
+        """
+    )
 
 
 def _qa_lanes_table(name: str) -> str:
