@@ -2418,3 +2418,133 @@ def test_pre_migration_six_column_signin_holds_migrates_and_preserves_tracks(
             (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
         account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
         assert holds(connection) == [("claude-default", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN)]
+
+
+def _local_probe_setup(tmp_path: Path) -> tuple[MachinesConfig, Path, Path]:
+    home = tmp_path / "home"
+    home.mkdir()
+    path = tmp_path / "local.yml"
+    path.write_text(MISSING_CLI_MACHINES.replace("HOME", str(home)), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    claude.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(claude_reply().decode())}\n", encoding="utf-8")
+    claude.chmod(0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for tool in ("sh", "env", "cat", "cut", "tr"):
+        resolved = shutil.which(tool)
+        assert resolved is not None
+        (tools / tool).symlink_to(resolved)
+    return config_of(path), bin_dir, tools
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    ("success\n", account_doctor.GH_OK),
+    ("none\n", account_doctor.GH_NOT_LOGGED_IN),
+    ("error\n", account_doctor.GH_NOT_LOGGED_IN),
+    ("timeout\n", account_doctor.GH_INCONCLUSIVE),
+    ("gh-local-canary-secret-11\n", account_doctor.GH_INCONCLUSIVE),
+], ids=["success", "none", "error", "timeout", "unexpected-canary"])
+def test_probe_local_classifies_gh_output_without_leaking_canaries(
+    tmp_path: Path, stdout: str, expected: str
+) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(stdout)}\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+
+    assert reading.gh == expected
+    assert "gh-local-canary-secret-11" not in reading.gh
+    assert "gh-local-canary-secret-11" not in repr(reading)
+
+
+def test_probe_local_handles_missing_gh_and_unprobed_repo(tmp_path: Path) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+
+    missing = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert missing.gh == account_doctor.GH_CLI_NOT_FOUND
+
+    unprobed = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo=None)
+    assert unprobed.gh == account_doctor.GH_UNPROBED
+
+
+@pytest.mark.parametrize("legacy_out, code, expected", [
+    ("You are not logged into any GitHub hosts. To log in, run: gh auth login\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("You are not logged into any accounts on github.com\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("Failed to log in to github.com account claude-bot\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("The token in hosts.yml is invalid.\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("Logged in to github.com account claude-bot\n", 0, account_doctor.GH_OK),
+], ids=["no-hosts", "no-accounts", "failed-login", "invalid-token", "logged-in"])
+def test_probe_local_legacy_gh_without_json(tmp_path: Path, legacy_out: str, code: int, expected: str) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--json" ]; then printf \'unknown flag: --json\\n\' >&2; exit 1; fi\n'
+        '  if [ "$arg" = "--help" ]; then printf \'FLAGS\\n  --active\\n  --hostname string\\n\'; exit 0; fi\n'
+        "done\n"
+        f"printf '%s' {shlex.quote(legacy_out)} >&2\n"
+        f"exit {code}\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert reading.gh == expected
+
+
+def test_probe_local_gh_strips_token_vars_and_passes_bot_and_repo(tmp_path: Path) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s|%s|%s\\n' \"${{ORCH_JOB_BOT:-}}\" \"${{GH_REPO:-}}\" "
+        f"\"$(env | cut -d= -f1 | tr '\\n' ' ')\" >> {shlex.quote(str(log))}\n"
+        "printf 'success\\n'\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {
+        "HOME": str(tmp_path / "home"),
+        "PATH": f"{bin_dir}:{tools}",
+        **{name: f"ghp_planted_{name.lower()}" for name in github_app_token.TOKEN_VARIABLES},
+    }
+
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert reading.gh == account_doctor.GH_OK
+    bot, repo, names = log.read_text(encoding="utf-8").strip().split("|", 2)
+    assert (bot, repo) == ("claude-bot", "owner/repo")
+    assert not set(names.split()) & set(github_app_token.TOKEN_VARIABLES)
+
+
+def test_preflight_gh_hold_survives_inconclusive_and_unprobed_passes_and_clears_on_success(tmp_path: Path) -> None:
+    from lib.device_pool import account_loads
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+    account_doctor.hold(connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW)
+
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+    assert account_loads(connection, config, NOW + 120).signed_in_on(config, "pc", "claude") == ["claude-b"]
+
+    account_doctor.run(connection, config, DoctorTransport(), NOW + 180, None)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+    assert account_loads(connection, config, NOW + 180).signed_in_on(config, "pc", "claude") == ["claude-b"]
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "success"))
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+    assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == [
+        "claude-default", "claude-b"]

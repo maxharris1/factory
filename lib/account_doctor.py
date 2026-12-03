@@ -141,6 +141,9 @@ _INCONCLUSIVE = frozenset({NOT_UNDERSTOOD, EXIT_NONZERO})
 _GH_STATES: dict[str, str] = {"success": GH_OK, "none": GH_NOT_LOGGED_IN, "error": GH_NOT_LOGGED_IN}
 _GH_JQ = '[.hosts["github.com"][]? | .state] | first // "none"'
 _GH_UNSET = "".join(f" -u {name}" for name in GH_TOKEN_VARIABLES)
+_GH_LEGACY_NONE = ("not logged into any GitHub hosts", "not logged into any accounts on github.com")
+_GH_LEGACY_ERROR = ("Failed to log in to github.com", "is invalid")
+_GH_JSON_ARGV = ("gh", "auth", "status", "--active", "--hostname", "github.com", "--json", "hosts", "--jq", _GH_JQ)
 NO_IDENTITY = "sign-in names no org and email"
 TOKEN_AUTH = "auth from a token variable, not the account folder"
 CODEX_API_KEY = "api key, not a ChatGPT sign-in"
@@ -468,6 +471,8 @@ def status_script(
     gh_calls: list[str] = []
     if repo:
         assigns = ("" if bot is None else f" ORCH_JOB_BOT={shlex.quote(bot)}") + f" GH_REPO={shlex.quote(repo)}"
+        legacy_none = "|".join(f'*"{marker}"*' for marker in _GH_LEGACY_NONE)
+        legacy_error = "|".join(f'*"{marker}"*' for marker in _GH_LEGACY_ERROR)
         gh_calls.append(
             f"code=0; s=$(env{_GH_UNSET}{assigns} gh auth status --active --hostname github.com "
             f"--json hosts --jq {shlex.quote(_GH_JQ)} </dev/null 2>/dev/null) || code=$?; "
@@ -482,9 +487,9 @@ def status_script(
             "if [ \"$code\" -eq 0 ]; then s=success; "
             "elif [ \"$code\" -eq 127 ]; then s=unclear; "
             "else case \"$o\" in "
-            "*\"not logged into any GitHub hosts\"*|*\"not logged into any accounts on github.com\"*) "
+            f"{legacy_none}) "
             "code=0; s=none;; "
-            "*\"Failed to log in to github.com\"*|*\"is invalid\"*) code=0; s=error;; "
+            f"{legacy_error}) code=0; s=error;; "
             "*) s=unclear;; "
             "esac; fi;; "
             "esac; fi; "
@@ -619,8 +624,60 @@ def _read(harness: Harness, account: str, device: str, code: int, stdout: bytes,
     return _STATUS[harness].parse(account, device, code, stdout, stderr)
 
 
+def _probe_gh_local(device: Device, harness: Harness, environ: Mapping[str, str], repo: str | None) -> str:
+    if not repo:
+        return GH_UNPROBED
+    env = {k: v for k, v in environ.items() if k not in GH_TOKEN_VARIABLES}
+    env["GH_REPO"] = repo
+    if (bot := device.harnesses.get(harness)) is not None:
+        env["ORCH_JOB_BOT"] = bot
+
+    def run(argv: Sequence[str], *, stderr: int) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            timeout=PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+    try:
+        done = run(_GH_JSON_ARGV, stderr=subprocess.DEVNULL)
+        code = done.returncode
+        state = done.stdout.decode("utf-8", errors="replace").strip()
+        if code == 0 or code == COMMAND_NOT_FOUND or state:
+            return parse_gh(code, state)
+        help_text = run(("gh", "auth", "status", "--help"), stderr=subprocess.STDOUT).stdout.decode(
+            "utf-8", errors="replace"
+        )
+        if "--json" in help_text or "--hostname" not in help_text:
+            return parse_gh(code, state)
+        argv = ("gh", "auth", "status", *(["--active"] if "--active" in help_text else ()), "--hostname", "github.com")
+        legacy = run(argv, stderr=subprocess.STDOUT)
+    except FileNotFoundError:
+        return GH_CLI_NOT_FOUND
+    except (OSError, subprocess.TimeoutExpired):
+        return GH_INCONCLUSIVE
+    if legacy.returncode == 0:
+        return GH_OK
+    if legacy.returncode == COMMAND_NOT_FOUND:
+        return GH_CLI_NOT_FOUND
+    output = legacy.stdout.decode("utf-8", errors="replace")
+    if any(marker in output for marker in (*_GH_LEGACY_NONE, *_GH_LEGACY_ERROR)):
+        return GH_NOT_LOGGED_IN
+    return GH_INCONCLUSIVE
+
+
 def _probe_local(
-    device: Device, harness: Harness, account: str, home: str | None, environ: Mapping[str, str]
+    device: Device,
+    harness: Harness,
+    account: str,
+    home: str | None,
+    environ: Mapping[str, str],
+    *,
+    repo: str | None = None,
 ) -> Probe:
     status = _STATUS[harness]
     try:
@@ -635,10 +692,12 @@ def _probe_local(
             check=False,
         )
     except FileNotFoundError:
-        return _read(harness, account, device.name, COMMAND_NOT_FOUND, b"", b"")
+        probe = _read(harness, account, device.name, COMMAND_NOT_FOUND, b"", b"")
     except (OSError, subprocess.TimeoutExpired):
-        return _unreached(account, device.name, harness, NO_REPLY)
-    return _read(harness, account, device.name, done.returncode, done.stdout, done.stderr or b"")
+        return _unreached(account, device.name, harness, NO_REPLY, gh=GH_INCONCLUSIVE if repo else GH_UNPROBED)
+    else:
+        probe = _read(harness, account, device.name, done.returncode, done.stdout, done.stderr or b"")
+    return replace(probe, gh=_probe_gh_local(device, harness, environ, repo))
 
 
 def check_login(
@@ -648,16 +707,22 @@ def check_login(
     harness: str,
     account: str,
     environ: Mapping[str, str],
+    *,
+    repo: str | None = None,
 ) -> None:
     if harness not in _STATUS:
         return
     home = config.account_home(device.name, harness, account)
     if device.local:
-        reading = _probe_local(device, harness, account, home, environ)
+        reading = _probe_local(device, harness, account, home, environ, repo=repo)
     else:
-        [reading] = _probe_accounts(transport, config, device, harness, (account,), drop_profile_login=home is not None)
+        [reading] = _probe_accounts(
+            transport, config, device, harness, (account,), drop_profile_login=home is not None, repo=repo
+        )
     if reading.detail == NOT_LOGGED_IN:
         raise SignedOut(account, device.name, harness, reading.detail)
+    if reading.gh in GH_FAILURES:
+        raise SignedOut(account, device.name, harness, reading.gh)
 
 
 def _rule(probe: Probe) -> _Rule:
