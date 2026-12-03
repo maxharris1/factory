@@ -181,6 +181,7 @@ BACKOFF_SECONDS = 300.0
 SECONDARY_BACKOFF_SECONDS = 60.0
 SECONDARY_BACKOFF_MAX_SECONDS = 300.0
 RATE_RESET_GRACE_SECONDS = 5.0
+RATE_WINDOW_SECONDS = 3600.0
 RATE_SHED_FRACTION = 0.20
 RATE_PAUSE_REMAINING = 50
 MAX_POLL_INTERVAL_SECONDS = 120.0
@@ -301,14 +302,6 @@ class RateWindow:
     limit: int
     remaining: int
     reset_epoch: float
-
-
-@dataclass
-class _QuotaState:
-    window: RateWindow
-    reported: int
-    sent_at: int
-    settled_spent: int = 0
 
 
 Account = str | None
@@ -531,6 +524,27 @@ class _Prewarm:
     factory_seconds: float
     factory_error: Exception | None
     chunks: list[_ProbeChunk]
+
+
+@dataclass(frozen=True)
+class _InFlightCall:
+    seq: int
+    started_reset: float | None
+    started_wall: float
+
+
+@dataclass(frozen=True)
+class _HeaderlessSpend:
+    finish_seq: int
+    cost: int
+    started_reset: float | None
+    started_wall: float
+
+
+@dataclass(frozen=True)
+class _ReportedWindow:
+    window: RateWindow
+    seq: int
 
 
 class _RepoBusyTime:
@@ -1067,12 +1081,13 @@ class LivePollSource:
         self._closed_reads: set[tuple[str, str]] = set()
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
-        self._quota_states: dict[Account, _QuotaState] = {}
-        self._quota_inflight: dict[Account, set[int]] = {}
         self._gh_cache_lock = threading.Lock()
         self._gh_cache_seq = 0
         self._gh_cache_inflight: dict[tuple[str, ...], set[int]] = {}
-        self._quota_debits: dict[Account, list[tuple[int, int]]] = {}
+        self._reported: dict[Account, _ReportedWindow] = {}
+        self._headerless_spends: dict[Account, list[_HeaderlessSpend]] = {}
+        self._in_flight: dict[Account, set[int]] = {}
+        self._reconcile_reset: dict[Account, float] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
         self._read_seq = 0
@@ -3376,26 +3391,29 @@ class LivePollSource:
         call = list(argv)
         name = _gh_source(call)
         began = self.clock()
-        sent_at = self._begin_call(LOGIN)
+        in_flight = self._next_seq(LOGIN)
         try:
-            result = self.gh_runner(call, timeout)
-        except subprocess.TimeoutExpired:
-            name = self._write_ticket or _gh_ticket(call)
-            self._end_call(LOGIN, sent_at)
-            raise
-        except BaseException:
-            self._end_call(LOGIN, sent_at)
-            raise
-        finally:
+            try:
+                result = self.gh_runner(call, timeout)
+            except subprocess.TimeoutExpired:
+                name = self._write_ticket or _gh_ticket(call)
+                raise
+            finally:
+                if self.cycle_clock is not None:
+                    self.cycle_clock.add_source(name, self.clock() - began)
+            route = _call_route(call)
+            kind = "graphql" if route.endswith(" graphql") else "billed"
+            with self._state_lock:
+                reconcile = self._record_quota(
+                    LOGIN, None, 1 if kind == "billed" else 0, in_flight
+                )
+            if reconcile:
+                self._probe_rate_window(LOGIN, deadline=began + timeout)
             if self.cycle_clock is not None:
-                self.cycle_clock.add_source(name, self.clock() - began)
-        route = _call_route(call)
-        kind = "graphql" if route.endswith(" graphql") else "billed"
-        with self._state_lock:
-            self._record_quota(LOGIN, sent_at, None, 1 if kind == "billed" else 0)
-        if self.cycle_clock is not None:
-            self.cycle_clock.add_call(route, kind)
-        return result
+                self.cycle_clock.add_call(route, kind)
+            return result
+        finally:
+            self._finish_seq(LOGIN, in_flight.seq)
 
     def _account(self, argv: list[str]) -> Account:
         if self.config.poller_reads_app is None or _call_route(argv) in LOGIN_ONLY_READ_ROUTES:
@@ -3407,17 +3425,23 @@ class LivePollSource:
         account = self._account(argv)
         cache_entry = _gh_cache_key(argv)
         cache_key = None if cache_entry is None else cache_entry[0]
-        active_seq: int | None = self._admit(account)
+        deadline = self.clock() + self.read_deadline_seconds
+        call: _InFlightCall | None = self._admit(account, deadline=deadline)
         cli_cache_seq: int | None = None
         try:
             self._check_hangs("github")
             route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
             with self._timed(_gh_source(argv)):
-                deadline = self.clock() + self.read_deadline_seconds
                 attempt = 1
                 while True:
+                    budget = self._require_budget()
                     left = deadline - self.clock()
-                    timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
+                    if left <= 0:
+                        self._hung("github")
+                        raise RetryablePollSourceError(
+                            f"{route} timed out after {attempt} attempts"
+                        )
+                    timeout = min(self.gh_call_timeout_seconds, left, budget)
                     started_wall = self.wall()
                     cli_cache_seq = None
                     started_cache_replayed = False
@@ -3440,8 +3464,8 @@ class LivePollSource:
                     except subprocess.TimeoutExpired:
                         self._leave_gh_cache(cache_key, cli_cache_seq)
                         cli_cache_seq = None
-                        self._end_call(account, active_seq)
-                        active_seq = None
+                        self._finish_seq(account, call.seq)
+                        call = None
                         self._require_budget()
                         pause = GH_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
                         if attempt >= GH_CALL_ATTEMPTS or deadline - self.clock() <= pause:
@@ -3460,21 +3484,22 @@ class LivePollSource:
                             account,
                             result,
                             started_wall,
-                            active_seq,
+                            call,
                             cache_entry,
                             cli_cache_seq,
                             started_cache_replayed,
+                            deadline=deadline,
                         )
-                        active_seq = None
+                        call = None
                         cli_cache_seq = None
                         return result
                     self.sleep(pause)
                     attempt += 1
-                    active_seq = self._admit(account)
+                    call = self._admit(account, deadline=deadline)
         finally:
             self._leave_gh_cache(cache_key, cli_cache_seq)
-            if active_seq is not None:
-                self._end_call(account, active_seq)
+            if call is not None:
+                self._finish_seq(account, call.seq)
 
     def _enter_gh_cache(
         self, cache_key: tuple[str, ...], started_wall: float
@@ -3499,87 +3524,71 @@ class LivePollSource:
                 if not inflight:
                     del self._gh_cache_inflight[cache_key]
 
-    def _admit(self, account: Account) -> int:
-        with self._state_lock:
-            left = self._backoffs.get(account, 0.0) - self.clock()
-            if left > 0:
-                raise QuotaDeferred(f"GitHub rate-limit backoff is active ({left:.0f}s left)")
-            window = self._gate_window(account)
-            state = quota_state(window, self.wall())
-            if state == "pause":
-                if not self._throttled:
-                    self._throttled = True
-                    if self.warning_sink is not None:
-                        self.warning_sink(
-                            f"github throttle: core {window.remaining}/{window.limit} left; "
-                            + self._reads_paused(window.reset_epoch - self.wall(), "reset")
-                        )
-                raise QuotaDeferred(
-                    f"GitHub core quota at the floor ({window.remaining}/{window.limit} left)"
+    def _needs_reconcile(self, account: Account, window: RateWindow | None) -> bool:
+        flagged = self._reconcile_reset.get(account)
+        if flagged is None:
+            return False
+        if flagged <= self.wall():
+            del self._reconcile_reset[account]
+            return False
+        return window is not None and window.reset_epoch == flagged
+
+    def _admit(self, account: Account, *, deadline: float | None = None) -> _InFlightCall:
+        reconciled = False
+        while True:
+            with self._state_lock:
+                left = self._backoffs.get(account, 0.0) - self.clock()
+                if left > 0:
+                    raise QuotaDeferred(f"GitHub rate-limit backoff is active ({left:.0f}s left)")
+                window = self._gate_window(account)
+                state = quota_state(window, self.wall())
+                clock = self.cycle_clock
+                shedding = (
+                    state == "shed"
+                    and clock is not None
+                    and clock.open_phase in LOW_PRIORITY_PHASES
                 )
-            clock = self.cycle_clock
-            if state == "shed" and clock is not None and clock.open_phase in LOW_PRIORITY_PHASES:
-                raise QuotaDeferred(
-                    f"shedding {clock.open_phase} reads: GitHub core "
-                    f"{window.remaining}/{window.limit} left"
-                )
-            return self._begin_call(account)
+                if state != "pause" and not shedding:
+                    return self._next_seq(account)
+                if not reconciled and self._needs_reconcile(account, window):
+                    reconciled = True
+                elif state == "pause" and window is not None:
+                    if not self._throttled:
+                        self._throttled = True
+                        if self.warning_sink is not None:
+                            self.warning_sink(
+                                f"github throttle: core {window.remaining}/{window.limit} left; "
+                                + self._reads_paused(window.reset_epoch - self.wall(), "reset")
+                            )
+                    raise QuotaDeferred(
+                        f"GitHub core quota at the floor ({window.remaining}/{window.limit} left)"
+                    )
+                elif window is not None and clock is not None:
+                    raise QuotaDeferred(
+                        f"shedding {clock.open_phase} reads: GitHub core "
+                        f"{window.remaining}/{window.limit} left"
+                    )
+            self._probe_rate_window(account, deadline=deadline)
 
-    def _begin_call(self, account: Account) -> int:
-        with self._state_lock:
-            seq = self._next_seq()
-            self._quota_inflight.setdefault(account, set()).add(seq)
-            return seq
-
-    def _end_call(self, account: Account, sent_at: int) -> None:
-        with self._state_lock:
-            inflight = self._quota_inflight.get(account)
-            if inflight is not None:
-                inflight.discard(sent_at)
-                if not inflight:
-                    del self._quota_inflight[account]
-                    inflight = None
-            window = self._rate_windows.get(account)
-            state = self._quota_states.get(account)
-            if window is None:
-                self._quota_states.pop(account, None)
-                self._prune_quota_debits(account, None, inflight)
-            elif state is None or state.window != window:
-                self._quota_debits.pop(account, None)
-            else:
-                self._prune_quota_debits(
-                    account, state if window.reset_epoch > self.wall() else None, inflight
-                )
-
-    def _prune_quota_debits(
-        self, account: Account, state: _QuotaState | None, inflight: set[int] | None
-    ) -> None:
-        debits = self._quota_debits.get(account)
-        if not debits:
-            return
-        cutoff = min(inflight) if inflight else None
-        kept: list[tuple[int, int]] = []
-        for d_seq, amount in debits:
-            if cutoff is not None and d_seq >= cutoff:
-                kept.append((d_seq, amount))
-            elif state is not None and d_seq > state.sent_at:
-                state.settled_spent += amount
-        if kept:
-            self._quota_debits[account] = kept
-        else:
-            del self._quota_debits[account]
-
-    def _remaining_for(self, account: Account, state: _QuotaState) -> int:
-        overlapping = sum(
-            amount for d_seq, amount in self._quota_debits.get(account, ()) if d_seq > state.sent_at
-        )
-        return max(state.reported - state.settled_spent - overlapping, 0)
-
-    def _next_seq(self) -> int:
+    def _next_seq(self, account: Account) -> _InFlightCall:
         with self._state_lock:
             seq = self._read_seq
             self._read_seq += 1
-            return seq
+            self._in_flight.setdefault(account, set()).add(seq)
+            live = self._live_window(account)
+            return _InFlightCall(seq, None if live is None else live.reset_epoch, self.wall())
+
+    def _finish_seq(self, account: Account, seq: int) -> None:
+        with self._state_lock:
+            self._discard_in_flight(account, seq)
+            self._prune_headerless_spends(account)
+
+    def _discard_in_flight(self, account: Account, seq: int) -> None:
+        in_flight = self._in_flight.get(account)
+        if in_flight is not None:
+            in_flight.discard(seq)
+            if not in_flight:
+                del self._in_flight[account]
 
     def _read(
         self,
@@ -3616,19 +3625,15 @@ class LivePollSource:
         account: Account,
         result: GhResult,
         started_wall: float,
-        seq: int,
+        call: _InFlightCall,
         cache_entry: tuple[tuple[str, ...], float] | None = None,
         cli_cache_seq: int | None = None,
         started_cache_replayed: bool = False,
+        *,
+        deadline: float | None = None,
     ) -> None:
         route = _call_route(argv)
-        status = _status_code(result.stderr)
-        headers: dict[str, str] = dict(result.rate_headers or {})
-        if result.stdout.startswith("HTTP/"):
-            try:
-                status, headers, _ = _included_response(result.stdout)
-            except PollSourceError:
-                pass
+        status, headers = _response_headers(result)
         cacheable = result.returncode == 0 or (
             status is not None and status < 500 and status != 403
         )
@@ -3658,17 +3663,50 @@ class LivePollSource:
             self._leave_gh_cache(cache_key, cli_cache_seq)
         kind = _call_kind(route, status, replayed)
         billed = requests if kind == "billed" else 0
+        limited = result.returncode != 0 and rate_limited(status, result.stdout, result.stderr)
         with self._state_lock:
-            self._record_quota(account, seq, own, billed, replayed=quota_replayed)
+            reconcile = self._record_quota(
+                account, own, billed, call, replayed=quota_replayed
+            )
             if own is not None:
-                self._restore_floor(account, seq)
+                self._restore_floor(account, call.seq)
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
-            if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
+            if not limited:
                 self._throttled = False
-                return
+        if reconcile and not limited:
+            self._probe_rate_window(account, deadline=deadline)
+        if not limited:
+            return
+        self._record_rate_limit(
+            account,
+            route,
+            status,
+            headers,
+            result,
+            call.seq,
+            allow_probe=True,
+            deadline=deadline,
+        )
+
+    def _record_rate_limit(
+        self,
+        account: Account,
+        route: str,
+        status: int | None,
+        headers: Mapping[str, str],
+        result: GhResult,
+        seq: int,
+        *,
+        allow_probe: bool = True,
+        deadline: float | None = None,
+    ) -> None:
         seconds, basis = self._quota_wait(
-            headers.get("retry-after"), account, f"{result.stdout}\n{result.stderr}"
+            headers.get("retry-after"),
+            account,
+            f"{result.stdout}\n{result.stderr}",
+            allow_probe=allow_probe,
+            deadline=deadline,
         )
         with self._state_lock:
             self._backoffs[account] = max(self._backoffs.get(account, 0.0), self.clock() + seconds)
@@ -3702,7 +3740,13 @@ class LivePollSource:
         return f"github reads paused {minutes}m{secs:02d}s until {until} ET ({basis})"
 
     def _quota_wait(
-        self, retry_after: str | None, account: Account, text: str
+        self,
+        retry_after: str | None,
+        account: Account,
+        text: str,
+        *,
+        allow_probe: bool = True,
+        deadline: float | None = None,
     ) -> tuple[float, str]:
         try:
             seconds = float(retry_after)
@@ -3713,8 +3757,8 @@ class LivePollSource:
         basis = "reset"
         with self._state_lock:
             window = self._live_window(account)
-        if window is None:
-            self._probe_rate_window(account)
+        if window is None and allow_probe:
+            self._probe_rate_window(account, deadline=deadline, record_throttle=False)
             basis = "probe"
             with self._state_lock:
                 window = self._live_window(account)
@@ -3733,79 +3777,96 @@ class LivePollSource:
             self._secondary_calm_at[account] = now + wait + SECONDARY_BACKOFF_MAX_SECONDS
         return wait, "secondary"
 
+    def _prune_headerless_spends(self, account: Account) -> None:
+        in_flight = self._in_flight.get(account)
+        if not in_flight:
+            self._headerless_spends.pop(account, None)
+            return
+        spends = self._headerless_spends.get(account)
+        if spends is None:
+            return
+        oldest = min(in_flight)
+        kept = [entry for entry in spends if entry.finish_seq > oldest]
+        if kept:
+            self._headerless_spends[account] = kept
+        else:
+            del self._headerless_spends[account]
+
+    def _overlapping_headerless_spend(
+        self, account: Account, sent_at: int, target: RateWindow, now: float
+    ) -> tuple[int, bool]:
+        total = 0
+        ambiguous = False
+        for spend in self._headerless_spends.get(account, ()):
+            if spend.finish_seq > sent_at:
+                total += spend.cost
+                if _cross_reset_ambiguous(spend.started_reset, spend.started_wall, target, now):
+                    ambiguous = True
+        return total, ambiguous
+
     def _record_quota(
         self,
         account: Account,
-        sent_at: int,
-        own: RateWindow | None,
-        billed: int,
+        window: RateWindow | None,
+        cost: int,
+        call: _InFlightCall,
         *,
         replayed: bool = False,
-    ) -> None:
-        inflight = self._quota_inflight.get(account)
-        if inflight is not None:
-            inflight.discard(sent_at)
-            if not inflight:
-                del self._quota_inflight[account]
-                inflight = None
-        done_seq = self._next_seq()
-        window = self._rate_windows.get(account)
-        state = self._quota_states.get(account)
-        if window is None:
-            self._quota_states.pop(account, None)
-            state = None
-        elif state is None or state.window != window:
-            state = _QuotaState(window, window.remaining, -1)
-            self._quota_states[account] = state
-            self._quota_debits.pop(account, None)
-        spent_any = False
-        if own is None and billed > 0:
-            self._quota_debits.setdefault(account, []).append((done_seq, billed))
-            spent_any = True
-        if own is not None:
-            if window is None or own.reset_epoch > window.reset_epoch:
-                state = _QuotaState(own, own.remaining, -1 if replayed else sent_at)
-                self._prune_quota_debits(account, state, inflight)
-                updated = replace(own, remaining=self._remaining_for(account, state))
-                state.window = updated
-                self._rate_windows[account] = updated
-                self._quota_states[account] = state
-                self._note_core()
-                return
-            if own.reset_epoch < window.reset_epoch:
-                self._prune_quota_debits(
-                    account, state if window.reset_epoch > self.wall() else None, inflight
-                )
-                return
-        if window is None or state is None:
-            self._prune_quota_debits(account, None, inflight)
-            return
-        if window.reset_epoch <= self.wall():
-            self._prune_quota_debits(account, None, inflight)
-            return
-        fresh_report = (
-            own is not None
-            and not replayed
-            and (
-                own.remaining < state.reported
-                or (own.remaining == state.reported and (billed == 0 or own.remaining == 0))
+    ) -> bool:
+        now = self.wall()
+        prev = self._live_window(account)
+        self._discard_in_flight(account, call.seq)
+        try:
+            if window is None:
+                if cost <= 0:
+                    return False
+                reconcile = False
+                if prev is not None:
+                    self._rate_windows[account] = replace(
+                        prev, remaining=max(prev.remaining - cost, 0)
+                    )
+                    self._note_core()
+                    if _cross_reset_ambiguous(call.started_reset, call.started_wall, prev, now):
+                        self._reconcile_reset[account] = prev.reset_epoch
+                        reconcile = True
+                if self._in_flight.get(account):
+                    self._headerless_spends.setdefault(account, []).append(
+                        _HeaderlessSpend(
+                            self._read_seq, cost, call.started_reset, call.started_wall
+                        )
+                    )
+                return reconcile
+            if window.reset_epoch <= now:
+                return False
+            last = self._reported.get(account)
+            if last is not None and window.reset_epoch < last.window.reset_epoch:
+                return False
+            same_reset = last is not None and window.reset_epoch == last.window.reset_epoch
+            if same_reset and window.remaining > last.window.remaining:
+                return False
+            if same_reset and window.remaining == last.window.remaining and (
+                replayed or call.seq <= last.seq or (cost > 0 and window.remaining > 0)
+            ):
+                return False
+            effective_seq = -1 if replayed else call.seq
+            overlap, ambiguous = self._overlapping_headerless_spend(
+                account, effective_seq, window, now
             )
-        )
-        if fresh_report:
-            state.reported = own.remaining
-            state.sent_at = max(sent_at, state.sent_at)
-            state.settled_spent = 0
-        elif own is not None and own.remaining < window.remaining:
-            state.reported = own.remaining
-            state.sent_at = -1
-            state.settled_spent = 0
-        self._prune_quota_debits(account, state, inflight)
-        updated = replace(window, remaining=self._remaining_for(account, state))
-        state.window = updated
-        self._rate_windows[account] = updated
-        self._quota_states[account] = state
-        if fresh_report or updated != window or (own is None and spent_any):
+            estimated = max(window.remaining - overlap, 0)
+            if replayed and prev is not None and prev.reset_epoch == window.reset_epoch:
+                estimated = min(prev.remaining, estimated)
+            self._reported[account] = _ReportedWindow(window, effective_seq)
+            self._rate_windows[account] = replace(window, remaining=estimated)
             self._note_core()
+            if ambiguous:
+                self._reconcile_reset[account] = window.reset_epoch
+                return not replayed
+            flagged = self._reconcile_reset.get(account)
+            if not replayed and flagged is not None and window.reset_epoch >= flagged:
+                del self._reconcile_reset[account]
+            return False
+        finally:
+            self._prune_headerless_spends(account)
 
     def _note_core(self) -> None:
         windows = [w for w in map(self._live_window, self._rate_windows) if w is not None]
@@ -3835,19 +3896,59 @@ class LivePollSource:
         window = self._rate_windows.get(account)
         return window if window is not None and window.reset_epoch > self.wall() else None
 
-    def _probe_rate_window(self, account: Account) -> None:
+    def _probe_timeout(self, deadline: float | None = None) -> float | None:
+        now = self.clock()
+        timeout = self.gh_call_timeout_seconds
+        if deadline is not None:
+            timeout = min(timeout, deadline - now)
+        if self._read_budget.deadline is not None:
+            timeout = min(timeout, self._read_budget.deadline - now)
+        return timeout if timeout > 0 else None
+
+    def _probe_rate_window(
+        self,
+        account: Account,
+        *,
+        deadline: float | None = None,
+        record_throttle: bool = True,
+    ) -> None:
+        timeout = self._probe_timeout(deadline)
+        if timeout is None:
+            return
         read = [*self.gh, "api", "rate_limit"]
         forked = self._for_reads(read, account)
-        if account is not LOGIN:
-            # rate_limit names no owner, so the helper takes it from GH_REPO.
-            forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
-        sent_at: int | None = self._begin_call(account)
+        call = self._next_seq(account)
         try:
+            if account is not LOGIN:
+                forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
             try:
-                result = self._read(read, forked, account, self.gh_call_timeout_seconds)
+                result = self._read(read, forked, account, timeout)
             except (subprocess.TimeoutExpired, OSError):
                 return
             if result.returncode != 0:
+                status, headers = _response_headers(result)
+                own = None
+                if headers.get("x-ratelimit-resource", "core") == "core":
+                    own = _rate_window(
+                        headers.get("x-ratelimit-limit"),
+                        headers.get("x-ratelimit-remaining"),
+                        headers.get("x-ratelimit-reset"),
+                    )
+                if own is not None:
+                    with self._state_lock:
+                        self._record_quota(account, own, 0, call, replayed=False)
+                        self._restore_floor(account, call.seq)
+                if record_throttle and rate_limited(status, result.stdout, result.stderr):
+                    self._record_rate_limit(
+                        account,
+                        _call_route(read),
+                        status,
+                        headers,
+                        result,
+                        call.seq,
+                        allow_probe=False,
+                        deadline=deadline,
+                    )
                 return
             try:
                 core = json.loads(result.stdout)["resources"]["core"]
@@ -3858,11 +3959,9 @@ class LivePollSource:
             window = _rate_window(core.get("limit"), core.get("remaining"), core.get("reset"))
             if window is not None:
                 with self._state_lock:
-                    self._record_quota(account, sent_at, window, 0)
-                sent_at = None
+                    self._record_quota(account, window, 0, call, replayed=False)
         finally:
-            if sent_at is not None:
-                self._end_call(account, sent_at)
+            self._finish_seq(account, call.seq)
 
     def _timed(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.source(name)
@@ -4096,6 +4195,17 @@ def _rate_window(limit: object, remaining: object, reset: object) -> RateWindow 
         return None
 
 
+def _cross_reset_ambiguous(
+    started_reset: float | None,
+    started_wall: float,
+    target: RateWindow,
+    now: float,
+) -> bool:
+    if started_reset is not None:
+        return started_reset < target.reset_epoch
+    return started_wall <= target.reset_epoch - RATE_WINDOW_SECONDS or started_wall < now
+
+
 def _included_response(text: str) -> tuple[int, dict[str, str], str]:
     normalized = text.replace("\r\n", "\n")
     if not normalized.startswith("HTTP/"):
@@ -4113,6 +4223,19 @@ def _included_response(text: str) -> tuple[int, dict[str, str], str]:
         if colon:
             headers[name.strip().lower()] = value.strip()
     return int(status_match.group(1)), headers, body
+
+
+def _response_headers(result: GhResult) -> tuple[int | None, dict[str, str]]:
+    status = _status_code(result.stderr)
+    headers: dict[str, str] = dict(result.rate_headers or {})
+    if result.stdout.startswith("HTTP/"):
+        try:
+            status, included_headers, _ = _included_response(result.stdout)
+        except PollSourceError:
+            pass
+        else:
+            headers.update(included_headers)
+    return status, headers
 
 
 def _object(value: object, source: str) -> dict[str, Any]:
