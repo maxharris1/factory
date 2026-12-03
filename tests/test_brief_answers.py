@@ -7,7 +7,7 @@ import pytest
 from lib.brief import render_brief
 from lib.dispatcher import Comment
 from lib.poll_source import LINEAR_ISSUE_QUERY, LivePollSource
-from tests.test_brief import job as brief_job
+from tests.test_brief import DECISION, job as brief_job
 from tests.test_dispatcher import ANSWERS, BRIEF, GO, QUESTIONS, comment, setup, ticket
 from tests.test_live_poll import FACTORY, FakeGh, config, linear_issue
 
@@ -46,9 +46,9 @@ def test_go_after_answers_quotes_them_in_the_brief(tmp_path: Path, state: str, a
 
     assert queued == action
     decided = text.split("## Decided\n")[1].split("\n## ")[0]
-    assert f"````\n{TRUSTED_TEXT}\n````" in decided
+    assert TRUSTED_TEXT in decided
     assert ANSWERS_URL in decided
-    assert text.count(f"````\n{TRUSTED_TEXT}\n````") == 1
+    assert text.split("## Job data")[0].count(TRUSTED_TEXT) == 1
 
 
 def test_untrusted_answers_not_quoted(tmp_path: Path) -> None:
@@ -60,7 +60,7 @@ def test_untrusted_answers_not_quoted(tmp_path: Path) -> None:
         ),
     )
 
-    assert f"````\n{TRUSTED_TEXT}\n````" in text
+    assert TRUSTED_TEXT in text.split("## Job data")[0]
     assert STRANGER_TEXT not in text
     assert FORGED_TEXT not in text
 
@@ -209,4 +209,29 @@ def test_resumed_plan_quotes_the_answer_that_resumed_it(tmp_path: Path) -> None:
     text = render_brief(resumed, bot="claude-bot", factory_root="/srv/orch/factory", context=None)
     task = text.split("## Method\n")[1].split("## Handoff comment")[0]
 
-    assert task.count(f"````\n{TRUSTED_TEXT}\n````") == 1
+    assert task.count(TRUSTED_TEXT) == 1
+
+
+@pytest.mark.parametrize("action", ["plan", "build"])
+@pytest.mark.parametrize("source", ["retained", "filtered", "evicted"])
+def test_resume_names_only_a_visible_decision(action: str, source: str) -> None:
+    history = [
+        dict(DECISION, choice="Evicted guidance", answer_id="evicted", url=ANSWERS_URL + "/evicted"),
+        *(dict(DECISION, choice=f"Ruling {i} " + "港" * 350, answer_id=str(i)) for i in range(8)),
+        dict(DECISION, choice="Another round", answer_id="filtered", url=ANSWERS_URL + "/filtered"),
+        dict(DECISION, choice=TRUSTED_TEXT, answer_id="retained", url=ANSWERS_URL + "/retained"),
+    ]
+    url = ANSWERS_URL + "/" + source
+    text = render_brief(
+        brief_job(
+            action, decisions=history, resume=True,
+            evidence={"instructions": {"cause": "answers", "url": url, "prose": "Resume prose"}},
+            answers=[{"id": source, "url": "https://elsewhere", "prose": "Duplicate"}],
+        ),
+        bot="claude-bot", factory_root="/srv/orch/factory", context=None,
+    ).split("## Job data")[0]
+    method = text.split("## Method")[1].split("## Job")[0]
+    assert f"an `answers` comment from Max or the orchestrator ({url})" in method
+    assert ("Decided" in method) == (source == "retained")
+    assert text.count(TRUSTED_TEXT) == 1
+    assert "Evicted guidance" not in text and "Resume prose" not in text and "Duplicate" not in text

@@ -1,14 +1,18 @@
 import json
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from lib.brief import render_brief
+from lib.brief.common import decided_section
 from lib.dispatch.questions import Decision, decisions_of
 from lib.dispatch.types import CIResult, Comment
 from lib.orchestrate import ClassifiedQuestion, answers_for, questions_comment
 from lib.queue import Job, SQLiteJobQueue
-from tests.test_brief import job as brief_job
+from tests.test_brief import DECISION, job as brief_job
 from tests.test_dispatcher import ANSWERS, BRIEF, GO, QUESTIONS, comment, setup, ticket
 
 T = datetime(2026, 11, 19, 14, tzinfo=timezone.utc).timestamp()
@@ -42,7 +46,9 @@ def decision_rows(queue: SQLiteJobQueue) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def answered(tmp_path: Path, answer_body: str, *, answerer: str = "grok-login"):
+def answered(
+    tmp_path: Path, answer_body: str, *, answerer: str = "grok-login", question_body: str = QUESTIONS_BODY
+):
     dispatcher, queue = setup(tmp_path, now=[T + 100])
     base = (
         comment("brief-1", BRIEF, author="grok-login", created_at=T + 1),
@@ -52,7 +58,7 @@ def answered(tmp_path: Path, answer_body: str, *, answerer: str = "grok-login"):
     build = queue.claim("claude")
     assert build is not None and build.request.action == "build"
     queue.finish(build.id, owner="claude", handoff_comment_id="questions-1")
-    question = comment("questions-1", QUESTIONS_BODY, author="claude-login", created_at=T + 3)
+    question = comment("questions-1", question_body, author="claude-login", created_at=T + 3)
     dispatcher.process(replace(ticket(*base, question), pr_number="7"))
     wake = queue.claim("grok")
     assert wake is not None and wake.request.action == "clarify"
@@ -112,14 +118,14 @@ def test_resumed_build_brief_quotes_the_decision_once(tmp_path: Path) -> None:
 
     text = render(resumed)
     decided = text.split("## Decided\n")[1].split("\n## ")[0]
-    assert f"````\n{QUESTION_TEXT}\n````" in decided
-    assert "Options offered: `CSV`, `JSON`" in decided
-    assert f"````\n{CHOICE}\n````" in decided
+    assert QUESTION_TEXT in decided
+    assert "Options offered" not in decided
+    assert CHOICE in decided
     assert f"Answered by `grok-login` at 2026-11-19 14:03 UTC ({ANSWERS_URL})" in decided
     assert "do not ask" in decided
     assert NOT_BLOCKING not in decided
     assert "The `answers` comments from Max or the orchestrator" not in text
-    assert text.count(f"````\n{CHOICE}\n````") == 1
+    assert text.partition("## Job data")[0].count(CHOICE) == 1
     assert "(quoted in the Decided section)" in text
 
 
@@ -160,7 +166,7 @@ def test_next_round_review_and_fix_briefs_carry_the_decision(tmp_path: Path) -> 
 
     for text in (review_text, fix_text):
         decided = text.split("## Decided\n")[1].split("\n## ")[0]
-        assert f"````\n{CHOICE}\n````" in decided
+        assert CHOICE in decided
     assert NOT_BLOCKING in review_text
     assert "a `[follow-up]` at most" in review_text
     assert NOT_BLOCKING not in fix_text
@@ -180,9 +186,89 @@ def test_malformed_decisions_are_skipped() -> None:
     text = render(brief_job("build", decisions=[{"question": 1}, "x", good]))
 
     decided = text.split("## Decided\n")[1].split("\n## ")[0]
-    assert "Options offered: none recorded" in decided
     assert "Answered by `grok-login` at 2026-11-19 14:00 UTC." in decided
-    assert decided.count("Choice:") == 1
+    assert decided.count("Answered by") == 1
+
+
+def test_decided_filters_only_unguided_choices() -> None:
+    empty = [
+        " ", " Another round ", "Another round:", "Another round: /go",
+        "Another round: Go.", "Another round from Mission Control.",
+    ]
+    entries = [dict(DECISION, choice=choice) for choice in empty]
+    entries.extend(dict(DECISION, question="", choice=choice) for choice in ("/go", "Go."))
+    assert decided_section({"decisions": entries}, reviewer=False) is None
+
+    guided = "Another round: fix f-3"
+    entries.append(dict(DECISION, choice=guided))
+    section = decided_section({"decisions": entries}, reviewer=False)
+    assert section.count("Answered by") == 1
+    assert guided in section
+    assert "omitted" not in section.lower()
+
+
+@pytest.mark.parametrize(
+    ("question", "reply", "expected"),
+    [
+        (
+            "**Question**\nShip now (Go) or hold for #12 (Hold)?",
+            ANSWERS.replace("Answers.", "Go"),
+            ["Ship now (Go) or hold for #12 (Hold)?", "Ruling: Go"],
+        ),
+        (
+            "**Restatement**\nExport orders.\n\n**Questions**\n"
+            "- [default-able] Which delimiter?\n  Default: Tab\n"
+            "- [default-able] Which encoding?\n  Default: UTF-8",
+            ANSWERS.replace("Answers.", "Go."),
+            ["Which delimiter?\n  Default: Tab", "Which encoding?\n  Default: UTF-8", "Ruling: Go."],
+        ),
+        (
+            "**Questions**\n- [default-able] Tab or comma?\n  Default: Tab",
+            answers_for([("Tab or comma?", "Go.")]),
+            ["Tab or comma?", "Options: Tab", "Ruling: Go."],
+        ),
+    ],
+    ids=["go-or-hold", "accepted-defaults", "paired-answer-default"],
+)
+def test_resumed_brief_keeps_go_ruling(tmp_path: Path, question: str, reply: str, expected: list[str]) -> None:
+    _, queue, _ = answered(tmp_path, reply, question_body=QUESTIONS.replace("Questions.", question))
+    resumed = queue.claim("claude")
+    assert resumed is not None
+    method, _, section = render(resumed).partition("## Decided\n")
+    assert "It is quoted in the Decided section" in method
+    quoted = section.partition("\n## ")[0]
+    for line in expected:
+        assert line in quoted
+
+
+def test_long_decision_preserves_the_ruling_and_late_citations_inside_the_fence() -> None:
+    ruling = "Retain the literal ````` delimiter.\n## Embedded heading"
+    question = "**Which format?**\n- Rejected option\n> " + "stop history " * 100 + "f-31 ac-2"
+    choice = ruling + " because " + "reason " * 200 + "qa-9 and f-31, never xf-91 or qa-4x"
+    entry = dict(DECISION, question=question, choice=choice, url=ANSWERS_URL, answered_at=T)
+    section = decided_section({"decisions": [entry]}, reviewer=False)
+    entry_text = section.split("\n\n", 1)[1]
+
+    assert len(entry_text) <= 600
+    opening, body, closing = re.search(r"(?ms)^(`{4,})\n(.*?)\n(`+)$(?!`)", entry_text).groups()
+    assert opening == closing and len(opening) > 5
+    assert ruling in body
+    assert "Which format?" in body
+    assert all(body.count(token) == 1 for token in ("f-31", "ac-2", "qa-9"))
+    assert all(noise not in body for noise in ("Rejected option", "stop history", "f-91", "qa-4"))
+    assert f"Answered by `max` at 2026-11-19 14:00 UTC ({ANSWERS_URL})" in entry_text
+
+
+def test_decided_keeps_every_citation_that_fits_with_a_short_ruling() -> None:
+    ids = [f"f-{i}" for i in range(1, 103)]
+    question = "Proceed?\n> " + " ".join(ids)
+    item = dict(DECISION, question=question, choice="Yes")
+    section = decided_section({"decisions": [item]}, reviewer=True)
+    entry = section.split("\n\n", 1)[1]
+
+    assert len(entry) <= 600
+    assert "Yes" in entry
+    assert re.findall(r"\bf-\d+\b", entry) == ids
 
 
 def test_brief_without_decisions_has_no_decided_section() -> None:
@@ -300,7 +386,7 @@ def test_fenced_example_records_one_decision_and_brief(tmp_path: Path) -> None:
     resumed = queue.claim("claude")
     assert resumed is not None
     decided = render(resumed).split("## Decided\n")[1].split("\n## ")[0]
-    assert decided.count("Choice:") == 1
+    assert decided.count("Answered by") == 1
     assert "Disable audit logs?" in decided
 
 
