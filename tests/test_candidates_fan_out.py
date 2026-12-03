@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from email.utils import formatdate
+from unittest.mock import patch
 
 import pytest
 
@@ -1852,6 +1853,41 @@ def test_replayed_equal_remaining_report_does_not_erase_legitimate_spend(
         assert h.clock.end().endswith(f"; core 50/5000 resets {expected_minutes}m")
         with pytest.raises(QuotaDeferred):
             h.spawn("3", lambda: h.charge(headered=False)).join()
+
+
+@pytest.mark.parametrize(("status", "initial_remaining"), [(304, 53), (200, 54)])
+def test_dated_ttl_replay_within_slack_defers_at_quota_floor(
+    status: int, initial_remaining: int,
+) -> None:
+    with _StagedQuotaHarness(initial_remaining=initial_remaining) as h:
+        h.spawn_factory(lambda argv: h.factory_reply(200, argv, date_wall=WALL)).join()
+        h.set_wall(WALL + 61)
+        h.next_cycle()
+        cached: GhResult
+
+        def fetch_factory(argv: list[str]) -> GhResult:
+            nonlocal cached
+            cached = h.factory_reply(status, argv, date_wall=WALL + 61)
+            return cached
+
+        h.spawn_factory(fetch_factory).join()
+        assert h.remaining == 52
+        h.spawn("1", lambda: h.charge(headered=False)).join()
+
+        h.set_wall(WALL + 62)
+        with patch.object(h.poller, "gh_runner", return_value=cached) as replay:
+            (read,) = h.poller.factory_reads()
+            replay.assert_called_once()
+        assert read.reason is None
+        assert h.remaining == 51
+        assert h.clock.end().endswith("; core 51/5000 resets 9m")
+
+        h.spawn("2", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 50
+        assert h.clock.end().endswith("; core 50/5000 resets 9m")
+        with pytest.raises(QuotaDeferred):
+            h.spawn("3", lambda: h.charge(headered=False)).join()
+        assert h.remaining == 50
 
 
 def test_stale_in_flight_304_does_not_erase_legitimate_spend() -> None:
