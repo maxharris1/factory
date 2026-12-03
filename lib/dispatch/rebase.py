@@ -120,6 +120,9 @@ class RebaseStep:
     approve_comment_id: str | None = None
     onto_from: str | None = None
     parent_head: str | None = None
+    handoff_approved_head: str | None = None
+    handoff_approve_comment_id: str | None = None
+    handoff_review_round: int | None = None
 
     @property
     def review_round(self) -> int:
@@ -140,6 +143,26 @@ def newest_rebase(connection: sqlite3.Connection, key: tuple[str, str]) -> Rebas
     if detail.get("kind") != "rebase":
         return None
     return RebaseStep(**detail["rebase"])
+
+
+def _snapshot_handoff_approval(
+    connection: sqlite3.Connection, repo: str, ticket_id: str
+) -> dict[str, object]:
+    handoff = connection.execute(
+        """
+        SELECT comment_id, approved_head, review_round
+        FROM handoff_approvals
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (repo.lower(), ticket_id),
+    ).fetchone()
+    if handoff is None:
+        return {}
+    return {
+        "handoff_approved_head": str(handoff["approved_head"]),
+        "handoff_approve_comment_id": str(handoff["comment_id"]),
+        "handoff_review_round": int(handoff["review_round"]),
+    }
 
 
 def _on_base(ticket: TrackedTicket, base: str) -> TrackedTicket:
@@ -288,10 +311,12 @@ class RebaseMixin:
             "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
         ).fetchone() is not None:
             return False
-        cleared = {}
+        cleared: dict[str, object] = {}
         if row["workflow_state"] in LEAVES_MERGE_QUEUE:
             cleared = {name: row[name] for name in APPROVAL}
             self._clear_approval(connection, ticket, "retarget")
+        elif row["workflow_state"] == "handed-off":
+            cleared = _snapshot_handoff_approval(connection, ticket.repo, ticket.ticket_id)
         self._queue_rebase_fix(
             connection,
             ticket,

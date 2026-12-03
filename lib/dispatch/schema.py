@@ -290,6 +290,18 @@ class StateSchema:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS handoff_approvals (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    approved_head TEXT NOT NULL,
+                    review_round INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (repo, ticket_id)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS external_ship_intents (
                     repo TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,

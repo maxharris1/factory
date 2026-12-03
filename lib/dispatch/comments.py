@@ -95,6 +95,7 @@ class CommentsMixin:
             self._requeue_refused_reviews(ticket)
             self._review_after_green_rerun(ticket)
             self.ship.reconcile_handoff(self._polled.get(key, ticket))
+            self.ship.ensure_handed_off_qa(self._polled.get(key, ticket))
         except BaseException as error:
             try:
                 self.ship.settle_external_ships(ticket)

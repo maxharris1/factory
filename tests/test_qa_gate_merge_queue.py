@@ -204,3 +204,113 @@ def test_repeated_merged_observation_after_retarget_carry_keeps_merged_head_qa_q
 
     assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(2), "queued")]
     assert board.state("42")["merged_head"] == sha(2)
+
+
+def _linear_poll_source(
+    board: Board,
+    ticket_id: str,
+    merged_head: str,
+    *,
+    pr_number: str = "12",
+) -> LivePollSource:
+    from lib.orch_yml import LinearConfig
+    from lib.poll_source import HTTPResult
+    from tests.test_live_poll import FACTORY, FakeGh, linear_issue, linear_search_page
+
+    gh = FakeGh(FACTORY.format(tickets="linear", ship="handoff"))
+    gh.head = merged_head
+    gh.pull = {"merged": True, "html_url": f"https://github.com/{REPO}/pull/{pr_number}"}
+    gh.branch_pulls = [{"number": int(pr_number), "state": "closed"}]
+
+    def transport(url, headers, body, timeout):
+        del url, headers, timeout
+        issue = linear_issue(identifier=ticket_id)
+        if json.loads(body)["query"].startswith("query FactoryPoll"):
+            return linear_search_page([issue])
+        return HTTPResult(200, json.dumps({"data": {"issue": issue}}))
+
+    project = Project(repo=REPO, factory_ref="main", linear_project_ids=frozenset({"project-1"}))
+    return LivePollSource(
+        OrchConfig(
+            poll_seconds=60,
+            projects=(project,),
+            linear=LinearConfig("LINEAR_KEY"),
+        ),
+        environ={"LINEAR_KEY": "key"},
+        gh_runner=gh,
+        linear_transport=transport,
+        terminal_sink=board.dispatcher.record_terminal,
+    )
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+def test_linear_first_observed_merge_preserves_held_merged_head_qa(
+    tmp_path: Path, cached: bool
+) -> None:
+    from lib.dispatch.constants import LINEAR_HANDOFF_QUERY
+    from lib.dispatch.types import TicketRef
+    from lib.factory_md import HoldConfig
+
+    board = Board(
+        tmp_path,
+        ship="handoff",
+        finish_line=None,
+        hold=HoldConfig(paths=("db/**",)),
+    )
+    board.factory = replace(board.factory, tickets="linear", qa=qa_config(gate="report"))
+    pr = board.open("AUT-42", sha(1))
+    pr.changed_files = ("db/migration.sql",)
+    board.go(pr, "go-42")
+    board.poll()
+    board.finish("claude")
+    board.ready(pr, sha(1), body=scenarios("qa-1"))
+    board.poll()
+    assert board.jobs("qa") == []
+
+    board.finish("codex")
+    board.approve(pr)
+    board.poll()
+    assert board.state("AUT-42")["workflow_state"] == "awaiting-ok"
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(1), "queued")]
+
+    board.dispatcher._polled.clear()
+    source = _linear_poll_source(board, "AUT-42", sha(1))
+    if cached:
+        source.linear_candidates(LINEAR_HANDOFF_QUERY)
+    assert source.tracked_tickets((TicketRef(REPO, "AUT-42", "linear"),)) == ()
+
+    assert board.state("AUT-42")["workflow_state"] == "merged"
+    assert board.state("AUT-42")["merged_head"] == sha(1)
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(1), "queued")]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+def test_linear_first_observed_merge_cancels_stale_head_qa_when_newer_head_merged(
+    tmp_path: Path, cached: bool
+) -> None:
+    from lib.dispatch.constants import LINEAR_HANDOFF_QUERY
+    from lib.dispatch.types import TicketRef
+
+    board = Board(tmp_path, ship="handoff", finish_line=None)
+    board.factory = replace(board.factory, tickets="linear", qa=qa_config(gate="report"))
+    pr = board.open("AUT-42", sha(1))
+    board.go(pr, "go-42")
+    board.poll()
+    board.finish("claude")
+    board.ready(pr, sha(1), body=scenarios("qa-1"))
+    board.poll()
+    board.finish("codex")
+    board.approve(pr)
+    board.poll()
+    assert board.state("AUT-42")["workflow_state"] == "handed-off"
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(1), "queued")]
+
+    board.dispatcher._polled.clear()
+    source = _linear_poll_source(board, "AUT-42", sha(2))
+    if cached:
+        source.linear_candidates(LINEAR_HANDOFF_QUERY)
+    assert source.tracked_tickets((TicketRef(REPO, "AUT-42", "linear"),)) == ()
+
+    assert board.state("AUT-42")["workflow_state"] == "merged"
+    assert board.state("AUT-42")["merged_head"] == sha(2)
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(1), "cancelled")]

@@ -194,30 +194,71 @@ def test_red_ci_on_a_carry_candidate_takes_the_ci_fix_path(tmp_path: Path) -> No
 def test_retarget_carry_enqueues_report_mode_qa_for_approved_states(
     tmp_path: Path, state: str
 ) -> None:
-    carry = Carry(tmp_path, state, UNCHANGED)
-    if state == "handed-off":
-        with carry.queue.connect() as connection:
-            connection.execute(
-                "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status) "
-                "VALUES (?, '501', 'approve-1', ?, 'handoff', 'completed')",
-                (STACK_REPO.lower(), FROM_HEAD),
+    if state == "merge-queue":
+        carry = Carry(tmp_path, state, UNCHANGED)
+        queue, github, dispatcher = carry.queue, carry.github, carry.dispatcher
+        ticket = carry._shipped(ready_on(tmp_path, github, NEW_HEAD))
+    else:
+        queue, github, dispatcher = wired(tmp_path, state="review")
+        dispatcher.rebase_classifier = lambda repo, base, last, head: RebaseScope(
+            last, sha(5), NEW_BASE
+        )
+        dispatcher.retarget_delta = Delta(UNCHANGED)
+        queue.enqueue(
+            JobRequest(
+                repo=STACK_REPO,
+                ticket_id="501",
+                action="review",
+                recipient="codex",
+                source_comment_id="ready-1",
+                timeout_seconds=600,
+                head=FROM_HEAD,
+                detail=json.dumps({"action": "review", "round": "2/3"}),
+            ),
+            dedupe_key="review-r2",
+        )
+        review = queue.claim("codex")
+        queue.finish(review.id, owner="codex", handoff_comment_id="approve-1")
+        initial = polled_child(tmp_path, github)
+        dispatcher.process(
+            replace(
+                initial,
+                stack=None,
+                comments=(*initial.comments, APPROVE),
+                factory=replace(initial.factory, ship="handoff", finish_line=None),
+                ci={FROM_HEAD: GREEN},
             )
-            connection.commit()
-    ticket = ready_on(tmp_path, carry.github, NEW_HEAD)
+        )
+        assert outcome(queue, "approve-1") == "handed-off"
+        land(github)
+        retarget_poll = polled_child(tmp_path, github)
+        dispatcher.process(
+            replace(
+                retarget_poll,
+                factory=replace(retarget_poll.factory, ship="handoff", finish_line=None),
+                ci={FROM_HEAD: GREEN},
+            )
+        )
+        (rebase,) = rebases(queue)
+        assert rebase["rebase"]["from_state"] == "handed-off"
+        fix = queue.claim("claude")
+        queue.finish(fix.id, owner="claude", handoff_comment_id="ready-9")
+        ticket = ready_on(tmp_path, github, NEW_HEAD)
+
     ready_comment = replace(ticket.comments[-1], body=ticket.comments[-1].body + "\n" + scenarios("qa-1"))
     ticket = replace(
-        carry._shipped(ticket),
+        ticket,
         comments=(*ticket.comments[:-1], ready_comment),
-        factory=replace(ticket.factory, ship="handoff", qa=qa_config(gate="report")),
+        factory=replace(ticket.factory, ship="handoff", finish_line=None, qa=qa_config(gate="report")),
         ci={NEW_HEAD: GREEN},
         brief_comment=QA_BRIEF,
         issue_body=ISSUE,
     )
 
-    carry.dispatcher.process(ticket)
+    dispatcher.process(ticket)
 
-    assert outcome(carry.queue, "ready-9") == "retarget-carry"
-    with carry.queue.connect() as connection:
+    assert outcome(queue, "ready-9") == "retarget-carry"
+    with queue.connect() as connection:
         qa_rows = [
             tuple(row)
             for row in connection.execute(
@@ -230,8 +271,16 @@ def test_retarget_carry_enqueues_report_mode_qa_for_approved_states(
                 "SELECT head, state FROM jobs WHERE action = 'qa' AND head = ?", (NEW_HEAD,)
             )
         ]
+        handoff_rows = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT comment_id, approved_head, review_round FROM handoff_approvals"
+            )
+        ]
     assert qa_rows == [(NEW_HEAD, "queued")]
     assert qa_jobs == [(NEW_HEAD, "queued")]
+    if state == "handed-off":
+        assert handoff_rows == [("approve-1", NEW_HEAD, 2)]
 
 
 def _manual_handoff_retarget_carry(
@@ -383,3 +432,226 @@ def test_retarget_carry_from_review_waits_for_t4_acceptance_before_queuing_qa(
             )
         ]
     assert qa_rows == [(NEW_HEAD, "queued")]
+
+
+def test_noncovering_reconciled_handoff_with_missing_comment_queues_no_report_qa(
+    tmp_path: Path,
+) -> None:
+    queue, github, dispatcher = wired(tmp_path, state="review")
+    dispatcher.rebase_classifier = lambda repo, base, last, head: RebaseScope(
+        last, sha(5), NEW_BASE
+    )
+    dispatcher.retarget_delta = Delta(UNCHANGED)
+    queue.enqueue(
+        JobRequest(
+            repo=STACK_REPO,
+            ticket_id="501",
+            action="review",
+            recipient="codex",
+            source_comment_id="ready-0",
+            timeout_seconds=600,
+            head=sha(1),
+            detail=json.dumps({"action": "review", "round": "1/3"}),
+        ),
+        dedupe_key="review-r1",
+    )
+    first_review = queue.claim("codex")
+    queue.finish(first_review.id, owner="codex", handoff_comment_id="approve-1")
+    second_review = queue.enqueue(
+        JobRequest(
+            repo=STACK_REPO,
+            ticket_id="501",
+            action="review",
+            recipient="codex",
+            source_comment_id="ready-1",
+            timeout_seconds=600,
+            head=FROM_HEAD,
+            detail=json.dumps({"action": "review", "round": "2/3"}),
+        ),
+        dedupe_key="review-r2",
+    )
+    queue.cancel(second_review.id, "drifted")
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO handled_comments (repo, ticket_id, comment_id, outcome) "
+            "VALUES (?, '501', 'ready-1', 'queued-review')",
+            (STACK_REPO.lower(),),
+        )
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'building' "
+            "WHERE repo = ? AND ticket_id = '501'",
+            (STACK_REPO.lower(),),
+        )
+        connection.commit()
+
+    old_approve = comment(
+        "approve-1",
+        VERDICT.format(round="1/3", head=sha(1), verdict="APPROVE", risk="low"),
+        author="maxharris1",
+        created_at=10**11,
+    )
+    reconcile_ticket = replace(
+        polled_child(tmp_path, github),
+        comments=(*polled_child(tmp_path, github).comments, old_approve),
+        factory=replace(
+            polled_child(tmp_path, github).factory,
+            ship="handoff",
+            finish_line=None,
+            qa=qa_config(gate="report"),
+        ),
+        draft=False,
+        ci={FROM_HEAD: GREEN},
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    dispatcher.process(reconcile_ticket)
+
+    assert outcome(queue, "approve-1") == "handed-off-reconciled"
+    with queue.connect() as connection:
+        assert [
+            tuple(row) for row in connection.execute("SELECT head, status FROM ship_intents")
+        ] == [(FROM_HEAD, "completed")]
+        assert connection.execute("SELECT head, state FROM qa_runs").fetchall() == []
+
+    land(github)
+    retarget_poll = replace(
+        polled_child(tmp_path, github),
+        factory=replace(
+            polled_child(tmp_path, github).factory,
+            ship="handoff",
+            finish_line=None,
+            qa=qa_config(gate="report"),
+        ),
+        draft=False,
+        ci={FROM_HEAD: GREEN},
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    dispatcher.process(retarget_poll)
+    (rebase,) = rebases(queue)
+    assert rebase["rebase"]["from_state"] == "handed-off"
+    fix = queue.claim("claude")
+    queue.finish(fix.id, owner="claude", handoff_comment_id="ready-9")
+
+    ready_ticket = ready_on(tmp_path, github, NEW_HEAD)
+    ready_comment = replace(
+        ready_ticket.comments[-1],
+        body=ready_ticket.comments[-1].body + "\n" + scenarios("qa-1"),
+    )
+    dispatcher.process(
+        replace(
+            ready_ticket,
+            comments=(*ready_ticket.comments[:-1], ready_comment),
+            factory=replace(
+                ready_ticket.factory,
+                ship="handoff",
+                finish_line=None,
+                qa=qa_config(gate="report"),
+            ),
+            draft=False,
+            ci={NEW_HEAD: GREEN},
+            brief_comment=QA_BRIEF,
+            issue_body=ISSUE,
+        )
+    )
+
+    assert outcome(queue, "ready-9") == "retarget-carry"
+    with queue.connect() as connection:
+        assert connection.execute("SELECT workflow_state FROM ticket_state").fetchone()[0] == "handed-off"
+        assert connection.execute("SELECT head, state FROM qa_runs").fetchall() == []
+        assert connection.execute("SELECT head, state FROM jobs WHERE action = 'qa'").fetchall() == []
+
+
+def test_prior_approve_then_blocked_manual_handoff_with_missing_verdict_queues_no_report_qa(
+    tmp_path: Path,
+) -> None:
+    queue, github, dispatcher = wired(tmp_path, state="review")
+    approvals = Approvals(logins=frozenset({"maxharris1"}))
+    dispatcher.approvals = approvals
+    dispatcher.holds.approvals = approvals
+    dispatcher.rebase_classifier = lambda repo, base, last, head: RebaseScope(
+        last, sha(5), NEW_BASE
+    )
+    dispatcher.retarget_delta = Delta(UNCHANGED)
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status) "
+            "VALUES (?, '501', 'approve-old', ?, 'handoff', 'completed')",
+            (STACK_REPO.lower(), FROM_HEAD),
+        )
+        connection.commit()
+    queue.enqueue(
+        JobRequest(
+            repo=STACK_REPO,
+            ticket_id="501",
+            action="review",
+            recipient="codex",
+            source_comment_id="ready-1",
+            timeout_seconds=600,
+            head=FROM_HEAD,
+            detail=json.dumps({"action": "review", "round": "2/3"}),
+        ),
+        dedupe_key="review-r2",
+    )
+    review = queue.claim("codex")
+    queue.finish(review.id, owner="codex", handoff_comment_id="blocked-1")
+    blocked = comment(
+        "blocked-1",
+        VERDICT.format(round="2/3", head=FROM_HEAD, verdict="BLOCKED", risk="low"),
+        author="maxharris1",
+        created_at=10**11,
+    )
+    handoff = comment(
+        "handoff-1",
+        HANDOFF,
+        author="maxharris1",
+        created_at=10**11 + 10,
+    )
+
+    def snapshot(base_ticket, *extra_comments, ci_head: str = FROM_HEAD):
+        return replace(
+            base_ticket,
+            comments=(*base_ticket.comments, *extra_comments),
+            factory=replace(
+                base_ticket.factory,
+                ship="handoff",
+                finish_line=None,
+                qa=qa_config(gate="report"),
+            ),
+            ci={ci_head: GREEN},
+            brief_comment=QA_BRIEF,
+            issue_body=ISSUE,
+        )
+
+    dispatcher.process(snapshot(polled_child(tmp_path, github), blocked))
+    dispatcher.process(snapshot(polled_child(tmp_path, github), blocked, handoff))
+    land(github)
+    dispatcher.process(snapshot(polled_child(tmp_path, github), handoff))
+    fix = queue.claim("claude")
+    queue.finish(fix.id, owner="claude", handoff_comment_id="ready-9")
+
+    ready_ticket = ready_on(tmp_path, github, NEW_HEAD)
+    ready_comment = replace(
+        ready_ticket.comments[-1],
+        body=ready_ticket.comments[-1].body + "\n" + scenarios("qa-1"),
+    )
+    dispatcher.process(
+        replace(
+            ready_ticket,
+            comments=(*ready_ticket.comments[:-1], handoff, ready_comment),
+            factory=replace(
+                ready_ticket.factory,
+                ship="handoff",
+                finish_line=None,
+                qa=qa_config(gate="report"),
+            ),
+            ci={NEW_HEAD: GREEN},
+            brief_comment=QA_BRIEF,
+            issue_body=ISSUE,
+        )
+    )
+
+    assert outcome(queue, "ready-9") == "retarget-carry"
+    with queue.connect() as connection:
+        assert connection.execute("SELECT head, state FROM qa_runs").fetchall() == []
+        assert connection.execute("SELECT head, state FROM jobs WHERE action = 'qa'").fetchall() == []

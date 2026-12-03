@@ -406,3 +406,86 @@ def test_non_covering_approve_reconcile_enqueues_no_report_qa(tmp_path: Path) ->
     assert flow.workflow_state() == "handed-off"
     assert jobs(flow.queue, "qa") == []
     assert _qa_run_heads(flow) == []
+
+
+@pytest.mark.parametrize("ci_status", ["pending", "failure"])
+def test_reconciled_covering_approve_waits_for_green_ci_before_report_qa(
+    tmp_path: Path, ci_status: str
+) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.ci = ci_status
+
+    assert flow.approve("1/3") == "handed-off-reconciled"
+    assert flow.workflow_state() == "handed-off"
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+    flow.poll()
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+    flow.ci = "success"
+    flow.poll()
+    assert [job["head"] for job in jobs(flow.queue, "qa") if job["state"] == "queued"] == [HEADS[1]]
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+    flow.poll()
+    assert len(jobs(flow.queue, "qa")) == 1
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+
+@pytest.mark.parametrize("ci_status", ["pending", "failure"])
+def test_poll_reconciled_covering_approve_waits_for_green_ci_before_report_qa(
+    tmp_path: Path, ci_status: str
+) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.stale_approve()
+    flow.ci = ci_status
+
+    flow.poll()
+    assert flow.workflow_state() == "handed-off"
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+    flow.ci = "success"
+    flow.poll()
+    assert [job["head"] for job in jobs(flow.queue, "qa") if job["state"] == "queued"] == [HEADS[1]]
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+    flow.poll()
+    assert len(jobs(flow.queue, "qa")) == 1
+
+
+def test_reconciled_ci_wait_does_not_queue_qa_if_unapproved_head_turns_green(
+    tmp_path: Path,
+) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.ci = "pending"
+
+    assert flow.approve("1/3") == "handed-off-reconciled"
+    assert jobs(flow.queue, "qa") == []
+
+    flow.head = HEADS[2]
+    flow.ci = "success"
+    flow.poll()
+
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []

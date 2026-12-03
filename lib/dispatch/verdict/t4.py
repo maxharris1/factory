@@ -262,7 +262,12 @@ class T4Mixin:
                 return True, "merge-confirmed"
             if watch:
                 return self._enter_merge_queue(ticket, comment, current_head)
-            self.ship.complete_intent(ticket, comment.id, "handed-off")
+            self.ship.complete_intent(
+                ticket,
+                comment.id,
+                "handed-off",
+                handoff_approval=(comment.id, current_head, reported_round or 0),
+            )
             self._write_state_label(ticket, "handed-off")
             self._wake_done(ticket, comment, "handed-off", note=note)
             return True, "handed-off"

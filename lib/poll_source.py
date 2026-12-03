@@ -2712,12 +2712,12 @@ class LivePollSource:
         number: str,
         pull: Mapping[str, Any],
         head: str,
+        *,
+        ticket_id: str | None = None,
     ) -> TrackedTicket:
-        """Enough of a merged PR for its orch:state/merged label: no comment
-        or CI read."""
         return TrackedTicket(
             repo=project.repo,
-            ticket_id=number,
+            ticket_id=number if ticket_id is None else ticket_id,
             factory=factory,
             comments=(),
             current_head=head,
@@ -2961,7 +2961,7 @@ class LivePollSource:
         cached = None if fresh or uncached else self._ticket_cache.get(cache_key)
         if cached is not None:
             if cached.merged and tracked:
-                self._linear_merged(project, identifier, allow_merged)
+                self._linear_merged(project, identifier, allow_merged, cached)
             return cached
         linear_comments = self._linear_comments(issue, identifier)
         comments = linear_comments
@@ -2996,11 +2996,15 @@ class LivePollSource:
             pull = self._github_pull(project.repo, pr_number, fresh=fresh or uncached)
             if (stack := self._stack(project.repo, identifier, pull)) is not None:
                 factory = replace(factory, base_branch=stack.branch)
-            # #108: a cached discovery read still carries the merge.
             pull_facts = {**_pull_facts(pull, fresh=fresh), "merged": pull.get("merged") is True}
-            if pull_facts["merged"] and tracked:
-                self._linear_merged(project, identifier, allow_merged)
             head = _pr_head(pull, project.repo, pr_number)
+            if pull_facts["merged"] and tracked:
+                self._linear_merged(
+                    project,
+                    identifier,
+                    allow_merged,
+                    self._merged_ticket(project, factory, pr_number, pull, head, ticket_id=identifier),
+                )
             pr_title = _open_title(pull)
             raw = self.github.ci_status(
                 project.repo, head, required_checks=_required_checks_for(factory, pull)
@@ -3214,12 +3218,14 @@ class LivePollSource:
             return None
 
     def _linear_merged(
-        self, project: Project, identifier: str, allow_merged: bool
+        self,
+        project: Project,
+        identifier: str,
+        allow_merged: bool,
+        ticket: TrackedTicket | None = None,
     ) -> None:
-        """#108: a tracked Linear ticket whose PR is merged ends, from a new
-        read or from the one discovery cached earlier in the cycle."""
         if self.terminal_sink is not None:
-            self.terminal_sink(project.repo, identifier, "merged", None)
+            self.terminal_sink(project.repo, identifier, "merged", ticket)
         if not allow_merged:
             raise _TerminalTicket()
 

@@ -48,7 +48,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.rebase import RebaseStep, newest_rebase, parent_overlap
 from lib.dispatch.retry import _harness_job_active
-from lib.dispatch.transitions import write_workflow_state
+from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import (
     CHECK_FAILED,
     BaseCheck,
@@ -1396,6 +1396,21 @@ class ReadyMixin:
                 at=self.queue.now(),
                 also=rebase.approval(),
             )
+            if (
+                rebase.from_state == "handed-off"
+                and rebase.handoff_approve_comment_id is not None
+                and rebase.handoff_approved_head is not None
+            ):
+                record_handoff_approval(
+                    connection,
+                    ticket.repo,
+                    ticket.ticket_id,
+                    rebase.handoff_approve_comment_id,
+                    rebase.handoff_approved_head,
+                    rebase.handoff_review_round
+                    if rebase.handoff_review_round is not None
+                    else rebase.review_round,
+                )
             connection.commit()
         return True, "rebase-noop"
 
