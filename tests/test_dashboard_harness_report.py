@@ -56,7 +56,7 @@ def _jobs(window: dict) -> dict[tuple[str, str], int]:
 def test_status_json_publishes_the_harness_report_for_the_week_and_the_current_mix(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
 
-    assert snapshot["mix"] == {"version": 2, "saved_at": SAVED_AT}
+    assert snapshot["mix"] == {"name": None, "version": 2, "saved_at": SAVED_AT}
     report = snapshot["harness_report"]
     assert report["last_7_days"]["since"] == NOW - HARNESS_REPORT_WINDOW == NOW - 7 * DAY
     assert report["since_mix"]["version"] == 2
