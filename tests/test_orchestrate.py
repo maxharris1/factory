@@ -36,7 +36,7 @@ from lib.schema import AUT0_REPO
 from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
+SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 PROJECTS = tuple(
     relative for relative in EXAMPLE_PATHS if relative.endswith("/factory.md")
 )

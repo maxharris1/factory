@@ -11,7 +11,7 @@ from tests.test_orchestrate import request_for
 from tests.test_wake_payload import GO, on_pr
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "grok" / "orchestrate-project" / "SKILL.md"
+SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 DETAIL_REASONS = ("repeat-block", "criterion-unsatisfiable", "preflight-missing")
 GO_WITHOUT_STATE = "kind=go must set state=planning or state=building"
 
