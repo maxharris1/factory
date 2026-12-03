@@ -192,7 +192,7 @@ def render_brief(
             decided=decided is not None,
             ticket_quoted=ticket is not None,
         ),
-        context_section(facts, context, context_ref, context_note, kind),
+        context_section(facts, context, context_ref, context_note),
     ]
     return "\n\n".join(part.rstrip() for part in parts) + "\n"
 
