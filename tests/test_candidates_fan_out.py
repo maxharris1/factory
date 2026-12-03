@@ -278,7 +278,6 @@ def _quota_race(
 
     def runner(argv: list[str], timeout: float) -> GhResult:
         nonlocal remaining
-        del timeout
         endpoint = next(part for part in argv if part.startswith("repos/"))
         if endpoint == "repos/acme/seed/contents/factory.md":
             with lock:
@@ -426,4 +425,93 @@ def test_a_concurrent_headerless_read_charged_after_a_reporting_read_is_still_ch
         headerless_charged_first=False,
         headerless_sent_first=headerless_sent_first,
     )
+    assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+
+
+def test_a_reporting_read_sent_before_the_first_window_does_not_mask_a_later_headerless_read() -> None:
+    repos = ("acme/seed", "acme/report", "acme/plain")
+    cfg = multi_project_config(repos)
+    projects = {project.repo: project for project in cfg.projects}
+    reset = int(WALL) + 600
+    body = FACTORY.format(tickets="github", ship="merge")
+    factory_json = json.dumps(
+        {"encoding": "base64", "content": base64.b64encode(body.encode()).decode()}
+    )
+    factory_etag = f'"{hashlib.sha1(factory_json.encode()).hexdigest()}"'
+    pull_json = json.dumps({"head": {"sha": "a" * 40}})
+
+    lock = threading.Lock()
+    remaining = 5000
+    slow_sent = threading.Event()
+    plain_sent = threading.Event()
+    slow_observed = threading.Event()
+
+    def ok_factory(left: int) -> GhResult:
+        headers = (
+            f"x-ratelimit-limit: 5000\n"
+            f"x-ratelimit-remaining: {left}\n"
+            f"x-ratelimit-reset: {reset}\n"
+        )
+        return GhResult(0, f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{headers}\n{factory_json}", "")
+
+    def runner(argv: list[str], timeout: float) -> GhResult:
+        nonlocal remaining
+        endpoint = next(part for part in argv if part.startswith("repos/"))
+        if endpoint == "repos/acme/report/contents/factory.md":
+            slow_sent.set()
+            assert plain_sent.wait(5), "headerless read was never sent"
+            with lock:
+                remaining -= 1
+                left = remaining
+            return ok_factory(left)
+        if endpoint == "repos/acme/seed/contents/factory.md":
+            with lock:
+                remaining -= 1
+                left = remaining
+            return ok_factory(left)
+        if endpoint == "repos/acme/plain/pulls/1":
+            plain_sent.set()
+            assert slow_observed.wait(5), "slow reporting read never finished"
+            with lock:
+                remaining -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected endpoint {endpoint}")
+
+    poller = LivePollSource(
+        cfg, gh_runner=runner, read_workers=2, wall=lambda: WALL, sleep=lambda _: None
+    )
+    clock = CycleClock(wall=lambda: WALL, monotonic=lambda: 0.0)
+    poller.cycle_clock = clock
+    clock.start()
+    poller.begin_cycle()
+
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            slow_sent.set()
+            plain_sent.set()
+            slow_observed.set()
+
+    slow_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.factory_context(projects["acme/report"]),)
+    )
+    plain_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.github.pull_head("acme/plain", "1"),)
+    )
+    with clock.phase("github-candidates"):
+        slow_thread.start()
+        assert slow_sent.wait(5), "slow reporting read never started"
+        poller.factory_context(projects["acme/seed"])
+        plain_thread.start()
+        slow_thread.join(5)
+        assert not slow_thread.is_alive(), "slow reporting read hung"
+        slow_observed.set()
+        plain_thread.join(5)
+        assert not plain_thread.is_alive(), "headerless read hung"
+    assert not errors, errors
+    line = clock.end()
     assert line.endswith(f"; core {remaining}/5000 resets 10m"), line

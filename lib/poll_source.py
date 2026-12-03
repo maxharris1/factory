@@ -303,6 +303,17 @@ class RateWindow:
     reset_epoch: float
 
 
+@dataclass
+class _QuotaAnchor:
+    observed_at: int
+    reported: int
+    spent: int = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(self.reported - self.spent, 0)
+
+
 Account = str | None
 LOGIN: Account = None
 LOGIN_ONLY_READ_ROUTES: frozenset[str] = frozenset({"GET actions/runners"})
@@ -1049,7 +1060,8 @@ class LivePollSource:
         self._closed_reads: set[tuple[str, str]] = set()
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
-        self._reported: dict[Account, tuple[RateWindow, int]] = {}
+        self._quota_anchors: dict[Account, tuple[RateWindow, list[_QuotaAnchor]]] = {}
+        self._quota_inflight: dict[Account, set[int]] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
         self._read_seq = 0
@@ -3353,18 +3365,23 @@ class LivePollSource:
         call = list(argv)
         name = _gh_source(call)
         began = self.clock()
-        sent_at = self._next_seq()
+        sent_at = self._begin_call(LOGIN)
         try:
             result = self.gh_runner(call, timeout)
         except subprocess.TimeoutExpired:
             name = self._write_ticket or _gh_ticket(call)
+            self._end_call(LOGIN, sent_at)
+            raise
+        except BaseException:
+            self._end_call(LOGIN, sent_at)
             raise
         finally:
             if self.cycle_clock is not None:
                 self.cycle_clock.add_source(name, self.clock() - began)
         route = _call_route(call)
         kind = "graphql" if route.endswith(" graphql") else "billed"
-        self._spend(kind, 1, LOGIN, sent_at)
+        with self._state_lock:
+            self._record_quota(LOGIN, sent_at, None, 1 if kind == "billed" else 0)
         if self.cycle_clock is not None:
             self.cycle_clock.add_call(route, kind)
         return result
@@ -3377,37 +3394,44 @@ class LivePollSource:
 
     def _run_gh_read(self, argv: list[str]) -> GhResult:
         account = self._account(argv)
-        seq = self._admit(account)
-        self._check_hangs("github")
-        route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
-        with self._timed(_gh_source(argv)):
-            deadline = self.clock() + self.read_deadline_seconds
-            attempt = 1
-            while True:
-                left = deadline - self.clock()
-                timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
-                started_wall = self.wall()
-                try:
-                    result = self._read(argv, self._for_reads(argv, account), account, timeout)
-                except subprocess.TimeoutExpired:
-                    self._require_budget()
-                    pause = GH_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
-                    if attempt >= GH_CALL_ATTEMPTS or deadline - self.clock() <= pause:
-                        self._hung("github")
-                        raise RetryablePollSourceError(
-                            f"{route} timed out after {attempt} attempts"
-                        ) from None
-                    self._require_budget(pause)
-                except OSError as exc:
-                    raise PollSourceError(
-                        f"{route} could not run: {type(exc).__name__}"
-                    ) from exc
-                else:
-                    self._observe_quota(argv, account, result, started_wall, seq)
-                    return result
-                self.sleep(pause)
-                attempt += 1
-                seq = self._admit(account)
+        active_seq: int | None = self._admit(account)
+        try:
+            self._check_hangs("github")
+            route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
+            with self._timed(_gh_source(argv)):
+                deadline = self.clock() + self.read_deadline_seconds
+                attempt = 1
+                while True:
+                    left = deadline - self.clock()
+                    timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
+                    started_wall = self.wall()
+                    try:
+                        result = self._read(argv, self._for_reads(argv, account), account, timeout)
+                    except subprocess.TimeoutExpired:
+                        self._end_call(account, active_seq)
+                        active_seq = None
+                        self._require_budget()
+                        pause = GH_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
+                        if attempt >= GH_CALL_ATTEMPTS or deadline - self.clock() <= pause:
+                            self._hung("github")
+                            raise RetryablePollSourceError(
+                                f"{route} timed out after {attempt} attempts"
+                            ) from None
+                        self._require_budget(pause)
+                    except OSError as exc:
+                        raise PollSourceError(
+                            f"{route} could not run: {type(exc).__name__}"
+                        ) from exc
+                    else:
+                        self._observe_quota(argv, account, result, started_wall, active_seq)
+                        active_seq = None
+                        return result
+                    self.sleep(pause)
+                    attempt += 1
+                    active_seq = self._admit(account)
+        finally:
+            if active_seq is not None:
+                self._end_call(account, active_seq)
 
     def _admit(self, account: Account) -> int:
         with self._state_lock:
@@ -3433,7 +3457,26 @@ class LivePollSource:
                     f"shedding {clock.open_phase} reads: GitHub core "
                     f"{window.remaining}/{window.limit} left"
                 )
-            return self._next_seq()
+            return self._begin_call(account)
+
+    def _begin_call(self, account: Account) -> int:
+        with self._state_lock:
+            seq = self._next_seq()
+            self._quota_inflight.setdefault(account, set()).add(seq)
+            return seq
+
+    def _end_call(self, account: Account, sent_at: int) -> None:
+        with self._state_lock:
+            inflight = self._quota_inflight.get(account)
+            if inflight is not None:
+                inflight.discard(sent_at)
+                if not inflight:
+                    del self._quota_inflight[account]
+                    inflight = None
+            tracked = self._quota_anchors.get(account)
+            if tracked is not None:
+                window, anchors = tracked
+                self._quota_anchors[account] = (window, _prune_anchors(anchors, inflight or ()))
 
     def _next_seq(self) -> int:
         with self._state_lock:
@@ -3487,14 +3530,13 @@ class LivePollSource:
             )
         kind = _call_kind(route, status, replayed)
         requests = _request_count(argv, result)
+        billed = requests if kind == "billed" else 0
         with self._state_lock:
+            self._record_quota(account, seq, own, billed)
             if own is not None:
-                self._report(account, own, seq)
                 self._restore_floor(account, seq)
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
-            if own is None:
-                self._spend(kind, requests, account, seq)
             if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
                 self._throttled = False
                 return
@@ -3577,25 +3619,58 @@ class LivePollSource:
             self._secondary_calm_at[account] = now + wait + SECONDARY_BACKOFF_MAX_SECONDS
         return wait, "secondary"
 
-    def _report(self, account: Account, window: RateWindow, sent_at: int) -> None:
-        reported = self._reported.get(account)
-        if reported is None or _newer_window(reported[0], window):
-            self._reported[account] = (window, sent_at)
-            self._rate_windows[account] = window
-            self._note_core()
-
-    def _spend(self, kind: CallKind, requests: int, account: Account, sent_at: int) -> None:
-        """Charge a read GitHub reported no quota for, unless the newest
-        report came from a request sent after it. GitHub counts a request when
-        it arrives, so that report already includes this one."""
-        with self._state_lock:
-            window = self._live_window(account)
-            reported = self._reported.get(account)
-            if kind != "billed" or window is None or (reported is not None and sent_at < reported[1]):
+    def _record_quota(
+        self, account: Account, sent_at: int, own: RateWindow | None, billed: int
+    ) -> None:
+        inflight = self._quota_inflight.get(account)
+        if inflight is not None:
+            inflight.discard(sent_at)
+            if not inflight:
+                del self._quota_inflight[account]
+                inflight = None
+        done_seq = self._next_seq()
+        window = self._rate_windows.get(account)
+        tracked = self._quota_anchors.get(account)
+        if window is None:
+            self._quota_anchors.pop(account, None)
+            anchors: list[_QuotaAnchor] = []
+        elif tracked is None or tracked[0] != window:
+            anchors = [_QuotaAnchor(-1, window.remaining)]
+        else:
+            anchors = tracked[1]
+        if own is not None:
+            if window is None or own.reset_epoch > window.reset_epoch:
+                anchors = [_QuotaAnchor(done_seq, own.remaining)]
+                self._rate_windows[account] = own
+                self._quota_anchors[account] = (own, anchors)
+                self._note_core()
                 return
-            self._rate_windows[account] = replace(
-                window, remaining=max(window.remaining - requests, 0)
-            )
+            if own.reset_epoch < window.reset_epoch:
+                self._quota_anchors[account] = (window, _prune_anchors(anchors, inflight or ()))
+                return
+        if not anchors:
+            return
+        live = window.reset_epoch > self.wall()
+        spent_any = False
+        if live and billed > 0:
+            for anchor in anchors:
+                if anchor.observed_at < sent_at:
+                    delta = (
+                        billed
+                        if own is None
+                        else min(billed, max(anchor.reported - own.remaining, 0))
+                    )
+                    anchor.spent += delta
+                    spent_any = True
+                elif own is not None and own.remaining < anchor.reported:
+                    anchor.spent += 1
+        if own is not None and own.remaining < min(anchor.remaining for anchor in anchors):
+            anchors.append(_QuotaAnchor(done_seq, own.remaining))
+        kept = _prune_anchors(anchors, inflight or ())
+        updated = replace(window, remaining=kept[-1].remaining)
+        self._rate_windows[account] = updated
+        self._quota_anchors[account] = (updated, kept)
+        if updated != window or (own is None and spent_any):
             self._note_core()
 
     def _note_core(self) -> None:
@@ -3629,26 +3704,31 @@ class LivePollSource:
     def _probe_rate_window(self, account: Account) -> None:
         read = [*self.gh, "api", "rate_limit"]
         forked = self._for_reads(read, account)
-        sent_at = self._next_seq()
         if account is not LOGIN:
             # rate_limit names no owner, so the helper takes it from GH_REPO.
             forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
+        sent_at: int | None = self._begin_call(account)
         try:
-            result = self._read(read, forked, account, self.gh_call_timeout_seconds)
-        except (subprocess.TimeoutExpired, OSError):
-            return
-        if result.returncode != 0:
-            return
-        try:
-            core = json.loads(result.stdout)["resources"]["core"]
-        except (ValueError, KeyError, TypeError):
-            return
-        if not isinstance(core, dict):
-            return
-        window = _rate_window(core.get("limit"), core.get("remaining"), core.get("reset"))
-        if window is not None:
-            with self._state_lock:
-                self._report(account, window, sent_at)
+            try:
+                result = self._read(read, forked, account, self.gh_call_timeout_seconds)
+            except (subprocess.TimeoutExpired, OSError):
+                return
+            if result.returncode != 0:
+                return
+            try:
+                core = json.loads(result.stdout)["resources"]["core"]
+            except (ValueError, KeyError, TypeError):
+                return
+            if not isinstance(core, dict):
+                return
+            window = _rate_window(core.get("limit"), core.get("remaining"), core.get("reset"))
+            if window is not None:
+                with self._state_lock:
+                    self._record_quota(account, sent_at, window, 0)
+                sent_at = None
+        finally:
+            if sent_at is not None:
+                self._end_call(account, sent_at)
 
     def _timed(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.source(name)
@@ -3882,10 +3962,19 @@ def _rate_window(limit: object, remaining: object, reset: object) -> RateWindow 
         return None
 
 
-def _newer_window(old: RateWindow, new: RateWindow) -> bool:
-    return new.reset_epoch > old.reset_epoch or (
-        new.reset_epoch == old.reset_epoch and new.remaining < old.remaining
-    )
+def _prune_anchors(
+    anchors: Sequence[_QuotaAnchor], inflight: Collection[int]
+) -> list[_QuotaAnchor]:
+    monotone: list[_QuotaAnchor] = []
+    for anchor in anchors:
+        if not monotone or anchor.remaining < monotone[-1].remaining:
+            monotone.append(anchor)
+    return [
+        anchor
+        for index, anchor in enumerate(monotone)
+        if index + 1 == len(monotone)
+        or any(anchor.observed_at < seq <= monotone[index + 1].observed_at for seq in inflight)
+    ]
 
 
 def _included_response(text: str) -> tuple[int, dict[str, str], str]:
