@@ -5,7 +5,7 @@ from __future__ import annotations
 from lib.dispatch.helpers import _matching_head
 from lib.dispatch.rebase import LEAVES_MERGE_QUEUE, RebaseStep, newest_rebase, parent_overlap
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import TrackedTicket
+from lib.dispatch.types import Comment, TrackedTicket
 from lib.update_check import RetargetDelta
 
 
@@ -63,7 +63,11 @@ class ApprovalCarryMixin:
         )
 
     def _carry_retarget_approval(
-        self, ticket: TrackedTicket, rebase: RebaseStep, head: str
+        self,
+        ticket: TrackedTicket,
+        rebase: RebaseStep,
+        head: str,
+        comment: Comment | None = None,
     ) -> tuple[bool, str]:
         self._write_state_label(ticket, rebase.from_state)
         now = self.queue.now()
@@ -86,12 +90,31 @@ class ApprovalCarryMixin:
                 also=rebase.approval(),
             )
             connection.commit()
+        if rebase.from_state != "review":
+            source = self._retarget_approval_comment(ticket, rebase, comment)
+            if source is not None:
+                self.qa.enqueue(
+                    ticket, source, head=head, review_round=rebase.review_round, trigger="approve"
+                )
         if self.log is not None:
             self.log(
                 f"retarget carry: {ticket.repo}#{ticket.ticket_id} keeps its approval "
                 f"from {rebase.from_head[:12]} at {head[:12]} as {rebase.from_state}"
             )
         return True, "retarget-carry"
+
+    def _retarget_approval_comment(
+        self, ticket: TrackedTicket, rebase: RebaseStep, comment: Comment | None
+    ) -> Comment | None:
+        if rebase.approve_comment_id is not None:
+            return next(
+                (item for item in ticket.comments if item.id == rebase.approve_comment_id),
+                Comment(id=rebase.approve_comment_id, author="", body="", created_at=0),
+            )
+        latest = self._latest_review_verdict(ticket)
+        if latest is not None and latest[1].get("verdict") == "APPROVE":
+            return latest[0]
+        return comment
 
     def _carry_waits(self, ticket: TrackedTicket, approved_head: str) -> bool:
         with self._connect() as connection:

@@ -59,6 +59,7 @@ class ScopeInput:
 
 CoveredNoRunReason = Literal["qa-not-required", "qa-no-scenarios"]
 COVERED_NO_RUN_REASONS: Final[frozenset[str]] = frozenset(get_args(CoveredNoRunReason))
+QaTrigger = Literal["review", "approve"]
 
 
 @dataclass(frozen=True)
@@ -339,10 +340,16 @@ class QaCoordinator:
         self.port = port
 
     def enqueue(
-        self, ticket: TrackedTicket, comment: Comment, *, head: str | None, review_round: int
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        *,
+        head: str | None,
+        review_round: int,
+        trigger: QaTrigger = "review",
     ) -> None:
         qa = ticket.factory.qa
-        if qa is None or head is None:
+        if qa is None or head is None or (trigger == "review" and qa.gate != "block"):
             return
         try:
             self._decide(ticket, qa, comment, head, review_round)

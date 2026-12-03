@@ -20,6 +20,7 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PollSource, TicketRef, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 from lib.pr_title import SOURCES_TABLE, TITLE_LIMIT, prefixed
+from lib.queue import QA_RECIPIENT
 
 
 def _staggered_first_read(now: float, key: tuple[str, str]) -> float:
@@ -88,7 +89,13 @@ class TrackingMixin:
             connection.execute("BEGIN IMMEDIATE")
             remember_repo(connection, repo)
             if state == "merged":
-                entered = self._enter_merged(connection, repo, ticket_id, "observed")
+                entered = self._enter_merged(
+                    connection,
+                    repo,
+                    ticket_id,
+                    "observed",
+                    merged_head=ticket.current_head if ticket is not None else None,
+                )
             else:
                 entered = False
                 write_workflow_state(
@@ -113,22 +120,66 @@ class TrackingMixin:
         except Exception as exc:
             self.record_poll_error(repo, ticket_id, f"merged-label:{type(exc).__name__}")
 
+    def _merged_head(
+        self,
+        connection: sqlite3.Connection,
+        key: tuple[str, str],
+        merged_head: str | None,
+    ) -> str | None:
+        if merged_head is not None:
+            return merged_head
+        polled = self._polled.get(key)
+        if polled is not None and polled.current_head is not None:
+            return polled.current_head
+        for query in (
+            """
+            SELECT head FROM ship_intents
+            WHERE repo = ? AND ticket_id = ? AND status = 'completed'
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            """
+            SELECT head FROM external_ship_intents
+            WHERE repo = ? AND ticket_id = ? AND status = 'completed'
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            "SELECT approved_head AS head FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+        ):
+            row = connection.execute(query, key).fetchone()
+            if row is not None and row["head"] is not None:
+                return str(row["head"])
+        return None
+
+    def _cancel_queued_on_merge(
+        self,
+        connection: sqlite3.Connection,
+        key: tuple[str, str],
+        reason: str,
+        keep_qa_head: str | None,
+    ) -> None:
+        queued = connection.execute(
+            """
+            SELECT id FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
+              AND recipient != 'grok'
+              AND (recipient != ? OR ? IS NULL OR head IS NOT ?)
+            ORDER BY created_at, id
+            """,
+            (*key, QA_RECIPIENT, keep_qa_head, keep_qa_head),
+        ).fetchall()
+        for row in queued:
+            self.queue.cancel(str(row["id"]), f"merged:{reason}", connection=connection)
+
     def _enter_merged(
         self,
         connection: sqlite3.Connection,
         repo: str,
         ticket_id: str,
         reason: str,
+        *,
+        merged_head: str | None = None,
     ) -> bool:
-        """The one merged transition, inside the caller's transaction.
-
-        merged is absorbing, and nothing that keeps a ticket on a person's
-        screen survives it: stuck, the paused step and every needs-attention
-        flag are cleared, and the ticket's queued harness jobs are
-        cancelled. Grok wakes (a ship's done wake) and running jobs are
-        left alone. True when the ticket was not already merged.
-        """
         key = (repo.lower(), ticket_id)
+        keep_qa_head = self._merged_head(connection, key, merged_head)
         prior = connection.execute(
             "SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             key,
@@ -146,21 +197,11 @@ class TrackingMixin:
         connection.execute(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ?", key
         )
-        queued = connection.execute(
-            """
-            SELECT id FROM jobs
-            WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
-              AND recipient != 'grok'
-            ORDER BY created_at, id
-            """,
-            key,
-        ).fetchall()
-        for row in queued:
-            self.queue.cancel(str(row["id"]), f"merged:{reason}", connection=connection)
-        entered = prior is None or prior["workflow_state"] != "merged"
-        if entered:
+        self._cancel_queued_on_merge(connection, key, reason, keep_qa_head)
+        newly_merged = prior is None or prior["workflow_state"] != "merged"
+        if newly_merged:
             self.merged_this_poll.add(repo.lower())
-        return entered
+        return newly_merged
 
     def _follow_current_pull(self, ticket: TrackedTicket) -> None:
         if ticket.pr_number is None:

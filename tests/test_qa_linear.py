@@ -28,7 +28,7 @@ def linear_lab(
     tmp_path: Path, *, tickets: str = "linear", arm: str = "primary", linear: FakeLinear | HttpLinear | None = None
 ) -> tuple[Lab, FakeLinear | HttpLinear, str]:
     linear = linear or FakeLinear({TICKET: ISSUE})
-    lab = Lab(tmp_path, lanes=1, linear=linear)
+    lab = Lab(tmp_path, lanes=1, linear=linear, gate="block")
     run_id = _ready_thread(lab)
     base = lab.run.thread.base
     lab.run.thread.base = replace(base, ticket_id=TICKET, factory=replace(base.factory, tickets=tickets))

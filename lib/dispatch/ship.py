@@ -111,6 +111,8 @@ class ShipPort(Protocol):
         repo: str,
         ticket_id: str,
         reason: str,
+        *,
+        merged_head: str | None = None,
     ) -> bool: ...
 
     def _is_stuck(self, ticket: TrackedTicket) -> bool: ...
@@ -308,6 +310,7 @@ class ShipCoordinator:
     ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            merged_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
                 UPDATE ship_intents
@@ -316,7 +319,9 @@ class ShipCoordinator:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, comment_id),
             )
-            self._enter_ship_state(connection, ticket.repo, ticket.ticket_id, state)
+            self._enter_ship_state(
+                connection, ticket.repo, ticket.ticket_id, state, merged_head=merged_head
+            )
             if approval is not None:
                 self.port._record_approval(connection, ticket, *approval)
             self.port.clear_attention(
@@ -543,6 +548,7 @@ class ShipCoordinator:
         scope = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            merged_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
                 UPDATE ship_intents SET status = 'completed', error = NULL
@@ -551,7 +557,9 @@ class ShipCoordinator:
                 """,
                 (*scope, comment_id),
             )
-            self._enter_ship_state(connection, ticket.repo, ticket.ticket_id, state)
+            self._enter_ship_state(
+                connection, ticket.repo, ticket.ticket_id, state, merged_head=merged_head
+            )
             if approval is not None:
                 self.port._record_approval(connection, ticket, *approval)
             connection.execute(
@@ -578,17 +586,36 @@ class ShipCoordinator:
             )
             connection.commit()
 
+    def _intent_head(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment_id: str,
+    ) -> str | None:
+        row = connection.execute(
+            """
+            SELECT head FROM ship_intents
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment_id),
+        ).fetchone()
+        return str(row["head"]) if row is not None else ticket.current_head
+
     def _enter_ship_state(
         self,
         connection: sqlite3.Connection,
         repo: str,
         ticket_id: str,
         state: str,
+        *,
+        merged_head: str | None = None,
     ) -> None:
         """A completed ship's state: merged goes through _enter_merged; any
         other ship state never overwrites merged or done."""
         if state == "merged":
-            self.port._enter_merged(connection, repo, ticket_id, "shipped")
+            self.port._enter_merged(
+                connection, repo, ticket_id, "shipped", merged_head=merged_head
+            )
             return
         write_workflow_state(
             connection,
@@ -846,7 +873,17 @@ class ShipCoordinator:
     ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self.port._enter_merged(connection, ticket.repo, ticket.ticket_id, "shipped")
+            row = connection.execute(
+                """
+                SELECT head FROM external_ship_intents
+                WHERE repo = ? AND ticket_id = ? AND source_comment_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, source_comment_id),
+            ).fetchone()
+            merged_head = str(row["head"]) if row is not None else ticket.current_head
+            self.port._enter_merged(
+                connection, ticket.repo, ticket.ticket_id, "shipped", merged_head=merged_head
+            )
             connection.commit()
         self.port._write_state_label(ticket, "merged")
         with self.connect() as connection:

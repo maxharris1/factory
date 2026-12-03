@@ -14,6 +14,8 @@ from lib.dispatch.types import CIResult
 from lib.queue import JobRequest
 from lib.update_check import RebaseScope, RetargetDelta
 from tests.merge_queue_support import sha
+from tests.qa_support import qa_config, scenarios
+from tests.test_qa_heads import ISSUE, QA_BRIEF
 from tests.test_dispatcher import VERDICT, comment
 from tests.test_lifecycle import outcome
 from tests.test_retarget_review import FROM_HEAD, NEW_BASE, NEW_HEAD, Delta, reviews
@@ -184,3 +186,74 @@ def test_red_ci_on_a_carry_candidate_takes_the_ci_fix_path(tmp_path: Path) -> No
     assert carry.carries() == []
     assert carry.state()["workflow_state"] == "fixing"
     assert carry.state()["approved_head"] is None
+
+
+@pytest.mark.parametrize("state", ["merge-queue", "handed-off"])
+def test_retarget_carry_enqueues_report_mode_qa_for_approved_states(
+    tmp_path: Path, state: str
+) -> None:
+    carry = Carry(tmp_path, state, UNCHANGED)
+    ticket = ready_on(tmp_path, carry.github, NEW_HEAD)
+    ready_comment = replace(ticket.comments[-1], body=ticket.comments[-1].body + "\n" + scenarios("qa-1"))
+    ticket = replace(
+        carry._shipped(ticket),
+        comments=(*ticket.comments[:-1], ready_comment),
+        factory=replace(ticket.factory, ship="handoff", qa=qa_config(gate="report")),
+        ci={NEW_HEAD: GREEN},
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+
+    carry.dispatcher.process(ticket)
+
+    assert outcome(carry.queue, "ready-9") == "retarget-carry"
+    with carry.queue.connect() as connection:
+        qa_rows = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT head, state FROM qa_runs WHERE head = ?", (NEW_HEAD,)
+            )
+        ]
+        qa_jobs = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT head, state FROM jobs WHERE action = 'qa' AND head = ?", (NEW_HEAD,)
+            )
+        ]
+    assert qa_rows == [(NEW_HEAD, "queued")]
+    assert qa_jobs == [(NEW_HEAD, "queued")]
+
+
+def test_retarget_carry_from_review_waits_for_t4_acceptance_before_queuing_qa(
+    tmp_path: Path,
+) -> None:
+    carry = Carry(tmp_path, "review", UNCHANGED)
+    ticket = ready_on(tmp_path, carry.github, NEW_HEAD)
+    ready_comment = replace(ticket.comments[-1], body=ticket.comments[-1].body + "\n" + scenarios("qa-1"))
+    ticket = replace(
+        carry._shipped(ticket),
+        comments=(APPROVE, *ticket.comments[:-1], ready_comment),
+        factory=replace(ticket.factory, ship="handoff", qa=qa_config(gate="report")),
+        ci={NEW_HEAD: GREEN},
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+
+    carry.dispatcher.process(ticket)
+
+    assert outcome(carry.queue, "ready-9") == "retarget-carry"
+    assert outcome(carry.queue, "approve-1") is None
+    with carry.queue.connect() as connection:
+        assert connection.execute("SELECT head, state FROM qa_runs").fetchall() == []
+
+    carry.dispatcher.process(ticket)
+
+    assert outcome(carry.queue, "approve-1") == "handed-off"
+    with carry.queue.connect() as connection:
+        qa_rows = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT head, state FROM qa_runs WHERE head = ?", (NEW_HEAD,)
+            )
+        ]
+    assert qa_rows == [(NEW_HEAD, "queued")]

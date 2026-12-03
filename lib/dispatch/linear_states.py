@@ -71,7 +71,13 @@ class LinearStatesPort(Protocol):
     def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
 
     def _enter_merged(
-        self, connection: sqlite3.Connection, repo: str, ticket_id: str, reason: str
+        self,
+        connection: sqlite3.Connection,
+        repo: str,
+        ticket_id: str,
+        reason: str,
+        *,
+        merged_head: str | None = None,
     ) -> bool: ...
 
     def _settle(
@@ -310,6 +316,7 @@ class LinearStates:
 
     def _linear_done(self, repo: str, ticket_id: str, state: str, stuck: bool) -> bool:
         reader = self.port._fresh_reader
+        ticket = None
         merged = False
         if reader is not None:
             ticket = reader(
@@ -319,7 +326,13 @@ class LinearStates:
         if merged:
             with self.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                entered = self.port._enter_merged(connection, repo, ticket_id, "linear-done")
+                entered = self.port._enter_merged(
+                    connection,
+                    repo,
+                    ticket_id,
+                    "linear-done",
+                    merged_head=ticket.current_head if ticket is not None else None,
+                )
                 connection.commit()
             return entered
         return self.port._settle(

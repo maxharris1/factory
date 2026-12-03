@@ -98,3 +98,34 @@ def test_a_carried_approval_spends_the_round_on_a_qa_fail(tmp_path: Path) -> Non
     state = board.state("42")
     assert (state["workflow_state"], state["review_round"], state["approved_head"]) == ("fixing", 1, None)
     assert board.actions.merges == []
+
+
+def test_report_mode_carried_approval_enqueues_qa_for_the_new_head(tmp_path: Path) -> None:
+    board = Board(tmp_path, ship="merge")
+    board.factory = replace(board.factory, qa=qa_config(gate="report"))
+    board.actions.patch_ids.update({sha(1): "1" * 40, sha(2): "2" * 40})
+    pr = board.open("42", sha(1))
+    board.go(pr, "go-42")
+    board.poll()
+    board.finish("claude")
+    board.ready(pr, pr.head, body=scenarios("qa-1"))
+    board.poll()
+    assert board.jobs("qa") == []
+
+    board.finish("codex")
+    pr.conflict()
+    board.approve(pr)
+    board.poll()
+    assert board.state("42")["workflow_state"] == "updating"
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(1), "queued")]
+
+    board.finish("claude")
+    pr.push(sha(2))
+    board.ready(pr, pr.head, body=scenarios("qa-1"))
+    board.poll()
+    board.poll()
+
+    assert board.actions.merges == [(True, sha(2))]
+    assert [
+        (job["head"], job["state"]) for job in board.jobs("qa") if job["head"] == sha(2)
+    ] == [(sha(2), "queued")]

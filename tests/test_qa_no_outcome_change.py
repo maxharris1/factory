@@ -1,11 +1,3 @@
-"""#763 ac-3: a recorded QA FAIL changes no review, fix, round or ship outcome.
-
-The same thread is replayed through tests/test_lifecycle_replay.py's Thread
-with QA off, with QA on, and with QA on plus blocking FAIL reports, one at
-the fixed head before its review and one after its APPROVE. The qa jobs time
-out unclaimed during the run, as they do while no QA worker exists.
-"""
-
 from __future__ import annotations
 
 import json
@@ -125,7 +117,7 @@ def _replay(
 
 def test_qa_reports_change_no_review_fix_round_or_ship_outcome(tmp_path: Path) -> None:
     qa = qa_config(shootout=True)
-    qa = replace(qa, timeout_minutes=5)
+    qa = replace(qa, timeout_minutes=10)
     off = _replay(tmp_path / "off", None, False)
     on = _replay(tmp_path / "on", qa, False)
     reported = _replay(tmp_path / "reported", qa, True)
@@ -157,17 +149,25 @@ def _every_job(tmp_path: Path) -> list[tuple]:
 
 @pytest.mark.parametrize(("gate", "shootout"), [("report", True), ("block", False)])
 def test_a_qa_ruling_changes_no_job_round_or_ship_outcome(tmp_path: Path, gate: str, shootout: bool) -> None:
-    qa = replace(qa_config(shootout=shootout), gate=gate, timeout_minutes=5)
+    qa = replace(qa_config(shootout=shootout), gate=gate, timeout_minutes=10)
     reported = _replay(tmp_path / "reported", qa, True)
     ruled = _replay(tmp_path / "ruled", qa, True, with_ruling=True)
 
     assert "qa" in [job[0] for job in _every_job(tmp_path / "reported")]
     assert _every_job(tmp_path / "ruled") == _every_job(tmp_path / "reported")
     assert ruled == reported
-    assert _rows(tmp_path / "ruled", "SELECT outcome FROM handled_comments WHERE comment_id LIKE 'qw%'") == [
-        ("qa-ruled",),
-        ("qa-ruled",),
-    ]
+    expected_outcomes = (
+        [("qa-ruling-no-run",), ("qa-ruled",)]
+        if gate == "report"
+        else [("qa-ruled",), ("qa-ruled",)]
+    )
+    assert (
+        _rows(
+            tmp_path / "ruled",
+            "SELECT outcome FROM handled_comments WHERE comment_id LIKE 'qw%' ORDER BY comment_id",
+        )
+        == expected_outcomes
+    )
     assert _rows(
         tmp_path / "ruled",
         "SELECT head, arm, result, ruling, ruled_by, ruling_reason FROM qa_runs WHERE ruling IS NOT NULL",
@@ -175,21 +175,28 @@ def test_a_qa_ruling_changes_no_job_round_or_ship_outcome(tmp_path: Path, gate: 
 
 
 def test_the_replay_did_record_the_qa_fail_and_time_out_a_qa_job(tmp_path: Path) -> None:
-    qa = replace(qa_config(), timeout_minutes=5)
+    qa = replace(qa_config(shootout=True), timeout_minutes=10)
     _replay(tmp_path, qa, True)
     with SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 0.0).connect() as connection:
-        runs = [tuple(row) for row in connection.execute("SELECT head, state, result, reason FROM qa_runs ORDER BY rowid")]
+        runs = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT head, arm, state, result, reason FROM qa_runs ORDER BY rowid"
+            )
+        ]
         failed = connection.execute("SELECT COUNT(*) FROM jobs WHERE action = 'qa' AND state = 'failed'").fetchone()[0]
         wakes = connection.execute("SELECT source_comment_id FROM jobs WHERE action = 'qa-failed'").fetchall()
-    assert runs[0] == (HEAD_A, "cancelled", None, "job-failed")
-    assert runs[1][:3] == (HEAD_B, "reported", "FAIL")
+    assert runs == [
+        (HEAD_B, "primary", "reported", "FAIL", None),
+        (HEAD_B, "shootout", "cancelled", None, "job-failed"),
+    ]
     assert failed >= 1
-    assert [tuple(row) for row in wakes] == [("q1",)]
+    assert [tuple(row) for row in wakes] == [("q2",)]
 
 
 @pytest.mark.parametrize("qa_on", [False, True])
 def test_a_queued_qa_job_does_not_block_an_operator_retry(tmp_path: Path, qa_on: bool) -> None:
-    run = Harness(tmp_path, qa_config() if qa_on else None)
+    run = Harness(tmp_path, qa_config(gate="block") if qa_on else None)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     for _ in range(2):

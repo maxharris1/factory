@@ -151,6 +151,7 @@ class Thread:
         self.comments: list[Comment] = []
         self.head: str | None = None
         self.merged = False
+        self.ci: dict[str, CIResult] = {}
         self.config = type("Config", (), {"poll_seconds": 30})()
 
     def post(
@@ -170,7 +171,7 @@ class Thread:
         return item
 
     def snapshot(self) -> TrackedTicket:
-        ci = {self.head: CIResult("success")} if self.head else {}
+        ci = {self.head: self.ci.get(self.head, CIResult("success"))} if self.head else {}
         return replace(self.base, comments=tuple(self.comments), current_head=self.head, ci=ci)
 
     def github_candidates(self, label_prefix: str, *, exclude=frozenset()):
