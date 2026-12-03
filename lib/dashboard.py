@@ -1888,9 +1888,10 @@ def _attention(
                       **acting.get((row["repo"], row["ticket_id"]), {})})
     for component in health.down if health is not None else ():
         reason = f" ({component.reason})" if component.reason else ""
+        anchor = component.anchor if health.known else f"broken-{component.anchor}"
         items.append({"kind": "down", "repo": "", "ticket_id": "",
                       "component": component.label,
-                      "link": f"health.html#{component.anchor}",
+                      "link": f"health.html#{anchor}",
                       "detail": f"down{reason}"})
     if health is not None and health.error is not None:
         items.append({"kind": "health", "repo": "", "ticket_id": "",

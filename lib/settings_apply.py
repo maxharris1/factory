@@ -73,6 +73,9 @@ not seen:
   stderr line that changes neither the exit status nor the audit.
 * Every outcome is one AuditEntry line in `<state>/settings-audit.jsonl`. An
   id already there is never applied again, so a pass is safe to repeat.
+* Each locked pass records its status to `orch.health.db` (`lib/health.py`
+  `record_settings_apply`) so repeated failures surface in Mission Control and
+  `orch health`.
 """
 
 from __future__ import annotations
@@ -107,6 +110,7 @@ from lib import (
     account_signin,
     dashboard_push,
     heal,
+    health,
     intake_pause,
     item_owner,
     live_settings,
@@ -1446,32 +1450,47 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        from lib import device_requests
-
-        config_dir = args.config or home / ".config/factory"
-        restart, pending = services(config_dir, state_dir)
         db = Path(environ.get("ORCH_DB") or state_dir / "orch.db")
-        applier = Applier(
-            machines=args.machines, state_dir=state_dir, deploy=args.deploy,
-            approver=settings.approver, environ=scrubbed_env(environ, orch_config),
-            restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
-            db=db, repo=self_deploy.own_repo(ROOT),
-            look=functools.partial(device_requests.host_for, args.machines, orch_config,
-                                   config_dir, state_dir, db),
-            deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
-                                                clock),
-        )
         try:
+            from lib import device_requests
+
+            config_dir = args.config or home / ".config/factory"
+            restart, pending = services(config_dir, state_dir)
+            applier = Applier(
+                machines=args.machines, state_dir=state_dir, deploy=args.deploy,
+                approver=settings.approver, environ=scrubbed_env(environ, orch_config),
+                restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
+                db=db, repo=self_deploy.own_repo(ROOT),
+                look=functools.partial(device_requests.host_for, args.machines, orch_config,
+                                       config_dir, state_dir, db),
+                deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
+                                                    clock),
+            )
             entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),
                                settings.spool_owner)
         except SpoolError as exc:
+            health.record_settings_apply(db, ok=False, reason=str(exc), now=clock())
             print(f"settings apply: {exc}", file=sys.stderr)
             return 1
         except OSError as exc:
+            health.record_settings_apply(db, ok=False, reason=type(exc).__name__, now=clock())
             print(f"settings apply: {type(exc).__name__}", file=sys.stderr)
             return 1
+        except Exception as exc:
+            health.record_settings_apply(db, ok=False, reason=type(exc).__name__, now=clock())
+            raise
+        else:
+            failed = [entry for entry in entries if entry.result == FAILED]
+            if failed:
+                noun = "request" if len(failed) == 1 else "requests"
+                detail = failed[0].error or "failed"
+                health.record_settings_apply(
+                    db, ok=False, reason=f"{len(failed)} {noun} failed: {detail}", now=clock()
+                )
+            else:
+                health.record_settings_apply(db, ok=True, now=clock())
         finally:
             _refresh_observed(db, clock())
     for entry in entries:
         print(describe(entry))
-    return 1 if any(entry.result == FAILED for entry in entries) else 0
+    return 1 if failed else 0

@@ -55,6 +55,22 @@ CASES = {
     "healthy": {"known": True, "error": None, "components": UP},
     "down": {"known": True, "error": None, "components": DOWN},
     "unknown": {"known": False, "error": "status.db unreadable", "components": []},
+    "unknown-settings-down": {
+        "known": False,
+        "error": None,
+        "components": [
+            _row("settings-apply", "down", device="box", bot="", pid=None,
+                 reason="2 failed passes in a row: spool unreadable"),
+        ],
+    },
+    "unknown-settings-unconfigured": {
+        "known": False,
+        "error": None,
+        "components": [
+            _row("settings-apply", "down", device="box", bot="", pid=None, configured=False,
+                 reason="2 failed passes in a row: spool unreadable"),
+        ],
+    },
 }
 
 
@@ -155,6 +171,19 @@ def test_unknown_health_is_not_nothing_wrong(base: dict, error: str | None, line
     assert _tree(inner).top == ["h2", "p"]
     assert _text(_body(inner)) == line
     assert "Nothing needs fixing." not in inner
+
+
+def test_unknown_health_with_settings_down_shows_fault_and_unknown_note(base: dict) -> None:
+    inner = _page_fix(_with_health(base, CASES["unknown-settings-down"]))
+    assert _tree(inner).top == ["h2", "div", "p"]
+    assert '<span class="count bad">1</span>' in inner
+    assert _faults(inner) == [["1 component down", "settings-apply on box", "2 failed passes in a row: spool unreadable"]]
+    assert '<p class="empty">Health is unknown.</p>' in inner
+
+    unconfigured = _page_fix(_with_health(base, CASES["unknown-settings-unconfigured"]))
+    assert _tree(unconfigured).top == ["h2", "p"]
+    assert "count bad" not in unconfigured
+    assert _text(_body(unconfigured)) == "Health is unknown."
 
 
 def test_down_components_are_listed_with_their_reasons(base: dict) -> None:

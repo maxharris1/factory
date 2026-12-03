@@ -508,13 +508,13 @@ def status_segments(snapshot: dict) -> list[dict]:
         failing = any(item.get("state") == "error" for item in feeder.get("items") or [])
         out.append(_segment("feeder", f"feeder {_count(feeder['fed'])} fed", "bad" if failing else "ok"))
     components = snapshot.get("health") or {}
+    rows = [row for row in components.get("components") or [] if row.get("configured") is not False]
+    down = any(row["state"] == "down" for row in rows)
     if not components.get("known"):
         out.append(_segment("components", "components unknown",
-                            "bad" if components.get("error") else "muted"))
+                            "bad" if components.get("error") or down else "muted"))
     else:
-        rows = [row for row in components.get("components") or [] if row.get("configured") is not False]
         up = sum(1 for row in rows if row["state"] == "up")
-        down = any(row["state"] == "down" for row in rows)
         out.append(_segment("components", f"{up} / {len(rows)} up",
                             "bad" if down else "warn" if up < len(rows) else "ok"))
     drift = version_drift(components)
