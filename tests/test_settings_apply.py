@@ -225,6 +225,10 @@ class Box:
         path.chmod(0o644)
         return rid
 
+    def take(self, items: object, **kwargs) -> str:
+        return self.owner("take", omit=("repo", "ticket_id", "subject", "expect"),
+                          items=items, **kwargs)
+
     def run(self, owner: str = OWNER):
         return run_pass(self.applier, LocalSpool(self.spool), owner)
 
@@ -1956,6 +1960,181 @@ def _owner_pass_jobs(db: Path) -> list[tuple]:
         )
 
 
+def _take_flag(ticket_id: str) -> dict:
+    return {"repo": "maxharris1/factory", "ticket_id": ticket_id,
+            "subject": "flag:dedupe-dropped", "expect": {"reason": "dedupe-dropped"}}
+
+
+def _seed_take_flags(db: Path) -> None:
+    with closing(sqlite3.connect(db)) as connection, connection:
+        for ticket_id in ("42", "43", "44"):
+            attention.raise_flag(connection, ("maxharris1/factory", ticket_id, "dedupe-dropped"),
+                                 "dropped", NOW - 20)
+
+
+@pytest.mark.parametrize("selected", [("42",), ("42", "43")], ids=["single", "cause-group"])
+def test_owner_take_applies_only_selected_flags(tmp_path: Path, selected: tuple[str, ...]) -> None:
+    db = _owner_db(tmp_path)
+    _seed_take_flags(db)
+    box = Box(tmp_path, db=db)
+    rid = box.take([_take_flag(ticket) for ticket in selected], note=f"checking {TOKEN}")
+
+    with closing(sqlite3.connect(db)) as connection:
+        jobs = connection.execute("SELECT * FROM jobs").fetchall()
+    entry, = box.run()
+    assert (entry.id, entry.result, entry.target, entry.field, entry.previous, entry.new) == (
+        rid, "applied", "owner", "take", "driver", "approver")
+    assert len(box.audit()) == 1
+    assert TOKEN not in json.dumps(box.audit()) + settings_apply.describe(entry)
+    with closing(sqlite3.connect(db)) as connection:
+        rows = connection.execute(
+            "SELECT ticket_id, owner, note, set_by, request_id, wake_job_id FROM item_owner ORDER BY seq"
+        ).fetchall()
+        assert rows == [(ticket, "approver", "checking [redacted-token]", "maxharris1", rid, None)
+                        for ticket in selected]
+        assert connection.execute("SELECT * FROM jobs").fetchall() == jobs
+
+
+def _db_dump(db: Path) -> list[str]:
+    with closing(sqlite3.connect(db)) as connection:
+        return list(connection.iterdump())
+
+
+@pytest.mark.parametrize(("items", "error"), [
+    ([], "bad-items"),
+    ({"42": _take_flag("42")}, "bad-items"),
+    ([_take_flag("42"), _take_flag("42")], "duplicate-item"),
+    ([_take_flag("42"), dict(_take_flag("42"), repo="MaxHarris1/Factory", expect=None)],
+     "duplicate-item"),
+    ([dict(_take_flag("42"), note="per-item")], "bad-keys"),
+    ([{"repo": "a/b"}], "bad-keys"),
+    ([dict(_take_flag("42"), repo=[])], "bad-repo"),
+    ([dict(_take_flag("42"), subject="flag:")], "bad-subject"),
+    pytest.param(None, "bad-keys", id="flat-pass-payload"),
+])
+def test_owner_take_rejects_malformed_selection(tmp_path: Path, items: object, error: str) -> None:
+    db = _owner_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    if items is None:
+        box.owner("take")
+    else:
+        box.take(items)
+    before = _db_dump(db)
+    entry, = box.run()
+    assert (entry.result, entry.error) == ("refused", error)
+    assert _db_dump(db) == before
+
+
+@pytest.mark.parametrize("error", [
+    "not-approver", "bad-note", "bad-expect", "not-waiting", "changed", "already-taken"
+])
+@pytest.mark.parametrize("legacy", [False, True], ids=["with-history", "legacy"])
+def test_owner_take_refusals_leave_entire_db_unchanged(tmp_path: Path, error: str, legacy: bool) -> None:
+    if legacy:
+        db = tmp_path / "legacy.db"
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute("CREATE TABLE ticket_state (repo, ticket_id, workflow_state)")
+            connection.execute("INSERT INTO ticket_state VALUES ('maxharris1/factory', '42', 'waiting-max')")
+        wait_comment = None
+    else:
+        db = _owner_db(tmp_path)
+        wait_comment = "q-42"
+    _seed_take_flags(db)
+    box = Box(tmp_path, db=db)
+    if not legacy:
+        box.take([_take_flag("44")])
+        seeded, = box.run()
+        assert seeded.result == "applied"
+    second = _take_flag("43")
+    if error == "bad-expect":
+        second["expect"] = ["bad"]
+    elif error == "not-waiting":
+        second["ticket_id"] = "absent"
+    elif error == "changed":
+        second["expect"] = {"reason": "different-cause"}
+    elif error == "already-taken":
+        second.update(ticket_id="42", subject="wait",
+                      expect={"state": "waiting-max", "why": "question", "comment_id": wait_comment})
+    box.take([_take_flag("42"), second], actor="outsider" if error == "not-approver" else "maxharris1",
+             note="x" * 501 if error == "bad-note" else "")
+    before = _db_dump(db)
+    entry, = box.run()
+    assert (entry.result, entry.error) == ("refused", error)
+    assert _db_dump(db) == before
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["intact", "after-cleanup"])
+def test_owner_take_crash_replay_keeps_committed_batch(tmp_path: Path, monkeypatch, clear: bool) -> None:
+    db = _owner_db(tmp_path)
+    _seed_take_flags(db)
+    box = Box(tmp_path, db=db)
+    rid = box.take([_take_flag("42"), _take_flag("43")])
+    before_replay = []
+
+    def after_commit():
+        with closing(sqlite3.connect(db)) as connection, connection:
+            assert connection.execute("SELECT COUNT(*) FROM item_owner").fetchone() == (2,)
+            if clear:
+                for ticket in ("42", "43"):
+                    assert attention.clear_flag(connection, ("maxharris1/factory", ticket, "dedupe-dropped"))
+        before_replay.extend(_db_dump(db))
+
+    entry = _crash_then_replay(box, monkeypatch, after_commit)
+    assert (entry.id, entry.result, entry.previous, entry.new, entry.actor) == (
+        rid, "applied", "driver", "approver", "maxharris1")
+    assert [(row["id"], row["result"]) for row in box.audit()] == [(rid, "applied")]
+    assert _db_dump(db) == before_replay
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute("SELECT request_id FROM item_owner_take_receipts").fetchall() == [(rid,)]
+        assert connection.execute("SELECT COUNT(*) FROM item_owner").fetchone() == ((0 if clear else 2),)
+
+
+def test_owner_take_receipt_requires_same_actor_and_selection(tmp_path: Path) -> None:
+    db = _owner_db(tmp_path)
+    _seed_take_flags(db)
+    box = Box(tmp_path, db=db)
+    rid = box.take([_take_flag("42"), _take_flag("43")])
+    body = json.loads((box.spool / f"{rid}.json").read_bytes())
+
+    def apply(**changes):
+        request = settings_apply.parse_request(json.dumps(body | changes).encode(), rid)
+        return box.applier.apply(request)
+
+    assert apply().result == "applied"
+    before = _db_dump(db)
+    box.applier = dataclasses.replace(box.applier, approver="new-approver")
+    assert apply(actor="new-approver").error == "not-approver"
+    assert apply(items=[_take_flag("44")]).error == "changed"
+    replay = apply(items=[dict(_take_flag("43"), repo="MaxHarris1/Factory"), _take_flag("42")])
+    assert (replay.result, replay.actor) == ("applied", "maxharris1")
+    assert _db_dump(db) == before
+
+
+def test_owner_take_rolls_back_second_insert_and_can_retry(tmp_path: Path) -> None:
+    db = _owner_db(tmp_path)
+    _seed_take_flags(db)
+    box = Box(tmp_path, db=db)
+    rid = box.take([_take_flag("42"), _take_flag("43")])
+    request = settings_apply.parse_request((box.spool / f"{rid}.json").read_bytes(), rid)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("""
+            CREATE TRIGGER fail_second BEFORE INSERT ON item_owner
+            WHEN NEW.ticket_id = '43' AND EXISTS (SELECT 1 FROM item_owner WHERE ticket_id = '42')
+            BEGIN SELECT RAISE(ABORT, 'second insert failed'); END
+        """)
+    before = _db_dump(db)
+    failed = box.applier.apply(request)
+    assert (failed.result, failed.error) == ("failed", "owner-db")
+    assert _db_dump(db) == before
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DROP TRIGGER fail_second")
+    assert box.applier.apply(request).result == "applied"
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute("SELECT ticket_id, request_id FROM item_owner ORDER BY seq").fetchall() == [
+            ("42", rid), ("43", rid)]
+        assert connection.execute("SELECT request_id FROM item_owner_take_receipts").fetchall() == [(rid,)]
+
+
 def test_owner_pass_applies_without_touching_machines_claims_or_services(tmp_path: Path) -> None:
     db = _owner_db(tmp_path)
     box = Box(tmp_path, db=db)
@@ -2105,7 +2284,7 @@ def test_owner_pass_refuses_missing_db_and_fails_corrupt_db(tmp_path: Path) -> N
     [
         ({"extra": 1}, "bad-keys"),
         ({"omit": ("expect",)}, "bad-keys"),
-        ({"op": "take"}, "bad-op"),
+        ({"op": "assign"}, "bad-op"),
         ({"subject": "other"}, "bad-subject"),
         ({"subject": "flag:"}, "bad-subject"),
         ({"note": 123}, "bad-note"),

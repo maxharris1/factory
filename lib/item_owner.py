@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -16,7 +17,7 @@ from lib.queue import JobRequest, SQLiteJobQueue
 
 Owner = Literal["approver", "driver"]
 OWNERS: tuple[Owner, ...] = ("approver", "driver")
-OWNER_OPS: tuple[Literal["pass"], ...] = ("pass",)
+OWNER_OPS = ("pass", "take")
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 NOTE_LIMIT = 500
@@ -24,10 +25,8 @@ PASS_DEDUPE_PREFIX = "owner-pass:"
 WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 _OTHER_ACTOR = "(other)"
 _URL = re.compile(r"https://[^\s<>()\[\]`]+")
-_PASS_REQUIRED_KEYS = frozenset(
-    {"id", "actor", "requested_at", "target", "op", "repo", "ticket_id", "subject", "expect"}
-)
-_PASS_ALLOWED_KEYS = _PASS_REQUIRED_KEYS | frozenset({"note"})
+_REQUEST_KEYS = {"id", "actor", "requested_at", "target", "op"}
+_ITEM_KEYS = {"repo", "ticket_id", "subject", "expect"}
 _WAIT_EXPECT_KEYS = frozenset({"state", "why", "comment_id"})
 Key = tuple[str, str, str]
 
@@ -55,13 +54,48 @@ class OwnerPassRequest:
 
 
 @dataclass(frozen=True)
-class PassOutcome:
+class OwnerItem:
+    repo: str
+    ticket_id: str
+    subject: str
+    expect: object
+
+    @property
+    def key(self) -> Key:
+        return self.repo.lower(), self.ticket_id, self.subject
+
+
+@dataclass(frozen=True)
+class OwnerTakeRequest:
+    id: str
+    actor: str
+    requested_at: str
+    items: tuple[OwnerItem, ...]
+    note: str = ""
+    op: ClassVar[Literal["take"]] = "take"
+    target: ClassVar[Literal["owner"]] = "owner"
+
+    def __post_init__(self) -> None:
+        if not self.items:
+            raise ValueError("bad-items")
+        if len({item.key for item in self.items}) != len(self.items):
+            raise ValueError("duplicate-item")
+
+
+OwnerRequest = OwnerPassRequest | OwnerTakeRequest
+
+
+@dataclass(frozen=True)
+class OwnerOutcome:
     result: Literal["applied", "refused"]
     error: str | None
     previous: Owner | None
     new: Owner | None
     actor: str
     wake_job_id: str | None = None
+
+
+PassOutcome = OwnerOutcome
 
 
 @dataclass(frozen=True)
@@ -353,46 +387,55 @@ def current_owner(
     return None if row is None else _record_from_row(tuple(row))
 
 
-def parse_request(
-    data: dict,
-    stem: str,
-    *,
-    requested_at_re: re.Pattern[str],
-) -> OwnerPassRequest:
-    keys = frozenset(data)
-    if not (_PASS_REQUIRED_KEYS <= keys <= _PASS_ALLOWED_KEYS):
-        raise ValueError("bad-keys")
-    op = data.get("op")
-    if not isinstance(op, str) or op not in OWNER_OPS:
-        raise ValueError("bad-op")
-    for key in ("id", "actor", "requested_at", "repo", "ticket_id", "subject"):
-        if not isinstance(data[key], str):
-            raise ValueError(f"bad-{key}")
+def _parse_item(data: dict) -> OwnerItem:
     for key in ("repo", "ticket_id", "subject"):
-        if not data[key]:
+        if not isinstance(data[key], str) or not data[key]:
             raise ValueError(f"bad-{key}")
-    if data["id"] != stem:
-        raise ValueError("id-not-file-name")
-    if requested_at_re.fullmatch(data["requested_at"]) is None:
-        raise ValueError("bad-requested_at")
     subject = data["subject"]
     if subject != WAIT_SUBJECT and not (
         subject.startswith(FLAG_PREFIX) and len(subject) > len(FLAG_PREFIX)
     ):
         raise ValueError("bad-subject")
+    return OwnerItem(data["repo"], data["ticket_id"], subject, data["expect"])
+
+
+def parse_request(
+    data: dict,
+    stem: str,
+    *,
+    requested_at_re: re.Pattern[str],
+) -> OwnerRequest:
+    op = data.get("op")
+    required = _REQUEST_KEYS | ({"items"} if op == "take" else _ITEM_KEYS)
+    if not required <= data.keys() <= required | {"note"}:
+        raise ValueError("bad-keys")
+    if op not in OWNER_OPS:
+        raise ValueError("bad-op")
+    for key in ("id", "actor", "requested_at"):
+        if not isinstance(data[key], str):
+            raise ValueError(f"bad-{key}")
+    if data["id"] != stem:
+        raise ValueError("id-not-file-name")
+    if requested_at_re.fullmatch(data["requested_at"]) is None:
+        raise ValueError("bad-requested_at")
     note = data.get("note", "")
     if not isinstance(note, str):
         raise ValueError("bad-note")
-    return OwnerPassRequest(
-        id=data["id"],
-        actor=data["actor"],
-        requested_at=data["requested_at"],
-        repo=data["repo"],
-        ticket_id=data["ticket_id"],
-        subject=subject,
-        expect=data["expect"],
-        note=note,
-    )
+    if op == "pass":
+        item = _parse_item(data)
+        return OwnerPassRequest(
+            id=stem, actor=data["actor"], requested_at=data["requested_at"], note=note,
+            repo=item.repo, ticket_id=item.ticket_id, subject=item.subject, expect=item.expect,
+        )
+    if not isinstance(data["items"], list):
+        raise ValueError("bad-items")
+    items = []
+    for raw in data["items"]:
+        if not isinstance(raw, dict) or raw.keys() != _ITEM_KEYS:
+            raise ValueError("bad-keys")
+        items.append(_parse_item(raw))
+    return OwnerTakeRequest(id=stem, actor=data["actor"], requested_at=data["requested_at"],
+                            items=tuple(items), note=note)
 
 
 def _valid_expect(subject: str, expect: object) -> bool:
@@ -485,12 +528,12 @@ def _replay_outcome(
 
 def _resolve_wait(
     connection: sqlite3.Connection,
-    request: OwnerPassRequest,
+    request: OwnerItem | OwnerPassRequest,
     *,
     approver: str,
-) -> tuple[str, str, str, str | None] | PassOutcome:
+) -> tuple[str, str, str, str | None] | OwnerOutcome:
     if not _table_exists(connection, "ticket_state"):
-        return PassOutcome("refused", "not-waiting", None, None, approver)
+        return OwnerOutcome("refused", "not-waiting", None, None, approver)
     columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
     stuck_sql = "stuck" if "stuck" in columns else "0"
     stuck_reason_sql = "stuck_reason" if "stuck_reason" in columns else "NULL"
@@ -500,11 +543,11 @@ def _resolve_wait(
         (request.repo.lower(), request.ticket_id),
     ).fetchone()
     if row is None:
-        return PassOutcome("refused", "not-waiting", None, None, approver)
+        return OwnerOutcome("refused", "not-waiting", None, None, approver)
     canonical_repo = str(row["repo"])
     stuck = bool(row["stuck"])
     if row["workflow_state"] is None and not stuck:
-        return PassOutcome("refused", "not-waiting", None, None, approver)
+        return OwnerOutcome("refused", "not-waiting", None, None, approver)
     workflow_state = "intake" if row["workflow_state"] is None else str(row["workflow_state"])
     stuck_reason = None if row["stuck_reason"] is None else str(row["stuck_reason"])
     facts = max_actions.wait_facts(connection).get((canonical_repo.casefold(), request.ticket_id), {})
@@ -521,7 +564,7 @@ def _resolve_wait(
         queue_hold_head=facts.get("queue_hold_head"),
     )
     if wait is None:
-        return PassOutcome("refused", "not-waiting", None, None, approver)
+        return OwnerOutcome("refused", "not-waiting", None, None, approver)
     expect = request.expect
     assert isinstance(expect, dict)
     public_id = max_actions.public_comment_id(wait.comment_id)
@@ -532,49 +575,52 @@ def _resolve_wait(
         or expect["why"] != wait.why
         or expect["comment_id"] not in (public_id, wait.comment_id)
     ):
-        return PassOutcome("refused", "changed", None, None, approver)
-    existing = current_owner(connection, canonical_repo, request.ticket_id, WAIT_SUBJECT)
-    effective: Owner = existing.owner if existing is not None else "approver"
-    if effective == "driver":
-        return PassOutcome("refused", "already-passed", "driver", "driver", approver)
+        return OwnerOutcome("refused", "changed", None, None, approver)
     return canonical_repo, workflow_state, wait.why, wait.comment_id
 
 
 def _resolve_flag(
     connection: sqlite3.Connection,
-    request: OwnerPassRequest,
+    request: OwnerItem | OwnerPassRequest,
     *,
     approver: str,
-) -> tuple[str, str | None, str, None] | PassOutcome:
+) -> tuple[str, None, str, None] | OwnerOutcome:
     reason = request.subject[len(FLAG_PREFIX) :]
     if not _table_exists(connection, "needs_attention"):
-        return PassOutcome("refused", "not-waiting", None, None, approver)
+        return OwnerOutcome("refused", "not-waiting", None, None, approver)
     row = connection.execute(
         "SELECT repo, ticket_id, reason FROM needs_attention "
         "WHERE lower(repo) = ? AND ticket_id = ? AND reason = ?",
         (request.repo.lower(), request.ticket_id, reason),
     ).fetchone()
     if row is None:
-        return PassOutcome("refused", "not-waiting", None, None, approver)
+        return OwnerOutcome("refused", "not-waiting", None, None, approver)
     canonical_repo = str(row["repo"])
     if isinstance(request.expect, dict):
         if "reason" in request.expect and request.expect["reason"] != reason:
-            return PassOutcome("refused", "changed", None, None, approver)
+            return OwnerOutcome("refused", "changed", None, None, approver)
         if "why" in request.expect and request.expect["why"] != reason:
-            return PassOutcome("refused", "changed", None, None, approver)
-    existing = current_owner(connection, canonical_repo, request.ticket_id, request.subject)
-    effective: Owner = existing.owner if existing is not None else "driver"
-    if effective == "driver":
-        return PassOutcome("refused", "already-passed", "driver", "driver", approver)
-    state: str | None = None
-    if _table_exists(connection, "ticket_state"):
-        state_row = connection.execute(
-            "SELECT workflow_state FROM ticket_state WHERE lower(repo) = ? AND ticket_id = ?",
-            (canonical_repo.lower(), request.ticket_id),
-        ).fetchone()
-        if state_row is not None:
-            state = str(state_row["workflow_state"])
-    return canonical_repo, state, reason, None
+            return OwnerOutcome("refused", "changed", None, None, approver)
+    return canonical_repo, None, reason, None
+
+
+def _resolve_item(
+    connection: sqlite3.Connection, item: OwnerItem | OwnerPassRequest, *, approver: str, new: Owner
+) -> tuple[str, str | None, str, str | None] | OwnerOutcome:
+    if item.subject == WAIT_SUBJECT:
+        resolved = _resolve_wait(connection, item, approver=approver)
+        default: Owner = "approver"
+    else:
+        resolved = _resolve_flag(connection, item, approver=approver)
+        default = "driver"
+    if isinstance(resolved, OwnerOutcome):
+        return resolved
+    current = current_owner(connection, resolved[0], item.ticket_id, item.subject)
+    effective = current.owner if current is not None else default
+    if effective == new:
+        error = "already-passed" if new == "driver" else "already-taken"
+        return OwnerOutcome("refused", error, new, new, approver)
+    return resolved
 
 
 def _wake_link(
@@ -635,15 +681,18 @@ def _apply_pass_tx(
         return PassOutcome("refused", "bad-note", None, None, approver)
     if not _valid_expect(request.subject, request.expect):
         return PassOutcome("refused", "bad-expect", None, None, approver)
-    resolved = (
-        _resolve_wait(connection, request, approver=approver)
-        if request.subject == WAIT_SUBJECT
-        else _resolve_flag(connection, request, approver=approver)
-    )
+    resolved = _resolve_item(connection, request, approver=approver, new="driver")
     if isinstance(resolved, PassOutcome):
         return resolved
     ensure_table(connection)
     canonical_repo, state, why, comment_id = resolved
+    if request.subject != WAIT_SUBJECT and _table_exists(connection, "ticket_state"):
+        state_row = connection.execute(
+            "SELECT workflow_state FROM ticket_state WHERE lower(repo) = ? AND ticket_id = ?",
+            (canonical_repo.lower(), request.ticket_id),
+        ).fetchone()
+        if state_row is not None:
+            state = str(state_row["workflow_state"])
     from lib.dashboard import redact
 
     cleaned_note = redact(request.note.strip())[:NOTE_LIMIT]
@@ -716,3 +765,49 @@ def apply_pass(
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
             raise
+
+
+def apply_take(db: Path, request: OwnerTakeRequest, *, approver: str, now: float) -> OwnerOutcome:
+    from lib.dashboard import redact
+
+    db_uri = db.resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(db_uri, uri=True, timeout=30)) as connection, connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        receipt = None
+        if _table_exists(connection, "item_owner_take_receipts"):
+            receipt = connection.execute(
+                "SELECT actor, selection FROM item_owner_take_receipts WHERE request_id = ?", (request.id,)
+            ).fetchone()
+        actor = receipt["actor"] if receipt is not None else approver
+        if not is_approver(request.actor, actor):
+            return OwnerOutcome("refused", "not-approver", None, None, _OTHER_ACTOR)
+        if len(request.note) > NOTE_LIMIT:
+            return OwnerOutcome("refused", "bad-note", None, None, actor)
+        if not all(_valid_expect(item.subject, item.expect) for item in request.items):
+            return OwnerOutcome("refused", "bad-expect", None, None, actor)
+        selection = json.dumps(sorted(item.key for item in request.items))
+        applied = OwnerOutcome("applied", None, "driver", "approver", actor)
+        if receipt is not None:
+            if receipt["selection"] != selection:
+                return OwnerOutcome("refused", "changed", None, None, actor)
+            return applied
+        for item in request.items:
+            resolved = _resolve_item(connection, item, approver=approver, new="approver")
+            if isinstance(resolved, OwnerOutcome):
+                return resolved
+
+        ensure_table(connection)
+        note = redact(request.note.strip())[:NOTE_LIMIT]
+        for item in request.items:
+            record_owner(connection, repo=item.repo, ticket_id=item.ticket_id, subject=item.subject,
+                         owner="approver", note=note, set_by=approver, set_at=now, request_id=request.id)
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS item_owner_take_receipts "
+            "(request_id TEXT PRIMARY KEY, actor TEXT NOT NULL, selection TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO item_owner_take_receipts (request_id, actor, selection) VALUES (?, ?, ?)",
+            (request.id, actor, selection),
+        )
+        return applied
