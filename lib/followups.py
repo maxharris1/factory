@@ -14,15 +14,19 @@ finds the earlier write instead of repeating it.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH
+from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines
 from lib.handoff import plan_estimate
 
 ISSUE_BODY_LIMIT = 65536
+FOLLOWUP_STALE_SECONDS = 14 * 24 * 60 * 60
+FOLLOWUP_TITLE_PATTERN = re.compile(r"^Follow-ups from #([1-9][0-9]*) r[1-9][0-9]*$")
+FOLLOWUP_URGENT_LABELS = frozenset({"urgent", "priority:urgent"})
+DEFAULT_FOLLOWUP_INTAKE_LABEL = "factory:ready"
 _SPLIT_FROM = re.compile(r"^Split from #(\d+)\b")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
@@ -316,3 +320,206 @@ def split_dependencies(parts: tuple[SplitPart, ...]) -> tuple[tuple[int, ...], .
 def split_comment(comment_id: str, issues: tuple[int, ...]) -> str:
     filed = ", ".join(f"#{issue}" for issue in issues)
     return f"The plan's proposed split is filed as {filed}.\n\n{split_link_marker(comment_id)}"
+
+
+@dataclass(frozen=True)
+class FollowupFilingGroup:
+    repo: str
+    issue_number: int
+    ticket_ids: tuple[str, ...]
+    comment_ids: tuple[str, ...]
+    titles: tuple[str, ...]
+    additions: tuple[tuple[str, str | None], ...] = ()
+
+
+@dataclass(frozen=True)
+class FollowupIssueSnapshot:
+    repo: str
+    number: int
+    state: str
+    is_pull_request: bool
+    title: str
+    body: str
+    labels: tuple[str, ...]
+    created_at: float
+    author: str | None = None
+    author_type: str | None = None
+
+
+@dataclass(frozen=True)
+class FollowupIssueComment:
+    id: str
+    author: str | None
+    author_type: str | None
+    body: str
+    created_at: float
+
+
+@dataclass(frozen=True)
+class OpenTicketRef:
+    ref: Ref
+    body: str
+
+
+@dataclass(frozen=True)
+class FollowupCandidateDecision:
+    group: FollowupFilingGroup
+    eligible: bool
+    reason: str
+    issue: FollowupIssueSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class FollowupDeferred:
+    repo: str
+    issue_number: int | None
+    reason: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class FollowupSelection:
+    eligible: tuple[FollowupCandidateDecision, ...]
+    preserved: tuple[FollowupCandidateDecision, ...]
+    deferred: tuple[FollowupDeferred, ...]
+    referenced_by_open: frozenset[Ref]
+    dependency_error: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.dependency_error is None and not self.deferred
+
+
+def incoming_dependency_refs(open_tickets: Iterable[OpenTicketRef]) -> frozenset[Ref]:
+    refs: set[Ref] = set()
+    for ticket in open_tickets:
+        own = Ref(ticket.ref.tracker, ticket.ref.repo.lower(), ticket.ref.key)
+        for target in parse_gate_lines(ticket.body, own.repo).blocked_by:
+            if target.tracker == "github" and target != own:
+                refs.add(target)
+    return frozenset(refs)
+
+
+def is_followup_title(title: str) -> bool:
+    return FOLLOWUP_TITLE_PATTERN.fullmatch(title) is not None
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\r\n?", "\n", text).strip()
+
+
+def is_machine_followup_comment(
+    comment: FollowupIssueComment,
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    *,
+    factory_logins: Collection[str] = (),
+) -> bool:
+    if not comment.author or not comment.author.strip():
+        return False
+    if comment.author_type == "Bot" or (
+        comment.author_type is None and comment.author.lower().endswith("[bot]")
+    ):
+        return True
+    attributable = {login.casefold() for login in factory_logins if login and login.strip()}
+    if issue.author and issue.author.strip():
+        attributable.add(issue.author.casefold())
+    if comment.author.casefold() not in attributable:
+        return False
+    normalized = _normalize_text(comment.body)
+    for comment_id, addition_text in group.additions:
+        if addition_text is not None:
+            if normalized == _normalize_text(addition_text):
+                return True
+        else:
+            marker = followup_marker(comment_id)
+            if (
+                not has_marker(issue.body, marker)
+                and has_marker(comment.body, marker)
+                and normalized.startswith("Follow-up findings from the round ")
+                and normalized.endswith(marker)
+            ):
+                return True
+    return False
+
+
+def evaluate_followup_issue_guards(
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    *,
+    referenced_by_open: Collection[Ref],
+    now: float,
+    intake_label: str | None = None,
+) -> FollowupCandidateDecision | None:
+    if issue.repo.lower() != group.repo.lower() or issue.number != group.issue_number:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="provenance-mismatch", issue=issue
+        )
+    if issue.is_pull_request:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="pull-request", issue=issue
+        )
+    if issue.state.lower() != "open":
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="closed", issue=issue
+        )
+    if not is_followup_title(issue.title) or issue.title not in group.titles:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="title-mismatch", issue=issue
+        )
+    if not any(has_marker(issue.body, followup_marker(cid)) for cid in group.comment_ids):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="provenance-mismatch", issue=issue
+        )
+    if now - issue.created_at < FOLLOWUP_STALE_SECONDS:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="too-young", issue=issue
+        )
+    promotion_labels = {DEFAULT_FOLLOWUP_INTAKE_LABEL.casefold()}
+    if intake_label and intake_label.strip():
+        promotion_labels.add(intake_label.strip().casefold())
+    current_labels = {label.casefold() for label in issue.labels}
+    if current_labels & promotion_labels:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="promotion-label", issue=issue
+        )
+    if current_labels & FOLLOWUP_URGENT_LABELS:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="urgent-label", issue=issue
+        )
+    if github_ref(group.repo, group.issue_number) in referenced_by_open:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="incoming-dependency", issue=issue
+        )
+    return None
+
+
+def evaluate_followup_eligibility(
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    comments: Sequence[FollowupIssueComment],
+    *,
+    referenced_by_open: Collection[Ref],
+    now: float,
+    intake_label: str | None = None,
+    factory_logins: Collection[str] = (),
+) -> FollowupCandidateDecision:
+    blocked = evaluate_followup_issue_guards(
+        group,
+        issue,
+        referenced_by_open=referenced_by_open,
+        now=now,
+        intake_label=intake_label,
+    )
+    if blocked is not None:
+        return blocked
+    if any(
+        not is_machine_followup_comment(comment, group, issue, factory_logins=factory_logins)
+        for comment in comments
+    ):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="human-comment", issue=issue
+        )
+    return FollowupCandidateDecision(
+        group=group, eligible=True, reason="eligible", issue=issue
+    )
