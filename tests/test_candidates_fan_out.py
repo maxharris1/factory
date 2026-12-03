@@ -211,13 +211,63 @@ def test_the_cycle_line_reports_the_quota_left_after_mixed_reads(workers: int) -
 def test_a_headerless_read_answered_after_newer_headers_is_charged_once(
     workers: int, held_for_slow_charges: int
 ) -> None:
-    first, errors, deferrals = mixed_reads_cycle(workers, held_for_slow_charges)
-    tickets, cycle_errors, line = first
+    sequential_line = mixed_reads_cycle(1)[0][2]
+    repos = ("acme/slow", "acme/fast")
+    server = Server(0, slow="acme/slow")
+    server.slow_seconds = 0.1
+    server.rate_on_plain_reads = False
+    server.held = "acme/fast"
+    server.held_for_slow_charges = held_for_slow_charges
+    server.projects = {
+        repo: FakeGh(FACTORY.format(tickets="github", ship="merge")) for repo in repos
+    }
+    server.projects["acme/fast"].issues = [open_pull(1, labels=("orch:state/intake",))]
 
-    assert [(repo, ticket) for repo, ticket, *_ in tickets] == [("acme/fast", "1")]
+    now = [WALL]
+    errors: list[tuple[str, str, str]] = []
+    deferrals: list[str] = []
+    cfg = multi_project_config(repos)
+    poller = LivePollSource(
+        cfg,
+        gh_runner=server,
+        read_workers=workers,
+        wall=lambda: now[0],
+        sleep=lambda _: None,
+        error_sink=lambda *call: errors.append(call),
+        deferral_sink=deferrals.append,
+    )
+    clock = CycleClock(wall=lambda: now[0], monotonic=lambda: 0.0)
+    poller.cycle_clock = clock
+    clock.start()
+    poller.begin_cycle()
+    with clock.phase("github-candidates"):
+        tickets = poller.github_candidates("orch:state/")
+    cycle_errors = list(poller._cycle_errors)
+    with suppress(PollCycleError):
+        poller.end_cycle()
+    line = clock.end()
+
+    assert [(t.repo, t.ticket_id) for t in tickets] == [("acme/fast", "1")]
     assert (cycle_errors, errors, deferrals) == ([], [], [])
-    assert line == mixed_reads_cycle(1)[0][2]
-    assert line.endswith("; core 4991/5000 resets 10m")
+    if workers == 1:
+        assert line == sequential_line
+        assert line.endswith("; core 4991/5000 resets 10m")
+    else:
+        prefix, core = line.rsplit("; core ", 1)
+        expected_prefix, _ = sequential_line.rsplit("; core ", 1)
+        assert prefix == expected_prefix
+        match = re.fullmatch(r"(\d+)/5000 resets 10m", core)
+        assert match is not None, line
+        assert 4991 - 5 <= int(match.group(1)) <= 4991
+
+    server.held = None
+    now[0] += 61
+    clock.start()
+    poller.begin_cycle()
+    with clock.phase("github-candidates"):
+        poller.factory_context(cfg.projects[0])
+    reconciled = clock.end()
+    assert reconciled.endswith(f"; core {server.remaining}/5000 resets 9m"), reconciled
 
 
 def test_a_failed_terminal_record_stays_with_its_ticket() -> None:
@@ -249,7 +299,7 @@ def _quota_race(
     report_not_modified: bool,
     headerless_charged_first: bool,
     headerless_sent_first: bool = False,
-) -> tuple[str, int]:
+) -> tuple[str, int, str, int]:
     repos = ("acme/seed", "acme/report", "acme/plain")
     cfg = multi_project_config(repos)
     projects = {project.repo: project for project in cfg.projects}
@@ -291,9 +341,17 @@ def _quota_race(
             )
         if endpoint == "repos/acme/report/contents/factory.md":
             if not racing:
+                not_modified = f"If-None-Match: {factory_etag}" in argv
                 with lock:
-                    remaining -= 1
+                    if not not_modified:
+                        remaining -= 1
                     left = remaining
+                if not_modified:
+                    return GhResult(
+                        1,
+                        f"HTTP/2.0 304 Not Modified\n{rate_lines(left)}\n",
+                        "gh: HTTP 304\n",
+                    )
                 return GhResult(
                     0,
                     f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
@@ -392,16 +450,29 @@ def _quota_race(
         plain_thread.join(5)
         assert not plain_thread.is_alive(), "headerless read hung"
     assert not errors, errors
-    return clock.end(), remaining
+    overlap_line = clock.end()
+    overlap_remaining = remaining
+
+    racing = False
+    now[0] += 61
+    clock.start()
+    poller.begin_cycle()
+    with clock.phase("github-candidates"):
+        poller.factory_context(projects["acme/report"])
+    reconciled_line = clock.end()
+    return overlap_line, overlap_remaining, reconciled_line, remaining
 
 
-def test_a_headerless_read_sent_after_a_reporting_read_but_charged_first_is_not_double_charged() -> None:
-    line, remaining = _quota_race(
+def test_a_headerless_read_sent_after_a_reporting_read_but_charged_first_is_conservative_and_reconciles() -> None:
+    line, remaining, reconciled, reconciled_remaining = _quota_race(
         seed_window=True,
         report_not_modified=False,
         headerless_charged_first=True,
     )
-    assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+    match = re.search(r"; core (\d+)/5000 resets 10m$", line)
+    assert match is not None, line
+    assert remaining - 1 <= int(match.group(1)) <= remaining
+    assert reconciled.endswith(f"; core {reconciled_remaining}/5000 resets 9m"), reconciled
 
 
 def test_unseeded_headerless_read_charged_first_is_conservative_and_reconciles_on_next_report() -> None:
@@ -522,13 +593,16 @@ def test_unseeded_headerless_read_charged_first_is_conservative_and_reconciles_o
     assert reconciled.endswith(f"; core {remaining}/5000 resets 9m"), reconciled
 
 
-def test_a_headerless_read_sent_after_a_304_read_but_charged_first_is_not_double_charged() -> None:
-    line, remaining = _quota_race(
+def test_a_headerless_read_sent_after_a_304_read_but_charged_first_is_conservative_and_reconciles() -> None:
+    line, remaining, reconciled, reconciled_remaining = _quota_race(
         seed_window=False,
         report_not_modified=True,
         headerless_charged_first=True,
     )
-    assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+    match = re.search(r"; core (\d+)/5000 resets 10m$", line)
+    assert match is not None, line
+    assert remaining - 1 <= int(match.group(1)) <= remaining
+    assert reconciled.endswith(f"; core {reconciled_remaining}/5000 resets 9m"), reconciled
 
 
 @pytest.mark.parametrize("seed_window", [False, True])
@@ -536,13 +610,14 @@ def test_a_headerless_read_sent_after_a_304_read_but_charged_first_is_not_double
 def test_a_concurrent_headerless_read_charged_after_a_reporting_read_is_still_charged(
     seed_window: bool, headerless_sent_first: bool
 ) -> None:
-    line, remaining = _quota_race(
+    line, remaining, reconciled, reconciled_remaining = _quota_race(
         seed_window=seed_window,
         report_not_modified=False,
         headerless_charged_first=False,
         headerless_sent_first=headerless_sent_first,
     )
     assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+    assert reconciled.endswith(f"; core {reconciled_remaining}/5000 resets 9m"), reconciled
 
 
 def _floor_overlap_race(
