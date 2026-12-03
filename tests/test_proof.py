@@ -12,6 +12,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import sysconfig
+import venv
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -400,6 +402,55 @@ def test_proof_lines_and_no_router_briefs_fall_back_when_factory_root_is_unusabl
         assert expected_line in proof_section
 
 
+def _isolated_python3_bin(directory: Path, executable: str = sys.executable) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    wrapper = directory / "python3"
+    wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(executable)} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return directory
+
+
+def test_isolated_python3_bin_preserves_venv_prefix_and_packages(tmp_path: Path) -> None:
+    venv_dir = (tmp_path / "venv").resolve()
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(venv_dir)
+    venv_python = venv_dir / "bin" / "python3"
+    purelib = Path(
+        sysconfig.get_path(
+            "purelib",
+            scheme="venv",
+            vars={"base": str(venv_dir), "platbase": str(venv_dir)},
+        )
+    )
+    assert purelib.is_dir()
+    sentinel = "factory-venv-only-probe-ok"
+    (purelib / "_factory_venv_only_probe.py").write_text(f"SENTINEL = {sentinel!r}\n", encoding="utf-8")
+
+    minimal_bin = _isolated_python3_bin(tmp_path / "minimal-bin", str(venv_python))
+    bash = shutil.which("bash") or "/bin/bash"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("ORCH_DB", "PYTHONPATH", "VIRTUAL_ENV")
+    }
+    env["PATH"] = str(minimal_bin)
+
+    probe = subprocess.run(
+        [
+            bash,
+            "-c",
+            'python3 -c "import sys, _factory_venv_only_probe; print(sys.prefix); print(_factory_venv_only_probe.SENTINEL)"',
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.splitlines() == [str(venv_dir), sentinel]
+    assert not (minimal_bin / "python3").is_symlink()
+
+
 def test_remote_brief_fallback_command_executes_without_orch_on_path(tmp_path: Path) -> None:
     from lib.brief.build import PROOF_EXAMPLE
 
@@ -424,15 +475,24 @@ def test_remote_brief_fallback_command_executes_without_orch_on_path(tmp_path: P
     project_dir.mkdir()
     assert not (project_dir / "bin" / "orch").exists()
 
-    minimal_bin = tmp_path / "minimal-bin"
-    minimal_bin.mkdir()
-    (minimal_bin / "python3").symlink_to(sys.executable)
+    minimal_bin = _isolated_python3_bin(tmp_path / "minimal-bin")
 
     bash = shutil.which("bash") or "/bin/bash"
     env = {k: v for k, v in os.environ.items() if k not in ("ORCH_DB", "ORCH_JOB_ID", "ORCH_JOB_BRIEF")}
     env["PATH"] = str(minimal_bin)
     env["ORCH_JOB_ID"] = job.id
     env["ORCH_JOB_BRIEF"] = str(brief_path)
+
+    prefix_proc = subprocess.run(
+        [bash, "-c", "python3 -c 'import sys; print(sys.prefix)'"],
+        cwd=project_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prefix_proc.returncode == 0, prefix_proc.stderr
+    assert prefix_proc.stdout.strip() == sys.prefix
 
     no_orch = subprocess.run(
         [bash, "-c", "command -v orch"], cwd=project_dir, env=env, capture_output=True, text=True, check=False
