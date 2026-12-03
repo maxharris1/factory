@@ -21,6 +21,7 @@ from lib.factory_md import CheckCommand, parse_factory_context
 from lib.journeys import Journey, QaCheck, QaPlan
 from lib.waiter import ContextResult, Waiter
 from tests.regenerate_brief_snapshots import FACTORY_MD, HEAD, QA_FACTORY_MD, _job, with_qa
+from tests.spec_docs import doc_text
 from tests.test_dispatcher import (
     ANSWERS,
     QUESTIONS,
@@ -899,6 +900,17 @@ FEATURE_ROW = "`features/README.md` in the `verify-cleffy` skill's folder"
 QA_RUNS = "QA runs the brief's `### QA journeys` with `verify-cleffy` against its `### QA criteria`."
 LIVE_ASK = "with a `## Verify, live` section"
 MALFORMED_JOURNEYS = JOURNEYS_BRIEF.replace("- Base: `", "- Base: not-a-sha `")
+
+
+@pytest.mark.parametrize("path, stale_claim", [
+    ("docs/architecture/handoff-format.md", "`qa.enabled: true` ask for it"),
+    ("docs/decisions/204-intake-template.md", "Briefs stop asking for the section by the job's queue time"),
+    ("docs/decisions/204-intake-template.md", "`live_lines` is a later cleanup ticket"),
+], ids=["qa-enabled", "queue-time", "future-cleanup"])
+def test_docs_drop_retired_live_brief_guidance(path: str, stale_claim: str) -> None:
+    text = " ".join(doc_text(path).split())
+    assert stale_claim not in text
+    assert "No brief asks for a `## Verify, live` section" in text
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1], ids=["before-cutoff", "at-cutoff", "after-cutoff"])
