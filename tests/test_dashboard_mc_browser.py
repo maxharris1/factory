@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import _blocked_by, render_pages
+from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
@@ -1764,6 +1765,46 @@ def test_accounts_routing_stacks_and_wraps_long_rows_at_390(tmp_path: Path) -> N
     confirm_ops = {ctl["op"] for ctl in by_label["confirm"]["controls"]}
     assert {"save", "discard", "reset", "confirm-reset", "cancel-reset"} <= confirm_ops
     assert long_error in by_label["error"]["outText"]
+
+
+def test_accounts_scorecard_wraps_before_and_after_refresh_at_390(tmp_path: Path) -> None:
+    model = "retired" * 35
+    row = dict(accounts_test.SCORE_ROWS[0], model=model)
+    snapshot = _snapshot(tmp_path)
+    bundle = dict(accounts_test._bundle({}), model_scorecard=[row])
+    snapshot["evals"] = bundle
+    layout = """(() => {
+      const panel = document.getElementById('mc-a-scorecard');
+      const cells = Array.from(panel.querySelector('dl').children);
+      const model = cells[2].querySelector('dd');
+      const range = document.createRange();
+      range.selectNodeContents(model);
+      return {
+        width: innerWidth, overflow: panel.scrollWidth - panel.clientWidth,
+        lines: range.getClientRects().length, model: model.textContent, cost: cells.at(-1).textContent,
+        paired: cells.every(cell => {
+          const [label, value] = Array.from(cell.children, node => node.getBoundingClientRect());
+          return label.width > 0 && value.width > 0 && label.left >= 0 && label.right <= value.left &&
+            label.top === value.top && value.right <= innerWidth;
+        })
+      };
+    })()"""
+    with _chrome(tmp_path, width=390, snapshot=snapshot) as (chrome, site):
+        site.snapshot.pop("evals")
+        site.publish()
+        _open(chrome, site, "accounts.html")
+        initial = chrome.run(layout)
+        row["shadow_usd_per_ticket"] = 1.25
+        epoch = site.snapshot["generated_at_epoch"] + 1
+        (site.root / "evals.json").write_text(evals_json(bundle, epoch), encoding="utf-8")
+        site.next_snapshot()
+        chrome.wait_for("document.querySelector('#mc-a-scorecard dl').textContent.includes('$1.25')",
+                        "the new weekly cost arrived")
+        updated = chrome.run(layout)
+    for observed, cost in [(initial, "$0.13"), (updated, "$1.25")]:
+        assert observed["width"] == 390 and observed["overflow"] == 0
+        assert observed["paired"] and observed["lines"] > 1 and observed["model"] == model
+        assert observed["cost"] == "shadow $/ticket" + cost
 
 
 def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
