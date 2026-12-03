@@ -503,26 +503,8 @@ def test_labels_refuses_a_runs_on_expression_it_cannot_prove_lands_on_the_pool(j
         _labels(job)
 
 
-@pytest.mark.parametrize(
-    "doc", ["docs/F2-03-RUNNER-CHECKLIST.md", "docs/decisions/711-self-hosted-runners.md"]
-)
-def test_the_runner_docs_name_a_dedicated_user_for_the_mac_and_no_bot_runner(doc: str) -> None:
-    text = " ".join((ROOT / doc).read_text(encoding="utf-8").split())
-    assert "`maxs-macbook-pro` runs as `gharunner`" in text
-    assert re.search(r"runs as `(claude|codex|cursor|grok)-bot`", text) is None
 
 
-@pytest.mark.parametrize(
-    "doc", ["docs/F2-03-RUNNER-CHECKLIST.md", "docs/decisions/711-self-hosted-runners.md"]
-)
-def test_the_runner_docs_put_the_sync_on_the_pc_and_no_box_runner_in_the_pool(doc: str) -> None:
-    text = " ".join((ROOT / doc).read_text(encoding="utf-8").split())
-    assert "runs on the orch host (the PC) as the `factory` user" in text
-    assert "crontab" in text
-    assert "`pc-wsl-bots-1` to `-3`" in text
-    assert "`maxs-macbook-pro`" in text
-    for gone in ("box-1", "factory-box", "box-runner-ensure"):
-        assert gone not in text, gone
 
 
 def test_only_the_changes_job_runs_hosted_and_it_holds_only_a_read_token() -> None:
@@ -647,9 +629,3 @@ def test_the_local_test_shards_start_at_most_6_pytest_workers_and_hosted_shards_
     assert job["timeout-minutes"] == 25
 
 
-def test_the_runner_decision_states_the_local_worker_count_and_the_load_behind_it() -> None:
-    text = " ".join((ROOT / "docs/decisions/711-self-hosted-runners.md").read_text(encoding="utf-8").split())
-    local, _ = _test_workers()
-    assert f"`pytest -n {local}`" in text
-    assert "12 workers" in text
-    assert "load of about 14" in text

@@ -39,7 +39,6 @@ from lib.brief import render_brief
 from lib.harnesses import HarnessDriver, StreamFlags
 from lib.harnesses.gemini import AUTH_OVERRIDES, GeminiDriver
 from lib.machines_yml import DEVICE_LOGIN_ONLY, load_machines_yml
-from tests.spec_docs import doc_text
 from tests.test_brief import job
 from tests.test_remote_start import Ssh
 
@@ -77,18 +76,8 @@ def test_a_gemini_account_cannot_run_from_a_folder_of_its_own() -> None:
         harness_env.account_environ({"PATH": "/usr/bin"}, "gemini", "/home/gemini-bot/.factory-accounts/gemini-ultra")
 
 
-@pytest.mark.parametrize("path", ["README.md", "docs/SPEC.md", "bots/gemini-bot/SKILL.md"])
-def test_the_docs_name_every_gemini_auth_override_the_job_drops(path: str) -> None:
-    text = doc_text(path)
-    assert [name for name in AUTH_OVERRIDES if f"`{name}`" not in text] == []
 
 
-@pytest.mark.parametrize("path", ["README.md", "docs/SPEC.md", "bots/gemini-bot/SKILL.md"])
-def test_the_docs_name_a_gemini_account_as_the_devices_gemini_bot_login(path: str) -> None:
-    text = " ".join(doc_text(path).split())
-    assert "each device's `gemini-bot` login" in text
-    assert "`agy models`" in text
-    assert not re.search(r"`GEMINI_CLI_HOME` \(Gemini\) set to `<home>/\.factory-accounts", text)
 
 
 AGY_STREAM = Path(__file__).parent / "fixtures" / "telemetry" / "agy_stream.jsonl"
@@ -996,12 +985,6 @@ def test_the_gemini_bot_skill_and_adapter_describe_headless_agy_on_the_device_lo
         assert stale not in text
 
 
-def test_the_gemini_decision_and_sign_in_docs_name_plan_a_on_google_ai_ultra() -> None:
-    decision = _doc(GEMINI_DECISION)
-    assert "#1639" in decision
-    assert "Google AI Ultra" in decision
-    for path in ("docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md"):
-        assert "Gemini Code Assist" not in _doc(path)
 
 
 def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:

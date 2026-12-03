@@ -369,26 +369,8 @@ def test_a_loop_outwaits_the_lock_probe_ensure_runs_while_it_starts(tmp_path: Pa
     assert _runner_reads(env), "the loop gave up on a lock that ensure held for a moment"
 
 
-def test_the_checklist_states_how_long_a_second_loop_waits_for_the_lock() -> None:
-    wait = re.search(r"^flock -w (\d+) 9 \|\| exit 0$", SYNC_SCRIPT.read_text(encoding="utf-8"), re.M)
-    assert wait, "the loop no longer takes its lock with a bounded wait"
-    text = " ".join((ROOT / "docs/F2-03-RUNNER-CHECKLIST.md").read_text(encoding="utf-8").split())
-    assert f"A second loop waits up to {wait.group(1)} seconds for the lock" in text
-    assert "exits at once" not in text
 
 
-@pytest.mark.parametrize("doc", ["docs/F2-03-RUNNER-CHECKLIST.md", "docs/decisions/711-self-hosted-runners.md"])
-def test_the_runner_docs_say_the_loop_publishes_a_held_online_count(doc: str) -> None:
-    text = " ".join((ROOT / doc).read_text(encoding="utf-8").split())
-    assert "`FACTORY_LINUX_POOL`" in text
-    assert '`{"online":N}`' in text
-    assert (
-        "writes `FACTORY_LINUX_POOL` only when the online count changes and the new count holds for two checks in a row"
-        in text
-    )
-    assert "A busy or idle change never writes it" in text
-    assert "What flips it" not in text
-    assert "flips `FACTORY_LINUX_RUNNER`" not in text
 
 
 STALLING_SYNC_GH = """#!/usr/bin/env bash

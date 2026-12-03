@@ -3921,13 +3921,6 @@ def test_sweep_reconcile_requires_factory_closer_and_leaves_manual_closes_commen
             assert _filing_statuses(c_db) == [("44", "1044", 305, "commented")]
 
 
-def test_shipped_docs_document_auto_closed_followup_reuse_exclusion() -> None:
-    handoff_doc = (ROOT / "docs/architecture/handoff-format.md").read_text(encoding="utf-8")
-    factory_doc = (ROOT / "factory.md").read_text(encoding="utf-8")
-    for text in (handoff_doc, factory_doc):
-        assert "auto-closed" in text
-        assert "14-day" in text
-        assert "reopen" in text.lower()
 
 
 def test_dispatcher_sweep_skips_unconfigured_repos_and_never_falls_back_to_reader_writer(

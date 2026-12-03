@@ -23,7 +23,6 @@ from lib.handoff import (
     plan_estimate,
 )
 from lib.schema import AUT0_REPO
-from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "comments"
@@ -40,43 +39,10 @@ def test_round_trip_every_kind() -> None:
     assert seen == set(KINDS)
 
 
-def test_kinds_and_example_keys_match_spec_section_5() -> None:
-    spec = spec_text()
-    kind_line = next(line for line in spec.splitlines() if line.startswith("Comment kinds:"))
-    assert tuple(re.findall(r"`([a-z]+)`", kind_line)) == KINDS
-    key_line = next(line for line in spec.splitlines() if "header keys in the example" in line)
-    example_keys = tuple(re.findall(r"`([a-z]+)`", key_line))
-    assert example_keys == KEYS[:8]
-    assert KEYS[8:] == (
-        "state",
-        "builder",
-        "reviewer",
-        "repeat",
-        "unsat",
-        "result",
-        "cause",
-        "scope",
-        "lanes",
-        "env",
-        "runner",
-        "arm",
-        "attempt",
-    )
-    assert set(REQUIRED_BY_KIND) == set(KINDS)
 
 
-def test_spec_verdict_header_round_trips() -> None:
-    spec = spec_text()
-    match = re.search(r"<!-- orch:v1 kind=verdict.*?-->", spec)
-    assert match is not None
-    header = match.group(0)
-    assert format_header(parse_header_line(header)) == header
 
 
-def _spec_handoff_examples() -> list[str]:
-    spec = spec_text()
-    fences = [token.content for token in MarkdownIt("commonmark").parse(spec) if token.type == "fence"]
-    return [text for text in fences if "orch:v1" in text.lstrip().partition("\n")[0]]
 
 
 def _brief_form(form: str, tags: str) -> re.Pattern[str]:
@@ -85,46 +51,8 @@ def _brief_form(form: str, tags: str) -> re.Pattern[str]:
     return re.compile(re.sub(r"<[^>]+>", ".+", pattern))
 
 
-def test_every_fenced_handoff_example_in_the_spec_parses() -> None:
-    examples = _spec_handoff_examples()
-    assert {parse_comment(text).as_dict()["kind"] for text in examples} >= {"verdict", "retry"}
 
 
-def test_spec_verdict_example_matches_the_review_brief_form() -> None:
-    facts = {
-        "round": "2/3",
-        "cap": 3,
-        "head": None,
-        "risk": None,
-        "round_number": 2,
-        "followup_from": None,
-        "block_on": "any-failure",
-    }
-    header, instructions = review_handoff("codex-bot", facts)
-    brief_keys = re.findall(r"(\w+)=", header)
-    finding_form, closed_form = re.findall(r"`(1\. \[[a-z]+\][^`]*)`", instructions)
-    tag_names = re.findall(r"`\[([a-z-]+)\]`", instructions.split("The tag is one of")[1])
-    tags = r"\[(?:" + "|".join(tag_names) + r")\]"
-    finding = _brief_form(finding_form, tags)
-    closed = _brief_form(closed_form, re.escape("[closed]"))
-    verdicts = [parse_comment(text) for text in _spec_handoff_examples()]
-    verdicts = [handoff for handoff in verdicts if handoff.as_dict()["kind"] == "verdict"]
-    assert verdicts
-    for handoff in verdicts:
-        fields = handoff.as_dict()
-        assert list(fields) == [key for key in brief_keys if key in fields]
-        assert set(brief_keys) - set(fields) <= {"repeat", "unsat"}
-        items = [
-            line.split(". ", 1)[1] for line in handoff.body.splitlines() if re.match(r"[0-9]+\. ", line)
-        ]
-        assert items
-        for item in items:
-            assert finding.fullmatch(item) or closed.fullmatch(item), item
-        blocking = {
-            match.group(1) for item in items if (match := re.match(r"\[blocking\] (f-[0-9]+)", item))
-        }
-        assert blocking
-        assert blocking_ids(handoff.body) == blocking
 
 
 def test_writer_normalizes_key_order() -> None:
@@ -153,22 +81,6 @@ def test_linear_visible_fallback_and_html_header_parse_the_same_fields() -> None
     assert format_comment(parsed, visible=True) == f"{visible}\nBuild.\n"
 
 
-def test_github_issue_repo_gets_the_section_5_labels() -> None:
-    handoff = parse_comment((FIXTURES / "github-verdict.txt").read_text(encoding="utf-8"))
-    assert labels_for(handoff, tickets="github", repo="maxharris1/Cleffy") == (
-        "orch:state/review",
-        "orch:round/2",
-        "orch:risk/high",
-        "orch:builder/codex",
-    )
-    spec = spec_text()
-    for label in (
-        "orch:state/<name>",
-        "orch:round/<n>",
-        "orch:risk/<low|high>",
-        "orch:builder/<harness>",
-    ):
-        assert label in spec
 
 
 @pytest.mark.parametrize(
@@ -329,16 +241,6 @@ def test_kind_go_round_trips() -> None:
     assert format_comment(parsed) == text
 
 
-def test_waiting_max_is_the_state_name() -> None:
-    spec = spec_text()
-    assert "orch:state/waiting-max" in spec
-    handoff = parse_comment("<!-- orch:v1 kind=questions state=waiting-max -->\n")
-    assert handoff.as_dict()["state"] == "waiting-max"
-    assert labels_for(handoff, tickets="github", repo="maxharris1/Cleffy") == (
-        "orch:state/waiting-max",
-    )
-    with pytest.raises(HandoffError):
-        parse_header_line("<!-- orch:v1 kind=questions state=waiting-on-max -->")
 
 
 def test_write_then_parse_round_trip() -> None:

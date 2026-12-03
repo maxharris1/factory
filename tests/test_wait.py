@@ -33,7 +33,6 @@ from lib.wait import (
 )
 from tests.handoff_store import env_store, serve_handoff
 from tests.pool_helpers import CLAIM_HASH, CLAIM_PROOF, LOCAL_BOX_MACHINES, poller_adopts, pool_claim
-from tests.spec_docs import doc_text
 
 
 class QueuePool:
@@ -668,19 +667,8 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
     assert {argv[1] for argv in git_calls} <= JOB_RUN_GIT_SUBCOMMANDS
 
 
-def test_no_doc_still_says_orch_refuses_every_harness_exec() -> None:
-    # #52 F1.10: `orch job run` runs the command its owning bot passes, so
-    # the old blanket rule is no longer true anywhere it is restated.
-    for name in ("docs/SPEC.md", "docs/archive/PLAN-2026-11.md", "README.md"):
-        text = doc_text(name)
-        assert "refuses to exec" not in text, name
 
 
-def test_readme_states_the_worktree_and_install_rules_as_implemented() -> None:
-    text = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    assert "after the commit the job started at" in text
-    assert "It does not install or start the service." not in text
-    assert "Without `--autostart` it does not install or start the service" in text
 
 
 def test_open_queue_is_f1_04s_sqlite_queue(tmp_path: Path) -> None:

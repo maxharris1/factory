@@ -33,7 +33,6 @@ from lib.orchestrate import (
     stuck_comment,
 )
 from lib.schema import AUT0_REPO
-from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"

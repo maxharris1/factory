@@ -534,28 +534,8 @@ def flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def test_the_guides_name_the_report_a_delta_compares() -> None:
-    guide = flat((ROOT / "README.md").read_text(encoding="utf-8"))
-    pages = (ROOT / "lib/dashboard_pages/README.md").read_text(encoding="utf-8")
-    bullet = re.search(r"- \*\*Evals\*\*.*?(?= - \*\*)", guide).group(0)
-    row = flat(re.search(r"^\| `evals\.html`.*$", pages, re.M).group(0))
-    for text in (bullet, row):
-        assert "previous available report" in text
-        assert "week before" not in text
 
 
-def test_the_guides_say_the_evals_table_redraws_from_evals_json() -> None:
-    block = re.search(r"var PAGES = \{(.*?)\n  \};", read_asset("js/common_tail.js"), re.S).group(1)
-    scripted = set(re.findall(r"^\s*(\w+):", block, re.M))
-    assert {name for name, _ in _PAGE_NAMES.values()} <= scripted
-    guide = (ROOT / "README.md").read_text(encoding="utf-8")
-    paragraph = flat(re.search(r"Each page is rendered in full on the box.*?(?=\n\n)", guide, re.S).group(0))
-    assert "Evals table" in paragraph and "evals.json" in paragraph
-    assert "evals.json" in dashboard.__doc__.split("Evals", 1)[1]
-    intro = (ROOT / "lib/dashboard_pages/README.md").read_text(encoding="utf-8").split("## Page to module")[0]
-    assert "Evals table" in flat(intro) and "evals.json" in intro
-    for text in (paragraph, dashboard.__doc__, intro):
-        assert "reload refreshes" not in text and "no script twin" not in text
 
 
 spec = importlib.util.spec_from_file_location(

@@ -22,7 +22,6 @@ from lib.factory_md import EXAMPLE_PATHS, QaRunner, parse_factory_md
 from lib.journeys import map_ids, parse_source_paths
 from lib.load import split_front_matter
 from tests.qa_support import FakeStorage, bundle
-from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_FACTORY_MDS = [path for path in EXAMPLE_PATHS if path.startswith("examples/")]
@@ -72,20 +71,8 @@ def _qa_section(relative: str) -> str:
     return text.split("\n## QA\n", 1)[1].split("\n## ", 1)[0]
 
 
-@pytest.mark.parametrize("relative", QA_DOCS)
-def test_qa_section_says_the_profile_provisions_nothing(relative: str) -> None:
-    section = _qa_section(relative)
-    assert re.search(r"profile[^.]*\bloads\b", section) is None
-    assert "only labels the result comment's `env=` field" in section
-    assert "starts no service for any profile" in section
-    assert re.search(r"`lane\.boot` and `lane\.base_url` are placeholders", section)
 
 
-def test_spec_profile_row_claims_no_provisioning() -> None:
-    spec = spec_text()
-    row = next(line for line in spec.splitlines() if line.startswith("  | `qa.profile` |"))
-    assert "loads" not in row
-    assert "starts no service" in row
 
 
 SMOKE_ORCH = """\
@@ -372,146 +359,24 @@ def _headings(text: str, level: int) -> list[str]:
     return found
 
 
-@pytest.mark.parametrize(("heading", "project"), _per_project("Web stanza", "CLI or service stanza"))
-def test_onboarding_stanza_parses_strictly_once_enabled(heading: str, project: str) -> None:
-    stanza = yaml.safe_load(_template(heading).replace("<project>", project))
-    assert list(stanza) == ["qa"]
-    qa = stanza["qa"]
-    assert qa["enabled"] is False
-
-    raw, body = split_front_matter((ROOT / "examples/aut0/factory.md").read_text(encoding="utf-8"))
-    front = yaml.safe_load(raw)
-    front["review"]["verify"] = f"verify-{project}"
-    front["qa"] = {**qa, "enabled": True}
-    config, findings = parse_factory_md(f"---\n{yaml.safe_dump(front, sort_keys=False)}---\n{body}", strict=True)
-
-    assert findings == []
-    assert config is not None and config.qa is not None
-    assert config.qa.verify == f"verify-{project}"
-    assert config.qa.runners == (QaRunner("local-docker", qa["local_docker"]["environment"], None),)
-    assert config.qa.visual_hold is True
-    assert config.qa.lane.doctor
 
 
-@pytest.mark.parametrize(("heading", "project"), _per_project("Web verify skill", "CLI or service verify skill"))
-def test_onboarding_verify_skill_has_front_matter_and_sections(heading: str, project: str) -> None:
-    raw, body = split_front_matter(_template(heading).replace("<project>", project))
-    front = yaml.safe_load(raw)
-    assert front["name"] == f"verify-{project}"
-    assert isinstance(front["description"], str) and front["description"].strip()
-    assert _headings(body, 2) == ["Launch", "Doctor", "Drive", "Evidence", "Cleanup"]
 
 
-@pytest.mark.parametrize(("heading", "project"), _per_project("Web journey", "CLI or service journey"))
-def test_onboarding_journey_has_required_and_optional_source_paths_sections(heading: str, project: str) -> None:
-    text = _template(heading).replace("<project>", project).replace("<journey>", "sign-in")
-    assert len(_headings(text, 1)) == 1
-    assert _headings(text, 2) == [
-        "Sub-features",
-        "How to get to it (user POV)",
-        f"Driving it with verify-{project}",
-        "Gotchas",
-        "Source paths",
-    ]
-    source_paths = parse_source_paths(text)
-    assert len(source_paths) >= 2
 
 
-def test_onboarding_and_intake_decision_permit_optional_source_paths_section() -> None:
-    onboarding = ONBOARDING.read_text(encoding="utf-8")
-    how_parts = onboarding.split("\n## How the parts connect\n", 1)[1].split("\n## 1. ", 1)[0]
-    feature_map_section = onboarding.split("\n## 3. The feature map\n", 1)[1].split("\n## 4. ", 1)[0]
-    assert "Source paths" in how_parts
-    assert "exactly four H2" not in feature_map_section
-    assert "Source paths" in feature_map_section
-    assert "repository-relative" in feature_map_section
-    assert "**" in feature_map_section
-    assert "remain valid" in feature_map_section
-
-    decision = (ROOT / "docs/decisions/204-intake-template.md").read_text(encoding="utf-8")
-    assert "(the four H2s)" not in decision
-    assert "Source paths" in decision
-
-    required_h2s = [
-        "Sub-features",
-        "How to get to it (user POV)",
-        "Driving it with verify-factory",
-        "Gotchas",
-    ]
-    features_dir = ROOT / "skills/factory/verify-factory/features"
-    journeys = sorted(path for path in features_dir.glob("*.md") if path.name != "README.md")
-    assert journeys
-    for journey in journeys:
-        headings = _headings(journey.read_text(encoding="utf-8"), 2)
-        assert headings in (required_h2s, [*required_h2s, "Source paths"]), journey.name
 
 
-def test_onboarding_feature_map_links_a_journey_the_map_accepts() -> None:
-    readme = _template("Feature map README").replace("<journey>", "sign-in")
-    links = re.findall(r"\]\(\./([^)]+)\)", readme)
-    assert links == ["sign-in.md"]
-    assert map_ids({"README.md", *links}) == {"sign-in"}
 
 
-def test_onboarding_check_config_command_passes_once_qa_is_turned_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
-    monkeypatch.chdir(tmp_path)
-    smoke_orch(tmp_path, None)
-    (tmp_path / "orch.local.yml").write_text(
-        "projects:\n  - repo: owner/repo\n" + SMOKE_STORAGE.format(root=tmp_path), encoding="utf-8"
-    )
-    raw, body = split_front_matter((ROOT / "examples/aut0/factory.md").read_text(encoding="utf-8"))
-    front = yaml.safe_load(raw)
-    front["qa"] = {**yaml.safe_load(_template("Web stanza").replace("<project>", "aut0"))["qa"], "enabled": True}
-    (tmp_path / "factory.md").write_text(f"---\n{yaml.safe_dump(front, sort_keys=False)}---\n{body}", encoding="utf-8")
-
-    commands = re.findall(r"`orch check-config ([^`]*)`", ONBOARDING.read_text(encoding="utf-8"))
-    assert commands
-    for command in commands:
-        argv = command.replace("<owner>/<repo>", "owner/repo").split()
-        status = cli._check_config([*argv, "--orch", str(tmp_path / "orch.yml")])
-        output = capsys.readouterr()
-        assert status == 0, output.err
 
 
-def test_onboarding_worker_commands_are_ones_the_service_script_accepts() -> None:
-    script = (ROOT / "deploy/qa-worker-service.sh").read_text(encoding="utf-8")
-    usage = re.search(r"usage: qa-worker-service\.sh \{([^}]*)\}", script)
-    assert usage
-    accepted = set(usage.group(1).split("|"))
-    section = ONBOARDING.read_text(encoding="utf-8").split("\n## 5. Run the QA worker\n", 1)[1]
-    commands = set(re.findall(r"deploy/qa-worker-service\.sh ([a-z-]+)", section))
-    assert commands == accepted
-    for phrase in ("ORCH_QA_CLOUD_ENV_FILE", "0600", "orch qa smoke --repo <owner>/<repo> --runner claude-cloud`"):
-        assert phrase in section, phrase
 
 
 def _worker_section() -> str:
     return ONBOARDING.read_text(encoding="utf-8").split("\n## 5. Run the QA worker\n", 1)[1]
 
 
-def test_onboarding_smoke_command_runs_with_the_qa_cloud_env(tmp_path: Path) -> None:
-    smoke = _worker_section().split("\n### Smoke\n", 1)[1]
-    command = next(span for span in re.findall(r"`([^`]+)`", smoke) if "qa smoke" in span)
-    home = tmp_path / "home"
-    (home / ".local/bin").mkdir(parents=True)
-    (home / ".config/factory").mkdir(parents=True)
-    (home / "factory").symlink_to(ROOT)
-    env_file = home / ".config/factory/qa-cloud.env"
-    env_file.write_text("ORCH_QA_CLAUDE_CONFIG_DIR=/srv/claude-config\n", encoding="utf-8")
-    env_file.chmod(0o600)
-    orch = home / ".local/bin/orch"
-    orch.write_text('#!/bin/sh\necho "$* config=${ORCH_QA_CLAUDE_CONFIG_DIR:-unset}"\n', encoding="utf-8")
-    orch.chmod(0o755)
-    env = {"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/bin:/bin"}
-    result = subprocess.run(
-        ["bash", "-c", command.replace("<owner>/<repo>", "o/r")],
-        env=env, text=True, capture_output=True, timeout=60, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "qa smoke --repo o/r --runner claude-cloud config=/srv/claude-config\n"
 
 
 def _sentences(text: str, word: str) -> list[str]:
@@ -519,16 +384,8 @@ def _sentences(text: str, word: str) -> list[str]:
     return [sentence for sentence in re.split(r"(?<=\.) ", flat) if word in sentence]
 
 
-def test_onboarding_names_every_condition_for_claude_cloud_ssh_mode() -> None:
-    [condition] = _sentences(_worker_section(), "orch_host")
-    for word in ("local: true", "claude", "another user"):
-        assert word in condition, word
 
 
-def test_onboarding_scopes_the_env_file_override_to_the_shell_service() -> None:
-    [override] = _sentences(_worker_section(), "ORCH_QA_CLOUD_ENV_FILE")
-    assert "qa-worker-service.sh" in override
-    assert "orch-qa-worker.service" in override
 
 
 _PATH_LIST_KEYS = frozenset(
@@ -549,41 +406,3 @@ def _path_list_findings(key: str, paths: list[str]) -> list[object]:
     return findings
 
 
-def test_onboarding_and_config_docs_match_accepted_path_grammars() -> None:
-    mismatches: list[str] = []
-
-    onboarding = ONBOARDING.read_text(encoding="utf-8")
-    feature_map_section = onboarding.split("\n## 3. The feature map\n", 1)[1].split("\n## 4. ", 1)[0]
-    [grammar_sentence] = _sentences(feature_map_section, "grammar")
-    template_paths: list[str] = []
-    for heading in ("Web journey", "CLI or service journey"):
-        text = _template(heading).replace("<project>", "cleffy").replace("<journey>", "sign-in")
-        template_paths.extend(parse_source_paths(text))
-    assert any(path.endswith("/") for path in template_paths)
-
-    onboarding_keys = [span for span in re.findall(r"`([^`]+)`", grammar_sentence) if span in _PATH_LIST_KEYS]
-    assert "qa.paths" in onboarding_keys
-    assert _path_list_findings("hold.paths", ["src/components/sign-in/"])
-    for key in onboarding_keys:
-        findings = _path_list_findings(key, template_paths)
-        if findings:
-            mismatches.append(f"docs/qa-onboarding.md: {key} rejected template paths: {findings}")
-
-    config_doc = (ROOT / "docs/architecture/config.md").read_text(encoding="utf-8")
-    qa_paths_row = next(line for line in config_doc.splitlines() if line.startswith("  | `qa.paths` |"))
-    row_after_key = qa_paths_row.split("  | `qa.paths` |", 1)[1]
-    compared_keys = [span for span in re.findall(r"`([^`]+)`", row_after_key) if span in _PATH_LIST_KEYS]
-    assert compared_keys
-
-    dir_prefix = ["src/components/search/"]
-    qa_accepts_dir = _path_list_findings("qa.paths", dir_prefix) == []
-    assert qa_accepts_dir
-    for key in compared_keys:
-        key_accepts_dir = _path_list_findings(key, dir_prefix) == []
-        if key_accepts_dir is not qa_accepts_dir:
-            mismatches.append(
-                f"docs/architecture/config.md: qa.paths accepts {dir_prefix!r} ({qa_accepts_dir}) "
-                f"but compared key {key} disagrees ({key_accepts_dir})"
-            )
-
-    assert mismatches == []

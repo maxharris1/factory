@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from lib.markdown_fences import non_fenced_lines
 from lib.pr_title import validate_factory_pr_title
 from scripts import check_invariants as inv
 
@@ -114,6 +115,51 @@ def test_validate_factory_pr_title_accepts_valid(title: str) -> None:
 )
 def test_validate_factory_pr_title_rejects_invalid(title: str) -> None:
     assert validate_factory_pr_title(title) is not None
+
+
+def test_prose_hygiene_holds_for_repo() -> None:
+    assert inv.check_prose_hygiene(ROOT) == []
+
+
+def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
+    assert inv.check_commonmark_fence_regexes(ROOT) == []
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "bad.py").write_text(
+        '_FENCE = re.compile(r"^[ \\t]*(`{3,}|~{3,})")\n', encoding="utf-8"
+    )
+    errors = inv.check_commonmark_fence_regexes(tmp_path)
+    assert len(errors) == 1 and "non-CommonMark fence regex" in errors[0]
+
+
+def test_non_fenced_lines_follows_commonmark_rules() -> None:
+    sample = (
+        "outside-1\n"
+        "   ```python\n"
+        "inside-backtick\n"
+        "   ```still-inside-due-to-info\n"
+        "   ~~~\n"
+        "   ```\n"
+        "outside-2\n"
+        "    ```\n"
+        "four-space-indented-is-NOT-fenced\n"
+        "\t```\n"
+        "tab-indented-is-NOT-fenced\n"
+        "```inline``` still-outside\n"
+        "~~~\n"
+        "inside-tilde\n"
+        "~~~~\n"
+        "outside-3\n"
+    )
+    assert list(non_fenced_lines(sample)) == [
+        "outside-1",
+        "outside-2",
+        "    ```",
+        "four-space-indented-is-NOT-fenced",
+        "\t```",
+        "tab-indented-is-NOT-fenced",
+        "```inline``` still-outside",
+        "outside-3",
+    ]
 
 
 def test_prose_hygiene_catches_dead_factory_sections_and_bot_drift(tmp_path: Path) -> None:

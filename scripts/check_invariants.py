@@ -61,9 +61,18 @@ FROZEN_HANDOFF_QA_KEYS = (
 )
 
 OMITTED_FACTORY_SECTIONS = frozenset({"review", "ship"})
-MAX_FACTORY_BODY_BYTES = 2000
-MAX_README_BYTES = 6000
-MAX_BOT_SKILL_BYTES = 800
+MAX_FACTORY_BODY_BYTES = 1000
+MAX_README_BYTES = 2000
+MAX_BOT_SKILL_BYTES = 600
+
+# Ratchet for legacy non-CommonMark fence regexes (`^\s*` / `^[ \t]*` before ``` or ~~~).
+# New code must use `lib/markdown_fences.py::non_fenced_lines` or CommonMark `^ {0,3}`.
+LEGACY_NON_COMMONMARK_FENCE_FILES: frozenset[str] = frozenset({
+    "lib/dispatch/rebase.py",
+    "lib/main_fix.py",
+    "lib/proof.py",
+})
+_BAD_FENCE_REGEX = re.compile(r"""['"]\^(?:\\s\*|\(\?:?\\s\*\)|\[ \\t\]\*| \*)\(?[^'"]*(?:`\{3|```|~~~)""")
 
 
 def _runtime_imports(path: Path) -> set[str]:
@@ -314,6 +323,25 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
     return errors
 
 
+def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
+    """Prevent recurring non-CommonMark fence regexes (`^\\s*`, `^[ \\t]*`, `^ *`) in lib/."""
+    errors: list[str] = []
+    lib_dir = root / "lib"
+    if not lib_dir.is_dir():
+        return errors
+    for path in sorted(lib_dir.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if rel in LEGACY_NON_COMMONMARK_FENCE_FILES:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if "FENCE" in line.upper() and _BAD_FENCE_REGEX.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: non-CommonMark fence regex (use `lib.markdown_fences.non_fenced_lines` or `^ {{0,3}}`)"
+                )
+    return errors
+
+
 def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors: list[str] = []
     errors.extend(check_dashboard_facade_boundary(root))
@@ -321,6 +349,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_no_secret_literals(root))
     errors.extend(check_test_isolation(root))
     errors.extend(check_handoff_and_route_contract(root))
+    errors.extend(check_commonmark_fence_regexes(root))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors
