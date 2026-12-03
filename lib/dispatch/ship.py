@@ -25,7 +25,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.qa import QaCoordinator
-from lib.dispatch.transitions import write_workflow_state
+from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import (
     AlreadyMergedShip,
     BaseMismatch,
@@ -111,6 +111,8 @@ class ShipPort(Protocol):
         repo: str,
         ticket_id: str,
         reason: str,
+        *,
+        merged_head: str | None = None,
     ) -> bool: ...
 
     def _is_stuck(self, ticket: TrackedTicket) -> bool: ...
@@ -305,9 +307,11 @@ class ShipCoordinator:
         state: str,
         *,
         approval: tuple[str, Comment] | None = None,
+        handoff_approval: tuple[str, str, int] | None = None,
     ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            merged_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
                 UPDATE ship_intents
@@ -316,9 +320,15 @@ class ShipCoordinator:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, comment_id),
             )
-            self._enter_ship_state(connection, ticket.repo, ticket.ticket_id, state)
+            self._enter_ship_state(
+                connection, ticket.repo, ticket.ticket_id, state, merged_head=merged_head
+            )
             if approval is not None:
                 self.port._record_approval(connection, ticket, *approval)
+            if handoff_approval is not None:
+                record_handoff_approval(
+                    connection, ticket.repo, ticket.ticket_id, *handoff_approval
+                )
             self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
@@ -468,6 +478,14 @@ class ShipCoordinator:
                     if gated[0]:
                         self._set_redrive(ticket, comment_id, "spent", "eligible")
                     continue
+            elif ticket.factory.qa is not None:
+                self.port.qa.enqueue(
+                    ticket,
+                    comment,
+                    head=head,
+                    review_round=_round_number(approve_in_force[1].get("round")) or 0,
+                    trigger="approve",
+                )
             if not self._set_redrive(ticket, comment_id, "spent", "eligible"):
                 continue
             if policy == "merge" and ticket.factory.finish_line == "merge":
@@ -523,7 +541,16 @@ class ShipCoordinator:
                     ticket, comment_id, "merge-queue", approval=(head, comment)
                 )
                 continue
-            self._complete_redrive(ticket, comment_id, state)
+            self._complete_redrive(
+                ticket,
+                comment_id,
+                state,
+                handoff_approval=(
+                    (comment_id, head, _round_number(approve_in_force[1].get("round")) or 0)
+                    if state == "handed-off"
+                    else None
+                ),
+            )
             self.port._wake_done(ticket, comment, state, note=note)
 
     def _complete_redrive(
@@ -533,16 +560,12 @@ class ShipCoordinator:
         state: str = "handed-off",
         *,
         approval: tuple[str, Comment] | None = None,
+        handoff_approval: tuple[str, str, int] | None = None,
     ) -> None:
-        """failed -> completed, and hand the APPROVE back to T4.
-
-        T4 then finds the completed intent and replays its label write, as
-        it does after any completed ship, retrying it on a later poll if the
-        write fails. One transaction, so a crash leaves neither half.
-        """
         scope = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            merged_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
                 UPDATE ship_intents SET status = 'completed', error = NULL
@@ -551,9 +574,15 @@ class ShipCoordinator:
                 """,
                 (*scope, comment_id),
             )
-            self._enter_ship_state(connection, ticket.repo, ticket.ticket_id, state)
+            self._enter_ship_state(
+                connection, ticket.repo, ticket.ticket_id, state, merged_head=merged_head
+            )
             if approval is not None:
                 self.port._record_approval(connection, ticket, *approval)
+            if handoff_approval is not None:
+                record_handoff_approval(
+                    connection, ticket.repo, ticket.ticket_id, *handoff_approval
+                )
             connection.execute(
                 """
                 DELETE FROM handled_comments
@@ -578,17 +607,34 @@ class ShipCoordinator:
             )
             connection.commit()
 
+    def _intent_head(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment_id: str,
+    ) -> str | None:
+        row = connection.execute(
+            """
+            SELECT head FROM ship_intents
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment_id),
+        ).fetchone()
+        return str(row["head"]) if row is not None else ticket.current_head
+
     def _enter_ship_state(
         self,
         connection: sqlite3.Connection,
         repo: str,
         ticket_id: str,
         state: str,
+        *,
+        merged_head: str | None = None,
     ) -> None:
-        """A completed ship's state: merged goes through _enter_merged; any
-        other ship state never overwrites merged or done."""
         if state == "merged":
-            self.port._enter_merged(connection, repo, ticket_id, "shipped")
+            self.port._enter_merged(
+                connection, repo, ticket_id, "shipped", merged_head=merged_head
+            )
             return
         write_workflow_state(
             connection,
@@ -615,7 +661,8 @@ class ShipCoordinator:
             return False
         if self._has_open_factory_work(ticket, reading_comment_id):
             return False
-        approve = self._standing_approval(ticket)
+        standing = self._standing_approval(ticket)
+        approve = standing[0] if standing is not None else None
         if approve is None and ticket.linear_state_phase != "ready-for-review":
             return False
         head = ticket.current_head
@@ -625,6 +672,12 @@ class ShipCoordinator:
             intent = self.intent(ticket, approve.id)
             if intent is not None and intent[2] != "completed":
                 return False
+        covering = (
+            standing is not None
+            and head is not None
+            and bool(standing[1].get("head"))
+            and self.port._approval_carries(ticket, standing[1]["head"], head)
+        )
         self.port._write_state_label(ticket, "handed-off")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -648,12 +701,63 @@ class ShipCoordinator:
                 guard="workflow_state = 'building'",
             )
             if written:
+                if covering and standing is not None and head is not None:
+                    record_handoff_approval(
+                        connection,
+                        ticket.repo,
+                        ticket.ticket_id,
+                        standing[0].id,
+                        head,
+                        _round_number(standing[1].get("round")) or 0,
+                    )
                 connection.commit()
             else:
                 connection.rollback()
+        if written:
+            self.ensure_handed_off_qa(ticket)
         return written
 
-    def _standing_approval(self, ticket: TrackedTicket) -> Comment | None:
+    def ensure_handed_off_qa(self, ticket: TrackedTicket) -> None:
+        if (
+            ticket.factory.qa is None
+            or ticket.factory.qa.gate != "report"
+            or ticket.current_head is None
+            or self.port._review_context(ticket)[0] != "handed-off"
+            or self.port._is_stuck(ticket)
+        ):
+            return
+        head = ticket.current_head
+        ci = ticket.ci.get(head)
+        if ci is None or not ci.clears:
+            return
+        latest = self.port._latest_review_verdict(ticket)
+        if latest is not None and latest[1].get("verdict") != "APPROVE":
+            return
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT comment_id, approved_head, review_round
+                FROM handoff_approvals
+                WHERE repo = ? AND ticket_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if row is None or not self.port._approval_carries(ticket, str(row["approved_head"]), head):
+            return
+        comment_id = str(row["comment_id"])
+        source = next(
+            (comment for comment in ticket.comments if comment.id == comment_id),
+            Comment(id=comment_id, author="", body="", created_at=0),
+        )
+        self.port.qa.enqueue(
+            ticket,
+            source,
+            head=head,
+            review_round=int(row["review_round"]),
+            trigger="approve",
+        )
+
+    def _standing_approval(self, ticket: TrackedTicket) -> tuple[Comment, dict[str, str]] | None:
         latest = self.port._latest_review_verdict(ticket)
         if latest is None:
             return None
@@ -667,7 +771,7 @@ class ShipCoordinator:
             return None
         if self.port._over_cap(ticket, _round_number(fields.get("round"))):
             return None
-        return comment
+        return comment, fields
 
     def _has_open_factory_work(
         self, ticket: TrackedTicket, reading_comment_id: str | None
@@ -846,7 +950,17 @@ class ShipCoordinator:
     ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self.port._enter_merged(connection, ticket.repo, ticket.ticket_id, "shipped")
+            row = connection.execute(
+                """
+                SELECT head FROM external_ship_intents
+                WHERE repo = ? AND ticket_id = ? AND source_comment_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, source_comment_id),
+            ).fetchone()
+            merged_head = str(row["head"]) if row is not None else ticket.current_head
+            self.port._enter_merged(
+                connection, ticket.repo, ticket.ticket_id, "shipped", merged_head=merged_head
+            )
             connection.commit()
         self.port._write_state_label(ticket, "merged")
         with self.connect() as connection:

@@ -18,6 +18,28 @@ from lib.dispatch.constants import (
 )
 
 
+def record_handoff_approval(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    comment_id: str,
+    approved_head: str,
+    review_round: int,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO handoff_approvals (
+            repo, ticket_id, comment_id, approved_head, review_round
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (repo, ticket_id) DO UPDATE SET
+            comment_id = excluded.comment_id,
+            approved_head = excluded.approved_head,
+            review_round = excluded.review_round
+        """,
+        (repo.lower(), ticket_id, comment_id, approved_head, review_round),
+    )
+
+
 def write_workflow_state(
     connection: sqlite3.Connection,
     repo: str,
@@ -62,6 +84,16 @@ def write_workflow_state(
         if not written:
             return False
         prior = row[0]
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handoff_approvals'"
+        ).fetchone()
+        is not None
+    ):
+        connection.execute(
+            "DELETE FROM handoff_approvals WHERE repo = ? AND ticket_id = ?",
+            key,
+        )
     if prior == "merge-queue" and state != "merge-queue" and "queue_hold_head" not in (also or {}):
         if any(
             str(col[1]) == "queue_hold_head"

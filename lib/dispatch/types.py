@@ -506,6 +506,7 @@ class TrackedTicket:
     intake_label: str | None = None
     changed_lines: int | None = None
     pr_base: str | None = None
+    pr_base_sha: str | None = None
     pr_commits: int | None = None
     stack: StackParent | None = None
     stacked_on: StackedOn | None = None

@@ -282,7 +282,7 @@ class MergeQueueMixin:
         self._write_state_label(ticket, back_to)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            write_workflow_state(
+            carried = write_workflow_state(
                 connection,
                 ticket.repo,
                 ticket.ticket_id,
@@ -297,7 +297,23 @@ class MergeQueueMixin:
                 guard="workflow_state = ?",
                 guard_args=(from_state,),
             )
+            row = (
+                connection.execute(
+                    "SELECT approve_comment_id, review_round FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                    (ticket.repo.lower(), ticket.ticket_id),
+                ).fetchone()
+                if carried
+                else None
+            )
             connection.commit()
+        if carried and row is not None:
+            self.qa.enqueue(
+                ticket,
+                self._queue_comment(ticket, row),
+                head=head,
+                review_round=int(row["review_round"] or 0) + 1,
+                trigger="approve",
+            )
         if self.log is not None:
             self.log(
                 f"approval carried: {ticket.repo}#{ticket.ticket_id} "
@@ -1241,7 +1257,9 @@ class MergeQueueMixin:
             return
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._enter_merged(connection, ticket.repo, ticket.ticket_id, "merge-queue")
+            self._enter_merged(
+                connection, ticket.repo, ticket.ticket_id, "merge-queue", merged_head=head
+            )
             connection.commit()
         self._logged_queue_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
         if self.log is not None:

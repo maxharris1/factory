@@ -48,6 +48,7 @@ _PLAIN_DIFF = (
 class HeadDiff:
     patch_id: str | None
     files: tuple[tuple[str, int], ...]
+    base_commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -254,14 +255,19 @@ def head_diff(clone: Path, since: str | None, head: str, base_ref: str) -> HeadD
     head's own change from base_ref, and each path changed since `since`
     (head's fork from base_ref when None) with its added plus deleted lines.
     Raises ValueError when the clone cannot list the paths."""
-    fork = _merge_base(clone, head, base_ref)
-    listed = _output(clone, "diff", "--numstat", "-z", *_PLAIN_DIFF, since or fork, head)
+    resolved = _resolve(clone, head)
+    fork = _merge_base(clone, resolved, base_ref)
+    listed = _output(clone, "diff", "--numstat", "-z", *_PLAIN_DIFF, since or fork, resolved)
     files = []
     for record in listed.split(b"\0"):
         if record:
             added, deleted, path = record.decode("utf-8").split("\t", 2)
             files.append((path, 1 if added == "-" else int(added) + int(deleted)))
-    return HeadDiff(_patch_id(clone, fork, head), tuple(files))
+    return HeadDiff(
+        _patch_id(clone, fork, resolved),
+        tuple(files),
+        base_commit=None if fork == resolved else fork,
+    )
 
 
 def _patch_id(clone: Path, fork: str, head: str) -> str | None:

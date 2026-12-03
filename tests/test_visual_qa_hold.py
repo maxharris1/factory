@@ -444,6 +444,14 @@ def test_aut0_handoff_repo_holds_on_visual_qa_and_hands_off_never_merges(tmp_pat
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
 
 
+def _set_qa_gate(run: Harness, gate: str) -> None:
+    qa = run.thread.base.factory.qa
+    assert qa is not None
+    run.thread.base = replace(
+        run.thread.base, factory=replace(run.thread.base.factory, qa=replace(qa, gate=gate))
+    )
+
+
 def _same_patch_rebase_held(
     tmp_path: Path, gate: str, ship: str = "merge"
 ) -> tuple[Harness, Path]:
@@ -451,7 +459,7 @@ def _same_patch_rebase_held(
     run = _setup_approved(
         tmp_path,
         ship=ship,
-        gate=gate,
+        gate="block",
         qa_diff=lambda *_args: HeadDiff("1" * 40, (("src/page.tsx", 5),)),
         patch_ids=patch_ids,
     )
@@ -465,6 +473,7 @@ def _same_patch_rebase_held(
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(3)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+    _set_qa_gate(run, gate)
     run.thread.head = HEAD_B
     run.poll()
     return run, lane / "qa-1" / "screen.png"
@@ -500,13 +509,14 @@ def test_visual_hold_wake_links_the_visual_run_over_a_later_non_visual_pass(
     patch_ids = {HEAD_A: "1" * 40, HEAD_B: "2" * 40}
     run = _setup_approved(
         tmp_path,
-        gate=gate,
+        gate="block",
         qa_diff=lambda _repo, _base, _since, head: HeadDiff(patch_ids[head], (("src/page.tsx", 12),)),
         patch_ids=patch_ids,
     )
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_a", "lane-1/qa-1/screen.png"))
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    _set_qa_gate(run, gate)
     run.thread.head = HEAD_B
     run.poll(2)
     run.finish("codex", "v2")
@@ -630,12 +640,13 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
 def test_rerun_qa_keeps_visual_hold_and_never_merges_without_ok(tmp_path: Path) -> None:
     from tests.test_dashboard_cockpit import _body
 
-    run = _setup_approved(tmp_path, ship="merge", gate="observe", hold=None)
+    run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
     folder = _make_evidence(tmp_path / "ev_rerun", "lane-1/qa-1/home.png")
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+    _set_qa_gate(run, "report")
 
     run.post("rr-1", _body("rerun-qa", "Re-check the drawer.", head=HEAD_A))
     run.poll()
@@ -652,10 +663,11 @@ def test_rerun_qa_keeps_visual_hold_and_never_merges_without_ok(tmp_path: Path) 
 def test_rerun_qa_carries_the_live_scenarios_of_a_spilled_run(tmp_path: Path) -> None:
     from tests.test_dashboard_cockpit import _body
 
-    run = _setup_approved(tmp_path, ship="merge", gate="observe", hold=None)
+    run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_rerun", "lane-1/qa-1/home.png"))
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    _set_qa_gate(run, "report")
     [(job_id,)] = run.rows("SELECT job_id FROM qa_runs")
     with run.queue.connect() as connection:
         [(detail,)] = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchall()

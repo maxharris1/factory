@@ -8,20 +8,36 @@ import pytest
 
 from lib.dispatcher import TrackedTicket
 from lib.queue import JobRequest
+from tests.qa_support import qa_config, scenarios
 from tests.test_dispatcher import GO, READY, factory
 from tests.test_lifecycle import APPROVE, HEADS, Flow, jobs, outcome, round_of
+from tests.test_qa_heads import ISSUE, QA_BRIEF
 
 
 class ReviewFlow(Flow):
-    def __init__(self, tmp_path: Path, **kwargs) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        qa=None,
+        brief_comment=None,
+        issue_body: str | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(tmp_path)
-        self.factory = factory(**{"ship": "handoff", **kwargs})
+        self.factory = dataclasses.replace(factory(**{"ship": "handoff", **kwargs}), qa=qa)
         self.draft: bool | None = False
         self.phase: str | None = None
+        self.brief_comment = brief_comment
+        self.issue_body = issue_body
 
     def snapshot(self) -> TrackedTicket:
         return dataclasses.replace(
-            super().snapshot(), draft=self.draft, linear_state_phase=self.phase
+            super().snapshot(),
+            draft=self.draft,
+            linear_state_phase=self.phase,
+            brief_comment=self.brief_comment,
+            issue_body=self.issue_body,
         )
 
     def poll(self) -> None:
@@ -38,10 +54,18 @@ class ReviewFlow(Flow):
             )
             connection.commit()
 
-    def reviewed_then_drifted(self) -> None:
+    def reviewed_then_drifted(self, *, ready_body: str = "") -> None:
         assert self.go() == "queued-build"
         self.finish("claude", f"ready-{HEADS[1][:6]}")
-        assert self.ready(HEADS[1]) == "queued-review"
+        self.head = HEADS[1]
+        assert (
+            self.post(
+                f"ready-{HEADS[1][:6]}",
+                READY.format(head=HEADS[1]) + ready_body,
+                "claude-login",
+            )
+            == "queued-review"
+        )
         self.finish("codex", "approve-1/3")
         self.drift_to_building()
 
@@ -301,3 +325,167 @@ def test_a_stale_approve_reconciled_by_the_poll_counts_its_round(tmp_path: Path)
     )
     assert flow.ready(HEADS[2]) == "queued-review"
     assert round_of(jobs(flow.queue, "review")[-1]) == "2/3"
+
+
+def _qa_run_heads(flow: ReviewFlow) -> list[str]:
+    with flow.queue.connect() as connection:
+        return [row["head"] for row in connection.execute("SELECT head FROM qa_runs ORDER BY rowid")]
+
+
+def test_reconciled_covering_approve_enqueues_report_qa(tmp_path: Path) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+
+    assert flow.approve("1/3") == "handed-off-reconciled"
+    assert flow.workflow_state() == "handed-off"
+    with flow.queue.connect() as connection:
+        intents = [
+            (row["head"], row["status"])
+            for row in connection.execute("SELECT head, status FROM ship_intents")
+        ]
+    assert intents == [(HEADS[1], "completed")]
+    assert [job["head"] for job in jobs(flow.queue, "qa") if job["state"] == "queued"] == [HEADS[1]]
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+
+def test_poll_reconciled_covering_approve_enqueues_report_qa(tmp_path: Path) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.stale_approve()
+
+    flow.poll()
+
+    assert flow.workflow_state() == "handed-off"
+    assert [job["head"] for job in jobs(flow.queue, "qa") if job["state"] == "queued"] == [HEADS[1]]
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+
+def test_linear_phase_reconcile_without_approve_enqueues_no_report_qa(tmp_path: Path) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        tickets="linear",
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.phase = "ready-for-review"
+    assert flow.go() == "queued-build"
+    flow.finish("claude", f"ready-{HEADS[5][:6]}")
+    flow.add(f"ready-{HEADS[5][:6]}", READY.format(head=HEADS[5]) + scenarios("qa-1"), "claude-login")
+
+    flow.poll()
+
+    assert flow.workflow_state() == "handed-off"
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+
+def test_non_covering_approve_reconcile_enqueues_no_report_qa(tmp_path: Path) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.stale_approve()
+    flow.head = HEADS[2]
+
+    flow.poll()
+
+    assert flow.workflow_state() == "handed-off"
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+
+@pytest.mark.parametrize("ci_status", ["pending", "failure"])
+def test_reconciled_covering_approve_waits_for_green_ci_before_report_qa(
+    tmp_path: Path, ci_status: str
+) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.ci = ci_status
+
+    assert flow.approve("1/3") == "handed-off-reconciled"
+    assert flow.workflow_state() == "handed-off"
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+    flow.poll()
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+    flow.ci = "success"
+    flow.poll()
+    assert [job["head"] for job in jobs(flow.queue, "qa") if job["state"] == "queued"] == [HEADS[1]]
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+    flow.poll()
+    assert len(jobs(flow.queue, "qa")) == 1
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+
+@pytest.mark.parametrize("ci_status", ["pending", "failure"])
+def test_poll_reconciled_covering_approve_waits_for_green_ci_before_report_qa(
+    tmp_path: Path, ci_status: str
+) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.stale_approve()
+    flow.ci = ci_status
+
+    flow.poll()
+    assert flow.workflow_state() == "handed-off"
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []
+
+    flow.ci = "success"
+    flow.poll()
+    assert [job["head"] for job in jobs(flow.queue, "qa") if job["state"] == "queued"] == [HEADS[1]]
+    assert _qa_run_heads(flow) == [HEADS[1]]
+
+    flow.poll()
+    assert len(jobs(flow.queue, "qa")) == 1
+
+
+def test_reconciled_ci_wait_does_not_queue_qa_if_unapproved_head_turns_green(
+    tmp_path: Path,
+) -> None:
+    flow = ReviewFlow(
+        tmp_path,
+        qa=qa_config(gate="report"),
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    flow.reviewed_then_drifted(ready_body=scenarios("qa-1"))
+    flow.ci = "pending"
+
+    assert flow.approve("1/3") == "handed-off-reconciled"
+    assert jobs(flow.queue, "qa") == []
+
+    flow.head = HEADS[2]
+    flow.ci = "success"
+    flow.poll()
+
+    assert jobs(flow.queue, "qa") == []
+    assert _qa_run_heads(flow) == []

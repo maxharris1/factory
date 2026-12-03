@@ -130,6 +130,7 @@ _TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("own_close_step", "TEXT"),
     ("own_close_at", "REAL"),
     ("queue_hold_head", "TEXT"),
+    ("merged_head", "TEXT"),
 )
 SUBMITTED_INVALID = "submitted-invalid"
 PRE_READY_FAILED = "pre-ready-failed"
@@ -1380,6 +1381,7 @@ def ensure_ticket_state_table(connection: sqlite3.Connection) -> None:
             update_failed_job TEXT,
             closed_at REAL,
             queue_hold_head TEXT,
+            merged_head TEXT,
             PRIMARY KEY (repo, ticket_id)
         )
         """

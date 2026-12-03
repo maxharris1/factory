@@ -147,9 +147,11 @@ class Detail:
     live: Mapping[str, Mapping]
     regression: tuple[str, ...]
     new: tuple[str, ...]
+    base_commit: str | None = None
 
     @classmethod
     def of(cls, raw: Mapping) -> Detail:
+        base_commit = raw.get("base_commit")
         return cls(
             head=raw["head"],
             scope=raw["scope"],
@@ -161,6 +163,7 @@ class Detail:
             live={item["id"]: item for item in raw["live"]},
             regression=tuple(raw.get("regression") or ()),
             new=tuple(raw.get("new") or ()),
+            base_commit=base_commit if isinstance(base_commit, str) and base_commit else None,
         )
 
 
@@ -1164,7 +1167,11 @@ class QaWorker:
             raise ValueError("factory.md has no qa block")
         entry = self._storage(job)
         rows = self._lanes(detail.run_id)
-        base = rows[0].base_commit if rows else self.base_commit(job.request.repo, factory.base_branch, detail.head)
+        base = (
+            rows[0].base_commit
+            if rows
+            else detail.base_commit or self.base_commit(job.request.repo, factory.base_branch, detail.head)
+        )
         plan = RunPlan(
             repo=job.request.repo,
             ticket=job.request.ticket_id,

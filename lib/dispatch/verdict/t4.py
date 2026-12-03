@@ -162,7 +162,9 @@ class T4Mixin:
             case Wait(outcome):
                 return False, outcome
             case EnsureQa():
-                self.qa.enqueue(ticket, comment, head=head, review_round=reported_round or 0)
+                self.qa.enqueue(
+                    ticket, comment, head=head, review_round=reported_round or 0, trigger="approve"
+                )
                 return False, "approve-qa-pending"
             case RetryQa():
                 self.qa.retry(ticket, comment, head)
@@ -208,6 +210,9 @@ class T4Mixin:
         gated = self._approve_qa(ticket, comment, current_head, reported_round)
         if gated is not None:
             return gated
+        self.qa.enqueue(
+            ticket, comment, head=current_head, review_round=reported_round or 0, trigger="approve"
+        )
         if _holds(ticket):
             held = self.holds.gate(ticket, comment, current_head)
             if held is not None:
@@ -257,7 +262,12 @@ class T4Mixin:
                 return True, "merge-confirmed"
             if watch:
                 return self._enter_merge_queue(ticket, comment, current_head)
-            self.ship.complete_intent(ticket, comment.id, "handed-off")
+            self.ship.complete_intent(
+                ticket,
+                comment.id,
+                "handed-off",
+                handoff_approval=(comment.id, current_head, reported_round or 0),
+            )
             self._write_state_label(ticket, "handed-off")
             self._wake_done(ticket, comment, "handed-off", note=note)
             return True, "handed-off"

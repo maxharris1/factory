@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from lib import job_detail
+from lib.dispatch.types import CIResult
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_qa_cloud import Lab, doctor_failed, drifted, with_verify
@@ -303,7 +304,8 @@ def test_report_mode_never_reads_the_qa_status(tmp_path: Path, monkeypatch: pyte
         raise AssertionError("qa.status read under gate: report")
 
     monkeypatch.setattr(run.dispatcher.qa, "status", refuse)
-    _approved(run, qa_result="FAIL")
+    _approved(run, qa_result=None)
+    run.post("q1", qa_report(HEAD_A, "FAIL", body=FAIL_BODY, cause="product"))
     run.poll(12)
 
     assert run.actions.handoffs == [HEAD_A]
@@ -487,8 +489,11 @@ def test_a_qa_retry_without_a_flake_ticket_queues_nothing_and_wakes_the_driver_o
 def test_report_mode_neither_waits_for_nor_cancels_running_qa(
     tmp_path: Path, review: str, workflow_state: str, fixes: int
 ) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, blocking())
     _reviewing(run)
+    run.thread.base = replace(
+        run.thread.base, factory=replace(run.thread.base.factory, qa=qa_config())
+    )
     run.post("v1", verdict(HEAD_A, review))
     run.poll(3)
 
@@ -576,7 +581,7 @@ def test_a_verify_skill_lane_that_reports_drift_queues_no_product_fix(tmp_path: 
     assert run.actions.handoffs == []
 
 
-def test_report_mode_revise_after_a_verify_lane_drift_fixes_the_review_only_and_wakes_drift_once(
+def test_report_mode_approve_with_a_verify_lane_drift_hands_off_and_wakes_drift_once(
     tmp_path: Path,
 ) -> None:
     lab = Lab(tmp_path, lanes=1, gate="report")
@@ -586,16 +591,54 @@ def test_report_mode_revise_after_a_verify_lane_drift_fixes_the_review_only_and_
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1", pack="demo")), head=HEAD_A)
     run.poll()
     run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
     lab.tick(4)
     body = lab.only_comment()
     assert "result=FAIL cause=drift" in body
     run.post("q1", body)
-    run.poll()
-    run.post("v1", verdict(HEAD_A, "REVISE"))
-    run.poll(4)
+    run.poll(12)
 
     assert [wake["verify"] for wake in _drift_wakes(run)] == ["verify-live"]
-    detail = _fix_detail(run)
-    assert detail["instruction"] == "comment:v1"
-    assert "qa_findings" not in detail
-    assert _ticket(run) == [("fixing", 1)]
+    assert _fix_jobs(run) == []
+    assert run.actions.handoffs == [HEAD_A]
+
+
+def test_report_mode_waits_for_accepted_approve_while_block_starts_on_ready(tmp_path: Path) -> None:
+    report = Harness(tmp_path / "report", qa_config(gate="report"))
+    report.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    report.poll()
+    assert report.rows("SELECT head, state FROM qa_runs") == []
+    assert report.qa_jobs() == []
+
+    report.finish("codex", "v1")
+    report.post("v1", verdict(HEAD_A, "REVISE"))
+    report.poll()
+    assert report.rows("SELECT head, state FROM qa_runs") == []
+    assert report.qa_jobs() == []
+
+    report.finish("claude", "r2")
+    report.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+    report.poll()
+    assert report.rows("SELECT head, state FROM qa_runs") == []
+    assert report.qa_jobs() == []
+
+    report.finish("codex", "v2")
+    report.thread.ci[HEAD_B] = CIResult("pending")
+    report.post("v2", verdict(HEAD_B, "APPROVE", "2/3"))
+    report.poll()
+    assert _outcome(report, "v2") is None
+    assert report.rows("SELECT head, state FROM qa_runs") == []
+    assert report.qa_jobs() == []
+
+    report.thread.ci[HEAD_B] = CIResult("success")
+    report.poll()
+    assert report.actions.handoffs == [HEAD_B]
+    assert report.rows("SELECT head, state, round FROM qa_runs") == [(HEAD_B, "queued", 2)]
+    assert [(job["head"], job["state"]) for job in report.qa_jobs()] == [(HEAD_B, "queued")]
+
+    block = Harness(tmp_path / "block", blocking())
+    block.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    block.poll()
+    assert block.rows("SELECT head, state, round FROM qa_runs") == [(HEAD_A, "queued", 1)]
+    assert [(job["head"], job["state"]) for job in block.qa_jobs()] == [(HEAD_A, "queued")]

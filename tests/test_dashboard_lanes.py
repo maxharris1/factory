@@ -1474,7 +1474,7 @@ def test_the_page_script_keeps_running_qa_with_no_open_lanes_on_the_qa_lane(tmp_
 
 @needs_node
 def test_a_qa_job_between_slices_stays_on_the_qa_lane(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=2, cap=1)
+    lab = Lab(tmp_path, lanes=2, cap=1, gate="block")
     _ready_thread(lab)
     lab.tick()
     snapshot = collect_snapshot(tmp_path / "orch.db", tmp_path / "orch.log", now=lab.run.now[0])

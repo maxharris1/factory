@@ -2596,3 +2596,124 @@ def test_failover_log_redacts_ssh_repository_urls_and_api_keys(tmp_path: Path) -
     moved = [line for line in lines if "; moving to cursor-cloud" in line]
     assert len(moved) == 1
     _assert_log_redacted(moved[0])
+
+
+def _git_repo_with_regression(tmp_path: Path) -> tuple[Path, str, str]:
+    repo_dir = tmp_path / "local-repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo_dir)], env=_GIT_ENV, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "passing main"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    m0 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    subprocess.run(["git", "checkout", "-b", "pr"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("broken\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "breaking pr"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    h1 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return repo_dir, m0, h1
+
+
+def _run_post_merge_claim(tmp_path: Path, *, use_qa_diff: bool) -> tuple[Lab, str, str]:
+    from lib.update_check import head_diff, merge_base
+
+    repo_dir, m0, h1 = _git_repo_with_regression(tmp_path)
+    gitdir = repo_dir / ".git"
+    class _CommitLab(Lab):
+        def report(self, row: LaneRow) -> dict | None:
+            content = subprocess.run(
+                ["git", "show", f"{row.commit}:app.py"],
+                cwd=repo_dir,
+                env=_GIT_ENV,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            outcome = "verified" if content == "ok\n" else "failed"
+            return {
+                "run_id": row.run_id,
+                "lane": row.lane_no,
+                "kind": row.kind,
+                "commit": row.commit,
+                "base_commit": row.base_commit,
+                "method": "fallback-playwright",
+                "status": "PASS" if outcome == "verified" else "ISSUES",
+                "scenarios": [scenario(s_id(item), outcome) for item in row.scenarios],
+            }
+
+    lab = _CommitLab(tmp_path, lanes=1, gate="report")
+    lab.run.thread.base = replace(
+        lab.run.thread.base,
+        factory=replace(lab.run.thread.base.factory, ship="after:maxharris1"),
+        **({} if use_qa_diff else {"pr_base_sha": m0}),
+    )
+    lab.run.dispatcher.qa.qa_diff = (
+        (lambda repo, branch, since, head: head_diff(gitdir, since, head, f"refs/heads/{branch}"))
+        if use_qa_diff
+        else None
+    )
+    lab.worker.base_commit = lambda repo, branch, head: merge_base(gitdir, head, f"refs/heads/{branch}")
+    lab.run.post("r1", ready(h1, body=scenarios("qa-1")), head=h1)
+    lab.run.poll()
+    review = lab.run.queue.claim("codex")
+    assert review is not None
+    lab.run.queue.finish(review.id, owner="codex", handoff_comment_id="v1")
+    lab.run.post("v1", verdict(h1, "APPROVE"))
+    lab.run.poll()
+
+    subprocess.run(["git", "checkout", "main"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--ff-only", "pr"], cwd=repo_dir, env=_GIT_ENV, check=True, capture_output=True)
+    lab.current_head = h1
+    lab.run.dispatcher.record_terminal(REPO, lab.run.thread.base.ticket_id, "merged", lab.run.thread.snapshot())
+    for _ in range(8):
+        lab.tick()
+        if lab.posted:
+            break
+    return lab, m0, h1
+
+
+def test_a_post_merge_claim_distinguishes_a_regression(tmp_path: Path) -> None:
+    lab, m0, h1 = _run_post_merge_claim(tmp_path, use_qa_diff=True)
+
+    assert lab.run.rows("SELECT kind, commit_sha FROM qa_lanes ORDER BY lane_no") == [
+        ("head", h1),
+        ("base-check", m0),
+    ]
+    comment = lab.only_comment()
+    assert "[blocking]" in comment
+    assert "[follow-up]" not in comment
+
+
+def test_post_merge_claim_falls_back_to_pr_base_sha_without_qa_diff(tmp_path: Path) -> None:
+    lab, m0, h1 = _run_post_merge_claim(tmp_path, use_qa_diff=False)
+
+    assert lab.run.rows("SELECT kind, commit_sha FROM qa_lanes ORDER BY lane_no") == [
+        ("head", h1),
+        ("base-check", m0),
+    ]
+    comment = lab.only_comment()
+    assert "[blocking]" in comment
+    assert "[follow-up]" not in comment
+
+
+def test_qa_retry_preserves_persisted_base_commit(tmp_path: Path) -> None:
+    from lib.update_check import HeadDiff
+
+    run = Harness(
+        tmp_path,
+        qa_config(gate="block"),
+        qa_diff=lambda repo, branch, since, head: HeadDiff("1" * 40, (("app.py", 2),), base_commit=BASE),
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    assert run.qa_jobs()[0]["base_commit"] == BASE
+    run.post("q1", qa_report(HEAD_A, "BLOCKED"))
+    run.poll()
+    approve = run.post("v1", verdict(HEAD_A, "APPROVE"))
+
+    run.dispatcher.qa.retry(run.thread.snapshot(), approve, HEAD_A)
+
+    assert [job["base_commit"] for job in run.qa_jobs()] == [BASE, BASE]

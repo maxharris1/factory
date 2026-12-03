@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from lib import attention, item_owner, project_rules
+from lib.dispatch.helpers import _matching_head
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import ensure_ticket_state_table
@@ -288,6 +291,25 @@ class StateSchema:
                 )
                 """
             )
+            connection.execute("BEGIN IMMEDIATE")
+            handoff_approvals_existed = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handoff_approvals'"
+            ).fetchone()
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS handoff_approvals (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    approved_head TEXT NOT NULL,
+                    review_round INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (repo, ticket_id)
+                )
+                """
+            )
+            if handoff_approvals_existed is None:
+                _backfill_handoff_approvals(connection)
+            connection.commit()
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS external_ship_intents (
@@ -817,6 +839,266 @@ def _add_missing_columns(
 
 def _column_names(connection: sqlite3.Connection, table: str) -> list[str]:
     return [str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
+def _handoff_origin_source(
+    transitions: Sequence[sqlite3.Row],
+    *,
+    skip_leading_rebase: bool,
+) -> str | None:
+    seeking_rebase_start = skip_leading_rebase
+    for row in transitions:
+        from_state = row["from_state"]
+        to_state = row["to_state"]
+        source = str(row["source"])
+        if seeking_rebase_start:
+            if from_state == "handed-off" and source == "rebase-queued":
+                seeking_rebase_start = False
+            elif to_state == "handed-off":
+                return None
+            continue
+        if to_state != "handed-off":
+            return None
+        if source in ("retarget-carry", "rebase-noop"):
+            seeking_rebase_start = True
+            continue
+        return source
+    return None
+
+
+def _heads_carry(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    approved_head: str,
+    target_head: str,
+) -> bool:
+    if _matching_head(approved_head, target_head) is not None:
+        return True
+    rows = connection.execute(
+        "SELECT from_head, to_head FROM approval_carries WHERE repo = ? AND ticket_id = ?",
+        (repo.lower(), ticket_id),
+    ).fetchall()
+    frontier = [target_head]
+    seen = {target_head}
+    while frontier:
+        reached = frontier.pop()
+        for row in rows:
+            from_head = str(row["from_head"])
+            if from_head in seen or _matching_head(reached, str(row["to_head"])) is None:
+                continue
+            if _matching_head(approved_head, from_head) is not None:
+                return True
+            seen.add(from_head)
+            frontier.append(from_head)
+    return False
+
+
+def _comment_id_key(comment_id: str) -> tuple[int, int | str]:
+    if re.fullmatch(r"[0-9]+", comment_id):
+        return 0, int(comment_id)
+    return 1, comment_id
+
+
+def _is_newer_verdict(candidate: sqlite3.Row, target: sqlite3.Row) -> bool:
+    if candidate["posted_at"] is not None and target["posted_at"] is not None:
+        return (
+            float(candidate["posted_at"]),
+            _comment_id_key(str(candidate["comment_id"])),
+        ) > (
+            float(target["posted_at"]),
+            _comment_id_key(str(target["comment_id"])),
+        )
+    return int(candidate["rowid"]) > int(target["rowid"])
+
+
+def _legacy_handoff_approval(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    origin_source: str | None,
+    fallback_round: int,
+) -> tuple[str, str, int] | None:
+    if origin_source not in ("ship-state", "handoff-reconcile"):
+        return None
+    key = (repo.lower(), ticket_id)
+    intent = connection.execute(
+        """
+        SELECT comment_id, head
+        FROM ship_intents
+        WHERE repo = ? AND ticket_id = ? AND policy = 'handoff' AND status = 'completed'
+        ORDER BY rowid DESC LIMIT 1
+        """,
+        key,
+    ).fetchone()
+    if intent is None:
+        return None
+    comment_id = str(intent["comment_id"])
+    shipped_head = str(intent["head"])
+    handled = connection.execute(
+        """
+        SELECT outcome
+        FROM handled_comments
+        WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+        """,
+        (*key, comment_id),
+    ).fetchone()
+    if handled is not None and str(handled["outcome"]).startswith(("rejected-", "superseded-")):
+        return None
+    verdict_row = connection.execute(
+        """
+        SELECT rowid, comment_id, head, review_round, posted_at, verdict
+        FROM verdict_heads
+        WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+        """,
+        (*key, comment_id),
+    ).fetchone()
+    if origin_source == "ship-state":
+        if verdict_row is not None:
+            review_round = (
+                int(verdict_row["review_round"]) if verdict_row["review_round"] is not None else 0
+            )
+        else:
+            review_round = fallback_round
+        return comment_id, shipped_head, review_round
+    if (
+        verdict_row is None
+        or verdict_row["verdict"] != "APPROVE"
+        or not verdict_row["head"]
+        or not _heads_carry(connection, repo, ticket_id, str(verdict_row["head"]), shipped_head)
+    ):
+        return None
+    all_verdicts = connection.execute(
+        """
+        SELECT rowid, comment_id, posted_at
+        FROM verdict_heads
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        key,
+    ).fetchall()
+    if any(
+        str(row["comment_id"]) != comment_id and _is_newer_verdict(row, verdict_row)
+        for row in all_verdicts
+    ):
+        return None
+    review_round = (
+        int(verdict_row["review_round"]) if verdict_row["review_round"] is not None else 0
+    )
+    return comment_id, shipped_head, review_round
+
+
+def _ticket_transitions(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+) -> list[sqlite3.Row]:
+    return connection.execute(
+        """
+        SELECT from_state, to_state, source
+        FROM ticket_transitions
+        WHERE repo = ? AND ticket_id = ?
+        ORDER BY id DESC
+        """,
+        (repo.lower(), ticket_id),
+    ).fetchall()
+
+
+def _backfill_handoff_approvals(connection: sqlite3.Connection) -> None:
+    handed_off = connection.execute(
+        """
+        SELECT repo, ticket_id, review_round
+        FROM ticket_state
+        WHERE workflow_state = 'handed-off'
+        """
+    ).fetchall()
+    for row in handed_off:
+        repo = str(row["repo"])
+        ticket_id = str(row["ticket_id"])
+        origin = _handoff_origin_source(
+            _ticket_transitions(connection, repo, ticket_id),
+            skip_leading_rebase=False,
+        )
+        recovered = _legacy_handoff_approval(
+            connection,
+            repo,
+            ticket_id,
+            origin,
+            max(int(row["review_round"] or 0) + 1, 0),
+        )
+        if recovered is not None:
+            comment_id, approved_head, review_round = recovered
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO handoff_approvals (
+                    repo, ticket_id, comment_id, approved_head, review_round
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (repo.lower(), ticket_id, comment_id, approved_head, review_round),
+            )
+    jobs_exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'"
+    ).fetchone()
+    if jobs_exists is None:
+        return
+    in_flight = connection.execute(
+        """
+        SELECT repo, ticket_id, workflow_state, review_round
+        FROM ticket_state
+        WHERE workflow_state IN ('fixing', 'waiting-max', 'questions')
+        """
+    ).fetchall()
+    for row in in_flight:
+        repo = str(row["repo"])
+        ticket_id = str(row["ticket_id"])
+        job = connection.execute(
+            """
+            SELECT id, action, detail
+            FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND recipient NOT IN ('grok', 'qa')
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            (repo.lower(), ticket_id),
+        ).fetchone()
+        if job is None or job["action"] != "fix" or not job["detail"]:
+            continue
+        try:
+            detail = json.loads(str(job["detail"]))
+        except ValueError:
+            continue
+        if not isinstance(detail, dict) or detail.get("kind") != "rebase":
+            continue
+        rebase = detail.get("rebase")
+        if (
+            not isinstance(rebase, dict)
+            or rebase.get("from_state") != "handed-off"
+            or rebase.get("handoff_approved_head") is not None
+            or rebase.get("handoff_approve_comment_id") is not None
+        ):
+            continue
+        origin = _handoff_origin_source(
+            _ticket_transitions(connection, repo, ticket_id),
+            skip_leading_rebase=True,
+        )
+        base_round = rebase.get("round")
+        fallback_round = (
+            max(base_round + 1, 0)
+            if isinstance(base_round, int) and not isinstance(base_round, bool)
+            else max(int(row["review_round"] or 0) + 1, 0)
+        )
+        recovered = _legacy_handoff_approval(
+            connection, repo, ticket_id, origin, fallback_round
+        )
+        if recovered is None:
+            continue
+        comment_id, approved_head, review_round = recovered
+        rebase["handoff_approve_comment_id"] = comment_id
+        rebase["handoff_approved_head"] = approved_head
+        rebase["handoff_review_round"] = review_round
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(detail, separators=(",", ":"), sort_keys=True), str(job["id"])),
+        )
 
 
 QA_LANE_STATES = ("launching", "running", "reported", "dropped", "gap", "cancelled", "timed-out")

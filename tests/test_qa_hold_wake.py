@@ -63,6 +63,7 @@ def polls_until_wake(run: Harness, limit: int = 6) -> int:
 def test_a_reported_pass_names_the_result_counts_and_evidence_link(tmp_path: Path) -> None:
     run = held(tmp_path, qa_config())
     approve(run)
+    run.poll()
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
 
@@ -80,6 +81,7 @@ def test_a_reported_pass_names_the_result_counts_and_evidence_link(tmp_path: Pat
 def test_a_report_with_no_evidence_line_links_the_report_itself(tmp_path: Path) -> None:
     run = held(tmp_path, qa_config())
     approve(run)
+    run.poll()
     run.post("q1", qa_report(HEAD_A, "PASS", body=TABLE))
     run.poll(4)
 
@@ -132,6 +134,7 @@ def test_with_qa_off_the_wake_detail_and_its_poll_match_today(tmp_path: Path) ->
 def test_a_running_run_holds_the_wake_until_it_reports(tmp_path: Path) -> None:
     run = held(tmp_path, qa_config())
     approve(run)
+    run.poll()
     assert run.queue.claim("qa") is not None
     run.poll(5)
     assert run.rows("SELECT state FROM qa_runs") == [("running",)]
@@ -223,15 +226,12 @@ def test_a_shootout_run_changes_neither_the_wake_timing_nor_its_detail(
     def drive(path: Path, with_shootout: bool) -> tuple[int | None, list[dict]]:
         path.mkdir()
         run = held(path, qa_config(shootout=with_shootout))
-        run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2", "qa-3")), head=HEAD_A)
+        approve(run)
         run.poll()
         if with_shootout and shootout is not None:
             shootout(run)
         if primary_reports:
             run.post("q1", qa_report(HEAD_A, "PASS", body=TABLE))
-        run.poll()
-        run.finish("codex", "v1")
-        run.post("v1", verdict(HEAD_A, "APPROVE"))
         try:
             count = polls_until_wake(run)
         except AssertionError:
@@ -387,7 +387,11 @@ def test_rerun_qa_at_head_that_dropped_scenarios_does_not_replay_prior_head(tmp_
         (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
         (HEAD_A, HEAD_B): HeadDiff("p2", (("src/app.tsx", 8),)),
     }
-    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=lambda _r, _b, s, h: diffs[(s, h)])
+    run = held(
+        tmp_path,
+        replace(qa_config(paths=("src/**",)), gate="block"),
+        qa_diff=lambda _r, _b, s, h: diffs[(s, h)],
+    )
 
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from lib.dispatch.helpers import _matching_head
 from lib.dispatch.rebase import LEAVES_MERGE_QUEUE, RebaseStep, newest_rebase, parent_overlap
-from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import TrackedTicket
+from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
+from lib.dispatch.types import Comment, TrackedTicket
 from lib.update_check import RetargetDelta
 
 
@@ -63,7 +63,10 @@ class ApprovalCarryMixin:
         )
 
     def _carry_retarget_approval(
-        self, ticket: TrackedTicket, rebase: RebaseStep, head: str
+        self,
+        ticket: TrackedTicket,
+        rebase: RebaseStep,
+        head: str,
     ) -> tuple[bool, str]:
         self._write_state_label(ticket, rebase.from_state)
         now = self.queue.now()
@@ -86,12 +89,61 @@ class ApprovalCarryMixin:
                 also=rebase.approval(),
             )
             connection.commit()
+        if rebase.from_state != "review":
+            source = self._retarget_approval_comment(ticket, rebase, head)
+            if source is not None:
+                review_round = (
+                    rebase.handoff_review_round
+                    if rebase.from_state == "handed-off"
+                    and rebase.handoff_review_round is not None
+                    else rebase.review_round
+                )
+                if rebase.from_state == "handed-off":
+                    with self._connect() as connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        record_handoff_approval(
+                            connection,
+                            ticket.repo,
+                            ticket.ticket_id,
+                            source.id,
+                            head,
+                            review_round,
+                        )
+                        connection.commit()
+                self.qa.enqueue(
+                    ticket, source, head=head, review_round=review_round, trigger="approve"
+                )
         if self.log is not None:
             self.log(
                 f"retarget carry: {ticket.repo}#{ticket.ticket_id} keeps its approval "
                 f"from {rebase.from_head[:12]} at {head[:12]} as {rebase.from_state}"
             )
         return True, "retarget-carry"
+
+    def _retarget_approval_comment(
+        self, ticket: TrackedTicket, rebase: RebaseStep, head: str
+    ) -> Comment | None:
+        if rebase.from_state in LEAVES_MERGE_QUEUE:
+            approved_head = rebase.approved_head
+            comment_id = rebase.approve_comment_id
+        elif rebase.from_state == "handed-off":
+            latest = self._latest_review_verdict(ticket)
+            if latest is not None and latest[1].get("verdict") != "APPROVE":
+                return None
+            approved_head = rebase.handoff_approved_head
+            comment_id = rebase.handoff_approve_comment_id
+        else:
+            return None
+        if (
+            approved_head is None
+            or comment_id is None
+            or not self._approval_carries(ticket, approved_head, head)
+        ):
+            return None
+        return next(
+            (item for item in ticket.comments if item.id == comment_id),
+            Comment(id=comment_id, author="", body="", created_at=0),
+        )
 
     def _carry_waits(self, ticket: TrackedTicket, approved_head: str) -> bool:
         with self._connect() as connection:

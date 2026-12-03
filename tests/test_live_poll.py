@@ -3233,7 +3233,16 @@ def test_linear_ticket_with_merged_pr_moves_to_merged() -> None:
     found = source.tracked_tickets((TicketRef("acme/widgets", "AUT-42", "linear"),))
 
     assert found == ()
-    assert sunk == [("acme/widgets", "AUT-42", "merged", None)]
+    assert len(sunk) == 1
+    repo, ticket_id, state, merged = sunk[0]
+    assert (repo, ticket_id, state) == ("acme/widgets", "AUT-42", "merged")
+    assert merged is not None
+    assert (merged.ticket_id, merged.pr_number, merged.current_head, merged.merged) == (
+        "AUT-42",
+        "12",
+        gh.head,
+        True,
+    )
     assert not any("/comments" in part for call in gh.calls for part in call)
 
 

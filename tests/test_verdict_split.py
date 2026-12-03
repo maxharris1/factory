@@ -63,6 +63,7 @@ RULE_MODULE = {
     "_approval_carries": "carry",
     "_approval_held": "carry",
     "_carry_retarget_approval": "carry",
+    "_retarget_approval_comment": "carry",
     "_carry_waits": "carry",
     "_red_ci_approval_covering": "pending",
     "_shipping_approval": "pending",
