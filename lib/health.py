@@ -34,7 +34,11 @@ Every long-running part writes one heartbeat row every BEAT_SECONDS (15):
   `settings_apply` table (the one non-heartbeat table storing sanitized,
   redacted free text); emitted as a down component after
   SETTINGS_APPLY_DOWN_FAILURES consecutive failed passes until an ok pass
-  clears it.
+  clears it;
+* `account-usage`: derived read-only from `orch.db` (`usage_refresh_status`
+  and live `usage_readings`); emitted as a stale component for each enabled
+  actively-probed account whose usage reading is missing or older than
+  USAGE_STALE_SECONDS (3600).
 
 A row (`_COLUMNS`) is one per process: the key holds the pid, so one waiter
 exiting never removes another's row. Every value is an allowlisted name, a
@@ -147,6 +151,7 @@ text. Each account replaces only the rows of the services it owns.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -160,7 +165,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -168,7 +173,7 @@ from enum import StrEnum
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, NamedTuple, TextIO
 
-from lib import device_sync, job_times
+from lib import device_sync, job_times, usage_refresh
 from lib.dashboard_config import EVERY_MINUTES_MAX
 from lib.device_monitor import remote_target
 from lib.machines_yml import DEFAULT_ORCH_HOST, MachinesConfig, load_machines_yml, orch_host
@@ -211,10 +216,12 @@ DASHBOARD_PUSH = "dashboard-push"
 DEVICE_PROBE = "device-probe"
 SIGNIN_BROKER = "signin-broker"
 SETTINGS_APPLY = "settings-apply"
+ACCOUNT_USAGE = "account-usage"
 COMPONENTS = (
     POLLER, WAITER, LISTENER, TUNNEL, DASHBOARD, DASHBOARD_PUSH, DEVICE_PROBE, SIGNIN_BROKER,
-    SETTINGS_APPLY,
+    SETTINGS_APPLY, ACCOUNT_USAGE,
 )
+USAGE_STALE_SECONDS = usage_refresh.STALE_SECONDS
 # Checks of a target, not liveness of a process: the newest check decides.
 CHECKS = (DEVICE_PROBE, TUNNEL, DASHBOARD_PUSH)
 
@@ -709,6 +716,10 @@ class HealthStore:
         """Remove a retired component's rows (`orch health forget`)."""
         if component not in COMPONENTS:
             raise HealthError(f"unknown component {component!r}")
+        if component == ACCOUNT_USAGE:
+            raise HealthError(
+                "account-usage is derived read-only from orch.db and cannot be forgotten"
+            )
         if component == SETTINGS_APPLY:
             if device is not None or bot is not None:
                 raise HealthError("settings-apply does not accept device or bot filters")
@@ -1627,6 +1638,15 @@ def _checked(row: Heartbeat) -> float:
     return max(row.checked_at or 0.0, row.last_seen or 0.0)
 
 
+def _usage_stale_reason(item: usage_refresh.StaleAccount) -> str:
+    base = (
+        "usage never refreshed"
+        if item.age_seconds is None
+        else f"usage stale ({age_text(item.age_seconds)} old)"
+    )
+    return f"{base}: {item.failure_reason}" if item.failure_reason else base
+
+
 def build_report(
     rows: Sequence[Heartbeat] | None,
     now: float,
@@ -1641,6 +1661,7 @@ def build_report(
     tunnel_alert_seconds: float | None = None,
     uptime: Uptime | None = None,
     settings_apply: SettingsApplyStatus | None = None,
+    stale_usage: Sequence[usage_refresh.StaleAccount] = (),
 ) -> HealthReport:
     """Classify every row and flag queued jobs no live waiter can take.
 
@@ -1664,7 +1685,7 @@ def build_report(
         and settings_apply.failures >= SETTINGS_APPLY_DOWN_FAILURES
     )
     has_heartbeats = rows is not None or bool(tunnel_held)
-    if not has_heartbeats and not settings_down:
+    if not has_heartbeats and not settings_down and not stale_usage:
         return HealthReport(known=False, code_version=checkout, devices=checkouts)
     registry = expected if expected is not None else Expected(
         (Slot(POLLER, (DEFAULT_ORCH_HOST,)),), frozenset({POLLER}))
@@ -1731,6 +1752,22 @@ def build_report(
                 configured=registry.wants(SETTINGS_APPLY, host, ""),
                 down_since=settings_apply.failing_since,
                 checked_at=settings_apply.at,
+            )
+        )
+    for item in stale_usage:
+        components.append(
+            Component(
+                ACCOUNT_USAGE,
+                item.device,
+                item.account,
+                None,
+                STALE,
+                _usage_stale_reason(item),
+                last_seen=item.refreshed_at,
+                started_at=None,
+                version="unknown",
+                interval=float(USAGE_STALE_SECONDS),
+                configured=True,
             )
         )
     components.sort(key=lambda c: (COMPONENTS.index(c.component), c.bot, c.device))
@@ -1802,12 +1839,15 @@ def load_report(
                             code_version=factory_version(), devices=devices, disk=disk)
     held, held_since = _read_held(db) or (None, None)
     webhook = orch.linear_webhook if orch is not None else None
+    refused = frozenset(orch.refused_harnesses) if orch is not None else frozenset()
+    stale_usage = read_usage_staleness(db, machines, now, refused_harnesses=refused)
     report = build_report(rows, now, queued=queued, eligible=eligible_devices(machines),
                           expected=expected_components(machines, orch),
                           checkout_version=factory_version(), devices=devices,
                           tunnel_held=held, tunnel_held_since=held_since,
                           tunnel_alert_seconds=None if webhook is None else webhook.tunnel_alert_minutes * 60,
-                          uptime=uptime, settings_apply=settings_apply)
+                          uptime=uptime, settings_apply=settings_apply,
+                          stale_usage=stale_usage)
     return replace(report, disk=disk)
 
 
@@ -1828,23 +1868,55 @@ def _read_held(db: Path) -> tuple[str, float] | None:
     return (f"{match[1]} on {match[2]}", written) if match else None
 
 
+@contextlib.contextmanager
+def _open_orch_ro(db: Path) -> Iterator[sqlite3.Connection]:
+    # As `orch status` reads it: immutable while no writer holds a -wal, so a
+    # read never creates the -shm beside a WAL database.
+    query = "?mode=ro" if Path(f"{db}-wal").exists() else "?mode=ro&immutable=1"
+    connection = sqlite3.connect(
+        db.resolve().as_uri() + query, uri=True, timeout=DB_BUSY_SECONDS
+    )
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        yield connection
+    finally:
+        connection.close()
+
+
 def read_device_sync(db: Path) -> list[device_sync.Row]:
     """orch.db's `device_sync` rows, read-only; none when the database or table is unreadable."""
     if not db.is_file():
         return []
-    # As `orch status` reads it: immutable while no writer holds a -wal, so a
-    # read never creates the -shm beside a WAL database.
-    query = "?mode=ro" if Path(f"{db}-wal").exists() else "?mode=ro&immutable=1"
     try:
-        connection = sqlite3.connect(db.resolve().as_uri() + query, uri=True,
-                                     timeout=DB_BUSY_SECONDS)
-        try:
-            connection.execute("PRAGMA query_only = ON")
+        with _open_orch_ro(db) as connection:
             return device_sync.read(connection)
-        finally:
-            connection.close()
     except (sqlite3.Error, OSError, ValueError):
         return []
+
+
+def read_usage_staleness(
+    db: Path,
+    machines: MachinesConfig | None,
+    now: float,
+    *,
+    max_age_seconds: float = USAGE_STALE_SECONDS,
+    refused_harnesses: Collection[str] = (),
+) -> tuple[usage_refresh.StaleAccount, ...]:
+    if machines is None or not db.is_file():
+        return ()
+    try:
+        with _open_orch_ro(db) as connection:
+            return tuple(
+                usage_refresh.stale_accounts(
+                    connection,
+                    machines,
+                    now,
+                    max_age_seconds=max_age_seconds,
+                    refused_harnesses=refused_harnesses,
+                )
+            )
+    except (sqlite3.Error, OSError, ValueError):
+        return ()
 
 
 # --- storage ---------------------------------------------------------------------------------
@@ -2482,6 +2554,7 @@ def report_json(report: HealthReport, now: float) -> dict:
             "disk_windows_free_alert_gb": DISK_WINDOWS_FREE_ALERT_GB,
             "disk_device_used_alert_percent": DISK_DEVICE_USED_ALERT_PERCENT,
             "disk_device_free_alert_gb": DISK_DEVICE_FREE_ALERT_GB,
+            "usage_stale_seconds": USAGE_STALE_SECONDS,
         },
     }
 
@@ -2623,6 +2696,8 @@ def _forget(argv: list[str]) -> int:
     parser = _Parser(prog="orch health forget", usage=USAGE)
     _identity(parser)
     args = parser.parse_args(argv)
+    if args.component == ACCOUNT_USAGE:
+        parser.error("account-usage is derived read-only from orch.db and cannot be forgotten")
     if args.component == SETTINGS_APPLY and (args.device is not None or args.bot is not None):
         parser.error("settings-apply does not accept --device or --bot")
     db = _db(args.db)
