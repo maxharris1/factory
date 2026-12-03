@@ -394,9 +394,6 @@ def test_r3_darwin_keeper_is_not_a_child_the_harness_waits_for(
             proc.kill()
 
 
-# A member that, on each $1 > 0, waits for the fake pgrep's go, forks the next
-# member (born after the listing it was on) and exits; the last one records
-# its pid and lives a second.
 HANDING_MEMBER = """if [ "$1" -gt 0 ]; then
   while [ ! -e "$MAC/go" ]; do sleep 0.05; done
   rm -f -- "$MAC/go"

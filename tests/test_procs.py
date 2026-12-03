@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -119,16 +121,26 @@ def _keeper(cwd: Path, script: str = "sleep 60 & sleep 60; :", **options) -> sub
     return subprocess.Popen(["sh", "-c", script, "orch-keeper"], cwd=cwd, **options)
 
 
-DARWIN_START = (
-    'k=$(sh -c "$1" orch-keeper $$ .orch-worker-review.keeper.pid < /dev/null 2> /dev/null &); '
-    'echo "$k" > keeper; exec sleep 60'
+def _darwin_keeper_fork() -> str:
+    target = remote.RemoteTarget(
+        device="mac", alias="mac", user="bot", workdir_root="/tmp", job_id="job", tag="0" * 32,
+    )
+    inner = shlex.split(remote.start_script(target, ["true"], {}))[-1]
+    match = re.search(rf"k=\$\(sh -c {re.escape(shlex.quote(remote._DARWIN_KEEPER))}[^;]*&\);", inner)
+    assert match is not None, "Darwin keeper invocation missing from remote.start_script"
+    return match.group(0)
+
+
+DARWIN_START = f'{_darwin_keeper_fork()} echo "$k" > keeper; exec sleep 60'
+LEGACY_DARWIN_START = (
+    f"k=$(sh -c {shlex.quote(remote._DARWIN_KEEPER)} orch-keeper $$ .orch-worker-review.keeper.pid "
+    '< /dev/null 2> /dev/null &); echo "$k" > keeper; exec sleep 60'
 )
 
 
-def _darwin_start(job: Path, **options) -> subprocess.Popen:
+def _darwin_start(job: Path, script: str = DARWIN_START, **options) -> subprocess.Popen:
     """lib/remote.py's Darwin start: a group leader in the job directory forks the real keeper out of a subshell."""
-    return subprocess.Popen(["sh", "-c", DARWIN_START, "start", remote._DARWIN_KEEPER],
-                            cwd=job, start_new_session=True, **options)
+    return subprocess.Popen(["sh", "-c", script, "start"], cwd=job, start_new_session=True, **options)
 
 
 def _darwin_keeper(job: Path) -> int:
@@ -171,14 +183,53 @@ def test_reap_in_pytests_own_group_kills_only_the_loop(tmp_path: Path) -> None:
     assert alive(os.getpid())
 
 
+@pytest.mark.parametrize(
+    ("command", "expected_darwin"),
+    [
+        (f"sh -c {remote.KEEPER} orch-keeper", False),
+        (f"/bin/sh -c {remote.KEEPER} orch-keeper", False),
+        (f"sh -c {remote._DARWIN_KEEPER} orch-keeper 123", True),
+        (f"/bin/sh -c {remote._DARWIN_KEEPER} orch-keeper 123", True),
+        (f"sh -c {remote._DARWIN_KEEPER} orch-keeper 123 .orch-worker-review.keeper.pid", True),
+        (f"/bin/sh -c {remote._DARWIN_KEEPER} orch-keeper 123 .orch-worker-review.keeper.pid", True),
+    ],
+)
+def test_keeper_pattern_matches_linux_current_and_legacy_darwin_invocations(
+    command: str, expected_darwin: bool,
+) -> None:
+    match = procs.KEEPER.fullmatch(command)
+    assert match is not None
+    assert bool(match["darwin"]) is expected_darwin
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c 'import time; time.sleep(60)' orch-keeper 123",
+        "bash -c 'sleep 60' orch-keeper 123",
+        "sh -c 'sleep 60' orch-keeper /tmp/report.log",
+        "sh -c 'sleep 60' orch-keeper 123 extra",
+        "sh -c 'sleep 60' orch-keeper 123 .orch-worker-review.keeper.pid extra",
+        "sh -c 'sleep 60' orch-keeper 123 .keeper.pid",
+        "sh -c 'sleep 60' orch-keeper123",
+    ],
+)
+def test_keeper_pattern_rejects_non_keepers(command: str) -> None:
+    assert procs.KEEPER.fullmatch(command) is None
+
+
 @pytest.mark.parametrize("environment", ["readable", "unreadable"])
-def test_reap_kills_the_real_darwin_keepers_group(tmp_path: Path, monkeypatch, environment: str) -> None:
-    """#2340 f-5: the Darwin keeper takes the start's group and a listing file after `orch-keeper`,
-    and macOS hides its environment, so its job directory under root proves it ours."""
+@pytest.mark.parametrize("invocation", ["emitted", "legacy"])
+def test_reap_kills_the_real_darwin_keepers_group(
+    tmp_path: Path, monkeypatch, environment: str, invocation: str,
+) -> None:
+    """#2340 f-5: the Darwin keeper takes the start's group (and, in legacy runs, a `.keeper.pid` file)
+    after `orch-keeper`, and macOS hides its environment, so its job directory under root proves it ours."""
     if environment == "unreadable":
         monkeypatch.setattr(procs, "environ", lambda pid: None)
+    script = DARWIN_START if invocation == "emitted" else LEGACY_DARWIN_START
     (job := tmp_path / "job").mkdir()
-    start = _darwin_start(job)
+    start = _darwin_start(job, script=script)
     try:
         keeper = _darwin_keeper(job)
         members = _wait(lambda: len(group := _group(start.pid)) >= 3 and group)
@@ -204,6 +255,7 @@ def test_reap_spares_a_sibling_basetemps_loops_and_a_process_that_only_names_orc
         _darwin_start(other, env=foreign),
     ]
     try:
+        _darwin_keeper(other)
         _wait(lambda: all(_group(popen.pid) for popen in spared))
         assert procs.reap(_mine(), mine) == []
         assert all(popen.poll() is None for popen in spared)
@@ -261,16 +313,14 @@ import sys
 import time
 from pathlib import Path
 
-from lib import remote
-
 
 def test_leaves_its_loops_running(tmp_path):
     script = tmp_path / "qa-worker-service.sh"
     script.write_text("sleep 60 & sleep 60\\n", encoding="utf-8")
     loops = [subprocess.Popen(["bash", str(script), "_supervise", str(tmp_path / "state")], start_new_session=True)]
-    loops.append(subprocess.Popen(["sh", "-c", {darwin_start!r}, "start", remote._DARWIN_KEEPER],
+    loops.append(subprocess.Popen(["sh", "-c", {darwin_start!r}, "start"],
                                   cwd=tmp_path, start_new_session=True))
-    while not (tmp_path / "keeper").exists():
+    while not ((tmp_path / "keeper").exists() and (tmp_path / "keeper").read_text().strip()):
         time.sleep(0.05)
     if sys.platform.startswith("linux"):
         loops.append(subprocess.Popen(["sh", "-c", "sleep 60 & sleep 60; :", "orch-keeper"], start_new_session=True))
