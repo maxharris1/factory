@@ -805,7 +805,7 @@ class Followups:
             connection.execute(
                 """
                 SELECT 1 FROM followup_filings
-                WHERE repo = ? AND issue_number = ? AND status IN ('pending', 'filed')
+                WHERE lower(repo) = ? AND issue_number = ? AND status IN ('pending', 'filed')
                 LIMIT 1
                 """,
                 (repo, group.issue_number),
@@ -820,7 +820,7 @@ class Followups:
             connection.execute(
                 f"""
                 SELECT 1 FROM followup_filings
-                WHERE repo = ? AND ticket_id IN ({marks})
+                WHERE lower(repo) = ? AND ticket_id IN ({marks})
                   AND issue_number IS NULL AND status IN ('pending', 'filed')
                 LIMIT 1
                 """,
@@ -837,7 +837,7 @@ class Followups:
                 connection.execute(
                     """
                     SELECT 1 FROM followup_filings
-                    WHERE repo = ? AND issue_number = ? AND status = 'commented'
+                    WHERE lower(repo) = ? AND issue_number = ? AND status = 'commented'
                     LIMIT 1
                     """,
                     (group.repo.lower(), group.issue_number),
@@ -856,7 +856,7 @@ class Followups:
                     """
                     UPDATE followup_filings
                     SET status = 'auto_closed'
-                    WHERE repo = ? AND issue_number = ? AND status = 'commented'
+                    WHERE lower(repo) = ? AND issue_number = ? AND status = 'commented'
                     """,
                     (group.repo.lower(), group.issue_number),
                 )
@@ -872,59 +872,44 @@ class Followups:
         reader: FollowupReadClient,
         *,
         factory_logins: Collection[str] = (),
-    ) -> tuple[
-        str,
-        FollowupCloseOutcome | FollowupCandidateDecision | FollowupDeferred,
-    ]:
+    ) -> FollowupCloseOutcome | FollowupCandidateDecision | FollowupDeferred:
         group = decision.group
         issue = decision.issue
         if issue is None or not has_followup_provenance(group, issue):
-            return ("preserved", decision)
+            return decision
         if issue.comment_count == 0:
-            return ("preserved", decision)
+            return decision
         try:
             comments = reader.list_followup_comments(group.repo, group.issue_number)
         except Exception as exc:
-            return (
-                "deferred",
-                FollowupDeferred(
-                    repo=group.repo,
-                    issue_number=group.issue_number,
-                    reason="read-error",
-                    detail=f"comment read failed: {type(exc).__name__}",
-                ),
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=f"comment read failed: {type(exc).__name__}",
             )
         mismatch = comment_history_mismatch(issue, comments)
         if mismatch is not None:
-            return (
-                "deferred",
-                FollowupDeferred(
-                    repo=group.repo,
-                    issue_number=group.issue_number,
-                    reason="read-error",
-                    detail=mismatch,
-                ),
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=mismatch,
             )
         if not any(
             is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
             for comment in comments
         ):
-            return ("preserved", decision)
+            return decision
         updated = self._mark_auto_closed(group)
         if updated is None:
-            return (
-                "deferred",
-                FollowupDeferred(
-                    repo=group.repo,
-                    issue_number=group.issue_number,
-                    reason="unfinished-filing",
-                    detail="follow-up filing has unfinished rows",
-                ),
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="unfinished-filing",
+                detail="follow-up filing has unfinished rows",
             )
-        return (
-            "reconciled",
-            FollowupCloseOutcome(group.repo, group.issue_number, "reconciled", updated),
-        )
+        return FollowupCloseOutcome(group.repo, group.issue_number, "reconciled", updated)
 
     def sweep_if_due(
         self,
@@ -998,18 +983,15 @@ class Followups:
         deferred: list[FollowupDeferred] = list(selection.deferred)
 
         def record_reconciled(decision: FollowupCandidateDecision) -> None:
-            kind, item = self._reconcile_closed(
+            outcome = self._reconcile_closed(
                 decision, reader, factory_logins=factory_logins
             )
-            if kind == "reconciled":
-                assert isinstance(item, FollowupCloseOutcome)
-                reconciled.append(item)
-            elif kind == "deferred":
-                assert isinstance(item, FollowupDeferred)
-                deferred.append(item)
+            if isinstance(outcome, FollowupCloseOutcome):
+                reconciled.append(outcome)
+            elif isinstance(outcome, FollowupDeferred):
+                deferred.append(outcome)
             else:
-                assert isinstance(item, FollowupCandidateDecision)
-                preserved.append(item)
+                preserved.append(outcome)
 
         for decision in selection.preserved:
             if decision.reason == "closed" and decision.issue is not None:

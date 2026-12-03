@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -839,11 +839,11 @@ class _RepoFollowupReadClient:
 
     def list_followup_comments(
         self, repo: str, number: int
-    ) -> tuple[FollowupIssueComment, ...] | list[FollowupIssueComment]:
-        return list(self._for(repo).list_followup_comments(repo, number))
+    ) -> Sequence[FollowupIssueComment]:
+        return self._for(repo).list_followup_comments(repo, number)
 
-    def list_open_tickets(self, repo: str) -> tuple[OpenTicketRef, ...] | list[OpenTicketRef]:
-        return list(self._for(repo).list_open_tickets(repo))
+    def list_open_tickets(self, repo: str) -> Sequence[OpenTicketRef]:
+        return self._for(repo).list_open_tickets(repo)
 
 
 def _write_reads(
