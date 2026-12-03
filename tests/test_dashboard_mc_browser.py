@@ -19,6 +19,7 @@ import pytest
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
+from tests import test_dashboard_mc_accounts as accounts_test
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
@@ -32,7 +33,12 @@ pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed"
 
 PAGES = [page.name for page in mc_shell.MC_PAGES]
 LINE = {f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")}
-STRIPS = {"floor.html": {"caret", "band"} | LINE, "inbox.html": {"caret", "band"}, "machine.html": {"caret", "band"}}
+STRIPS = {
+    "floor.html": {"caret", "band"} | LINE,
+    "inbox.html": {"caret", "band"},
+    "machine.html": {"caret", "band"},
+    "accounts.html": {"caret", "band"},
+}
 
 CLOCK = r"""
 window.__clock = 5000;
@@ -127,6 +133,7 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
           "machine.html": ["#mc-plumb .mc-m-kv"],
+          "accounts.html": ["#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
           "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
@@ -139,7 +146,7 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                         f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
@@ -1446,3 +1453,397 @@ def test_inbox_bulk_ended_offers_sign_in_at_390(tmp_path: Path) -> None:
     assert code_scroll == {"page": 0, "wider": []}
     assert {text for text, _ in code["taps"]} == {DEVICE_URI, "Done"}
     assert min(height for _, height in code["taps"]) >= 44, code["taps"]
+
+
+def _accounts_handler(*, signed_in: bool = True, policy: str | None = None,
+                      post_status: int = 202, post_body: dict | None = None,
+                      posted: list[dict] | None = None):
+    counter = [0]
+
+    class AccountsHandler(QuietHandler):
+        def end_headers(self) -> None:
+            if policy is not None:
+                self.send_header("Content-Security-Policy", policy)
+            super().end_headers()
+
+        def _json(self, status: int, body: dict) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/session"):
+                if signed_in:
+                    self._json(200, {"signed_in": True, "login": "maxharris1", "csrf": "csrf-tok"})
+                else:
+                    self._json(200, {"signed_in": False})
+            else:
+                super().do_GET()
+
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path == "/api/settings":
+                if posted is not None:
+                    posted.append(json.loads(raw.decode("utf-8")))
+                if post_body is not None:
+                    self._json(post_status, post_body)
+                else:
+                    counter[0] += 1
+                    self._json(post_status, {"id": f"req-{counter[0]}"})
+            else:
+                self._json(404, {"error": "not-found"})
+
+    return AccountsHandler
+
+
+ACCOUNTS_LAYOUT = r"""
+(() => {
+  const rect = n => {
+    const r = n.getBoundingClientRect();
+    return {left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height};
+  };
+  const routing = document.getElementById('routing');
+  const roles = routing.querySelector('.mc-a-rt-roles');
+  const detail = routing.querySelector('.mc-a-rt-detail');
+  const kids = [...detail.children];
+  const applyIdx = kids.findIndex(n => n.classList.contains('mc-a-rt-foot') && !n.classList.contains('mc-a-rt-report'));
+  const actionsIdx = kids.findIndex(n => n.classList.contains('mc-a-rt-actions'));
+  const reportIdx = kids.findIndex(n => n.classList.contains('mc-a-rt-report'));
+  const barSm = routing.querySelector('.mc-a-rt-bar-sm');
+  const barLg = routing.querySelector('.mc-a-rt-bar-lg');
+  const h2 = routing.querySelector('h2');
+  const h2Title = h2.querySelector(':scope > span:first-child');
+  const h2Count = h2.querySelector(':scope > .count');
+  const saveBtn = routing.querySelector('.mc-a-rt-actions button[data-op="save"]');
+  const saveStyle = saveBtn ? getComputedStyle(saveBtn) : null;
+  const leanSelects = [...routing.querySelectorAll('select.mc-a-rt-select')].map(sel => ({
+    harness: sel.getAttribute('data-harness'),
+    text: sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '',
+    scrollWidth: sel.scrollWidth,
+    clientWidth: sel.clientWidth,
+  }));
+  const controls = [...routing.querySelectorAll('button, select')].filter(n => n.checkVisibility()).map(n => {
+    const r = n.getBoundingClientRect();
+    return {
+      tag: n.tagName,
+      op: n.getAttribute('data-op') || n.getAttribute('data-role') || n.getAttribute('data-step') || n.getAttribute('data-field') || '',
+      left: r.left,
+      right: r.right,
+      height: r.height,
+    };
+  });
+  return {
+    role: detail.getAttribute('data-detail-role'),
+    routing: rect(routing),
+    roles: rect(roles),
+    detail: rect(detail),
+    h2Title: h2Title ? rect(h2Title) : null,
+    h2Count: h2Count ? rect(h2Count) : null,
+    barSmHeight: barSm ? Math.round(barSm.getBoundingClientRect().height) : null,
+    barLgHeight: barLg ? Math.round(barLg.getBoundingClientRect().height) : null,
+    applyIdx,
+    actionsIdx,
+    reportIdx,
+    actionsCount: routing.querySelectorAll('.mc-a-rt-actions').length,
+    selectCount: routing.querySelectorAll('select').length,
+    stepBtnCount: routing.querySelectorAll('.mc-a-rt-btn').length,
+    leanSelects,
+    save: saveBtn ? {
+      disabled: saveBtn.disabled,
+      borderTopColor: saveStyle.borderTopColor,
+      color: saveStyle.color,
+    } : null,
+    outText: (routing.querySelector('.mc-a-rt-actions .re-out') || {textContent: ''}).textContent,
+    overflows: {
+      doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      routing: routing.scrollWidth - routing.clientWidth,
+      detail: detail.scrollWidth - detail.clientWidth,
+    },
+    controls,
+  };
+})()
+"""
+
+
+def _select_role(chrome: _Chrome, role: str) -> None:
+    chrome.run(f"document.querySelector('#routing button[data-role=\"{role}\"]').click(); true")
+    chrome.wait_for(
+        f"document.querySelector('#routing .mc-a-rt-detail')?.getAttribute('data-detail-role') === '{role}'",
+        f"routing switched to {role}",
+    )
+
+
+def _accounts_snapshot(tmp_path: Path, **kwargs) -> dict:
+    snap = accounts_test._routing_snapshot(_snapshot(tmp_path), **kwargs)
+    if snap["routing_editor"].get("version") is not None and not snap["routing_editor"].get("saved_by"):
+        snap["routing_editor"]["saved_by"] = "maxharris1"
+    for role in snap["routing"]["roles"]:
+        for cand in role["candidates"]:
+            cand.setdefault("effective", {
+                "model": cand["model"], "model_source": "routing.yml",
+                "effort": cand["effort"], "effort_source": "routing.yml",
+                "applied": True, "replaced": {},
+            })
+        if role["launch"] != "dispatcher" and "runners" not in role and "runs" not in role:
+            first = role["candidates"][0] if role["candidates"] else {"model": None, "effort": None}
+            role["runs"] = {
+                "model": first["model"], "model_source": "waiter",
+                "effort": first["effort"], "effort_source": "waiter",
+            }
+    return snap
+
+
+def test_accounts_strips_hold_still_across_role_switches_under_reduced_motion(tmp_path: Path) -> None:
+    snapshot = _accounts_snapshot(tmp_path)
+    with _chrome(tmp_path, reduced=True, snapshot=snapshot) as (chrome, site):
+        _open(chrome, site, "accounts.html")
+        frames_build = chrome.run(FRAMES)
+        _select_role(chrome, "review")
+        frames_review = chrome.run(FRAMES)
+        _select_role(chrome, "plan")
+        frames_plan = chrome.run(FRAMES)
+        time.sleep(0.3)
+        _rerendered(chrome, site, "accounts.html")
+        time.sleep(0.3)
+        frames_after = chrome.run(FRAMES)
+    assert set(frames_build) == {"caret", "band"}
+    assert all(strip["lit"] for strip in frames_build.values()), frames_build
+    assert frames_review == frames_build
+    assert frames_plan == frames_build
+    assert frames_after == frames_build
+
+
+def test_accounts_routing_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    snapshot = _accounts_snapshot(tmp_path)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "in").mkdir()
+
+    with _chrome(tmp_path / "out", snapshot=dict(snapshot), handler=_accounts_handler(signed_in=False)) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "accounts.html")
+        chrome.run("fetch('/api/session').then(() => new Promise(r => setTimeout(r, 50)))")
+        out_layout = chrome.run(ACCOUNTS_LAYOUT)
+        out_scroll = chrome.run(SCROLL)
+    assert out_scroll == {"page": 0, "wider": []}
+    assert out_layout["actionsCount"] == 0 and out_layout["selectCount"] == 0 and out_layout["stepBtnCount"] == 0
+    assert out_layout["roles"]["width"] <= 460
+    assert abs((out_layout["detail"]["left"] - out_layout["roles"]["right"]) - 16) <= 1, out_layout
+    assert out_layout["barSmHeight"] == 6 and out_layout["barLgHeight"] == 30
+
+    with _chrome(tmp_path / "in", snapshot=dict(snapshot), handler=_accounts_handler(signed_in=True)) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "accounts.html")
+        chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]')",
+                        "signed-in routing controls")
+        build = chrome.run(ACCOUNTS_LAYOUT)
+        build_scroll = chrome.run(SCROLL)
+
+        chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
+        chrome.wait_for("!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').disabled",
+                        "save button enabled")
+        build_dirty = chrome.run(ACCOUNTS_LAYOUT)
+        build_dirty_scroll = chrome.run(SCROLL)
+
+        _select_role(chrome, "review")
+        review = chrome.run(ACCOUNTS_LAYOUT)
+        review_scroll = chrome.run(SCROLL)
+
+        _select_role(chrome, "plan")
+        plan = chrome.run(ACCOUNTS_LAYOUT)
+        plan_scroll = chrome.run(SCROLL)
+
+    for state_name, state, scroll in (
+        ("build", build, build_scroll),
+        ("build_dirty", build_dirty, build_dirty_scroll),
+        ("review", review, review_scroll),
+        ("plan", plan, plan_scroll),
+    ):
+        assert scroll == {"page": 0, "wider": []}, (state_name, scroll)
+        assert state["roles"]["width"] <= 460, (state_name, state["roles"])
+        assert abs((state["detail"]["left"] - state["roles"]["right"]) - 16) <= 1, (state_name, state)
+        assert state["barSmHeight"] == 6 and state["barLgHeight"] == 30, (state_name, state)
+
+    for state in (build, build_dirty, review):
+        assert state["actionsCount"] == 1
+        assert state["applyIdx"] >= 0
+        assert state["actionsIdx"] == state["applyIdx"] + 1
+        assert state["reportIdx"] == state["actionsIdx"] + 1
+
+    assert plan["actionsCount"] == 0 and plan["actionsIdx"] == -1
+    hard_select = next(s for s in build["leanSelects"] if s["text"] == "hard tickets")
+    assert hard_select["scrollWidth"] <= hard_select["clientWidth"], hard_select
+    assert build_dirty["save"] == {
+        "disabled": False,
+        "borderTopColor": "rgb(158, 206, 106)",
+        "color": "rgb(158, 206, 106)",
+    }, build_dirty["save"]
+
+
+def test_accounts_routing_stacks_and_wraps_long_rows_at_390(tmp_path: Path) -> None:
+    long_model = "claude-opus-5-5-" + "unbrokenmodelidentifier" * 3
+    long_error = "refused-long-unbroken-reason-" + "x" * 70
+    snapshot = _accounts_snapshot(
+        tmp_path,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                accounts_test._cand("claude", long_model, "medium", "high", 1),
+                accounts_test._cand("gemini", "gem-" + long_model, "high", "high", 2),
+                accounts_test._cand("codex", "cdx-" + long_model, "low", "medium", 3),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                accounts_test._cand("claude", long_model, "high", "high", 1),
+                accounts_test._cand("codex", "cdx-" + long_model, "medium", "high", 2),
+            ]},
+            {"role": "plan", "source": "roles", "launch": "dispatcher", "candidates": [
+                accounts_test._cand("gemini", "gem-" + long_model, "medium", "high", 1),
+                accounts_test._cand("claude", long_model, "low", "high", 2),
+            ]},
+            {"role": "orchestrate", "source": "roles", "launch": "waiter-orchestrator.yml", "candidates": [
+                accounts_test._cand("codex", "cdx-" + long_model, "medium", "high", 1),
+            ]},
+            {"role": "qa", "source": "roles", "launch": "factory.md", "candidates": [
+                accounts_test._cand("cursor", "cur-" + long_model, "low", "high", 1),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "claude", "difficulty": "hard",
+             "build": accounts_test._seat(long_model, share=60),
+             "review": accounts_test._seat(long_model, share=70)},
+            {"harness": "gemini", "difficulty": "easy",
+             "build": accounts_test._seat("gem-" + long_model, share=40),
+             "review": accounts_test._seat(None, listed=False, on=False)},
+            {"harness": "codex", "difficulty": "any",
+             "build": accounts_test._seat("cdx-" + long_model, share=0),
+             "review": accounts_test._seat("cdx-" + long_model, share=30)},
+        ],
+    )
+    handler = _accounts_handler(signed_in=True, post_status=400, post_body={"error": long_error})
+    checked = []
+    with _chrome(tmp_path, width=390, snapshot=snapshot, handler=handler) as (chrome, site):
+        _open(chrome, site, "accounts.html")
+        chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]')",
+                        "signed-in routing controls at 390")
+        for role in ("build", "review", "plan", "orchestrate", "qa"):
+            if role != "build":
+                _select_role(chrome, role)
+            checked.append((role, chrome.run(ACCOUNTS_LAYOUT), chrome.run(SCROLL)))
+
+        _select_role(chrome, "build")
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"reset\"]').click(); true")
+        chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"confirm-reset\"]')",
+                        "reset confirmation opened")
+        checked.append(("confirm", chrome.run(ACCOUNTS_LAYOUT), chrome.run(SCROLL)))
+
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"cancel-reset\"]').click(); true")
+        chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').click(); true")
+        chrome.wait_for(
+            f"(document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent || '').includes('{long_error}')",
+            "long refusal status rendered",
+        )
+        checked.append(("error", chrome.run(ACCOUNTS_LAYOUT), chrome.run(SCROLL)))
+
+    for label, state, scroll in checked:
+        assert scroll == {"page": 0, "wider": []}, (label, scroll)
+        assert state["overflows"] == {"doc": 0, "routing": 0, "detail": 0}, (label, state["overflows"])
+        assert state["roles"]["bottom"] <= state["detail"]["top"] + 0.5, (label, state["roles"], state["detail"])
+        title, count, panel = state["h2Title"], state["h2Count"], state["routing"]
+        assert title and count, (label, title, count)
+        assert panel["left"] - 0.5 <= title["left"] and title["right"] <= panel["right"] + 0.5, (label, title, panel)
+        assert panel["left"] - 0.5 <= count["left"] and count["right"] <= panel["right"] + 0.5, (label, count, panel)
+        no_overlap = (title["right"] <= count["left"] + 0.5) or (title["bottom"] <= count["top"] + 0.5)
+        assert no_overlap, (label, title, count)
+        assert state["controls"], label
+        for ctl in state["controls"]:
+            assert 0 <= ctl["left"] < ctl["right"] <= 390 + 0.5 and ctl["height"] > 0, (label, ctl)
+
+    by_label = {label: state for label, state, _ in checked}
+    confirm_ops = {ctl["op"] for ctl in by_label["confirm"]["controls"]}
+    assert {"save", "discard", "reset", "confirm-reset", "cancel-reset"} <= confirm_ops
+    assert long_error in by_label["error"]["outText"]
+
+
+def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
+    policy = _load_server().SECURITY_HEADERS["Content-Security-Policy"]
+    snapshot = _accounts_snapshot(tmp_path)
+    posted: list[dict] = []
+    handler = _accounts_handler(signed_in=True, policy=policy, posted=posted)
+
+    with _chrome(tmp_path, snapshot=snapshot, handler=handler) as (chrome, site):
+        chrome.send("Page.enable", chrome.session)
+        chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=CSP_LOG + "\n" + ERRORS)
+        _open(chrome, site, "accounts.html")
+        chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]')",
+                        "signed-in routing controls under CSP")
+
+        _select_role(chrome, "review")
+        _select_role(chrome, "plan")
+        _select_role(chrome, "build")
+
+        chrome.run(
+            "(() => {"
+            " const sel = document.querySelector('#routing select[data-harness=\"claude\"]');"
+            " sel.value = 'easy';"
+            " sel.dispatchEvent(new Event('change', {bubbles: true}));"
+            " return true;"
+            "})()"
+        )
+        chrome.wait_for("!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').disabled",
+                        "save enabled after lean edit")
+        chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
+        chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"-5\"]').click(); true")
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"discard\"]').click(); true")
+        chrome.wait_for(
+            "document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').disabled && "
+            "document.querySelector('#routing select[data-harness=\"claude\"]').value === 'hard'",
+            "discard restored saved mix",
+        )
+
+        chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').click(); true")
+        chrome.wait_for(
+            "(document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent || '').includes('queued')",
+            "save queued under CSP",
+        )
+
+        site.snapshot["mix"] = {"version": 8, "saved_at": 1765000300}
+        site.snapshot["routing_editor"]["version"] = 8
+        for row in site.snapshot["routing_editor"]["rows"]:
+            if row["harness"] == "claude":
+                row["build"]["share"] = 55
+            elif row["harness"] == "codex":
+                row["build"]["share"] = 5
+        site.snapshot["settings"] = {
+            **site.snapshot.get("settings", {}),
+            "results": [{
+                "id": "req-1", "target": "routing", "op": "save", "result": "applied",
+                "previous": "v7", "new": "v8", "error": None, "at": 1765000300,
+            }],
+        }
+        site.next_snapshot()
+        chrome.wait_for(
+            "document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent === 'applied: saved version 8' && "
+            "!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"reset\"]').disabled",
+            "applied snapshot reconciled",
+        )
+
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"reset\"]').click(); true")
+        chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"confirm-reset\"]')",
+                        "confirm reset shown")
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"confirm-reset\"]').click(); true")
+        chrome.wait_for(
+            "(document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent || '').includes('queued')",
+            "reset queued under CSP",
+        )
+
+        _rerendered(chrome, site, "accounts.html")
+        seen = chrome.run("fetch(location.href).then(r => ({policy: r.headers.get('content-security-policy'),"
+                          " csp: window.__csp, errors: window.__errors, origin: location.origin,"
+                          " urls: performance.getEntriesByType('resource').map(e => e.name)}))")
+
+    assert seen["policy"] == policy and seen["csp"] == [] and seen["errors"] == [], seen
+    assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
+    assert [req["op"] for req in posted] == ["save", "reset"], posted
