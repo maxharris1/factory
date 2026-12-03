@@ -94,11 +94,18 @@ def receipts_bundle(
     return bundle(*members), artifacts
 
 
-def qa_config(*, shootout: bool = False, paths: tuple[str, ...] = (), full_rerun_lines: int = 400) -> QaConfig:
+def qa_config(
+    *,
+    gate: str = "report",
+    shootout: bool = False,
+    paths: tuple[str, ...] = (),
+    full_rerun_lines: int = 400,
+) -> QaConfig:
     return QaConfig(
         runners=(QaRunner("claude-cloud", "full-stack"), QaRunner("cursor-cloud", "full-stack")),
         lane=QaLane(boot="make boot", base_url="http://localhost:3000"),
         profile="full-stack",
+        gate=gate,
         shootout=shootout,
         paths=paths,
         full_rerun_lines=full_rerun_lines,
