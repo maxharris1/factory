@@ -34,3 +34,12 @@ Preconditions:
 - Omitting `--db` on DB-backed commands or leaving `ORCH_DB` or `ORCH_STATE_DIR` set can read the host's live database at `~/.local/state/factory/orch.db`.
 - Always point `--db`, `--out`, and `--evals-dir` inside `${QA_LANE_DIR:-/tmp/factory-qa-lane}`, never at `/srv/orch/...` or the repository tree.
 - Never run mutating or remote-SSH commands (`orch job`, `orch accounts signin-broker`, `orch settings apply`, `orch prune`, or `orch health` against production `machines.yml`).
+
+## Source paths
+
+- `bin/orch`
+- `lib/cli.py`
+- `lib/commands/config.py`
+- `lib/trace.py`
+- `lib/harness_report.py`
+- `lib/dashboard_cli.py`

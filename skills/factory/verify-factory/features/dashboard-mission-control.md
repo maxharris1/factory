@@ -36,3 +36,31 @@ Preconditions:
 - Root `/` serves classic `index.html`, not Mission Control; always start this journey at `/floor.html`.
 - Ticket links navigate to `ticket.html#t=<encoded>`, not `/story.html`.
 - `#link-text` changes from `LIVE` to `STALE` 180 s after the lane's initial snapshot because the lane does not rewrite `status.json`.
+
+## Source paths
+
+- `deploy/factory-dashboard-http.py`
+- `deploy/qa-dashboard-lane.py`
+- `lib/dashboard.py`
+- `lib/dashboard_page.py`
+- `lib/dashboard_pages/floor.py`
+- `lib/dashboard_pages/inbox.py`
+- `lib/dashboard_pages/tickets.py`
+- `lib/dashboard_pages/tickets2.py`
+- `lib/dashboard_pages/report.py`
+- `lib/dashboard_pages/machine.py`
+- `lib/dashboard_pages/mc_shell.py`
+- `lib/dashboard_static/js/floor.js`
+- `lib/dashboard_static/js/inbox.js`
+- `lib/dashboard_static/js/tickets.js`
+- `lib/dashboard_static/js/tickets2.js`
+- `lib/dashboard_static/js/report.js`
+- `lib/dashboard_static/js/machine.js`
+- `lib/dashboard_static/js/mc_shell.js`
+- `lib/dashboard_static/css/floor.css`
+- `lib/dashboard_static/css/inbox.css`
+- `lib/dashboard_static/css/tickets.css`
+- `lib/dashboard_static/css/tickets2.css`
+- `lib/dashboard_static/css/report.css`
+- `lib/dashboard_static/css/machine.css`
+- `lib/dashboard_static/css/mc_shell.css`

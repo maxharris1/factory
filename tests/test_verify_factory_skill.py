@@ -15,7 +15,7 @@ import yaml
 
 from lib.brief import render_qa_brief
 from lib.dashboard_pages.backlog import backlog_model
-from lib.journeys import map_ids, skill_dir
+from lib.journeys import map_ids, parse_source_paths, skill_dir
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -104,7 +104,12 @@ def test_verify_factory_feature_map_and_journeys() -> None:
             "How to get to it (user POV)",
             "Driving it with verify-factory",
             "Gotchas",
+            "Source paths",
         ]
+        source_paths = parse_source_paths(text)
+        assert source_paths, f"missing source paths in {path.name}"
+        for seeded in source_paths:
+            assert (ROOT / seeded).is_file(), f"seeded source path does not exist: {seeded}"
 
 
 def test_verify_factory_journeys_and_brief_discovery() -> None:

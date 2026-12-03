@@ -36,3 +36,11 @@ Preconditions:
 - `#bl-fed` filters fed fixture rows (`cleffy#130` at `fed_age_seconds: 3600` and `cleffy#50` at `fed_age_seconds: 7200`) by `since_midnight` computed from `/status.json`'s live `generated_at_epoch` in the local timezone, whereas `[data-counter="fed"]` always stays `2` because counters count all `fed`/`done` items regardless of local midnight.
 - Allow `GET /api/session -> 404` on read-only lane runs.
 - Never wait for Playwright `networkidle`, because `common_tail.js` polls `/status.json` every 1500 ms.
+
+## Source paths
+
+- `lib/dashboard_pages/backlog.py`
+- `lib/dashboard_static/js/backlog.js`
+- `lib/dashboard_static/css/backlog.css`
+- `deploy/qa-dashboard-lane.py`
+- `tests/fixtures/dashboard_backlog/status.json`
