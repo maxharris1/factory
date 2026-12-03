@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import random
@@ -239,3 +240,190 @@ def test_a_failing_project_is_recorded_and_the_others_still_return() -> None:
     assert failed == [(FACTORY_FAILS, "-"), (LIST_FAILS, "-")]
     assert "HTTP 404" in dict(((r, t), why) for r, t, why in cycle_errors)[(FACTORY_FAILS, "-")]
     assert errors[: len(cycle_errors)] == cycle_errors
+
+
+def _quota_race(
+    *,
+    seed_window: bool,
+    report_not_modified: bool,
+    headerless_charged_first: bool,
+    headerless_sent_first: bool = False,
+) -> tuple[str, int]:
+    repos = ("acme/seed", "acme/report", "acme/plain")
+    cfg = multi_project_config(repos)
+    projects = {project.repo: project for project in cfg.projects}
+    now = [WALL - 120.0 if report_not_modified else WALL]
+    reset = int(WALL) + 600
+    body = FACTORY.format(tickets="github", ship="merge")
+    factory_json = json.dumps(
+        {"encoding": "base64", "content": base64.b64encode(body.encode()).decode()}
+    )
+    factory_etag = f'"{hashlib.sha1(factory_json.encode()).hexdigest()}"'
+    pull_json = json.dumps({"head": {"sha": "a" * 40}})
+
+    lock = threading.Lock()
+    remaining = 5000
+    first_sent = threading.Event()
+    second_sent = threading.Event()
+    second_may_charge = threading.Event()
+    report_observed = threading.Event()
+    racing = False
+
+    def rate_lines(left: int) -> str:
+        return (
+            f"x-ratelimit-limit: 5000\n"
+            f"x-ratelimit-remaining: {left}\n"
+            f"x-ratelimit-reset: {reset}\n"
+        )
+
+    def runner(argv: list[str], timeout: float) -> GhResult:
+        nonlocal remaining
+        del timeout
+        endpoint = next(part for part in argv if part.startswith("repos/"))
+        if endpoint == "repos/acme/seed/contents/factory.md":
+            with lock:
+                remaining -= 1
+                left = remaining
+            return GhResult(
+                0,
+                f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                "",
+            )
+        if endpoint == "repos/acme/report/contents/factory.md":
+            if not racing:
+                with lock:
+                    remaining -= 1
+                    left = remaining
+                return GhResult(
+                    0,
+                    f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                    "",
+                )
+            if headerless_sent_first:
+                second_sent.set()
+            else:
+                first_sent.set()
+                assert second_sent.wait(5), "headerless read was never sent"
+            if headerless_charged_first:
+                assert second_may_charge.wait(5), "headerless read never reached the server"
+            not_modified = report_not_modified and f"If-None-Match: {factory_etag}" in argv
+            with lock:
+                if not not_modified:
+                    remaining -= 1
+                left = remaining
+            if not headerless_charged_first:
+                second_may_charge.set()
+            if not_modified:
+                return GhResult(
+                    1,
+                    f"HTTP/2.0 304 Not Modified\n{rate_lines(left)}\n",
+                    "gh: HTTP 304\n",
+                )
+            return GhResult(
+                0,
+                f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                "",
+            )
+        if endpoint == "repos/acme/plain/pulls/1":
+            if headerless_sent_first:
+                first_sent.set()
+                assert second_sent.wait(5), "reporting read was never sent"
+            else:
+                second_sent.set()
+            if not headerless_charged_first:
+                assert second_may_charge.wait(5), "reporting read never reached the server"
+            with lock:
+                remaining -= 1
+            if headerless_charged_first:
+                second_may_charge.set()
+            assert report_observed.wait(5), "reporting read never finished"
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected endpoint {endpoint}")
+
+    poller = LivePollSource(
+        cfg,
+        gh_runner=runner,
+        read_workers=2,
+        wall=lambda: now[0],
+        sleep=lambda _: None,
+    )
+    if report_not_modified:
+        poller.begin_cycle()
+        poller.factory_context(projects["acme/report"])
+        now[0] = WALL
+    elif seed_window:
+        poller.begin_cycle()
+        poller.factory_context(projects["acme/seed"])
+
+    clock = CycleClock(wall=lambda: now[0], monotonic=lambda: 0.0)
+    poller.cycle_clock = clock
+    clock.start()
+    poller.begin_cycle()
+    racing = True
+
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            first_sent.set()
+            second_sent.set()
+            second_may_charge.set()
+            report_observed.set()
+
+    report_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.factory_context(projects["acme/report"]),)
+    )
+    plain_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.github.pull_head("acme/plain", "1"),)
+    )
+    first_thread, second_thread = (
+        (plain_thread, report_thread) if headerless_sent_first else (report_thread, plain_thread)
+    )
+    with clock.phase("github-candidates"):
+        first_thread.start()
+        assert first_sent.wait(5), "first concurrent read never started"
+        second_thread.start()
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting read hung"
+        report_observed.set()
+        plain_thread.join(5)
+        assert not plain_thread.is_alive(), "headerless read hung"
+    assert not errors, errors
+    return clock.end(), remaining
+
+
+@pytest.mark.parametrize("seed_window", [False, True])
+def test_a_headerless_read_sent_after_a_reporting_read_but_charged_first_is_not_double_charged(
+    seed_window: bool,
+) -> None:
+    line, remaining = _quota_race(
+        seed_window=seed_window,
+        report_not_modified=False,
+        headerless_charged_first=True,
+    )
+    assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+
+
+def test_a_headerless_read_sent_after_a_304_read_but_charged_first_is_not_double_charged() -> None:
+    line, remaining = _quota_race(
+        seed_window=False,
+        report_not_modified=True,
+        headerless_charged_first=True,
+    )
+    assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+
+
+@pytest.mark.parametrize("headerless_sent_first", [True, False])
+def test_a_concurrent_headerless_read_charged_after_a_reporting_read_is_still_charged(
+    headerless_sent_first: bool,
+) -> None:
+    line, remaining = _quota_race(
+        seed_window=True,
+        report_not_modified=False,
+        headerless_charged_first=False,
+        headerless_sent_first=headerless_sent_first,
+    )
+    assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
