@@ -16,27 +16,53 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
+from lib.feeder_gates import Ref
 from lib.followups import (
+    FollowupCandidateDecision,
+    FollowupDeferred,
+    FollowupFilingGroup,
+    FollowupIssueComment,
+    FollowupIssueSnapshot,
+    FollowupSelection,
+    OpenTicketRef,
+    evaluate_followup_eligibility,
+    evaluate_followup_issue_guards,
     followup_addition,
     followup_findings,
     followup_issue,
     followup_marker,
     followup_start,
     followups_active,
+    incoming_dependency_refs,
     link_comment,
     link_marker,
 )
 from lib.handoff import parse_comment
+from lib.orch_yml import Project
 from lib.queue import SQLiteJobQueue
 
 
 @runtime_checkable
+class FollowupReadClient(Protocol):
+    def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot: ...
+
+    def list_followup_comments(
+        self, repo: str, number: int
+    ) -> Sequence[FollowupIssueComment]: ...
+
+    def list_open_tickets(self, repo: str) -> Sequence[OpenTicketRef]: ...
+
+
+@runtime_checkable
 class FollowupsPort(Protocol):
+    @property
+    def wake_routes(self) -> Mapping[str, Project]: ...
+
     def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
 
     def record_poll_exception(
@@ -281,3 +307,238 @@ class Followups:
                 (status, issue_number, *key, comment_id),
             )
             connection.commit()
+
+    def settled_groups(
+        self,
+    ) -> tuple[tuple[FollowupFilingGroup, ...], tuple[FollowupDeferred, ...]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT repo, ticket_id, comment_id, title, status,
+                       issue_number, created_at, addition
+                FROM followup_filings
+                WHERE status IN ('pending', 'filed', 'commented')
+                ORDER BY repo, issue_number, created_at, comment_id
+                """
+            ).fetchall()
+        by_issue: dict[tuple[str, int], list[sqlite3.Row]] = {}
+        assigned_tickets: set[tuple[str, str]] = set()
+        unassigned_tickets: set[tuple[str, str]] = set()
+        for row in rows:
+            repo = str(row["repo"]).lower()
+            ticket_id = str(row["ticket_id"])
+            issue_number = row["issue_number"]
+            if issue_number is None:
+                unassigned_tickets.add((repo, ticket_id))
+            else:
+                assigned_tickets.add((repo, ticket_id))
+                by_issue.setdefault((repo, int(issue_number)), []).append(row)
+        settled: list[FollowupFilingGroup] = []
+        deferred: list[FollowupDeferred] = []
+        for (repo, issue_number) in sorted(by_issue):
+            group_rows = by_issue[(repo, issue_number)]
+            ticket_ids = tuple(dict.fromkeys(str(row["ticket_id"]) for row in group_rows))
+            has_unfinished_row = any(
+                str(row["status"]) in ("pending", "filed") for row in group_rows
+            )
+            has_pending_unassigned = any(
+                (repo, tid) in unassigned_tickets for tid in ticket_ids
+            )
+            if has_unfinished_row or has_pending_unassigned:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=repo,
+                        issue_number=issue_number,
+                        reason="unfinished-filing",
+                        detail="follow-up filing has unfinished rows",
+                    )
+                )
+                continue
+            settled.append(
+                FollowupFilingGroup(
+                    repo=repo,
+                    issue_number=issue_number,
+                    ticket_ids=ticket_ids,
+                    comment_ids=tuple(
+                        dict.fromkeys(str(row["comment_id"]) for row in group_rows)
+                    ),
+                    titles=tuple(dict.fromkeys(str(row["title"]) for row in group_rows)),
+                    additions=tuple(
+                        (
+                            str(row["comment_id"]),
+                            None if row["addition"] is None else str(row["addition"]),
+                        )
+                        for row in group_rows
+                    ),
+                )
+            )
+        for repo, ticket_id in sorted(unassigned_tickets - assigned_tickets):
+            deferred.append(
+                FollowupDeferred(
+                    repo=repo,
+                    issue_number=None,
+                    reason="unfinished-filing",
+                    detail=f"ticket #{ticket_id} has unfinished follow-up filing",
+                )
+            )
+        return tuple(settled), tuple(deferred)
+
+    def check_candidate(
+        self,
+        group: FollowupFilingGroup,
+        reader: FollowupReadClient,
+        *,
+        referenced_by_open: Collection[Ref],
+        now: float,
+        intake_label: str | None = None,
+        factory_logins: Collection[str] = (),
+    ) -> FollowupCandidateDecision | FollowupDeferred:
+        try:
+            issue = reader.read_followup_issue(group.repo, group.issue_number)
+        except Exception as exc:
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=f"issue read failed: {type(exc).__name__}",
+            )
+        blocked = evaluate_followup_issue_guards(
+            group,
+            issue,
+            referenced_by_open=referenced_by_open,
+            now=now,
+            intake_label=intake_label,
+        )
+        if blocked is not None:
+            return blocked
+        try:
+            comments = reader.list_followup_comments(group.repo, group.issue_number)
+        except Exception as exc:
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=f"comment read failed: {type(exc).__name__}",
+            )
+        return evaluate_followup_eligibility(
+            group,
+            issue,
+            comments,
+            referenced_by_open=referenced_by_open,
+            now=now,
+            intake_label=intake_label,
+            factory_logins=factory_logins,
+        )
+
+    def select_eligible_followups(
+        self,
+        reader: FollowupReadClient,
+        *,
+        now: float | None = None,
+        scope_repos: Collection[str] | None = None,
+        intake_labels: Mapping[str, str] | None = None,
+        factory_logins: Collection[str] = (),
+        extra_open_tickets: Callable[[], Sequence[OpenTicketRef]] | None = None,
+    ) -> FollowupSelection:
+        current_time = self.queue.now() if now is None else now
+        settled, unfinished = self.settled_groups()
+        if not settled:
+            return FollowupSelection(
+                eligible=(),
+                preserved=(),
+                deferred=unfinished,
+                referenced_by_open=frozenset(),
+            )
+        wake_routes = {
+            repo.lower(): project for repo, project in self.port.wake_routes.items()
+        }
+        configured_repos = (
+            (repo.lower() for repo in scope_repos)
+            if scope_repos is not None
+            else wake_routes.keys()
+        )
+        repos_in_scope = sorted({*configured_repos, *(group.repo.lower() for group in settled)})
+        open_tickets: list[OpenTicketRef] = []
+        for repo in repos_in_scope:
+            try:
+                open_tickets.extend(reader.list_open_tickets(repo))
+            except Exception as exc:
+                return self._dependency_read_failure(settled, unfinished, repo, exc)
+        if extra_open_tickets is not None:
+            try:
+                open_tickets.extend(extra_open_tickets())
+            except Exception as exc:
+                return self._dependency_read_failure(
+                    settled, unfinished, "extra-open-tickets", exc
+                )
+        referenced = incoming_dependency_refs(open_tickets)
+        label_map = {
+            repo.lower(): label for repo, label in (intake_labels or {}).items()
+        }
+        eligible: list[FollowupCandidateDecision] = []
+        preserved: list[FollowupCandidateDecision] = []
+        deferred: list[FollowupDeferred] = list(unfinished)
+        for group in settled:
+            intake_label = self._intake_label_for(group.repo, label_map, wake_routes)
+            outcome = self.check_candidate(
+                group,
+                reader,
+                referenced_by_open=referenced,
+                now=current_time,
+                intake_label=intake_label,
+                factory_logins=factory_logins,
+            )
+            if isinstance(outcome, FollowupDeferred):
+                deferred.append(outcome)
+            elif outcome.eligible:
+                eligible.append(outcome)
+            else:
+                preserved.append(outcome)
+        return FollowupSelection(
+            eligible=tuple(eligible),
+            preserved=tuple(preserved),
+            deferred=tuple(deferred),
+            referenced_by_open=referenced,
+        )
+
+    @staticmethod
+    def _intake_label_for(
+        repo: str,
+        label_map: Mapping[str, str],
+        wake_routes: Mapping[str, Project],
+    ) -> str | None:
+        key = repo.lower()
+        if key in label_map:
+            return label_map[key]
+        project = wake_routes.get(key)
+        if project is None or project.intake is None or not project.intake.label:
+            return None
+        return project.intake.label
+
+    @staticmethod
+    def _dependency_read_failure(
+        settled: tuple[FollowupFilingGroup, ...],
+        unfinished: tuple[FollowupDeferred, ...],
+        scope_label: str,
+        exc: Exception,
+    ) -> FollowupSelection:
+        err = f"{scope_label}: {type(exc).__name__}"
+        detail = f"dependency read failed ({scope_label}): {type(exc).__name__}"
+        return FollowupSelection(
+            eligible=(),
+            preserved=(),
+            deferred=(
+                *unfinished,
+                *(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="read-error",
+                        detail=detail,
+                    )
+                    for group in settled
+                ),
+            ),
+            referenced_by_open=frozenset(),
+            dependency_error=err,
+        )
