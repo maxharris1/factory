@@ -10,6 +10,9 @@ import pytest
 from lib import handoff
 from lib.handoff import parse_comment
 from lib.rule_engine import (
+    CONVERGENCE_CAP_RULE,
+    GRANT_RULES,
+    RULE_NAMES,
     Check,
     Escalate,
     Facts,
@@ -19,10 +22,12 @@ from lib.rule_engine import (
     Land,
     MovedHeadFacts,
     Outcome,
+    PatchState,
     Ruling,
     StopFacts,
     Wait,
     comment_id,
+    convergence_cap_ruling,
     decide,
     finding_id,
     git_path,
@@ -186,11 +191,40 @@ def test_a_first_cap_on_fresh_findings_grants_one_round_with_the_go_header() -> 
             Check("stop", True, "capped"),
             Check("finding-ids", True, 2),
             Check("stuck", True, 0),
+            Check("patch-changed", True, "changed"),
             Check("earlier-round", True, None),
             Check("policy", True, "rounds"),
             Check("header", True, "<!-- orch:v1 kind=go from=orch round=4/4 state=fixing -->"),
         ),
     )
+
+
+@pytest.mark.parametrize("patch_state", ["first-round", "changed"])
+def test_a_cap_grants_on_first_round_or_changed_patch(patch_state: PatchState) -> None:
+    ruling = decide(dataclasses.replace(STOP, patch_state=patch_state))
+    assert isinstance(ruling.outcome, Grant)
+    assert Check("patch-changed", True, patch_state) in ruling.checks
+
+
+def test_a_round_one_low_risk_cap_grants_round_two_on_first_round() -> None:
+    facts = dataclasses.replace(
+        STOP,
+        finding_ids=(finding_id("f-1"),),
+        round=1,
+        cap=1,
+        patch_state="first-round",
+    )
+    ruling = decide(facts)
+    assert ruling.outcome == Grant("<!-- orch:v1 kind=go from=orch round=2/2 state=fixing -->")
+    assert Check("patch-changed", True, "first-round") in ruling.checks
+
+
+@pytest.mark.parametrize("patch_state", ["same-head", "same-patch"])
+def test_a_cap_escalates_patch_changed_on_same_head_or_same_patch(patch_state: PatchState) -> None:
+    ruling = decide(dataclasses.replace(STOP, patch_state=patch_state))
+    assert ruling.outcome == Escalate("patch-changed")
+    assert Check("patch-changed", False, patch_state) in ruling.checks
+    assert [check.name for check in ruling.checks if check.passed is False] == ["patch-changed"]
 
 
 @pytest.mark.parametrize(
@@ -216,7 +250,17 @@ def test_a_prior_grant_on_another_finding_still_grants() -> None:
     assert isinstance(ruling.outcome, Grant)
 
 
-@pytest.mark.parametrize("change", [{}, {"stop": "stalled"}, {"stuck": True}, {"prior_grants": None}])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"stop": "stalled"},
+        {"stuck": True},
+        {"prior_grants": None},
+        {"patch_state": "same-head"},
+        {"patch_state": "same-patch"},
+    ],
+)
 def test_a_cap_under_convergence_escalates_convergence_owns_cap(change: dict) -> None:
     ruling = decide(dataclasses.replace(STOP, policy="convergence", **change))
     assert ruling.outcome == Escalate("convergence-owns-cap")
@@ -281,11 +325,27 @@ def test_a_first_repeat_stop_grants_the_round_and_the_cap_round_only_at_the_cap(
             Check("finding-ids", True, 1),
             Check("repeat-stops", True, 1),
             Check("stuck", True, 0),
+            Check("patch-changed", True, "changed"),
             Check("earlier-round", True, None),
             Check("policy", True, "rounds"),
             Check("header", True, line),
         ),
     )
+
+
+@pytest.mark.parametrize("patch_state", ["first-round", "changed"])
+def test_a_repeat_stop_grants_on_first_round_or_changed_patch(patch_state: PatchState) -> None:
+    ruling = decide(dataclasses.replace(REPEAT, round=2, cap=2, patch_state=patch_state))
+    assert ruling.outcome == Grant("<!-- orch:v1 kind=go from=orch round=3/3 state=fixing -->")
+    assert Check("patch-changed", True, patch_state) in ruling.checks
+
+
+@pytest.mark.parametrize("patch_state", ["same-head", "same-patch"])
+def test_a_repeat_stop_escalates_patch_changed_on_same_head_or_same_patch(patch_state: PatchState) -> None:
+    ruling = decide(dataclasses.replace(REPEAT, patch_state=patch_state))
+    assert ruling.outcome == Escalate("patch-changed")
+    assert Check("patch-changed", False, patch_state) in ruling.checks
+    assert [check.name for check in ruling.checks if check.passed is False] == ["patch-changed"]
 
 
 def test_a_first_repeat_stop_under_convergence_grants() -> None:
@@ -306,3 +366,40 @@ def test_a_repeat_stop_that_fails_one_check_escalates_on_that_check(change: dict
     ruling = decide(dataclasses.replace(REPEAT, **change))
     assert ruling.outcome == Escalate(failed.name)
     assert [check for check in ruling.checks if check.passed is False] == [failed]
+
+
+def test_rule_name_registries_include_convergence_cap_grant() -> None:
+    assert CONVERGENCE_CAP_RULE == "convergence-cap-grant"
+    assert GRANT_RULES == ("first-cap-grant", "convergence-cap-grant")
+    assert RULE_NAMES == ("first-cap-grant", "convergence-cap-grant", "moved-head-lands")
+
+
+@pytest.mark.parametrize(
+    ("reduced", "label"),
+    [(True, "reduced"), (False, "flat")],
+)
+def test_convergence_cap_ruling_grants_with_validated_header(reduced: bool, label: str) -> None:
+    ruling = convergence_cap_ruling(reduced=reduced, round=3, cap=4)
+    header = "<!-- orch:v1 kind=go from=orch round=4/4 state=fixing -->"
+    assert ruling == Ruling(
+        "convergence-cap-grant",
+        Grant(header),
+        (
+            Check("policy", True, "convergence"),
+            Check("convergence", True, label),
+            Check("header", True, header),
+        ),
+    )
+
+
+def test_convergence_cap_ruling_escalates_invalid_header() -> None:
+    ruling = convergence_cap_ruling(reduced=True, round=0, cap=0)
+    assert ruling == Ruling(
+        "convergence-cap-grant",
+        Escalate("header-invalid"),
+        (
+            Check("policy", True, "convergence"),
+            Check("convergence", True, "reduced"),
+            Check("header", False, None),
+        ),
+    )
