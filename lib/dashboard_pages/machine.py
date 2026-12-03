@@ -225,10 +225,9 @@ def _device_action(snapshot: dict, name: str) -> dict | None:
 
 def _row_text(row: dict) -> tuple[str, str]:
     result, error, restart = row.get("result"), row.get("error"), row.get("target") == "restart"
+    ran = ["restarted " + ", ".join(row["restarted"])] if restart and row.get("restarted") else []
     if result == "applied":
-        parts = ["applied"]
-        if restart and row.get("restarted"):
-            parts.append("restarted " + ", ".join(row["restarted"]))
+        parts = ["applied", *ran]
         if row.get("target") == "update-code" and row.get("new"):
             parts.append(f"at {row['new']}")
         if error:
@@ -237,12 +236,13 @@ def _row_text(row: dict) -> tuple[str, str]:
     if result == "pending":
         pending = row.get("pending") or []
         notes = "; ".join(pending) if restart else "restart pending: " + ", ".join(pending)
-        details = [WAITING] if row.get("waiting") else [notes] if pending else []
+        details = [*ran, WAITING] if row.get("waiting") else [*ran, notes] if pending else [*ran]
         if error:
             details.append(str(error))
         return "warn", "pending: " + " · ".join(details) if details else "pending"
     if result in ("refused", "failed"):
-        return "bad", f"{result}: {error}" if error else result
+        details = [*ran, str(error)] if error else ran
+        return "bad", f"{result}: " + " · ".join(details) if details else result
     if result == "superseded":
         return "muted", f"superseded by {row['superseded_by']}" if row.get("superseded_by") else "superseded"
     return "muted", f"{result}: {error}" if error else str(result or "")

@@ -1360,6 +1360,11 @@ def _applier_row(tmp_path: Path, **host: object) -> dict:
     ({"owned": frozenset({"waiter:claude-bot"}), "held": frozenset({"waiter:claude-bot"})}, "warn",
      "pending: waiter-codex-bot owned by another account (no self-heal pass names it)"
      " · waiter-claude-bot held stopped"),
+    ({"owned": frozenset({"waiter:claude-bot"})}, "warn",
+     "pending: restarted waiter-claude-bot"
+     " · waiter-codex-bot owned by another account (no self-heal pass names it)"),
+    ({"codes": [1, 0]}, "bad",
+     "failed: restarted waiter-claude-bot, waiter-codex-bot · restart waiter-claude-bot exited 1"),
 ])
 def test_a_mixed_all_waiters_restart_names_what_ran_and_why_the_rest_did_not(
     tmp_path: Path, base: dict, host: dict, tone: str, text: str,
