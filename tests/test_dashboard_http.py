@@ -2937,6 +2937,95 @@ def test_the_longest_intake_request_fits_the_applier(serve_actions, spool: Path)
     assert (request.actor, request.expect, request.value) == (login, False, True)
 
 
+from lib import device_requests  # noqa: E402
+
+DEVICE_BODIES = {
+    "restart": {"target": "restart", "device": "pc-wsl-bots", "component": "waiter:claude-bot"},
+    "update-code": {"target": "update-code", "device": "box"},
+}
+DEVICE_BYTES = {
+    "restart": (
+        b'{"actor": "maxharris1", "component": "waiter:claude-bot", "device": "pc-wsl-bots", '
+        b'"id": "recordedDeviceId0000000", "requested_at": "2026-11-22T09:30:00Z", "target": "restart"}\n'
+    ),
+    "update-code": (
+        b'{"actor": "maxharris1", "device": "box", "id": "recordedDeviceId0000000", '
+        b'"requested_at": "2026-11-22T09:30:00Z", "target": "update-code"}\n'
+    ),
+}
+DEVICE_REQUESTS = {
+    "restart": device_requests.RestartRequest(
+        id="recordedDeviceId0000000", actor="maxharris1", requested_at="2026-11-22T09:30:00Z",
+        device="pc-wsl-bots", component="waiter:claude-bot"),
+    "update-code": device_requests.UpdateCodeRequest(
+        id="recordedDeviceId0000000", actor="maxharris1", requested_at="2026-11-22T09:30:00Z",
+        device="box"),
+}
+
+
+@pytest.mark.parametrize("target", sorted(DEVICE_BODIES))
+def test_the_approver_queues_exactly_the_restart_or_update_code_request(
+    settings_client: Client, spool: Path, monkeypatch, target: str
+) -> None:
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: "recordedDeviceId0000000")
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(
+        (2026, 11, 22, 9, 30, 0, 6, 326, 0)))
+    answer = settings_client.post("/api/settings", DEVICE_BODIES[target])
+    assert answer == (202, {"id": "recordedDeviceId0000000"})
+    (path,) = spool.iterdir()
+    assert path.name == "recordedDeviceId0000000.json"
+    assert path.read_bytes() == DEVICE_BYTES[target]
+    request = settings_apply.parse_request(path.read_bytes(), "recordedDeviceId0000000")
+    assert request == DEVICE_REQUESTS[target]
+
+
+DEVICE_REFUSED = [
+    ("restart", {"expect": 1}, 400, "bad-keys"),
+    ("restart", {"component": ...}, 400, "bad-keys"),
+    ("restart", {"id": "clientChosenId000000"}, 400, "bad-keys"),
+    ("restart", {"actor": "maxharris1"}, 400, "bad-keys"),
+    ("restart", {"component": "everything"}, 400, "bad-value"),
+    ("restart", {"component": None}, 400, "bad-value"),
+    ("restart", {"component": 5}, 400, "bad-value"),
+    ("restart", {"component": "waiter:"}, 400, "bad-value"),
+    ("restart", {"device": "nope"}, 404, "not-in-snapshot"),
+    ("restart", {"device": None}, 404, "not-in-snapshot"),
+    ("update-code", {"component": "poller"}, 400, "bad-keys"),
+    ("update-code", {"device": ...}, 400, "bad-keys"),
+    ("update-code", {"id": "clientChosenId000000"}, 400, "bad-keys"),
+    ("update-code", {"actor": "maxharris1"}, 400, "bad-keys"),
+    ("update-code", {"device": "nope"}, 404, "not-in-snapshot"),
+    ("update-code", {"device": None}, 404, "not-in-snapshot"),
+]
+
+
+@pytest.mark.parametrize("target,fields,status,code", DEVICE_REFUSED)
+def test_a_bad_restart_or_update_code_post_is_refused_and_writes_nothing(
+    settings_client: Client, spool: Path, target: str, fields, status, code
+) -> None:
+    body = {**DEVICE_BODIES[target], **fields}
+    body = {key: value for key, value in body.items() if value is not ...}
+    assert settings_client.post("/api/settings", body) == (status, {"error": code})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("target", sorted(DEVICE_BODIES))
+@pytest.mark.parametrize("login", ["someone-else", "claude-bot", "maxharris1[bot]"])
+def test_a_restart_or_update_code_post_from_another_login_is_not_approver(
+    serve_actions, spool: Path, login: str, target: str
+) -> None:
+    client = serve_actions(spool=spool)
+    _forge(client, login)
+    assert client.post("/api/settings", DEVICE_BODIES[target]) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def test_the_server_accepts_every_component_the_applier_restarts() -> None:
+    assert device_requests.COMPONENTS
+    for component in device_requests.COMPONENTS:
+        assert server_module.RESTART_COMPONENT.fullmatch(component), component
+
+
 from lib import account_signin  # noqa: E402
 
 BUSY = [{"ticket": "12", "kind": "build", "device": "box"}]

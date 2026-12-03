@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 from typing import Callable, NamedTuple
 
+from lib import heal
 from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
 from lib.dashboard_pages.system import _log_kinds, _matrix_key, broken_items
-from lib.health import DASHBOARD, DASHBOARD_PUSH
+from lib.health import DASHBOARD, DASHBOARD_PUSH, LISTENER, OWNING_BOTS, POLLER, SIGNIN_BROKER, TUNNEL
 from lib.dashboard_static import read_asset
 
 QUEUED = "Queued. Applies within about 2 minutes."
@@ -22,6 +23,8 @@ SCRIPT = read_asset("js/machine.js").replace("__MC_MACHINE__", json.dumps({
     "waiting": WAITING,
     "noChanges": NO_CHANGES,
     "localFile": LOCAL_FILE,
+    "services": {component: heal.service_of(component, "") for component in (POLLER, LISTENER, TUNNEL, SIGNIN_BROKER)},
+    "bots": sorted(OWNING_BOTS),
 }, separators=(",", ":")).replace("<", "\\u003c"))
 
 
@@ -60,6 +63,9 @@ class Card(NamedTuple):
     comps: tuple[tuple[str, str], ...]
     note: str
     levers: tuple[Lever, ...]
+    restart: tuple[tuple[str, str], ...]
+    away: str | None
+    action: dict | None
 
 
 class Pipe(NamedTuple):
@@ -201,12 +207,43 @@ def _value(value: object) -> str:
     return json.dumps(value) if isinstance(value, bool) else str(value)
 
 
-def _device_result(snapshot: dict, name: str) -> dict | None:
+_ACTIONS = ("restart", "update-code")
+
+
+def _latest(snapshot: dict, name: str, targets: tuple[str | None, ...]) -> dict | None:
     rows = (snapshot.get("settings") or {}).get("results") or []
-    for row in reversed(rows):
-        if row.get("device") == name and row.get("target") not in ("account", "routing"):
-            return row
-    return None
+    return next((row for row in reversed(rows) if row.get("device") == name and row.get("target") in targets), None)
+
+
+def _device_result(snapshot: dict, name: str) -> dict | None:
+    return _latest(snapshot, name, (None,))
+
+
+def _device_action(snapshot: dict, name: str) -> dict | None:
+    return _latest(snapshot, name, _ACTIONS)
+
+
+def _row_text(row: dict) -> tuple[str, str]:
+    result, error, restart = row.get("result"), row.get("error"), row.get("target") == "restart"
+    ran = ["restarted " + ", ".join(row["restarted"])] if restart and row.get("restarted") else []
+    pending = row.get("pending") or []
+    if row.get("waiting"):
+        notes = [WAITING]
+    elif pending:
+        notes = ["; ".join(pending) if restart else "restart pending: " + ", ".join(pending)]
+    else:
+        notes = []
+    why = [str(error)] if error else []
+    if result == "applied":
+        moved = [f"at {row['new']}"] if row.get("target") == "update-code" and row.get("new") else []
+        return "ok", " · ".join(["applied", *ran, *moved, *why])
+    if result in ("pending", "refused", "failed"):
+        details = [*ran, *notes, *why]
+        tone = "warn" if result == "pending" else "bad"
+        return tone, f"{result}: " + " · ".join(details) if details else result
+    if result == "superseded":
+        return "muted", f"superseded by {row['superseded_by']}" if row.get("superseded_by") else "superseded"
+    return "muted", f"{result}: {error}" if error else str(result or "")
 
 
 def _result_suffix(row: dict) -> str | None:
@@ -244,6 +281,13 @@ def _levers(device: dict) -> tuple[Lever, ...]:
     )
 
 
+def _restart_options(rows: list[dict]) -> tuple[tuple[str, str], ...]:
+    services = dict.fromkeys(service for row in rows
+                             if (service := heal.service_of(row["component"], row["bot"])) is not None)
+    waiters = (("waiters", "all waiters"),) if any(service.startswith("waiter:") for service in services) else ()
+    return waiters + tuple((service, service.replace(":", " · ")) for service in services)
+
+
 def devices_model(snapshot: dict) -> Devices:
     slots = snapshot.get("slots") or {}
     health = snapshot.get("health") or {}
@@ -260,15 +304,15 @@ def devices_model(snapshot: dict) -> Devices:
         enabled = bool(device.get("enabled"))
         drain = bool(device.get("drain"))
         drain_chip = (("draining", "warn") if held_n else ("drained", "ok")) if drain else None
-        comps = tuple(
-            (_matrix_key(row), _COMP_TONE.get(row["state"], "muted"))
-            for row in comp_rows if row["device"] == name
-        )
+        rows = [row for row in comp_rows if row["device"] == name]
+        comps = tuple((_matrix_key(row), _COMP_TONE.get(row["state"], "muted")) for row in rows)
         up = sum(tone == "ok" for _, tone in comps)
         comp_summary = f"{up} of {len(comps)} up" if comps else ("no components" if known else "health unknown")
         note = f"{comp_summary} · {_result_summary(_device_result(snapshot, name))}"
         cards.append(Card(name, role, reach, reach_tone, held, enabled, drain, drain_chip,
-                          slot_max, comps, note, _levers(device)))
+                          slot_max, comps, note, _levers(device), _restart_options(rows),
+                          f"Not possible while {name} is out of reach." if reach == "out of reach" else None,
+                          _device_action(snapshot, name)))
     total_slots = sum(c.slot_max for c in cards if isinstance(c.slot_max, int) and not isinstance(c.slot_max, bool))
     total_comps = sum(len(c.comps) for c in cards)
     return Devices(tuple(cards), total_slots, total_comps, slots.get("machines_yml") or "absent")
@@ -331,18 +375,32 @@ def _card(card: Card) -> str:
         f'{"Disable" if card.enabled else "Enable"}</button>'
         '</div>'
     )
-    locked = [lever for lever in card.levers if lever.locked]
+    options = "".join(f'<option value="{_e(value)}">{_e(label)}</option>'
+                      for value, label in (("", "a component…"), *card.restart))
+    levers += (
+        '<div class="mc-m-levers">'
+        f'<label class="mc-m-slots">restart<select class="mc-m-in mc-m-pick" data-field="component" '
+        f'aria-label="component to restart on {_e(card.name)}" disabled="">{options}</select></label>'
+        '<button class="mc-m-btn" type="button" data-field="restart" disabled="">Restart</button>'
+        '<button class="mc-m-btn" type="button" data-field="update-code" disabled="">Update code</button>'
+        '</div>'
+    )
+    locked = [(lever.field, lever.locked) for lever in card.levers if lever.locked]
+    if card.away:
+        locked.append(("restart", card.away))
     locks = (
         '<div class="mc-m-locks">'
-        + "".join(f'<p class="mc-m-lock" data-locked="{_e(lever.field)}">{_e(lever.locked)}</p>' for lever in locked)
+        + "".join(f'<p class="mc-m-lock" data-locked="{_e(field)}">{_e(text)}</p>' for field, text in locked)
         + "</div>"
         if locked else ""
     )
+    tone, text = _row_text(card.action) if card.action else ("", "")
+    out_cls = f"mc-m-out {tone}" if tone else "mc-m-out"
     cls = "mc-m-card bad" if card.reach == "out of reach" else "mc-m-card"
     return (
         f'<article class="{cls}" data-device="{_e(card.name)}">'
         f'{head}{comps}<p class="mc-m-card-note">{_e(card.note)}</p>'
-        f'<div class="mc-m-ctl">{levers}{locks}<div class="mc-m-out" role="status"></div></div>'
+        f'<div class="mc-m-ctl">{levers}{locks}<div class="{out_cls}" role="status">{_e(text)}</div></div>'
         "</article>"
     )
 
