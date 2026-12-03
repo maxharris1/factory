@@ -181,6 +181,19 @@ def test_question_parse_agrees_with_the_dispatcher(body: str) -> None:
       asked("Which cache size?", ["Small", "Large"], "Small", "default-able")]),
     ("**Questions:** [product] Which tier ships first?\n\n**Questions**\n- Which cache size?\n",
      [asked("Which tier ships first?", tag="product"), asked("Which cache size?")]),
+    ("**Restatement**\nAdd a read cap.\n\n## Context\nThe cap is new.\n\n"
+     "**Questions:** [product] Which tier ships first?\n",
+     [asked("Which tier ships first?", tag="product")]),
+    ("**Restatement**\nKeep the export flow.\n\n**Questions:** [product] Which format?\n---------------\n\n"
+     "## Questions\n- [product] Which color?",
+     [asked("Which format?", tag="product"), asked("Which color?", tag="product")]),
+    ("**Restatement**\nKeep the export flow.\n\n**Questions for the maintainer**\n- [product] Which format?\n\n"
+     "## Questions\n- [product] Which color?",
+     [asked("Which format?", tag="product"), asked("Which color?", tag="product")]),
+    ("**Restatement**\nKeep the export flow.\n\n**Questions for the maintainer**\nWhich format should we use?\n",
+     [asked("Which format should we use?")]),
+    ("Restatement:\nKeep the export flow.\nScope:\nQuestions: [product] Which format?\n",
+     [asked("Which format?", tag="product")]),
     ("## Questions: None.\n\n## Questions\n- Which cache size?\n",
      [asked("Which cache size?")]),
     ("Questions about the rollout?\n\n## Questions\n- Which cache size?\n",
@@ -217,10 +230,49 @@ def test_parse_questions_keeps_a_question_asked_before_the_first_questions_headi
     "Questions about export formats came up last week.",
     "Questions about export formats: which one did the report use?",
     "Questions: which export format should the report use?",
+    "**Questions** about export formats came up last week.",
+    "**Questions:** which export format should the report use?",
+    "The request says:\n**Questions** about old exports came up last week.",
+    "The request says:\n**Questions:** which export format should the report use?",
+    "**Questions remain out of scope.**",
+    "**Questions remain out of scope**",
+    "**Questions about export formats?**",
+    "**Questions remain out of scope!**\nThe export keeps its columns.",
+    "The request says:\n\n**Questions about old exports**",
+    "**Questions remain out of scope**\nThe export keeps its columns.",
+    "**Questions for the maintainer**\nWhich format should we use?",
+    "**Questions for the maintainer**\n- [product] Which format?",
+    "**Questions:** [product] Which format?\n---------------\nThe export keeps its columns.",
+    "Keep the export flow.\n\n## Questions\n- Which format?",
+    "**Questions**\n- [product] Which format?",
 ])
 def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restatement: str) -> None:
     body = questions_comment(restatement, [ClassifiedQuestion("Should the export include headers?", "product")])
     assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
+
+
+@pytest.mark.parametrize("body", [
+    "**Restatement**\nKeep the export flow.\n\n## Context\nThe export needs decisions.\n\n"
+    "**Questions**\n- [product] Which format?\n\n**Questions**\n- [product] Which color?\n",
+    "**Restatement**\nKeep the export flow.\n\n**Questions**\n- [product] Which format?\n\n"
+    "**Questions**\n- [product] Which color?\n",
+])
+def test_parse_questions_keeps_every_bold_questions_heading_of_a_hand_written_handoff(body: str) -> None:
+    assert server.parse_questions(HEADER + body) == [
+        asked("Which format?", tag="product"), asked("Which color?", tag="product")]
+
+
+@pytest.mark.parametrize(("questions", "expected"), [
+    ([], []),
+    ([ClassifiedQuestion("Which cache size?", "default-able", "Small"),
+      ClassifiedQuestion("Does the log keep the query?", "observable")],
+     [asked("Which cache size?", default="Small", tag="default-able"),
+      asked("Does the log keep the query?", tag="observable")]),
+])
+def test_parse_questions_reads_only_the_writers_questions_under_a_bold_restatement_title(
+        questions: list[ClassifiedQuestion], expected: list) -> None:
+    body = questions_comment("**Questions remain out of scope**\nThe export keeps its columns.", questions)
+    assert server.parse_questions(body) == expected
 
 
 @pytest.mark.parametrize("heading", ["## Questions\n", ""])

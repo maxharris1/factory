@@ -1713,6 +1713,14 @@ def test_a_question_handoff_comes_back_parsed(ask_client: Client, fake_github) -
 @pytest.mark.parametrize("restatement", [
     "The ticket asks: Which export format should the report use?",
     "Questions about export formats came up last week.",
+    "**Questions** about export formats came up last week.",
+    "**Questions:** which export format should the report use?",
+    "The request says:\n**Questions** about old exports came up last week.",
+    "**Questions remain out of scope.**",
+    "**Questions remain out of scope**",
+    "**Questions remain out of scope!**\nThe export keeps its columns.",
+    "**Questions remain out of scope**\nThe export keeps its columns.",
+    "**Questions for the maintainer**\n- [product] Which format?",
 ])
 def test_a_written_question_handoff_leaves_its_restatement_out(
         ask_client: Client, fake_github, restatement: str) -> None:
@@ -1757,6 +1765,15 @@ def test_a_written_question_handoff_leaves_its_restatement_out(
           "Restatement\n-----------\nThe ticket asks: Which export format should the report use?",
           "See https://example.com/docs?view=all for the background.",
       ]],
+    *[(f"**Restatement**\nKeep the export flow.\n\n{heading}\n\n## Questions\n- [product] Which color?",
+       [{"text": "Which format?", "options": [], "default": None, "tag": "product"},
+        {"text": "Which color?", "options": [], "default": None, "tag": "product"}])
+      for heading in ["**Questions:** [product] Which format?\n---------------",
+                      "**Questions for the maintainer**\n- [product] Which format?"]],
+    ("**Restatement**\nKeep the export flow.\n\n## Context\nThe export needs decisions.\n\n"
+     "**Questions**\n- [product] Which format?\n\n**Questions**\n- [product] Which color?\n",
+     [{"text": "Which format?", "options": [], "default": None, "tag": "product"},
+      {"text": "Which color?", "options": [], "default": None, "tag": "product"}]),
     *[(f"Which button label should we use?\n{gap}- Need help?\n- Contact support\nDefault: Contact support\n\n"
        "Questions about the rollout: which environment goes first?\n- Staging\n- Production",
        [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support"],
