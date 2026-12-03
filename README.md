@@ -2970,8 +2970,8 @@ bin/orch eval-report --db ~/.local/share/factory/backup/orch.db --baseline o4-or
 
 `orch check-config` refuses a reviewer unless it is a different model family from the builder. The check fails closed.
 
-- A `claude` harness is Anthropic. A `codex` harness is OpenAI. The harness decides the family. A hint that names the other family is refused.
-- A `cursor` harness takes its family only from the model hint. `claude*`, `sonnet*`, `opus*`, and `haiku*` are Anthropic. `gpt*`, `codex*`, and `o<digit>` (`o3`, `o4-mini`) are OpenAI. The family word must end the name or be followed by `-`, `.`, `_`, `:` or a digit, so `haikus`, `claudette` and `magnum-opus` resolve to no family. `opus-mt*`, `gpt-j*` and `gpt-neo*` are other model lines and resolve to no family.
+- A `claude` harness is Anthropic. A `codex` harness is OpenAI. A `gemini` harness is Google. The harness decides the family. A hint that names another family is refused.
+- A `cursor` harness takes its family only from the model hint. `claude*`, `sonnet*`, `opus*`, `haiku*`, and `fable*` are Anthropic. `gpt*`, `codex*`, and `o<digit>` (`o3`, `o4-mini`) are OpenAI. `gemini*` is Google. `grok*` is xAI. The family word must end the name or be followed by `-`, `.`, `_`, `:` or a digit, so `haikus`, `claudette`, `magnum-opus`, and `groks` resolve to no family. `opus-mt*`, `gpt-j*`, and `gpt-neo*` are other model lines and resolve to no family.
 - If either side's family cannot be resolved, the check refuses. A cursor side needs one of those hints.
 - If both families resolve and they are the same, the check refuses.
 

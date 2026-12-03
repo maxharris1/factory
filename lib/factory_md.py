@@ -6,9 +6,9 @@ optional booleans; either one set true with tickets: linear is refused.
 Model hints have no allow-list: an unrecognized name warns. The
 family rule, also in the README, is fail closed:
 
-- A claude harness is Anthropic. A codex harness is OpenAI. The
-  harness decides the family. A hint that names the other family is
-  refused.
+- A claude harness is Anthropic. A codex harness is OpenAI. A gemini
+  harness is Google. The harness decides the family. A hint that names
+  another family is refused.
 - A cursor harness takes its family only from the model hint.
   claude*, sonnet*, opus*, haiku*, and fable* are Anthropic. gpt*,
   codex*, and o<digit> (o3, o4-mini) are OpenAI. gemini* is Google.
