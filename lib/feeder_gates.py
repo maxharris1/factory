@@ -34,13 +34,14 @@ except one labelled factory:main-fix. A begun feed goes on.
 from __future__ import annotations
 
 import re
-import string
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Literal
 
 from markdown_it import MarkdownIt
+from markdown_it.common import html_re
+from markdown_it.rules_inline import StateInline, html_inline, image
 
 from lib.hold import glob_matches, glob_can_match_under
 
@@ -60,7 +61,13 @@ FILE_PATH = re.compile(
 )
 
 _MARKDOWN = MarkdownIt("commonmark")
-_ASCII_PUNCTUATION = frozenset(string.punctuation)
+_RAW_TEXT_ELEMENT = re.compile(
+    r"<(script|style|textarea)(?:\s[^>]*)?>[\s\S]*?(?:</\1\s*>|$)",
+    re.IGNORECASE,
+)
+_RAW_HTML_NON_COMMENT = re.compile(
+    f"(?:{html_re.open_tag}|{html_re.close_tag}|{html_re.processing}|{html_re.declaration}|{html_re.cdata})"
+)
 _GATE_LINE = re.compile(
     r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
     r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches)\b(?P<rest>.*)$",
@@ -145,68 +152,128 @@ def unfenced_lines(body: str) -> Iterator[str]:
             yield line
 
 
-def _find_code_span_end(text: str, start: int, ticks: int) -> int | None:
-    length = len(text)
-    pos = start
-    while pos < length:
-        ch = text[pos]
-        if ch == "\n":
-            probe = pos + 1
-            while probe < length and text[probe] in (" ", "\t"):
-                probe += 1
-            if probe < length and text[probe] == "\n":
-                return None
-            pos += 1
-        elif ch == "`":
-            run_end = pos + 1
-            while run_end < length and text[run_end] == "`":
-                run_end += 1
-            if run_end - pos == ticks:
-                return run_end
-            pos = run_end
-        else:
-            pos += 1
-    return None
+def _record_html_inline(state: StateInline, silent: bool) -> bool:
+    start, count = state.pos, len(state.tokens)
+    if not html_inline(state, silent):
+        return False
+    if not silent and len(state.tokens) > count and state.tokens[-1].type == "html_inline":
+        base = state.env["base"]
+        state.env["spans"].append((base + start, base + state.pos, state.tokens[-1].content))
+    return True
 
 
-def _strip_html_comments(text: str) -> str:
+def _offset_image_alt(state: StateInline, silent: bool) -> bool:
+    if silent:
+        return image(state, silent)
+    base = state.env["base"]
+    state.env["base"] = base + state.pos + 2
+    try:
+        return image(state, silent)
+    finally:
+        state.env["base"] = base
+
+
+_INLINE_COMMENTS = MarkdownIt("commonmark")
+_INLINE_COMMENTS.inline.ruler.at("html_inline", _record_html_inline)
+_INLINE_COMMENTS.inline.ruler.at("image", _offset_image_alt)
+
+
+def _strip_raw_html_comments(text: str, *, in_comment: bool) -> tuple[str, bool]:
     out: list[str] = []
     length = len(text)
     pos = 0
+    if in_comment:
+        end = text.find("-->")
+        if end == -1:
+            return "", True
+        pos = end + 3
+        in_comment = False
     while pos < length:
-        ch = text[pos]
-        if ch == "\\" and pos + 1 < length and text[pos + 1] in _ASCII_PUNCTUATION:
-            out.append(text[pos : pos + 2])
-            pos += 2
-        elif ch == "`":
-            run_end = pos + 1
-            while run_end < length and text[run_end] == "`":
-                run_end += 1
-            span_end = _find_code_span_end(text, run_end, run_end - pos)
-            if span_end is not None:
-                out.append(text[pos:span_end])
-                pos = span_end
-            else:
-                out.append(text[pos:run_end])
-                pos = run_end
-        elif text.startswith("<!--", pos):
-            end = text.find("-->", pos + 2)
-            if end == -1:
+        if text[pos] == "<":
+            if text.startswith("<!--", pos):
+                end = text.find("-->", pos + 2)
+                if end == -1:
+                    return "".join(out), True
+                pos = end + 3
+                continue
+            raw_elem = _RAW_TEXT_ELEMENT.match(text, pos)
+            if raw_elem is not None:
+                pos = raw_elem.end()
+                continue
+            non_comment = _RAW_HTML_NON_COMMENT.match(text, pos)
+            if non_comment is not None:
+                out.append(non_comment.group(0))
+                pos = non_comment.end()
+                continue
+        out.append(text[pos])
+        pos += 1
+    return "".join(out), in_comment
+
+
+def _strip_inline_html_comments(
+    text: str, references: object, *, in_comment: bool
+) -> tuple[str, bool]:
+    spans: list[tuple[int, int, str]] = []
+    env: dict[str, object] = {"base": 0, "spans": spans}
+    if isinstance(references, Mapping):
+        env["references"] = references
+    _INLINE_COMMENTS.parseInline(text, env)
+    spans.sort()
+    cursor = 0
+    start_index = 0
+    if in_comment:
+        for index, (start, _end, content) in enumerate(spans):
+            close = content.find("-->")
+            if close != -1:
+                cursor = start + close + 3
+                start_index = index + 1
+                in_comment = False
                 break
-            pos = end + 3
         else:
-            out.append(ch)
-            pos += 1
-    return "".join(out)
+            return "", True
+    out: list[str] = []
+    for start, end, content in spans[start_index:]:
+        if not content.startswith("<!--") or start < cursor:
+            continue
+        out.append(text[cursor:start])
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out), False
 
 
 def _visible_gate_lines(body: str) -> Iterator[str]:
     text = re.sub(r"\r\n?", "\n", body or "")
-    code = _code_lines(text)
-    non_code = "\n".join(
-        "" if index in code else line for index, line in enumerate(text.split("\n"))
-    )
-    yield from _strip_html_comments(non_code).split("\n")
+    env: dict[str, object] = {}
+    tokens = _MARKDOWN.parse(text, env)
+    references = env.get("references")
+    in_comment = False
+    blockquote_depth = 0
+    atx_heading_depth = 0
+    for token in tokens:
+        if token.type == "blockquote_open":
+            blockquote_depth += 1
+        elif token.type == "blockquote_close":
+            blockquote_depth -= 1
+        elif token.type == "heading_open":
+            if token.markup.startswith("#"):
+                atx_heading_depth += 1
+        elif token.type == "heading_close":
+            if token.markup.startswith("#"):
+                atx_heading_depth -= 1
+        elif token.type in ("fence", "code_block"):
+            continue
+        elif token.type == "html_block":
+            stripped, in_comment = _strip_raw_html_comments(
+                token.content, in_comment=in_comment
+            )
+            if blockquote_depth == 0:
+                yield from stripped.split("\n")
+        elif token.type == "inline":
+            stripped, in_comment = _strip_inline_html_comments(
+                token.content, references, in_comment=in_comment
+            )
+            if blockquote_depth == 0 and atx_heading_depth == 0 and stripped:
+                yield from stripped.split("\n")
 
 
 def parse_gate_lines(body: str, repo: str) -> GateLines:

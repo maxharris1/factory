@@ -658,7 +658,9 @@ class GitHubReviewActions:
         return tuple(sorted(_labels([raw.get("labels")])))
 
     def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot:
-        raw = _object(self._json(f"{_repo_path(repo)}/issues/{_issue_number(number)}"))
+        raw = _object(
+            self._json(f"{_repo_path(repo)}/issues/{_issue_number(number)}", use_cache=False)
+        )
         resolved_number = _issue_number(raw.get("number"))
         state = raw.get("state")
         if not isinstance(state, str):
@@ -706,7 +708,7 @@ class GitHubReviewActions:
         endpoint = f"{_repo_path(repo)}/issues/{_issue_number(number)}/comments?per_page=100"
         comments: list[FollowupIssueComment] = []
         seen: set[int] = set()
-        for page in self._pages(endpoint):
+        for page in self._pages(endpoint, use_cache=False):
             if not isinstance(page, list):
                 raise GitHubAdapterError("comment page is not a list")
             for item in page:
@@ -718,15 +720,19 @@ class GitHubReviewActions:
                 comments.append(comment)
         return tuple(sorted(comments, key=lambda item: (item.created_at, int(item.id))))
 
-    def list_open_tickets(self, repo: str) -> tuple[OpenTicketRef, ...]:
+    def _list_open_tickets_once(self, repo: str) -> tuple[dict[int, OpenTicketRef], bool]:
         endpoint = f"{_repo_path(repo)}/issues?state=open&per_page=100"
+        pages = self._pages(endpoint, use_cache=False)
         by_number: dict[int, OpenTicketRef] = {}
-        for page in self._pages(endpoint):
+        for page in pages:
             if not isinstance(page, list):
                 raise GitHubAdapterError("issue page is not a list")
             for item in page:
                 raw = _object(item)
                 issue_num = _issue_number(raw.get("number"))
+                state = raw.get("state")
+                if state is not None and (not isinstance(state, str) or state.lower() != "open"):
+                    raise GitHubAdapterError(f"open issue #{issue_num} has non-open state")
                 if "body" not in raw:
                     raise GitHubAdapterError("issue body is missing")
                 raw_body = raw["body"]
@@ -736,7 +742,16 @@ class GitHubReviewActions:
                 if issue_num in by_number:
                     raise GitHubAdapterError(f"open issue #{issue_num} is listed twice")
                 by_number[issue_num] = OpenTicketRef(github_ref(repo, issue_num), body)
-        return tuple(by_number[num] for num in sorted(by_number))
+        multi_or_full = len(pages) > 1 or any(len(page) >= 100 for page in pages)
+        return by_number, multi_or_full
+
+    def list_open_tickets(self, repo: str) -> tuple[OpenTicketRef, ...]:
+        first, multi_or_full = self._list_open_tickets_once(repo)
+        if multi_or_full:
+            second, _ = self._list_open_tickets_once(repo)
+            if first != second:
+                raise GitHubAdapterError("open issues changed during pagination")
+        return tuple(first[num] for num in sorted(first))
 
     def _comment_once(self, repo: str, number: str, body: str, marker: str) -> None:
         issue = int(_number(number))
@@ -1302,7 +1317,11 @@ class GitHubReviewActions:
         return run.get("status") == "completed"
 
     def _call(
-        self, *args: str, cache_ttl: str | None = None, partial_graphql: bool = False
+        self,
+        *args: str,
+        cache_ttl: str | None = None,
+        partial_graphql: bool = False,
+        use_cache: bool = True,
     ) -> str:
         """One gh api call. cache_ttl caches this call even when it is a
         GraphQL query (gh caches POSTs to graphql too), so pass it only for
@@ -1311,7 +1330,7 @@ class GitHubReviewActions:
         argv = ["api"]
         if cache_ttl is not None:
             argv.extend(("--cache", cache_ttl))
-        elif self.cache_ttl is not None and _is_read(args):
+        elif use_cache and self.cache_ttl is not None and _is_read(args):
             argv.extend(("--cache", self.cache_ttl))
         argv.extend(args)
         return self._gh(argv, route=f"gh api {_route(args)}", partial_graphql=partial_graphql)
@@ -1357,9 +1376,18 @@ class GitHubReviewActions:
         return body
 
     def _json(
-        self, *args: str, cache_ttl: str | None = None, partial_graphql: bool = False
+        self,
+        *args: str,
+        cache_ttl: str | None = None,
+        partial_graphql: bool = False,
+        use_cache: bool = True,
     ) -> object:
-        text = self._call(*args, cache_ttl=cache_ttl, partial_graphql=partial_graphql)
+        text = self._call(
+            *args,
+            cache_ttl=cache_ttl,
+            partial_graphql=partial_graphql,
+            use_cache=use_cache,
+        )
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:
@@ -1368,9 +1396,9 @@ class GitHubReviewActions:
                 safe_detail=f"gh api {_route(args)} returned malformed JSON",
             ) from exc
 
-    def _pages(self, endpoint: str) -> list[object]:
+    def _pages(self, endpoint: str, *, use_cache: bool = True) -> list[object]:
         """gh api --paginate prints one JSON document per page, back to back."""
-        text = self._call("--paginate", endpoint)
+        text = self._call("--paginate", endpoint, use_cache=use_cache)
         decoder = json.JSONDecoder()
         pages: list[object] = []
         index = 0

@@ -242,7 +242,11 @@ class _FakeReader:
     ) -> None:
         self.issues = {(repo.lower(), num): value for (repo, num), value in (issues or {}).items()}
         self.comments = {(repo.lower(), num): value for (repo, num), value in (comments or {}).items()}
-        self.open_tickets = {repo.lower(): value for repo, value in (open_tickets or {}).items()}
+        self.open_tickets = (
+            None
+            if open_tickets is None
+            else {repo.lower(): value for repo, value in open_tickets.items()}
+        )
         self.comment_reads: list[tuple[str, int]] = []
         self.open_ticket_reads: list[str] = []
 
@@ -260,8 +264,17 @@ class _FakeReader:
         return tuple(value)
 
     def list_open_tickets(self, repo: str) -> tuple[OpenTicketRef, ...]:
-        self.open_ticket_reads.append(repo.lower())
-        value = self.open_tickets.get(repo.lower(), ())
+        key = repo.lower()
+        self.open_ticket_reads.append(key)
+        if self.open_tickets is None:
+            return tuple(
+                OpenTicketRef(github_ref(item.repo, item.number), item.body)
+                for item in self.issues.values()
+                if isinstance(item, FollowupIssueSnapshot)
+                and item.state.lower() == "open"
+                and item.repo.lower() == key
+            )
+        value = self.open_tickets.get(key, ())
         if isinstance(value, BaseException):
             raise value
         return tuple(value)
@@ -657,6 +670,10 @@ def test_incoming_dependencies_cover_pagination_cross_repo_fences_and_extra_tick
     gh = _ScriptedGh()
     repo_page_1 = json.dumps(
         [
+            {"number": 300, "body": body_page2},
+            {"number": 301, "body": body_xref},
+            {"number": 302, "body": body_url},
+            {"number": 303, "body": body_linear},
             {"number": 304, "body": body_304},
             {"number": 500, "body": "```markdown\nDepends on: #304\n```"},
         ]
@@ -778,7 +795,18 @@ def test_per_issue_and_comment_read_failures_and_malformed_payloads_defer_cleanl
     gh = _ScriptedGh()
     gh.route(
         ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"),
-        GhResult(0, "[]", ""),
+        GhResult(
+            0,
+            json.dumps(
+                [
+                    {"number": 350, "body": body_ok},
+                    {"number": 351, "body": body_bad_issue},
+                    {"number": 352, "body": body_bad_comments},
+                    {"number": 353, "body": body_malformed},
+                ]
+            ),
+            "",
+        ),
     )
     gh.route(
         (f"repos/{REPO}/issues/350",),
@@ -857,6 +885,9 @@ def test_github_actions_boundary_handles_deleted_user_transferred_repo_and_pagin
     gh = _ScriptedGh()
     open_page_1 = json.dumps(
         [
+            {"number": 360, "body": body_ghost},
+            {"number": 362, "body": body_pr_dep},
+            {"number": 363, "body": body_custom},
             {"number": 800, "body": "Depends on: #362", "pull_request": {"url": "https://example/800"}},
         ]
     )
@@ -942,7 +973,13 @@ def test_github_actions_boundary_handles_deleted_user_transferred_repo_and_pagin
     actions = GitHubReviewActions(runner=gh)
     assert isinstance(actions, FollowupReadClient)
     open_refs = actions.list_open_tickets(REPO)
-    assert [ref.ref for ref in open_refs] == [github_ref(REPO, 800), github_ref(REPO, 801)]
+    assert [ref.ref for ref in open_refs] == [
+        github_ref(REPO, 360),
+        github_ref(REPO, 362),
+        github_ref(REPO, 363),
+        github_ref(REPO, 800),
+        github_ref(REPO, 801),
+    ]
 
     selection = followups.select_eligible_followups(
         actions,
@@ -1097,7 +1134,7 @@ def test_comment_count_mismatch_and_missing_count_defer_candidate(tmp_path: Path
     gh_short = _ScriptedGh()
     gh_short.route(
         ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"),
-        GhResult(0, "[]", ""),
+        GhResult(0, json.dumps([{"number": 300, "body": body}]), ""),
     )
     issue_101 = _issue_json(number=300, title=title, body=body)
     issue_101["comments"] = 101
@@ -1125,7 +1162,7 @@ def test_comment_count_mismatch_and_missing_count_defer_candidate(tmp_path: Path
     gh_extra = _ScriptedGh()
     gh_extra.route(
         ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"),
-        GhResult(0, "[]", ""),
+        GhResult(0, json.dumps([{"number": 300, "body": body}]), ""),
     )
     issue_zero = _issue_json(number=300, title=title, body=body)
     issue_zero["comments"] = 0
@@ -1156,7 +1193,7 @@ def test_comment_count_mismatch_and_missing_count_defer_candidate(tmp_path: Path
     gh_missing_count = _ScriptedGh()
     gh_missing_count.route(
         ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"),
-        GhResult(0, "[]", ""),
+        GhResult(0, json.dumps([{"number": 300, "body": body}]), ""),
     )
     issue_no_count = _issue_json(number=300, title=title, body=body)
     issue_no_count.pop("comments", None)
@@ -1228,7 +1265,7 @@ def test_configured_linear_project_requires_extra_open_tickets_or_defers(tmp_pat
     title, body = _insert_filing(db_path, ticket_id="82", comment_id="821", issue_number=300)
     reader = _FakeReader(
         issues={(REPO, 300): _snapshot(number=300, title=title, body=body)},
-        open_tickets={REPO: (), OTHER_REPO: ()},
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), body),), OTHER_REPO: ()},
     )
 
     missing_linear = followups.select_eligible_followups(reader, now=NOW)
@@ -1268,7 +1305,7 @@ def test_configured_linear_project_requires_extra_open_tickets_or_defers(tmp_pat
     gh_reader = _FakeReader(
         issues={(REPO, 300): _snapshot(number=300, title=gh_title, body=gh_body)},
         open_tickets={
-            REPO: (),
+            REPO: (OpenTicketRef(github_ref(REPO, 300), gh_body),),
             OTHER_REPO: (OpenTicketRef(github_ref(OTHER_REPO, 700), f"Depends on: {REPO}#300"),),
         },
     )
@@ -1291,7 +1328,7 @@ def test_configured_linear_project_requires_extra_open_tickets_or_defers(tmp_pat
     )
     intake_reader = _FakeReader(
         issues={(REPO, 300): _snapshot(number=300, title=intake_title, body=intake_body)},
-        open_tickets={REPO: (), OTHER_REPO: ()},
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), intake_body),), OTHER_REPO: ()},
     )
     intake_missing = intake_followups.select_eligible_followups(intake_reader, now=NOW)
     assert intake_missing.complete is False
@@ -1310,6 +1347,7 @@ def test_depends_on_after_mismatched_markdown_fence_preserves_followup(tmp_path:
         issues={(REPO, 300): _snapshot(number=300, title=title, body=body)},
         open_tickets={
             REPO: (
+                OpenTicketRef(github_ref(REPO, 300), body),
                 OpenTicketRef(
                     github_ref(REPO, 301),
                     "~~~~markdown\n```\n~~~~\nDepends on: #300",
@@ -1398,7 +1436,7 @@ def test_paginated_unchanged_duplicate_open_tickets_fail_and_defer(tmp_path: Pat
     assert [(d.issue_number, d.reason) for d in extra_overlap_dup.deferred] == [(300, "read-error")]
 
 
-def test_live_candidate_body_drift_defers_pass_and_unlisted_open_candidate_preserves_target(
+def test_live_candidate_body_drift_and_unlisted_open_candidate_defer_pass(
     tmp_path: Path,
 ) -> None:
     followups, db_path = _make_followups(tmp_path, now=NOW)
@@ -1469,12 +1507,182 @@ def test_live_candidate_body_drift_defers_pass_and_unlisted_open_candidate_prese
         },
     )
     unlisted = followups.select_eligible_followups(unlisted_reader, now=NOW)
-    assert unlisted.complete is True
-    assert [(d.group.issue_number, d.reason) for d in unlisted.eligible] == [(301, "eligible")]
-    assert [(d.group.issue_number, d.reason) for d in unlisted.preserved] == [
+    assert unlisted.complete is False
+    assert unlisted.eligible == ()
+    assert unlisted.preserved == ()
+    assert unlisted.dependency_error is not None
+    assert f"{REPO}#301" in unlisted.dependency_error
+    assert [(d.issue_number, d.reason) for d in unlisted.deferred] == [
+        (300, "read-error"),
+        (301, "read-error"),
+    ]
+    assert unlisted_reader.comment_reads == []
+
+
+def test_open_inventory_inconsistencies_and_pagination_drift_defer_pass(tmp_path: Path) -> None:
+    case_a_dir = tmp_path / "f1a"
+    case_a_dir.mkdir()
+    followups_a, db_a = _make_followups(case_a_dir, now=NOW)
+    title_300, body_300 = _insert_filing(db_a, ticket_id="91", comment_id="911", issue_number=300)
+    title_402, body_402 = _insert_filing(db_a, ticket_id="92", comment_id="912", issue_number=402)
+    page_1 = [{"number": num, "body": body_402 if num == 402 else ""} for num in range(402, 302, -1)]
+    page_2 = [{"number": 301, "body": ""}, {"number": 300, "body": body_300}]
+    gh_a = _ScriptedGh()
+    gh_a.route(
+        ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"),
+        GhResult(0, json.dumps(page_1) + "\n" + json.dumps(page_2), ""),
+    )
+    gh_a.route(
+        (f"repos/{REPO}/issues/402",),
+        GhResult(0, json.dumps(_issue_json(number=402, state="closed", title=title_402, body=body_402)), ""),
+    )
+    gh_a.route(
+        (f"repos/{REPO}/issues/300",),
+        GhResult(0, json.dumps(_issue_json(number=300, state="open", title=title_300, body=body_300)), ""),
+    )
+    gh_a.route(
+        ("--paginate", f"repos/{REPO}/issues/300/comments?per_page=100"),
+        GhResult(0, "[]", ""),
+    )
+    sel_a = followups_a.select_eligible_followups(GitHubReviewActions(runner=gh_a), now=NOW)
+    assert sel_a.complete is False
+    assert sel_a.eligible == ()
+    assert sel_a.preserved == ()
+    assert sel_a.dependency_error is not None
+    assert [(d.issue_number, d.reason) for d in sel_a.deferred] == [
+        (300, "read-error"),
+        (402, "read-error"),
+    ]
+
+    case_b_dir = tmp_path / "f1b"
+    case_b_dir.mkdir()
+    followups_b, db_b = _make_followups(case_b_dir, now=NOW)
+    title_299, body_299 = _insert_filing(db_b, ticket_id="93", comment_id="913", issue_number=299)
+    title_300_b, body_300_b = _insert_filing(db_b, ticket_id="94", comment_id="914", issue_number=300)
+    reader_b = _FakeReader(
+        issues={
+            (REPO, 299): _snapshot(number=299, title=title_299, body=body_299),
+            (REPO, 300): _snapshot(number=300, title=title_300_b, body=body_300_b),
+        },
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), body_300_b),)},
+    )
+    sel_b = followups_b.select_eligible_followups(reader_b, now=NOW)
+    assert sel_b.complete is False
+    assert sel_b.eligible == ()
+    assert sel_b.preserved == ()
+    assert sel_b.dependency_error is not None
+    assert [(d.issue_number, d.reason) for d in sel_b.deferred] == [
+        (299, "read-error"),
+        (300, "read-error"),
+    ]
+
+    case_c_dir = tmp_path / "f1c"
+    case_c_dir.mkdir()
+    followups_c, db_c = _make_followups(case_c_dir, now=NOW)
+    title_300_c, body_300_c = _insert_filing(db_c, ticket_id="95", comment_id="915", issue_number=300)
+    calls_c: list[tuple[str, ...]] = []
+    list_calls = 0
+
+    def stateful_gh(argv: Sequence[str], timeout: float) -> GhResult:
+        nonlocal list_calls
+        assert timeout > 0
+        items = list(argv)
+        assert items[: len(GH)] == list(GH)
+        rest = tuple(items[len(GH) :])
+        assert rest[0] == "api"
+        key = rest[1:]
+        calls_c.append(key)
+        if key[-1] == f"repos/{REPO}/issues?state=open&per_page=100":
+            list_calls += 1
+            if list_calls == 1:
+                p1 = [{"number": num, "body": ""} for num in range(402, 302, -1)]
+                p2 = [{"number": 301, "body": ""}, {"number": 300, "body": body_300_c}]
+                return GhResult(0, json.dumps(p1) + "\n" + json.dumps(p2), "")
+            p1 = [
+                {"number": num, "body": "Depends on: #300" if num == 302 else ""}
+                for num in range(401, 301, -1)
+            ]
+            p2 = [{"number": 301, "body": ""}, {"number": 300, "body": body_300_c}]
+            return GhResult(0, json.dumps(p1) + "\n" + json.dumps(p2), "")
+        if key[-1] == f"repos/{REPO}/issues/300":
+            return GhResult(
+                0, json.dumps(_issue_json(number=300, title=title_300_c, body=body_300_c)), ""
+            )
+        if key[-1] == f"repos/{REPO}/issues/300/comments?per_page=100":
+            return GhResult(0, "[]", "")
+        raise AssertionError(f"unexpected gh call: {key}")
+
+    actions_c = GitHubReviewActions(runner=stateful_gh, cache_ttl="30s")
+    sel_c = followups_c.select_eligible_followups(actions_c, now=NOW)
+    assert sel_c.complete is False
+    assert sel_c.eligible == ()
+    assert sel_c.preserved == ()
+    assert sel_c.dependency_error is not None
+    assert [(d.issue_number, d.reason) for d in sel_c.deferred] == [(300, "read-error")]
+    assert list_calls == 2
+    actions_c.read_followup_issue(REPO, 300)
+    actions_c.list_followup_comments(REPO, 300)
+    assert all("--cache" not in call for call in calls_c)
+
+    gh_non_open = _ScriptedGh()
+    gh_non_open.route(
+        ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"),
+        GhResult(0, json.dumps([{"number": 301, "state": "closed", "body": ""}]), ""),
+    )
+    with pytest.raises(GitHubAdapterError):
+        GitHubReviewActions(runner=gh_non_open).list_open_tickets(REPO)
+
+    case_d_dir = tmp_path / "f1d"
+    case_d_dir.mkdir()
+    followups_d, db_d = _make_followups(case_d_dir, now=NOW)
+    title_300_d, body_300_d = _insert_filing(db_d, ticket_id="96", comment_id="916", issue_number=300)
+    title_301_d, body_301_d = _insert_filing(db_d, ticket_id="97", comment_id="917", issue_number=301)
+    reader_d = _FakeReader(
+        issues={
+            (REPO, 300): _snapshot(number=300, title=title_300_d, body=body_300_d),
+            (REPO, 301): _snapshot(repo=OTHER_REPO, number=301, title=title_301_d, body=body_301_d),
+        },
+        open_tickets={
+            REPO: (
+                OpenTicketRef(github_ref(REPO, 300), body_300_d),
+                OpenTicketRef(github_ref(REPO, 301), body_301_d),
+            )
+        },
+    )
+    sel_d = followups_d.select_eligible_followups(reader_d, now=NOW)
+    assert sel_d.complete is False
+    assert sel_d.eligible == ()
+    assert sel_d.preserved == ()
+    assert sel_d.dependency_error is not None
+    assert [(d.issue_number, d.reason) for d in sel_d.deferred] == [
+        (300, "read-error"),
+        (301, "read-error"),
+    ]
+
+
+def test_depends_on_after_link_title_comment_delimiter_preserves_followup(tmp_path: Path) -> None:
+    followups, db_path = _make_followups(tmp_path, now=NOW)
+    title, body = _insert_filing(db_path, ticket_id="98", comment_id="918", issue_number=300)
+    reader = _FakeReader(
+        issues={(REPO, 300): _snapshot(number=300, title=title, body=body)},
+        open_tickets={
+            REPO: (
+                OpenTicketRef(github_ref(REPO, 300), body),
+                OpenTicketRef(
+                    github_ref(REPO, 301),
+                    'See [comment syntax](https://example.org "Start with <!--").\n\nDepends on: #300',
+                ),
+            )
+        },
+    )
+
+    selection = followups.select_eligible_followups(reader, now=NOW)
+    assert selection.complete is True
+    assert selection.eligible == ()
+    assert [(d.group.issue_number, d.reason) for d in selection.preserved] == [
         (300, "incoming-dependency")
     ]
-    assert (REPO, 300) not in unlisted_reader.comment_reads
+    assert selection.deferred == ()
 
 
 def test_html_comment_fenced_dependency_does_not_preserve_followup_and_split_record_still_works(
@@ -1485,7 +1693,12 @@ def test_html_comment_fenced_dependency_does_not_preserve_followup_and_split_rec
     hidden_body = "<!-- template example\n```\nDepends on: #300\n```\n-->\nDepends on: none\n"
     reader = _FakeReader(
         issues={(REPO, 300): _snapshot(number=300, title=title, body=body)},
-        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 301), hidden_body),)},
+        open_tickets={
+            REPO: (
+                OpenTicketRef(github_ref(REPO, 300), body),
+                OpenTicketRef(github_ref(REPO, 301), hidden_body),
+            )
+        },
     )
 
     selection = followups.select_eligible_followups(reader, now=NOW)

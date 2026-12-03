@@ -205,7 +205,79 @@ def test_parse_gate_lines_respects_commonmark_fence_rules(body: str) -> None:
             GateLines(blocked_by=frozenset({ref(300), ref(301)})),
         ),
         (
+            "<!-- a -->\n<!-- b\nDepends on: #999\n-->\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<!-- a --> <!-- b -->\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
             "<!-- a --> <!-- b\nDepends on: #999\n-->\nDepends on: #300",
+            GateLines(),
+        ),
+        (
+            "<!--> Depends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<!---> Depends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            'See [comment syntax](https://example.org "Start with <!--").\n\nDepends on: #300',
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "See [comment syntax](https://example.org 'Start with <!--').\n\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "See [comment syntax](https://example.org (Start with <!--)).\n\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "See [comment syntax](https://example.org/<!--foo).\n\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            '[ref]: https://example.org "Start with <!--"\n\nDepends on: #300',
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            'See ![img](https://example.org/a.png "Start with <!--").\n\nDepends on: #300',
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            '<span title="<!--">ok</span>\nDepends on: #300',
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            '<div title="<!--">\nDepends on: #300\n</div>',
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "Write <!-- to start a comment.\n\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<textarea><!--</textarea>\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            '<script>const s = "<!--";</script>\nDepends on: #300',
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<script>\nDepends on: #999\n</script>\n\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<style>/* <!-- */</style>\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            'See [a](https://example.org "<!--").\n\nDepends on: #300\n\nSee [b](https://example.org "-->").',
             GateLines(blocked_by=frozenset({ref(300)})),
         ),
         (
@@ -251,6 +323,19 @@ def test_feeder_ignores_fenced_depends_on_inside_html_comment_example(tmp_path: 
     github.statuses = {ref(300): DONE, ref(999): OPEN}
     assert fed_heads(github, feeder.feed_once()) == ["factory/issue-7"]
     assert states(tmp_path)["7"] == ("fed", None)
+
+
+def test_feeder_preserves_depends_on_after_link_title_comment_delimiter(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, box=3)
+    github.issues[HOME] = [
+        issue(
+            7,
+            body='See [comment syntax](https://example.org "Start with <!--").\n\nDepends on: #300',
+        )
+    ]
+    github.statuses = {ref(300): OPEN}
+    assert feeder.feed_once().fed == ()
+    assert states(tmp_path)["7"] == ("waiting-blocked", "waiting on #300")
 
 
 def test_parse_touches_and_conflicts() -> None:

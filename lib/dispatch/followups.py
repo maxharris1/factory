@@ -122,6 +122,40 @@ def _collect_open_tickets(
         seen[normalized] = OpenTicketRef(normalized, ticket.body)
 
 
+def _inventory_inconsistency(
+    snapshots: Sequence[tuple[FollowupFilingGroup, FollowupIssueSnapshot | FollowupDeferred]],
+    open_tickets: Mapping[Ref, OpenTicketRef],
+    repos_in_scope: Collection[str],
+) -> tuple[str, str] | None:
+    scoped_repos = {repo.lower() for repo in repos_in_scope}
+    for group, item in snapshots:
+        if not isinstance(item, FollowupIssueSnapshot):
+            continue
+        group_ref = github_ref(group.repo, group.issue_number)
+        issue_ref = github_ref(item.repo, item.number)
+        is_open = item.state.lower() == "open"
+        listed_ref = (
+            group_ref
+            if group_ref in open_tickets
+            else (issue_ref if issue_ref in open_tickets else None)
+        )
+        reason: str | None = None
+        if listed_ref is not None:
+            if not is_open:
+                reason = "open ticket closed during pass"
+            elif listed_ref == group_ref and issue_ref != group_ref:
+                reason = "open ticket moved during pass"
+            elif open_tickets[listed_ref].body != item.body:
+                reason = "open ticket body changed during pass"
+        elif is_open and issue_ref.repo in scoped_repos:
+            reason = "open ticket missing from inventory"
+        if reason is not None:
+            ref = listed_ref or issue_ref
+            label = f"{ref.repo}#{ref.key}"
+            return f"{label}: {reason}", f"{reason} ({label})"
+    return None
+
+
 class Followups:
     def __init__(
         self,
@@ -586,24 +620,11 @@ class Followups:
                 )
                 continue
             snapshots.append((group, issue))
-        effective_open_tickets = dict(open_tickets)
-        for _group, item in snapshots:
-            if not isinstance(item, FollowupIssueSnapshot) or item.state.lower() != "open":
-                continue
-            issue_ref = github_ref(item.repo, item.number)
-            listed = effective_open_tickets.get(issue_ref)
-            if listed is not None:
-                if listed.body != item.body:
-                    ticket_label = f"{issue_ref.repo}#{issue_ref.key}"
-                    return self._dependency_failure(
-                        settled,
-                        unfinished,
-                        err=f"{ticket_label}: open ticket body changed during pass",
-                        detail=f"open ticket body changed during pass ({ticket_label})",
-                    )
-            else:
-                effective_open_tickets[issue_ref] = OpenTicketRef(issue_ref, item.body)
-        referenced = incoming_dependency_refs(effective_open_tickets.values())
+        inconsistency = _inventory_inconsistency(snapshots, open_tickets, repos_in_scope)
+        if inconsistency is not None:
+            err, detail = inconsistency
+            return self._dependency_failure(settled, unfinished, err=err, detail=detail)
+        referenced = incoming_dependency_refs(open_tickets.values())
         label_map = {
             repo.lower(): label for repo, label in (intake_labels or {}).items()
         }
