@@ -19,7 +19,7 @@ import lib.qa_runners.fake
 import lib.qa_smoke
 from lib import cli, github_actions, qa_evidence, qa_runners, qa_storage
 from lib.factory_md import EXAMPLE_PATHS, QaRunner, parse_factory_md
-from lib.journeys import map_ids
+from lib.journeys import map_ids, parse_source_paths
 from lib.load import split_front_matter
 from tests.qa_support import FakeStorage, bundle
 from tests.spec_docs import spec_text
@@ -403,12 +403,47 @@ def test_onboarding_verify_skill_has_front_matter_and_sections(heading: str, pro
 
 
 @pytest.mark.parametrize(("heading", "project"), _per_project("Web journey", "CLI or service journey"))
-def test_onboarding_journey_has_the_four_sections(heading: str, project: str) -> None:
+def test_onboarding_journey_has_required_and_optional_source_paths_sections(heading: str, project: str) -> None:
     text = _template(heading).replace("<project>", project).replace("<journey>", "sign-in")
     assert len(_headings(text, 1)) == 1
     assert _headings(text, 2) == [
-        "Sub-features", "How to get to it (user POV)", f"Driving it with verify-{project}", "Gotchas",
+        "Sub-features",
+        "How to get to it (user POV)",
+        f"Driving it with verify-{project}",
+        "Gotchas",
+        "Source paths",
     ]
+    source_paths = parse_source_paths(text)
+    assert len(source_paths) >= 2
+
+
+def test_onboarding_and_intake_decision_permit_optional_source_paths_section() -> None:
+    onboarding = ONBOARDING.read_text(encoding="utf-8")
+    how_parts = onboarding.split("\n## How the parts connect\n", 1)[1].split("\n## 1. ", 1)[0]
+    feature_map_section = onboarding.split("\n## 3. The feature map\n", 1)[1].split("\n## 4. ", 1)[0]
+    assert "Source paths" in how_parts
+    assert "exactly four H2" not in feature_map_section
+    assert "Source paths" in feature_map_section
+    assert "repository-relative" in feature_map_section
+    assert "**" in feature_map_section
+    assert "remain valid" in feature_map_section
+
+    decision = (ROOT / "docs/decisions/204-intake-template.md").read_text(encoding="utf-8")
+    assert "(the four H2s)" not in decision
+    assert "Source paths" in decision
+
+    required_h2s = [
+        "Sub-features",
+        "How to get to it (user POV)",
+        "Driving it with verify-factory",
+        "Gotchas",
+    ]
+    features_dir = ROOT / "skills/factory/verify-factory/features"
+    journeys = sorted(path for path in features_dir.glob("*.md") if path.name != "README.md")
+    assert journeys
+    for journey in journeys:
+        headings = _headings(journey.read_text(encoding="utf-8"), 2)
+        assert headings in (required_h2s, [*required_h2s, "Source paths"]), journey.name
 
 
 def test_onboarding_feature_map_links_a_journey_the_map_accepts() -> None:
