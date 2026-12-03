@@ -264,6 +264,8 @@ def _runtime(
         moved_head=_moved_head_probe,
         stack_bounds=_stack_bounds_probe,
         retarget_delta=_retarget_delta_probe,
+        followup_reader=source.github,
+        followup_open_tickets=source.open_linear_tickets,
     )
     source.error_sink = dispatcher.record_poll_error
     source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)

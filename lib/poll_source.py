@@ -62,6 +62,8 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.errors_text import kept_name, redacted_fragment
 from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.feeder import FEEDER_TABLE
+from lib.feeder_gates import Ref
+from lib.followups import OpenTicketRef
 from lib.factory_md import (
     FactoryConfig,
     FactoryContext,
@@ -171,6 +173,29 @@ query FactoryStates($team: String!, $numbers: [Float!]!, $first: Int!) {
   }
 }
 """.strip()
+LINEAR_OPEN_ISSUES_QUERY = """
+query FactoryOpenIssues(
+  $first: Int!,
+  $after: String,
+  $projects: [ID!]!
+) {
+  issues(
+    first: $first,
+    after: $after,
+    filter: {
+      project: { id: { in: $projects } }
+      state: { type: { nin: ["completed", "canceled"] } }
+    }
+  ) {
+    nodes {
+      identifier
+      description
+      project { id }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+""".strip()
 LINEAR_CLOSED_AT = {"canceled": "canceledAt", "completed": "completedAt"}
 LINEAR_READY_MUTATION = """
 mutation FactoryReadyForReview($issue: String!, $state: String!) {
@@ -204,8 +229,10 @@ LINEAR_SEARCH_COMPLEXITY = 116
 LINEAR_ISSUE_COMPLEXITY = 779
 LINEAR_COMMENTS_COMPLEXITY = 505
 LINEAR_STATES_COMPLEXITY = 250
+LINEAR_OPEN_ISSUES_COMPLEXITY = 150
 LINEAR_STATES_PAGE = 100
 LINEAR_COMMENTS_MAX_PAGES = 20
+LINEAR_OPEN_ISSUES_MAX_PAGES = 100
 BRANCH_LOOKUPS_PER_REPO = 10
 ORCHESTRATOR = "grok-bot"
 RISKY_PATH = re.compile(r"migration|realtime")
@@ -2138,6 +2165,67 @@ class LivePollSource:
             fresh=True,
             allow_merged=ref.allow_merged,
         )
+
+    def open_linear_tickets(self) -> tuple[OpenTicketRef, ...]:
+        projects = {
+            project_id: project
+            for project in self.config.projects
+            for project_id in sorted(project.linear_project_ids)
+        }
+        if not projects:
+            return ()
+        project_ids = tuple(projects)
+        after: str | None = None
+        pages = 0
+        seen_cursors: set[str] = set()
+        tickets: dict[Ref, OpenTicketRef] = {}
+        while True:
+            document = self._linear_request(
+                {
+                    "query": LINEAR_OPEN_ISSUES_QUERY,
+                    "variables": {
+                        "first": 100,
+                        "after": after,
+                        "projects": project_ids,
+                    },
+                }
+            )
+            pages += 1
+            connection = _object(
+                _object(document.get("data"), "Linear data").get("issues"),
+                "Linear issues",
+            )
+            for item in _array(connection.get("nodes"), "Linear open issue nodes"):
+                raw = _object(item, "Linear open issue")
+                identifier = raw.get("identifier")
+                if not isinstance(identifier, str) or not identifier.strip():
+                    raise PollSourceError("Linear open issue has no identifier")
+                project_obj = _object(raw.get("project"), "Linear open issue project")
+                project_id = project_obj.get("id")
+                if not isinstance(project_id, str) or project_id not in projects:
+                    raise PollSourceError("Linear open issue project is not configured")
+                description = raw.get("description")
+                if description is not None and not isinstance(description, str):
+                    raise PollSourceError("Linear open issue description is not readable")
+                key = identifier.strip()
+                ref = Ref("linear", projects[project_id].repo.lower(), key)
+                if ref in tickets:
+                    raise PollSourceError(f"Linear open issue {key} is listed twice")
+                tickets[ref] = OpenTicketRef(ref, "" if description is None else description)
+            page = _object(connection.get("pageInfo"), "Linear open issues pageInfo")
+            has_next = page.get("hasNextPage")
+            if not isinstance(has_next, bool):
+                raise PollSourceError("Linear open issues hasNextPage is not boolean")
+            if not has_next:
+                break
+            if pages >= LINEAR_OPEN_ISSUES_MAX_PAGES:
+                raise PollSourceError("Linear open issues exceeded page limit")
+            cursor = page.get("endCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise PollSourceError("Linear open issues pagination has no valid endCursor")
+            seen_cursors.add(cursor)
+            after = cursor
+        return tuple(tickets.values())
 
     def _linear_issues(
         self,
@@ -4326,6 +4414,8 @@ def _linear_request_complexity(query: object) -> int:
         return LINEAR_COMMENTS_COMPLEXITY
     if query == LINEAR_STATES_QUERY:
         return LINEAR_STATES_COMPLEXITY
+    if query == LINEAR_OPEN_ISSUES_QUERY:
+        return LINEAR_OPEN_ISSUES_COMPLEXITY
     return LINEAR_ISSUE_COMPLEXITY
 
 

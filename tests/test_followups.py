@@ -9,9 +9,11 @@ from pathlib import Path
 import pytest
 
 from lib.brief import render_brief
+from lib.commands.poll import _runtime as poll_runtime
 from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.schema import StateSchema
 from lib.dispatch.types import Comment, TrackedTicket
+from lib.dispatcher import Dispatcher, PollLoop
 from lib.eval_report import build_metrics
 from lib.factory_md import FactoryConfig, parse_factory_context
 from lib.feeder_gates import Ref, github_ref
@@ -42,7 +44,8 @@ from lib.followups import (
     sweep_retry_backoff_seconds,
 )
 from lib.github_actions import GH, GhResult, GitHubAdapterError, GitHubReviewActions
-from lib.orch_yml import Intake, Project
+from lib.orch_yml import Intake, Project, load_orch_yml
+from lib.poll_source import HTTPResult, LivePollSource, PollSourceError
 from lib.queue import SQLiteJobQueue
 from tests import regenerate_brief_snapshots as snapshots
 
@@ -2774,3 +2777,484 @@ def test_sweep_if_due_persists_weekly_cadence_and_retry_backoff_on_failures(
     assert followups.sweep_schedule() == FollowupSweepSchedule(
         last_completed_at=t_retry_2 + FOLLOWUP_SWEEP_SECONDS, retry_at=None, failures=0
     )
+
+
+class _EmptyPollSource:
+    def __init__(self, github: object | None = None) -> None:
+        self.github = github
+
+    def github_candidates(
+        self, label_prefix: str, *, exclude: object = frozenset()
+    ) -> tuple[TrackedTicket, ...]:
+        del label_prefix, exclude
+        return ()
+
+    def linear_candidates(
+        self, query: str, *, exclude: object = frozenset(), reserve: int = 0
+    ) -> tuple[TrackedTicket, ...]:
+        del query, exclude, reserve
+        return ()
+
+    def tracked_tickets(self, refs: object) -> tuple[TrackedTicket, ...]:
+        del refs
+        return ()
+
+
+class _NoopGrok:
+    def deliver(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+
+def _make_dispatcher(
+    db_path: Path,
+    *,
+    clock: object,
+    review_actions: object,
+    projects: Sequence[Project] = (),
+    followup_reader: object | None = None,
+    followup_writer: object | None = None,
+    followup_open_tickets: object | None = None,
+) -> Dispatcher:
+    queue = SQLiteJobQueue(db_path, clock=clock)
+    return Dispatcher(
+        db_path,
+        queue,
+        trusted_logins={"github": {"factory-bot": {"grok-bot"}}},
+        review_actions=review_actions,
+        grok_delivery=_NoopGrok(),
+        projects=projects,
+        followup_reader=followup_reader,
+        followup_writer=followup_writer,
+        followup_open_tickets=followup_open_tickets,
+    )
+
+
+def test_dispatcher_weekly_sweep_runs_without_active_prs_enforces_all_guards_and_persists_cadence(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "orch.db"
+    now = [NOW]
+    projects = (
+        Project(repo=REPO, intake=Intake(label="queue:ready")),
+        Project(repo=OTHER_REPO),
+    )
+    titles_bodies: dict[int, tuple[str, str]] = {}
+    gh_calls: list[tuple[str, ...]] = []
+    posted: list[tuple[int, str]] = []
+    closed: list[int] = []
+    closed_set: set[int] = set()
+
+    def build_issues() -> dict[int, dict[str, object]]:
+        return {
+            300: _issue_json(
+                number=300,
+                state="closed" if 300 in closed_set else "open",
+                title=titles_bodies[300][0],
+                body=titles_bodies[300][1],
+                created_at=STALE_AT,
+                comments=1 if 300 in closed_set else 0,
+            ),
+            301: _issue_json(
+                number=301,
+                state="closed" if 301 in closed_set else "open",
+                title=titles_bodies[301][0],
+                body=titles_bodies[301][1],
+                created_at=STALE_AT + 1,
+                comments=1 if 301 in closed_set else 0,
+            ),
+            302: _issue_json(
+                number=302,
+                title=titles_bodies[302][0],
+                body=titles_bodies[302][1],
+                labels=("factory:ready",),
+                created_at=STALE_AT,
+            ),
+            303: _issue_json(
+                number=303,
+                title=titles_bodies[303][0],
+                body=titles_bodies[303][1],
+                labels=("queue:ready",),
+                created_at=STALE_AT,
+            ),
+            304: _issue_json(
+                number=304,
+                title=titles_bodies[304][0],
+                body=titles_bodies[304][1],
+                labels=("urgent",),
+                created_at=STALE_AT,
+            ),
+            305: _issue_json(
+                number=305,
+                title=titles_bodies[305][0],
+                body=titles_bodies[305][1],
+                created_at=STALE_AT,
+                comments=2,
+            ),
+            306: _issue_json(
+                number=306,
+                title=titles_bodies[306][0],
+                body=titles_bodies[306][1],
+                created_at=STALE_AT,
+            ),
+            307: _issue_json(
+                number=307,
+                title=titles_bodies[307][0],
+                body=titles_bodies[307][1],
+                created_at=STALE_AT,
+            ),
+            308: _issue_json(
+                number=308,
+                title=titles_bodies[308][0],
+                body=titles_bodies[308][1],
+                created_at=STALE_AT,
+                is_pr=True,
+            ),
+            309: _issue_json(
+                number=309,
+                title="Manual follow-up note",
+                body=titles_bodies[309][1],
+                created_at=STALE_AT,
+            ),
+        }
+
+    def runner(argv: Sequence[str], timeout: float) -> GhResult:
+        assert timeout > 0
+        rest = tuple(argv[len(GH) :])
+        assert rest[0] == "api"
+        args = rest[1:]
+        gh_calls.append(args)
+        issues = build_issues()
+        if args == ("user",):
+            return GhResult(0, json.dumps({"login": "factory-bot"}), "")
+        if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+            page_1 = [
+                {"number": num, "body": str(payload["body"])}
+                for num, payload in sorted(issues.items())
+                if payload["state"] == "open"
+            ]
+            page_2 = [{"number": 501, "body": "Unlabelled work.\nDepends on: #306"}]
+            return GhResult(0, json.dumps(page_1) + "\n" + json.dumps(page_2), "")
+        if args == ("--paginate", f"repos/{OTHER_REPO}/issues?state=open&per_page=100"):
+            return GhResult(
+                0, json.dumps([{"number": 700, "body": f"Depends on: {REPO}#307"}]), ""
+            )
+        if len(args) == 1 and args[0].startswith(f"repos/{REPO}/issues/"):
+            num = int(args[0].rsplit("/", 1)[1])
+            return GhResult(0, json.dumps(issues[num]), "")
+        if args == ("--paginate", f"repos/{REPO}/issues/305/comments?per_page=100"):
+            p1 = [
+                {
+                    "id": 10,
+                    "user": {"login": "factory[bot]", "type": "Bot"},
+                    "body": "Bot note",
+                    "created_at": _iso(STALE_AT + 10),
+                }
+            ]
+            p2 = [
+                {
+                    "id": 11,
+                    "user": {"login": "alice", "type": "User"},
+                    "body": "Human comment on page 2",
+                    "created_at": _iso(STALE_AT + 20),
+                }
+            ]
+            return GhResult(0, json.dumps(p1) + "\n" + json.dumps(p2), "")
+        if len(args) == 2 and args[0] == "--paginate" and args[1].endswith("/comments?per_page=100"):
+            return GhResult(0, "[]", "")
+        if args[:2] == ("-X", "POST") and args[2].endswith("/comments"):
+            num = int(args[2].split("/")[-2])
+            body = args[4].removeprefix("body=")
+            posted.append((num, body))
+            return GhResult(0, json.dumps({"id": 900 + len(posted)}), "")
+        if args[:2] == ("-X", "PATCH") and args[2].startswith(f"repos/{REPO}/issues/"):
+            num = int(args[2].rsplit("/", 1)[1])
+            closed.append(num)
+            closed_set.add(num)
+            return GhResult(0, json.dumps({"state": "closed"}), "")
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    actions = GitHubReviewActions(runner=runner)
+    dispatcher = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions={REPO: actions, OTHER_REPO: actions},
+        projects=projects,
+        followup_reader=actions,
+    )
+    for idx, issue_num in enumerate(range(300, 310), start=10):
+        titles_bodies[issue_num] = _insert_filing(
+            db_path,
+            ticket_id=str(idx),
+            comment_id=str(1000 + idx),
+            issue_number=issue_num,
+        )
+
+    source = _EmptyPollSource()
+    PollLoop(dispatcher, source).run(max_polls=1)
+
+    assert closed == [300]
+    assert [num for num, _ in posted] == [300]
+    assert posted[0][1] == auto_close_comment(REPO, 300)
+    statuses = {issue: status for _tid, _cid, issue, status in _filing_statuses(db_path)}
+    assert statuses[300] == "auto_closed"
+    for num in range(301, 310):
+        assert statuses[num] == "commented"
+
+    calls_after_first = len(gh_calls)
+    now[0] = NOW + 60
+    dispatcher.poll_once(source)
+    assert len(gh_calls) == calls_after_first
+
+    now[0] = NOW + FOLLOWUP_SWEEP_SECONDS - 1
+    dispatcher.poll_once(source)
+    assert len(gh_calls) == calls_after_first
+
+    restarted = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions={REPO: actions, OTHER_REPO: actions},
+        projects=projects,
+        followup_reader=actions,
+    )
+    restarted.poll_once(source)
+    assert len(gh_calls) == calls_after_first
+
+    now[0] = NOW + FOLLOWUP_SWEEP_SECONDS
+    restarted.poll_once(source)
+    assert len(gh_calls) > calls_after_first
+    assert closed == [300, 301]
+    assert [num for num, _ in posted] == [300, 301]
+
+
+def test_dispatcher_weekly_sweep_backoff_survives_restart_and_retries(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    now = [NOW]
+    client = _FakeFollowupClient(open_tickets={REPO: RuntimeError("transient outage")})
+    dispatcher = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions=client,
+        projects=(Project(repo=REPO),),
+        followup_reader=client,
+        followup_writer=client,
+    )
+    title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    client.issues[(REPO, 300)] = _snapshot(number=300, title=title, body=body, created_at=STALE_AT)
+
+    source = _EmptyPollSource()
+    PollLoop(dispatcher, source).run(max_polls=1)
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+    reads_after_fail = len(client.open_ticket_reads)
+
+    now[0] = NOW + 60
+    dispatcher.poll_once(source)
+    assert len(client.open_ticket_reads) == reads_after_fail
+
+    now[0] = NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS - 1
+    restarted = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions=client,
+        projects=(Project(repo=REPO),),
+        followup_reader=client,
+        followup_writer=client,
+    )
+    restarted.poll_once(source)
+    assert len(client.open_ticket_reads) == reads_after_fail
+
+    client.open_tickets = None
+    now[0] = NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+    restarted.poll_once(source)
+    assert len(client.posted_comments) == 1
+    assert client.closed_issues == [(REPO, 300, None, False)]
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "auto_closed")]
+    assert restarted.followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=now[0], retry_at=None, failures=0
+    )
+
+
+def test_live_poll_source_open_linear_tickets_paginates_and_fails_closed(tmp_path: Path) -> None:
+    orch_yml = tmp_path / "orch.yml"
+    orch_yml.write_text(
+        "poll_seconds: 60\n"
+        "linear:\n"
+        "  api_key_env: LINEAR_KEY\n"
+        "trusted_logins:\n"
+        "  factory-bot: [grok-bot]\n"
+        "trusted_linear_users:\n"
+        "  linear:user-1: [grok-bot]\n"
+        "projects:\n"
+        f"  - repo: {REPO}\n"
+        f"  - repo: {OTHER_REPO}\n"
+        "    linear_project_ids: [proj-1]\n",
+        encoding="utf-8",
+    )
+    config, findings = load_orch_yml(orch_yml)
+    assert config is not None
+    assert [f for f in findings if f.severity == "error"] == []
+
+    requests_seen: list[dict[str, object]] = []
+
+    def transport(url: str, headers: object, body: bytes, timeout: float) -> HTTPResult:
+        del url, headers, timeout
+        payload = json.loads(body.decode("utf-8"))
+        requests_seen.append(payload)
+        after = payload["variables"].get("after")
+        if after is None:
+            return HTTPResult(
+                200,
+                json.dumps(
+                    {
+                        "data": {
+                            "issues": {
+                                "nodes": [
+                                    {
+                                        "identifier": "ENG-1",
+                                        "description": None,
+                                        "project": {"id": "proj-1"},
+                                    }
+                                ],
+                                "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
+                            }
+                        }
+                    }
+                ),
+            )
+        assert after == "cursor-1"
+        return HTTPResult(
+            200,
+            json.dumps(
+                {
+                    "data": {
+                        "issues": {
+                            "nodes": [
+                                {
+                                    "identifier": "ENG-2",
+                                    "description": f"Depends on: {REPO}#300",
+                                    "project": {"id": "proj-1"},
+                                }
+                            ],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }
+                    }
+                }
+            ),
+        )
+
+    source = LivePollSource(
+        config,
+        environ={"LINEAR_KEY": "test-secret"},
+        linear_transport=transport,
+    )
+    try:
+        tickets = source.open_linear_tickets()
+    finally:
+        source.close()
+
+    assert len(requests_seen) == 2
+    assert tickets == (
+        OpenTicketRef(Ref("linear", OTHER_REPO, "ENG-1"), ""),
+        OpenTicketRef(Ref("linear", OTHER_REPO, "ENG-2"), f"Depends on: {REPO}#300"),
+    )
+
+    followups, db_path, _port = _make_sweep_followups(tmp_path, now=NOW, projects=config.projects)
+    title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    client = _FakeFollowupClient(
+        issues={(REPO, 300): _snapshot(number=300, title=title, body=body, created_at=STALE_AT)},
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), body),), OTHER_REPO: ()},
+    )
+    sweep_res = followups.sweep(client, client, now=NOW, extra_open_tickets=lambda: tickets)
+    assert sweep_res.complete is True
+    assert sweep_res.closed == ()
+    assert [(d.group.issue_number, d.reason) for d in sweep_res.preserved] == [
+        (300, "incoming-dependency")
+    ]
+
+    for bad_response in (
+        HTTPResult(
+            200,
+            json.dumps(
+                {
+                    "data": {
+                        "issues": {
+                            "nodes": [
+                                {
+                                    "identifier": "ENG-1",
+                                    "description": "",
+                                    "project": {"id": "proj-1"},
+                                }
+                            ],
+                            "pageInfo": {"hasNextPage": True, "endCursor": None},
+                        }
+                    }
+                }
+            ),
+        ),
+        HTTPResult(
+            200,
+            json.dumps(
+                {
+                    "data": {
+                        "issues": {
+                            "nodes": [
+                                {
+                                    "identifier": "ENG-1",
+                                    "description": "",
+                                    "project": {"id": "proj-1"},
+                                },
+                                {
+                                    "identifier": "ENG-1",
+                                    "description": "",
+                                    "project": {"id": "proj-1"},
+                                },
+                            ],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }
+                    }
+                }
+            ),
+        ),
+        HTTPResult(502, ""),
+    ):
+        bad_source = LivePollSource(
+            config,
+            environ={"LINEAR_KEY": "test-secret"},
+            linear_transport=lambda _u, _h, _b, _t, resp=bad_response: resp,
+        )
+        try:
+            with pytest.raises(PollSourceError):
+                bad_source.open_linear_tickets()
+        finally:
+            bad_source.close()
+
+    gh_only_yml = tmp_path / "gh_only.yml"
+    gh_only_yml.write_text(
+        "poll_seconds: 60\n"
+        "driver: pull\n"
+        "trusted_logins:\n"
+        "  factory-bot: [grok-bot]\n"
+        "projects:\n"
+        f"  - repo: {REPO}\n",
+        encoding="utf-8",
+    )
+    gh_config, gh_findings = load_orch_yml(gh_only_yml)
+    assert gh_config is not None
+    assert [f for f in gh_findings if f.severity == "error"] == []
+    gh_source = LivePollSource(
+        gh_config,
+        linear_transport=lambda *_a: (_ for _ in ()).throw(AssertionError("unexpected linear call")),
+    )
+    try:
+        assert gh_source.open_linear_tickets() == ()
+    finally:
+        gh_source.close()
+
+    runtime_db = tmp_path / "runtime.db"
+    rt_dispatcher, rt_source = poll_runtime(runtime_db, gh_only_yml, create=True)
+    try:
+        assert rt_dispatcher.followup_reader is rt_source.github
+        assert rt_dispatcher.followup_open_tickets == rt_source.open_linear_tickets
+    finally:
+        rt_source.close()

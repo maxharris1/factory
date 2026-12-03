@@ -33,6 +33,7 @@ from lib.dispatch.cycle_clock import (
     CycleClock,
 )
 from lib.dispatch.errors_text import poll_error_detail, poll_error_text
+from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient
 from lib.dispatch.helpers import _matching_head, own_close_at_head, own_close_holds, record_own_close
 from lib.dispatch.types import (
     AlreadyDeferred,
@@ -40,6 +41,12 @@ from lib.dispatch.types import (
     PollSource,
     TicketRef,
     TrackedTicket,
+)
+from lib.followups import (
+    FollowupIssueComment,
+    FollowupIssueSnapshot,
+    FollowupSweepResult,
+    OpenTicketRef,
 )
 from lib.handoff import HandoffError, parse_comment
 from lib.orch_yml import POLL_SECONDS
@@ -192,6 +199,8 @@ class PollMixin:
             reads = self._record_factory_reads(source)
         with self._phase("ci-pool"):
             self._read_ci_pool(reads)
+        with self._phase("followup-sweep"):
+            self._sweep_followups(source)
         self.eval_log.export()
         self._prune_poll_errors()
         if not self._send_attention(None):
@@ -353,6 +362,63 @@ class PollMixin:
             ci_board.read_pool(self._connect, repos, self.ci_pool, self.queue.now(), self.log)
         except Exception as exc:
             self.record_poll_exception("ci-pool", "-", exc)
+
+    def _followup_reader(self, source: PollSource) -> FollowupReadClient | None:
+        if self.followup_reader is not None:
+            return self.followup_reader
+        source_github = getattr(source, "github", None)
+        if isinstance(source_github, FollowupReadClient):
+            return source_github
+        if isinstance(self.review_actions, FollowupReadClient):
+            return self.review_actions
+        if isinstance(self.review_actions, Mapping):
+            readers = {
+                repo.lower(): action
+                for repo, action in self.review_actions.items()
+                if isinstance(action, FollowupReadClient)
+            }
+            if readers:
+                return _RepoFollowupReadClient(readers)
+        return None
+
+    def _followup_writer_for(
+        self, reader: FollowupReadClient
+    ) -> Callable[[str], FollowupWriteClient | None]:
+        def resolve(repo: str) -> FollowupWriteClient | None:
+            if self.followup_writer is not None:
+                return self.followup_writer
+            if isinstance(self.review_actions, Mapping):
+                action = self.review_actions.get(repo.lower())
+                if isinstance(action, FollowupWriteClient):
+                    return action
+            elif isinstance(self.review_actions, FollowupWriteClient):
+                return self.review_actions
+            if isinstance(reader, FollowupWriteClient):
+                return reader
+            return None
+
+        return resolve
+
+    def _sweep_followups(self, source: PollSource) -> FollowupSweepResult | None:
+        reader = self._followup_reader(source)
+        if reader is None:
+            return None
+        extra_open_tickets = (
+            self.followup_open_tickets
+            if self.followup_open_tickets is not None
+            else getattr(source, "open_linear_tickets", None)
+        )
+        factory_logins = tuple(self.trusted_logins.get("github", {}).keys())
+        try:
+            return self.followups.sweep_if_due(
+                reader,
+                self._followup_writer_for(reader),
+                factory_logins=factory_logins,
+                extra_open_tickets=extra_open_tickets,
+            )
+        except Exception as exc:
+            self.record_poll_exception("followup-sweep", "-", exc)
+            return None
 
     def _prune_poll_errors(self) -> None:
         try:
@@ -758,6 +824,26 @@ class PollLoop:
                 if paced.reason != "normal":
                     print(f"orch poll: pacing {paced.reason}, next cycle in {asked:g}s", flush=True)
             self.sleep(asked)
+
+
+class _RepoFollowupReadClient:
+    def __init__(self, readers: Mapping[str, FollowupReadClient]) -> None:
+        self._readers = dict(readers)
+        self._default = next(iter(readers.values()))
+
+    def _for(self, repo: str) -> FollowupReadClient:
+        return self._readers.get(repo.lower(), self._default)
+
+    def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot:
+        return self._for(repo).read_followup_issue(repo, number)
+
+    def list_followup_comments(
+        self, repo: str, number: int
+    ) -> tuple[FollowupIssueComment, ...] | list[FollowupIssueComment]:
+        return list(self._for(repo).list_followup_comments(repo, number))
+
+    def list_open_tickets(self, repo: str) -> tuple[OpenTicketRef, ...] | list[OpenTicketRef]:
+        return list(self._for(repo).list_open_tickets(repo))
 
 
 def _write_reads(
