@@ -502,14 +502,19 @@ def requeue_signed_out(
     device: str,
     now: float,
     reason: str,
+    detail: str,
     slot_guard: str,
     slot_params: tuple[object, ...],
+    repo: str | None = None,
+    gh_detail: str | None = None,
 ) -> tuple[str, str] | None:
-    """Hold account@device for the doctor and requeue a running job whose
-    login preflight read not logged in (#1334), in the caller's write
-    transaction. Guarded as requeue_unstarted, but charges no free requeue,
-    round or attempt."""
-    account_doctor.hold(connection, account, device, "preflight", account_doctor.NOT_LOGGED_IN, now)
+    """Hold account@device for the doctor with the preflight failure detail
+    and requeue a running job whose login preflight failed (#1334, #2737), in
+    the caller's write transaction. Guarded as requeue_unstarted, but charges
+    no free requeue, round or attempt."""
+    account_doctor.hold(
+        connection, account, device, "preflight", detail, now, repo=repo, gh_reason=gh_detail
+    )
     if not _free_unstarted_slot(connection, job_id, slot_guard, slot_params):
         return None
     connection.execute(
@@ -518,9 +523,9 @@ def requeue_signed_out(
     retired = retire_requeued(connection, job_id, reason, now=now)
     if retired is not None:
         return "cancelled", retired
-    detail = f"{reason}; requeued, no round or attempt charged"
-    record_job_event(connection, job_id, REQUEUED_SIGNED_OUT, detail, now)
-    return REQUEUED_SIGNED_OUT, detail
+    event_detail = f"{reason}; requeued, no round or attempt charged"
+    record_job_event(connection, job_id, REQUEUED_SIGNED_OUT, event_detail, now)
+    return REQUEUED_SIGNED_OUT, event_detail
 
 
 LINK_DROP = "link-drop"

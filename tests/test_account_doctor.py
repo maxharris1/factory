@@ -2418,3 +2418,370 @@ def test_pre_migration_six_column_signin_holds_migrates_and_preserves_tracks(
             (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
         account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
         assert holds(connection) == [("claude-default", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN)]
+
+
+def _local_probe_setup(tmp_path: Path) -> tuple[MachinesConfig, Path, Path]:
+    home = tmp_path / "home"
+    home.mkdir()
+    path = tmp_path / "local.yml"
+    path.write_text(MISSING_CLI_MACHINES.replace("HOME", str(home)), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    claude.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(claude_reply().decode())}\n", encoding="utf-8")
+    claude.chmod(0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for tool in ("sh", "env", "cat", "cut", "tr"):
+        resolved = shutil.which(tool)
+        assert resolved is not None
+        (tools / tool).symlink_to(resolved)
+    return config_of(path), bin_dir, tools
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    ("success\n", account_doctor.GH_OK),
+    ("none\n", account_doctor.GH_NOT_LOGGED_IN),
+    ("error\n", account_doctor.GH_NOT_LOGGED_IN),
+    ("timeout\n", account_doctor.GH_INCONCLUSIVE),
+    ("gh-local-canary-secret-11\n", account_doctor.GH_INCONCLUSIVE),
+], ids=["success", "none", "error", "timeout", "unexpected-canary"])
+def test_probe_local_classifies_gh_output_without_leaking_canaries(
+    tmp_path: Path, stdout: str, expected: str
+) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(stdout)}\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+
+    assert reading.gh == expected
+    assert "gh-local-canary-secret-11" not in reading.gh
+    assert "gh-local-canary-secret-11" not in repr(reading)
+
+
+def test_probe_local_handles_missing_gh_and_unprobed_repo(tmp_path: Path) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+
+    missing = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert missing.gh == account_doctor.GH_CLI_NOT_FOUND
+
+    unprobed = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo=None)
+    assert unprobed.gh == account_doctor.GH_UNPROBED
+
+
+@pytest.mark.parametrize("legacy_out, code, expected", [
+    ("You are not logged into any GitHub hosts. To log in, run: gh auth login\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("You are not logged into any accounts on github.com\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("Failed to log in to github.com account claude-bot\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("The token in hosts.yml is invalid.\n", 1, account_doctor.GH_NOT_LOGGED_IN),
+    ("Logged in to github.com account claude-bot\n", 0, account_doctor.GH_OK),
+], ids=["no-hosts", "no-accounts", "failed-login", "invalid-token", "logged-in"])
+def test_probe_local_legacy_gh_without_json(tmp_path: Path, legacy_out: str, code: int, expected: str) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--json" ]; then printf \'unknown flag: --json\\n\' >&2; exit 1; fi\n'
+        '  if [ "$arg" = "--help" ]; then printf \'FLAGS\\n  --active\\n  --hostname string\\n\'; exit 0; fi\n'
+        "done\n"
+        f"printf '%s' {shlex.quote(legacy_out)} >&2\n"
+        f"exit {code}\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert reading.gh == expected
+
+
+def test_probe_local_gh_strips_token_vars_and_passes_bot_and_repo(tmp_path: Path) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s|%s|%s\\n' \"${{ORCH_JOB_BOT:-}}\" \"${{GH_REPO:-}}\" "
+        f"\"$(env | cut -d= -f1 | tr '\\n' ' ')\" >> {shlex.quote(str(log))}\n"
+        "printf 'success\\n'\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {
+        "HOME": str(tmp_path / "home"),
+        "PATH": f"{bin_dir}:{tools}",
+        **{name: f"ghp_planted_{name.lower()}" for name in github_app_token.TOKEN_VARIABLES},
+    }
+
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert reading.gh == account_doctor.GH_OK
+    bot, repo, names = log.read_text(encoding="utf-8").strip().split("|", 2)
+    assert (bot, repo) == ("claude-bot", "owner/repo")
+    assert not set(names.split()) & set(github_app_token.TOKEN_VARIABLES)
+
+
+def test_preflight_gh_hold_survives_inconclusive_and_unprobed_passes_and_clears_on_success(tmp_path: Path) -> None:
+    from lib.device_pool import account_loads
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+    account_doctor.hold(connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW)
+
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+    assert account_loads(connection, config, NOW + 120).signed_in_on(config, "pc", "claude") == ["claude-b"]
+
+    account_doctor.run(connection, config, DoctorTransport(), NOW + 180, None)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+    assert account_loads(connection, config, NOW + 180).signed_in_on(config, "pc", "claude") == ["claude-b"]
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "success"))
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+    assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == [
+        "claude-default", "claude-b"]
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.TimeoutExpired(["claude", "auth", "status"], 1),
+    PermissionError("permission denied"),
+], ids=["timeout", "oserror"])
+def test_probe_local_runs_gh_check_when_harness_status_times_out_or_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text("#!/bin/sh\nprintf 'none\\n'\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+    real_run = subprocess.run
+
+    def fail_harness(argv, *args, **kwargs):
+        if argv and argv[0] == "claude":
+            raise error
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(account_doctor.subprocess, "run", fail_harness)
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert reading.reached is False
+    assert reading.detail == account_doctor.NO_REPLY
+    assert reading.gh == account_doctor.GH_NOT_LOGGED_IN
+
+    gh.unlink()
+    missing = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert missing.reached is False
+    assert missing.detail == account_doctor.NO_REPLY
+    assert missing.gh == account_doctor.GH_CLI_NOT_FOUND
+
+
+def test_owner_scoped_gh_hold_clears_only_on_matching_owner_recovery(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    ok_rows = [
+        sign_in("claude-default", "ok", ""),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    gh_ok = {(row.account, row.device): account_doctor.GH_OK for row in ok_rows}
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/project"
+    )
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 120, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW + 130, repo="other/app"
+    )
+    account_doctor.write(connection, ok_rows, config, "Client/Another-Repo", NOW + 240, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "other/app", NOW + 125, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "Other/App", NOW + 360, gh=gh_ok)
+    assert holds(connection) == []
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_CLI_NOT_FOUND, NOW + 400, repo="client/project"
+    )
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 520, gh=gh_ok)
+    assert holds(connection) == []
+
+
+def test_doctor_probes_held_cross_owner_repo_and_clears_once_fixed(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / ".bash_profile").write_text(f"export PATH={shlex.quote(str(fake_bin))}:$PATH\n", encoding="utf-8")
+    (fake_bin / "claude").write_text(
+        f"#!/bin/sh\nif [ \"${{CLAUDE_CONFIG_DIR:-}}\" = {shlex.quote(CLAUDE_B_HOME)} ]; then "
+        f"printf '%s\\n' {shlex.quote(claude_reply(org=ORG_B, email=EMAIL_B).decode())}; "
+        f"else printf '%s\\n' {shlex.quote(claude_reply().decode())}; fi\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "claude").chmod(0o755)
+    (fake_bin / "codex").write_text("#!/bin/sh\nprintf 'Logged in using ChatGPT\\n'\n", encoding="utf-8")
+    (fake_bin / "codex").chmod(0o755)
+    client_flag = tmp_path / "client-state"
+    client_flag.write_text("none", encoding="utf-8")
+    (fake_bin / "gh").write_text(
+        "#!/bin/sh\n"
+        'case "${GH_REPO:-}" in\n'
+        f'  client/*) cat {shlex.quote(str(client_flag))}; printf "\\n" ;;\n'
+        '  *) printf "success\\n" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "gh").chmod(0o755)
+
+    class LocalShellTransport:
+        def run(self, argv: Sequence[str], *, timeout: float) -> int:
+            return 0
+
+        def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+            done = subprocess.run(
+                ["/bin/sh", "-c", argv[-1]],
+                env={"HOME": str(fake_home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+                input=input,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            return Exchanged(done.returncode, done.stdout, done.stderr.decode())
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = LocalShellTransport()
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/project"
+    )
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    held_pairs = {(account, device, source, reason) for account, device, _, source, reason in holds(connection)}
+    assert ("claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN) in held_pairs
+
+    client_flag.write_text("success", encoding="utf-8")
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+
+
+def test_combined_hold_stores_both_tracks_and_survives_single_track_recovery(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    ok_rows = [
+        sign_in("claude-default", "ok", ""),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    gh_ok = {(row.account, row.device): account_doctor.GH_OK for row in ok_rows}
+    gh_timeout = {(row.account, row.device): account_doctor.GH_INCONCLUSIVE for row in ok_rows}
+
+    account_doctor.hold(
+        connection,
+        "claude-default",
+        "pc",
+        "preflight",
+        account_doctor.NOT_LOGGED_IN,
+        NOW,
+        repo="client/work",
+        gh_reason=account_doctor.GH_NOT_LOGGED_IN,
+    )
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.NOT_LOGGED_IN)]
+    stored_state = account_doctor._hold_state(connection, "claude-default", "pc")
+    assert stored_state is not None
+    assert stored_state.harness == account_doctor._HarnessHold(NOW, "preflight", account_doctor.NOT_LOGGED_IN)
+    assert stored_state.gh == account_doctor._GhHold(
+        NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN, (("client", account_doctor._GhOwnerHold(NOW, "client/work")),)
+    )
+
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 120, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "client/work", NOW + 180, gh=gh_timeout)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "client/work", NOW + 240, gh=gh_ok)
+    assert holds(connection) == []
+
+
+def test_combined_hold_with_gh_cli_not_found_and_reverse_recovery_order(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    ok_rows = [
+        sign_in("claude-default", "ok", ""),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    signed_out_rows = [
+        sign_in("claude-default", "signed-out", account_doctor.NOT_LOGGED_IN),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    gh_ok = {(row.account, row.device): account_doctor.GH_OK for row in ok_rows}
+    gh_timeout = {(row.account, row.device): account_doctor.GH_INCONCLUSIVE for row in ok_rows}
+
+    account_doctor.hold(
+        connection,
+        "claude-default",
+        "pc",
+        "preflight",
+        account_doctor.NOT_LOGGED_IN,
+        NOW,
+        repo="client/work",
+        gh_reason=account_doctor.GH_CLI_NOT_FOUND,
+    )
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.NOT_LOGGED_IN)]
+    cli_state = account_doctor._hold_state(connection, "claude-default", "pc")
+    assert cli_state is not None
+    assert cli_state.gh == account_doctor._GhHold(NOW, "preflight", account_doctor.GH_CLI_NOT_FOUND, ())
+
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 120, gh=gh_timeout)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_CLI_NOT_FOUND)]
+
+    account_doctor.write(connection, ok_rows, config, None, NOW + 180)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_CLI_NOT_FOUND)]
+
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 240, gh=gh_ok)
+    assert holds(connection) == []
+
+    account_doctor.hold(
+        connection,
+        "claude-default",
+        "pc",
+        "preflight",
+        account_doctor.NOT_LOGGED_IN,
+        NOW + 300,
+        repo="client/work",
+        gh_reason=account_doctor.GH_NOT_LOGGED_IN,
+    )
+    account_doctor.write(connection, signed_out_rows, config, "client/work", NOW + 360, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW + 300, "preflight", account_doctor.NOT_LOGGED_IN)]
+    after_gh_recovery = account_doctor._hold_state(connection, "claude-default", "pc")
+    assert after_gh_recovery is not None
+    assert after_gh_recovery.harness is not None
+    assert after_gh_recovery.gh is None
+
+    account_doctor.write(connection, ok_rows, config, "client/work", NOW + 420, gh=gh_timeout)
+    assert holds(connection) == []
+
+    with pytest.raises(ValueError):
+        account_doctor.hold(
+            connection,
+            "claude-default",
+            "pc",
+            "preflight",
+            account_doctor.NOT_LOGGED_IN,
+            NOW + 500,
+            gh_reason=account_doctor.NOT_LOGGED_IN,
+        )

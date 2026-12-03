@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from lib import attention, epoch, lane_limit
-from lib.github_app_token import TOKEN_VARIABLES as GH_TOKEN_VARIABLES
+from lib.github_app_token import TOKEN_VARIABLES as GH_TOKEN_VARIABLES, _owner_of_target
 from lib.harness_env import account_tokens, harness_env
 from lib.harnesses.gemini import AUTH_OVERRIDES as GEMINI_AUTH_OVERRIDES, UNSET as _GEMINI_UNSET
 from lib.machines_yml import Device, MachinesConfig
@@ -67,7 +67,9 @@ CREATE TABLE IF NOT EXISTS {HOLDS} (
     harness_source TEXT CHECK (harness_source IS NULL OR harness_source IN ('preflight','runtime','doctor')),
     harness_reason TEXT,
     gh_seen REAL,
+    gh_source TEXT CHECK (gh_source IS NULL OR gh_source IN ('preflight','runtime','doctor')),
     gh_reason TEXT,
+    gh_owners TEXT,
     PRIMARY KEY (account, device)
 )
 """
@@ -76,7 +78,9 @@ _HOLDS_TRACK_COLUMNS = (
     ("harness_source", "TEXT CHECK (harness_source IS NULL OR harness_source IN ('preflight','runtime','doctor'))"),
     ("harness_reason", "TEXT"),
     ("gh_seen", "REAL"),
+    ("gh_source", "TEXT CHECK (gh_source IS NULL OR gh_source IN ('preflight','runtime','doctor'))"),
     ("gh_reason", "TEXT"),
+    ("gh_owners", "TEXT"),
 )
 _DROPS_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {DROPS} (
@@ -102,26 +106,15 @@ CREATE TABLE IF NOT EXISTS {FENCES} (
     since REAL NOT NULL
 )
 """
-_HOLD_HARNESS = (
+_UPSERT_HOLD = (
     f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, "
-    "harness_seen, harness_source, harness_reason) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?3, ?4, ?5) "
+    "harness_seen, harness_source, harness_reason, gh_seen, gh_source, gh_reason, gh_owners) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(account, device) DO UPDATE SET "
-    "seen = MAX(seen, excluded.seen), "
-    "source = COALESCE(harness_source, excluded.harness_source), "
-    "reason = COALESCE(harness_reason, excluded.harness_reason), "
-    "harness_seen = COALESCE(MAX(harness_seen, excluded.harness_seen), excluded.harness_seen), "
-    "harness_source = COALESCE(harness_source, excluded.harness_source), "
-    "harness_reason = COALESCE(harness_reason, excluded.harness_reason)"
-)
-_HOLD_GH = (
-    f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, gh_seen, gh_reason) "
-    "VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?3, ?5) "
-    "ON CONFLICT(account, device) DO UPDATE SET "
-    "seen = MAX(seen, excluded.seen), "
-    "source = COALESCE(harness_source, source), "
-    "reason = COALESCE(harness_reason, gh_reason, excluded.gh_reason), "
-    "gh_seen = COALESCE(MAX(gh_seen, excluded.gh_seen), excluded.gh_seen), "
-    "gh_reason = COALESCE(gh_reason, excluded.gh_reason)"
+    "since = excluded.since, seen = excluded.seen, source = excluded.source, reason = excluded.reason, "
+    "harness_seen = excluded.harness_seen, harness_source = excluded.harness_source, "
+    "harness_reason = excluded.harness_reason, gh_seen = excluded.gh_seen, "
+    "gh_source = excluded.gh_source, gh_reason = excluded.gh_reason, gh_owners = excluded.gh_owners"
 )
 
 NOT_LOGGED_IN = "not logged in"
@@ -141,6 +134,9 @@ _INCONCLUSIVE = frozenset({NOT_UNDERSTOOD, EXIT_NONZERO})
 _GH_STATES: dict[str, str] = {"success": GH_OK, "none": GH_NOT_LOGGED_IN, "error": GH_NOT_LOGGED_IN}
 _GH_JQ = '[.hosts["github.com"][]? | .state] | first // "none"'
 _GH_UNSET = "".join(f" -u {name}" for name in GH_TOKEN_VARIABLES)
+_GH_LEGACY_NONE = ("not logged into any GitHub hosts", "not logged into any accounts on github.com")
+_GH_LEGACY_ERROR = ("Failed to log in to github.com", "is invalid")
+_GH_JSON_ARGV = ("gh", "auth", "status", "--active", "--hostname", "github.com", "--json", "hosts", "--jq", _GH_JQ)
 NO_IDENTITY = "sign-in names no org and email"
 TOKEN_AUTH = "auth from a token variable, not the account folder"
 CODEX_API_KEY = "api key, not a ChatGPT sign-in"
@@ -157,6 +153,8 @@ AUTHENTICATION_FAILED = "authentication_failed"
 _BEGIN = b"ORCH-ACCOUNTS-BEGIN"
 _FRAME = re.compile(rb"ORCH-ACCOUNT (\d+) (\d+)")
 _GH_FRAME = re.compile(rb"ORCH-GH (\d+) ([a-z]+)")
+_GH_OWNER_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38})$")
+_GH_OWNER_FRAME = re.compile(rb"ORCH-GH-OWNER ([a-z0-9](?:[a-z0-9-]{0,38})) (\d+) ([a-z]+)")
 _STDERR = b"ORCH-ACCOUNT-STDERR"
 _SIGNED_OUT = {
     "claude": re.compile(r"OAuth session expired|not logged in|run /login", re.IGNORECASE),
@@ -199,6 +197,7 @@ class Probe:
     fingerprint: str | None
     detail: str
     gh: str = ""
+    gh_owners: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -231,9 +230,17 @@ class _HarnessHold:
 
 
 @dataclass(frozen=True)
+class _GhOwnerHold:
+    seen: float
+    repo: str
+
+
+@dataclass(frozen=True)
 class _GhHold:
     seen: float
+    source: Source
     reason: str
+    owners: tuple[tuple[str, _GhOwnerHold], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -247,7 +254,7 @@ class _HoldState:
             seen = max(self.harness.seen, self.gh.seen) if self.gh is not None else self.harness.seen
             return Hold(account, device, self.since, seen, self.harness.source, self.harness.reason)
         assert self.gh is not None
-        return Hold(account, device, self.since, self.gh.seen, "doctor", self.gh.reason)
+        return Hold(account, device, self.since, self.gh.seen, self.gh.source, self.gh.reason)
 
 
 @dataclass(frozen=True)
@@ -409,6 +416,21 @@ def parse_gh(code: int, state: str | None) -> str:
     return _GH_STATES.get(state, GH_INCONCLUSIVE)
 
 
+def _gh_owner(repo: str | None) -> str | None:
+    if not repo:
+        return None
+    text = repo.strip()
+    if not text:
+        return None
+    owner = _owner_of_target(text, slug=True, api_path=False)
+    if owner is None and "/" in text:
+        owner = text.split("/", 1)[0].strip()
+    if not owner:
+        return None
+    normalized = owner.casefold()
+    return normalized if _GH_OWNER_RE.fullmatch(normalized) else None
+
+
 def harness_status(row: SignIn) -> Status:
     if row.status == "signed-out" and row.detail in GH_FAILURES:
         return "ok"
@@ -446,6 +468,35 @@ _STATUS: dict[Harness, _Status] = {
 ACCOUNT_TOKEN_VARIABLES = tuple(name for status in _STATUS.values() for name in status.token_variables)
 
 
+def _gh_shell_snippet(bot: str | None, repo: str, frame_prefix: str) -> str:
+    assigns = ("" if bot is None else f" ORCH_JOB_BOT={shlex.quote(bot)}") + f" GH_REPO={shlex.quote(repo)}"
+    legacy_none = "|".join(f'*"{marker}"*' for marker in _GH_LEGACY_NONE)
+    legacy_error = "|".join(f'*"{marker}"*' for marker in _GH_LEGACY_ERROR)
+    return (
+        f"code=0; s=$(env{_GH_UNSET}{assigns} gh auth status --active --hostname github.com "
+        f"--json hosts --jq {shlex.quote(_GH_JQ)} </dev/null 2>/dev/null) || code=$?; "
+        "if [ \"$code\" -ne 0 ] && [ \"$code\" -ne 127 ] && [ -z \"$s\" ]; then "
+        f"h=$(env{_GH_UNSET}{assigns} gh auth status --help </dev/null 2>&1); "
+        "case \"$h\" in "
+        "*--json*) ;; "
+        "*--hostname*) "
+        "set -- --hostname github.com; "
+        "case \"$h\" in *--active*) set -- --active \"$@\";; esac; "
+        f"code=0; o=$(env{_GH_UNSET}{assigns} gh auth status \"$@\" </dev/null 2>&1) || code=$?; "
+        "if [ \"$code\" -eq 0 ]; then s=success; "
+        "elif [ \"$code\" -eq 127 ]; then s=unclear; "
+        "else case \"$o\" in "
+        f"{legacy_none}) "
+        "code=0; s=none;; "
+        f"{legacy_error}) code=0; s=error;; "
+        "*) s=unclear;; "
+        "esac; fi;; "
+        "esac; fi; "
+        "case \"$s\" in success|error|timeout|none) ;; *) s=unclear;; esac; "
+        f"printf '\\n{frame_prefix} %d %s\\n' \"$code\" \"$s\";"
+    )
+
+
 def status_script(
     harness: Harness,
     homes: Sequence[str | None],
@@ -453,6 +504,7 @@ def status_script(
     drop_profile_login: bool = True,
     bot: str | None = None,
     repo: str | None = None,
+    extra_gh_repos: Sequence[str] = (),
 ) -> str:
     status = _STATUS[harness]
     streams = {"drop": "2>/dev/null", "merge": "2>&1", "split": '2>"$err"'}[status.stderr]
@@ -466,31 +518,17 @@ def status_script(
         for index, home in enumerate(homes)
     ]
     gh_calls: list[str] = []
+    seen_owners: set[str] = set()
     if repo:
-        assigns = ("" if bot is None else f" ORCH_JOB_BOT={shlex.quote(bot)}") + f" GH_REPO={shlex.quote(repo)}"
-        gh_calls.append(
-            f"code=0; s=$(env{_GH_UNSET}{assigns} gh auth status --active --hostname github.com "
-            f"--json hosts --jq {shlex.quote(_GH_JQ)} </dev/null 2>/dev/null) || code=$?; "
-            "if [ \"$code\" -ne 0 ] && [ \"$code\" -ne 127 ] && [ -z \"$s\" ]; then "
-            f"h=$(env{_GH_UNSET}{assigns} gh auth status --help </dev/null 2>&1); "
-            "case \"$h\" in "
-            "*--json*) ;; "
-            "*--hostname*) "
-            "set -- --hostname github.com; "
-            "case \"$h\" in *--active*) set -- --active \"$@\";; esac; "
-            f"code=0; o=$(env{_GH_UNSET}{assigns} gh auth status \"$@\" </dev/null 2>&1) || code=$?; "
-            "if [ \"$code\" -eq 0 ]; then s=success; "
-            "elif [ \"$code\" -eq 127 ]; then s=unclear; "
-            "else case \"$o\" in "
-            "*\"not logged into any GitHub hosts\"*|*\"not logged into any accounts on github.com\"*) "
-            "code=0; s=none;; "
-            "*\"Failed to log in to github.com\"*|*\"is invalid\"*) code=0; s=error;; "
-            "*) s=unclear;; "
-            "esac; fi;; "
-            "esac; fi; "
-            "case \"$s\" in success|error|timeout|none) ;; *) s=unclear;; esac; "
-            "printf '\\nORCH-GH %d %s\\n' \"$code\" \"$s\";"
-        )
+        gh_calls.append(_gh_shell_snippet(bot, repo, "ORCH-GH"))
+        if (primary_owner := _gh_owner(repo)) is not None:
+            seen_owners.add(primary_owner)
+    for extra_repo in extra_gh_repos:
+        owner = _gh_owner(extra_repo)
+        if owner is None or owner in seen_owners:
+            continue
+        seen_owners.add(owner)
+        gh_calls.append(_gh_shell_snippet(bot, extra_repo, f"ORCH-GH-OWNER {owner}"))
     inner = " ".join([
         f"{_UNTRACE}set +e;",
         *([f"unset {' '.join(ACCOUNT_TOKEN_VARIABLES)} {status.home_variable};"] if drop_profile_login else []),
@@ -526,25 +564,52 @@ def _replies(stdout: bytes, count: int, *, split: bool = False) -> dict[int, tup
     return replies
 
 
-def _gh_reply(stdout: bytes, count: int) -> tuple[int, str] | None:
+def _after_account_frames(stdout: bytes, count: int) -> list[bytes]:
     lines = stdout.split(b"\n")
     if _BEGIN not in lines:
-        return None
+        return []
+    tail = lines[lines.index(_BEGIN) + 1:]
+    if count == 0:
+        return tail
     seen = 0
-    for line in lines[lines.index(_BEGIN) + 1:]:
-        if seen < count:
-            frame = _FRAME.fullmatch(line)
-            if frame and int(frame[1]) == seen:
-                seen += 1
-            continue
+    for index, line in enumerate(tail):
+        frame = _FRAME.fullmatch(line)
+        if frame and int(frame[1]) == seen:
+            seen += 1
+            if seen == count:
+                return tail[index + 1:]
+    return []
+
+
+def _gh_reply(stdout: bytes, count: int) -> tuple[int, str] | None:
+    for line in _after_account_frames(stdout, count):
         matched = _GH_FRAME.fullmatch(line)
         if matched:
             return int(matched[1]), matched[2].decode("ascii")
     return None
 
 
-def _unreached(account: str, device: str, harness: Harness, detail: str, *, gh: str = GH_UNPROBED) -> Probe:
-    return Probe(account, device, harness, False, False, None, None, None, detail, gh=gh)
+def _gh_owner_replies(stdout: bytes, count: int) -> tuple[tuple[str, str], ...]:
+    parsed: dict[str, str] = {}
+    for line in _after_account_frames(stdout, count):
+        matched = _GH_OWNER_FRAME.fullmatch(line)
+        if matched:
+            owner = matched[1].decode("ascii")
+            if owner not in parsed:
+                parsed[owner] = parse_gh(int(matched[2]), matched[3].decode("ascii"))
+    return tuple(sorted(parsed.items()))
+
+
+def _unreached(
+    account: str,
+    device: str,
+    harness: Harness,
+    detail: str,
+    *,
+    gh: str = GH_UNPROBED,
+    gh_owners: tuple[tuple[str, str], ...] = (),
+) -> Probe:
+    return Probe(account, device, harness, False, False, None, None, None, detail, gh=gh, gh_owners=gh_owners)
 
 
 def no_ssh_path(device: Device, harness: str) -> str | None:
@@ -561,9 +626,23 @@ def ssh_argv(device: Device, harness: str, script: str, *, tty: bool = False) ->
 
 
 def probe(
-    transport: ByteTransport, config: MachinesConfig, device: Device, harness: Harness, *, repo: str | None = None
+    transport: ByteTransport,
+    config: MachinesConfig,
+    device: Device,
+    harness: Harness,
+    *,
+    repo: str | None = None,
+    extra_gh_repos: Sequence[str] = (),
 ) -> list[Probe]:
-    return _probe_accounts(transport, config, device, harness, config.accounts_on(device.name, harness), repo=repo)
+    return _probe_accounts(
+        transport,
+        config,
+        device,
+        harness,
+        config.accounts_on(device.name, harness),
+        repo=repo,
+        extra_gh_repos=extra_gh_repos,
+    )
 
 
 def _probe_accounts(
@@ -575,6 +654,7 @@ def _probe_accounts(
     *,
     drop_profile_login: bool = True,
     repo: str | None = None,
+    extra_gh_repos: Sequence[str] = (),
 ) -> list[Probe]:
     if not accounts:
         return []
@@ -582,35 +662,72 @@ def _probe_accounts(
     detail = no_ssh_path(device, harness)
     if detail is not None:
         return [_unreached(account, device.name, harness, detail, gh=gh_default) for account in accounts]
+    bot = device.harnesses.get(harness)
     script = status_script(
         harness,
         [config.account_home(device.name, harness, account) for account in accounts],
         drop_profile_login=drop_profile_login,
-        bot=device.harnesses.get(harness),
+        bot=bot,
         repo=repo,
+        extra_gh_repos=extra_gh_repos,
     )
     exchanged = transport.exchange(ssh_argv(device, harness, script), timeout=PROBE_TIMEOUT_SECONDS)
     ssh_failed = exchanged.timed_out or exchanged.code == SSH_UNREACHABLE
     replies = _replies(exchanged.stdout, len(accounts), split=_STATUS[harness].stderr == "split")
-    if ssh_failed and not replies:
+    gh_stdout = exchanged.stdout
+    gh_count = len(accounts)
+    if (
+        exchanged.timed_out
+        and _BEGIN in exchanged.stdout.split(b"\n")
+        and len(replies) < len(accounts)
+        and (repo or extra_gh_repos)
+    ):
+        fallback = status_script(
+            harness,
+            (),
+            drop_profile_login=drop_profile_login,
+            bot=bot,
+            repo=repo,
+            extra_gh_repos=extra_gh_repos,
+        )
+        gh_exchanged = transport.exchange(ssh_argv(device, harness, fallback), timeout=PROBE_TIMEOUT_SECONDS)
+        gh_stdout = gh_exchanged.stdout
+        gh_count = 0
+    elif ssh_failed and not replies:
         return [_unreached(account, device.name, harness, SSH_DOWN, gh=gh_default) for account in accounts]
-    gh_frame = _gh_reply(exchanged.stdout, len(accounts)) if repo else None
+    gh_frame = _gh_reply(gh_stdout, gh_count) if repo else None
     gh = parse_gh(*gh_frame) if gh_frame is not None else gh_default
+    gh_owners = _gh_owner_replies(gh_stdout, gh_count) if extra_gh_repos else ()
     missing = SSH_DOWN if ssh_failed else NO_REPLY
     return [
-        replace(_read(harness, account, device.name, *replies[index]), gh=gh) if index in replies
-        else _unreached(account, device.name, harness, missing, gh=gh)
+        replace(_read(harness, account, device.name, *replies[index]), gh=gh, gh_owners=gh_owners)
+        if index in replies
+        else _unreached(account, device.name, harness, missing, gh=gh, gh_owners=gh_owners)
         for index, account in enumerate(accounts)
     ]
 
 
 class SignedOut(Exception):
-    def __init__(self, account: str, device: str, harness: Harness, detail: str) -> None:
-        super().__init__(f"preflight-signed-out: {account}@{device} ({harness}): {detail}")
+    def __init__(
+        self,
+        account: str,
+        device: str,
+        harness: Harness,
+        detail: str,
+        *,
+        repo: str | None = None,
+        gh_detail: str | None = None,
+    ) -> None:
+        if gh_detail is None and detail in GH_FAILURES:
+            gh_detail = detail
+        summary = f"{detail}; {gh_detail}" if gh_detail is not None and gh_detail != detail else detail
+        super().__init__(f"preflight-signed-out: {account}@{device} ({harness}): {summary}")
         self.account = account
         self.device = device
         self.harness = harness
         self.detail = detail
+        self.repo = repo
+        self.gh_detail = gh_detail
 
 
 def _read(harness: Harness, account: str, device: str, code: int, stdout: bytes, stderr: bytes) -> Probe:
@@ -619,8 +736,60 @@ def _read(harness: Harness, account: str, device: str, code: int, stdout: bytes,
     return _STATUS[harness].parse(account, device, code, stdout, stderr)
 
 
+def _probe_gh_local(device: Device, harness: Harness, environ: Mapping[str, str], repo: str | None) -> str:
+    if not repo:
+        return GH_UNPROBED
+    env = {k: v for k, v in environ.items() if k not in GH_TOKEN_VARIABLES}
+    env["GH_REPO"] = repo
+    if (bot := device.harnesses.get(harness)) is not None:
+        env["ORCH_JOB_BOT"] = bot
+
+    def run(argv: Sequence[str], *, stderr: int) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            timeout=PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+    try:
+        done = run(_GH_JSON_ARGV, stderr=subprocess.DEVNULL)
+        code = done.returncode
+        state = done.stdout.decode("utf-8", errors="replace").strip()
+        if code == 0 or code == COMMAND_NOT_FOUND or state:
+            return parse_gh(code, state)
+        help_text = run(("gh", "auth", "status", "--help"), stderr=subprocess.STDOUT).stdout.decode(
+            "utf-8", errors="replace"
+        )
+        if "--json" in help_text or "--hostname" not in help_text:
+            return parse_gh(code, state)
+        argv = ("gh", "auth", "status", *(["--active"] if "--active" in help_text else ()), "--hostname", "github.com")
+        legacy = run(argv, stderr=subprocess.STDOUT)
+    except FileNotFoundError:
+        return GH_CLI_NOT_FOUND
+    except (OSError, subprocess.TimeoutExpired):
+        return GH_INCONCLUSIVE
+    if legacy.returncode == 0:
+        return GH_OK
+    if legacy.returncode == COMMAND_NOT_FOUND:
+        return GH_CLI_NOT_FOUND
+    output = legacy.stdout.decode("utf-8", errors="replace")
+    if any(marker in output for marker in (*_GH_LEGACY_NONE, *_GH_LEGACY_ERROR)):
+        return GH_NOT_LOGGED_IN
+    return GH_INCONCLUSIVE
+
+
 def _probe_local(
-    device: Device, harness: Harness, account: str, home: str | None, environ: Mapping[str, str]
+    device: Device,
+    harness: Harness,
+    account: str,
+    home: str | None,
+    environ: Mapping[str, str],
+    *,
+    repo: str | None = None,
 ) -> Probe:
     status = _STATUS[harness]
     try:
@@ -635,10 +804,12 @@ def _probe_local(
             check=False,
         )
     except FileNotFoundError:
-        return _read(harness, account, device.name, COMMAND_NOT_FOUND, b"", b"")
+        probe = _read(harness, account, device.name, COMMAND_NOT_FOUND, b"", b"")
     except (OSError, subprocess.TimeoutExpired):
-        return _unreached(account, device.name, harness, NO_REPLY)
-    return _read(harness, account, device.name, done.returncode, done.stdout, done.stderr or b"")
+        probe = _unreached(account, device.name, harness, NO_REPLY)
+    else:
+        probe = _read(harness, account, device.name, done.returncode, done.stdout, done.stderr or b"")
+    return replace(probe, gh=_probe_gh_local(device, harness, environ, repo))
 
 
 def check_login(
@@ -648,16 +819,30 @@ def check_login(
     harness: str,
     account: str,
     environ: Mapping[str, str],
+    *,
+    repo: str | None = None,
 ) -> None:
     if harness not in _STATUS:
         return
     home = config.account_home(device.name, harness, account)
     if device.local:
-        reading = _probe_local(device, harness, account, home, environ)
+        reading = _probe_local(device, harness, account, home, environ, repo=repo)
     else:
-        [reading] = _probe_accounts(transport, config, device, harness, (account,), drop_profile_login=home is not None)
+        [reading] = _probe_accounts(
+            transport, config, device, harness, (account,), drop_profile_login=home is not None, repo=repo
+        )
+    gh_detail = reading.gh if reading.gh in GH_FAILURES else None
     if reading.detail == NOT_LOGGED_IN:
-        raise SignedOut(account, device.name, harness, reading.detail)
+        raise SignedOut(
+            account,
+            device.name,
+            harness,
+            reading.detail,
+            repo=repo if gh_detail is not None else None,
+            gh_detail=gh_detail,
+        )
+    if gh_detail is not None:
+        raise SignedOut(account, device.name, harness, gh_detail, repo=repo, gh_detail=gh_detail)
 
 
 def _rule(probe: Probe) -> _Rule:
@@ -699,6 +884,15 @@ def _mismatch(row: SignIn, accounts: dict[str, set[str]], devices: dict[str, dic
                   row.fingerprint, row.checked_at, "; ".join(details))
 
 
+def _gh_failure(probe: Probe) -> str | None:
+    if probe.gh in GH_FAILURES:
+        return probe.gh
+    for _, verdict in probe.gh_owners:
+        if verdict in GH_FAILURES:
+            return verdict
+    return None
+
+
 def judge(probes: Sequence[Probe], now: float) -> list[SignIn]:
     rows = [_first_pass(probe, now) for probe in probes]
     identified = [row for row in rows if row.status == "ok" and row.fingerprint is not None]
@@ -712,8 +906,8 @@ def judge(probes: Sequence[Probe], now: float) -> list[SignIn]:
         for row in rows
     ]
     return [
-        replace(row, status="signed-out", detail=probe.gh)
-        if row.status == "ok" and probe.gh in GH_FAILURES else row
+        replace(row, status="signed-out", detail=failure)
+        if row.status == "ok" and (failure := _gh_failure(probe)) is not None else row
         for probe, row in zip(probes, checked)
     ]
 
@@ -801,6 +995,38 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(_SCHEMA)
 
 
+def _encode_gh_owners(owners: Sequence[tuple[str, _GhOwnerHold]]) -> str | None:
+    if not owners:
+        return None
+    payload = {
+        owner: {"seen": entry.seen, "repo": entry.repo}
+        for owner, entry in sorted(owners, key=lambda item: item[0])
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _decode_gh_owners(raw: object) -> tuple[tuple[str, _GhOwnerHold], ...]:
+    if not isinstance(raw, str) or not raw:
+        return ()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    parsed: dict[str, _GhOwnerHold] = {}
+    for owner, entry in data.items():
+        if not isinstance(owner, str) or not _GH_OWNER_RE.fullmatch(owner):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        seen = entry.get("seen")
+        repo = entry.get("repo")
+        if isinstance(seen, (int, float)) and not isinstance(seen, bool) and isinstance(repo, str) and repo:
+            parsed[owner] = _GhOwnerHold(float(seen), repo)
+    return tuple(sorted(parsed.items()))
+
+
 def _ensure_holds(connection: sqlite3.Connection) -> None:
     connection.execute(_HOLDS_SCHEMA)
     existing = {row[1] for row in connection.execute(f"PRAGMA table_info({HOLDS})")}
@@ -812,7 +1038,7 @@ def _ensure_holds(connection: sqlite3.Connection) -> None:
     ).fetchone() is not None:
         gh_placeholders = ", ".join("?" for _ in _GH_HOLD_REASONS)
         connection.execute(
-            f"UPDATE {HOLDS} SET gh_seen = seen, gh_reason = reason "
+            f"UPDATE {HOLDS} SET gh_seen = seen, gh_source = source, gh_reason = reason "
             f"WHERE harness_reason IS NULL AND gh_reason IS NULL AND reason IN ({gh_placeholders})",
             _GH_HOLD_REASONS,
         )
@@ -821,11 +1047,59 @@ def _ensure_holds(connection: sqlite3.Connection) -> None:
             f"WHERE harness_reason IS NULL AND gh_reason IS NULL AND reason NOT IN ({gh_placeholders})",
             _GH_HOLD_REASONS,
         )
+    if connection.execute(
+        f"SELECT 1 FROM {HOLDS} WHERE gh_reason IS NOT NULL AND gh_source IS NULL LIMIT 1"
+    ).fetchone() is not None:
+        connection.execute(
+            f"UPDATE {HOLDS} SET gh_source = CASE WHEN harness_reason IS NULL THEN source ELSE 'doctor' END "
+            "WHERE gh_reason IS NOT NULL AND gh_source IS NULL"
+        )
 
 
-def hold(connection: sqlite3.Connection, account: str, device: str, source: Source, reason: str, now: float) -> None:
-    _ensure_holds(connection)
-    connection.execute(_HOLD_GH if reason in GH_FAILURES else _HOLD_HARNESS, (account, device, now, source, reason))
+def hold(
+    connection: sqlite3.Connection,
+    account: str,
+    device: str,
+    source: Source,
+    reason: str,
+    now: float,
+    *,
+    repo: str | None = None,
+    gh_reason: str | None = None,
+) -> None:
+    if gh_reason is not None and gh_reason not in GH_FAILURES:
+        raise ValueError(f"invalid gh hold reason: {gh_reason!r}")
+    harness_reason = None if reason in GH_FAILURES else reason
+    gh_verdict = reason if reason in GH_FAILURES else gh_reason
+    own_tx = connection.isolation_level is None and not connection.in_transaction
+    if own_tx:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        _ensure_holds(connection)
+        existing = _hold_state(connection, account, device)
+        harness = None if existing is None else existing.harness
+        if harness_reason is not None:
+            if harness is None:
+                harness = _HarnessHold(now, source, harness_reason)
+            else:
+                harness = _HarnessHold(max(harness.seen, now), harness.source, harness.reason)
+        gh = None if existing is None else existing.gh
+        if gh_verdict is not None:
+            owner = _gh_owner(repo) if gh_verdict == GH_NOT_LOGGED_IN else None
+            repo_text = repo.strip() if repo is not None and owner is not None else None
+            gh = _merge_gh_failure(gh, source, gh_verdict, now, owner, repo_text)
+        state = _HoldState(
+            since=now if existing is None else existing.since,
+            harness=harness,
+            gh=gh,
+        )
+        connection.execute(_UPSERT_HOLD, _hold_row(account, device, state))
+        if own_tx:
+            connection.execute("COMMIT")
+    except BaseException:
+        if own_tx and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
 
 
 def detect_signout(harness: str, event: dict) -> bool:
@@ -973,25 +1247,134 @@ def _gh_state(row: SignIn, repo: str | None, gh: Mapping[tuple[str, str], str] |
     return GH_UNPROBED
 
 
+def _parse_hold_state(
+    since: float,
+    harness_seen: float | None,
+    harness_source: Source | None,
+    harness_reason: str | None,
+    gh_seen: float | None,
+    gh_source: Source | None,
+    gh_reason: str | None,
+    gh_owners: object,
+) -> _HoldState | None:
+    harness = (
+        _HarnessHold(harness_seen, harness_source, harness_reason)
+        if harness_reason is not None and harness_source is not None and harness_seen is not None
+        else None
+    )
+    gh = (
+        _GhHold(gh_seen, gh_source, gh_reason, _decode_gh_owners(gh_owners))
+        if gh_reason is not None and gh_source is not None and gh_seen is not None
+        else None
+    )
+    if harness is None and gh is None:
+        return None
+    return _HoldState(since=since, harness=harness, gh=gh)
+
+
+def _hold_state(connection: sqlite3.Connection, account: str, device: str) -> _HoldState | None:
+    row = connection.execute(
+        f"SELECT since, harness_seen, harness_source, harness_reason, gh_seen, gh_source, gh_reason, gh_owners "
+        f"FROM {HOLDS} WHERE account = ? AND device = ?",
+        (account, device),
+    ).fetchone()
+    return None if row is None else _parse_hold_state(*row)
+
+
 def _hold_states(connection: sqlite3.Connection) -> dict[tuple[str, str], _HoldState]:
     states: dict[tuple[str, str], _HoldState] = {}
     for (
-        account, device, since, harness_seen, harness_source, harness_reason, gh_seen, gh_reason,
+        account, device, since, harness_seen, harness_source, harness_reason, gh_seen, gh_source, gh_reason, gh_owners,
     ) in connection.execute(
-        f"SELECT account, device, since, harness_seen, harness_source, harness_reason, gh_seen, gh_reason FROM {HOLDS}"
+        f"SELECT account, device, since, harness_seen, harness_source, harness_reason, "
+        f"gh_seen, gh_source, gh_reason, gh_owners FROM {HOLDS}"
     ):
-        harness = (
-            _HarnessHold(harness_seen, harness_source, harness_reason)
-            if harness_reason is not None and harness_source is not None and harness_seen is not None
-            else None
+        parsed = _parse_hold_state(
+            since, harness_seen, harness_source, harness_reason, gh_seen, gh_source, gh_reason, gh_owners
         )
-        gh = _GhHold(gh_seen, gh_reason) if gh_reason is not None and gh_seen is not None else None
-        if harness is not None or gh is not None:
-            states[(account, device)] = _HoldState(since=since, harness=harness, gh=gh)
+        if parsed is not None:
+            states[(account, device)] = parsed
     return states
 
 
-def _advance_hold(existing: _HoldState | None, row: SignIn, gh_verdict: str, probed_at: float) -> _HoldState | None:
+def _hold_row(account: str, device: str, state: _HoldState) -> tuple[object, ...]:
+    visible = state.visible(account, device)
+    return (
+        account,
+        device,
+        visible.since,
+        visible.seen,
+        visible.source,
+        visible.reason,
+        None if state.harness is None else state.harness.seen,
+        None if state.harness is None else state.harness.source,
+        None if state.harness is None else state.harness.reason,
+        None if state.gh is None else state.gh.seen,
+        None if state.gh is None else state.gh.source,
+        None if state.gh is None else state.gh.reason,
+        None if state.gh is None else _encode_gh_owners(state.gh.owners),
+    )
+
+
+def _merge_gh_failure(
+    gh: _GhHold | None,
+    source: Source,
+    verdict: str,
+    probed_at: float,
+    probed_owner: str | None,
+    probed_repo: str | None,
+) -> _GhHold:
+    owners = dict(gh.owners) if gh is not None else {}
+    if verdict == GH_NOT_LOGGED_IN and probed_owner is not None and probed_repo:
+        prev = owners.get(probed_owner)
+        if prev is None or prev.seen <= probed_at:
+            owners[probed_owner] = _GhOwnerHold(probed_at, probed_repo)
+    sorted_owners = tuple(sorted(owners.items()))
+    if gh is None:
+        return _GhHold(probed_at, source, verdict, sorted_owners)
+    seen = max(gh.seen, probed_at)
+    reason = verdict if probed_at > gh.seen else gh.reason
+    return _GhHold(seen, gh.source, reason, sorted_owners)
+
+
+def _advance_gh_hold(
+    gh: _GhHold | None,
+    verdicts: Sequence[tuple[str | None, str, str | None]],
+    probed_at: float,
+) -> _GhHold | None:
+    for probed_owner, verdict, probed_repo in verdicts:
+        if verdict in GH_FAILURES:
+            gh = _merge_gh_failure(gh, "doctor", verdict, probed_at, probed_owner, probed_repo)
+            continue
+        if verdict != GH_OK or gh is None:
+            continue
+        if not gh.owners:
+            if gh.seen < probed_at:
+                gh = None
+            continue
+        owners = dict(gh.owners)
+        if probed_owner in owners:
+            if owners[probed_owner].seen >= probed_at:
+                continue
+            del owners[probed_owner]
+            if not owners:
+                gh = None
+                continue
+            remaining = tuple(sorted(owners.items()))
+            remaining_seen = max(entry.seen for _, entry in remaining)
+            reason = GH_NOT_LOGGED_IN if gh.reason == GH_CLI_NOT_FOUND else gh.reason
+            gh = _GhHold(remaining_seen, gh.source, reason, remaining)
+        elif gh.reason == GH_CLI_NOT_FOUND and gh.seen < probed_at:
+            gh = _GhHold(gh.seen, gh.source, GH_NOT_LOGGED_IN, gh.owners)
+    return gh
+
+
+def _advance_hold(
+    existing: _HoldState | None,
+    row: SignIn,
+    gh_verdicts: Sequence[tuple[str | None, str, str | None]],
+    probed_at: float,
+) -> _HoldState | None:
     harness = None if existing is None else existing.harness
     gh = None if existing is None else existing.gh
 
@@ -1003,11 +1386,7 @@ def _advance_hold(existing: _HoldState | None, row: SignIn, gh_verdict: str, pro
     elif harness_status(row) == "ok" and harness is not None and harness.seen < probed_at:
         harness = None
 
-    if gh_verdict in GH_FAILURES:
-        if gh is None or gh.seen < probed_at:
-            gh = _GhHold(probed_at, gh_verdict)
-    elif gh_verdict == GH_OK and gh is not None and gh.seen < probed_at:
-        gh = None
+    gh = _advance_gh_hold(gh, gh_verdicts, probed_at)
 
     if harness is None and gh is None:
         return None
@@ -1016,7 +1395,7 @@ def _advance_hold(existing: _HoldState | None, row: SignIn, gh_verdict: str, pro
 
 def _sync_holds(
     connection: sqlite3.Connection,
-    verdicts: Sequence[tuple[SignIn, str]],
+    verdicts: Sequence[tuple[SignIn, tuple[tuple[str | None, str, str | None], ...]]],
     probed_at: float,
 ) -> dict[tuple[str, str], Hold]:
     _ensure_holds(connection)
@@ -1025,41 +1404,19 @@ def _sync_holds(
     upserts: list[tuple[object, ...]] = []
     deletes = [(account, device) for account, device in existing if (account, device) not in listed]
     active: dict[tuple[str, str], Hold] = {}
-    for row, verdict in verdicts:
+    for row, row_verdicts in verdicts:
         pair = (row.account, row.device)
         before = existing.get(pair)
-        after = _advance_hold(before, row, verdict, probed_at)
+        after = _advance_hold(before, row, row_verdicts, probed_at)
         if after is None:
             if before is not None:
                 deletes.append(pair)
             continue
-        visible = after.visible(row.account, row.device)
-        active[pair] = visible
+        active[pair] = after.visible(row.account, row.device)
         if after != before:
-            upserts.append((
-                row.account,
-                row.device,
-                visible.since,
-                visible.seen,
-                visible.source,
-                visible.reason,
-                None if after.harness is None else after.harness.seen,
-                None if after.harness is None else after.harness.source,
-                None if after.harness is None else after.harness.reason,
-                None if after.gh is None else after.gh.seen,
-                None if after.gh is None else after.gh.reason,
-            ))
+            upserts.append(_hold_row(row.account, row.device, after))
     if upserts:
-        connection.executemany(
-            f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, "
-            "harness_seen, harness_source, harness_reason, gh_seen, gh_reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(account, device) DO UPDATE SET "
-            "since = excluded.since, seen = excluded.seen, source = excluded.source, reason = excluded.reason, "
-            "harness_seen = excluded.harness_seen, harness_source = excluded.harness_source, "
-            "harness_reason = excluded.harness_reason, gh_seen = excluded.gh_seen, gh_reason = excluded.gh_reason",
-            upserts,
-        )
+        connection.executemany(_UPSERT_HOLD, upserts)
     if deletes:
         connection.executemany(f"DELETE FROM {HOLDS} WHERE account = ? AND device = ?", deletes)
     return active
@@ -1096,6 +1453,22 @@ def _record_drops(
     )
 
 
+def _gh_verdicts(
+    row: SignIn,
+    repo: str | None,
+    gh: Mapping[tuple[str, str], str] | None,
+    gh_extra: Mapping[tuple[str, str], Sequence[tuple[str, str, str]]] | None,
+) -> tuple[tuple[str | None, str, str | None], ...]:
+    primary_repo = repo.strip() if repo and repo.strip() else None
+    primary: tuple[str | None, str, str | None] = (
+        _gh_owner(primary_repo),
+        _gh_state(row, primary_repo, gh),
+        primary_repo,
+    )
+    extras = () if gh_extra is None else tuple(gh_extra.get((row.account, row.device), ()))
+    return (primary, *extras)
+
+
 def write(
     connection: sqlite3.Connection,
     rows: Sequence[SignIn],
@@ -1105,6 +1478,7 @@ def write(
     *,
     deliberate: tuple[str, str] | None = None,
     gh: Mapping[tuple[str, str], str] | None = None,
+    gh_extra: Mapping[tuple[str, str], Sequence[tuple[str, str, str]]] | None = None,
 ) -> None:
     ensure_table(connection)
     connection.execute(_DROPS_SCHEMA)
@@ -1118,7 +1492,7 @@ def write(
             [(row.account, row.device, row.status, row.auth_method, row.subscription_type,
               row.fingerprint, row.checked_at, row.detail) for row in rows],
         )
-        verdicts = [(row, _gh_state(row, repo, gh)) for row in rows]
+        verdicts = [(row, _gh_verdicts(row, repo, gh, gh_extra)) for row in rows]
         holds = _sync_holds(connection, verdicts, probed_at)
         _record_drops(connection, rows, holds, probed_at, deliberate)
         if repo is not None:
@@ -1158,13 +1532,58 @@ def take_unannounced(connection: sqlite3.Connection, config: MachinesConfig) -> 
     return result
 
 
+def _held_gh_repos(
+    connection: sqlite3.Connection, config: MachinesConfig, primary_owner: str | None
+) -> dict[tuple[str, Harness], dict[str, str]]:
+    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({HOLDS})")}
+    if "gh_owners" not in columns:
+        return {}
+    by_target: dict[tuple[str, Harness], dict[str, str]] = {}
+    for account_id, device_name, raw_owners in connection.execute(
+        f"SELECT account, device, gh_owners FROM {HOLDS} WHERE gh_owners IS NOT NULL ORDER BY account, device"
+    ):
+        account = config.account(account_id)
+        if account is None or account.harness not in _STATUS:
+            continue
+        owners = _decode_gh_owners(raw_owners)
+        if not owners:
+            continue
+        bucket = by_target.setdefault((device_name, account.harness), {})
+        for owner, entry in owners:
+            if owner != primary_owner and owner not in bucket:
+                bucket[owner] = entry.repo
+    return {target: dict(sorted(repos.items())) for target, repos in by_target.items() if repos}
+
+
+def _observe_probes(
+    config: MachinesConfig,
+    transport: ByteTransport,
+    *,
+    repo: str | None = None,
+    extra_repos: Mapping[tuple[str, Harness], Mapping[str, str]] | None = None,
+) -> list[Probe]:
+    pairs = [(device, harness) for device in config.devices for harness in _STATUS]
+    extras = extra_repos or {}
+    with ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
+        probed = list(
+            pool.map(
+                lambda pair: probe(
+                    transport,
+                    config,
+                    *pair,
+                    repo=repo,
+                    extra_gh_repos=tuple(extras.get((pair[0].name, pair[1]), {}).values()),
+                ),
+                pairs,
+            )
+        )
+    return [item for items in probed for item in items]
+
+
 def observe_with_gh(
     config: MachinesConfig, transport: ByteTransport, now: float, *, repo: str | None = None
 ) -> tuple[list[SignIn], dict[tuple[str, str], str]]:
-    pairs = [(device, harness) for device in config.devices for harness in _STATUS]
-    with ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
-        probed = list(pool.map(lambda pair: probe(transport, config, *pair, repo=repo), pairs))
-    probes = [item for items in probed for item in items]
+    probes = _observe_probes(config, transport, repo=repo)
     gh = {(item.account, item.device): item.gh for item in probes}
     return judge(probes, now), gh
 
@@ -1183,6 +1602,16 @@ def run(
     *,
     deliberate: tuple[str, str] | None = None,
 ) -> list[SignIn]:
-    rows, gh = observe_with_gh(config, transport, now, repo=repo)
-    write(connection, rows, config, repo, now, deliberate=deliberate, gh=gh)
+    extra_repos = _held_gh_repos(connection, config, _gh_owner(repo)) if repo is not None else {}
+    probes = _observe_probes(config, transport, repo=repo, extra_repos=extra_repos)
+    rows = judge(probes, now)
+    gh = {(item.account, item.device): item.gh for item in probes}
+    gh_extra = {
+        (item.account, item.device): entries
+        for item in probes
+        if item.gh_owners
+        and (by_owner := extra_repos.get((item.device, item.harness)))
+        and (entries := tuple((owner, verdict, by_owner[owner]) for owner, verdict in item.gh_owners if owner in by_owner))
+    }
+    write(connection, rows, config, repo, now, deliberate=deliberate, gh=gh, gh_extra=gh_extra or None)
     return rows
