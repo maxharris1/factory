@@ -9,6 +9,7 @@ import yaml
 from lib.brief.common import LIVE_SECTION_CUTOFF
 from lib.dispatch.qa import CoveredNoRunReason, NoRun, Run, ScopeInput, decide_scope
 from lib.factory_md import QaRunner, parse_factory_md
+from lib.orch_yml import load_orch_yml
 from tests.test_factory_md import qa_text
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +99,7 @@ def test_the_go_live_checklist_requires_live_scenarios_not_only_journey_coverage
     for fact in ("`Features:`", "`qa:`", "`### QA journeys`"):
         assert fact in step, f"journey step is missing {fact}"
     assert "separate prerequisite" in section(PLAN, "Finishing `maxharris1/factory` (Phase 1 -> Phase 2)")
+    assert "land `#2872`" not in PLAN.lower()
     assert "`Features:`" in checklist_step(6)
 
 
@@ -111,7 +113,11 @@ def test_the_worker_restarts_after_host_config_changes_and_before_enabling() -> 
     assert "orch.local.yml" in checklist_step(1) and "ORCH_QA_CLAUDE_ENVIRONMENTS" in checklist_step(2)
     assert "`enabled: true`" in checklist_step(5)
     assert "restart" in rule("Capacity & yielding")
-    assert "restart" in next(line for line in PLAN.splitlines() if "`qa.max_cloud_lanes` +" in line)
+    remaining = section(PLAN, "Finishing `maxharris1/factory` (Phase 1 -> Phase 2)").split(
+        "Remaining on `maxharris1/factory`:", 1
+    )[1]
+    capacity_bullet = next(line for line in remaining.splitlines() if line.startswith("- ") and "`#782`" in line)
+    assert "restart" in capacity_bullet.lower()
 
 
 def test_the_plan_names_when_each_gate_first_schedules_qa() -> None:
@@ -122,3 +128,46 @@ def test_the_plan_names_when_each_gate_first_schedules_qa() -> None:
     for fact in ("when QA is first scheduled", "`gate: report`", "accepted APPROVE", "`gate: block`", "`ready`", gate_test):
         assert fact in paths, f"paths rule is missing {fact}"
     assert "accepted APPROVE" in checklist_step(6)
+
+
+def test_the_capacity_rule_matches_the_approved_782_decision() -> None:
+    raw_orch = yaml.safe_load((ROOT / "orch.yml").read_text(encoding="utf-8"))
+    assert "max_cloud_lanes" not in raw_orch["qa"]
+
+    config, _ = load_orch_yml(ROOT / "orch.yml", overlay=False, allow_placeholders=True)
+    assert config is not None
+    assert config.qa.max_cloud_lanes == 10
+    assert dict(config.qa.shares_usage_with) == {
+        "claude-cloud": "claude",
+        "cursor-cloud": "cursor",
+    }
+
+    measurements = (ROOT / "docs/plans/qa-cloud-lane-measurements.md").read_text(encoding="utf-8")
+    capacity_notes = section(measurements, "Capacity and usage (#782)")
+    assert "`qa.max_cloud_lanes` left unset (loader default 10)" in capacity_notes
+    assert "before-and-after usage on both accounts" in capacity_notes
+
+    lower_plan = PLAN.lower()
+    assert "set `qa.max_cloud_lanes`" not in lower_plan
+    assert "run `#782`" not in lower_plan
+
+    facts = (
+        "#2901",
+        "`qa.max_cloud_lanes`",
+        "unset",
+        "10",
+        "`qa.shares_usage_with`",
+        "claude-cloud",
+        "cursor-cloud",
+        "restart",
+        "before-and-after usage",
+        "claude-max-2",
+        "cursor-ultra",
+        "verify-factory",
+    )
+    for name, block in (
+        ("capacity rule", rule("Capacity & yielding")),
+        ("finishing section", section(PLAN, "Finishing `maxharris1/factory` (Phase 1 -> Phase 2)")),
+    ):
+        for fact in facts:
+            assert fact in block, f"{name} is missing {fact}"
