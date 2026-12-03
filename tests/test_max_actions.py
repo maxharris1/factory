@@ -13,12 +13,13 @@ from types import SimpleNamespace
 import pytest
 
 from lib.dashboard import collect_snapshot
+from lib.device_pool import DevicePool
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.dispatcher import Dispatcher
 from lib.handoff import parse_comment
-from lib.max_actions import ACTIONS, applicable, may_hand_off, wait_of
+from lib.max_actions import ACTIONS, Wait, applicable, may_hand_off, wait_facts, wait_of
 from lib.orch_yml import Approvals
-from lib.queue import SQLiteJobQueue
+from lib.queue import SLOTS_TABLE, STOPPED_BY_APPROVER, JobRequest, SQLiteJobQueue
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.test_dispatcher import (
     QUESTIONS,
@@ -50,6 +51,7 @@ from tests.test_repeat import (
     work,
 )
 from tests.test_dispatcher import GO as GO_COMMENT
+from tests.test_remote_start import config_of, machines_file
 from tests.test_rounds_and_caps import HEADS
 from tests.test_unsatisfiable_criterion import park_with_ready_starts_review, revise
 
@@ -632,3 +634,208 @@ def test_close_remains_allowed_while_a_job_runs_on_a_stopped_review(tmp_path: Pa
 
     assert flow.post("close-while-running", body("close", "Closing instead."), MAX) == "abandoned"
     assert flow.state()["workflow_state"] == "abandoned"
+
+
+@pytest.mark.parametrize(("wait", "kwargs", "expected"), [
+    (
+        Wait("stuck", "stop:abcd1234", STOPPED_BY_APPROVER),
+        {"hand_off": True, "stopping": True},
+        ["close"],
+    ),
+    (
+        Wait("stuck", "stop:abcd1234", STOPPED_BY_APPROVER),
+        {"hand_off": False, "stopping": True},
+        ["close"],
+    ),
+    (
+        Wait("stuck", "stop:abcd1234", STOPPED_BY_APPROVER),
+        {"hand_off": True, "stopping": False},
+        ["retry", "close", "hand-off"],
+    ),
+    (
+        Wait("stuck", "stop:abcd1234", STOPPED_BY_APPROVER),
+        {"hand_off": False, "running": True, "stopping": False},
+        ["retry", "close"],
+    ),
+    (
+        Wait("repeat-stop"),
+        {"hand_off": True, "stopping": True},
+        ["another-round", "close"],
+    ),
+    (
+        Wait("capped"),
+        {"hand_off": True, "stopping": True},
+        ["another-round", "close"],
+    ),
+    (
+        Wait("unsat"),
+        {"hand_off": True, "stopping": True},
+        ["another-round", "close"],
+    ),
+    (
+        Wait("question"),
+        {"hand_off": True, "stopping": True},
+        ["answer", "close"],
+    ),
+], ids=[
+    "stuck-stopping-hand-off-true",
+    "stuck-stopping-hand-off-false",
+    "stuck-not-stopping",
+    "stuck-running-not-stopping",
+    "repeat-stop-stopping",
+    "capped-stopping",
+    "unsat-stopping",
+    "question-stopping",
+])
+def test_applicable_stopping_gates_requeue_hand_off_and_idle_actions(
+    wait: Wait, kwargs: dict, expected: list[str]
+) -> None:
+    assert applicable(wait, **kwargs) == expected
+
+
+def _build_request(repo: str = "owner/repo", ticket_id: str = "42", source: str = "go-1") -> JobRequest:
+    return JobRequest(
+        repo=repo,
+        ticket_id=ticket_id,
+        action="build",
+        recipient="claude",
+        source_comment_id=source,
+        timeout_seconds=5400,
+    )
+
+
+def _snapshot_actions(db: Path, log: Path, ticket_id: str = "42", *, now: float = NOW) -> list[str]:
+    snapshot = collect_snapshot(db, log, now=now)
+    row = next(item for item in snapshot["tickets"] if item["ticket_id"] == ticket_id)
+    return list(row["actions"])
+
+
+def test_snapshot_and_wait_facts_gate_stopped_ticket_until_slot_release(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "42", state="building")
+        connection.commit()
+
+    queue.enqueue(_build_request(), dedupe_key="build:42:1")
+    pool = DevicePool(queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    job, _placed = claimed
+    assert queue.stop(job.id, actor="max").outcome == "stopped"
+
+    with queue.connect() as connection:
+        assert wait_facts(connection)[("owner/repo", "42")]["stopping"] is not None
+    assert _snapshot_actions(db, log) == ["close"]
+
+    assert pool.release(job.id, owner="claude") is True
+
+    with queue.connect() as connection:
+        assert wait_facts(connection)[("owner/repo", "42")]["stopping"] is None
+    assert _snapshot_actions(db, log) == ["retry", "close", "hand-off"]
+
+
+@pytest.mark.parametrize(("handoff_comment_id", "expected_state"), [
+    (None, "failed"),
+    ("ready-1", "done"),
+], ids=["failed", "done"])
+def test_leftover_slot_on_non_cancelled_job_does_not_gate_actions(
+    tmp_path: Path, handoff_comment_id: str | None, expected_state: str
+) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(
+            connection,
+            "owner/repo",
+            "42",
+            state="building",
+            stuck=1,
+            stuck_reason="job-failed-2",
+        )
+        connection.commit()
+
+    queue.enqueue(_build_request(), dedupe_key="build:42:1")
+    pool = DevicePool(queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    job, _placed = claimed
+    queue.finish(job.id, owner="claude", handoff_comment_id=handoff_comment_id)
+    assert pool.placement(job.id) is not None
+
+    with queue.connect() as connection:
+        job_state = connection.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()["state"]
+        assert job_state == expected_state
+        assert wait_facts(connection)[("owner/repo", "42")]["stopping"] is None
+    assert _snapshot_actions(db, log) == ["retry", "close", "hand-off"]
+
+
+def test_wait_facts_and_snapshot_without_device_slots_table(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        connection.execute(f"DROP TABLE IF EXISTS {SLOTS_TABLE}")
+        add_ticket(
+            connection,
+            "owner/repo",
+            "42",
+            state="building",
+            stuck=1,
+            stuck_reason=STOPPED_BY_APPROVER,
+        )
+        add_job(connection, "cancelled-42", repo="owner/repo", ticket_id="42", state="cancelled")
+        connection.commit()
+        assert wait_facts(connection)[("owner/repo", "42")]["stopping"] is None
+
+    assert _snapshot_actions(db, log) == ["retry", "close", "hand-off"]
+
+
+def test_stale_hand_off_from_snapshot_refused_while_cancelled_slot_held_then_succeeds(
+    tmp_path: Path,
+) -> None:
+    dispatcher, queue = max_dispatcher(tmp_path)
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    with queue.connect() as connection:
+        add_ticket(
+            connection,
+            "owner/repo",
+            "42",
+            state="building",
+            stuck=1,
+            stuck_reason=STOPPED_BY_APPROVER,
+        )
+        connection.commit()
+
+    prior = collect_snapshot(queue.path, log, now=100.0)
+    prior_row = next(item for item in prior["tickets"] if item["ticket_id"] == "42")
+    assert "hand-off" in prior_row["actions"]
+
+    queue.enqueue(_build_request(), dedupe_key="build:42:held")
+    pool = DevicePool(queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    job, _placed = claimed
+    assert queue.stop(job.id, actor="max").outcome == "stopped"
+
+    assert _snapshot_actions(queue.path, log, now=100.0) == ["close"]
+
+    posted = _post_from_snapshot(prior, "hand-off", "Taking over.")
+    dispatcher.process(ticket(comment("hand-off-held", posted, author="maxharris1", created_at=101)))
+
+    assert handled_outcome(queue, "hand-off-held") == "rejected-handoff-state"
+    assert workflow_state(queue) == "building"
+
+    assert pool.release(job.id, owner="claude") is True
+    assert _snapshot_actions(queue.path, log, now=100.0) == ["retry", "close", "hand-off"]
+
+    dispatcher.process(ticket(comment("hand-off-free", posted, author="maxharris1", created_at=102)))
+
+    assert handled_outcome(queue, "hand-off-free") == "handed-off"
+    assert workflow_state(queue) == "handed-off"

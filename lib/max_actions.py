@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, NOT_STARTED, TERMINAL_STATES
+from lib.queue import SLOTS_TABLE
 
 Why = Literal[
     "awaiting-ok",
@@ -114,14 +115,21 @@ def may_hand_off(
     return stuck and state not in TERMINAL_STATES and state not in ("handed-off", HANDED_OFF_EXTERNALLY)
 
 
-def applicable(wait: Wait | None, *, hand_off: bool, running: bool = False) -> list[ActionName]:
+def applicable(
+    wait: Wait | None,
+    *,
+    hand_off: bool,
+    running: bool = False,
+    stopping: bool = False,
+) -> list[ActionName]:
     if wait is None:
         return []
     return [
         name for name, spec in ACTIONS.items()
         if wait.why in spec.applies
         and (hand_off or name != "hand-off")
-        and not (running and spec.idle)
+        and not ((running or stopping) and spec.idle)
+        and not (stopping and name in ("retry", "hand-off"))
     ]
 
 
@@ -207,6 +215,16 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
         if "jobs" in tables
         else "NULL"
     )
+    stopping = (
+        f"""(SELECT 1 FROM jobs
+             JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
+             WHERE lower(jobs.repo) = state.repo
+               AND jobs.ticket_id = state.ticket_id
+               AND jobs.state = 'cancelled'
+             LIMIT 1)"""
+        if "jobs" in tables and SLOTS_TABLE in tables
+        else "NULL"
+    )
     facts: dict[tuple[str, str], dict[str, str | None]] = {}
     for row in connection.execute(
         f"""
@@ -218,6 +236,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
                {hold_reasons_col} AS hold_reasons,
                {stop} AS stop_comment_id,
                {running} AS running,
+               {stopping} AS stopping,
                {column("queue_hold_head")} AS queue_hold_head
         FROM ticket_state AS state
         {f'''LEFT JOIN ({parked}) AS parked
@@ -234,7 +253,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
             key: None if value is None else str(value)
             for key, value in zip(
                 ("question_id", "stuck_comment_id", "parked", "approve_comment_id",
-                 "hold_reasons", "stop_comment_id", "running", "queue_hold_head"),
+                 "hold_reasons", "stop_comment_id", "running", "stopping", "queue_hold_head"),
                 tuple(row)[2:],
             )
         }

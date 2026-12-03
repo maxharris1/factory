@@ -2528,14 +2528,19 @@ def _read_db(
                 queue_hold_head=facts.get("queue_hold_head"),
             )
             job_running = facts.get("running") is not None
+            job_stopping = facts.get("stopping") is not None
             acting = {
                 "wait": wait.as_dict() if wait else None,
                 "actions": max_actions.applicable(
                     wait,
                     hand_off=max_actions.may_hand_off(
-                        str(row["workflow_state"]), stuck, row["paused_action"], job_running,
+                        str(row["workflow_state"]),
+                        stuck,
+                        row["paused_action"],
+                        job_running or job_stopping,
                     ),
                     running=job_running,
+                    stopping=job_stopping,
                 ),
             }
             ticket_info[key] = TicketInfo(
