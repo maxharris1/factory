@@ -425,12 +425,28 @@ class WeeklyDigest:
 
 
 @dataclass(frozen=True)
+class ModelScorecardRow:
+    role: str
+    harness: str
+    model: str
+    effort: str
+    jobs: int
+    tickets: int
+    r1_approve_pct: float | None
+    avg_review_rounds: float | None
+    fail_pct: float | None
+    median_elapsed_seconds: float | None
+    shadow_usd_per_ticket: float | None
+
+
+@dataclass(frozen=True)
 class Metrics:
     values: tuple[tuple[str, MetricValue], ...]
     followups: tuple[FollowUp, ...] | Unrecorded = ()
     window: MetricWindow = MetricWindow()
     qa: Qa | Unrecorded = Qa((), 0, ())
     weekly_digest: WeeklyDigest = WeeklyDigest()
+    model_scorecard: tuple[ModelScorecardRow, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1270,6 +1286,7 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
             window=window,
             qa=_qa(connection, tables, window),
             weekly_digest=_weekly_digest(connection, window),
+            model_scorecard=_model_scorecard(connection, tables, window),
         )
     except sqlite3.DatabaseError as exc:
         raise EvalError(f"{db} is not a readable SQLite database: {exc}") from exc
@@ -1352,6 +1369,7 @@ def _metrics_payload(metrics: Metrics) -> dict[str, object]:
         ),
         "qa": qa_payload,
         "weekly_digest": asdict(metrics.weekly_digest),
+        "model_scorecard": [asdict(row) for row in metrics.model_scorecard],
     }
 
 
@@ -2797,3 +2815,197 @@ def _qa_link(row: _QaRow, pr: str) -> str:
     if row.link:
         return row.link
     return f"https://github.com/{row.repo}/pull/{row.job_pr or pr}#issuecomment-{row.comment_id}"
+
+
+_SCORECARD_ROLES = {"plan": "plan", "build": "build", "fix": "build", "review": "review"}
+_SCORECARD_ROLE_ORDER = {"plan": 0, "build": 1, "review": 2}
+
+
+class _ScorecardJob(NamedTuple):
+    ticket: tuple[str, str]
+    state: str
+    elapsed: float | None
+    shadow_usd: float | None
+
+
+class _ScorecardVerdict(NamedTuple):
+    round: int
+    approved: bool
+
+
+def _known_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if text and text.lower() != "unknown" else None
+
+
+def _parse_detail(raw: object) -> dict[str, object]:
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) and raw else {}
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _routed_slot(detail: dict[str, object], action: str) -> tuple[str | None, str | None, str | None]:
+    routing = detail.get("routing")
+    if not isinstance(routing, dict):
+        return None, None, None
+    if action == "review":
+        side, expected = "reviewer", routing.get("reviewer")
+    elif action == "plan" and _known_text(routing.get("planner")):
+        side, expected = "plan", routing.get("planner")
+    else:
+        side, expected = "builder", routing.get("builder")
+    return _known_text(expected), _known_text(routing.get(f"{side}_model")), _known_text(routing.get(f"{side}_effort"))
+
+
+def _finite_elapsed(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = float(value)
+        if 0.0 <= seconds < float("inf"):
+            return seconds
+    return None
+
+
+def _approval_comment_ids(connection: sqlite3.Connection, tables: set[str]) -> set[str]:
+    approvals: set[str] = set()
+    sources = (
+        ("ship_intents", {"comment_id"}, "SELECT comment_id FROM ship_intents WHERE comment_id IS NOT NULL", ()),
+        ("review_events", {"comment_id", "outcome"},
+         "SELECT comment_id FROM review_events WHERE outcome = ? AND comment_id IS NOT NULL", (HELD_APPROVE_OUTCOME,)),
+        ("ship_holds", {"approve_comment_id"},
+         "SELECT approve_comment_id FROM ship_holds WHERE approve_comment_id IS NOT NULL", ()),
+        ("verdict_acceptances", {"comment_id"},
+         "SELECT comment_id FROM verdict_acceptances WHERE comment_id IS NOT NULL", ()),
+    )
+    for table, required, sql, params in sources:
+        if table in tables and required <= _columns(connection, table):
+            approvals.update(str(row[0]) for row in connection.execute(sql, params))
+    return approvals
+
+
+def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], list[_ScorecardVerdict]]:
+    if "verdict_heads" not in tables:
+        return {}
+    cols = _columns(connection, "verdict_heads")
+    if not {"repo", "ticket_id", "comment_id"} <= cols:
+        return {}
+    approvals = _approval_comment_ids(connection, tables)
+    round_col = "review_round" if "review_round" in cols else "NULL"
+    verdict_col = "verdict" if "verdict" in cols else "NULL"
+    order = f"posted_at IS NULL, {epoch.sql('posted_at')}, rowid" if "posted_at" in cols else "rowid"
+    verdicts: dict[tuple[str, str], list[_ScorecardVerdict]] = defaultdict(list)
+    for repo, ticket_id, comment_id, review_round, verdict in connection.execute(
+        f"SELECT lower(repo), ticket_id, comment_id, {round_col}, {verdict_col} FROM verdict_heads ORDER BY {order}"
+    ):
+        rows = verdicts[(str(repo).lower(), str(ticket_id))]
+        round_no = (
+            review_round
+            if isinstance(review_round, int) and not isinstance(review_round, bool) and review_round > 0
+            else len(rows) + 1
+        )
+        verdict_text = verdict.strip().upper() if isinstance(verdict, str) else ""
+        approved = verdict_text == "APPROVE" if verdict_text else str(comment_id) in approvals
+        rows.append(_ScorecardVerdict(round_no, approved))
+    return verdicts
+
+
+def _model_scorecard(
+    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
+) -> tuple[ModelScorecardRow, ...]:
+    epoch.register(connection)
+    job_cols = _columns(connection, "jobs") if "jobs" in tables else set()
+    if not {"id", "repo", "ticket_id", "action", "state", "created_at"} <= job_cols:
+        return ()
+
+    has_job_detail = connection.execute(
+        "SELECT 1 FROM pragma_function_list WHERE name = 'job_detail' LIMIT 1"
+    ).fetchone() is not None
+    detail_col = (
+        "job_detail(j.id, j.detail)" if ("detail" in job_cols and has_job_detail)
+        else ("j.detail" if "detail" in job_cols else "NULL")
+    )
+    recipient_col = "j.recipient" if "recipient" in job_cols else "NULL"
+
+    exp_cols = _columns(connection, "job_exposure") if "job_exposure" in tables else set()
+    exp_join = "LEFT JOIN job_exposure e ON e.job_id = j.id" if "job_id" in exp_cols else ""
+    exp_fields = ", ".join(f"e.{c}" if exp_join and c in exp_cols else "NULL" for c in ("harness", "model", "effort"))
+
+    tel_cols = _columns(connection, "job_telemetry") if "job_telemetry" in tables else set()
+    tel_join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in tel_cols else ""
+    tel_present = "t.job_id IS NOT NULL" if tel_join else "0"
+    tel_fields = ", ".join(
+        f"t.{c}" if tel_join and c in tel_cols else "NULL"
+        for c in ("harness", "elapsed_seconds", "cost_usd", "cost_estimated",
+                  "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
+    )
+
+    clause, bounds = window.sql(epoch.sql("j.created_at"))
+    actions = tuple(_SCORECARD_ROLES)
+    marks = ", ".join("?" for _ in actions)
+    query = (
+        f"SELECT lower(j.repo), j.ticket_id, j.action, j.state, {recipient_col}, {detail_col}, "
+        f"{exp_fields}, {tel_present}, {tel_fields} FROM jobs j {exp_join} {tel_join} "
+        f"WHERE j.state IN ('done', 'failed') AND j.action IN ({marks}) AND {clause}"
+    )
+
+    groups: dict[tuple[str, str, str, str], list[_ScorecardJob]] = defaultdict(list)
+    for (
+        repo, ticket_id, action, state, recipient, raw_detail,
+        exp_harness, exp_model, exp_effort,
+        has_telemetry, tel_harness, elapsed_seconds, cost_usd, cost_estimated,
+        tokens_unknown, t_in, cached, t_out,
+    ) in connection.execute(query, (*actions, *bounds)):
+        detail = _parse_detail(raw_detail)
+        if detail.get("kind") == "merge-only":
+            continue
+        routed_harness, routed_model, routed_effort = _routed_slot(detail, str(action))
+        harness = _known_text(exp_harness) or _known_text(tel_harness) or _known_text(recipient) or routed_harness or "unknown"
+        if routed_harness and harness != "unknown" and routed_harness != harness:
+            routed_model = routed_effort = None
+        model = _known_text(exp_model) or routed_model or "unknown"
+        effort = _known_text(exp_effort) or routed_effort or "unknown"
+
+        shadow_usd: float | None = None
+        if has_telemetry:
+            c_in, c_cached, c_out = (0 if tokens_unknown else max(0, _count(n)) for n in (t_in, cached, t_out))
+            shadow_usd = resolve_cost(
+                _known_text(tel_harness) or harness, cost_usd, cost_estimated=cost_estimated,
+                tokens_unknown=tokens_unknown, tokens_in=c_in, tokens_cached=c_cached, tokens_out=c_out,
+            ).cost_usd
+
+        groups[(_SCORECARD_ROLES[str(action)], harness, model, effort)].append(
+            _ScorecardJob((str(repo).lower(), str(ticket_id)), str(state), _finite_elapsed(elapsed_seconds), shadow_usd)
+        )
+
+    if not groups:
+        return ()
+    verdicts = _scorecard_verdicts(connection, tables)
+    rows: list[ModelScorecardRow] = []
+    for (role, harness, model, effort), members in groups.items():
+        tickets = {job.ticket for job in members}
+        reviewed = [ticket for ticket in tickets if verdicts.get(ticket)]
+        r1_approve_pct = (
+            round(100.0 * sum(any(v.approved and v.round <= 1 for v in verdicts[t]) for t in reviewed) / len(reviewed), 4)
+            if reviewed else None
+        )
+        avg_review_rounds = (
+            round(sum(max(v.round for v in verdicts[t]) for t in reviewed) / len(reviewed), 4)
+            if reviewed else None
+        )
+        fail_pct = round(100.0 * sum(job.state == "failed" for job in members) / len(members), 4)
+        med = _median([job.elapsed for job in members if job.elapsed is not None])
+        median_elapsed = None if isinstance(med, NoRatio) else round(med, 4)
+        priced_usd = [job.shadow_usd for job in members if job.shadow_usd is not None]
+        priced_tickets = {job.ticket for job in members if job.shadow_usd is not None}
+        shadow_usd_per_ticket = round(sum(priced_usd) / len(priced_tickets), 4) if priced_tickets else None
+        rows.append(
+            ModelScorecardRow(
+                role, harness, model, effort, len(members), len(tickets),
+                r1_approve_pct, avg_review_rounds, fail_pct, median_elapsed, shadow_usd_per_ticket,
+            )
+        )
+    rows.sort(key=lambda row: (_SCORECARD_ROLE_ORDER.get(row.role, 99), row.harness, row.model, row.effort))
+    return tuple(rows)

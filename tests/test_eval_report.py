@@ -1,10 +1,12 @@
 import ast
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +18,7 @@ from lib.eval_report import (
     CHART_TRANSITIONS,
     NO_RATIO,
     EvalError,
+    ModelScorecardRow,
     build_metrics,
     build_report,
     percentile,
@@ -1397,3 +1400,215 @@ def test_digest_counts_preflight_retries_and_their_run_companions(tmp_path: Path
         "requeued-early-exit": 1, "usage-limit": 1,
     }
     assert _failure_counts(path, since="1970-01-01T00:01:42Z")["signed-out"] == 1
+
+
+def _seed_scorecard_schema(db: sqlite3.Connection) -> None:
+    db.executescript(
+        """
+        CREATE TABLE jobs (
+            id TEXT PRIMARY KEY, repo TEXT NOT NULL, ticket_id TEXT NOT NULL, action TEXT NOT NULL,
+            recipient TEXT, source_comment_id TEXT, head TEXT, state TEXT NOT NULL, detail TEXT, created_at REAL NOT NULL
+        );
+        CREATE TABLE job_exposure (job_id TEXT PRIMARY KEY, harness TEXT, model TEXT, effort TEXT);
+        CREATE TABLE job_telemetry (
+            job_id TEXT PRIMARY KEY, harness TEXT, started_at REAL DEFAULT 0, elapsed_seconds REAL,
+            tool_calls TEXT DEFAULT '{}', cost_usd REAL, cost_estimated INTEGER,
+            tokens_unknown INTEGER, tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER
+        );
+        CREATE TABLE verdict_heads (
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL,
+            head TEXT NOT NULL, review_round INTEGER, posted_at REAL, verdict TEXT
+        );
+        CREATE TABLE ship_intents (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL);
+        """
+    )
+
+
+def test_model_scorecard_aggregates_roles_dimensions_and_verdicts(tmp_path: Path) -> None:
+    path = tmp_path / "scorecard.db"
+    plan_detail = json.dumps({"routing": {"planner": "claude", "plan_model": "claude-opus-4-6", "plan_effort": "high"}})
+    build_detail = json.dumps({"routing": {"builder": "claude", "builder_model": "claude-sonnet-4-6", "builder_effort": "medium"}})
+    mismatched_review = json.dumps({"routing": {"reviewer": "gemini", "reviewer_model": "gemini-2.5-pro", "reviewer_effort": "low"}})
+    with sqlite3.connect(path) as db:
+        _seed_scorecard_schema(db)
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("p1", "Owner/Repo", "1", "plan", "claude", "done", plan_detail, 100.0),
+                ("b1", "owner/repo", "1", "build", "claude", "done", "{}", 110.0),
+                ("f1", "owner/repo", "1", "fix", "claude", "failed", "{}", 120.0),
+                ("b2", "owner/repo", "2", "build", "claude", "done", build_detail, 130.0),
+                ("r1", "owner/repo", "1", "review", "codex", "done", "{}", 140.0),
+                ("r2", "owner/repo", "2", "review", "codex", "done", "{}", 150.0),
+                ("r3", "owner/repo", "3", "review", "codex", "done", mismatched_review, 160.0),
+                ("skip-merge", "owner/repo", "1", "fix", "claude", "done", '{"kind":"merge-only"}', 125.0),
+                ("skip-queued", "owner/repo", "1", "build", "claude", "queued", "{}", 125.0),
+                ("skip-running", "owner/repo", "1", "build", "claude", "running", "{}", 125.0),
+                ("skip-cancelled", "owner/repo", "1", "build", "claude", "cancelled", "{}", 125.0),
+                ("skip-update", "owner/repo", "1", "update-from-main", "claude", "done", "{}", 125.0),
+                ("skip-before", "owner/repo", "9", "build", "claude", "done", build_detail, 99.0),
+                ("skip-after", "owner/repo", "10", "build", "claude", "done", build_detail, 201.0),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO job_exposure VALUES (?, ?, ?, ?)",
+            [
+                ("p1", "unknown", "UNKNOWN", " "),
+                ("b1", "claude", "claude-sonnet-4-6", "medium"),
+                ("f1", "claude", "claude-sonnet-4-6", "medium"),
+                ("r1", "codex", "gpt-5.4", "xhigh"),
+                ("r2", "codex", "gpt-5.4", "xhigh"),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO job_telemetry(job_id, harness, elapsed_seconds, cost_usd, cost_estimated, "
+            "tokens_unknown, tokens_in, tokens_cached, tokens_out) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("p1", "claude", 60.0, 1.25, 0, 0, 0, 0, 0),
+                ("b1", "claude", 120.0, 2.0, 0, 0, 0, 0, 0),
+                ("f1", "claude", 180.0, 1.0, 0, 0, 0, 0, 0),
+                ("b2", "claude", 240.0, None, None, 0, 1_000_000, 0, 0),
+                ("r1", "codex", 30.0, 0.5, 0, 0, 0, 0, 0),
+                ("r2", "codex", 90.0, 0.5, 0, 0, 0, 0, 0),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO verdict_heads VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("owner/repo", "1", "c1", "aaaa", 1, 145.0, "APPROVE"),
+                ("owner/repo", "2", "c2", "bbbb", None, 155.0, "REVISE"),
+                ("owner/repo", "2", "c3", "cccc", None, 165.0, None),
+            ],
+        )
+        db.execute("INSERT INTO ship_intents VALUES ('owner/repo', '2', 'c3')")
+
+    metrics = build_metrics(path, since="1970-01-01T00:01:40Z", until="1970-01-01T00:03:20Z")
+    expected = (
+        ModelScorecardRow("plan", "claude", "claude-opus-4-6", "high", 1, 1, 100.0, 1.0, 0.0, 60.0, 1.25),
+        ModelScorecardRow("build", "claude", "claude-sonnet-4-6", "medium", 3, 2, 50.0, 1.5, 33.3333, 180.0, 3.0),
+        ModelScorecardRow("review", "codex", "gpt-5.4", "xhigh", 2, 2, 50.0, 1.5, 0.0, 60.0, 0.5),
+        ModelScorecardRow("review", "codex", "unknown", "unknown", 1, 1, None, None, 0.0, None, None),
+    )
+    assert metrics.model_scorecard == expected
+    assert json.loads(render_metrics_json(metrics))["model_scorecard"] == [
+        dict(
+            role=r.role, harness=r.harness, model=r.model, effort=r.effort, jobs=r.jobs,
+            tickets=r.tickets, r1_approve_pct=r.r1_approve_pct, avg_review_rounds=r.avg_review_rounds,
+            fail_pct=r.fail_pct, median_elapsed_seconds=r.median_elapsed_seconds,
+            shadow_usd_per_ticket=r.shadow_usd_per_ticket,
+        )
+        for r in expected
+    ]
+
+
+def test_model_scorecard_zero_division_and_legacy_schema_guards(tmp_path: Path) -> None:
+    zero_db = tmp_path / "zeros.db"
+    with sqlite3.connect(zero_db) as db:
+        _seed_scorecard_schema(db)
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) "
+            "VALUES (?, 'owner/repo', ?, 'build', 'unknown', 'done', '{}', 100.0)",
+            [("j1", "1"), ("j2", "2"), ("j3", "3")],
+        )
+        db.executemany(
+            "INSERT INTO job_telemetry(job_id, harness, elapsed_seconds, cost_usd, cost_estimated, "
+            "tokens_unknown, tokens_in, tokens_cached, tokens_out) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [("j2", "unknown", -5.0, -2.0, 0, 1, 0, 0, 0), ("j3", "unknown", None, None, None, 0, 1000, 0, 0)],
+        )
+    assert build_metrics(zero_db).model_scorecard == (
+        ModelScorecardRow("build", "unknown", "unknown", "unknown", 3, 3, None, None, 0.0, None, None),
+    )
+
+    empty_db = tmp_path / "empty.db"
+    with sqlite3.connect(empty_db):
+        pass
+    empty_metrics = build_metrics(empty_db)
+    assert empty_metrics.model_scorecard == ()
+    assert json.loads(render_metrics_json(empty_metrics))["model_scorecard"] == []
+
+    legacy_db = tmp_path / "legacy.db"
+    with sqlite3.connect(legacy_db) as db:
+        db.executescript(
+            """
+            CREATE TABLE jobs (id, repo, ticket_id, action, recipient, source_comment_id, head, state, detail, created_at);
+            INSERT INTO jobs VALUES ('j1', 'owner/repo', '7', 'build', NULL, NULL, NULL, 'failed', NULL, '1970-01-01 00:01:40');
+            CREATE TABLE job_exposure (job_id, model);
+            INSERT INTO job_exposure VALUES ('j1', 'claude-opus-4-6');
+            CREATE TABLE verdict_heads (repo, ticket_id, comment_id, head);
+            INSERT INTO verdict_heads VALUES ('owner/repo', '7', 'c7', 'deadbeef');
+            CREATE TABLE ship_holds (repo, ticket_id, approve_comment_id);
+            INSERT INTO ship_holds VALUES ('owner/repo', '7', 'c7');
+            """
+        )
+    assert build_metrics(legacy_db).model_scorecard == (
+        ModelScorecardRow("build", "unknown", "claude-opus-4-6", "unknown", 1, 1, 100.0, 1.0, 100.0, None, None),
+    )
+
+
+def test_model_scorecard_negative_token_guards(tmp_path: Path) -> None:
+    path = tmp_path / "negative_tokens.db"
+    with sqlite3.connect(path) as db:
+        _seed_scorecard_schema(db)
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) "
+            "VALUES (?, 'owner/repo', ?, 'build', 'claude', 'done', '{}', 100.0)",
+            [("all-neg", "1"), ("cached-gt-in", "2"), ("mixed", "3")],
+        )
+        db.executemany(
+            "INSERT INTO job_exposure VALUES (?, 'claude', ?, 'medium')",
+            [("all-neg", "model-all-neg"), ("cached-gt-in", "model-cached-gt-in"), ("mixed", "model-mixed")],
+        )
+        db.executemany(
+            "INSERT INTO job_telemetry(job_id, harness, elapsed_seconds, cost_usd, cost_estimated, "
+            "tokens_unknown, tokens_in, tokens_cached, tokens_out) VALUES (?, 'claude', 10.0, NULL, NULL, 0, ?, ?, ?)",
+            [
+                ("all-neg", -500, -100, -50),
+                ("cached-gt-in", 200_000, 1_000_000, -50_000),
+                ("mixed", -1_000_000, -200_000, 100_000),
+            ],
+        )
+    rows = {row.model: row for row in build_metrics(path).model_scorecard}
+    assert rows["model-all-neg"].shadow_usd_per_ticket is None
+    assert rows["model-cached-gt-in"].shadow_usd_per_ticket == 0.3
+    assert rows["model-mixed"].shadow_usd_per_ticket == 1.5
+
+
+def test_model_scorecard_reads_sidecar_detail_strictly_read_only(tmp_path: Path) -> None:
+    from lib import job_detail
+
+    state_dir = tmp_path / "ro"
+    state_dir.mkdir()
+    path = state_dir / "orch.db"
+    routing = {"routing": {"builder": "claude", "builder_model": "claude-opus-4-6", "builder_effort": "high"}}
+    job_detail.write(state_dir, "j1", routing)
+    stored = json.dumps({"spilled": ["routing"]})
+    with sqlite3.connect(path) as db:
+        _seed_scorecard_schema(db)
+        db.execute(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) "
+            "VALUES ('j1', 'owner/repo', '1', 'build', 'claude', 'done', ?, 100.0)",
+            (stored,),
+        )
+        db.execute(
+            "INSERT INTO job_telemetry(job_id, harness, elapsed_seconds, cost_usd, cost_estimated, "
+            "tokens_unknown, tokens_in, tokens_cached, tokens_out) VALUES ('j1', 'claude', 42.0, 0.75, 0, 0, 0, 0, 0)"
+        )
+
+    before_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    before_entries = sorted(p.relative_to(state_dir).as_posix() for p in state_dir.rglob("*"))
+    path.chmod(stat.S_IRUSR)
+    state_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        payload = json.loads(render_metrics_json(build_metrics(path)))
+        assert payload["model_scorecard"] == [
+            dict(
+                role="build", harness="claude", model="claude-opus-4-6", effort="high",
+                jobs=1, tickets=1, r1_approve_pct=None, avg_review_rounds=None,
+                fail_pct=0.0, median_elapsed_seconds=42.0, shadow_usd_per_ticket=0.75,
+            )
+        ]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == before_sha
+        assert sorted(p.relative_to(state_dir).as_posix() for p in state_dir.rglob("*")) == before_entries
+    finally:
+        state_dir.chmod(stat.S_IRWXU)
+        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
