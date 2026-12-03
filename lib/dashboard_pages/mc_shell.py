@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import NamedTuple
 
+from lib import dashboard_accounts
 from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
 from lib.dashboard_pages.common import _e, duration
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, waiting_rows
@@ -18,6 +19,7 @@ from lib.dashboard_pages.shell import _band, document, px_strip
 from lib.dashboard_pages.story import story_main
 from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
+from lib.machines_yml import ACCOUNT_ID, DEVICE_NAME, EXTERNAL
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
 MAINS = {"inbox": inbox_main, "backlog": backlog.backlog_main, "machine": machine.main, "accounts": accounts.main,
@@ -79,7 +81,11 @@ MC_PAGES = (
 BUILT_SCREENS = frozenset(p.name for p in MC_PAGES if p.main is not None)
 CSS = read_asset("css/mc_shell.css") + "".join(p.css for p in MC_PAGES)
 SCRIPT = (
-    read_asset("js/mc_shell.js").replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
+    read_asset("js/mc_shell.js")
+    .replace("__MC_SHIPPED_WINDOW__", str(SHIPPED_WINDOW_SECONDS))
+    .replace("__MC_ACCOUNT_ID__", ACCOUNT_ID.pattern)
+    .replace("__MC_DEVICE_NAME__", DEVICE_NAME.pattern)
+    .replace("__MC_EXTERNAL__", EXTERNAL)
     + "".join(p.script for p in MC_PAGES)
 )
 
@@ -121,7 +127,7 @@ def _pulse_link(metric: str, href: str, text: str, cls: str = "") -> str:
     return f'<a{cls} href="{href}" data-metric="{metric}">{text}</a>'
 
 
-def _pulse(pulse: Pulse) -> str:
+def _pulse(pulse: Pulse, account_count: int) -> str:
     lead = [
         _pulse_link("working", "floor.html", f"<b>{pulse.working}</b> working"),
         _pulse_link("waiting", "floor.html", f"<b>{pulse.waiting}</b> waiting"),
@@ -132,10 +138,11 @@ def _pulse(pulse: Pulse) -> str:
         runner = " for a runner" if stage.runner else ""
         lead.append(_pulse_link("slowest", "floor.html", f"{BLOCK}slowest point: {_e(stage.stage)} · {stage.waiting} "
                                                          f"waiting {_e(duration(stage.seconds))}{runner}"))
-    return '<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">' + "".join(lead) + _waits(pulse) + "</nav>"
+    return ('<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">'
+            + "".join(lead) + _waits(pulse, account_count) + "</nav>")
 
 
-def _waits(pulse: Pulse) -> str:
+def _waits(pulse: Pulse, account_count: int = 0) -> str:
     waits = [_pulse_link("you", "inbox.html", f"you <b>{pulse.you}</b>", "hot" if pulse.you else "")]
     if pulse.driver is not None:
         waits.append(_pulse_link("driver", "inbox.html", f"driver <b>{pulse.driver}</b>"))
@@ -143,14 +150,16 @@ def _waits(pulse: Pulse) -> str:
         waits.append(_pulse_link("machine", "machine.html", f"{BLOCK}machine <b>{pulse.down} down</b>", "down"))
     else:
         waits.append(_pulse_link("machine", "machine.html", f"machine {'unknown' if pulse.down is None else 'ok'}"))
+    if account_count:
+        waits.append(_pulse_link("accounts", "accounts.html", f"accounts <b>{account_count}</b>", "hot"))
     return '<span class="mc-waits"><span class="mc-waits-on">waits on</span>' + "".join(waits) + "</span>"
 
 
-def _inbox_link(count: int) -> str:
+def _inbox_badge(count: int) -> str:
     say = f", {count} waiting on you" if count else ""
     hidden = "" if count else " hidden"
     return (
-        f'Inbox<span class="vh" id="mc-inbox-say">{say}</span>'
+        f'<span class="vh" id="mc-inbox-say">{say}</span>'
         f'<span class="mc-n" id="mc-inbox-n"{hidden} aria-hidden="true">{count}</span>'
     )
 
@@ -179,9 +188,11 @@ def _mc_tabs(pulse: Pulse, page: McPage) -> str:
 
 def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
     current = ' aria-current="page"'
+    account_count = dashboard_accounts.attention_count(snapshot.get("accounts") or [])
+    badges = {"inbox": _inbox_badge(pulse.you), "machine": machine.attention_badge("mc-machine", account_count)}
     links = "".join(
         f'<a href="{href}"{current if key == page.nav else ""}>'
-        f'{_inbox_link(pulse.you) if key == "inbox" else label}</a>'
+        f'{label}{badges.get(key, "")}</a>'
         for key, label, href in MC_NAV
     )
     return (
@@ -190,7 +201,7 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
         f'<span class="caret" id="caret" aria-hidden="true">{px_strip("caret", state="link-boot", height=12)}'
         "</span></a>"
         f'<nav class="mc-nav" id="mc-nav" aria-label="Pages">{links}</nav>'
-        '<a class="mc-find" id="mc-find" href="tickets.html" aria-keyshortcuts="/">'
+        '<a class="mc-find" id="mc-find" href="tickets.html?focus=search" aria-keyshortcuts="/">'
         'Find a ticket<kbd aria-hidden="true">/</kbd></a>'
         '<div class="link boot" id="link" role="status" aria-live="polite">'
         '<span class="dot" aria-hidden="true"></span>'
@@ -201,7 +212,7 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
         '<div class="fresh-bar" id="fresh-bar" hidden><span class="fresh-blk" aria-hidden="true"></span>'
         '<b id="fresh-head" aria-hidden="true"></b><span id="fresh-text" aria-hidden="true"></span>'
         '<span class="vh" id="fresh-say" role="alert"></span></div>'
-        f"{_pulse(pulse) if page.pulse else line}"
+        f"{_pulse(pulse, account_count) if page.pulse else line}"
         "</header>"
     )
 

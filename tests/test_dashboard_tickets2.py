@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,7 +16,7 @@ from lib.dashboard_page import render_page
 from lib.dashboard_pages import backlog, mc_shell, tickets, tickets2
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages.shell import LIVE_PAGES, px_job_strip, px_strip
-from tests.test_dashboard import NOW, add_feeder_item, add_ticket
+from tests.test_dashboard import NOW, add_feeder_item, add_ticket, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _history, needs_node, run_harness
 from tests.test_dashboard_layout import seeded as seed_db
@@ -114,18 +117,27 @@ def _panel_body(html: str) -> str:
 
 def _panel_views(html: str) -> str:
     match = re.search(
-        r'<div class="mc-tk-views" id="mc-tk-views" role="group" aria-label="View">(.*?)</div>'
-        r'<div class="mc-tk-body"',
+        r'<span class="mc-tk-views" id="mc-tk-views" role="group" aria-label="View">(.*?)</span>',
         html,
         flags=re.S,
     )
-    assert match, "tickets.html renders #mc-tk-views before #mc-tk-body"
+    assert match, "tickets.html renders #mc-tk-views inside #mc-tk-open heading"
     return match.group(1)
 
 
-def _panel_count(html: str) -> str:
-    match = re.search(r'<span class="count" id="mc-tk-count">([^<]*)</span>', html)
-    assert match, "tickets.html renders #mc-tk-count"
+def _panel_count(html: str, ident: str = "mc-tk-count") -> str:
+    match = re.search(rf'<span(?: class="[^"]*")? id="{re.escape(ident)}">([^<]*)</span>', html)
+    assert match, f"tickets.html renders #{ident}"
+    return match.group(1)
+
+
+def _div_body(html: str, ident: str) -> str:
+    match = re.search(
+        rf'<div class="[^"]*" id="{re.escape(ident)}">(.*?)</div></section>',
+        html,
+        flags=re.S,
+    )
+    assert match, f"tickets.html renders #{ident}"
     return match.group(1)
 
 
@@ -229,24 +241,188 @@ def test_every_board_card_leads_with_one_strip_by_kind_and_table_rows_have_none(
         return f"mc-tk-maxharris1/cleffy#{ticket_id}"
 
     assert strips == {
-        "101": px_strip(key("101"), state="stuck", height=8),
-        "100": px_strip(key("100"), effect="static", tint="#ff9e64", height=8),
-        "99": px_strip(key("99"), effect="static", tint="#ff9e64", height=8),
-        "3": px_strip(key("3"), effect="conveyor", tint="bot", bot="grok", still=True, height=8),
-        "1": px_job_strip(running["1"], height=8),
-        "2": px_job_strip(running["2"], height=8),
-        **{str(i): px_strip(key(str(i)), state="unknown", height=8) for i in range(4, 9)},
+        "101": px_strip(key("101"), state="stuck", height=6),
+        "100": px_strip(key("100"), effect="static", tint="#ff9e64", height=6),
+        "99": px_strip(key("99"), effect="static", tint="#ff9e64", height=6),
+        "3": px_strip(key("3"), effect="conveyor", tint="bot", bot="grok", still=True, height=6),
+        "1": px_job_strip(running["1"], height=6),
+        "2": px_job_strip(running["2"], height=6),
+        **{str(i): px_strip(key(str(i)), state="unknown", height=6) for i in range(4, 9)},
     }
     assert 'data-px-key="job-' in strips["1"] and 'data-still="true"' in strips["3"]
 
 
+def _folded_snapshot(base: dict) -> dict:
+    snap = copy.deepcopy(base)
+    now = snap["generated_at_epoch"]
+    template = next(row for row in base["tickets"] if row["state"] == "building")
+    job = next(row for row in base["running"] if row["job_state"] == "running")
+
+    open_rows = [
+        dict(
+            template,
+            repo="maxharris1/cleffy" if i % 2 else "maxharris1/factory",
+            ticket_id=str(300 + i),
+            source=f"#{300 + i}",
+            pr=str(400 + i) if i % 3 == 0 else None,
+            title=None if i == 1 else f"Open ticket feature {i}",
+            state="building" if i <= 10 else ("review" if i <= 13 else "waiting-max"),
+            stuck=False,
+            wait={"why": "question", "comment_id": None, "detail": None} if i > 13 else None,
+            waiting_on=None,
+            state_age_seconds=120 * i,
+            round=i % 4,
+            ci_wait=None,
+            shipped_at=None,
+            shipped_how=None,
+        )
+        for i in range(1, 17)
+    ]
+    open_rows.append(
+        dict(
+            template,
+            repo="maxharris1/cleffy",
+            ticket_id="390",
+            source="#390",
+            pr="490",
+            title="Stopped build needs review",
+            state="building",
+            stuck=True,
+            wait={"why": "stuck", "comment_id": None, "detail": None},
+            waiting_on=None,
+            state_age_seconds=5000,
+            round=2,
+            ci_wait=None,
+            shipped_at=None,
+            shipped_how=None,
+        )
+    )
+    shipped_rows = [
+        dict(
+            template,
+            repo="maxharris1/cleffy" if i <= 8 else "maxharris1/factory",
+            ticket_id=str(500 + i),
+            source=f"#{500 + i}",
+            pr=str(600 + i),
+            title=f"Shipped deliverable {i}",
+            state="handed-off" if i % 4 == 0 else "merged",
+            stuck=False,
+            wait=None,
+            waiting_on=None,
+            state_age_seconds=None,
+            round=i % 3,
+            ci_wait=None,
+            shipped_at=now - (i * 600),
+            shipped_how="handed-off" if i % 4 == 0 else "merged",
+        )
+        for i in range(1, 13)
+    ]
+    snap["tickets"] = open_rows + shipped_rows
+    snap["running"] = [
+        dict(
+            job,
+            job="j-fold-run",
+            repo="maxharris1/cleffy",
+            ticket_id="301",
+            action="review",
+            recipient="codex",
+            device="mac",
+            job_state="running",
+            stale_cause=None,
+            overdue=False,
+            round="2/3",
+            elapsed_seconds=250,
+        )
+    ]
+    snap["queued"] = []
+    snap["stuck"]["tickets"] = [
+        {"repo": "maxharris1/cleffy", "ticket_id": "390", "reason": "job-failed-2"}
+    ]
+
+    def _same_path_thread(repo: str, tid: str, bot: str, plan_age: int, stop_age: int) -> dict:
+        return {
+            "repo": repo,
+            "ticket_id": tid,
+            "source": f"#{tid}",
+            "pr": None,
+            "handoffs": [
+                {"action": "plan", "recipient": bot, "kind": "handoff", "age_seconds": plan_age},
+            ],
+            "verdicts": [
+                {"seq": 1, "kind": "routed", "chip": "routed", "outcome": "queued-plan",
+                 "words": "sent to plan", "age_seconds": plan_age + 300},
+                {"seq": 2, "kind": "rejected", "chip": "rejected", "outcome": "auto-split",
+                 "words": "auto-split", "age_seconds": stop_age},
+            ],
+            "now": {"kind": "stopped", "state": "abandoned", "stopped_in": "plan-check",
+                    "age_seconds": stop_age, "how": None, "waiting_on": None},
+        }
+
+    snap["relay"] = {
+        "tracked": len(snap["tickets"]),
+        "threads": [
+            _same_path_thread("maxharris1/cleffy", "302", "claude", 3900, 3600),
+            {
+                "repo": "maxharris1/cleffy",
+                "ticket_id": "301",
+                "source": "#301",
+                "pr": "401",
+                "handoffs": [
+                    {"action": "plan", "recipient": "claude", "kind": "handoff", "age_seconds": 1200},
+                ],
+                "verdicts": [
+                    {"seq": 1, "kind": "routed", "chip": "routed", "outcome": "queued-plan",
+                     "words": "sent to plan", "age_seconds": 1500},
+                    {"seq": 2, "kind": "rejected", "chip": "rejected", "outcome": "auto-split",
+                     "words": "auto-split", "age_seconds": 900},
+                ],
+                "now": {"kind": "idle", "state": "review", "stopped_in": None,
+                        "age_seconds": 250, "how": None, "waiting_on": None},
+            },
+            _same_path_thread("maxharris1/cleffy", "303", "codex", 7500, 7200),
+            _same_path_thread("maxharris1/factory", "304", "cursor", 14700, 14400),
+            {
+                "repo": "maxharris1/factory",
+                "ticket_id": "305",
+                "source": "#305",
+                "pr": None,
+                "handoffs": [
+                    {"action": "build", "recipient": "claude", "kind": "handoff", "age_seconds": 2000},
+                ],
+                "verdicts": [
+                    {"seq": 1, "kind": "routed", "chip": "routed", "outcome": "queued-build",
+                     "words": "sent to build", "age_seconds": 2100},
+                ],
+                "now": {"kind": "idle", "state": "awaiting-ok", "stopped_in": None,
+                        "age_seconds": 1800, "how": None, "waiting_on": "alice"},
+            },
+            {
+                "repo": "maxharris1/cleffy",
+                "ticket_id": "501",
+                "source": "#501",
+                "pr": "601",
+                "handoffs": [
+                    {"action": "fix", "recipient": "claude", "kind": "handoff", "age_seconds": 800},
+                    {"action": "done wake", "recipient": "grok", "kind": "bot_to_bot", "age_seconds": 620},
+                ],
+                "verdicts": [],
+                "now": {"kind": "shipped", "state": "merged", "stopped_in": None,
+                        "age_seconds": 600, "how": "merged", "waiting_on": None},
+            },
+        ],
+    }
+    return snap
+
+
 @needs_node
-@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "overflow", "strips", "no_chart"])
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "overflow", "strips", "no_chart", "folded"])
 def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, seeded: dict, case: str) -> None:
     if case == "overflow":
         snapshot = _overflow_snapshot(seeded)
     elif case == "strips":
         snapshot = _strips_snapshot(seeded)
+    elif case == "folded":
+        snapshot = _folded_snapshot(seeded)
     elif case == "no_chart":
         snapshot = copy.deepcopy(seeded)
         snapshot["statechart"] = None
@@ -256,7 +432,11 @@ def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, 
     script = render_static_assets(snapshot)["app.js"]
     out = run_harness(
         tmp_path, POLL_HARNESS, script, snapshot, "tickets",
-        ["mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states"], [],
+        [
+            "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+            "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body",
+        ],
+        [],
     )
     server_html = render_page(snapshot, "tickets.html")
     assert out["text"]["mc-tk-count"] == _panel_count(server_html)
@@ -264,6 +444,9 @@ def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, 
     assert out["html"]["mc-tk-states"] == _group(server_html, "mc-tk-states")
     assert out["html"]["mc-tk-views"] == _panel_views(server_html)
     assert out["html"]["mc-tk-body"] == _panel_body(server_html)
+    assert out["text"]["mc-tk-shipped-count"] == _panel_count(server_html, "mc-tk-shipped-count")
+    assert out["html"]["mc-tk-shipped-body"] == _div_body(server_html, "mc-tk-shipped-body")
+    assert out["html"]["mc-tk-log-body"] == _div_body(server_html, "mc-tk-log-body")
 
 
 @needs_node
@@ -534,8 +717,8 @@ def test_ac1_each_open_ticket_appears_once_on_the_board_and_once_in_the_table(
     )
     assert len(expected) == len(set(expected))
     body = _panel_body(render_page(snapshot, "tickets.html"))
-    board_match = re.search(r'<div class="mc-tk-board" data-pane="board">(.*?)<table', body, flags=re.S)
-    table_match = re.search(r'<table class="mc-tk-table" data-pane="table">(.*?)</table>', body, flags=re.S)
+    board_match = re.search(r'<div class="mc-tk-board" data-pane="board">(.*?)<div class="mc-tk-table-pane"', body, flags=re.S)
+    table_match = re.search(r'<table class="mc-tk-table">(.*?)</table>', body, flags=re.S)
     assert board_match and table_match, body
     on_board = sorted(re.findall(r'data-ticket="([^"]*)"', board_match.group(1)))
     in_table = sorted(re.findall(r'data-ticket="([^"]*)"', table_match.group(1)))
@@ -543,16 +726,17 @@ def test_ac1_each_open_ticket_appears_once_on_the_board_and_once_in_the_table(
     assert in_table == expected
     assert sorted(re.findall(r'data-row="([^"]*)"', table_match.group(1))) == expected
     if not expected:
-        assert '<tr><td class="mc-tk-empty" colspan="4">no open tickets</td></tr>' in table_match.group(1)
+        assert '<tr class="mc-tk-empty-row"><td class="mc-tk-empty" colspan="6">no open tickets</td></tr>' in table_match.group(1)
 
 
 def test_server_renders_the_view_toggle_with_board_pressed(seeded: dict) -> None:
     for snapshot in (seeded, dict(copy.deepcopy(seeded), statechart=None)):
         html = render_pages(snapshot)["tickets.html"]
         assert _panel_views(html) == (
-            '<button class="mc-tk-view" type="button" data-tk-view="board" aria-pressed="true">Board</button>'
-            '<button class="mc-tk-view" type="button" data-tk-view="table" aria-pressed="false">Table</button>'
+            '<button class="mc-tk-view" type="button" data-tk-view="board" aria-pressed="true">board</button>'
+            '<button class="mc-tk-view" type="button" data-tk-view="table" aria-pressed="false">table</button>'
         )
+        assert html.index('id="mc-tk-views"') < html.index('</h2>', html.index('id="mc-tk-open"'))
 
 
 def _views(out: dict) -> list[dict]:
@@ -649,7 +833,7 @@ def counted(tmp_path_factory: pytest.TempPathFactory) -> dict:
 
 
 def _group(html: str, ident: str) -> str:
-    match = re.search(rf'<div class="[^"]*" id="{ident}" role="group" aria-label="\w+">(.*?)</div>', html)
+    match = re.search(rf'<div class="[^"]*" id="{ident}" role="group" aria-label="[^"]+">(.*?)</div>', html)
     assert match, ident
     return match.group(1)
 
@@ -885,3 +1069,494 @@ def test_a_project_chip_clicked_before_the_first_poll_answers_still_filters(tmp_
     shown = set(re.findall(r'data-card="([^"]*)"', out["html"]["mc-tk-body"]))
     assert shown and all(key.startswith(project + "#") for key in shown)
     assert _shown_counts(out["html"]["mc-tk-states"]) == _file_counts(_written(tmp_path, counted), project)
+
+
+ARTBOARD_SAMPLES = (
+    "1,604", "1,364", "1,348", "1,354",
+    "AUT-2285", "AUT-2283", "AUT-2478", "AUT-2287", "AUT-2129", "AUT-2281", "AUT-2550", "AUT-1971",
+    "factory#2112", "factory#2092", "factory#1587", "factory#2045", "factory#2125", "factory#786",
+    "PR #2131", "PR #1507", "Ten planned", "factory#470", "[title]", "maxharris1", "12 tickets, same path",
+)
+
+
+def _visible_text(markup: str) -> str:
+    clean = re.sub(r"<script\b[^>]*>.*?</script>", "", markup, flags=re.S)
+    clean = re.sub(r"<style\b[^>]*>.*?</style>", "", clean, flags=re.S)
+    return re.sub(r"<[^>]+>", " ", clean)
+
+
+def test_ac5_folded_log_groups_identical_non_running_paths_and_lists_tickets(seeded: dict) -> None:
+    snap = _folded_snapshot(seeded)
+    html = render_page(snap, "tickets.html")
+    log_body = _div_body(html, "mc-tk-log-body")
+    shipped_body = _div_body(html, "mc-tk-shipped-body")
+    assert "<canvas" not in log_body and "<canvas" not in shipped_body
+
+    folds = re.findall(r'<details class="mc-tk-fold" data-fold="[^"]*">(.*?)</details>', log_body, flags=re.S)
+    assert len(folds) == 1
+    fold = folds[0]
+    assert "3 tickets, same path" in fold
+    assert "1h 00m to 4h 00m ago" in fold
+    summary_text = _visible_text(re.search(r"<summary[^>]*>(.*?)</summary>", fold, flags=re.S).group(1))
+    for bot in ("claude", "codex", "cursor"):
+        assert bot not in summary_text
+    for repo, tid in (("maxharris1/cleffy", "302"), ("maxharris1/cleffy", "303"), ("maxharris1/factory", "304")):
+        href = ticket_page_href({"repo": repo, "ticket_id": tid})
+        assert f'href="{href}"' in fold
+        assert f'data-ticket="{repo}#{tid}"' in fold
+
+    unfolded = re.findall(r'<div class="mc-tk-log-row" data-thread="([^"]+)">', log_body)
+    assert unfolded == [
+        "maxharris1/cleffy#301",
+        "maxharris1/factory#305",
+        "maxharris1/cleffy#501",
+    ]
+    assert "maxharris1" not in _visible_text(log_body)
+    assert "on alice" in _visible_text(log_body)
+
+
+@needs_node
+def test_ac5_log_filters_project_and_search_narrow_and_refold_the_log(tmp_path: Path, seeded: dict) -> None:
+    snap = _folded_snapshot(seeded)
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body", "mc-tk-search",
+    ]
+    out_needs = run_harness(
+        tmp_path / "needs", POLL_HARNESS, script, snap, "tickets", ids,
+        [["press", ["data-tk-log", "needs"]]],
+    )
+    assert "3 tickets, same path" in out_needs["html"]["mc-tk-log-body"]
+    assert re.findall(r'data-thread="([^"]+)"', out_needs["html"]["mc-tk-log-body"]) == ["maxharris1/factory#305"]
+
+    out_shipped = run_harness(
+        tmp_path / "shipped", POLL_HARNESS, script, snap, "tickets", ids,
+        [["press", ["data-tk-log", "shipped"]]],
+    )
+    assert "tickets, same path" not in out_shipped["html"]["mc-tk-log-body"]
+    assert re.findall(r'data-thread="([^"]+)"', out_shipped["html"]["mc-tk-log-body"]) == ["maxharris1/cleffy#501"]
+
+    out_wakes = run_harness(
+        tmp_path / "wakes", POLL_HARNESS, script, snap, "tickets", ids,
+        [["press", ["data-tk-log", "wakes"]]],
+    )
+    assert re.findall(r'data-thread="([^"]+)"', out_wakes["html"]["mc-tk-log-body"]) == ["maxharris1/cleffy#501"]
+
+    out_proj = run_harness(
+        tmp_path / "proj", POLL_HARNESS, script, snap, "tickets", ids,
+        [["press", ["data-tk-project", "maxharris1/cleffy"]]],
+    )
+    assert "2 tickets, same path" in out_proj["html"]["mc-tk-log-body"]
+    assert "maxharris1/factory#304" not in out_proj["html"]["mc-tk-log-body"]
+
+    out_search = run_harness(
+        tmp_path / "search", POLL_HARNESS, script, snap, "tickets", ids,
+        [["focus", ["id", "mc-tk-search"]], ["type", "deliverable 1"]],
+    )
+    assert re.findall(r'data-thread="([^"]+)"', out_search["html"]["mc-tk-log-body"]) == ["maxharris1/cleffy#501"]
+
+
+@needs_node
+def test_shipped_shelf_and_interactive_state_filters(tmp_path: Path, seeded: dict) -> None:
+    snap = _folded_snapshot(seeded)
+    html = render_page(snap, "tickets.html")
+    assert _panel_count(html, "mc-tk-shipped-count") == "12 · 9 merged · 3 handed off"
+    shipped_body = _div_body(html, "mc-tk-shipped-body")
+    assert shipped_body.count('class="mc-tk-tile"') == 12
+    assert '<summary class="mc-tk-btn">2 earlier</summary>' in shipped_body
+
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-shipped", "mc-tk-log-filters", "mc-tk-log-body",
+    ]
+    out_stopped = run_harness(
+        tmp_path / "stopped", POLL_HARNESS, script, snap, "tickets", ids,
+        [["press", ["data-tk-state", "stopped"]]],
+    )
+    phases = re.findall(r'data-phase="([^"]+)"', out_stopped["html"]["mc-tk-body"])
+    assert phases == ["Stop"]
+    assert re.findall(r'data-row="([^"]+)"', out_stopped["html"]["mc-tk-body"]) == ["maxharris1/cleffy#390"]
+
+    harness_open = POLL_HARNESS.replace(
+        "    } else if (kind === 'poll') {",
+        "    } else if (kind === 'earlier-open') {\n"
+        "      const det = find(ids['mc-tk-shipped-body'], n => n.attrs['data-earlier'] === '1');\n"
+        "      steps.push({earlierOpen: !!(det && det.open)});\n"
+        "    } else if (kind === 'poll') {",
+    )
+    out_shipped = run_harness(
+        tmp_path / "shipped-btn", harness_open, script, snap, "tickets", ids,
+        [["earlier-open", None], ["press", ["data-tk-state", "shipped"]], ["earlier-open", None]],
+    )
+    assert out_shipped["steps"] == [{"earlierOpen": False}, {"earlierOpen": True}]
+
+
+@needs_node
+def test_table_renders_six_columns_no_title_recorded_and_more_button(tmp_path: Path, seeded: dict) -> None:
+    snap = _folded_snapshot(seeded)
+    html = render_page(snap, "tickets.html")
+    body = _panel_body(html)
+    table_match = re.search(r'<table class="mc-tk-table">(.*?)</table>', body, flags=re.S)
+    assert table_match
+    headers = re.findall(r"<th[^>]*>([^<]*)</th>", table_match.group(1))
+    assert headers == ["ticket", "what it is", "where it is", "waiting on", "round", "in this state"]
+    assert "no title recorded" in table_match.group(1)
+    assert "[title]" not in body
+    all_rows = re.findall(r'<tr class="mc-tk-row[^"]*" data-row="([^"]+)"( hidden)?>', table_match.group(1))
+    assert len(all_rows) == 17
+    assert sum(1 for _k, h in all_rows if not h) == 14
+    assert sum(1 for _k, h in all_rows if h) == 3
+    assert 'data-tk-tmore="1">3 more</button>' in body
+
+    later = copy.deepcopy(snap)
+    later["generated_at_epoch"] += 5
+    script = render_static_assets(snap)["app.js"]
+    out = run_harness(
+        tmp_path, POLL_HARNESS, script, snap, "tickets",
+        ["mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states"],
+        [["press", ["data-tk-tmore", "1"]], ["poll", later]],
+    )
+    expanded = re.findall(r'<tr class="mc-tk-row[^"]*" data-row="([^"]+)"( hidden)?>', out["html"]["mc-tk-body"])
+    assert len(expanded) == 17 and all(not h for _k, h in expanded)
+    assert 'data-tk-tmore="1"' not in out["html"]["mc-tk-body"]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["seeded", "empty", "busy", "folded"])
+def test_ac7_no_artboard_sample_placeholder_or_new_tag_is_rendered(
+    tmp_path: Path, request, seeded: dict, case: str
+) -> None:
+    snap = _folded_snapshot(seeded) if case == "folded" else request.getfixturevalue(case)
+    server_html = render_page(snap, "tickets.html")
+    server_text = _visible_text(server_html)
+    assert not re.search(r"\[[^\]]*\]", server_text), (case, re.search(r"\[[^\]]*\]", server_text))
+    assert not re.search(r"\bNEW\b", server_text), case
+    for sample in ARTBOARD_SAMPLES:
+        assert sample not in server_text, (case, sample)
+
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body",
+    ]
+    out = run_harness(tmp_path, POLL_HARNESS, script, snap, "tickets", ids, [])
+    script_text = " ".join(
+        [out["text"][k] for k in ("mc-tk-count", "mc-tk-shipped-count")]
+        + [_visible_text(out["html"][k]) for k in ids if k not in ("mc-tk-count", "mc-tk-shipped-count")]
+    )
+    assert not re.search(r"\[[^\]]*\]", script_text), (case, re.search(r"\[[^\]]*\]", script_text))
+    assert not re.search(r"\bNEW\b", script_text), case
+    for sample in ARTBOARD_SAMPLES:
+        assert sample not in script_text, (case, sample)
+
+
+def test_dashboard_pages_compile_on_python_311() -> None:
+    python = shutil.which("python3.11")
+    if python is None:
+        assert not os.environ.get("GITHUB_ACTIONS"), "the CI test job installs Python 3.11"
+        pytest.skip("no Python 3.11 here")
+    pages_dir = Path(__file__).resolve().parents[1] / "lib" / "dashboard_pages"
+    assert any(pages_dir.glob("*.py"))
+    script = (
+        "import pathlib, sys\n"
+        "errors = []\n"
+        "for path in sorted(pathlib.Path(sys.argv[1]).glob('*.py')):\n"
+        "    try:\n"
+        "        compile(path.read_text(encoding='utf-8'), str(path), 'exec')\n"
+        "    except SyntaxError as exc:\n"
+        "        errors.append(f'{path.name}:{exc.lineno}: {exc.msg}')\n"
+        "if errors:\n"
+        "    print('\\n'.join(errors))\n"
+        "    raise SystemExit(1)\n"
+    )
+    result = subprocess.run([python, "-c", script, str(pages_dir)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+HELD_DETAILS_HARNESS = POLL_HARNESS.replace(
+    "  return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
+    "  const res = {ok: true, status: 200, json: () => Promise.resolve(status)};\n"
+    "  return new Promise(resolve => held.push(() => resolve(res))); };\n"
+    "const held = [];",
+).replace(
+    "eval(script);",
+    "const seedArg = JSON.parse(actionsText).find(([k]) => k === 'seed-details')[1];\n"
+    "if (seedArg.foldKey) {\n"
+    "  const rows = new Node('div'); rows.className = 'mc-tk-log-rows';\n"
+    "  const det = new Node('details'); det.className = 'mc-tk-fold'; det.attrs['data-fold'] = seedArg.foldKey;\n"
+    "  det.open = !!seedArg.foldPreOpen;\n"
+    "  det.appendChild(new Node('summary')); rows.appendChild(det); ids['mc-tk-log-body'].appendChild(rows);\n"
+    "}\n"
+    "if (seedArg.morePhase) {\n"
+    "  const det = new Node('details'); det.className = 'mc-tk-more'; det.attrs['data-more'] = seedArg.morePhase;\n"
+    "  det.open = false; det.appendChild(new Node('summary')); ids['mc-tk-body'].appendChild(det);\n"
+    "}\n"
+    "if (seedArg.earlier) {\n"
+    "  const det = new Node('details'); det.className = 'mc-tk-earlier'; det.attrs['data-earlier'] = '1';\n"
+    "  det.open = false; det.appendChild(new Node('summary')); ids['mc-tk-shipped-body'].appendChild(det);\n"
+    "}\n"
+    "if (seedArg.tmore) {\n"
+    "  const btn = new Node('button'); btn.className = 'mc-tk-btn mc-tk-tmore'; btn.attrs.type = 'button';\n"
+    "  btn.attrs['data-tk-tmore'] = '1'; ids['mc-tk-body'].appendChild(btn);\n"
+    "}\n"
+    "if (seedArg.logMoreKey) {\n"
+    "  const btn = new Node('button'); btn.className = 'mc-tk-log-more'; btn.attrs.type = 'button';\n"
+    "  btn.attrs['data-tk-log-more'] = seedArg.logMoreKey; ids['mc-tk-log-body'].appendChild(btn);\n"
+    "}\n"
+    "if (seedArg.searchValue && ids['mc-tk-search']) {\n"
+    "  ids['mc-tk-search'].value = seedArg.searchValue;\n"
+    "}\n"
+    "eval(script);",
+).replace(
+    "    } else if (kind === 'poll') {",
+    "    } else if (kind === 'seed-details') {\n"
+    "    } else if (kind === 'toggle-attr') {\n"
+    "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
+    "      if (!node) throw new Error('no details: ' + JSON.stringify(arg));\n"
+    "      node.open = !!arg[2];\n"
+    "      fire(node, 'toggle');\n"
+    "      steps.push({toggled: [arg[0], node.open]});\n"
+    "    } else if (kind === 'release-details') {\n"
+    "      const beforeFold = find(ids['mc-tk-log-body'], n => 'data-fold' in n.attrs);\n"
+    "      const beforeKey = beforeFold ? beforeFold.attrs['data-fold'] : null;\n"
+    "      const openedInitial = !!(beforeFold && beforeFold.open);\n"
+    "      held.splice(0).forEach(fn => fn());\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "      const afterFold = find(ids['mc-tk-log-body'], n => 'data-fold' in n.attrs);\n"
+    "      const afterMore = find(ids['mc-tk-body'], n => n.attrs['data-more'] === 'Build');\n"
+    "      const afterEarlier = find(ids['mc-tk-shipped-body'], n => n.attrs['data-earlier'] === '1');\n"
+    "      steps.push({\n"
+    "        openedInitial,\n"
+    "        sameKey: !!(afterFold && afterFold.attrs['data-fold'] === beforeKey),\n"
+    "        openAfterPoll: !!(afterFold && afterFold.open),\n"
+    "        moreOpenAfterPoll: !!(afterMore && afterMore.open),\n"
+    "        earlierOpenAfterPoll: !!(afterEarlier && afterEarlier.open),\n"
+    "      });\n"
+    "    } else if (kind === 'poll') {",
+)
+
+
+@needs_node
+def test_f1_server_rendered_details_opened_before_first_poll_survive_poll(
+    tmp_path: Path, seeded: dict
+) -> None:
+    snap = _folded_snapshot(seeded)
+    server_html = render_page(snap, "tickets.html")
+    fold_match = re.search(r'<details class="mc-tk-fold" data-fold="([^"]*)"', server_html)
+    assert fold_match, server_html
+    fold_key = fold_match.group(1).replace("&quot;", '"').replace("&amp;", "&")
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body",
+    ]
+
+    out = run_harness(
+        tmp_path / "open", HELD_DETAILS_HARNESS, script, snap, "tickets", ids,
+        [
+            ["seed-details", {"foldKey": fold_key, "morePhase": "Build", "earlier": True, "tmore": True}],
+            ["toggle-attr", ["data-fold", fold_key, True]],
+            ["toggle-attr", ["data-more", "Build", True]],
+            ["toggle-attr", ["data-earlier", "1", True]],
+            ["press", ["data-tk-tmore", "1"]],
+            ["release-details", None],
+        ],
+    )
+    assert out["steps"][-1] == {
+        "openedInitial": True,
+        "sameKey": True,
+        "openAfterPoll": True,
+        "moreOpenAfterPoll": True,
+        "earlierOpenAfterPoll": True,
+    }
+    assert 'data-tk-tmore="1"' not in out["html"]["mc-tk-body"]
+
+    out_reclosed = run_harness(
+        tmp_path / "reclosed", HELD_DETAILS_HARNESS, script, snap, "tickets", ids,
+        [
+            ["seed-details", {"foldKey": fold_key}],
+            ["toggle-attr", ["data-fold", fold_key, True]],
+            ["toggle-attr", ["data-fold", fold_key, False]],
+            ["release-details", None],
+        ],
+    )
+    assert out_reclosed["steps"][-1]["openedInitial"] is False
+    assert out_reclosed["steps"][-1]["sameKey"] is True
+    assert out_reclosed["steps"][-1]["openAfterPoll"] is False
+
+    out_preopen = run_harness(
+        tmp_path / "preopen", HELD_DETAILS_HARNESS, script, snap, "tickets", ids,
+        [
+            ["seed-details", {"foldKey": fold_key, "foldPreOpen": True}],
+            ["release-details", None],
+        ],
+    )
+    assert out_preopen["steps"][-1]["openedInitial"] is True
+    assert out_preopen["steps"][-1]["sameKey"] is True
+    assert out_preopen["steps"][-1]["openAfterPoll"] is True
+
+
+@needs_node
+def test_f2_waiting_threads_keep_state_and_approver_distinct_and_render_actual_owner(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    make_db(db)
+    with sqlite3.connect(db) as c:
+        add_ticket(c, "owner/widget", "1", state="awaiting-ok")
+        add_ticket(c, "owner/widget", "2", state="merge-queue")
+        add_ticket(c, "owner/widget", "3", state="awaiting-ok")
+        add_ticket(c, "owner/widget", "4", state="merge-queue")
+        c.executemany(
+            "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("owner/widget", "1", "h1", "alice", "label", "c1", NOW - 300),
+                ("owner/widget", "2", "h2", "bob", "label", "c2", NOW - 240),
+                ("owner/widget", "3", "h3", "alice", "label", "c3", NOW - 180),
+                ("owner/widget", "4", "h4", "alice", "label", "c4", NOW - 120),
+            ],
+        )
+        c.execute("UPDATE ticket_state SET queue_hold_head = 'h2' WHERE repo = 'owner/widget' AND ticket_id = '2'")
+        c.execute("UPDATE ticket_state SET queue_hold_head = 'h4' WHERE repo = 'owner/widget' AND ticket_id = '4'")
+    snap = collect_snapshot(db, log, now=NOW)
+    got_threads = [(t["ticket_id"], t["now"]["state"], t["now"]["waiting_on"]) for t in snap["relay"]["threads"]]
+    assert sorted(got_threads) == [
+        ("1", "awaiting-ok", "alice"),
+        ("2", "merge-queue", "bob"),
+        ("3", "awaiting-ok", "alice"),
+        ("4", "merge-queue", "alice"),
+    ]
+
+    server_html = render_page(snap, "tickets.html")
+    server_log = _div_body(server_html, "mc-tk-log-body")
+    server_body = _panel_body(server_html)
+
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body",
+    ]
+    out = run_harness(tmp_path / "node", POLL_HARNESS, script, snap, "tickets", ids, [])
+    assert out["html"]["mc-tk-log-body"] == server_log
+    assert out["html"]["mc-tk-body"] == server_body
+
+    folds = re.findall(r'<details class="mc-tk-fold" data-fold="[^"]*">(.*?)</details>', server_log, flags=re.S)
+    assert len(folds) == 1
+    assert "2 tickets, same path" in folds[0]
+    assert "on alice" in _visible_text(folds[0])
+    assert sorted(re.findall(r'data-ticket="([^"]+)"', folds[0])) == ["owner/widget#1", "owner/widget#3"]
+
+    rows = dict(re.findall(
+        r'<div class="mc-tk-log-row" data-thread="([^"]+)">(.*?)</div>',
+        server_log,
+        flags=re.S,
+    ))
+    assert sorted(rows) == ["owner/widget#2", "owner/widget#4"]
+    assert "on bob" in _visible_text(rows["owner/widget#2"])
+    assert "on alice" in _visible_text(rows["owner/widget#4"])
+    assert "on you" not in _visible_text(server_log)
+
+    view = tickets2.view_model(snap)
+    by_row = {r.key: r for r in view.rows}
+    assert by_row["owner/widget#1"].wait_text == "alice · merge OK"
+    assert by_row["owner/widget#2"].wait_text == "bob · merge OK"
+    by_card = {c.key: c for col in view.columns for c in (*col.shown, *col.more)}
+    assert by_card["owner/widget#1"].status == "on alice"
+    assert by_card["owner/widget#2"].status == "on bob"
+
+
+@needs_node
+def test_f1_pre_poll_log_more_and_search_value_survive_poll(tmp_path: Path, seeded: dict) -> None:
+    snap = _folded_snapshot(seeded)
+    target = next(t for t in snap["relay"]["threads"] if t["ticket_id"] == "305")
+    target["handoffs"] = [
+        {"action": f"step-{i}", "recipient": "claude", "kind": "handoff", "age_seconds": 3000 - i * 100}
+        for i in range(6)
+    ]
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body", "mc-tk-search",
+    ]
+    out_log = run_harness(
+        tmp_path / "log-more", HELD_DETAILS_HARNESS, script, snap, "tickets", ids,
+        [
+            ["seed-details", {"logMoreKey": "maxharris1/factory#305"}],
+            ["press", ["data-tk-log-more", "maxharris1/factory#305"]],
+            ["release-details", None],
+        ],
+    )
+    assert 'data-tk-log-more="maxharris1/factory#305"' in out_log["html"]["mc-tk-log-body"]
+    assert 'aria-expanded="true"' in out_log["html"]["mc-tk-log-body"]
+    assert "mc-tk-log-early" not in out_log["html"]["mc-tk-log-body"]
+
+    out_search = run_harness(
+        tmp_path / "search", HELD_DETAILS_HARNESS, script, snap, "tickets", ids,
+        [
+            ["seed-details", {"searchValue": "deliverable 1"}],
+            ["release-details", None],
+        ],
+    )
+    assert re.findall(r'data-thread="([^"]+)"', out_search["html"]["mc-tk-log-body"]) == ["maxharris1/cleffy#501"]
+
+
+@needs_node
+def test_f2_handoff_kind_and_stale_job_state_do_not_fold_together(tmp_path: Path, seeded: dict) -> None:
+    snap = _folded_snapshot(seeded)
+    job = snap["running"][0]
+    snap["running"] = [
+        dict(job, job="j-stale", repo="maxharris1/cleffy", ticket_id="601", action="review",
+             recipient="codex", job_state="stale", stale_cause="runner-gone", heartbeat_age_seconds=300),
+        dict(job, job="j-dead", repo="maxharris1/cleffy", ticket_id="602", action="review",
+             recipient="codex", job_state="dead", stale_cause="runner-gone", heartbeat_age_seconds=400),
+    ]
+    snap["relay"]["threads"] = [
+        {
+            "repo": "maxharris1/cleffy", "ticket_id": "601", "source": "#601", "pr": None,
+            "handoffs": [{"action": "build", "recipient": "claude", "kind": "handoff", "age_seconds": 600}],
+            "verdicts": [],
+            "now": {"kind": "idle", "state": "review", "stopped_in": None,
+                    "age_seconds": 300, "how": None, "waiting_on": None},
+        },
+        {
+            "repo": "maxharris1/cleffy", "ticket_id": "602", "source": "#602", "pr": None,
+            "handoffs": [{"action": "build", "recipient": "claude", "kind": "handoff", "age_seconds": 650}],
+            "verdicts": [],
+            "now": {"kind": "idle", "state": "review", "stopped_in": None,
+                    "age_seconds": 400, "how": None, "waiting_on": None},
+        },
+        {
+            "repo": "maxharris1/cleffy", "ticket_id": "603", "source": "#603", "pr": None,
+            "handoffs": [{"action": "review", "recipient": "codex", "kind": "handoff", "age_seconds": 700}],
+            "verdicts": [],
+            "now": {"kind": "idle", "state": "review", "stopped_in": None,
+                    "age_seconds": 500, "how": None, "waiting_on": None},
+        },
+        {
+            "repo": "maxharris1/cleffy", "ticket_id": "604", "source": "#604", "pr": None,
+            "handoffs": [{"action": "review", "recipient": "codex", "kind": "bot_to_bot", "age_seconds": 750}],
+            "verdicts": [],
+            "now": {"kind": "idle", "state": "review", "stopped_in": None,
+                    "age_seconds": 550, "how": None, "waiting_on": None},
+        },
+    ]
+    server_log = _div_body(render_page(snap, "tickets.html"), "mc-tk-log-body")
+    assert "tickets, same path" not in server_log
+    assert sorted(re.findall(r'data-thread="([^"]+)"', server_log)) == [
+        "maxharris1/cleffy#601",
+        "maxharris1/cleffy#602",
+        "maxharris1/cleffy#603",
+        "maxharris1/cleffy#604",
+    ]
+    script = render_static_assets(snap)["app.js"]
+    ids = [
+        "mc-tk-count", "mc-tk-views", "mc-tk-body", "mc-tk-projects", "mc-tk-states",
+        "mc-tk-shipped-count", "mc-tk-shipped-body", "mc-tk-log-filters", "mc-tk-log-body",
+    ]
+    out = run_harness(tmp_path, POLL_HARNESS, script, snap, "tickets", ids, [])
+    assert out["html"]["mc-tk-log-body"] == server_log

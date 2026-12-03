@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -7,12 +8,20 @@ import pytest
 
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
-from lib.dispatch.constants import STOPPED_POLL_SECONDS
+from lib.dispatch.constants import (
+    BASE_UPDATE_GRACE_SECONDS,
+    RETRY_REJECTION_NOTES,
+    STOPPED_POLL_SECONDS,
+)
 from lib.dispatch.types import Comment
+from lib.handoff_check import body_problems, expected_for
 from lib.hook_t7 import T7Hook
-from lib.queue import PRE_READY_FAILED, Job
-from tests.merge_queue_support import PR, REPO, Board, sha
-from tests.test_dispatcher import PLAN, RETRY, VERDICT
+from lib.orch_yml import Approvals
+from lib.poll_source import _linear_comment
+from lib.queue import PRE_READY_FAILED, STOPPED_BY_APPROVER, Job
+from tests.merge_queue_support import APPROVE, PR, REPO, Board, sha
+from tests.test_dispatcher import PLAN, RETRY, TRUSTED_LOGINS, VERDICT
+from tests.test_rebase_kind import REBASE
 from tests.test_remote_start import FakeTransport, config_of, machines_file
 
 REASON = RETRY.format(reason="Max: retry.")
@@ -716,3 +725,1540 @@ def test_a_ready_its_pre_ready_check_refused_does_not_settle_a_dead_runner_with_
     assert not {"dead", "done-from-ready"} & set(_events(b, build.id))
     assert pool.placement(build.id) is not None
     assert b.jobs("review") == []
+
+
+HANDOFF_ANSWERS = (
+    "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state=handed-off -->\n"
+    "Taking over.\n"
+)
+
+
+def _start_stopped_case(b: Board, p: PR, case: str) -> Job:
+    if case == "plan":
+        b.go(p, "go", state="planning")
+        b.poll()
+        return b.claim("claude")
+    if case == "build":
+        b.go(p, "go")
+        b.poll()
+        return b.claim("claude")
+    if case == "review":
+        b.go(p, "go")
+        b.poll()
+        b.finish("claude")
+        b.ready(p, p.head)
+        b.poll()
+        return b.claim("codex")
+    if case == "fix":
+        b.go(p, "go")
+        b.poll()
+        b.finish("claude")
+        b.ready(p, p.head)
+        b.poll()
+        b.finish("codex")
+        b.revise(p, "1/3")
+        b.poll()
+        return b.claim("claude")
+    if case == "ci-fix-in-building":
+        b.go(p, "go")
+        b.poll()
+        b.finish("claude")
+        p.push(sha(2), ci="failure")
+        b.ready(p, p.head)
+        b.poll()
+        return b.claim("claude")
+    if case == "update-from-main":
+        b.build_and_approve(p, mergeable=False)
+        return b.claim("claude")
+    raise AssertionError(f"unknown case {case}")
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_action", "expected_recipient", "expected_state"),
+    [
+        ("plan", "plan", "claude", "planning"),
+        ("build", "build", "claude", "building"),
+        ("review", "review", "codex", "review"),
+        ("fix", "fix", "claude", "fixing"),
+        ("ci-fix-in-building", "fix", "claude", "building"),
+        ("update-from-main", "update-from-main", "claude", "updating"),
+    ],
+)
+def test_retry_replays_stopped_job_across_harness_actions(
+    tmp_path: Path,
+    case: str,
+    expected_action: str,
+    expected_recipient: str,
+    expected_state: str,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    stopped = _start_stopped_case(b, p, case)
+    assert stopped.request.action == expected_action
+    assert b.state("42")["workflow_state"] == expected_state
+
+    assert b.queue.stop(stopped.id, actor="max").outcome == "stopped"
+    assert b.state("42")["stuck_reason"] == STOPPED_BY_APPROVER
+
+    b.post(p, "retry-stopped", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-stopped") == f"queued-retry-{expected_action}"
+    row = b.state("42")
+    assert (row["workflow_state"], row["stuck"], row["stuck_reason"], row["stuck_since"]) == (
+        expected_state, 0, None, None,
+    )
+    replayed = b.claim(expected_recipient)
+    assert replayed.request.action == expected_action
+    if case == "ci-fix-in-building":
+        assert [r["state"] for r in b.jobs("build")] == ["done"]
+    if case == "update-from-main":
+        assert row["update_failures"] == 0
+
+
+def test_retry_of_stopped_attempt_1_preserves_attempt_and_keeps_t6_retry(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    job = b.claim("claude")
+    assert job.request.attempt == 1
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-a1", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-a1") == "queued-retry-build"
+    replayed = b.claim("claude")
+    assert replayed.request.attempt == 1
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=None)
+    b.poll()
+
+    assert b.state("42")["stuck"] == 0
+    auto_retry = b.claim("claude")
+    assert (auto_retry.request.action, auto_retry.request.attempt) == ("build", 2)
+
+
+def test_retry_of_stopped_attempt_2_preserves_attempt_and_parks_on_failure(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.fail("claude")
+    b.poll()
+    job = b.claim("claude")
+    assert job.request.attempt == 2
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-a2", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-a2") == "queued-retry-build"
+    replayed = b.claim("claude")
+    assert replayed.request.attempt == 2
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=None)
+    b.poll()
+
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, "job-failed-2")
+    assert b.queue.claim("claude") is None
+
+
+def test_retry_rejects_predating_stop_and_accepts_same_whole_second(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.now[0] = 50.0
+    b.go(p, "go")
+    b.poll()
+    job = b.claim("claude")
+
+    b.now[0] = 100.7
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+    assert b.state("42")["stuck_since"] == pytest.approx(100.7)
+
+    p.comments.append(Comment(id="retry-99", author="grok-login", body=REASON, created_at=99))
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-99") == "rejected-retry-stopped"
+    assert b.state("42")["stuck"] == 1
+    assert b.queue.claim("claude") is None
+
+    p.comments.append(Comment(id="retry-100", author="grok-login", body=REASON, created_at=100))
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-100") == "queued-retry-build"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["stuck_since"]) == (0, None, None)
+    assert b.claim("claude").request.action == "build"
+
+
+def test_retry_blocks_while_cancelled_job_holds_slot_then_replays_after_release(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    job, _placed = claimed
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-held", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-held") == "rejected-retry-job-active"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert [r["state"] for r in b.jobs("build")] == ["cancelled"]
+
+    assert pool.release(job.id, owner="claude") is True
+    b.post(p, "retry-free", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-free") == "queued-retry-build"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["stuck_since"]) == (0, None, None)
+    assert b.claim("claude").request.action == "build"
+
+
+def test_handoff_blocks_while_cancelled_job_holds_slot_then_succeeds_after_release(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path, approvals=Approvals(logins=frozenset({"grok-login"})))
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    job, _placed = claimed
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    b.post(p, "handoff-held", HANDOFF_ANSWERS, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("handoff-held") == "rejected-handoff-state"
+    assert b.state("42")["workflow_state"] == "building"
+
+    assert pool.release(job.id, owner="claude") is True
+    b.post(p, "handoff-free", HANDOFF_ANSWERS, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("handoff-free") == "handed-off"
+    assert b.state("42")["workflow_state"] == "handed-off"
+
+
+def test_leftover_slot_on_failed_job_does_not_block_retry(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    first, _placed = claimed
+    b.queue.finish(first.id, owner="claude", handoff_comment_id=None)
+    assert pool.placement(first.id) is not None
+    b.poll()
+    b.fail("claude")
+    b.poll()
+    assert b.state("42")["stuck_reason"] == "job-failed-2"
+
+    b.post(p, "retry-after-fail", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-after-fail") == "queued-retry-build"
+    assert b.claim("claude").request.action == "build"
+
+
+def test_retry_replays_stopped_older_review_instead_of_newer_completed_fix(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, start_before_ci=True)
+    base_snapshot = b.snapshot
+    b.snapshot = lambda pr, *, fresh=False: replace(
+        base_snapshot(pr, fresh=fresh), ready_starts_review=True
+    )
+    p = b.open("42", sha(1))
+    p.ci[sha(1)] = "pending"
+
+    b.ready(p, p.head, "ready-1")
+    b.poll()
+    review = b.claim("codex")
+    assert review.request.action == "review"
+
+    p.conflict()
+    p.ci.clear()
+    b.ready(p, p.head, "ready-2")
+    b.now[0] += BASE_UPDATE_GRACE_SECONDS
+    b.poll()
+    fix = b.claim("claude")
+    assert fix.request.action == "fix"
+
+    p.push(sha(2))
+    fix_ready = b.ready(p, p.head, "ready-fix")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=fix_ready)
+
+    assert b.queue.stop(review.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-stopped-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-stopped-review") == "queued-retry-review"
+    row = b.state("42")
+    assert (row["workflow_state"], row["stuck"], row["stuck_reason"], row["stuck_since"]) == (
+        "review", 0, None, None,
+    )
+    replayed = b.claim("codex")
+    assert (replayed.request.action, replayed.request.attempt, replayed.request.head) == (
+        "review",
+        review.request.attempt,
+        sha(2),
+    )
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == review.id
+    assert [r["state"] for r in b.jobs("fix")] == ["done"]
+    expected = expected_for(replayed, "codex-bot")
+    assert (expected.head, expected.round) == (sha(2), "1/3")
+    verdict_body = VERDICT.format(
+        round=expected.round, head=expected.head, verdict="REVISE", risk="high"
+    )
+    assert body_problems(expected, verdict_body) == []
+    b.post(p, "revise-replayed-older", verdict_body, "codex-login")
+    b.queue.finish(replayed.id, owner="codex", handoff_comment_id="revise-replayed-older")
+    b.poll()
+    assert b.outcome("revise-replayed-older") == "queued-review-fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+    assert b.claim("claude").request.action == "fix"
+
+
+def test_retry_replays_stopped_older_plan_instead_of_newer_completed_build(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    assert plan.request.action == "plan"
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build = b.claim("claude")
+    assert build.request.action == "build"
+    b.queue.finish(build.id, owner="claude", handoff_comment_id="build-ready")
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-stopped-plan", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-stopped-plan") == "queued-retry-plan"
+    row = b.state("42")
+    assert (row["workflow_state"], row["stuck"], row["stuck_reason"], row["stuck_since"]) == (
+        "planning", 0, None, None,
+    )
+    replayed = b.claim("claude")
+    assert (replayed.request.action, replayed.request.attempt) == ("plan", plan.request.attempt)
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == plan.id
+    assert [r["state"] for r in b.jobs("build")] == ["done"]
+
+
+def test_retry_stopped_ticket_never_replays_other_job_when_stop_target_missing(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build = b.claim("claude")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id="build-ready")
+
+    with b.queue.connect() as connection:
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET stuck = 1,
+                stuck_reason = ?,
+                stuck_source_comment_id = 'stop:deadbeef',
+                stuck_since = ?
+            WHERE repo = ? AND ticket_id = '42'
+            """,
+            (STOPPED_BY_APPROVER, b.now[0], REPO.lower()),
+        )
+
+    b.post(p, "retry-missing-target", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-missing-target") == "retried-no-job"
+    assert [r["state"] for r in b.jobs("build")] == ["done"]
+
+
+def test_retry_blocks_stranded_recovery_while_cancelled_job_holds_slot(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path, box_enabled=False)))
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan_claimed = pool.claim("claude")
+    assert plan_claimed is not None
+    plan, _ = plan_claimed
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build_claimed = pool.claim("claude")
+    assert build_claimed is not None
+    build, _ = build_claimed
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    assert pool.placement(plan.id) is not None
+
+    off = tmp_path / "off"
+    off.mkdir()
+    monitor = DeviceMonitor(
+        pool,
+        config_of(machines_file(off, box_enabled=True, pc=False)),
+        FakeTransport(check=255),
+        alive=lambda *_: True,
+    )
+    b.dispatcher.devices = b.dispatcher.retry.devices = monitor
+
+    b.post(p, "retry-held-stranded", REASON, "grok-login")
+    b.dispatcher.process(b.snapshot(p))
+
+    assert b.outcome("retry-held-stranded") == "rejected-retry-job-active"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert pool.placement(plan.id) is not None
+    assert [r["state"] for r in b.jobs("build")] == ["running"]
+    assert [r["state"] for r in b.jobs("plan")] == ["cancelled"]
+
+
+def test_retry_blocks_non_stuck_stranded_recovery_while_cancelled_job_holds_slot(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path, box_enabled=False)))
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan_claimed = pool.claim("claude")
+    assert plan_claimed is not None
+    plan, _ = plan_claimed
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build_claimed = pool.claim("claude")
+    assert build_claimed is not None
+    _build, _ = build_claimed
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ticket_state SET stuck = 0, stuck_reason = NULL, stuck_since = NULL "
+            "WHERE repo = ? AND ticket_id = '42'",
+            (REPO.lower(),),
+        )
+
+    off = tmp_path / "off"
+    off.mkdir()
+    monitor = DeviceMonitor(
+        pool,
+        config_of(machines_file(off, box_enabled=True, pc=False)),
+        FakeTransport(check=255),
+        alive=lambda *_: True,
+    )
+    b.dispatcher.devices = b.dispatcher.retry.devices = monitor
+
+    b.post(p, "retry-non-stuck-held", REASON, "grok-login")
+    b.dispatcher.process(b.snapshot(p))
+
+    assert b.outcome("retry-non-stuck-held") == "rejected-retry-job-active"
+    assert pool.placement(plan.id) is not None
+    assert [r["state"] for r in b.jobs("build")] == ["running"]
+
+
+def test_retry_stopped_ticket_rejects_stranded_other_job_even_after_slot_release(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path, box_enabled=False)))
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan_claimed = pool.claim("claude")
+    assert plan_claimed is not None
+    plan, _ = plan_claimed
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build_claimed = pool.claim("claude")
+    assert build_claimed is not None
+    _build, _ = build_claimed
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    assert pool.release(plan.id, owner="claude") is True
+
+    off = tmp_path / "off"
+    off.mkdir()
+    monitor = DeviceMonitor(
+        pool,
+        config_of(machines_file(off, box_enabled=True, pc=False)),
+        FakeTransport(check=255),
+        alive=lambda *_: True,
+    )
+    b.dispatcher.devices = b.dispatcher.retry.devices = monitor
+
+    b.post(p, "retry-other-stranded", REASON, "grok-login")
+    b.dispatcher.process(b.snapshot(p))
+
+    assert b.outcome("retry-other-stranded") == "rejected-retry-job-active"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert [r["state"] for r in b.jobs("build")] == ["running"]
+
+
+def test_retry_rejects_linear_subsecond_retry_predating_stop_and_accepts_later(
+    tmp_path: Path,
+) -> None:
+    trusted = {
+        **TRUSTED_LOGINS,
+        "linear": {"linear:max": frozenset({"grok-bot"})},
+    }
+    b = Board(tmp_path, trusted_logins=trusted)
+    p = b.open("42", sha(1))
+    b.now[0] = 50.0
+    b.go(p, "go")
+    b.poll()
+    job = b.claim("claude")
+
+    early_ms = _linear_comment(
+        {
+            "id": "linear-retry-123",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.123Z",
+            "user": {"id": "max"},
+        }
+    )
+    early_zero_ms = _linear_comment(
+        {
+            "id": "linear-retry-000",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.000Z",
+            "user": {"id": "max"},
+        }
+    )
+    assert early_ms is not None and early_zero_ms is not None
+    p.comments.append(early_ms)
+
+    b.now[0] = 100.8
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("linear-retry-123") == "rejected-retry-stopped"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert b.queue.claim("claude") is None
+
+    p.comments.append(early_zero_ms)
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("linear-retry-000") == "rejected-retry-stopped"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert b.queue.claim("claude") is None
+
+    later_ms = _linear_comment(
+        {
+            "id": "linear-retry-900",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.900Z",
+            "user": {"id": "max"},
+        }
+    )
+    assert later_ms is not None
+    p.comments.append(later_ms)
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("linear-retry-900") == "queued-retry-build"
+    assert b.state("42")["stuck"] == 0
+    assert b.claim("claude").request.action == "build"
+
+
+def test_retry_rejects_same_second_github_retry_handled_before_stop(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.now[0] = 50.0
+    b.go(p, "go")
+    b.poll()
+    job = b.claim("claude")
+
+    b.now[0] = 100.8
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    with b.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO handled_times VALUES (?, ?, ?, ?)",
+            (REPO.lower(), "42", "retry-seen-early", 100.2),
+        )
+
+    p.comments.append(
+        Comment(id="retry-seen-early", author="grok-login", body=REASON, created_at=100)
+    )
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-seen-early") == "rejected-retry-stopped"
+    assert b.state("42")["stuck"] == 1
+    assert b.queue.claim("claude") is None
+
+
+def test_dispatcher_predates_preserves_subsecond_linear_ordering(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    ticket = b.snapshot(p)
+
+    early_ms = _linear_comment(
+        {
+            "id": "lin-123",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.123Z",
+            "user": {"id": "max"},
+        }
+    )
+    early_zero = _linear_comment(
+        {
+            "id": "lin-000",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.000Z",
+            "user": {"id": "max"},
+        }
+    )
+    later_ms = _linear_comment(
+        {
+            "id": "lin-900",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.900Z",
+            "user": {"id": "max"},
+        }
+    )
+    gh_same_sec = Comment(id="gh-100", author="grok-login", body=REASON, created_at=100)
+    assert early_ms is not None and early_zero is not None and later_ms is not None
+
+    assert b.dispatcher._predates(ticket, early_ms, 100.8) is True
+    assert b.dispatcher._predates(ticket, early_zero, 100.8) is True
+    assert b.dispatcher._predates(ticket, later_ms, 100.8) is False
+    assert b.dispatcher._predates(ticket, gh_same_sec, 100.8) is False
+
+
+def test_retry_stopped_fix_after_later_planning_restores_fixing_and_advances_ready(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review = b.claim("codex")
+    b.revise(p, "1/3")
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix = b.claim("claude")
+    assert fix.request.action == "fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    assert plan.request.action == "plan"
+    assert b.state("42")["workflow_state"] == "planning"
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    b.now[0] += 1
+    assert b.queue.stop(fix.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-stopped-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-stopped-fix") == "queued-retry-fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+    replayed = b.claim("claude")
+    assert replayed.request.action == "fix"
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == fix.id
+
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+    assert b.claim("codex").request.action == "review"
+
+
+def test_retry_stopped_ci_fix_in_building_after_later_planning_restores_building_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    p.push(sha(2), ci="failure")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    ci_fix = b.claim("claude")
+    assert ci_fix.request.action == "fix"
+    assert b.state("42")["workflow_state"] == "building"
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    assert b.state("42")["workflow_state"] == "planning"
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    b.now[0] += 1
+    assert b.queue.stop(ci_fix.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-ci-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-ci-fix") == "queued-retry-fix"
+    assert b.state("42")["workflow_state"] == "building"
+    replayed = b.claim("claude")
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == ci_fix.id
+
+    p.push(sha(3))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+    assert b.claim("codex").request.action == "review"
+
+
+def test_retry_stopped_fix_after_waiting_max_restores_fixing_and_clears_pause(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review = b.claim("codex")
+    b.revise(p, "1/3")
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix = b.claim("claude")
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    q_body = (
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+        "Clarify scope?\n"
+    )
+    b.post(p, "plan-q", q_body, "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-q")
+    b.poll()
+    assert b.state("42")["workflow_state"] == "waiting-max"
+    assert b.state("42")["paused_action"] == "plan"
+
+    assert b.queue.stop(fix.id, actor="max").outcome == "stopped"
+    b.post(p, "retry-after-wait", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-after-wait") == "queued-retry-fix"
+    row = b.state("42")
+    assert (row["workflow_state"], row["paused_action"], row["paused_question_id"]) == (
+        "fixing",
+        None,
+        None,
+    )
+    replayed = b.claim("claude")
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+    assert b.claim("codex").request.action == "review"
+
+
+def test_retry_stopped_older_review_after_round_advances_aligns_round_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build_1 = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build_1.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review_1 = b.claim("codex")
+    assert json.loads(review_1.request.detail or "{}")["round"] == "1/3"
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    build_2 = b.claim("claude")
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(build_2.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+    review_2 = b.claim("codex")
+    b.revise(p, "1/3")
+    b.queue.finish(review_2.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix = b.claim("claude")
+    assert b.state("42")["review_round"] == 1
+    assert b.state("42")["workflow_state"] == "fixing"
+
+    assert b.queue.stop(fix.id, actor="max").outcome == "stopped"
+    b.now[0] += 1
+    assert b.queue.stop(review_1.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-old-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-old-review") == "queued-retry-review"
+    assert b.state("42")["workflow_state"] == "review"
+    replayed = b.claim("codex")
+    expected = expected_for(replayed, "codex-bot")
+    assert replayed.request.head == sha(2)
+    assert (expected.head, expected.round) == (sha(2), "2/3")
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == review_1.id
+    assert json.loads(replayed.request.detail or "{}")["round"] == "2/3"
+
+    verdict_body = VERDICT.format(
+        round=expected.round, head=expected.head, verdict="REVISE", risk="high"
+    )
+    assert body_problems(expected, verdict_body) == []
+    b.post(p, "revise-replayed-2", verdict_body, "codex-login")
+    b.queue.finish(replayed.id, owner="codex", handoff_comment_id="revise-replayed-2")
+    b.poll()
+
+    assert b.outcome("revise-replayed-2") == "queued-review-fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+    assert b.claim("claude").request.action == "fix"
+
+
+def test_retry_legacy_stopped_fix_without_recorded_state_still_distinguishes_context(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review = b.claim("codex")
+    b.revise(p, "1/3")
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix = b.claim("claude")
+
+    detail = json.loads(fix.request.detail or "{}")
+    detail.pop("workflow_state", None)
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(detail, separators=(",", ":"), sort_keys=True), fix.id),
+        )
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    b.now[0] += 1
+    assert b.queue.stop(fix.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-legacy-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-legacy-fix") == "queued-retry-fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+    replayed = b.claim("claude")
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+
+
+def test_retry_stopped_revise_fix_after_later_building_restores_fixing_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review = b.claim("codex")
+    b.revise(p, "1/3")
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix = b.claim("claude")
+    assert b.state("42")["workflow_state"] == "fixing"
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    later_build = b.claim("claude")
+    assert later_build.request.action == "build"
+    assert b.state("42")["workflow_state"] == "building"
+
+    assert b.queue.stop(later_build.id, actor="max").outcome == "stopped"
+    b.now[0] += 1
+    assert b.queue.stop(fix.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-revise-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-revise-fix") == "queued-retry-fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+    replayed = b.claim("claude")
+    assert json.loads(replayed.request.detail or "{}")["workflow_state"] == "fixing"
+
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+    assert b.claim("codex").request.action == "review"
+
+
+def test_retry_legacy_stopped_ci_fix_in_building_keeps_building_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    p.push(sha(2), ci="failure")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    ci_fix = b.claim("claude")
+    assert b.state("42")["workflow_state"] == "building"
+
+    detail = json.loads(ci_fix.request.detail or "{}")
+    detail.pop("workflow_state", None)
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(detail, separators=(",", ":"), sort_keys=True), ci_fix.id),
+        )
+
+    assert b.queue.stop(ci_fix.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-legacy-ci-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-legacy-ci-fix") == "queued-retry-fix"
+    assert b.state("42")["workflow_state"] == "building"
+    replayed = b.claim("claude")
+    assert json.loads(replayed.request.detail or "{}")["workflow_state"] == "building"
+
+    p.push(sha(3))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+    assert b.claim("codex").request.action == "review"
+
+
+def _rejected_notice(b: Board, comment_id: str) -> str:
+    with b.queue.connect() as connection:
+        row = connection.execute(
+            "SELECT body FROM skipped_wakes WHERE reason = 'rejected' AND once_key = ?",
+            (comment_id,),
+        ).fetchone()
+    assert row is not None
+    return str(row["body"])
+
+
+def test_retry_replayed_review_on_moved_head_strips_stale_context_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review_1 = b.claim("codex")
+
+    stale_detail = {
+        **json.loads(review_1.request.detail or "{}"),
+        "kind": "update",
+        "update_merge": sha(9),
+        "update_commits": [sha(9)],
+        "last_reviewed_head": sha(8),
+        "rebase": {
+            "last_reviewed_head": sha(8),
+            "reviewed_base": sha(7),
+            "base": sha(6),
+        },
+        "source": "rebase",
+        "instruction": "stale instruction for sha1",
+        "size_flag": {"estimate": 10, "actual": 400},
+    }
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(stale_detail, separators=(",", ":"), sort_keys=True), review_1.id),
+        )
+
+    p.push(sha(2))
+    assert b.queue.stop(review_1.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-moved-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-moved-review") == "queued-retry-review"
+    replayed = b.claim("codex")
+    detail = json.loads(replayed.request.detail or "{}")
+    assert replayed.request.head == sha(2)
+    assert detail["head"] == sha(2)
+    assert detail["round"] == "1/3"
+    assert detail["retry_of"] == review_1.id
+    assert detail["resume"] is True
+    for stale_key in (
+        "kind",
+        "update_merge",
+        "update_commits",
+        "last_reviewed_head",
+        "rebase",
+        "source",
+        "instruction",
+        "size_flag",
+    ):
+        assert stale_key not in detail
+
+    expected = expected_for(replayed, "codex-bot")
+    assert (expected.head, expected.round) == (sha(2), "1/3")
+    approve_body = APPROVE.format(round=expected.round, head=expected.head)
+    assert body_problems(expected, approve_body) == []
+    b.post(p, "approve-moved", approve_body, "codex-login")
+    b.queue.finish(replayed.id, owner="codex", handoff_comment_id="approve-moved")
+    b.poll()
+
+    assert b.outcome("approve-moved") == "merge-queue"
+    assert b.state("42")["workflow_state"] == "merged"
+    assert p.merged
+
+
+def test_retry_replayed_review_on_same_head_aligns_round_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build_1 = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build_1.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review_1 = b.claim("codex")
+    with b.queue.connect() as connection:
+        same_head_detail = {
+            **json.loads(review_1.request.detail or "{}"),
+            "instruction": "keep same-head note",
+        }
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(same_head_detail, separators=(",", ":"), sort_keys=True), review_1.id),
+        )
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    build_2 = b.claim("claude")
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(build_2.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+    review_2 = b.claim("codex")
+    b.revise(p, "1/3")
+    b.queue.finish(review_2.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix = b.claim("claude")
+    assert b.state("42")["review_round"] == 1
+
+    p.push(sha(1))
+    assert b.queue.stop(fix.id, actor="max").outcome == "stopped"
+    b.now[0] += 1
+    assert b.queue.stop(review_1.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-same-head-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-same-head-review") == "queued-retry-review"
+    replayed = b.claim("codex")
+    detail = json.loads(replayed.request.detail or "{}")
+    assert replayed.request.head == sha(1)
+    assert detail["head"] == sha(1)
+    assert detail["round"] == "2/3"
+    assert detail["instruction"] == "keep same-head note"
+
+    expected = expected_for(replayed, "codex-bot")
+    assert (expected.head, expected.round) == (sha(1), "2/3")
+    verdict_body = VERDICT.format(
+        round=expected.round, head=expected.head, verdict="REVISE", risk="high"
+    )
+    assert body_problems(expected, verdict_body) == []
+    b.post(p, "revise-same-head", verdict_body, "codex-login")
+    b.queue.finish(replayed.id, owner="codex", handoff_comment_id="revise-same-head")
+    b.poll()
+
+    assert b.outcome("revise-same-head") == "queued-review-fix"
+    assert b.state("42")["workflow_state"] == "fixing"
+    assert b.claim("claude").request.action == "fix"
+
+
+@pytest.mark.parametrize(
+    ("move_head", "mark_rebase"),
+    [(False, False), (True, False), (True, True)],
+    ids=["same-head", "moved-head", "moved-head-old-rebase"],
+)
+def test_retry_stopped_review_at_cap_refuses_without_clearing_stuck(
+    tmp_path: Path, move_head: bool, mark_rebase: bool
+) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, rounds_high=1)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build_1 = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build_1.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review_1 = b.claim("codex")
+    if mark_rebase:
+        with b.queue.connect() as connection:
+            rebase_detail = {
+                **json.loads(review_1.request.detail or "{}"),
+                "source": "rebase",
+            }
+            connection.execute(
+                "UPDATE jobs SET detail = ? WHERE id = ?",
+                (json.dumps(rebase_detail, separators=(",", ":"), sort_keys=True), review_1.id),
+            )
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    build_2 = b.claim("claude")
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(build_2.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+    review_2 = b.claim("codex")
+    b.revise(p, "1/1")
+    b.queue.finish(review_2.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    assert b.state("42")["workflow_state"] == "capped"
+    assert b.state("42")["review_round"] == 1
+    if not move_head:
+        p.push(sha(1))
+
+    assert b.queue.stop(review_1.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-capped-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-capped-review") == "rejected-retry-over-cap"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["workflow_state"]) == (
+        1,
+        STOPPED_BY_APPROVER,
+        "capped",
+    )
+    assert [r for r in b.jobs("review") if r["state"] == "queued"] == []
+    assert RETRY_REJECTION_NOTES["rejected-retry-over-cap"] in _rejected_notice(
+        b, "retry-capped-review"
+    )
+
+
+def test_retry_stopped_rebase_review_same_head_past_cap_replays_and_advances(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, rounds_high=1)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build_1 = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build_1.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review_1 = b.claim("codex")
+    b.revise(p, "1/1")
+    b.queue.finish(review_1.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    assert b.state("42")["workflow_state"] == "capped"
+
+    b.post(p, "rebase-1", REBASE, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+    rebase_fix = b.claim("claude")
+    p.push(sha(2))
+    ready_rebase = b.ready(p, p.head, "ready-rebase")
+    b.queue.finish(rebase_fix.id, owner="claude", handoff_comment_id=ready_rebase)
+    b.poll()
+    rebase_review = b.claim("codex")
+    assert json.loads(rebase_review.request.detail or "{}")["source"] == "rebase"
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    build_2 = b.claim("claude")
+    p.push(sha(3))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(build_2.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+    review_2 = b.claim("codex")
+    b.post(
+        p,
+        "revise-42-1/1-after-rebase",
+        VERDICT.format(round="1/1", head=p.head, verdict="REVISE", risk="high"),
+        "codex-login",
+    )
+    b.queue.finish(review_2.id, owner="codex", handoff_comment_id="revise-42-1/1-after-rebase")
+    b.poll()
+    assert (b.state("42")["workflow_state"], b.state("42")["review_round"]) == ("capped", 1)
+
+    p.push(sha(2))
+    assert b.queue.stop(rebase_review.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-rebase-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-rebase-review") == "queued-retry-review"
+    replayed = b.claim("codex")
+    detail = json.loads(replayed.request.detail or "{}")
+    assert replayed.request.head == sha(2)
+    assert detail["source"] == "rebase"
+    assert detail["round"] == "2/1"
+
+    expected = expected_for(replayed, "codex-bot")
+    assert (expected.head, expected.round) == (sha(2), "2/1")
+    approve_body = APPROVE.format(round=expected.round, head=expected.head)
+    assert body_problems(expected, approve_body) == []
+    b.post(p, "approve-rebase-review", approve_body, "codex-login")
+    b.queue.finish(replayed.id, owner="codex", handoff_comment_id="approve-rebase-review")
+    b.poll()
+
+    assert b.outcome("approve-rebase-review") == "merge-queue"
+    assert b.state("42")["workflow_state"] == "merged"
+    assert p.merged
+
+
+def test_retry_stopped_build_at_cap_refuses_without_clearing_stuck(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, rounds_high=1)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build_1 = b.claim("claude")
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    build_2 = b.claim("claude")
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(build_2.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+    review = b.claim("codex")
+    b.revise(p, "1/1")
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    assert (b.state("42")["workflow_state"], b.state("42")["review_round"]) == ("capped", 1)
+
+    assert b.queue.stop(build_1.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-capped-build", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-capped-build") == "rejected-retry-over-cap"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["workflow_state"]) == (
+        1,
+        STOPPED_BY_APPROVER,
+        "capped",
+    )
+    assert [r for r in b.jobs("build") if r["state"] == "queued"] == []
+
+
+def test_retry_stopped_non_rebase_fix_at_cap_refuses_without_clearing_stuck(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, rounds_high=2)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build_1 = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build_1.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review_1 = b.claim("codex")
+    b.revise(p, "1/2")
+    b.queue.finish(review_1.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    fix_1 = b.claim("claude")
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.post(p, "plan-1", PLAN.format(round=1, ac="met"), "claude-login")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="plan-1")
+    b.poll()
+    build_2 = b.claim("claude")
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-2")
+    b.queue.finish(build_2.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+    review_2 = b.claim("codex")
+    b.revise(p, "2/2")
+    b.queue.finish(review_2.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    assert (b.state("42")["workflow_state"], b.state("42")["review_round"]) == ("capped", 2)
+
+    assert b.queue.stop(fix_1.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-capped-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-capped-fix") == "rejected-retry-over-cap"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["workflow_state"]) == (
+        1,
+        STOPPED_BY_APPROVER,
+        "capped",
+    )
+    assert [r for r in b.jobs("fix") if r["state"] == "queued"] == []
+
+
+def test_retry_stopped_rebase_fix_at_cap_replays_and_advances(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, rounds_high=1)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build")
+    b.poll()
+    build = b.claim("claude")
+    ready_1 = b.ready(p, p.head, "ready-1")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+    b.poll()
+    review = b.claim("codex")
+    b.revise(p, "1/1")
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=p.comments[-1].id)
+    b.poll()
+    assert (b.state("42")["workflow_state"], b.state("42")["review_round"]) == ("capped", 1)
+
+    b.post(p, "rebase-at-cap", REBASE, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+    rebase_fix = b.claim("claude")
+    assert json.loads(rebase_fix.request.detail or "{}")["kind"] == "rebase"
+
+    assert b.queue.stop(rebase_fix.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-rebase-fix", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-rebase-fix") == "queued-retry-fix"
+    replayed = b.claim("claude")
+    assert json.loads(replayed.request.detail or "{}")["kind"] == "rebase"
+
+    p.push(sha(2))
+    ready_2 = b.ready(p, p.head, "ready-after-replayed-rebase")
+    b.queue.finish(replayed.id, owner="claude", handoff_comment_id=ready_2)
+    b.poll()
+
+    assert b.outcome(ready_2) == "queued-review"
+    assert b.state("42")["workflow_state"] == "review"
+    assert b.claim("codex").request.action == "review"
+
+
+def test_retry_stopped_update_from_main_without_approval_refuses_without_clearing_stuck(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.build_and_approve(p, mergeable=False)
+    update = b.claim("claude")
+    assert update.request.action == "update-from-main"
+
+    assert b.queue.stop(update.id, actor="max").outcome == "stopped"
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ticket_state SET approved_head = NULL, approved_at = NULL, "
+            "approve_comment_id = NULL WHERE repo = ? AND ticket_id = ?",
+            (REPO.lower(), "42"),
+        )
+
+    b.post(p, "retry-unapproved-update", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-unapproved-update") == "rejected-retry-not-approved"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["workflow_state"]) == (
+        1,
+        STOPPED_BY_APPROVER,
+        "updating",
+    )
+    assert [r for r in b.jobs("update-from-main") if r["state"] == "queued"] == []
+    assert RETRY_REJECTION_NOTES["rejected-retry-not-approved"] in _rejected_notice(
+        b, "retry-unapproved-update"
+    )
+
+
+@pytest.mark.parametrize("action", ["review", "update-from-main"])
+def test_retry_stopped_job_without_pr_head_refuses_without_clearing_stuck(
+    tmp_path: Path, action: str
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    if action == "review":
+        b.go(p, "go-build")
+        b.poll()
+        build = b.claim("claude")
+        ready_1 = b.ready(p, p.head, "ready-1")
+        b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_1)
+        b.poll()
+        target = b.claim("codex")
+        expected_state = "review"
+    else:
+        b.build_and_approve(p, mergeable=False)
+        target = b.claim("claude")
+        expected_state = "updating"
+
+    assert b.queue.stop(target.id, actor="max").outcome == "stopped"
+    base_snapshot = b.snapshot
+    b.snapshot = lambda pr, *, fresh=False: replace(
+        base_snapshot(pr, fresh=fresh), current_head=None
+    )
+
+    b.post(p, "retry-no-head", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-no-head") == "rejected-retry-no-head"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"], row["workflow_state"]) == (
+        1,
+        STOPPED_BY_APPROVER,
+        expected_state,
+    )
+    assert [r for r in b.jobs(action) if r["state"] == "queued"] == []
+    assert RETRY_REJECTION_NOTES["rejected-retry-no-head"] in _rejected_notice(
+        b, "retry-no-head"
+    )
+
+
+def test_retry_stopped_update_from_main_aligns_moved_head(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.build_and_approve(p, mergeable=False)
+    update = b.claim("claude")
+    assert update.request.head == sha(1)
+
+    p.push(sha(2))
+    p.conflict()
+    assert b.queue.stop(update.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-moved-update", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-moved-update") == "queued-retry-update-from-main"
+    replayed = b.claim("claude")
+    assert replayed.request.head == sha(2)
+    assert json.loads(replayed.request.detail or "{}")["head"] == sha(2)

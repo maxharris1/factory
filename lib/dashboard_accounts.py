@@ -7,11 +7,14 @@ ids of other listed accounts.
 
 from __future__ import annotations
 
+import hashlib
+import math
 import re
 import sqlite3
+from collections.abc import Mapping, Sequence
 from typing import get_args
 
-from lib import account_doctor, device_pool, epoch, usage_readings
+from lib import account_doctor, device_pool, epoch, usage_readings, usage_refresh
 from lib.machines_yml import EXTERNAL, Account, Device, MachinesConfig
 from lib.queue import ACTIONS
 from lib.schema import HARNESSES
@@ -20,6 +23,7 @@ TEXT_MAX = 100
 _TICKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 _STATUSES = frozenset(get_args(account_doctor.Status))
 _DOCTORED = frozenset(get_args(account_doctor.Harness))
+_HOLD_REASONS = account_doctor.HOLD_REASONS | {"signed-out"}
 _SHARED = account_doctor.SHARED_IDENTITY.format("")
 
 _SignInRow = tuple[object, object, object, object, object]
@@ -35,6 +39,10 @@ def _accounts(machines: MachinesConfig) -> list[Account]:
     for declared in machines.accounts:
         ids.setdefault(declared.id)
     return [account for account_id in ids if (account := machines.account(account_id)) is not None]
+
+
+def identity_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
 def safe_text(value: object) -> str | None:
@@ -56,14 +64,33 @@ def _sign_ins(connection: sqlite3.Connection) -> dict[tuple[str, str], _SignInRo
     return {(str(account), str(device)): tuple(rest) for account, device, *rest in rows}
 
 
-def _holds(connection: sqlite3.Connection) -> dict[tuple[str, str], str]:
+def _refresh_statuses(connection: sqlite3.Connection) -> dict[tuple[str, str], usage_refresh.RefreshStatus]:
     try:
-        rows = connection.execute(
-            f"SELECT account, device, reason FROM {account_doctor.HOLDS}"
-        ).fetchall()
+        rows = usage_refresh.read_statuses(connection)
     except sqlite3.OperationalError:
         return {}
-    return {(str(account), str(device)): str(reason) for account, device, reason in rows}
+    return {(row.account, row.device): row for row in rows}
+
+
+def _headroom_pct(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and 0.0 <= number <= 100.0 else None
+
+
+def _resets_at(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def _refresh_failure(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    sanitized = usage_refresh._sanitize_failure_reason(value)
+    return sanitized if 0 < len(sanitized) <= usage_refresh.FAILURE_REASON_MAX and sanitized.isprintable() else None
 
 
 def doctor_statuses(connection: sqlite3.Connection) -> dict[tuple[str, str], str]:
@@ -100,36 +127,60 @@ def _signed_in_on(
     machines: MachinesConfig,
     account: Account,
     sign_ins: dict[tuple[str, str], _SignInRow],
-    holds: dict[tuple[str, str], str],
+    health_by_pair: Mapping[tuple[str, str], account_doctor.PairHealth],
+    refresh_statuses: Mapping[tuple[str, str], usage_refresh.RefreshStatus],
     listed: frozenset[str],
     freshness: dict[tuple[str, str], usage_readings.Freshness],
 ) -> list[dict]:
+    from lib import signin_broker
+
     entries = []
     tracked = account.harness not in usage_readings.NOT_TRACKED
     methods = account_doctor.AUTH_METHODS.get(account.harness, frozenset())
     for device in declared_devices(machines, account):
-        status, method, subscription, checked_at, detail = sign_ins.get(
-            (account.id, device.name), (None, None, None, None, None)
+        pair = (account.id, device.name)
+        raw_status, method, subscription, raw_checked_at, raw_detail = sign_ins.get(
+            pair, (None, None, None, None, None)
         )
-        status = status if status in _STATUSES else None
-        status, detail = account_doctor.shown_status(status, detail, holds.get((account.id, device.name)))
+        raw_status = raw_status if raw_status in _STATUSES else None
+        health = health_by_pair.get(pair)
+        held = False if health is None else bool(health.held)
+        hold_reason = health.hold_reason if health is not None and health.hold_reason in _HOLD_REASONS else None
+        shown_status, detail = account_doctor.shown_status(raw_status, raw_detail, hold_reason)
+        if health is not None:
+            status = health.status if health.status in _STATUSES else None
+            checked_at = epoch.cell(health.checked_at)
+        else:
+            status = shown_status
+            checked_at = epoch.cell(raw_checked_at)
+        action = signin_broker.action_for_pair(machines, account.id, device.name, health=health)
+        refresh = refresh_statuses.get(pair)
         reading, age, reason = (
-            freshness.get((account.id, device.name), usage_readings.UNREAD) if tracked else (None, None, None)
+            freshness.get(pair, usage_readings.UNREAD) if tracked else (None, None, None)
         )
         entries.append({
             "device": device.name,
+            "device_hash": identity_hash(device.name),
             "status": status,
             "auth_method": method if method in methods else None,
             "subscription_type": subscription
             if isinstance(subscription, str) and account_doctor.SUBSCRIPTION.fullmatch(subscription)
             else None,
-            "checked_at": epoch.cell(checked_at),
+            "checked_at": checked_at,
             "same_login_as": _same_login(detail, account.id, listed),
             "command": None if status == "ok" else _command(machines, device.name, account, detail),
             "login": device.login_for(account.harness),
             "reading": reading,
             "reading_age": age,
             "reading_reason": reason,
+            "held": held,
+            "hold_reason": hold_reason,
+            "signin_supported": bool(action is not None and action.broker_eligible),
+            "signin_href": None if action is None else action.href,
+            "refreshed_at": None if refresh is None else epoch.cell(refresh.refreshed_at),
+            "headroom_pct": None if refresh is None else _headroom_pct(refresh.headroom_pct),
+            "resets_at": None if refresh is None else _resets_at(refresh.resets_at),
+            "refresh_failure": None if refresh is None else _refresh_failure(refresh.failure_reason),
         })
     return entries
 
@@ -176,7 +227,8 @@ def read_accounts(
     listed = frozenset(account.id for account in accounts)
     declared = frozenset(account.id for account in machines.accounts)
     sign_ins = _sign_ins(connection)
-    holds = _holds(connection)
+    health_by_pair = {(item.account, item.device): item for item in account_doctor.health_matrix(connection, machines)}
+    refresh_statuses = _refresh_statuses(connection)
     stored = _stored(connection)
     windows = usage_readings.newest_by_account(stored, now)
     freshness = usage_readings.freshness_by_pair(stored, now)
@@ -192,16 +244,73 @@ def read_accounts(
             read_only = None
         entries.append({
             "id": account.id,
+            "account_hash": identity_hash(account.id),
             "harness": account.harness,
             "plan": safe_text(account.plan),
             "not_tracked": None if readings else usage_readings.NOT_TRACKED.get(account.harness),
             "max_jobs": account.max_jobs,
             "paused": account.paused,
             "read_only": read_only,
-            "signed_in_on": _signed_in_on(machines, account, sign_ins, holds, listed, freshness),
+            "signed_in_on": _signed_in_on(
+                machines, account, sign_ins, health_by_pair, refresh_statuses, listed, freshness
+            ),
             **{f"{window}_used": _used(readings.get(window), now) for window in usage_readings.WINDOWS},
             "headroom": usage_readings.headroom(list(readings.values()), now),
             "floor": device_pool.FLOOR,
             "running": running.get(account.id, []),
         })
     return entries
+
+
+def needs_pair_attention(entry: Mapping[str, object]) -> bool:
+    return bool(entry.get("held")) or entry.get("status") == "signed-out"
+
+
+def attention_pairs(accounts: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    from lib import signin_broker
+
+    seen: set[tuple[str, str]] = set()
+    pairs: list[dict[str, object]] = []
+    for account in accounts:
+        account_id = account.get("id")
+        harness = account.get("harness")
+        signed_in_on = account.get("signed_in_on")
+        if (
+            not isinstance(account_id, str)
+            or not account_id
+            or not isinstance(signed_in_on, Sequence)
+            or isinstance(signed_in_on, (str, bytes))
+        ):
+            continue
+        safe_harness = harness if isinstance(harness, str) and (harness in HARNESSES or harness == EXTERNAL) else None
+        for entry in signed_in_on:
+            if not isinstance(entry, Mapping):
+                continue
+            device = entry.get("device")
+            if not isinstance(device, str) or not device or not needs_pair_attention(entry):
+                continue
+            pair = (account_id, device)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            raw_status = entry.get("status")
+            raw_hold_reason = entry.get("hold_reason")
+            raw_href = entry.get("signin_href")
+            expected_href = signin_broker.action_href(account_id, device)
+            pairs.append({
+                "account": account_id,
+                "harness": safe_harness,
+                "device": device,
+                "status": raw_status if isinstance(raw_status, str) and raw_status in _STATUSES else None,
+                "held": bool(entry.get("held")),
+                "hold_reason": raw_hold_reason
+                if isinstance(raw_hold_reason, str) and raw_hold_reason in _HOLD_REASONS
+                else None,
+                "signin_supported": bool(entry.get("signin_supported")),
+                "signin_href": raw_href if isinstance(raw_href, str) and raw_href == expected_href else None,
+            })
+    return pairs
+
+
+def attention_count(accounts: Sequence[Mapping[str, object]]) -> int:
+    return len(attention_pairs(accounts))

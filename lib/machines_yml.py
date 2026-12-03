@@ -86,7 +86,8 @@ DEVICE_LOGIN_ONLY = frozenset({"cursor", "gemini"})
 BOT_TOKEN = "{bot}"
 DEFAULT_ORCH_HOST = "box"
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+DEVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_NAME = DEVICE_NAME
 _LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _TOP_KEYS = {"devices", "orch_host", "accounts"}
 EXTERNAL = "external"
@@ -121,6 +122,9 @@ _SSH_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 def default_account(harness: str) -> str:
     """The account a bare bot-user value means."""
     return f"{harness}-default"
+
+
+DEFAULT_ACCOUNT_IDS = frozenset(default_account(harness) for harness in HARNESSES)
 
 
 @dataclass(frozen=True)
@@ -605,7 +609,7 @@ def _harness_value(
         )
         return None
     account = accounts.get(account_id)
-    if account is None and account_id in {default_account(name) for name in HARNESSES}:
+    if account is None and account_id in DEFAULT_ACCOUNT_IDS:
         account = Account(account_id, account_id.removesuffix("-default"))
     if account is None:
         findings.append(

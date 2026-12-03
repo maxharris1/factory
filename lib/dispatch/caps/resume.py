@@ -9,7 +9,7 @@ from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _scope, grant_open, red_checks
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, RoundGrant, TrackedTicket
+from lib.dispatch.types import Comment, RouteError, RoundGrant, TrackedTicket
 from lib.dispatch.verdict.repeat import OVERRULE, _held_kind, _held_row
 from lib.dispatch.verdict.shipped import _approved_round
 from lib.queue import JobRequest
@@ -41,6 +41,11 @@ class ResumeMixin:
             decision = self._stop_decision(ticket, verdict, stop, comment, "Another round")
             if not decision.choice.lower().startswith(OVERRULE.name.lower()):
                 return None
+            try:
+                self._require_cross_family_review(ticket, comment.id)
+            except RouteError as error:
+                self._reject_route(ticket, error)
+                return False, "overrule-route-rejected"
 
             def overrule(connection: sqlite3.Connection) -> int | Literal["rejected-overrule-state"] | None:
                 replayed, state = _overrule_state(connection, key, comment)
@@ -403,7 +408,11 @@ class ResumeMixin:
         on the go. None when the ticket is not blocked. A go holds.may_lift_cap
         refuses wakes Grok once with go-not-from-approver and changes nothing.
         """
-        outcome = self._queue_blocked_review(ticket, comment)
+        try:
+            outcome = self._queue_blocked_review(ticket, comment)
+        except RouteError as error:
+            self._reject_route(ticket, error)
+            return False, "blocked-route-rejected"
         if outcome is None:
             return None
         if outcome == "go-not-from-approver":
@@ -452,6 +461,7 @@ class ResumeMixin:
             if not self.holds.may_lift_cap(comment.author):
                 connection.commit()
                 return "go-not-from-approver"
+            self._require_cross_family_review(ticket, comment.id, connection=connection)
             blocking = connection.execute(
                 """
                 SELECT comment_id FROM review_events

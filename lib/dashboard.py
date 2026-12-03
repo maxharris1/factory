@@ -229,7 +229,7 @@ from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owne
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
-from lib.dashboard_accounts import read_accounts
+from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
 from lib.dashboard_flow import (
@@ -359,6 +359,7 @@ ATTENTION_REASONS = (
 )
 DRIVER_INBOX_LIMIT = 200
 REPO_LIMIT = 39 + 1 + 100
+DEVICE_NAME_LIMIT = 64
 PULL_STATES = ("queued", "claimed", "acked", "done")
 _WAKE_COLUMNS = {"pull_state", "payload", "claimed_by", "claimed_at", "finished_at", "result", "created_at"}
 
@@ -1081,9 +1082,9 @@ def collect_snapshot(
         "queued": db["queued"],
         "slots": {
             "machines_yml": machines_state,
-            "box": {"name": _clean(host, 40), "running": box_running, "slot_max": box_max},
+            "box": {"name": _clean(host, DEVICE_NAME_LIMIT), "running": box_running, "slot_max": box_max},
             "devices": devices,
-            "held": {_clean(name, 40): count for name, count in held.items() if count},
+            "held": {_clean(name, DEVICE_NAME_LIMIT): count for name, count in held.items() if count},
         },
         "settings": {"results": _settings_results(db_path.parent / SETTINGS_AUDIT, live)},
         "stuck": {
@@ -1767,6 +1768,21 @@ def _same_ref(row: dict) -> dict:
     return {key: row[key] for key in ("repo", "ticket_id", "source", "pr") if key in row}
 
 
+def _signin_pair(row: Mapping[str, object]) -> tuple[str, str] | None:
+    from lib import signin_broker
+
+    if "signin_pair" in row:
+        raw = row["signin_pair"]
+        if (
+            isinstance(raw, tuple)
+            and len(raw) == 2
+            and signin_broker.action_href(raw[0], raw[1]) is not None
+        ):
+            return raw
+        return None
+    return signin_broker.parse_pair_id(row.get("ticket_id"))
+
+
 def _projects(
     orch: OrchConfig | None,
     rules: dict[str, sqlite3.Row],
@@ -1865,10 +1881,28 @@ def _attention(
             "detail": f"{row['recipient']} {row['action']} {what}, "
                       f"no heartbeat for {_duration(row['age_seconds'])}",
         })
+    seen_signin_pairs: set[tuple[str, str]] = set()
     for row in flags:
+        link: str | None = None
+        if row["reason"] == account_doctor.REASON:
+            pair = _signin_pair(row)
+            if pair is not None:
+                if pair in seen_signin_pairs:
+                    continue
+                seen_signin_pairs.add(pair)
+                from lib import signin_broker
+
+                link = signin_broker.action_href(*pair)
         detail = row["reason"] + (f": {row['detail']}" if row["detail"] else "")
-        items.append({"kind": "needs-attention", **_same_ref(row), "detail": detail,
-                      **acting.get((row["repo"], row["ticket_id"]), {})})
+        item = {
+            "kind": "needs-attention",
+            **_same_ref(row),
+            "detail": detail,
+            **acting.get((row["repo"], row["ticket_id"]), {}),
+        }
+        if link is not None:
+            item["link"] = link
+        items.append(item)
     listed = {(row["repo"], row["ticket_id"]) for row in stuck}
     listed |= {(row["repo"], row["ticket_id"]) for row in flags}
     for row in paused:
@@ -2346,11 +2380,11 @@ def _read_db(
                 age = _age(now, row["last_activity_at"]) or 0
                 placement = placements.get(str(row["id"]))
                 if placement is not None:
-                    device: str | None = _clean(placement[0], 40)
+                    device: str | None = _clean(placement[0], DEVICE_NAME_LIMIT)
                     started = placement[1]
                     elapsed_from = "placed"
                 else:
-                    device = _clean(host, 40) if row["recipient"] in HARNESSES else None
+                    device = _clean(host, DEVICE_NAME_LIMIT) if row["recipient"] in HARNESSES else None
                     started = None
                     elapsed_from = "queued"
                 if started is None:
@@ -2494,14 +2528,19 @@ def _read_db(
                 queue_hold_head=facts.get("queue_hold_head"),
             )
             job_running = facts.get("running") is not None
+            job_stopping = facts.get("stopping") is not None
             acting = {
                 "wait": wait.as_dict() if wait else None,
                 "actions": max_actions.applicable(
                     wait,
                     hand_off=max_actions.may_hand_off(
-                        str(row["workflow_state"]), stuck, row["paused_action"], job_running,
+                        str(row["workflow_state"]),
+                        stuck,
+                        row["paused_action"],
+                        job_running or job_stopping,
                     ),
                     running=job_running,
+                    stopping=job_stopping,
                 ),
             }
             ticket_info[key] = TicketInfo(
@@ -2700,12 +2739,21 @@ def _read_db(
             ORDER BY {epoch.sql('flag.raised_at')}, flag.repo, flag.ticket_id, flag.reason
             """
         ):
-            flag = {
+            base_flag = {
                 **_ticket_ref(sources, row["repo"], row["ticket_id"]),
                 "reason": _enum(row["reason"], ATTENTION_REASONS),
                 "detail": _clean(row["detail"]) if row["detail"] is not None else "",
             }
-            attention_flags.append(flag)
+            if base_flag["reason"] == account_doctor.REASON:
+                from lib import signin_broker
+
+                attention_flag = {
+                    **base_flag,
+                    "signin_pair": signin_broker.parse_pair_id(row["ticket_id"]),
+                }
+            else:
+                attention_flag = base_flag
+            attention_flags.append(attention_flag)
             if len(driver_inbox) < DRIVER_INBOX_LIMIT:
                 flag_owner = owners.get(
                     (
@@ -2715,7 +2763,7 @@ def _read_db(
                     )
                 )
                 driver_inbox.append({
-                    **flag,
+                    **base_flag,
                     "reason": _clean(row["reason"], 64),
                     "raised_at": epoch.cell(row["raised_at"]),
                     "wake": wakes.get((str(row["repo"]).lower(), str(row["ticket_id"]))),
@@ -3123,7 +3171,8 @@ def _machines(
         probe = probes.get(item["name"])
         devices.append(
             {
-                "name": _clean(item["name"], 40),
+                "name": _clean(item["name"], DEVICE_NAME_LIMIT),
+                "device_hash": identity_hash(item["name"]),
                 "slot_max": slot_max,
                 "held": held.get(item["name"], 0),
                 "enabled": enabled is True,

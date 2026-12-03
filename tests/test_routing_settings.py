@@ -11,7 +11,7 @@ from typing import get_args
 
 import pytest
 
-from lib import harness_report
+from lib import harness_report, routing_settings
 from lib.role_router import (
     BuildShare,
     Candidate,
@@ -62,7 +62,7 @@ def test_shipped_table_lists_every_harness_with_its_models():
     assert editable_harnesses(SHIPPED) == (
         HarnessRow("claude", Seat("claude-opus-5-5", "anthropic"), Seat("claude-opus-5-5", "anthropic")),
         HarnessRow("codex", Seat("gpt-6.2-astra", "openai"), Seat("gpt-6.2-sol", "openai")),
-        HarnessRow("cursor", Seat("claude-opus-4-6", "anthropic"), Seat("gpt-5.4", "openai")),
+        HarnessRow("cursor", Seat("grok-4.7-xhigh", "xai"), Seat("grok-4.7-xhigh", "xai")),
         HarnessRow("gemini", Seat("gemini-4-neon", "google"), Seat("gemini-4-neon", "google")),
     )
 
@@ -77,7 +77,7 @@ def test_small_tier_drops_cursor_and_uses_the_tier_models():
 
 def test_unlimited_tier_keeps_cursor_as_a_builder_only():
     cursor = _rows(replace(SHIPPED, budget="unlimited"))["cursor"]
-    assert cursor == HarnessRow("cursor", Seat("claude-opus-4-6", "anthropic"), None)
+    assert cursor == HarnessRow("cursor", Seat("grok-4.7-xhigh", "xai"), None)
 
 
 def test_inherited_review_gives_no_review_seat():
@@ -176,6 +176,11 @@ def test_reasons_and_difficulties_are_exposed_in_order():
         "build-total",
         "review-total",
         "no-cross-family-reviewer",
+        "bad-model",
+        "model-family-mismatch",
+        "bad-effort",
+        "bad-name",
+        "duplicate-harness",
     )
     assert DIFFICULTIES == ("hard", "any", "easy")
 
@@ -365,7 +370,7 @@ def test_a_pool_the_table_does_not_fill_is_not_checked():
 
 CROSS_FAMILY_REFUSED = [
     ("claude-reviews-claude", {"claude": _block(build=100, review=100)}),
-    ("claude-reviews-cursor", {"cursor": _block(build=100), "claude": _block(build=0, review=100)}),
+    ("cursor-reviews-cursor", {"cursor": _block(build=100, review=100), "claude": _block(build=0)}),
 ]
 
 
@@ -377,7 +382,7 @@ def test_a_builder_with_no_reviewer_outside_its_family_is_refused(value):
 
 
 CROSS_FAMILY_ACCEPTED = [
-    ("cursor-reviews-cursor", {"cursor": _block(build=100, review=100), "claude": _block(build=0)}),
+    ("claude-reviews-cursor", {"cursor": _block(build=100), "claude": _block(build=0, review=100)}),
     ("gemini-on-at-zero", {"claude": _block(build=100), "gemini": _block(build=0, review=100)}),
 ]
 
@@ -519,13 +524,13 @@ def test_live_table_returns_defaults_when_table_has_no_applied_row(db):
 
 
 def test_mix_is_the_defaults_never_saved_without_the_table(db):
-    assert mix(db) == {"version": None, "saved_at": None}
+    assert mix(db) == {"name": None, "version": None, "saved_at": None}
 
 
 def test_a_refused_change_does_not_start_a_mix(db):
     ensure_table(db)
     _insert(db, request_id="req-1", result="refused", error="bad-shape")
-    assert mix(db) == {"version": None, "saved_at": None}
+    assert mix(db) == {"name": None, "version": None, "saved_at": None}
 
 
 def test_mix_is_the_newest_applied_save_and_when_it_was_saved(db):
@@ -533,14 +538,14 @@ def test_mix_is_the_newest_applied_save_and_when_it_was_saved(db):
     _insert(db, at=100.0, request_id="req-1")
     live_id = _insert(db, at=200.0, request_id="req-2")
     _insert(db, at=300.0, request_id="req-3", result="refused", error="bad-shape")
-    assert mix(db) == {"version": live_id, "saved_at": 200.0}
+    assert mix(db) == {"name": None, "version": live_id, "saved_at": 200.0}
 
 
 def test_after_a_reset_the_defaults_mix_starts_at_the_reset(db):
     ensure_table(db)
     _insert(db, at=100.0, request_id="req-1")
     _insert(db, at=200.0, request_id="req-2", action="reset", previous=json.dumps(SPLIT), new="defaults")
-    assert mix(db) == {"version": None, "saved_at": 200.0}
+    assert mix(db) == {"name": None, "version": None, "saved_at": 200.0}
 
 
 def test_live_table_returns_defaults_without_creating_tables_when_table_is_missing(db):
@@ -1151,3 +1156,152 @@ def test_a_missing_db_file_is_not_created(tmp_path):
     missing = tmp_path / "absent.db"
     assert refresh_observed(missing, now=NOW) is False
     assert not missing.exists()
+
+
+def _candidate(harness="codex", model="gpt-custom", effort="high"):
+    return {"harness": harness, "model": model, "effort": effort}
+
+
+PLAN = [_candidate(), _candidate("claude", "claude-opus-5-5", "medium")]
+NAMED = {"shares": SPLIT, "pools": {"plan": PLAN, "qa": [_candidate(effort="low")]}, "name": "Night shift"}
+
+
+def test_named_pool_round_trip_from_legacy_and_replay(tmp_path):
+    db = tmp_path / "orch.db"
+    with closing(sqlite3.connect(db)) as conn:
+        ensure_table(conn)
+        _insert(conn, new=CANONICAL_SPLIT, request_id="legacy")
+        conn.commit()
+        assert mix(conn) == {"version": 1, "name": None, "saved_at": 100.0}
+        assert live_table(conn, SHIPPED) == parse_override(SPLIT, SHIPPED).table(version=1)
+
+    parsed = parse_override(NAMED, SHIPPED)
+    assert parsed.name == "Night shift"
+    assert parsed.pools == {
+        "plan": (Candidate("codex", "gpt-custom", "high"), Candidate("claude", "claude-opus-5-5", "medium")),
+        "qa": (Candidate("codex", "gpt-custom", "low"),),
+    }
+    first = _save(db, "named", NAMED, expect=1)
+    assert first == Outcome(2, "applied", None, 1, 2, "max")
+    with closing(sqlite3.connect(db)) as conn:
+        saved = routing_settings.live_override(conn)
+        assert (saved.settings, saved.pools, saved.name) == (parsed.settings, parsed.pools, parsed.name)
+        assert mix(conn) == {"version": 2, "name": "Night shift", "saved_at": 1000.0}
+        audit = routing_settings.editor(conn, Path("config/routing.yml"), now=1000.0)["audit"]
+        assert audit[0]["new"].startswith("build: ")
+
+    assert _save(db, "shares-only", OTHER, expect=2).new == 3
+    assert _save(db, "named", None, expect=1) == first
+    _, named, edited = _audit(db)
+    assert named[-2] == CANONICAL_SPLIT
+    assert json.loads(named[-1]) == NAMED
+    assert edited[-2] == named[-1]
+    assert json.loads(edited[-1]) == {**NAMED, "shares": OTHER}
+
+
+@pytest.mark.parametrize(("fields", "reason"), [
+    ({"pools": {"plan": [_candidate(model=f"bad/{MARK}")]}}, "bad-model"),
+    ({"pools": {"plan": [_candidate(model=f"claude-{MARK}")]}}, "model-family-mismatch"),
+    ({"pools": {"plan": [_candidate("cursor", MARK)]}}, "model-family-mismatch"),
+    ({"pools": {"plan": [_candidate(effort=MARK)]}}, "bad-effort"),
+    ({"name": [MARK]}, "bad-name"),
+    ({"name": None}, "bad-name"),
+    ({"name": MARK * 20}, "bad-name"),
+    ({"name": MARK + "\n"}, "bad-name"),
+    ({"name": MARK + "\x85"}, "bad-name"),
+    ({"pools": {"plan": [_candidate(), _candidate(model=f"gpt-{MARK}")]}}, "duplicate-harness"),
+    ({"pools": {"plan": []}}, "empty-pool"),
+    ({"pools": {MARK: PLAN}}, "unknown-role"),
+    ({"pools": {"review": [_candidate("cursor", f"claude-{MARK}")]},
+      "shares": {"claude": _block(build=100), "cursor": _block(review=100)}}, "no-cross-family-reviewer"),
+])
+def test_extended_refusals_are_fixed_and_leave_the_previous_mix_live(tmp_path, fields, reason):
+    db = tmp_path / "orch.db"
+    _save(db, "original", SPLIT, expect=None)
+    value = {"shares": SPLIT, **fields}
+    with pytest.raises(OverrideRefused) as refused:
+        parse_override(value, SHIPPED)
+    assert refused.value.reason == str(refused.value) == reason
+    assert refused.value.__context__ is refused.value.__cause__ is None
+    assert _save(db, "rejected", value, expect=1) == Outcome(2, "refused", reason, 1, 1, "max")
+    rows = _audit(db)
+    assert rows[-1][-3:] == (reason, CANONICAL_SPLIT, "refused")
+    assert MARK not in repr(rows)
+
+
+def test_cross_family_check_includes_typed_file_builds_and_enabled_reviewers():
+    config = replace(SHIPPED, roles={**SHIPPED.roles, "build:bug": (Candidate("cursor", "claude-opus-5-5"),)})
+    shares = {"cursor": _block(build=100), "claude": _block(build=0, review=100)}
+    pools = {"build": [_candidate("cursor", "gpt-new")]}
+    parse_override({"shares": shares, "pools": pools}, SHIPPED)
+    with pytest.raises(OverrideRefused, match="^no-cross-family-reviewer$"):
+        parse_override({"shares": shares, "pools": pools}, config)
+    reviewers = [_candidate("claude", "claude-opus-5-5"), _candidate()]
+    shares["codex"] = _block(review=0)
+    parse_override({"shares": shares, "pools": {**pools, "review": reviewers}}, config)
+
+
+def test_catalog_persists_custom_choices_independently_of_the_mix(tmp_path):
+    db = tmp_path / "orch.db"
+    _save(db, "original", SPLIT, expect=None)
+    config = replace(SHIPPED, budget_overrides={"small": {"plan": (Candidate("cursor", "gpt-small-only"),)}})
+    efforts = {"low", "medium", "high", "xhigh", "max"}
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+        original = mix(conn)
+        choices = routing_settings.catalog(conn, config)
+        assert set(choices["cursor"]["gpt-small-only"]) == efforts
+        assert set(choices["claude"]["claude-opus-5-5"]) == efforts
+        assert set(choices["codex"]["gpt-6.2-astra"]) == efforts
+    for _ in range(2):
+        routing_settings.add_model(db, "cursor", "gpt-new")
+    with closing(sqlite3.connect(db)) as conn:
+        choices = routing_settings.catalog(conn, config)
+        assert set(choices["cursor"]["gpt-new"]) == efforts
+        assert "gpt-new" not in choices["codex"]
+        assert conn.execute("SELECT harness, model FROM routing_models").fetchall() == [("cursor", "gpt-new")]
+        assert mix(conn) == original
+        assert conn.execute("SELECT count(*) FROM routing_audit").fetchone() == (1,)
+
+
+@pytest.mark.parametrize(("harness", "model", "reason"), [
+    ("codex", f"bad/{MARK}", "bad-model"),
+    ("gemini", f"gpt-{MARK}", "model-family-mismatch"),
+    ("cursor", MARK, "model-family-mismatch"),
+    (MARK, "gpt-custom", "unknown-harness"),
+])
+def test_custom_model_refusals_do_not_persist_the_input(tmp_path, harness, model, reason):
+    db = tmp_path / "orch.db"
+    routing_settings.add_model(db, "codex", "gpt-valid")
+    with pytest.raises(OverrideRefused) as refused:
+        routing_settings.add_model(db, harness, model)
+    assert str(refused.value) == refused.value.reason == reason
+    assert refused.value.__context__ is refused.value.__cause__ is None
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT harness, model FROM routing_models").fetchall() == [("codex", "gpt-valid")]
+
+
+def test_reset_removes_the_overlay_and_name_but_keeps_catalog_and_timestamp(tmp_path):
+    db = tmp_path / "orch.db"
+    routing_settings.add_model(db, "codex", "gpt-custom")
+    assert _save(db, "named", NAMED, expect=None).new == 1
+    assert _reset(db, "reset", expect=1, now=2000.0).result == "applied"
+    with closing(sqlite3.connect(db)) as conn:
+        assert mix(conn) == {"version": None, "name": None, "saved_at": 2000.0}
+        assert routing_settings.live_override(conn) is None
+        assert live_table(conn, SHIPPED) == defaults_table(SHIPPED)
+        assert "gpt-custom" in routing_settings.catalog(conn, SHIPPED)["codex"]
+        previous, new = conn.execute("SELECT previous, new FROM routing_audit WHERE action = 'reset'").fetchone()
+        assert json.loads(previous) == NAMED
+        assert new == "defaults"
+
+
+def test_an_unnamed_pool_round_trips_and_remains_editable(tmp_path):
+    db = tmp_path / "orch.db"
+    value = {"shares": SPLIT, "pools": {"orchestrate": PLAN}}
+    assert _save(db, "unnamed", value, expect=None).new == 1
+    assert json.loads(_audit(db)[0][-1]) == value
+    with closing(sqlite3.connect(db)) as conn:
+        assert mix(conn) == {"version": 1, "name": None, "saved_at": 1000.0}
+        assert routing_settings.live_override(conn).pools["orchestrate"] == tuple(Candidate(**c) for c in PLAN)
+    assert _save(db, "shares-only", OTHER, expect=1).new == 2
+    assert json.loads(_audit(db)[-1][-1]) == {**value, "shares": OTHER}

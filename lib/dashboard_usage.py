@@ -42,7 +42,7 @@ import sqlite3
 from dataclasses import dataclass, field
 
 from lib import device_pool, lane_limit
-from lib.dashboard_accounts import declared_devices, doctor_statuses, safe_text
+from lib.dashboard_accounts import declared_devices, doctor_statuses, identity_hash, safe_text
 from lib.machines_yml import EXTERNAL, MachinesConfig
 from lib.usage_readings import (
     EXTERNAL_DEVICE,
@@ -162,6 +162,7 @@ def _entry(
     declared = None if machines is None else machines.account(account_id)
     entry = {
         "account": account_id,
+        "account_hash": identity_hash(account_id),
         "plan": None if declared is None else safe_text(declared.plan),
         "label": None if declared is None else safe_text(declared.label),
         "source": SOURCES.get(harness) if newest is None else held.sources[newest.window],

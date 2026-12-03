@@ -104,6 +104,10 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
         "gemini": HarnessShares(build=0.25, review=0, min_headroom=0.15, max_builds_in_flight=0)
     }
     assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
+    for slot in ("build", "review"):
+        cursor = next(c for c in cfg.roles[slot] if c.harness == "cursor")
+        assert (cursor.model, cursor.effort) == ("grok-4.7-xhigh", "high")
+        assert family_for(cursor.harness, cursor.model) == ("xai", "xai")
 
 
 @pytest.mark.parametrize(("slot", "effort"), [("plan", "high"), ("plan:light", "medium")])
@@ -230,7 +234,6 @@ def test_mechanical_cross_family_review_across_all_four_harnesses(
 def test_cross_family_review_falls_through_to_google_and_fails_closed_when_exhausted() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     assert cfg is not None
-    # Builder is anthropic; openai harnesses (codex + cursor gpt-5.4) are refused -> picks gemini (google)!
     rev = resolve_slot(
         "review",
         routing=cfg,
@@ -239,7 +242,6 @@ def test_cross_family_review_falls_through_to_google_and_fails_closed_when_exhau
     )
     assert (rev.harness, rev.family) == ("gemini", "google")
 
-    # Refuse gemini too -> no cross-family reviewer remains -> fails closed!
     with pytest.raises(RoutingError, match="no eligible candidate for role 'review'"):
         resolve_slot(
             "review",
@@ -445,7 +447,6 @@ def test_parse_routing_yml_rejects_bad_configs_and_check_config_validates(tmp_pa
     assert any("budget must be one of" in m for m in msgs)
     assert any("effort must be one of" in m for m in msgs)
 
-    # Contradicting model family on valid effort is refused.
     bad_fam, fam_findings = parse_routing_yml(
         "budget: medium\n"
         "roles:\n"
@@ -457,11 +458,163 @@ def test_parse_routing_yml_rejects_bad_configs_and_check_config_validates(tmp_pa
     assert bad_fam is None
     assert any("contradicts harness 'claude'" in f.message for f in fam_findings)
 
-    # check-config passes on shipped config/routing.yml and fails on a bad --routing file.
     bad_file = tmp_path / "bad-routing.yml"
     bad_file.write_text("budget: bogus\nroles: {}\n", encoding="utf-8")
     assert cli.main(["check-config", "--allow-placeholders", "--routing", str(ROOT / ROUTING_PATH)]) == 0
     assert cli.main(["check-config", "--allow-placeholders", "--routing", str(bad_file)]) == 1
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["grok", "grok-4", "grok-4.7-xhigh", "grok-4.7-xhigh-fast", "GROK-4", "grok_4", "grok:latest"],
+)
+def test_family_for_recognizes_grok_as_xai(model: str) -> None:
+    assert family_for("cursor", model) == ("xai", "xai")
+
+
+@pytest.mark.parametrize("model", ["groks", "grokking", "my-grok"])
+def test_family_for_rejects_non_boundary_grok_names(model: str) -> None:
+    assert family_for("cursor", model) == (None, None)
+
+
+def test_parse_routing_yml_grok_family_validation() -> None:
+    ok_cfg, ok_findings = parse_routing_yml(
+        "budget: medium\n"
+        "roles:\n"
+        "  build:\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+        "  review:\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+    )
+    assert ok_cfg is not None and ok_findings == []
+
+    bad_unknown, unknown_findings = parse_routing_yml(
+        "budget: medium\n"
+        "roles:\n"
+        "  build:\n"
+        "    - harness: cursor\n"
+        "      model: llama-4\n"
+        "      effort: high\n"
+    )
+    assert bad_unknown is None
+    assert any(
+        "cursor candidate requires a model naming a known family (claude*/gpt*/o<n>/gemini*/grok*)"
+        in f.message
+        for f in unknown_findings
+    )
+
+    for harness in ("claude", "codex", "gemini"):
+        bad_contra, contra_findings = parse_routing_yml(
+            "budget: medium\n"
+            "roles:\n"
+            "  build:\n"
+            f"    - harness: {harness}\n"
+            "      model: grok-4.7-xhigh\n"
+            "      effort: high\n"
+        )
+        assert bad_contra is None
+        assert any(f"contradicts harness {harness!r}" in f.message for f in contra_findings)
+
+
+def _grok_routing() -> RoutingConfig:
+    cfg, findings = parse_routing_yml(
+        "budget: medium\n"
+        "roles:\n"
+        "  build:\n"
+        "    - harness: claude\n"
+        "      model: claude-opus-5-5\n"
+        "      effort: medium\n"
+        "    - harness: codex\n"
+        "      model: gpt-6.2-astra\n"
+        "      effort: high\n"
+        "    - harness: gemini\n"
+        "      model: gemini-4-neon\n"
+        "      effort: high\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+        "  review:\n"
+        "    - harness: codex\n"
+        "      model: gpt-6.2-sol\n"
+        "      effort: high\n"
+        "    - harness: claude\n"
+        "      model: claude-opus-5-5\n"
+        "      effort: medium\n"
+        "    - harness: gemini\n"
+        "      model: gemini-4-neon\n"
+        "      effort: high\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+    )
+    assert cfg is not None and findings == []
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("other", "other_model", "other_family"),
+    [
+        ("codex", "gpt-6.2-astra", "openai"),
+        ("claude", "claude-opus-5-5", "anthropic"),
+        ("gemini", "gemini-4-neon", "google"),
+    ],
+)
+def test_cursor_grok_pairs_cross_family_in_both_directions(
+    other: str, other_model: str, other_family: str
+) -> None:
+    cfg = _grok_routing()
+    others_except = tuple(h for h in ("claude", "codex", "gemini") if h != other)
+
+    rev_other = resolve_slot(
+        "review",
+        routing=cfg,
+        built_by=("cursor", "grok-4.7-xhigh"),
+        refused_harnesses=others_except,
+    )
+    assert (rev_other.harness, rev_other.family) == (other, other_family)
+
+    rev_cursor = resolve_slot(
+        "review",
+        routing=cfg,
+        built_by=(other, other_model),
+        refused_harnesses=("claude", "codex", "gemini"),
+    )
+    assert (rev_cursor.harness, rev_cursor.model, rev_cursor.family) == ("cursor", "grok-4.7-xhigh", "xai")
+
+    cursor_first = replace(
+        cfg,
+        roles={
+            **cfg.roles,
+            "build": (Candidate("cursor", "grok-4.7-xhigh", "high"), *cfg.roles["build"][:-1]),
+        },
+    )
+    b1, r1 = resolve_pair(routing=cursor_first, refused_harnesses=others_except)
+    assert (b1.harness, b1.model, b1.family) == ("cursor", "grok-4.7-xhigh", "xai")
+    assert (r1.harness, r1.family) == (other, other_family)
+
+    b2, r2 = resolve_pair(routing=cfg, refused_harnesses=others_except)
+    assert (b2.harness, b2.family) == (other, other_family)
+    assert (r2.harness, r2.model, r2.family) == ("cursor", "grok-4.7-xhigh", "xai")
+
+
+def test_cursor_grok_review_refuses_same_family_and_marks_draw() -> None:
+    cfg = _grok_routing()
+    with pytest.raises(RoutingError, match="no eligible candidate for role 'review'"):
+        resolve_slot(
+            "review",
+            routing=cfg,
+            built_by=("cursor", "grok-4.7-xhigh"),
+            refused_harnesses=("claude", "codex", "gemini"),
+        )
+
+    drawn = _as("cursor", "review", True, model="grok-4.7-xhigh")
+    slot = resolve_slot("review", routing=cfg, built_by=("cursor", "grok-4.7-xhigh"), drawn=drawn)
+    assert slot.harness == "codex"
+    assert slot.draw == replace(drawn, picked=False, skipped_reason="same-family")
 
 
 _ROLES_BLOCK = "roles:\n  build:\n    - harness: claude\n"
@@ -1410,6 +1563,22 @@ def test_a_reviewer_in_the_builders_family_gets_no_review_chance() -> None:
     assert review_chances(table, {}, "google", *_POOLS) == {"gemini": 0.0}
 
 
+_MIXED_CURSOR_POOLS = (
+    (
+        Candidate("claude", "claude-opus-5-5"),
+        Candidate("codex", "gpt-6.2-astra"),
+        Candidate("gemini", "gemini-4-neon"),
+        Candidate("cursor", "claude-opus-4-6"),
+    ),
+    (
+        Candidate("codex", "gpt-6.2-sol"),
+        Candidate("claude", "claude-opus-5-5"),
+        Candidate("gemini", "gemini-4-neon"),
+        Candidate("cursor", "gpt-5.4"),
+    ),
+)
+
+
 def test_a_cursor_reviewer_takes_its_family_from_the_review_pool_model() -> None:
     table = ShareTable(
         review=(
@@ -1421,8 +1590,15 @@ def test_a_cursor_reviewer_takes_its_family_from_the_review_pool_model() -> None
         version=1,
     )
     built = {"codex": 0.5, "claude": 0.25, "gemini": 0.25}
-    chances = review_chances(table, built, "openai", *_POOLS)
-    assert chances["cursor"] == 0.0 == chances["codex"]
+    mixed = review_chances(table, built, "openai", *_MIXED_CURSOR_POOLS)
+    assert mixed["cursor"] == 0.0 == mixed["codex"]
+
+    shipped_xai = review_chances(table, built, "xai", *_POOLS)
+    assert shipped_xai["cursor"] == 0.0
+    assert shipped_xai["codex"] > 0.0
+    shipped_openai = review_chances(table, built, "openai", *_POOLS)
+    assert shipped_openai["codex"] == 0.0
+    assert shipped_openai["cursor"] > 0.0
 
 
 def test_a_cursor_builder_counts_toward_its_build_pool_models_family() -> None:
@@ -1430,10 +1606,16 @@ def test_a_cursor_builder_counts_toward_its_build_pool_models_family() -> None:
         review=(ReviewShare("claude", 0.25), ReviewShare("codex", 0.25), ReviewShare("gemini", 0.5)), version=1
     )
     built = {"claude": 0.25, "cursor": 0.25, "gemini": 0.5}
-    chances = review_chances(table, built, "google", *_POOLS)
-    assert chances["claude"] == 0.5
-    assert chances["codex"] == 0.25
-    assert chances["gemini"] == 0.0
+    mixed = review_chances(table, built, "google", *_MIXED_CURSOR_POOLS)
+    assert mixed["claude"] == 0.5
+    assert mixed["codex"] == 0.25
+    assert mixed["gemini"] == 0.0
+
+    shipped_table = ShareTable(
+        review=(ReviewShare("cursor", 0.25), ReviewShare("claude", 0.25), ReviewShare("codex", 0.25)), version=1
+    )
+    shipped = review_chances(shipped_table, {"cursor": 0.5, "gemini": 0.5}, "google", *_POOLS)
+    assert shipped == {"cursor": 0.5, "claude": 0.25, "codex": 0.25}
 
 
 def test_review_chances_over_one_are_scaled_to_total_one() -> None:

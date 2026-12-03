@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -206,8 +207,8 @@ def test_script_aged_down_attention_link_lands_on_broken_row_when_health_unknown
 def test_status_line_links_land_on_system_panels(tmp_path: Path) -> None:
     pages = render_pages(_snapshot(tmp_path))
     for href in re.findall(r'class="sl-vital[^"]*" href="([^"]+)"', pages["health.html"]):
-        page, _, fragment = href.partition("#")
-        assert fragment in _ids(pages[page]), href
+        link = urlsplit(href)
+        assert link.fragment in _ids(pages[link.path or "health.html"]), href
 
 
 

@@ -17,9 +17,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib import account_doctor, cli, heal, health, settings_apply, signin_broker, signin_relay
+from lib import account_doctor, account_signin, cli, heal, health, settings_apply, signin_broker, signin_relay
 from lib.device_pool import DevicePool, RunningPair
-from lib.machines_yml import load_machines_yml
+from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
 from lib.queue import SQLiteJobQueue
 from lib.remote import SshTransport
 from tests.test_account_doctor import World
@@ -1065,3 +1065,315 @@ def test_ssh_relay_poll_raises_spool_error_on_post_open_head_failure_then_recove
     listing = healthy.poll()
     assert [item.name for item in listing.files] == [f"{RID}.json"]
     assert json.loads(listing.files[0].body.decode("utf-8")) == {"id": RID}
+
+
+def test_supported_harnesses_matches_account_signin_allowlist() -> None:
+    assert signin_broker.SUPPORTED_HARNESSES == frozenset({"claude", "codex"})
+    assert signin_broker.SUPPORTED_HARNESSES == frozenset(account_signin._ALLOW)
+
+
+@pytest.mark.parametrize(("account", "device"), [
+    ("claude-b", "pc"),
+    ("codex_1.a-b", "mac-mini-2"),
+    ("a", "0"),
+])
+def test_action_href_and_parse_pair_id_accept_valid_pairs(account: str, device: str) -> None:
+    assert signin_broker.action_href(account, device) == f"settings.html#signin={account}@{device}"
+    assert signin_broker.parse_pair_id(f"{account}@{device}") == (account, device)
+
+
+@pytest.mark.parametrize(("account", "device"), [
+    ("claude-b", "external"),
+    (".", "pc"),
+    ("..", "pc"),
+    ("", "pc"),
+    ("claude-b", ""),
+    ("claude/b", "pc"),
+    ("claude@b", "pc"),
+    ("claude-b\n", "pc"),
+    ("claude-b", "pc\n"),
+    ("claude-b", "PC"),
+    ("claude-b", "-pc"),
+    ("claude-b", "pc_1"),
+    ("a" * 65, "pc"),
+    ("claude-b", "a" * 64),
+    (None, "pc"),
+    ("claude-b", None),
+    (123, "pc"),
+    ("claude-b", 456),
+])
+def test_action_href_rejects_invalid_or_external_inputs(account: object, device: object) -> None:
+    assert signin_broker.action_href(account, device) is None
+
+
+@pytest.mark.parametrize("ticket_id", [
+    "claude-b@external",
+    ".@pc",
+    "..@pc",
+    "claude-b",
+    "@pc",
+    "claude-b@",
+    "a@b@c",
+    "claude/b@pc",
+    "claude-b@PC",
+    "claude-b@pc\n",
+    "",
+    None,
+    42,
+    ("claude-b", "pc"),
+])
+def test_parse_pair_id_rejects_invalid_inputs(ticket_id: object) -> None:
+    assert signin_broker.parse_pair_id(ticket_id) is None
+
+
+def _eligibility_config() -> MachinesConfig:
+    return MachinesConfig(
+        devices=(
+            Device(
+                name="pc",
+                slot_max=2,
+                tailscale_name="pc",
+                workdir_root="/home/{bot}/work",
+                factory_root="/home/{bot}/factory",
+                ssh_alias="pc-{bot}",
+                home="/home/{bot}",
+                harnesses={
+                    "claude": "claude-bot",
+                    "codex": "codex-bot",
+                    "cursor": "cursor-bot",
+                    "gemini": "gemini-bot",
+                },
+                accounts={"cursor": "cursor-pc", "gemini": "gemini-pc"},
+            ),
+            Device(
+                name="box",
+                slot_max=1,
+                local=True,
+                home="/home/{bot}",
+                harnesses={"claude": "claude-bot"},
+            ),
+            Device(
+                name="staging",
+                slot_max=1,
+                ssh_alias="staging-{bot}",
+                home="/home/{bot}",
+                placeholders=("tailscale_name",),
+                harnesses={"claude": "claude-bot"},
+            ),
+            Device(
+                name="nohome",
+                slot_max=1,
+                tailscale_name="nohome",
+                ssh_alias="nohome-{bot}",
+                home=None,
+                harnesses={"claude": "claude-bot"},
+            ),
+            Device(
+                name="phhome",
+                slot_max=1,
+                tailscale_name="phhome",
+                ssh_alias="phhome-{bot}",
+                home=None,
+                placeholders=("home",),
+                harnesses={"claude": "claude-bot"},
+            ),
+        ),
+        orch_host="box",
+        accounts=(
+            Account(
+                id="claude-b",
+                harness="claude",
+                signed_in_on=frozenset({"pc", "box", "staging", "nohome", "phhome"}),
+            ),
+            Account(id="codex-b", harness="codex", signed_in_on=frozenset({"pc"})),
+            Account(id="cursor-pc", harness="cursor"),
+            Account(id="cursor-extra", harness="cursor", signed_in_on=frozenset({"pc"})),
+            Account(id="gemini-pc", harness="gemini"),
+            Account(id="gemini-extra", harness="gemini", signed_in_on=frozenset({"pc"})),
+            Account(id="grok-main", harness="external"),
+        ),
+    )
+
+
+@pytest.mark.parametrize(("account", "device", "eligible", "kind"), [
+    ("claude-b", "pc", True, "broker"),
+    ("codex-b", "pc", True, "broker"),
+    ("claude-default", "pc", False, "cli"),
+    ("codex-default", "pc", False, "cli"),
+    ("cursor-pc", "pc", False, "cli"),
+    ("cursor-extra", "pc", False, "cli"),
+    ("gemini-pc", "pc", False, "cli"),
+    ("gemini-extra", "pc", False, "cli"),
+    ("claude-b", "box", False, "cli"),
+    ("claude-b", "staging", False, "cli"),
+    ("claude-b", "nohome", False, "cli"),
+    ("claude-b", "phhome", False, "cli"),
+])
+def test_action_for_pair_classifies_harnesses_defaults_and_device_constraints(
+    account: str, device: str, eligible: bool, kind: str,
+) -> None:
+    action = signin_broker.action_for_pair(_eligibility_config(), account, device)
+    assert action == signin_broker.SigninAction(
+        href=f"settings.html#signin={account}@{device}",
+        broker_eligible=eligible,
+        kind=kind,
+    )
+
+
+@pytest.mark.parametrize(("account", "device"), [
+    ("grok-main", "pc"),
+    ("grok-main", "external"),
+    ("unknown-acc", "pc"),
+    ("claude-b", "unknown-dev"),
+    ("codex-b", "box"),
+    ("claude-b", "external"),
+    ("../bad", "pc"),
+])
+def test_action_for_pair_returns_none_for_external_unknown_or_unassigned_pairs(
+    account: str, device: str,
+) -> None:
+    assert signin_broker.action_for_pair(_eligibility_config(), account, device) is None
+
+
+@pytest.mark.parametrize(("harness_status", "gh_status", "hold_reason", "eligible", "kind"), [
+    ("ok", account_doctor.GH_NOT_LOGGED_IN, account_doctor.GH_NOT_LOGGED_IN, False, "cli"),
+    ("unreachable", account_doctor.GH_NOT_LOGGED_IN, account_doctor.GH_NOT_LOGGED_IN, False, "cli"),
+    (None, account_doctor.GH_NOT_LOGGED_IN, None, False, "cli"),
+    ("ok", account_doctor.GH_CLI_NOT_FOUND, None, False, "cli"),
+    ("ok", account_doctor.GH_UNPROBED, account_doctor.GH_NOT_LOGGED_IN, False, "cli"),
+    (None, account_doctor.GH_UNPROBED, account_doctor.GH_CLI_NOT_FOUND, False, "cli"),
+    ("signed-out", account_doctor.GH_NOT_LOGGED_IN, account_doctor.GH_NOT_LOGGED_IN, True, "broker"),
+    ("mismatch", account_doctor.GH_CLI_NOT_FOUND, account_doctor.GH_CLI_NOT_FOUND, True, "broker"),
+    ("signed-out", account_doctor.GH_OK, account_doctor.NOT_LOGGED_IN, True, "broker"),
+    ("ok", account_doctor.GH_OK, None, True, "broker"),
+])
+def test_action_for_pair_routes_gh_only_failures_to_cli_and_combined_failures_to_broker(
+    harness_status: str | None, gh_status: str, hold_reason: str | None, eligible: bool, kind: str,
+) -> None:
+    pair_health = account_doctor.PairHealth(
+        account="claude-b",
+        device="pc",
+        harness="claude",
+        status=harness_status,
+        harness_status=harness_status,
+        gh_status=gh_status,
+        held=hold_reason is not None,
+        hold_reason=hold_reason,
+        checked_at=NOW,
+    )
+    action = signin_broker.action_for_pair(_eligibility_config(), "claude-b", "pc", health=pair_health)
+    assert action == signin_broker.SigninAction(
+        href="settings.html#signin=claude-b@pc",
+        broker_eligible=eligible,
+        kind=kind,
+    )
+
+
+@pytest.mark.parametrize(("account", "device", "harness", "expected_error"), [
+    ("claude-default", "pc", "claude", "default-account"),
+    ("claude-b", "box", "claude", account_doctor.NO_SSH_ALIAS.format("claude", "box")),
+    ("claude-b", "staging", "claude", account_doctor.PLACEHOLDER_DEVICE),
+    ("claude-b", "nohome", "claude", "no-home"),
+    ("cursor-extra", "pc", "cursor", "no-signin"),
+    ("gemini-extra", "pc", "gemini", "no-signin"),
+])
+def test_broker_admit_matches_pair_eligibility_refusals(
+    intake: Intake,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+    device: str,
+    harness: str,
+    expected_error: str,
+) -> None:
+    config = _eligibility_config()
+    resolved_device = config.device(device)
+    assert resolved_device is not None
+    monkeypatch.setattr(signin_broker, "resolve_pair", lambda *args, **kwargs: (config, resolved_device, harness))
+    rid = intake.box.request("signin", account=account, device=device)
+
+    intake.tick()
+
+    assert intake.launched == []
+    (line,) = intake.lines()
+    assert (line["id"], line["result"], line["error"]) == (rid, "refused", expected_error)
+
+
+LEGACY_DECLARED_DEFAULT_MACHINES = """\
+accounts:
+  - id: named
+    harness: claude
+  - id: claude-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: codex-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: cursor-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: gemini-default
+    harness: claude
+    signed_in_on: [pc]
+  - id: claude-extra
+    harness: claude
+    signed_in_on: [pc]
+devices:
+  - name: box
+    local: true
+    slot_max: 1
+    harnesses:
+      claude: claude-bot
+  - name: pc
+    tailscale_name: pc
+    slot_max: 2
+    workdir_root: /home/{bot}/work
+    factory_root: /home/{bot}/factory
+    ssh_alias: pc-{bot}
+    home: /home/{bot}
+    harnesses:
+      claude:
+        bot: claude-bot
+        account: named
+"""
+
+
+@pytest.mark.parametrize("default_id", [
+    "claude-default",
+    "codex-default",
+    "cursor-default",
+    "gemini-default",
+])
+def test_action_for_pair_and_broker_exclude_declared_reserved_default_ids(
+    tmp_path: Path, intake: Intake, default_id: str,
+) -> None:
+    machines = tmp_path / "legacy-machines.yml"
+    machines.write_text(LEGACY_DECLARED_DEFAULT_MACHINES, encoding="utf-8")
+    config, findings = load_machines_yml(machines)
+    assert config is not None
+    assert [f for f in findings if f.severity == "error"] == []
+    assert config.accounts_on("pc", "claude") == (
+        "named", "claude-default", "codex-default", "cursor-default", "gemini-default", "claude-extra",
+    )
+
+    assert signin_broker.action_for_pair(config, "named", "pc") == signin_broker.SigninAction(
+        href="settings.html#signin=named@pc",
+        broker_eligible=False,
+        kind="cli",
+    )
+    assert signin_broker.action_for_pair(config, default_id, "pc") == signin_broker.SigninAction(
+        href=f"settings.html#signin={default_id}@pc",
+        broker_eligible=False,
+        kind="cli",
+    )
+    assert signin_broker.action_for_pair(config, "claude-extra", "pc") == signin_broker.SigninAction(
+        href="settings.html#signin=claude-extra@pc",
+        broker_eligible=True,
+        kind="broker",
+    )
+
+    intake.box.machines.write_text(LEGACY_DECLARED_DEFAULT_MACHINES, encoding="utf-8")
+    rid = intake.box.request("signin", account=default_id, device="pc")
+    intake.tick()
+    assert intake.launched == []
+    (line,) = intake.lines()
+    assert (line["id"], line["result"], line["error"]) == (rid, "refused", "default-account")

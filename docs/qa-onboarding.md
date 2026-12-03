@@ -16,6 +16,7 @@ Use the web starters for a project that a user reaches in a browser: Cleffy, Aut
 - `review.verify` names the same skill. The build brief then names it as the verify skill that the builder uses for each `qa` proof entry.
 - The feeder reads the file names in `features/` at the base branch. Each `<journey>.md` whose stem fits `[a-z0-9][a-z0-9-]{0,63}` is a journey id. `README.md` is not a journey.
 - A ticket names journeys on its `Features:` line, such as `Features: sign-in, new:invite-member`. A `qa:` tag on an acceptance criterion marks it for QA, and `qa(sign-in):` binds it to one journey. The feeder refuses an id that the map does not have, unless the ticket writes it as `new:<id>`. A `new:` journey's PR adds `features/<id>.md` and its row in `features/README.md`.
+- A journey file can include an optional `## Source paths` section of repository-relative paths or globs so PR surface matching selects the journey on unannotated diffs, including CLI or backend changes outside `qa.paths`. Feature maps without `## Source paths` remain valid.
 - A QA lane gives input only through a browser at `lane.base_url`. Tag `qa` only on a criterion that a page can show. A command or endpoint journey is proof for the builder's `review` entries, which run the journey's commands.
 
 ## 1. The factory.md stanza
@@ -177,7 +178,9 @@ It passes when it exits 0 and prints `<expected health body>`. Never drive an in
 
 ## 3. The feature map
 
-Save the index as `.claude/skills/verify-<project>/features/README.md`, and each journey as `features/<journey>.md`. Start with the three to five journeys that users use most. Each journey file has one H1, one paragraph that says what the user sees, then exactly four H2 sections in the order the templates show.
+Save the index as `.claude/skills/verify-<project>/features/README.md`, and each journey as `features/<journey>.md`. Start with the three to five journeys that users use most. Each journey file has one H1, one paragraph that says what the user sees, the four required H2 sections in the order the templates show (`Sub-features`, `How to get to it (user POV)`, `Driving it with verify-<project>`, `Gotchas`), and an optional fifth H2 section, `Source paths`.
+
+In `## Source paths`, each bullet (`-`, `*`, or `+`) holds one repository-relative file path, directory prefix ending in `/`, or glob using `*` or `**` (optionally wrapped in backticks), matching the same path and glob grammar as `qa.paths`, with no leading `/`, no `..`, no spaces, and no trailing prose on the bullet line. Older feature maps without `## Source paths` remain valid and still match through `Features:` associations, direct journey-file edits, or `qa.paths`.
 
 If the seed data lacks a precondition that a journey needs, the journey fails, and the reason goes in its `Gotchas`. Do not weaken a journey to make it pass.
 
@@ -230,6 +233,11 @@ Preconditions:
 ## Gotchas
 
 - <A trap that can waste or invalidate a run, such as a toast that appears before the save completes.>
+
+## Source paths
+
+- `src/app/<journey>/**`
+- `src/components/<journey>/`
 ````
 
 ### CLI or service journey
@@ -263,6 +271,11 @@ Preconditions:
 ## Gotchas
 
 - <A trap that can waste or invalidate a run, such as a job that finishes after the response returns.>
+
+## Source paths
+
+- `bin/<project>`
+- `src/commands/<journey>.*`
 ````
 
 ## 4. Turn QA on

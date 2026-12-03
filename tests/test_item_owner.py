@@ -695,6 +695,7 @@ def test_snapshot_publishes_wait_and_flag_owners_with_wakes_and_omits_absent_or_
 
     snapshot = _snapshot(tmp_path, db)
     tickets = {row["ticket_id"]: row for row in snapshot["tickets"]}
+    assert tickets["30"]["actions"] == ["answer", "close"]
     assert tickets["30"]["owner"] == {
         "who": "driver",
         "note": "driver answering question",

@@ -6,15 +6,16 @@ optional booleans; either one set true with tickets: linear is refused.
 Model hints have no allow-list: an unrecognized name warns. The
 family rule, also in the README, is fail closed:
 
-- A claude harness is Anthropic. A codex harness is OpenAI. The
-  harness decides the family. A hint that names the other family is
-  refused.
+- A claude harness is Anthropic. A codex harness is OpenAI. A gemini
+  harness is Google. The harness decides the family. A hint that names
+  another family is refused.
 - A cursor harness takes its family only from the model hint.
-  claude*, sonnet*, opus*, and haiku* are Anthropic. gpt*, codex*,
-  and o<digit> (o3, o4-mini) are OpenAI. The family word must end the
-  name or be followed by one of -._: or a digit, so haikus and
-  magnum-opus resolve to nothing. opus-mt*, gpt-j* and gpt-neo* are
-  other model lines and resolve to nothing.
+  claude*, sonnet*, opus*, haiku*, and fable* are Anthropic. gpt*,
+  codex*, and o<digit> (o3, o4-mini) are OpenAI. gemini* is Google.
+  grok* is xAI. The family word must end the name or be followed by
+  one of -._: or a digit, so haikus, magnum-opus, and groks resolve to
+  nothing. opus-mt*, gpt-j* and gpt-neo* are other model lines and
+  resolve to nothing.
 - If either side's family cannot be resolved, the check refuses. A
   cursor side needs one of those hints.
 - If both families resolve and they are the same, the check refuses.
@@ -164,13 +165,20 @@ EXAMPLE_PATHS = (
     "docs/factory.example.md",
 )
 
-# Prefixes drawn from names the spec uses. This is not an allow-list.
 ADVISORY_MODEL_PREFIXES = ("claude", "codex", "cursor", "fable", "gemini", "gpt", "grok")
 
 _ANTHROPIC_WORD = re.compile(r"^(?:claude|sonnet|opus|haiku|fable)(?=$|[-._:0-9])")
 _OPENAI_WORD = re.compile(r"^(?:gpt|codex)(?=$|[-._:0-9])")
 _OPENAI_O_SERIES = re.compile(r"^o[0-9]+(?=$|[-._:])")
 _GOOGLE_WORD = re.compile(r"^gemini(?=$|[-._:0-9])")
+_XAI_WORD = re.compile(r"^grok(?=$|[-._:0-9])")
+_FAMILY_PATTERNS = (
+    (_ANTHROPIC_WORD, "anthropic"),
+    (_OPENAI_WORD, "openai"),
+    (_OPENAI_O_SERIES, "openai"),
+    (_GOOGLE_WORD, "google"),
+    (_XAI_WORD, "xai"),
+)
 _OTHER_MODEL_LINES = ("opus-mt", "gpt-j", "gpt-neo")
 _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -927,7 +935,7 @@ def family_findings(
 def _unresolved(side: str) -> str:
     return (
         f"same-family reviewer: {side} family not established: "
-        "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini* model hint"
+        "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini*/grok* model hint"
     )
 
 
@@ -976,15 +984,9 @@ def _family_name(name: str) -> str | None:
     lowered = name.lower()
     if lowered.startswith(_OTHER_MODEL_LINES):
         return None
-    if _ANTHROPIC_WORD.match(lowered) is not None:
-        return "anthropic"
-    if (
-        _OPENAI_WORD.match(lowered) is not None
-        or _OPENAI_O_SERIES.match(lowered) is not None
-    ):
-        return "openai"
-    if _GOOGLE_WORD.match(lowered) is not None:
-        return "google"
+    for pattern, family in _FAMILY_PATTERNS:
+        if pattern.match(lowered) is not None:
+            return family
     return None
 
 
@@ -1051,7 +1053,7 @@ def _hold(data: dict, findings: list[Finding], unknown: str) -> HoldConfig | Non
         findings.append(Finding("error", "hold.paths must be a list"))
     else:
         for index, item in enumerate(raw_paths):
-            if not _is_glob(item):
+            if not is_repo_glob(item):
                 findings.append(
                     Finding(
                         "error",
@@ -1393,7 +1395,7 @@ def _path_list(value: object, name: str, findings: list[Finding]) -> tuple[str, 
         return ()
     paths: list[str] = []
     for index, item in enumerate(value):
-        if isinstance(item, str) and _is_glob(item.removesuffix("/")):
+        if isinstance(item, str) and is_repo_glob(item.removesuffix("/")):
             paths.append(item)
         else:
             findings.append(
@@ -1424,7 +1426,7 @@ def _human_reviewers(value: object, findings: list[Finding]) -> tuple[str, ...]:
     return tuple(logins)
 
 
-def _is_glob(value: object) -> bool:
+def is_repo_glob(value: object) -> bool:
     return (
         isinstance(value, str)
         and _GLOB.fullmatch(value) is not None

@@ -56,7 +56,13 @@ from urllib.parse import quote
 
 from lib.branch_stack import OpenPull
 from lib.dispatch.constants import GITHUB_STATE_LABEL_PREFIX
-from lib.dispatch.types import ParentClosed, ParentFacts, ParentMerged, ParentOpen
+from lib.dispatch.types import (
+    ParentClosed,
+    ParentFacts,
+    ParentMerged,
+    ParentOpen,
+    has_subsecond_precision,
+)
 from lib.dispatcher import Comment
 from lib.feeder import IntakeIssue, IssueRecord
 from lib.feeder_gates import Progress, Ref, RefStatus
@@ -1021,6 +1027,7 @@ class LinearIntakeClient:
                 author=_text((node.get("user") or {}).get("id")),
                 body=_text(node.get("body")),
                 created_at=_epoch(node.get("createdAt")),
+                created_at_subsecond=has_subsecond_precision(node.get("createdAt")),
             )
             for node in nodes
             if isinstance(node, dict) and isinstance(node.get("id"), str)

@@ -91,7 +91,7 @@ def _editor(db, log, yml=None) -> dict:
 SHIPPED_DEFAULT_ROWS = [
     _row("claude", "any", _cell("claude-opus-5-5", None), _cell("claude-opus-5-5", None)),
     _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-sol", None)),
-    _row("cursor", "any", _cell("claude-opus-4-6", None), _cell("gpt-5.4", None)),
+    _row("cursor", "any", _cell("grok-4.7-xhigh", None), _cell("grok-4.7-xhigh", None)),
     _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", None)),
 ]
 
@@ -133,8 +133,8 @@ def test_a_saved_override_reads_back_with_version_saver_and_shares(tmp_path):
         _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
         _row(
             "cursor", "any",
-            _cell("claude-opus-4-6", None, on=False, flag="unmentioned"),
-            _cell("gpt-5.4", None, on=False, flag="unmentioned"),
+            _cell("grok-4.7-xhigh", None, on=False, flag="unmentioned"),
+            _cell("grok-4.7-xhigh", None, on=False, flag="unmentioned"),
         ),
         _row("gemini", "easy", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", 0)),
     ]
@@ -147,7 +147,7 @@ def test_a_harness_named_without_a_role_is_off_with_no_flag(tmp_path):
     assert _save(db, yml, "req-1", value, expect=None).result == "applied"
     cursor = _editor(db, log, yml)["rows"][2]
     assert cursor == _row(
-        "cursor", "any", _cell("claude-opus-4-6", None, on=False), _cell("gpt-5.4", None, on=False)
+        "cursor", "any", _cell("grok-4.7-xhigh", None, on=False), _cell("grok-4.7-xhigh", None, on=False)
     )
 
 
@@ -186,8 +186,8 @@ def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):
         _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
         _row(
             "cursor", "any",
-            _cell("claude-opus-4-6", None, on=False, flag="unmentioned"),
-            _cell("gpt-5.4", None, on=False, flag="unmentioned"),
+            _cell("grok-4.7-xhigh", None, on=False, flag="unmentioned"),
+            _cell("grok-4.7-xhigh", None, on=False, flag="unmentioned"),
         ),
         _row(
             "gemini", "easy",
@@ -512,7 +512,7 @@ def test_a_role_the_table_does_not_list_is_not_available(tmp_path):
     db, log = seeded(tmp_path)
     html = _drawn(db, log, _yml(tmp_path, drop=(("cursor", "review"),)))
     assert (
-        _seat("on", "build", "claude-opus-4-6", share=LIST_ORDER)
+        _seat("on", "build", "grok-4.7-xhigh", share=LIST_ORDER)
         + '<td class="re-seat na" data-role="review"><span class="chip muted">not available</span></td>'
         + '<td class="re-diff">any</td></tr>'
     ) in html
@@ -578,7 +578,7 @@ def test_a_flagged_seat_shows_its_flag(tmp_path):
     before = _yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="before.yml")
     assert _save(db, before, "req-1", OVERRIDE, expect=None).result == "applied"
     html = _drawn(db, log, _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml"))
-    assert _seat("off", "build", "claude-opus-4-6", flag="not in the saved override") in html
+    assert _seat("off", "build", "grok-4.7-xhigh", flag="not in the saved override") in html
     assert (
         '<tr data-harness="gemini"><th scope="row">gemini</th>'
         + _seat("na", "build", share=_share(25), flag="no longer in routing.yml")
@@ -921,14 +921,14 @@ BOTH_ROLES_BLOCK = _live_block(
         "build", (3, 1, 2),
         _line("claude-opus", (_of(1, 3, 33), _of(0, 1), _of(1, 2, 50)), "claude", LIST_ORDER),
         _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(1, 2, 50)), "codex", LIST_ORDER),
-        _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER),
+        _line("grok-4.7-xhigh", _zeros(3, 1, 2), "cursor", LIST_ORDER),
         _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
     ),
     _live_role(
         "review", (2, 1, 1),
         _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", LIST_ORDER),
         _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", LIST_ORDER),
-        _line("gpt-5.4", _zeros(2, 1, 1), "cursor", LIST_ORDER),
+        _line("grok-4.7-xhigh", _zeros(2, 1, 1), "cursor", LIST_ORDER),
         _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", LIST_ORDER),
     ),
 )
@@ -948,7 +948,7 @@ def test_a_one_role_window_says_no_ticket_ran_for_the_idle_role(tmp_path):
             "build", (2, 1, 0),
             _line("claude-opus-5-5", _zeros(2, 1, 0), "claude", LIST_ORDER),
             _line("gpt-5", (_of(2, 2, 100), _of(1, 1, 100), _of(0, 0)), "codex", LIST_ORDER),
-            _line("claude-opus-4-6", _zeros(2, 1, 0), "cursor", LIST_ORDER),
+            _line("grok-4.7-xhigh", _zeros(2, 1, 0), "cursor", LIST_ORDER),
             _line("gemini-4-neon", _zeros(2, 1, 0), "gemini", _share(25)),
         ),
         _live_role("review", None),
@@ -975,14 +975,14 @@ def test_the_live_block_draws_seeded_claude_codex_and_gemini_jobs(tmp_path):
             "build", (3, 1, 2),
             _line("claude-opus-5-5", _zeros(3, 1, 2), "claude", LIST_ORDER),
             _line("gpt-5", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "codex", LIST_ORDER),
-            _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER),
+            _line("grok-4.7-xhigh", _zeros(3, 1, 2), "cursor", LIST_ORDER),
             _line("gemini-3", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "gemini", _share(25)),
         ),
         _live_role(
             "review", (3, 1, 2),
             _line("claude-opus", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "claude", LIST_ORDER),
             _line("gpt-5", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "codex", LIST_ORDER),
-            _line("gpt-5.4", _zeros(3, 1, 2), "cursor", LIST_ORDER),
+            _line("grok-4.7-xhigh", _zeros(3, 1, 2), "cursor", LIST_ORDER),
             _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", LIST_ORDER),
         ),
     )
@@ -1019,7 +1019,7 @@ def test_two_models_of_one_harness_share_its_harness_and_target_cells(tmp_path):
     assert (
         _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(0, 0)), "codex", LIST_ORDER, span=2)
         + _line(None, (_of(1, 3, 33), _of(0, 1), _of(0, 0)))
-        + _line("claude-opus-4-6", _zeros(3, 1, 0), "cursor", LIST_ORDER)
+        + _line("grok-4.7-xhigh", _zeros(3, 1, 0), "cursor", LIST_ORDER)
     ) in body
 
 
@@ -1043,13 +1043,13 @@ def test_a_saved_override_sets_each_target(tmp_path):
         "build", (3, 1, 2),
         _line("claude-opus", (_of(1, 3, 33), _of(0, 1), _of(1, 2, 50)), "claude", _share(50)),
         _line("gpt-5", (_of(2, 3, 67), _of(1, 1, 100), _of(1, 2, 50)), "codex", _share(25)),
-        _line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", OFF),
+        _line("grok-4.7-xhigh", _zeros(3, 1, 2), "cursor", OFF),
         _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
     ) + _live_role(
         "review", (2, 1, 1),
         _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", _share(50)),
         _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", _share(50)),
-        _line("gpt-5.4", _zeros(2, 1, 1), "cursor", OFF),
+        _line("grok-4.7-xhigh", _zeros(2, 1, 1), "cursor", OFF),
         _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(0)),
     ) in html
 
@@ -1080,7 +1080,7 @@ def test_a_seat_the_table_dropped_is_not_available_and_draws_only_what_ran(tmp_p
     _store_live(db, shares=BOTH_ROLES, **ONE_MINUTE)
     idle = _build_body(_drawn(db, log, yml))
     assert ">gemini<" not in idle
-    assert idle.endswith(_line("claude-opus-4-6", _zeros(3, 1, 2), "cursor", LIST_ORDER) + "</tbody>")
+    assert idle.endswith(_line("grok-4.7-xhigh", _zeros(3, 1, 2), "cursor", LIST_ORDER) + "</tbody>")
 
 
 ROUNDING = {"round_1_of_8": (1, 8, 13), "round_1_of_300": (1, 300, 1), "round_299_of_300": (299, 300, 99)}

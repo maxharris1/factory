@@ -10,8 +10,20 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
-from lib.dispatch.constants import HARNESS_WORK, UPDATE_FAILURES_TO_STOP
-from lib.dispatch.helpers import _comment_link, _queue_state, _scope, _stored_plan_mode
+from lib.dispatch.constants import (
+    FIX_REPLAY_STATES,
+    HARNESS_WORK,
+    SETTLE_CLEARS,
+    UPDATE_FAILURES_TO_STOP,
+)
+from lib.dispatch.helpers import (
+    _comment_link,
+    _detail_field,
+    _matching_head,
+    _queue_state,
+    _scope,
+    _stored_plan_mode,
+)
 from lib.dispatch.plan import gap_of
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
@@ -25,7 +37,9 @@ from lib.queue import (
     Job,
     JobRequest,
     SQLiteJobQueue,
+    _has_table,
     _job,
+    plan_round,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +54,7 @@ _STEP_BY_REASON: Mapping[str, RetryStep] = {
     "plan-gaps-2": "plan",
     "update-failed-2": "update",
     "ready-at-base-2": "build",
+    STOPPED_BY_APPROVER: "replay",
 }
 _STEP_BY_STATE: Mapping[str, RetryStep] = {
     "planning": "plan",
@@ -49,22 +64,80 @@ _STEP_BY_STATE: Mapping[str, RetryStep] = {
     "review": "replay",
     "updating": "update",
 }
-_REPLAY_STATE: Mapping[str, str] = {"plan": "planning", "review": "review"}
+_REPLAY_STATE: Mapping[str, str] = {
+    "plan": "planning",
+    "build": "building",
+    "review": "review",
+    "update-from-main": "updating",
+}
+_LEGACY_BUILDING_FIX_PREFIXES = ("t2:", "base-update:", "retry:")
+_LEGACY_AWAITING_OK_FIX_PREFIXES = ("t4-held:", "t2:", "base-update:", "retry:")
+
+
+def _replay_state(target: Job, current_state: str | None) -> str | None:
+    action = target.request.action
+    if action in _REPLAY_STATE:
+        return _REPLAY_STATE[action]
+    if action == "fix":
+        recorded = _detail_field(target.request.detail, "workflow_state")
+        if recorded in FIX_REPLAY_STATES:
+            return recorded
+        if current_state == "building" and target.dedupe_key.startswith(
+            _LEGACY_BUILDING_FIX_PREFIXES
+        ):
+            return "building"
+        if current_state == "awaiting-ok" and target.dedupe_key.startswith(
+            _LEGACY_AWAITING_OK_FIX_PREFIXES
+        ):
+            return "awaiting-ok"
+        return "fixing"
+    return current_state
+
+
+def _replay_refusal(
+    ticket: TrackedTicket, row: sqlite3.Row, target: Job, *, cap: int
+) -> str | None:
+    action = target.request.action
+    next_round = int(row["review_round"]) + 1
+    if action == "review":
+        head = ticket.current_head
+        if head is None:
+            return "rejected-retry-no-head"
+        same_head = (
+            target.request.head is not None
+            and _matching_head(target.request.head, head) is not None
+        )
+        is_rebase = same_head and _detail_field(target.request.detail, "source") == "rebase"
+        if next_round > cap and not is_rebase:
+            return "rejected-retry-over-cap"
+        return None
+    if action == "build":
+        return "rejected-retry-over-cap" if next_round > cap else None
+    if action == "fix":
+        is_rebase = _detail_field(target.request.detail, "kind") == "rebase"
+        return "rejected-retry-over-cap" if not is_rebase and next_round > cap else None
+    if action == "update-from-main":
+        if ticket.current_head is None:
+            return "rejected-retry-no-head"
+        if row["approved_head"] is None:
+            return "rejected-retry-not-approved"
+        return None
+    return None
 
 
 def _retry_step(
     stuck_reason: str | None,
     workflow_state: str | None,
-    newest_job_state: str | None,
+    target_job_state: str | None,
 ) -> RetryStep | None:
     step = _STEP_BY_REASON.get(stuck_reason or "")
     if step is None:
         step = (
             "replay"
-            if newest_job_state == "failed"
+            if target_job_state == "failed"
             else _STEP_BY_STATE.get(workflow_state or "")
         )
-    if step == "replay" and newest_job_state is None:
+    if step == "replay" and target_job_state is None:
         return None
     return step
 
@@ -80,6 +153,30 @@ def _with_fields(detail: str | None, **fields: object) -> str | None:
     return json.dumps(context, separators=(",", ":"), sort_keys=True)
 
 
+def _cancelled_slot_held(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    *,
+    harness_only: bool = False,
+) -> bool:
+    if not _has_table(connection, SLOTS_TABLE):
+        return False
+    scope = f" AND jobs.{HARNESS_WORK}" if harness_only else ""
+    return (
+        connection.execute(
+            f"""
+            SELECT 1 FROM jobs
+            JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
+            WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ?{scope}
+              AND jobs.state = 'cancelled'
+            LIMIT 1
+            """,
+            key,
+        ).fetchone()
+        is not None
+    )
+
+
 def _harness_job_active(connection: sqlite3.Connection, key: tuple[str, str]) -> bool:
     return (
         connection.execute(
@@ -92,6 +189,7 @@ def _harness_job_active(connection: sqlite3.Connection, key: tuple[str, str]) ->
             key,
         ).fetchone()
         is not None
+        or _cancelled_slot_held(connection, key, harness_only=True)
     )
 
 
@@ -111,6 +209,81 @@ def _newest_harness_job(
     return None if row is None else _job(row, connection)
 
 
+def _predates_stop(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    comment: Comment,
+    stuck_since: float,
+) -> bool:
+    if comment.predates(stuck_since):
+        return True
+    if not _has_table(connection, "handled_times"):
+        return False
+    return (
+        connection.execute(
+            """
+            SELECT 1 FROM handled_times
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND handled_at < ?
+            LIMIT 1
+            """,
+            (*key, comment.id, stuck_since),
+        ).fetchone()
+        is not None
+    )
+
+
+def _stopped_harness_job(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    source_comment_id: object,
+    stuck_since: float | None,
+) -> Job | None:
+    prefix = (
+        source_comment_id[len("stop:") :] or None
+        if isinstance(source_comment_id, str) and source_comment_id.startswith("stop:")
+        else None
+    )
+    actions = ", ".join("?" for _ in HARNESS_ACTIONS)
+    if _has_table(connection, "job_events"):
+        prefix_clause = " AND substr(jobs.id, 1, length(?)) = ?" if prefix is not None else ""
+        params: list[object] = [*key, *HARNESS_ACTIONS, f"{STOPPED_BY_APPROVER}:%"]
+        if prefix is not None:
+            params.extend((prefix, prefix))
+        params.extend((stuck_since, stuck_since))
+        row = connection.execute(
+            f"""
+            SELECT jobs.* FROM job_events
+            JOIN jobs ON jobs.id = job_events.job_id
+            WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.{HARNESS_WORK}
+              AND jobs.action IN ({actions})
+              AND jobs.state = 'cancelled'
+              AND job_events.event = 'cancelled'
+              AND job_events.detail LIKE ?{prefix_clause}
+            ORDER BY CASE WHEN ? IS NOT NULL AND job_events.recorded_at = ? THEN 0 ELSE 1 END,
+                     job_events.recorded_at DESC, job_events.id DESC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+        if row is not None:
+            return _job(row, connection)
+    if prefix is None:
+        return None
+    row = connection.execute(
+        f"""
+        SELECT * FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
+          AND action IN ({actions})
+          AND state = 'cancelled'
+          AND substr(id, 1, length(?)) = ?
+        ORDER BY finished_at DESC, created_at DESC, rowid DESC
+        LIMIT 1
+        """,
+        (*key, *HARNESS_ACTIONS, prefix, prefix),
+    ).fetchone()
+    return None if row is None else _job(row, connection)
+
+
 def _clear_stuck(
     connection: sqlite3.Connection,
     ticket: TrackedTicket,
@@ -118,6 +291,17 @@ def _clear_stuck(
     at: float,
     **also: object,
 ) -> None:
+    clears: dict[str, object] = (
+        {**SETTLE_CLEARS, "stuck_since": None}
+        if state != "waiting-max"
+        else {
+            "stuck": 0,
+            "stuck_reason": None,
+            "stuck_source_comment_id": None,
+            "stuck_wake_job_id": None,
+            "stuck_since": None,
+        }
+    )
     write_workflow_state(
         connection,
         ticket.repo,
@@ -125,13 +309,7 @@ def _clear_stuck(
         state,
         source="retry",
         at=at,
-        also={
-            "stuck": 0,
-            "stuck_reason": None,
-            "stuck_source_comment_id": None,
-            "stuck_wake_job_id": None,
-            **also,
-        },
+        also={**clears, **also},
     )
 
 
@@ -172,6 +350,8 @@ class RetryPort(Protocol):
         plan_round: int | None = None,
         plan_mode: str | None = None,
         unmapped: str | None = None,
+        workflow_state: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> str: ...
 
     def _lose_running_job(
@@ -261,9 +441,9 @@ class RetryCoordinator:
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
             """
-            SELECT stuck, stuck_reason, stuck_source_comment_id, workflow_state,
-                   review_round, plan_gap_count, plan_check_comment_id,
-                   generation, update_failures
+            SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_since,
+                   workflow_state, review_round, plan_gap_count,
+                   plan_check_comment_id, generation, update_failures, approved_head
             FROM ticket_state
             WHERE repo = ? AND ticket_id = ?
             """,
@@ -283,11 +463,22 @@ class RetryCoordinator:
             return outcome, row["workflow_state"]
         reason = None if row is None else row["stuck_reason"]
         now = self.queue.now()
-        if row is not None and row["stuck"] and reason == STOPPED_BY_APPROVER:
+        stopped_by_approver = (
+            row is not None and bool(row["stuck"]) and reason == STOPPED_BY_APPROVER
+        )
+        if (
+            stopped_by_approver
+            and row["stuck_since"] is not None
+            and _predates_stop(connection, key, comment, float(row["stuck_since"]))
+        ):
             return record_retry(
                 connection, ticket, comment, reason, None, "rejected-retry-stopped", at=now
             ), None
-        lost = self._lose_stranded_job(connection, key, now)
+        if _cancelled_slot_held(connection, key, harness_only=True):
+            return record_retry(
+                connection, ticket, comment, reason, None, "rejected-retry-job-active", at=now
+            ), None
+        lost = None if stopped_by_approver else self._lose_stranded_job(connection, key, now)
         if lost is not None:
             job, detail = lost
             state = None
@@ -338,10 +529,23 @@ class RetryCoordinator:
                 connection, ticket, comment, reason, None, "rejected-retry-job-active",
                 at=self.queue.now(),
             ), None
-        newest = _newest_harness_job(connection, key)
-        step = _retry_step(
-            reason, row["workflow_state"], None if newest is None else newest.state
+        target = (
+            _stopped_harness_job(
+                connection, key, row["stuck_source_comment_id"], row["stuck_since"]
+            )
+            if reason == STOPPED_BY_APPROVER
+            else _newest_harness_job(connection, key)
         )
+        step = _retry_step(
+            reason, row["workflow_state"], None if target is None else target.state
+        )
+        if step == "replay" and target is not None:
+            cap = self.port._effective_cap(ticket, connection)
+            refusal = _replay_refusal(ticket, row, target, cap=cap)
+            if refusal is not None:
+                return record_retry(
+                    connection, ticket, comment, reason, None, refusal, at=self.queue.now()
+                ), None
         generation = int(row["generation"]) + 1
         state = row["workflow_state"]
         gaps = int(row["plan_gap_count"])
@@ -349,8 +553,14 @@ class RetryCoordinator:
         if step == "plan":
             state = "planning"
             gaps = min(gaps, _LAST_PLAN_GAP_COUNT)
-        elif step == "replay" and newest is not None:
-            state = _REPLAY_STATE.get(newest.request.action, state)
+        elif step == "build":
+            state = "building"
+        elif step == "ci-fix":
+            state = state if state in FIX_REPLAY_STATES else "fixing"
+        elif step == "replay" and target is not None:
+            state = _replay_state(target, state)
+            if target.request.action == "plan":
+                gaps = max(0, plan_round(target.request.detail) - 1)
         elif step == "update":
             state = (
                 "updating"
@@ -378,7 +588,7 @@ class RetryCoordinator:
             None
             if step is None
             else self._retry_request(
-                connection, ticket, comment, row, step, newest, generation, gaps
+                connection, ticket, comment, row, step, target, generation, gaps, state
             )
         )
         if request is None:
@@ -560,22 +770,73 @@ class RetryCoordinator:
         comment: Comment,
         row: sqlite3.Row,
         step: RetryStep,
-        newest: Job | None,
+        target: Job | None,
         generation: int,
         gaps: int,
+        state: str | None,
     ) -> JobRequest | None:
         if step == "replay":
-            assert newest is not None
+            assert target is not None
+            attempt = (
+                target.request.attempt
+                if row["stuck_reason"] == STOPPED_BY_APPROVER
+                else _LAST_ATTEMPT
+            )
+            extra: dict[str, object] = {
+                "retry_of": target.id,
+                "retry_comment": comment.id,
+                "resume": True,
+            }
+            head = target.request.head
+            if target.request.action == "fix" and state in FIX_REPLAY_STATES:
+                extra["workflow_state"] = state
+            elif target.request.action == "review":
+                current_head = ticket.current_head
+                assert current_head is not None
+                next_round = int(row["review_round"]) + 1
+                cap = self.port._effective_cap(ticket, connection)
+                matched = (
+                    None
+                    if target.request.head is None
+                    else _matching_head(target.request.head, current_head)
+                )
+                if matched is None:
+                    detail = self.port._job_detail(
+                        ticket,
+                        action="review",
+                        head=current_head,
+                        round_number=next_round,
+                        cap=cap,
+                        resume=True,
+                        connection=connection,
+                    )
+                    return replace(
+                        target.request,
+                        generation=generation,
+                        attempt=attempt,
+                        head=current_head,
+                        detail=_with_fields(
+                            detail, retry_of=target.id, retry_comment=comment.id
+                        ),
+                    )
+                head = matched
+                if _detail_field(target.request.detail, "head") != matched:
+                    extra["head"] = matched
+                round_text = f"{next_round}/{cap}"
+                if _detail_field(target.request.detail, "round") != round_text:
+                    extra["round"] = round_text
+            elif target.request.action == "update-from-main":
+                current_head = ticket.current_head
+                assert current_head is not None
+                head = current_head
+                if _detail_field(target.request.detail, "head") != current_head:
+                    extra["head"] = current_head
             return replace(
-                newest.request,
+                target.request,
                 generation=generation,
-                attempt=_LAST_ATTEMPT,
-                detail=_with_fields(
-                    newest.request.detail,
-                    retry_of=newest.id,
-                    retry_comment=comment.id,
-                    resume=True,
-                ),
+                attempt=attempt,
+                head=head,
+                detail=_with_fields(target.request.detail, **extra),
             )
         head = None
         round_number = int(row["review_round"]) + 1
@@ -593,6 +854,7 @@ class RetryCoordinator:
                 cap=self.port._effective_cap(ticket, connection),
                 instruction=(result.log if result else None) or f"CI failed on {head}",
                 resume=True,
+                workflow_state=state,
             )
         elif step == "update":
             head = ticket.current_head

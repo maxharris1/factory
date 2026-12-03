@@ -485,3 +485,42 @@ What this run actually needed and what was denied, as reported in the uploaded `
 - **Lane result:** `PASS`
 
 Notes from the lane: a detached second worktree was created at the target commit. Memory and disk figures are VM-wide, not process-only. Cached boot was not faster than uncached on this tiny stdlib fixture (0.0389s vs 0.0351s).
+
+## Capacity and usage (#782)
+
+Grok Bot (Factory) recorded this as an operator task on 2026-12-03, 12:12 PM to 12:31 PM ET, on Max's go at 12:08 PM ET. Every lane went through the factory's own runner interface (`lib/qa_runners`, `create_for_host`, the same `launch` / `status` / `stop` path `orch qa-worker` uses). The script ran as `factory` on the PC, with the QA env loaded by `lib/qa_env.py exec` (the file was never sourced or printed). It made no orch.db writes, and its lanes are not in `qa_lanes`. Every lane got the same small read-only brief: run `ls` at the root of `maxharris1/factory` `main`, reply `DONE <count>`, and stop. No secret value was read or recorded.
+
+Accounts, by name, from `machines.local.yml` and the worker's env file:
+
+- **`claude-cloud`:** runs `claude --cloud` as `claude-bot` with `CLAUDE_CONFIG_DIR=/home/claude-bot/.claude`, and `factory-qa` maps to that same directory. That folder is the PC's own Claude login, which `machines.local.yml` names `claude-max-2` (`pc: harnesses.claude: {bot: claude-bot, account: claude-max-2}`). It is the account the PC's Claude builders and reviewers use.
+- **`cursor-cloud`:** calls the Cursor Cloud Agents API v1 with `CURSOR_API_KEY`. Max has one Cursor subscription, `cursor-ultra` (Cursor Ultra), which is also the `cursor` harness account on the PC and the box.
+
+### Ten lanes at once
+
+The script ramped each runner through 1, 3 and 10 lanes. Each step started every lane together on its own thread. Load and memory are VM-wide on the PC (WSL, 12 vCPU, 16 GB), and the factory's own build and review jobs were running at the same time.
+
+| Runner | Lanes | Accepted | Errors | Time to agent id (min to max) | All started after | Load1 during launch (base to peak) | Memory used during launch (base to peak) |
+|---|---|---|---|---|---|---|---|
+| `cursor-cloud` | 1 | 1 | 0 | 6.4s | 6.4s | 1.8 to 1.8 | 3986 to 3997 MiB |
+| `cursor-cloud` | 3 | 3 | 0 | 5.8s to 7.7s | 7.7s | 1.8 to 1.8 | 4260 to 4260 MiB |
+| `cursor-cloud` | 10 | 10 | 0 | 6.3s to 9.8s | 9.8s | 2.0 to 2.0 | 4588 to 4720 MiB |
+| `claude-cloud` | 1 | 1 | 0 | 10.8s | 10.8s | 2.8 to 3.6 | 4700 to 4999 MiB |
+| `claude-cloud` | 3 | 3 | 0 | 8.3s to 22.7s | 22.7s | 2.3 to 2.4 | 4120 to 4610 MiB |
+| `claude-cloud` | 10 | 10 | 0 | 8.1s to 80.4s | 80.4s | 3.0 to 8.4 | 5928 to 8406 MiB |
+
+- **No limit was hit.** Neither runner raised `UsageLimit`, `RunnerOutage` or `LaunchFailed` at 10 lanes, and every stop succeeded.
+- **`cursor-cloud` runs in parallel.** Every Cursor run ended `FINISHED` and answered `DONE 19`. Server-side run times were 11.2s to 26.7s at 10 lanes, 11.7s to 17.9s at 3 lanes, and 13.1s for 1 lane. A Cursor launch is one HTTPS call, so the PC barely notices it.
+- **`claude-cloud` launches one at a time.** `ClaudeCloudRunner._local_launch` holds a per-checkout lock, so lanes on the same repo and base ref start about 7.5s to 8s apart. Ten lanes took 80s to start. Each launch also runs a local `claude` CLI under a PTY as `claude-bot` for a few seconds. Memory used rose about 2.5 GB during the 10-lane launch window, but other factory jobs were running too, so not all of that rise is the lanes'. Load kept rising after the last launch, reaching a peak load1 of 12.6, when no lane had a local process left. That was the factory's own jobs.
+- **`claude-cloud` can't report when a session ends.** `status()` reads only the local session marker, as #780 documented. The script held each Claude session for 240s (300s at 10 lanes) and then stopped it with `stop()`. It confirmed that each launch was accepted and got a session URL, not that each session finished its brief.
+- **One extra Cursor agent.** The first try at 12:12 PM ET launched one Cursor agent (`bc-dd1da3fe-…`) and then crashed on a script bug before it could poll. That agent ended `FINISHED` (13.4s) by itself and is not counted above.
+
+### What one run uses
+
+- **`claude-max-2`:** the seven-day reading was 93% at 12:02 PM and at 12:23 PM ET, after the 1- and 3-lane steps. It was 94% at 12:30 PM ET, after the 10-lane step (`orch usage` readings, `get_usage`, the same on `pc` and `mac`). So the displayed weekly reading moved from 93% to 94% across 14 small Claude sessions plus the factory's own Claude jobs over the same half hour. Those displays are integer percents, so the raw change could be just over 0 points or almost 2 points; the readings do not establish a bound of at most 1 point. The five-hour window reports no value for this account. The weekly window resets Saturday 2026-12-05 at 7:00 PM ET. `claude-default` stays at 100% until Friday 2026-12-04 at 3:00 PM ET and is not used by QA.
+- **`cursor-ultra`:** not measured. orch has no live Cursor usage reader (`usage_refresh_status` says `not tracked`). The only reading is Max's external record of 7% weekly at 9:20 AM ET, and the Cloud Agents API v1 run object has no usage field. Reading it before and after needs the Cursor dashboard.
+- **A full verify run has not been measured on either account.** No QA job was queued during the window, and a synthetic full lane would have burned shared Claude headroom (6 points left until Saturday) on a throwaway brief. The first live `verify-factory` proof run should record before-and-after usage on both accounts — `claude-max-2` (`orch usage` / `get_usage`) and `cursor-ultra` (the Cursor dashboard, because orch has no Cursor usage reader) — and add those readings here.
+
+### Recommendation
+
+- **`qa.max_cloud_lanes` left unset (loader default 10).** The measurement recommended 5: both runners took 10 at once without an error, so neither vendor API is the limit, and the limits are on our side (`claude-cloud` launches queue about 8s apart on the PC; every Claude lane spends the same `claude-max-2` weekly window, then at 94%; real concurrency so far peaked at 2 and 1). Max lifted that cap on 2026-12-03 at 12:41 PM ET, in his own words: "actually lift the cap". The loader has no uncapped mode: omitting the key uses the default of 10 open cloud QA lanes per runner, and a set value must be an integer of at least 1. `orch.yml` therefore keeps the `qa:` block and `shares_usage_with`, and does not set `max_cloud_lanes`.
+- **`qa.shares_usage_with: {claude-cloud: claude, cursor-cloud: cursor}`.** Each QA runner bills the same account as that harness's builders (`claude-max-2` and `cursor-ultra`), so QA should wait first: its lanes pause while that harness is usage-limited, and after a usage-limit requeue they yield to that harness's queued jobs (`QaWorker._yields`).

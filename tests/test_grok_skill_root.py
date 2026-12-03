@@ -167,6 +167,13 @@ def test_skill_stays_small() -> None:
     assert len(SKILL.read_bytes()) <= MAX_BYTES
 
 
+def test_orchestrate_project_points_to_factory_skills() -> None:
+    text = (ROOT / "grok/orchestrate-project/SKILL.md").read_text(encoding="utf-8")
+    assert len(text.splitlines()) <= 15
+    assert "skills/factory/orchestrator/SKILL.md" in text
+    assert "skills/factory/feed-ticket/SKILL.md" in text
+
+
 def test_factory_stop_retries_match_dispatcher_auth_without_impersonating_max(tmp_path: Path) -> None:
     slash_go = "/go\nFactory: narrower instruction"
     kind_go = format_comment(

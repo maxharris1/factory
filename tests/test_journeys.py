@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from lib.evidence.criteria import numbered
+from lib.factory_md import load_factory_md
 from lib.journeys import (
     NO_VERIFY,
+    DiffFile,
+    FeatureJourney,
+    FeatureMap,
     Journey,
     QaCheck,
     QaCriterion,
     QaPlan,
+    SurfaceMatch,
+    diff_paths,
+    load_feature_map,
     map_ids,
     map_problems,
+    match_pr_surface,
     parse_features,
+    parse_source_paths,
     problems,
     qa_plan,
     qa_tag,
+    read_feature_map,
     skill_dir,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_features_parse_plain_and_new_ids() -> None:
@@ -265,3 +279,410 @@ def test_a_plan_names_the_first_criterion_whose_qa_tag_no_longer_matches(
     items: list[str], expected: tuple[str, str] | None
 ) -> None:
     assert EDITED.edited((f"ac-{n}", item) for n, item in enumerate(items, start=1)) == expected
+
+
+def _real_factory_surface() -> tuple[tuple[str, ...], FeatureMap]:
+    config, findings = load_factory_md(ROOT / "factory.md")
+    assert findings == []
+    assert config is not None and config.qa is not None and config.qa.verify is not None
+    features_dir = ROOT / "skills" / "factory" / "verify-factory" / "features"
+    files = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted(features_dir.iterdir())
+        if path.is_file()
+    }
+    feature_map = load_feature_map(config.qa.verify, "skills/factory/verify-factory", files)
+    return config.qa.paths, feature_map
+
+
+def test_parse_source_paths_handles_bullets_globs_normalization_and_filters_invalid() -> None:
+    text = "\n".join([
+        "# CLI Scratch DB",
+        "",
+        "## Gotchas",
+        "- `ignored/outside.py`",
+        "",
+        "```markdown",
+        "## Source paths",
+        "- `ignored/inside-fence.py`",
+        "```",
+        "",
+        "~~~",
+        "## Source paths",
+        "- `ignored/tilde-fence.py`",
+        "~~~",
+        "",
+        "## Source paths",
+        "- `bin/orch`",
+        "* ././lib/cli.py",
+        "+ `lib/dashboard_pages/`",
+        "- lib/dashboard*.py",
+        "- `lib/dashboard_static/**`",
+        "- `./bin/orch`",
+        "- This is a prose bullet mentioning `lib/cli.py`.",
+        "- `lib/cli.py` has trailing prose",
+        "- `/etc/passwd`",
+        "- `../escape.py`",
+        "- `lib/../escape.py`",
+        "- `lib//double.py`",
+        "- `lib/dir//`",
+        "- `has space.py`",
+        "- `./`",
+        "",
+        "### Subheading ends H2 collection",
+        "- `ignored/under-h3.py`",
+        "",
+        "## source paths",
+        "- `lib/trace.py`",
+    ])
+    assert parse_source_paths(text) == (
+        "bin/orch",
+        "lib/cli.py",
+        "lib/dashboard_pages/",
+        "lib/dashboard*.py",
+        "lib/dashboard_static/**",
+        "lib/trace.py",
+    )
+
+
+def test_parse_source_paths_returns_empty_for_legacy_journey_without_section() -> None:
+    legacy = "# Legacy Journey\n\n## Sub-features\n- `one` does something.\n\n## Gotchas\n- Watch out.\n"
+    assert parse_source_paths(legacy) == ()
+
+
+def test_read_feature_map_filters_non_ids_without_reading_them() -> None:
+    calls: list[str] = []
+    contents = {
+        "skills/verify-app/features/alpha.md": "# Alpha\n\n## Source paths\n- `src/alpha.py`\n",
+        "skills/verify-app/features/beta.md": "# Beta\n",
+    }
+
+    def reader(path: str) -> str:
+        calls.append(path)
+        return contents[path]
+
+    feature_map = read_feature_map(
+        "verify-app",
+        "./skills/verify-app/",
+        ["README.md", "notes.txt", "Bad_Name.md", "beta.md", "alpha.md"],
+        reader,
+    )
+    assert calls == [
+        "skills/verify-app/features/alpha.md",
+        "skills/verify-app/features/beta.md",
+    ]
+    assert feature_map == FeatureMap(
+        verify="verify-app",
+        skill_dir="skills/verify-app",
+        journeys=(
+            FeatureJourney("alpha", "skills/verify-app/features/alpha.md", ("src/alpha.py",)),
+            FeatureJourney("beta", "skills/verify-app/features/beta.md", ()),
+        ),
+    )
+
+
+def test_read_feature_map_supports_empty_skill_dir() -> None:
+    feature_map = read_feature_map(
+        "verify-app",
+        "./",
+        ["alpha.md"],
+        lambda path: f"## Source paths\n- `src/{path}`\n",
+    )
+    assert feature_map == FeatureMap(
+        verify="verify-app",
+        skill_dir="",
+        journeys=(FeatureJourney("alpha", "features/alpha.md", ("src/features/alpha.md",)),),
+    )
+
+
+def test_load_feature_map_accepts_basename_and_repo_relative_keys() -> None:
+    files = {
+        "README.md": "# Map\n",
+        "notes.txt": "ignored\n",
+        "Bad_Name.md": "## Source paths\n- `bad.py`\n",
+        "skills/verify-app/SKILL.md": "# Skill\n",
+        "other/features/foreign.md": "## Source paths\n- `foreign.py`\n",
+        "alpha.md": "## Source paths\n- `src/alpha.py`\n",
+        "./skills/verify-app/features/beta.md": "## Source paths\n- `src/beta/**`\n",
+    }
+    feature_map = load_feature_map("verify-app", "./skills/verify-app/", files)
+    assert feature_map == FeatureMap(
+        verify="verify-app",
+        skill_dir="skills/verify-app",
+        journeys=(
+            FeatureJourney("alpha", "skills/verify-app/features/alpha.md", ("src/alpha.py",)),
+            FeatureJourney("beta", "skills/verify-app/features/beta.md", ("src/beta/**",)),
+        ),
+    )
+
+
+def test_diff_paths_normalizes_includes_previous_path_and_deduplicates() -> None:
+    assert diff_paths([
+        "  ./bin/orch  ",
+        DiffFile("././scripts/orch", previous_path="./bin/orch"),
+        DiffFile("lib/cli.py", previous_path=None),
+        DiffFile("lib/trace.py", previous_path="   "),
+        "",
+        "./",
+        "lib/cli.py",
+    ]) == ("bin/orch", "scripts/orch", "lib/cli.py", "lib/trace.py")
+
+
+def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+
+    cli_match = match_pr_surface(["bin/orch"], qa_paths=qa_paths, feature_map=feature_map)
+    assert cli_match.matched is True
+    assert bool(cli_match) is True
+    assert cli_match == SurfaceMatch(
+        qa_paths=(),
+        journeys=("cli-scratch-db",),
+        journey_files=(),
+        source_path_journeys=("cli-scratch-db",),
+        associated_journeys=(),
+        matched_paths=("bin/orch",),
+    )
+
+    tickets_match = match_pr_surface(
+        ["lib/dashboard_pages/tickets2.py"], qa_paths=qa_paths, feature_map=feature_map
+    )
+    assert tickets_match.matched is True
+    assert tickets_match.qa_paths == ("lib/dashboard_pages/tickets2.py",)
+    assert tickets_match.source_path_journeys == ("dashboard-mission-control",)
+    assert tickets_match.journeys == ("dashboard-mission-control",)
+    assert tickets_match.matched_paths == ("lib/dashboard_pages/tickets2.py",)
+
+    shared_match = match_pr_surface(
+        ["deploy/qa-dashboard-lane.py"], qa_paths=qa_paths, feature_map=feature_map
+    )
+    assert shared_match.matched is True
+    assert shared_match.qa_paths == ("deploy/qa-dashboard-lane.py",)
+    assert shared_match.source_path_journeys == (
+        "cli-scratch-db",
+        "dashboard-backlog-gates",
+        "dashboard-mission-control",
+    )
+    assert shared_match.journeys == (
+        "cli-scratch-db",
+        "dashboard-backlog-gates",
+        "dashboard-mission-control",
+    )
+
+
+def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runtime() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+
+    for path in ("lib/status.py", "lib/commands/db.py", "lib/commands/common.py"):
+        hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map, qa_plan=None)
+        assert hit.matched is True, path
+        assert hit.qa_paths == (), path
+        assert hit.source_path_journeys == ("cli-scratch-db",), path
+        assert hit.journeys == ("cli-scratch-db",), path
+        assert hit.matched_paths == (path,), path
+
+    pr_2525_files = [
+        "lib/dispatch/tracking.py",
+        "lib/dispatch/types.py",
+        "lib/feeder.py",
+        "lib/poll_source.py",
+        "lib/status.py",
+        "tests/test_feeder_untracked.py",
+    ]
+    pr_2525_match = match_pr_surface(pr_2525_files, qa_paths=qa_paths, feature_map=feature_map, qa_plan=None)
+    assert pr_2525_match.matched is True
+    assert pr_2525_match.qa_paths == ()
+    assert pr_2525_match.source_path_journeys == ("cli-scratch-db",)
+    assert pr_2525_match.journeys == ("cli-scratch-db",)
+    assert pr_2525_match.matched_paths == ("lib/status.py",)
+
+    for path in ("deploy/factory-dashboard-http.py", "lib/dashboard_static/js/common_tail.js"):
+        hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map)
+        assert hit.matched is True, path
+        assert hit.source_path_journeys == ("dashboard-backlog-gates", "dashboard-mission-control"), path
+        assert hit.journeys == ("dashboard-backlog-gates", "dashboard-mission-control"), path
+
+
+def test_match_pr_surface_path_only_match_and_empty_qa_paths() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+
+    real_path_only = match_pr_surface(
+        ["lib/dashboard_static/js/accounts.js"], qa_paths=qa_paths, feature_map=feature_map
+    )
+    assert real_path_only.matched is True
+    assert real_path_only == SurfaceMatch(
+        qa_paths=("lib/dashboard_static/js/accounts.js",),
+        journeys=(),
+        journey_files=(),
+        source_path_journeys=(),
+        associated_journeys=(),
+        matched_paths=("lib/dashboard_static/js/accounts.js",),
+    )
+
+    synthetic_map = FeatureMap("verify-app", "skills/verify-app", (FeatureJourney("home", "skills/verify-app/features/home.md", ("web/home.tsx",)),))
+    synthetic_hit = match_pr_surface(["web/about.tsx"], qa_paths=("web/**",), feature_map=synthetic_map)
+    assert synthetic_hit.matched is True
+    assert synthetic_hit.qa_paths == ("web/about.tsx",)
+    assert synthetic_hit.journeys == ()
+
+    empty_qa = match_pr_surface(["web/about.tsx"], qa_paths=(), feature_map=synthetic_map)
+    assert empty_qa.matched is False
+    assert bool(empty_qa) is False
+    assert empty_qa == SurfaceMatch()
+
+
+def test_match_pr_surface_direct_journey_edits_ignore_readme_and_nested_files() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+
+    edited = match_pr_surface(
+        ["skills/factory/verify-factory/features/cli-scratch-db.md"],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+    )
+    assert edited == SurfaceMatch(
+        qa_paths=(),
+        journeys=("cli-scratch-db",),
+        journey_files=("cli-scratch-db",),
+        source_path_journeys=(),
+        associated_journeys=(),
+        matched_paths=("skills/factory/verify-factory/features/cli-scratch-db.md",),
+    )
+
+    added_or_deleted = match_pr_surface(
+        ["skills/factory/verify-factory/features/new-flow.md"],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+    )
+    assert added_or_deleted.matched is True
+    assert added_or_deleted.journey_files == ("new-flow",)
+    assert added_or_deleted.journeys == ("new-flow",)
+
+    readme_only = match_pr_surface(
+        [
+            "skills/factory/verify-factory/features/README.md",
+            "skills/factory/verify-factory/features/nested/cli-scratch-db.md",
+        ],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+    )
+    assert readme_only.matched is False
+    assert readme_only == SurfaceMatch()
+
+
+def test_match_pr_surface_matches_renames_out_of_scope() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+
+    cli_rename = match_pr_surface(
+        [DiffFile("scripts/orch", previous_path="bin/orch")],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+    )
+    assert cli_rename.matched is True
+    assert cli_rename.source_path_journeys == ("cli-scratch-db",)
+    assert cli_rename.matched_paths == ("bin/orch",)
+
+    qa_path_rename = match_pr_surface(
+        [DiffFile("lib/other.js", previous_path="lib/dashboard_static/js/accounts.js")],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+    )
+    assert qa_path_rename.matched is True
+    assert qa_path_rename.qa_paths == ("lib/dashboard_static/js/accounts.js",)
+    assert qa_path_rename.journeys == ()
+
+    journey_rename = match_pr_surface(
+        [DiffFile("docs/old.md", previous_path="skills/factory/verify-factory/features/cli-scratch-db.md")],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+    )
+    assert journey_rename.matched is True
+    assert journey_rename.journey_files == ("cli-scratch-db",)
+    assert journey_rename.matched_paths == ("skills/factory/verify-factory/features/cli-scratch-db.md",)
+
+
+def test_match_pr_surface_unrelated_empty_skill_only_and_invalid_qa_plan() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+    valid_plan = QaPlan("verify-factory", SHA, (Journey("cli-scratch-db"),), ())
+
+    assert match_pr_surface(["docs/notes.md"], qa_paths=qa_paths, feature_map=feature_map).matched is False
+    assert match_pr_surface([], qa_paths=qa_paths, feature_map=feature_map, qa_plan=valid_plan).matched is False
+    assert match_pr_surface(
+        ["skills/factory/verify-factory/SKILL.md"],
+        qa_paths=qa_paths,
+        feature_map=feature_map,
+        qa_plan=valid_plan,
+    ).matched is False
+
+    wrong_verify = QaPlan("verify-other", SHA, (Journey("cli-scratch-db"),), ())
+    assert match_pr_surface(
+        ["docs/notes.md"], qa_paths=qa_paths, feature_map=feature_map, qa_plan=wrong_verify
+    ).matched is False
+
+    unknown_journey = QaPlan("verify-factory", SHA, (Journey("does-not-exist"),), ())
+    assert match_pr_surface(
+        ["docs/notes.md"], qa_paths=qa_paths, feature_map=feature_map, qa_plan=unknown_journey
+    ).matched is False
+
+    new_journey = QaPlan("verify-factory", SHA, (Journey("brand-new", new=True),), ())
+    matched_new = match_pr_surface(
+        ["docs/notes.md"], qa_paths=qa_paths, feature_map=feature_map, qa_plan=new_journey
+    )
+    assert matched_new.matched is True
+    assert matched_new.associated_journeys == ("brand-new",)
+    assert matched_new.journeys == ("brand-new",)
+    assert matched_new.matched_paths == ()
+
+
+def test_match_pr_surface_legacy_map_without_source_paths_and_no_feature_map() -> None:
+    legacy_map = load_feature_map(
+        "verify-legacy",
+        ".claude/skills/verify-legacy",
+        {
+            "README.md": "# Feature map\n",
+            "checkout.md": "# Checkout\n\n## Sub-features\n- `pay` submits.\n",
+        },
+    )
+    assert legacy_map.journeys == (
+        FeatureJourney("checkout", ".claude/skills/verify-legacy/features/checkout.md", ()),
+    )
+
+    unannotated = match_pr_surface(
+        ["src/billing.py"], qa_paths=("web/**",), feature_map=legacy_map
+    )
+    assert unannotated.matched is False
+
+    legacy_plan = QaPlan("verify-legacy", SHA, (Journey("checkout"),), ())
+    via_plan = match_pr_surface(
+        ["src/billing.py"], qa_paths=("web/**",), feature_map=legacy_map, qa_plan=legacy_plan
+    )
+    assert via_plan == SurfaceMatch(
+        qa_paths=(),
+        journeys=("checkout",),
+        journey_files=(),
+        source_path_journeys=(),
+        associated_journeys=("checkout",),
+        matched_paths=(),
+    )
+
+    via_qa_paths = match_pr_surface(
+        ["web/cart.tsx"], qa_paths=("web/**",), feature_map=legacy_map
+    )
+    assert via_qa_paths.matched is True
+    assert via_qa_paths.qa_paths == ("web/cart.tsx",)
+    assert via_qa_paths.journeys == ()
+
+    via_journey_edit = match_pr_surface(
+        [".claude/skills/verify-legacy/features/checkout.md"],
+        qa_paths=("web/**",),
+        feature_map=legacy_map,
+    )
+    assert via_journey_edit.matched is True
+    assert via_journey_edit.journey_files == ("checkout",)
+
+    no_map = match_pr_surface(
+        ["src/billing.py"],
+        feature_map=None,
+        qa_plan=QaPlan("verify-legacy", SHA, (Journey("checkout"), Journey("Bad_Id")), ()),
+    )
+    assert no_map.matched is True
+    assert no_map.associated_journeys == ("checkout",)
+    assert no_map.journeys == ("checkout",)

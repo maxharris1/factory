@@ -36,6 +36,17 @@ trusted_logins:
 # sets enabled: true and runs orch check-config, which must end ok.
 approver_logins:
   - maxharris1
+# QA worker limits (issue #784; measured in #782, docs/plans/qa-cloud-lane-measurements.md
+# "Capacity and usage"). max_cloud_lanes is unset, so the loader default of 10
+# open cloud QA lanes per runner applies (Max, 2026-12-03 12:41 PM ET: "actually
+# lift the cap"). The loader has no uncapped mode; unset means 10.
+# shares_usage_with names the harness billed to the same account as each QA
+# runner, so QA waits first: claude-cloud runs on the PC's claude-bot login
+# (claude-max-2), cursor-cloud on the Cursor Ultra account.
+qa:
+  shares_usage_with:
+    claude-cloud: claude
+    cursor-cloud: cursor
 # Gemini starts refused until signed in on devices and passing `orch accounts doctor`
 # (docs/decisions/1412-gemini-harness.md). Cursor stays enabled (1411-cursor-accounts.md).
 refused_harnesses:

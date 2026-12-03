@@ -89,6 +89,7 @@ from lib.dispatch.types import (
     RerunOutcome,
     RunJob,
     RunnerKind,
+    has_subsecond_precision,
 )
 from lib.dispatcher import (
     LINEAR_STATE_PHASES,
@@ -2160,7 +2161,8 @@ def _comment(item: object) -> Comment:
     url = raw.get("html_url")
     if url is not None and not isinstance(url, str):
         raise GitHubAdapterError(f"comment {comment_id} has a bad html_url")
-    created_at = _created_at(raw.get("created_at"))
+    raw_created_at = raw.get("created_at")
+    created_at = _created_at(raw_created_at)
     updated = raw.get("updated_at")
     updated_at = created_at if updated is None else _created_at(updated)
     return Comment(
@@ -2170,4 +2172,5 @@ def _comment(item: object) -> Comment:
         created_at=created_at,
         url=url,
         edited_at=updated_at if updated_at > created_at else None,
+        created_at_subsecond=has_subsecond_precision(raw_created_at),
     )

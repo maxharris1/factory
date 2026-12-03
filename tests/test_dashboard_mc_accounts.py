@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 from html import unescape
 import json
@@ -9,22 +10,26 @@ from pathlib import Path
 
 import pytest
 
-from lib import heal, role_router, routing_settings
-from lib.dashboard import render_pages, render_static_assets
+from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, usage_readings
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import accounts, system
 from lib.dashboard_pages.shell import LIVE_PAGES
 from lib.dashboard_static import read_asset
 from tests import test_dashboard_routing_editor as live_editor
+from tests.test_dashboard import add_job, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_evals_view import POLLING as EVALS_POLLING
 from tests.test_dashboard_layout import _full_width_selectors, _section, _snapshot, needs_node, run_harness
-from tests.test_dashboard_machine import EXTERNAL, _text
+from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
+from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_dashboard_report import SCORECARD_SAMPLE, _bundle, _served
 from tests.test_dashboard_tickets2 import _css_selectors
 from tests.test_dashboard_tickets_board import _dom, _inner
+from tests.test_remote_start import config_of
 
 ROOT = Path(__file__).resolve().parent.parent
+PACK = Path(__file__).parent / "fixtures" / "dashboard_accounts" / "status.json"
 PROJECTS = [
     {"repo": "maxharris1/factory", "tracker": "github", "status": "ok", "ship": "handoff", "approver": "max",
      "rounds": {"low": 2, "high": 3}},
@@ -51,7 +56,7 @@ def _page(snapshot: dict) -> str:
 def test_accounts_frame_has_the_machine_head_with_accounts_current(base: dict) -> None:
     html = _page(base)
     nav = re.search(r'<nav class="mc-m-sub" aria-label="Machine">(.*?)</nav>', html, flags=re.S).group(1)
-    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav) == [
+    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+).*?</a>', nav) == [
         ("machine.html", "", "Health and devices"),
         ("accounts.html", ' aria-current="page"', "Accounts"),
         ("accounts.html#routing", "", "Routing"),
@@ -70,6 +75,79 @@ def test_the_accounts_count_reads_the_snapshot(base: dict) -> None:
     one = _text(_section(accounts.main(_with(base, accounts=[{"name": "a"}])), "mc-accounts"))
     two = _text(_section(accounts.main(_with(base, accounts=[{"name": "a"}, {"name": "b"}])), "mc-accounts"))
     assert one.startswith("Accounts1 account · ") and two.startswith("Accounts2 accounts · ")
+
+
+@pytest.fixture
+def accounts_needing_attention(base: dict) -> dict:
+    return _with(base, accounts=[
+        {"id": "claude-b", "harness": "claude", "signed_in_on": [
+            {"device": "mac", "status": "signed-out", "signin_supported": False,
+             "signin_href": "settings.html#signin=claude-b@mac", "token": "SYNTHETIC_TOKEN"},
+            {"device": "mac", "held": True, "signin_href": "SYNTHETIC_DUPLICATE"},
+            {"device": "pc", "held": True, "status": "ok", "signin_href": "settings.html#signin=claude-b@pc",
+             "hold_reason": "SYNTHETIC_DIAGNOSTIC", "fingerprint": "SYNTHETIC_FINGERPRINT"},
+            {"device": "healthy", "status": "ok"},
+        ]},
+        {"id": "codex-b", "harness": "codex", "signed_in_on": [
+            {"device": "pc", "status": "signed-out", "signin_href": "settings.html#signin=claude-b@pc"},
+            {"device": "<box>", "held": True, "signin_href": "settings.html#signin=codex-b@<box>"},
+            {"device": "runner", "held": True, "signin_href": "SYNTHETIC_ACTION"},
+            {"device": "laptop", "held": True},
+        ]},
+    ])
+
+
+def test_accounts_alert_rows_show_only_the_pair_status_and_valid_action(accounts_needing_attention: dict) -> None:
+    html = _page(accounts_needing_attention)
+    assert "SYNTHETIC_" not in html
+    panel = _section(html, "mc-accounts")
+    rows = re.findall(r"<li\b[^>]*>(.*?)</li>", panel)
+    assert [[unescape(text) for text in re.findall(r">([^<>]+)<", row)] for row in rows] == [
+        ["claude-b@mac", "signed-out", "Sign in"],
+        ["claude-b@pc", "held", "Sign in"],
+        ["codex-b@pc", "signed-out"],
+        ["codex-b@<box>", "held"],
+        ["codex-b@runner", "held"],
+        ["codex-b@laptop", "held"],
+    ]
+    assert re.findall(r'href="([^"]*)"', rows[0]) == ["settings.html#signin=claude-b@mac"]
+    assert re.findall(r'href="([^"]*)"', rows[1]) == ["settings.html#signin=claude-b@pc"]
+    assert all("<a " not in row for row in rows[2:])
+
+
+@needs_node
+def test_accounts_alert_poll_matches_server_through_recovery(tmp_path: Path, accounts_needing_attention: dict) -> None:
+    mixed = accounts_needing_attention
+    partial = _with(mixed, generated_at_epoch=mixed["generated_at_epoch"] + 2)
+    for account in partial["accounts"]:
+        for entry in account["signed_in_on"]:
+            if (account["id"], entry["device"]) != ("claude-b", "pc"):
+                entry.update(status="ok", held=False)
+    healthy = _with(partial, generated_at_epoch=partial["generated_at_epoch"] + 2)
+    for account in healthy["accounts"]:
+        for entry in account["signed_in_on"]:
+            entry.update(status="ok", held=False)
+
+    ids = ["mc-accounts", "mc-accounts-n"]
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(mixed)["app.js"], mixed, "accounts", ids,
+                      [["snap", ids], ["poll", partial], ["snap", ids], ["poll", healthy], ["snap", ids]])
+    panels = [step["snap"]["mc-accounts"] for step in out["steps"] if "snap" in step]
+    assert panels == [_inner(_page(snapshot), "mc-accounts") for snapshot in (mixed, partial, healthy)]
+    assert all("SYNTHETIC_" not in panel for panel in panels)
+    partial_alerts = re.findall(r'<li class="mc-a-alert">(.*?)</li>', panels[1])
+    assert len(partial_alerts) == 1
+    assert re.findall(r'href="([^"]+)"', partial_alerts[0]) == ["settings.html#signin=claude-b@pc"]
+
+    recovered = panels[2]
+    assert 'class="mc-a-alert"' not in recovered
+    assert 'href="settings.html#signin=' not in recovered
+    assert re.findall(r'<b class="mc-a-id">([^<]+)</b>', recovered) == ["claude-b", "codex-b"]
+    assert _parse_account_squares(recovered, "claude-b") == [("mac", "ok"), ("pc", "ok"), ("healthy", "ok")]
+    assert _parse_account_squares(recovered, "codex-b") == [
+        ("pc", "ok"), ("<box>", "ok"), ("runner", "ok"), ("laptop", "ok"),
+    ]
+    assert out["text"]["mc-accounts-n"] == "0" and out["hidden"]["mc-accounts-n"]
+    assert 'id="mc-accounts-n" hidden aria-hidden="true">0</span>' in _page(healthy)
 
 
 def _cand(harness: str, model: str | None, effort: str | None, configured: str | None = None, rank: int = 1) -> dict:
@@ -1234,11 +1312,15 @@ def test_live_pages_carry_no_accounts_markup(base: dict) -> None:
 
 
 def test_accounts_loads_no_external_asset(base: dict) -> None:
-    snapshot = _with(base, projects=PROJECTS)
-    for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
-                       ("SCRIPT", accounts.SCRIPT)):
-        for pattern in EXTERNAL if name == "accounts.html" else [*EXTERNAL, r"\sstyle="]:
-            assert not re.search(pattern, text), (name, pattern)
+    pack = json.loads(PACK.read_text(encoding="utf-8"))
+    for snapshot in (_with(base, projects=PROJECTS), _with(base, projects=PROJECTS, **pack)):
+        for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
+                           ("SCRIPT", accounts.SCRIPT)):
+            for pattern in EXTERNAL:
+                assert not re.search(pattern, text), (name, pattern)
+            if name != "accounts.html":
+                outside = re.sub(r'<canvas class="px"[^>]*></canvas>', "", text) if name == "main" else text
+                assert not re.search(r"\sstyle=", outside), (name, "style=")
 
 
 def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
@@ -2519,3 +2601,702 @@ def test_mix_actions_render_inside_detail_between_apply_and_report(tmp_path, bas
     out_html = next(step["grab"] for step in signed_out["steps"] if "grab" in step)
     assert "mc-a-rt-actions" not in out_html and "re-form" not in out_html
     assert out_html == _inner(accounts.main(snapshot), "routing")
+
+
+def _pack_snapshot(base: dict) -> dict:
+    return _with(base, **json.loads(PACK.read_text(encoding="utf-8")))
+
+
+def _usage_entry(
+    account_id: str,
+    harness: str,
+    *,
+    state: str = "ok",
+    headroom: float | None = 0.78,
+    five_hour: dict | None = None,
+    seven_day: dict | None = None,
+    age_seconds: int | None = 60,
+    running: int = 0,
+    recent_placements: int = 0,
+    limit_label: str | None = None,
+    not_tracked: str | None = None,
+    plan: str | None = None,
+) -> dict:
+    return {
+        "account": account_id,
+        "plan": plan,
+        "label": None,
+        "source": "headers",
+        "not_tracked": not_tracked,
+        "bot": f"{harness}-bot",
+        "bots": [f"{harness}-bot"],
+        "harness": harness,
+        "devices": ["pc"],
+        "five_hour": five_hour or {"used": 0.22, "resets_at": None, "observed_at": 1796134740.0, "state": "ok"},
+        "seven_day": seven_day or {"used": 0.14, "resets_at": None, "observed_at": 1796134740.0, "state": "ok"},
+        "headroom": headroom,
+        "observed_at": None if age_seconds is None else 1796134740.0,
+        "age_seconds": age_seconds,
+        "running": running,
+        "max_jobs": 2,
+        "signed_in": ["pc"],
+        "running_on": [],
+        "doctor": [{"device": "pc", "status": "ok"}],
+        "state": state,
+        "limited_until": None,
+        "limit_label": limit_label,
+        "recent_placements": recent_placements,
+        "effective_score": headroom,
+        "placement_share": None,
+        "skew": "none",
+    }
+
+
+def _device(name: str, harnesses: list[str], *, probe: dict | None = None) -> dict:
+    return {
+        "name": name,
+        "slot_max": 2,
+        "held": 0,
+        "enabled": True,
+        "drain": False,
+        "local": probe is None,
+        "placeholder": False,
+        "harnesses": harnesses,
+        "probe": probe,
+        "local_overrides": [],
+    }
+
+
+def test_one_square_per_device_that_runs_the_harness(base: dict) -> None:
+    up_probe = {"tried_at": 1796134740.0, "tried_age_seconds": 30, "answered": True,
+                "answered_at": 1796134740.0, "error": None}
+    down_probe = {"tried_at": 1796134740.0, "tried_age_seconds": 30, "answered": False,
+                  "answered_at": 1796134560.0, "error": "unreachable"}
+    snap = _with(
+        base,
+        slots={
+            "machines_yml": "ok",
+            "box": {"name": "box", "running": 0, "slot_max": 2},
+            "held": {},
+            "devices": [
+                _device("alpha", ["claude", "codex"], probe=up_probe),
+                _device("beta", ["claude"], probe=up_probe),
+                _device("gamma", ["codex"], probe=up_probe),
+                _device("delta", ["claude"], probe=up_probe),
+                _device("epsilon", ["claude"], probe=down_probe),
+                _device("zeta", ["claude"], probe=up_probe),
+                _device("eta", ["claude"], probe=up_probe),
+            ],
+        },
+        accounts=[
+            {
+                "id": "claude-all-states",
+                "harness": "claude",
+                "plan": "max",
+                "not_tracked": None,
+                "max_jobs": 2,
+                "paused": False,
+                "read_only": None,
+                "signed_in_on": [
+                    {"device": "alpha", "status": "ok"},
+                    {"device": "beta", "status": "mismatch"},
+                    {"device": "delta", "status": "signed-out"},
+                    {"device": "epsilon", "status": "ok"},
+                    {"device": "zeta", "status": None},
+                    {"device": "orphan", "status": "unreachable"},
+                ],
+                "five_hour_used": 0.2,
+                "seven_day_used": 0.1,
+                "headroom": 0.8,
+                "floor": 0.15,
+                "running": [],
+            },
+        ],
+    )
+
+    (row,) = accounts.accounts_model(snap)
+    assert row.squares == (
+        accounts.Square("alpha", "ok"),
+        accounts.Square("beta", "mismatch"),
+        accounts.Square("delta", "signed-out"),
+        accounts.Square("epsilon", "unreachable"),
+        accounts.Square("zeta", "unchecked"),
+        accounts.Square("eta", "absent"),
+        accounts.Square("orphan", "unreachable"),
+    )
+    assert all(sq.device != "gamma" for sq in row.squares)
+    assert {sq.state for sq in row.squares} == set(accounts.SIGN_STATES)
+
+    panel_html = _section(accounts.main(snap), "mc-accounts")
+    parsed = re.findall(
+        r'<span class="mc-a-dv ([^"]+)" data-device="([^"]+)" data-state="([^"]+)">'
+        r'<span class="mc-a-sq" aria-hidden="true"></span>([^<]*)<span class="vh">([^<]*)</span></span>',
+        panel_html,
+    )
+    assert parsed == [
+        ("ok", "alpha", "ok", "alpha", ", signed in"),
+        ("warn", "beta", "mismatch", "beta", ", signed in to another login"),
+        ("bad", "delta", "signed-out", "delta", ", signed out"),
+        ("bad", "epsilon", "unreachable", "epsilon", ", out of reach"),
+        ("muted", "zeta", "unchecked", "zeta", ", not checked yet"),
+        ("muted", "eta", "absent", "eta", ", not on this device"),
+        ("bad", "orphan", "unreachable", "orphan", ", out of reach"),
+    ]
+
+
+def test_account_rows_show_headroom_windows_and_read_only_chips(base: dict) -> None:
+    now = base["generated_at_epoch"]
+    snap = _with(
+        base,
+        accounts=[
+            {"id": "acc-ok", "harness": "claude", "plan": "max", "read_only": None, "signed_in_on": []},
+            {"id": "acc-warn", "harness": "codex", "plan": "pro", "read_only": "default", "signed_in_on": []},
+            {"id": "acc-bad", "harness": "claude", "plan": "max", "read_only": None, "signed_in_on": []},
+            {"id": "acc-five", "harness": "codex", "plan": "pro", "read_only": None, "signed_in_on": []},
+            {"id": "acc-lim", "harness": "claude", "plan": "max", "read_only": None, "signed_in_on": []},
+            {"id": "acc-untracked", "harness": "cursor", "plan": "pro", "not_tracked": "no local header",
+             "read_only": "external", "signed_in_on": []},
+            {"id": "acc-noread", "harness": "gemini", "plan": None, "read_only": None, "signed_in_on": []},
+            {"id": "acc-missing", "harness": "claude", "plan": "team", "not_tracked": "manual",
+             "read_only": None, "signed_in_on": []},
+        ],
+        usage={
+            "state": "ok",
+            "accounts": [
+                _usage_entry("acc-ok", "claude", headroom=0.78, running=1, recent_placements=2,
+                             five_hour={"used": 0.22, "resets_at": now + 3600, "observed_at": now - 60, "state": "ok"}),
+                _usage_entry("acc-warn", "codex", headroom=0.42),
+                _usage_entry("acc-bad", "claude", headroom=0.11),
+                _usage_entry(
+                    "acc-five", "codex", headroom=0.65,
+                    five_hour={"used": 0.35, "resets_at": now + 1800, "observed_at": now - 60, "state": "ok"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+                _usage_entry("acc-lim", "claude", headroom=0.5, limit_label="limit until 12:30 UTC"),
+                _usage_entry(
+                    "acc-untracked", "cursor", state="not tracked", headroom=None, not_tracked="no local header",
+                    age_seconds=None,
+                    five_hour={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+                _usage_entry(
+                    "acc-noread", "gemini", state="no reading", headroom=None, age_seconds=None,
+                    five_hour={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+            ],
+        },
+    )
+
+    rows = {row.id: row for row in accounts.accounts_model(snap)}
+    assert rows["acc-ok"].room == accounts.Room("78%", "ok", 16, "resets in 1h 00m · 1 running · 2 recent placements")
+    assert rows["acc-ok"].windows == "max · resets in 1h 00m · 1 running · 2 recent placements"
+    assert rows["acc-warn"].room.left == "42%" and rows["acc-warn"].room.tone == "warn"
+    assert rows["acc-warn"].read_only == "default"
+    assert rows["acc-bad"].room.left == "11%" and rows["acc-bad"].room.tone == "bad"
+    assert rows["acc-five"].room.tone == "neutral" and "5-hour only" in rows["acc-five"].windows
+    assert rows["acc-lim"].room.left == "limit until 12:30 UTC" and rows["acc-lim"].room.tone == "bad"
+    assert rows["acc-untracked"].room.left == "unknown" and rows["acc-untracked"].room.lit == 0
+    assert rows["acc-untracked"].read_only == "external"
+    assert "not tracked: no local header" in rows["acc-untracked"].windows
+    assert rows["acc-noread"].room.left == "unknown" and "no reading · never read" in rows["acc-noread"].windows
+    assert rows["acc-missing"].room == accounts.Room("n/a", "muted", 0, "")
+    assert rows["acc-missing"].windows == "team · not tracked: manual"
+
+    panel_html = _section(accounts.main(snap), "mc-accounts")
+    assert "read-only: a device&#x27;s own login" in panel_html
+    assert "read-only: external account" in panel_html
+    assert panel_html.count('<span class="mc-a-ro">') == 2
+
+
+@needs_node
+def test_the_script_accounts_panel_is_the_server_accounts_panel(tmp_path: Path, base: dict) -> None:
+    pack_snap = _pack_snapshot(base)
+    out = _script(tmp_path, pack_snap, "accounts", ["mc-accounts"])
+    assert out["mc-accounts"] == _inner(accounts.main(pack_snap), "mc-accounts")
+
+    now = base["generated_at_epoch"]
+    edge_before = _with(
+        base,
+        slots=pack_snap["slots"],
+        accounts=[
+            {"id": "claude-resets", "harness": "claude", "plan": "max", "read_only": None,
+             "signed_in_on": [{"device": "pc", "status": "ok"}]},
+            {"id": "cursor-ext", "harness": "cursor", "plan": None, "not_tracked": "manual",
+             "read_only": "external", "signed_in_on": [{"device": "pc", "status": "mismatch"}]},
+            {"id": "missing-usage", "harness": "grok", "plan": "team", "read_only": "default",
+             "signed_in_on": [{"device": "extra", "status": None}]},
+        ],
+        usage={
+            "state": "ok",
+            "accounts": [
+                _usage_entry("claude-resets", "claude", headroom=0.72, running=1, recent_placements=3,
+                             five_hour={"used": 0.28, "resets_at": now + 5400, "observed_at": now - 45, "state": "ok"}),
+                _usage_entry(
+                    "cursor-ext", "cursor", state="not tracked", headroom=None, not_tracked="manual", age_seconds=None,
+                    five_hour={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+            ],
+        },
+    )
+    edge_after = copy.deepcopy(edge_before)
+    edge_after["generated_at_epoch"] += 5
+    edge_after["accounts"][0]["signed_in_on"][0]["status"] = "signed-out"
+    edge_after["usage"]["accounts"][0]["headroom"] = 0.14
+    edge_after["usage"]["accounts"][0]["five_hour"]["used"] = 0.86
+
+    polled = _script(tmp_path / "edge", edge_before, "accounts", ["mc-accounts"], [["poll", edge_after]])
+    assert polled["mc-accounts"] == _inner(accounts.main(edge_after), "mc-accounts")
+    assert 'data-state="signed-out"' in polled["mc-accounts"]
+    assert "14%" in _text(polled["mc-accounts"])
+
+
+@needs_node
+def test_no_artboard_sample_or_placeholder_on_the_accounts_page(tmp_path: Path, base: dict) -> None:
+    snap = _pack_snapshot(base)
+    server_html = accounts.main(snap)
+    script_panels = _script(tmp_path, snap, "accounts", ["mc-accounts", "routing", "rules"])
+    script_html = "".join(script_panels[k] for k in ("mc-accounts", "routing", "rules"))
+    samples = (
+        "claude-max-2", "gemini-ultra", "cursor-ultra", "5 subscriptions",
+        "7m 34s", "43s ago", "1h 43m", "2d 6h", "13% used", "3 running",
+    )
+    expected_ids = [acc["id"] for acc in snap["accounts"]]
+    for surface in (server_html, script_html):
+        text = unescape(_text(surface))
+        assert not re.search(r"\[[^\]]*\]", text), text
+        assert not re.search(r"\bNEW\b", text), text
+        for sample in samples:
+            assert sample not in text, (sample, text)
+    for accounts_surface in (_section(server_html, "mc-accounts"), script_panels["mc-accounts"]):
+        assert re.findall(r'data-account="([^"]+)"', accounts_surface) == expected_ids
+
+
+def test_dashboard_accounts_pack_renders_every_page(base: dict) -> None:
+    snap = _pack_snapshot(base)
+    pages = render_pages(snap)
+    assert "accounts.html" in pages
+    panel_html = _section(pages["accounts.html"], "mc-accounts")
+    assert re.findall(r'data-account="([^"]+)"', panel_html) == [
+        "claude-team", "codex-team", "gemini-team", "codex-host", "claude-low",
+    ]
+
+
+def _parse_account_squares(panel_html: str, account_id: str) -> list[tuple[str, str]]:
+    match = re.search(
+        rf'<div class="mc-a-row" data-account="{re.escape(account_id)}"[^>]*>(.*?)</div>',
+        panel_html,
+        flags=re.S,
+    )
+    assert match is not None, (account_id, panel_html)
+    return [
+        (unescape(dev), unescape(state))
+        for dev, state in re.findall(r'data-device="([^"]+)" data-state="([^"]+)"', match.group(1))
+    ]
+
+
+@needs_node
+def test_long_valid_device_names_preserve_lossless_account_squares_and_down_probes(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    local_48 = "review-device-with-a-valid-name-over-forty-chars"
+    prefix_60 = "remote-device-name-for-lossless-accounts-identity-check-len-"
+    remote_63_down = prefix_60 + "aaa"
+    remote_63_absent = prefix_60 + "bbb"
+    assert len(local_48) == 48 and len(remote_63_down) == 63 and len(remote_63_absent) == 63
+    assert all(machines_yml._NAME.fullmatch(n) for n in (local_48, remote_63_down, remote_63_absent))
+
+    repro_dir = tmp_path / "repro"
+    repro_dir.mkdir()
+    repro_db = repro_dir / "orch.db"
+    make_db(repro_db)
+    repro_machines = repro_dir / "machines.yml"
+    repro_machines.write_text(
+        f"orch_host: {local_48}\n"
+        "devices:\n"
+        f"  - name: {local_48}\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n",
+        encoding="utf-8",
+    )
+    config_of(repro_machines)
+    repro_snap = collect_snapshot(repro_db, repro_dir / "poll.log", now=now, machines_path=repro_machines)
+    (repro_row,) = accounts.accounts_model(repro_snap)
+    assert repro_row.squares == (accounts.Square(local_48, "unchecked"),)
+    repro_js = _script(repro_dir / "node", repro_snap, "accounts", ["mc-accounts"])
+    assert repro_js["mc-accounts"] == _inner(accounts.main(repro_snap), "mc-accounts")
+    assert _parse_account_squares(repro_js["mc-accounts"], repro_row.id) == [(local_48, "unchecked")]
+
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    multi_db = multi_dir / "orch.db"
+    make_db(multi_db)
+    multi_machines = multi_dir / "machines.yml"
+    multi_machines.write_text(
+        f"orch_host: {local_48}\n"
+        "accounts:\n"
+        f"  - {{id: codex-shared, harness: codex, signed_in_on: [{local_48}, {remote_63_down}]}}\n"
+        "devices:\n"
+        f"  - name: {local_48}\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    home: /home/{bot}\n"
+        f"  - name: {remote_63_down}\n"
+        "    tailscale_name: down.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: down-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        "    home: /home/{bot}\n"
+        f"  - name: {remote_63_absent}\n"
+        "    tailscale_name: absent.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: absent-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        "    home: /home/{bot}\n",
+        encoding="utf-8",
+    )
+    cfg = config_of(multi_machines)
+    with contextlib.closing(sqlite3.connect(multi_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn(
+                    "codex-shared", remote_63_down, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, "",
+                ),
+            ),
+            cfg,
+            None,
+            now - 300,
+        )
+        conn.execute(
+            "CREATE TABLE device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, harness TEXT NOT NULL, "
+            "os_user TEXT NOT NULL, placed_at REAL NOT NULL, account TEXT)"
+        )
+        add_job(conn, "job-long-dev", action="build", recipient="codex", state="running", ticket_id="91")
+        conn.execute(
+            "INSERT INTO device_slots VALUES (?, ?, ?, ?, ?, ?)",
+            ("job-long-dev", remote_63_down, "codex", "codex-bot", now - 120, "codex-shared"),
+        )
+    health.HealthStore(
+        multi_db,
+        devices=frozenset({local_48, remote_63_down, remote_63_absent}),
+        clock=lambda: now - 30,
+    ).checked(health.DEVICE_PROBE, remote_63_down, pid=101)
+
+    multi_snap = collect_snapshot(multi_db, multi_dir / "poll.log", now=now, machines_path=multi_machines)
+    assert multi_snap["slots"]["box"]["name"] == local_48
+    assert [d["name"] for d in multi_snap["slots"]["devices"]] == [local_48, remote_63_down, remote_63_absent]
+    assert multi_snap["slots"]["held"] == {remote_63_down: 1}
+    assert [r["device"] for r in multi_snap["running"]] == [remote_63_down]
+    for name in (
+        multi_snap["slots"]["box"]["name"],
+        *(d["name"] for d in multi_snap["slots"]["devices"]),
+        *multi_snap["slots"]["held"],
+        *(r["device"] for r in multi_snap["running"]),
+    ):
+        assert "…" not in name
+
+    expected_squares = (
+        accounts.Square(local_48, "unchecked"),
+        accounts.Square(remote_63_down, "unreachable"),
+        accounts.Square(remote_63_absent, "absent"),
+    )
+    by_id = {row.id: row for row in accounts.accounts_model(multi_snap)}
+    assert by_id["codex-shared"].squares == expected_squares
+    multi_ssr = _inner(accounts.main(multi_snap), "mc-accounts")
+    multi_js = _script(multi_dir / "node", multi_snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert multi_js == multi_ssr
+    expected_pairs = [(sq.device, sq.state) for sq in expected_squares]
+    assert _parse_account_squares(multi_ssr, "codex-shared") == expected_pairs
+    assert _parse_account_squares(multi_js, "codex-shared") == expected_pairs
+
+
+@needs_node
+def test_rate_limited_account_row_renders_limit_label_and_css_allows_wrapping(tmp_path: Path, base: dict) -> None:
+    snap = _pack_snapshot(base)
+    snap["generated_at_epoch"] = 1796134800
+    limit_text = lane_limit.label(
+        lane_limit.LaneLimit("claude-bot", "claude", "bot", 1796134800, 1796166600, "event")
+    )
+    snap["usage"]["accounts"][0]["limit_label"] = limit_text
+
+    rows = accounts.accounts_model(snap)
+    first = rows[0]
+    assert first.room.left == limit_text and first.room.tone == "bad"
+    assert first.windows == "max · 1 running · 4 recent placements"
+
+    ssr = _inner(accounts.main(snap), "mc-accounts")
+    js = _script(tmp_path, snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert js == ssr
+    assert limit_text in unescape(_text(ssr))
+    assert "max · 1 running · 4 recent placements" in unescape(_text(ssr))
+
+    css_rules: dict[str, dict[str, str]] = {}
+    for selector, body in _top_level_rules(read_asset("css/accounts.css")):
+        decls: dict[str, str] = {}
+        for part in body.split(";"):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                decls[k.strip()] = v.strip()
+        for sel in selector.split(","):
+            css_rules.setdefault(sel.strip(), {}).update(decls)
+
+    room_css = css_rules[".mc-a-room"]
+    assert room_css.get("flex") != "0 0 140px"
+    assert room_css.get("min-width") == "140px"
+    assert room_css.get("max-width") == "100%"
+
+    left_css = css_rules[".mc-a-left"]
+    assert left_css.get("white-space") != "nowrap"
+    assert left_css.get("overflow-wrap") == "anywhere"
+    assert left_css.get("min-width") == "0"
+
+    devs_css = css_rules[".mc-a-devs"]
+    assert devs_css.get("max-width") == "100%"
+    assert devs_css.get("min-width") == "0"
+
+    dv_css = css_rules[".mc-a-dv"]
+    assert dv_css.get("white-space") != "nowrap"
+    assert dv_css.get("max-width") == "100%"
+    assert dv_css.get("min-width") == "0"
+    assert dv_css.get("overflow-wrap") == "anywhere"
+
+
+def _parse_canvases(html: str) -> list[dict[str, str]]:
+    return [
+        {k: unescape(v) for k, v in re.findall(r'([a-z0-9-]+)="([^"]*)"', tag)}
+        for tag in re.findall(r"<canvas\s+([^>]+)>", html)
+    ]
+
+
+@needs_node
+def test_redacted_device_names_keep_distinct_account_squares_and_states(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    dev1 = "factory-workstation-us-east-2026-01"
+    dev2 = "factory-workstation-us-east-2026-02"
+    machines_text = (
+        f"orch_host: {dev1}\n"
+        "devices:\n"
+        f"  - name: {dev1}\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    home: /home/{bot}\n"
+        f"  - name: {dev2}\n"
+        "    tailscale_name: dev2.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: dev2-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        "    home: /home/{bot}\n"
+    )
+
+    repro_dir = tmp_path / "signed-out"
+    repro_dir.mkdir()
+    repro_db = repro_dir / "orch.db"
+    make_db(repro_db)
+    repro_machines = repro_dir / "machines.yml"
+    repro_machines.write_text(machines_text, encoding="utf-8")
+    cfg = config_of(repro_machines)
+    with contextlib.closing(sqlite3.connect(repro_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn("codex-default", dev1, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, ""),
+                account_doctor.SignIn(
+                    "codex-default", dev2, "signed-out", "none", None, None, now - 300, account_doctor.NOT_LOGGED_IN,
+                ),
+            ),
+            cfg,
+            None,
+            now - 300,
+        )
+
+    snap = collect_snapshot(repro_db, repro_dir / "poll.log", now=now, machines_path=repro_machines)
+    assert [d["name"] for d in snap["slots"]["devices"]] == ["[redacted]", "[redacted]"]
+    assert [e["device"] for e in snap["accounts"][0]["signed_in_on"]] == ["[redacted]", "[redacted]"]
+    serialized = json.dumps(snap)
+    assert dev1 not in serialized and dev2 not in serialized
+
+    (row,) = accounts.accounts_model(snap)
+    assert row.squares == (accounts.Square("[redacted]", "ok"), accounts.Square("[redacted]", "signed-out"))
+    ssr = _inner(accounts.main(snap), "mc-accounts")
+    js = _script(repro_dir / "node", snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert js == ssr
+    assert _parse_account_squares(ssr, "codex-default") == [("[redacted]", "ok"), ("[redacted]", "signed-out")]
+    assert _parse_account_squares(js, "codex-default") == [("[redacted]", "ok"), ("[redacted]", "signed-out")]
+
+    down_dir = tmp_path / "probe-down"
+    down_dir.mkdir()
+    down_db = down_dir / "orch.db"
+    make_db(down_db)
+    down_machines = down_dir / "machines.yml"
+    down_machines.write_text(machines_text, encoding="utf-8")
+    down_cfg = config_of(down_machines)
+    with contextlib.closing(sqlite3.connect(down_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn("codex-default", dev1, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, ""),
+                account_doctor.SignIn("codex-default", dev2, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, ""),
+            ),
+            down_cfg,
+            None,
+            now - 300,
+        )
+    health.HealthStore(
+        down_db,
+        devices=frozenset({dev1, dev2}),
+        clock=lambda: now - 30,
+    ).checked(health.DEVICE_PROBE, dev2, pid=101)
+    down_snap = collect_snapshot(down_db, down_dir / "poll.log", now=now, machines_path=down_machines)
+    (down_row,) = accounts.accounts_model(down_snap)
+    assert down_row.squares == (accounts.Square("[redacted]", "ok"), accounts.Square("[redacted]", "unreachable"))
+    down_ssr = _inner(accounts.main(down_snap), "mc-accounts")
+    down_js = _script(down_dir / "node", down_snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert down_js == down_ssr
+    assert _parse_account_squares(down_js, "codex-default") == [("[redacted]", "ok"), ("[redacted]", "unreachable")]
+
+    absent_dir = tmp_path / "absent"
+    absent_dir.mkdir()
+    absent_db = absent_dir / "orch.db"
+    make_db(absent_db)
+    absent_machines = absent_dir / "machines.yml"
+    absent_machines.write_text(
+        f"orch_host: {dev1}\n"
+        "accounts:\n"
+        f"  - {{id: codex-local, harness: codex, signed_in_on: [{dev1}]}}\n"
+        + machines_text.split("\n", 1)[1],
+        encoding="utf-8",
+    )
+    absent_cfg = config_of(absent_machines)
+    with contextlib.closing(sqlite3.connect(absent_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn("codex-local", dev1, "ok", "chatgpt", None, "bbbbbbbbbbbb", now - 300, ""),
+            ),
+            absent_cfg,
+            None,
+            now - 300,
+        )
+    absent_snap = collect_snapshot(absent_db, absent_dir / "poll.log", now=now, machines_path=absent_machines)
+    by_id = {r.id: r for r in accounts.accounts_model(absent_snap)}
+    assert by_id["codex-local"].squares == (
+        accounts.Square("[redacted]", "ok"),
+        accounts.Square("[redacted]", "absent"),
+    )
+    absent_ssr = _inner(accounts.main(absent_snap), "mc-accounts")
+    absent_js = _script(absent_dir / "node", absent_snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert absent_js == absent_ssr
+    assert _parse_account_squares(absent_js, "codex-local") == [("[redacted]", "ok"), ("[redacted]", "absent")]
+
+
+@needs_node
+def test_redacted_account_names_keep_distinct_headroom_and_pixelstrip_meters(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    acc1 = "factory-subscription-us-east-2026-01"
+    acc2 = "factory-subscription-us-east-2026-02"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db = state_dir / "orch.db"
+    make_db(db)
+    assert usage_readings.migrate(db, lambda: sqlite3.connect(db), directory=tmp_path / "backups") is True
+
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        "orch_host: box\n"
+        "accounts:\n"
+        f"  - {{id: {acc1}, harness: codex, signed_in_on: [box]}}\n"
+        f"  - {{id: {acc2}, harness: codex, signed_in_on: [box]}}\n"
+        "devices:\n"
+        "  - name: box\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    home: /home/{bot}\n",
+        encoding="utf-8",
+    )
+    config_of(machines)
+
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        usage_readings.store(
+            conn,
+            harness="codex",
+            bot="codex-bot",
+            device="box",
+            job_id="job-acc1",
+            account=acc1,
+            own_login=False,
+            readings=[
+                usage_readings.Reading("five_hour", 0.20, int(now) + 3600, now - 60),
+                usage_readings.Reading("seven_day", 0.10, int(now) + 86400, now - 60),
+            ],
+        )
+        usage_readings.store(
+            conn,
+            harness="codex",
+            bot="codex-bot",
+            device="box",
+            job_id="job-acc2",
+            account=acc2,
+            own_login=False,
+            readings=[
+                usage_readings.Reading("five_hour", 0.75, int(now) + 3600, now - 60),
+                usage_readings.Reading("seven_day", 0.50, int(now) + 86400, now - 60),
+            ],
+        )
+
+    snap = collect_snapshot(db, tmp_path / "poll.log", now=now, machines_path=machines)
+    assert [a["id"] for a in snap["accounts"]] == ["codex-default", "[redacted]", "[redacted]"]
+    serialized = json.dumps(snap)
+    assert acc1 not in serialized and acc2 not in serialized
+
+    model = accounts.accounts_model(snap)
+    assert [r.room.left for r in model] == ["unknown", "80%", "25%"]
+
+    ssr = _inner(accounts.main(snap), "mc-accounts")
+    js = _script(tmp_path / "node", snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert js == ssr
+    assert acc1 not in ssr and acc2 not in ssr
+    assert re.findall(r'<b class="mc-a-left [^"]+">([^<]+)</b>', ssr) == ["unknown", "80%", "25%"]
+    assert re.findall(r'<b class="mc-a-left [^"]+">([^<]+)</b>', js) == ["unknown", "80%", "25%"]
+
+    attrs = _parse_canvases(ssr)
+    assert len(attrs) == 3
+    keys = [a["data-px-key"] for a in attrs]
+    assert len(set(keys)) == 3
+
+    px_dir = tmp_path / "px"
+    px_dir.mkdir()
+    px_out = _px_node(
+        px_dir,
+        f"""
+        const attrs = {json.dumps(attrs)};
+        found = attrs.map(a => canvas(a, 80, 8));
+        PX.bind();
+        out.painted = found.map(el => rects(el) > 0);
+        out.keys = [...PX.strips().keys()];
+        const before = out.keys.map(k => PX.strips().get(k));
+        const t0s = before.map(s => s._t0);
+        clock = 5000;
+        found = attrs.map(a => canvas(a, 80, 8));
+        PX.bind();
+        out.reboundSame = out.keys.map((k, i) => PX.strips().get(k) === before[i]);
+        out.reboundT0 = out.keys.map((k, i) => PX.strips().get(k)._t0 === t0s[i]);
+        out.reboundPainted = found.map(el => rects(el) > 0);
+        """,
+        reduced=True,
+    )
+    assert px_out["painted"] == [True, True, True]
+    assert len(px_out["keys"]) == 3
+    assert px_out["reboundSame"] == [True, True, True]
+    assert px_out["reboundT0"] == [True, True, True]
+    assert px_out["reboundPainted"] == [True, True, True]
