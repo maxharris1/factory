@@ -95,7 +95,7 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
     ):
         assert slot in cfg.roles
     assert cfg.shares == {
-        "gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=0)
+        "gemini": HarnessShares(build=0.25, review=0, min_headroom=0.15, max_builds_in_flight=0)
     }
     assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
 
@@ -1110,7 +1110,8 @@ def test_a_role_with_no_table_entry_draws_nothing_and_reads_no_guard() -> None:
 def test_a_gemini_built_review_keeps_its_unexcluded_chance_and_loses_to_same_family(
     guards: GuardFacts, reason: str
 ) -> None:
-    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    shipped, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    cfg = replace(shipped, shares={"gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=0)})
     table = defaults_table(cfg)
     build_pool, review_pool = central_pool(cfg, "build"), central_pool(cfg, "review")
 
@@ -1160,11 +1161,9 @@ def test_a_saved_table_with_no_entry_in_a_pool_holding_a_toggled_off_harness_fai
         draw("build", _ticket(3), table, pool, {}, shares={})
 
 
-def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_one_review_entry() -> None:
+def test_the_defaults_table_carries_one_hard_gemini_build_entry_and_no_review_entry() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
-    assert defaults_table(cfg) == ShareTable(
-        build=(BuildShare("gemini", 0.25, "hard"),), review=(ReviewShare("gemini", 0.25),)
-    )
+    assert defaults_table(cfg) == ShareTable(build=(BuildShare("gemini", 0.25, "hard"),))
     assert defaults_table(cfg).version is None
     assert defaults_table(cfg).build_off == frozenset() == defaults_table(cfg).review_off
 
@@ -1286,7 +1285,8 @@ def test_picks_from_build_chances_meet_each_share_and_lean_by_difficulty(codex_d
 
 
 def test_the_defaults_table_gives_gemini_exactly_todays_review_chance() -> None:
-    cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    shipped, _ = load_routing_yml(ROOT / ROUTING_PATH)
+    cfg = replace(shipped, shares={"gemini": HarnessShares(build=0.25, review=0.25, min_headroom=0.15, max_builds_in_flight=0)})
     table = defaults_table(cfg)
     shares = cfg.shares["gemini"]
     for ticket in _synthetic_tickets():

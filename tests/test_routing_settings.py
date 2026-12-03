@@ -154,13 +154,13 @@ def test_key_order_does_not_change_the_table():
 def test_shipped_defaults_as_an_override_match_the_default_gemini_entries():
     value = {
         "claude": {"difficulty": "hard", "build": 75, "review": 0},
-        "codex": {"difficulty": "hard", "build": 0, "review": 75},
+        "codex": {"difficulty": "hard", "build": 0, "review": 100},
         "cursor": {"difficulty": "hard", "build": 0, "review": 0},
-        "gemini": {"difficulty": "hard", "build": 25, "review": 25},
+        "gemini": {"difficulty": "hard", "build": 25},
     }
     table = parse_override(value, SHIPPED).table(version=1)
     defaults = defaults_table(SHIPPED)
-    assert table.build_off == table.review_off == frozenset()
+    assert (table.build_off, table.review_off) == (frozenset(), frozenset({"gemini"}))
     assert [e for e in table.build if e.harness == "gemini"] == [e for e in defaults.build if e.harness == "gemini"]
     assert [e for e in table.review if e.harness == "gemini"] == [e for e in defaults.review if e.harness == "gemini"]
 

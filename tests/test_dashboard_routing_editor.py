@@ -92,7 +92,7 @@ SHIPPED_DEFAULT_ROWS = [
     _row("claude", "any", _cell("claude-opus-5-5", None), _cell("claude-opus-5-5", None)),
     _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-sol", None)),
     _row("cursor", "any", _cell("claude-opus-4-6", None), _cell("gpt-5.4", None)),
-    _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", 25)),
+    _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", None)),
 ]
 
 
@@ -475,11 +475,11 @@ def test_the_panel_draws_the_tracked_defaults(tmp_path):
     assert html.endswith(
         '<tr data-harness="gemini"><th scope="row">gemini</th>'
         + _seat("on", "build", "gemini-4-neon", share=_share(25))
-        + _seat("on", "review", "gemini-4-neon", share=_share(25))
+        + _seat("on", "review", "gemini-4-neon", share=LIST_ORDER)
         + '<td class="re-diff">prefer hard</td></tr></tbody>'
         '<tfoot><tr><th scope="row">total</th>'
         + _total("build", 25, rest=True)
-        + _total("review", 25, rest=True)
+        + _total("review", 0, rest=True)
         + "<td></td></tr></tfoot></table></div>"
         + MISSING_BLOCK
         + NOTES_HTML
@@ -929,7 +929,7 @@ BOTH_ROLES_BLOCK = _live_block(
         _line("claude-opus", (_of(2, 2, 100), _of(1, 1, 100), _of(1, 1, 100)), "claude", LIST_ORDER),
         _line("gpt-6.2-sol", _zeros(2, 1, 1), "codex", LIST_ORDER),
         _line("gpt-5.4", _zeros(2, 1, 1), "cursor", LIST_ORDER),
-        _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", _share(25)),
+        _line("gemini-4-neon", _zeros(2, 1, 1), "gemini", LIST_ORDER),
     ),
 )
 
@@ -983,7 +983,7 @@ def test_the_live_block_draws_seeded_claude_codex_and_gemini_jobs(tmp_path):
             _line("claude-opus", (_of(2, 3, 67), _of(0, 1), _of(2, 2, 100)), "claude", LIST_ORDER),
             _line("gpt-5", (_of(1, 3, 33), _of(1, 1, 100), _of(0, 2)), "codex", LIST_ORDER),
             _line("gpt-5.4", _zeros(3, 1, 2), "cursor", LIST_ORDER),
-            _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", _share(25)),
+            _line("gemini-4-neon", _zeros(3, 1, 2), "gemini", LIST_ORDER),
         ),
     )
     assert (
@@ -1633,6 +1633,7 @@ def test_save_from_tracked_defaults_posts_expect_none(tmp_path):
             _set(_ctl("claude", "review"), value="50"),
             _set(_ctl("codex", "review"), value="25"),
             _set(_ctl("cursor", "review", "on"), checked=False),
+            _set(_ctl("gemini", "review"), value="25"),
             ["click", SAVE],
             ["settle", None],
             ["read", OUT],
@@ -2003,6 +2004,7 @@ def test_save_waits_for_reconciled_version_before_settling(tmp_path, from_saved)
             _set(_ctl("claude", "review"), value="50"),
             _set(_ctl("codex", "review"), value="25"),
             _set(_ctl("cursor", "review", "on"), checked=False),
+            _set(_ctl("gemini", "review"), value="25"),
         ]
         updated = {
             "claude": {"difficulty": "any", "build": 50, "review": 50},
