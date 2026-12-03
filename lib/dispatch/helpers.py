@@ -436,6 +436,41 @@ def plan_slot_for(mode: str | None) -> Literal["plan", "plan:light"]:
     return "plan:light" if mode == "light" else "plan"
 
 
+def _stored_plan_mode(
+    detail: Mapping[str, object] | str | None,
+) -> Literal["light", "full"] | None:
+    if isinstance(detail, str):
+        value = _detail_field(detail, "plan_mode")
+    elif isinstance(detail, Mapping):
+        raw = detail.get("plan_mode")
+        value = raw if isinstance(raw, str) else None
+    else:
+        return None
+    if value == "light":
+        return "light"
+    if value == "full":
+        return "full"
+    return None
+
+
+def _route_plan_mode(
+    ticket: TrackedTicket,
+    mode: Literal["light", "full"],
+    refused: frozenset[str] = frozenset(),
+) -> TrackedTicket:
+    base = ticket.factory_md or ticket.factory
+    if base.routing is None or ticket.router_picks is None:
+        return ticket
+    planner = _plan_pick(
+        central_routing(),
+        base,
+        refused,
+        on=ticket.router_picks.builder.harness,
+        slot=plan_slot_for(mode),
+    )
+    return replace(ticket, router_picks=replace(ticket.router_picks, planner=planner))
+
+
 def _router_picks(
     ticket: TrackedTicket,
     refused: frozenset[str],

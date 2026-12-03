@@ -24,6 +24,7 @@ from lib.dispatch.helpers import (
     _detail_round_number,
     _grok_logical_key,
     _post_to,
+    _route_plan_mode,
     _scope,
     failed_checks,
     plan_mode_of,
@@ -845,16 +846,24 @@ class DetailMixin:
             context["answers"] = answers
         if action in ("plan", "build", "fix", "review") and (decisions := self._decisions(ticket, connection)):
             context["decisions"] = decisions
+        if action == "plan":
+            resolved_mode: Literal["light", "full"] = (
+                "light"
+                if plan_mode == "light"
+                else "full"
+                if plan_mode == "full"
+                else plan_mode_of(
+                    None if ticket.brief_comment is None else ticket.brief_comment.body
+                )
+            )
+            context["plan_mode"] = resolved_mode
+            ticket = _route_plan_mode(ticket, resolved_mode, self.refused_harnesses)
         if ticket.factory_md is not None:
             context["routing"] = _routing_payload(ticket)
         if kind is not None:
             context["kind"] = kind
         if plan_round is not None:
             context["plan_round"] = plan_round
-        if action == "plan":
-            context["plan_mode"] = plan_mode or plan_mode_of(
-                None if ticket.brief_comment is None else ticket.brief_comment.body
-            )
         if unmapped is not None:
             context["unmapped"] = unmapped
         if update is not None:

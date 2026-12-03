@@ -10,9 +10,9 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import (
     _comment_link,
-    _detail_field,
     _round_number,
     _scope,
+    _stored_plan_mode,
     plan_mode_of as plan_mode_of,
     plan_slot_for as plan_slot_for,
 )
@@ -322,15 +322,8 @@ class PlanCoordinator:
                     """,
                     (ticket.repo.lower(), ticket.ticket_id),
                 ).fetchone()
-                prior_mode = (
-                    None if prior_plan is None else _detail_field(prior_plan["detail"], "plan_mode")
-                )
-                plan_mode = (
-                    prior_mode
-                    if prior_mode in ("light", "full")
-                    else plan_mode_of(
-                        None if ticket.brief_comment is None else ticket.brief_comment.body
-                    )
+                prior_mode = _stored_plan_mode(
+                    None if prior_plan is None else prior_plan["detail"]
                 )
                 self.port._enqueue_step(
                     connection,
@@ -352,7 +345,7 @@ class PlanCoordinator:
                                 f"{_comment_link(comment)}"
                             ),
                             plan_round=2,
-                            plan_mode=plan_mode,
+                            plan_mode=prior_mode,
                             plan_text=plan_text,
                             unmapped=_unmapped(fields, plan_text),
                         ),

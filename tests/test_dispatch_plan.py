@@ -8,12 +8,27 @@ import pytest
 
 from lib.brief import render_brief
 from lib.dispatch.plan import plan_mode_of, plan_slot_for
-from lib.dispatcher import TrackedTicket
-from lib.factory_md import load_factory_md
-from lib.queue import Job
+from lib.dispatcher import Dispatcher, TrackedTicket
+from lib.factory_md import FactoryConfig, load_factory_md
+from lib.orch_yml import Approvals
+from lib.queue import Job, SQLiteJobQueue
 from lib.role_router import central_routing, resolve_slot, routing_argv_for_detail
 from tests.test_brief import FACTORY_ROOT
-from tests.test_dispatcher import ANSWERS, GO, PLAN, VERDICT, comment, setup, ticket
+from tests.test_dispatcher import (
+    ANSWERS,
+    GO,
+    PLAN,
+    QUESTIONS,
+    RETRY,
+    TRUSTED_LOGINS,
+    VERDICT,
+    FakeGrokDelivery,
+    FakeReviewActions,
+    comment,
+    handled_outcome,
+    setup,
+    ticket,
+)
 from tests.test_plan_size import SizeFlow, estimated
 from tests.test_resume_plan import ResumeFlow
 from tests.test_rounds_and_caps import HEADS, round_of
@@ -274,3 +289,291 @@ def test_full_plan_keeps_full_mode_and_high_effort(tmp_path: Path, brief_mode: s
         plan_job, bot=f"{plan_job.request.recipient}-bot", factory_root=FACTORY_ROOT, context=None
     )
     assert "Write the light plan yourself in one pass." not in rendered
+
+
+def _factory_config() -> FactoryConfig:
+    config, _ = load_factory_md(Path(__file__).resolve().parents[1] / "factory.md")
+    return config
+
+
+def _assert_plan_routing(
+    job: Job, config: FactoryConfig, expected_mode: str, expected_effort: str
+) -> dict:
+    slot = resolve_slot(plan_slot_for(expected_mode), routing=central_routing(), factory=config)
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["plan_mode"] == expected_mode
+    assert detail["routing"]["plan_effort"] == expected_effort
+    assert detail["routing"]["plan_model"] == slot.model
+    assert routing_argv_for_detail(
+        ["claude", "-p"], harness=job.request.recipient, detail=job.request.detail
+    ) == ["claude", "-p", "--model", slot.model, "--effort", expected_effort]
+    return detail
+
+
+def _setup_with_approver(tmp_path: Path) -> tuple[Dispatcher, SQLiteJobQueue]:
+    path = tmp_path / "d.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        approvals=Approvals(logins=frozenset({"grok-login"})),
+    )
+    return dispatcher, queue
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "replacement_mode", "expected_mode", "expected_effort"),
+    [
+        ("full", "light", "full", "high"),
+        ("light", "full", "light", "medium"),
+        ("light", None, "light", "medium"),
+    ],
+    ids=["full-then-light-brief", "light-then-full-brief", "light-then-missing-brief"],
+)
+def test_resumed_plan_after_answers_keeps_plan_mode_and_slot(
+    tmp_path: Path,
+    initial_mode: str,
+    replacement_mode: str | None,
+    expected_mode: str,
+    expected_effort: str,
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = setup(tmp_path)
+    brief_1 = comment("brief-1", _brief_comment(initial_mode), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_1, go, factory_config=config))
+
+    first = queue.claim("claude")
+    assert first is not None and first.request.action == "plan"
+    queue.finish(first.id, owner="claude", handoff_comment_id="3")
+
+    question = comment("3", QUESTIONS, author="claude-login", created_at=3)
+    answer = comment("ans-1", ANSWERS, author="grok-login", created_at=5)
+    comments = [go, question, answer]
+    if replacement_mode is not None:
+        brief_2 = comment("brief-2", _brief_comment(replacement_mode), author="grok-login", created_at=4)
+        comments = [brief_1, go, question, brief_2, answer]
+    dispatcher.process(ticket(*comments, factory_config=config))
+
+    assert handled_outcome(queue, "ans-1") == "resumed-plan"
+    resumed = queue.claim("claude")
+    assert resumed is not None and resumed.request.action == "plan"
+    _assert_plan_routing(resumed, config, expected_mode, expected_effort)
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "replacement_mode", "expected_mode", "expected_effort"),
+    [
+        ("full", "light", "full", "high"),
+        ("light", "full", "light", "medium"),
+    ],
+    ids=["full-then-light-brief", "light-then-full-brief"],
+)
+def test_resumed_plan_after_approver_slash_go_keeps_plan_mode_and_slot(
+    tmp_path: Path,
+    initial_mode: str,
+    replacement_mode: str,
+    expected_mode: str,
+    expected_effort: str,
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = _setup_with_approver(tmp_path)
+    brief_1 = comment("brief-1", _brief_comment(initial_mode), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_1, go, factory_config=config))
+
+    first = queue.claim("claude")
+    assert first is not None and first.request.action == "plan"
+    queue.finish(first.id, owner="claude", handoff_comment_id="3")
+
+    question = comment("3", QUESTIONS, author="claude-login", created_at=3)
+    brief_2 = comment("brief-2", _brief_comment(replacement_mode), author="grok-login", created_at=4)
+    slash_go = comment("go-2", "/go\nKeep going.", author="grok-login", created_at=5)
+    dispatcher.process(ticket(brief_1, go, question, brief_2, slash_go, factory_config=config))
+
+    assert handled_outcome(queue, "go-2") == "resumed-plan"
+    resumed = queue.claim("claude")
+    assert resumed is not None and resumed.request.action == "plan"
+    _assert_plan_routing(resumed, config, expected_mode, expected_effort)
+
+
+@pytest.mark.parametrize("via", ["answers", "plan-gap"])
+def test_legacy_plan_without_plan_mode_reconciles_slot_to_light_brief(
+    tmp_path: Path, via: str
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = setup(tmp_path)
+    brief_legacy = comment("brief-1", _brief_comment(None), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_legacy, go, factory_config=config))
+
+    first = queue.claim("claude")
+    assert first is not None and first.request.action == "plan"
+    stripped = json.loads(first.request.detail or "{}")
+    assert stripped["routing"]["plan_effort"] == "high"
+    stripped.pop("plan_mode", None)
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(stripped, separators=(",", ":"), sort_keys=True), first.id),
+        )
+        connection.commit()
+
+    brief_light = comment("brief-2", _brief_comment("light"), author="grok-login", created_at=4)
+    if via == "answers":
+        queue.finish(first.id, owner="claude", handoff_comment_id="3")
+        question = comment("3", QUESTIONS, author="claude-login", created_at=3)
+        answer = comment("ans-1", ANSWERS, author="grok-login", created_at=5)
+        dispatcher.process(ticket(brief_legacy, go, question, brief_light, answer, factory_config=config))
+        assert handled_outcome(queue, "ans-1") == "resumed-plan"
+    else:
+        queue.finish(first.id, owner="claude", handoff_comment_id="plan-1")
+        gap = comment("plan-1", PLAN.format(round=1, ac="unmet"), author="claude-login", created_at=5)
+        dispatcher.process(ticket(brief_legacy, go, brief_light, gap, factory_config=config))
+        assert handled_outcome(queue, "plan-1") == "queued-plan-gap"
+
+    second = queue.claim("claude")
+    assert second is not None and second.request.action == "plan"
+    _assert_plan_routing(second, config, "light", "medium")
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "replacement_mode", "expected_mode", "expected_effort"),
+    [
+        ("full", "light", "full", "high"),
+        ("light", "full", "light", "medium"),
+    ],
+    ids=["full-then-light-brief", "light-then-full-brief"],
+)
+def test_plan_gap_round_two_keeps_plan_mode_and_slot_with_replacement_brief(
+    tmp_path: Path,
+    initial_mode: str,
+    replacement_mode: str,
+    expected_mode: str,
+    expected_effort: str,
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = setup(tmp_path)
+    brief_1 = comment("brief-1", _brief_comment(initial_mode), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_1, go, factory_config=config))
+
+    first = queue.claim("claude")
+    assert first is not None and first.request.action == "plan"
+    queue.finish(first.id, owner="claude", handoff_comment_id="plan-1")
+
+    brief_2 = comment("brief-2", _brief_comment(replacement_mode), author="grok-login", created_at=3)
+    gap = comment("plan-1", PLAN.format(round=1, ac="unmet"), author="claude-login", created_at=4)
+    dispatcher.process(ticket(brief_1, go, brief_2, gap, factory_config=config))
+
+    assert handled_outcome(queue, "plan-1") == "queued-plan-gap"
+    second = queue.claim("claude")
+    assert second is not None and second.request.action == "plan"
+    detail = _assert_plan_routing(second, config, expected_mode, expected_effort)
+    assert detail["plan_round"] == 2
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "replacement_mode", "expected_mode", "expected_effort"),
+    [
+        ("light", "full", "light", "medium"),
+        ("light", None, "light", "medium"),
+        ("full", "light", "full", "high"),
+    ],
+    ids=["light-then-full-brief", "light-then-missing-brief", "full-then-light-brief"],
+)
+def test_retry_after_stuck_plan_gaps_keeps_plan_mode_and_slot(
+    tmp_path: Path,
+    initial_mode: str,
+    replacement_mode: str | None,
+    expected_mode: str,
+    expected_effort: str,
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = setup(tmp_path)
+    brief_1 = comment("brief-1", _brief_comment(initial_mode), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    thread = [brief_1, go]
+    dispatcher.process(ticket(*thread, factory_config=config))
+
+    for round_number in (1, 2):
+        plan_job = queue.claim("claude")
+        assert plan_job is not None and plan_job.request.action == "plan"
+        gap_id = f"plan-gap-{round_number}"
+        queue.finish(plan_job.id, owner="claude", handoff_comment_id=gap_id)
+        thread.append(
+            comment(
+                gap_id,
+                PLAN.format(round=round_number, ac="unmet"),
+                author="claude-login",
+                created_at=2 + round_number,
+            )
+        )
+        dispatcher.process(ticket(*thread, factory_config=config))
+
+    assert handled_outcome(queue, "plan-gap-2") == "stuck-plan-gaps"
+    retry_comment = comment(
+        "retry-1",
+        RETRY.format(reason="Max: retry plan.\n"),
+        author="grok-login",
+        created_at=50,
+    )
+    if replacement_mode is None:
+        retry_thread = [*thread[1:], retry_comment]
+    else:
+        brief_2 = comment("brief-2", _brief_comment(replacement_mode), author="grok-login", created_at=40)
+        retry_thread = [*thread, brief_2, retry_comment]
+    dispatcher.process(ticket(*retry_thread, factory_config=config))
+
+    assert handled_outcome(queue, "retry-1") == "queued-retry-plan"
+    retried = queue.claim("claude")
+    assert retried is not None and retried.request.action == "plan"
+    _assert_plan_routing(retried, config, expected_mode, expected_effort)
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "replacement_mode", "expected_mode", "expected_effort"),
+    [
+        ("light", "full", "light", "medium"),
+        ("light", None, "light", "medium"),
+        ("full", "light", "full", "high"),
+    ],
+    ids=["light-then-full-brief", "light-then-missing-brief", "full-then-light-brief"],
+)
+def test_retry_unlanded_plan_keeps_plan_mode_and_slot(
+    tmp_path: Path,
+    initial_mode: str,
+    replacement_mode: str | None,
+    expected_mode: str,
+    expected_effort: str,
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = setup(tmp_path)
+    brief_1 = comment("brief-1", _brief_comment(initial_mode), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_1, go, factory_config=config))
+
+    first = queue.claim("claude")
+    assert first is not None and first.request.action == "plan"
+    queue.finish(first.id, owner="claude", handoff_comment_id="missing-plan-1")
+
+    retry_comment = comment(
+        "retry-1",
+        RETRY.format(reason="Max: retry unlanded plan.\n"),
+        author="grok-login",
+        created_at=50,
+    )
+    if replacement_mode is None:
+        retry_thread = [go, retry_comment]
+    else:
+        brief_2 = comment("brief-2", _brief_comment(replacement_mode), author="grok-login", created_at=40)
+        retry_thread = [brief_1, go, brief_2, retry_comment]
+    dispatcher.process(ticket(*retry_thread, factory_config=config))
+
+    assert handled_outcome(queue, "retry-1") == "queued-retry-plan"
+    retried = queue.claim("claude")
+    assert retried is not None and retried.request.action == "plan"
+    _assert_plan_routing(retried, config, expected_mode, expected_effort)
