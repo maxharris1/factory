@@ -23,10 +23,19 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
-from lib import account_doctor, heal, health, self_deploy, settings_apply
+from lib import account_doctor, account_signin, heal, health, self_deploy, settings_apply
 from lib.account_settings import PairRequest
-from lib.machines_yml import Device, MachinesConfig, orch_host
+from lib.machines_yml import (
+    ACCOUNT_ID,
+    DEFAULT_ACCOUNT_IDS,
+    DEVICE_NAME,
+    EXTERNAL,
+    Device,
+    MachinesConfig,
+    orch_host,
+)
 from lib.orch_yml import load_orch_yml
 from lib.remote import _UNTRACE, PROBE_TIMEOUT_SECONDS, SSH_UNREACHABLE, ByteTransport, SshTransport, _login
 from lib.settings_apply import (
@@ -56,6 +65,90 @@ from lib.signin_relay import LocalRelay, Relay, relay_for
 POLL_SECONDS = 2.0
 IDLE_POLL_SECONDS = 30.0
 MAX_CONCURRENT = 2
+SUPPORTED_HARNESSES = frozenset(account_signin._ALLOW)
+ActionKind = Literal["broker", "cli"]
+
+
+@dataclass(frozen=True)
+class SigninAction:
+    href: str
+    broker_eligible: bool
+    kind: ActionKind
+
+
+def action_href(account: str, device: str) -> str | None:
+    if (
+        not isinstance(account, str)
+        or ACCOUNT_ID.fullmatch(account) is None
+        or not isinstance(device, str)
+        or DEVICE_NAME.fullmatch(device) is None
+        or device == EXTERNAL
+    ):
+        return None
+    return f"settings.html#signin={account}@{device}"
+
+
+def parse_pair_id(ticket_id: object) -> tuple[str, str] | None:
+    if not isinstance(ticket_id, str) or ticket_id.count("@") != 1:
+        return None
+    account, device = ticket_id.split("@", 1)
+    return (account, device) if action_href(account, device) is not None else None
+
+
+def _is_gh_only_failure(health: account_doctor.PairHealth | None) -> bool:
+    if health is None:
+        return False
+    return (
+        health.gh_status in account_doctor.GH_FAILURES
+        or health.hold_reason in account_doctor.GH_FAILURES
+    ) and health.harness_status not in ("signed-out", "mismatch")
+
+
+def _pair_eligibility(
+    config: MachinesConfig,
+    device: Device,
+    harness: str,
+    account_id: str,
+) -> tuple[str | None, str | None]:
+    accounts = config.accounts_on(device.name, harness)
+    if not accounts or account_id == accounts[0] or account_id in DEFAULT_ACCOUNT_IDS:
+        return "default-account", None
+    if harness not in SUPPORTED_HARNESSES:
+        return "no-signin", None
+    blocked = account_doctor.no_ssh_path(device, harness)
+    if blocked is not None:
+        return blocked, None
+    try:
+        home = config.account_home(device.name, harness, account_id)
+    except ValueError:
+        return "no-home", None
+    if home is None:
+        return "no-home", None
+    return None, home
+
+
+def action_for_pair(
+    config: MachinesConfig,
+    account_id: str,
+    device_name: str,
+    *,
+    health: account_doctor.PairHealth | None = None,
+) -> SigninAction | None:
+    href = action_href(account_id, device_name)
+    if href is None:
+        return None
+    account = config.account(account_id)
+    device = config.device(device_name)
+    if (
+        account is None
+        or device is None
+        or account.harness == EXTERNAL
+        or account.id not in config.accounts_on(device.name, account.harness)
+    ):
+        return None
+    blocked, _home = _pair_eligibility(config, device, account.harness, account.id)
+    eligible = blocked is None and not _is_gh_only_failure(health)
+    return SigninAction(href=href, broker_eligible=eligible, kind="broker" if eligible else "cli")
 
 
 @dataclass(frozen=True)
@@ -230,15 +323,10 @@ class Broker:
 
     def _admit(self, request: PairRequest, previous: str | None) -> Attempt:
         config, device, harness = resolve_pair(request, self.machines, self.approver, self.db)
-        if request.account == config.accounts_on(device.name, harness)[0]:
-            raise Refused("default-account")
-        blocked = account_doctor.no_ssh_path(device, harness)
+        blocked, home = _pair_eligibility(config, device, harness, request.account)
         if blocked is not None:
             raise Refused(blocked)
-        try:
-            home = config.account_home(device.name, harness, request.account)
-        except ValueError:
-            raise Refused("no-home") from None
+        assert home is not None
         with self._lock:
             if _pair(request) in self._attempts:
                 raise Refused("attempt-live")
