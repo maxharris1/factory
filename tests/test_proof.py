@@ -5,7 +5,9 @@ from __future__ import annotations
 import functools
 import io
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import replace
@@ -1590,12 +1592,79 @@ def test_check_handoff_exits_two_on_usage_metadata_and_read_errors(
             assert len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
 
 
+def test_check_handoff_stdin_strict_utf8_and_stream_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    file_rc, file_out, file_err = _run_check(
+        ["--job-id", job.id, "--file", str(bad_utf8), "--db", str(db_path)], capsys
+    )
+    assert file_rc == 2 and file_out == "" and len(file_err.splitlines()) == 1
+    assert file_err.startswith("orch check-handoff: ")
+
+    argv = ["--job-id", job.id, "--file", "-", "--db", str(db_path)]
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="utf-8", errors="surrogateescape")
+    )
+    assert _run_check(argv, capsys) == (2, "", file_err)
+
+    valid_utf8 = _handoff(READY_FIELDS, "Done — ok.\n").encode("utf-8")
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(valid_utf8), encoding="ascii", errors="surrogateescape")
+    )
+    assert _run_check(argv, capsys) == (0, "ok\n", "")
+
+    closed = io.StringIO("closed")
+    closed.close()
+    for name, stream in [
+        ("lone-surrogates", io.StringIO("\udcff\udcfe")),
+        ("stdin-none", None),
+        ("closed-stringio", closed),
+    ]:
+        monkeypatch.setattr(sys, "stdin", stream)
+        rc, out, err = _run_check(argv, capsys)
+        assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
+
+
+def test_check_handoff_subprocess_non_utf8_stdin_matches_file(tmp_path: Path) -> None:
+    job = _job("build", detail={"pr_number": 7})
+    brief = tmp_path / "brief.md"
+    brief.write_text(
+        render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_md = tmp_path / "bad.md"
+    bad_md.write_bytes(b"\xff\xfe")
+
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF")}
+    env["PYTHONIOENCODING"] = "utf-8:surrogateescape"
+    orch = Path(__file__).resolve().parent.parent / "bin" / "orch"
+    base = [sys.executable, str(orch), "check-handoff", "--job-id", job.id, "--brief", str(brief)]
+
+    file_proc = subprocess.run([*base, "--file", str(bad_md)], capture_output=True, env=env, check=False)
+    stdin_proc = subprocess.run(
+        [*base, "--file", "-"], input=b"\xff\xfe", capture_output=True, env=env, check=False
+    )
+    for name, proc in [("file", file_proc), ("stdin", stdin_proc)]:
+        err = proc.stderr.decode("utf-8")
+        assert proc.returncode == 2 and proc.stdout == b"", name
+        assert len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
+        assert "utf-8" in err.lower(), name
+    assert stdin_proc.stderr == file_proc.stderr
+
+
 def test_check_handoff_resolves_metadata_before_stdin_and_documents_usage(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path, _ = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
 
     class _UnreadStdin:
+        @property
+        def buffer(self) -> object:
+            raise AssertionError("stdin must not be read when metadata resolution fails")
+
         def read(self) -> str:
             raise AssertionError("stdin must not be read when metadata resolution fails")
 

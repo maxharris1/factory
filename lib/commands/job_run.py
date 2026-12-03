@@ -57,8 +57,8 @@ def check_handoff_command(argv: list[str], *, clock: Callable[[], float] = time.
         return _check_handoff_error(str(exc))
 
     try:
-        body = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        body = _read_handoff_body(args.file)
+    except (OSError, UnicodeError, ValueError) as exc:
         return _check_handoff_error(str(exc) or type(exc).__name__)
 
     found = body_problems(expected, body, posted_at=clock())
@@ -68,6 +68,22 @@ def check_handoff_command(argv: list[str], *, clock: Callable[[], float] = time.
     for problem in found:
         print(problem, file=sys.stderr)
     return 1
+
+
+def _read_handoff_body(file_arg: str) -> str:
+    if file_arg != "-":
+        return Path(file_arg).read_bytes().decode("utf-8")
+    stream = sys.stdin
+    if stream is None:
+        raise OSError("stdin is not available")
+    raw_buffer = getattr(stream, "buffer", None)
+    if raw_buffer is not None:
+        return raw_buffer.read().decode("utf-8")
+    body = stream.read()
+    if isinstance(body, (bytes, bytearray)):
+        return body.decode("utf-8")
+    body.encode("utf-8")
+    return body
 
 
 def _env_path(name: str) -> Path | None:
