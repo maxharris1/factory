@@ -3,6 +3,7 @@ import json
 import subprocess
 import threading
 from dataclasses import replace
+from email.utils import formatdate
 from typing import Literal
 
 import pytest
@@ -1143,3 +1144,345 @@ def test_timed_out_reporting_read_preserves_overlapping_headerless_debit() -> No
     quota.comments()
     with pytest.raises(QuotaDeferred):
         quota.comments()
+
+
+def _cached_cli_response(
+    argv: list[str],
+    cache: dict[tuple[str, ...], tuple[float, GhResult]],
+    now: float,
+    key: tuple[str, ...],
+    fetch,
+) -> GhResult:
+    if "--cache" in argv:
+        hit = cache.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    result = fetch()
+    if "--cache" in argv:
+        cache[key] = (now + 60.0, result)
+    return result
+
+
+def test_same_cycle_cli_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            def fetch() -> GhResult:
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    FACTORY_BODY,
+                    Date=formatdate(wall[0], usegmt=True),
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("factory.md",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.factory_reads()
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_same_cycle_cli_304_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            def fetch() -> GhResult:
+                if any(part.startswith("If-None-Match:") for part in argv):
+                    return response(
+                        304,
+                        "",
+                        Date=formatdate(wall[0], usegmt=True),
+                        X_RateLimit_Limit=5000,
+                        X_RateLimit_Remaining=server_remaining[0],
+                        X_RateLimit_Reset=reset,
+                    )
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    FACTORY_BODY,
+                    Date=formatdate(wall[0], usegmt=True),
+                    ETag='"v1"',
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("factory.md",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 2
+
+    wall[0] += 61
+    source.begin_cycle()
+    source.factory_context(config().projects[0])
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.factory_reads()
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_cli_cache_replay_under_clock_skew_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            def fetch() -> GhResult:
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    FACTORY_BODY,
+                    Date=formatdate(wall[0] + 5, usegmt=True),
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("factory.md",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 4
+    source.factory_reads()
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_list_runners_cli_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/actions/runners" in part for part in argv):
+            def fetch() -> GhResult:
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    '{"runners": []}',
+                    Date=formatdate(wall[0], usegmt=True),
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("runners",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.github.list_runners("acme/widgets")
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.github.list_runners("acme/widgets")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_external_warm_cli_cache_replay_with_equal_remaining_preserves_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    pull_json = json.dumps({"head": {"sha": SHA}})
+    external_cached = response(
+        200,
+        FACTORY_BODY,
+        Date=formatdate(WALL, usegmt=True),
+        X_RateLimit_Limit=5000,
+        X_RateLimit_Remaining=RATE_PAUSE_REMAINING + 2,
+        X_RateLimit_Reset=reset,
+    )
+
+    def runner(argv, timeout):
+        del timeout
+        if any("acme/other/contents/factory.md" in part for part in argv):
+            server_remaining[0] -= 1
+            return response(
+                200,
+                FACTORY_BODY,
+                Date=formatdate(wall[0], usegmt=True),
+                X_RateLimit_Limit=5000,
+                X_RateLimit_Remaining=server_remaining[0],
+                X_RateLimit_Reset=reset,
+            )
+        if any("acme/widgets/contents/factory.md" in part for part in argv):
+            return external_cached
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    other_project = replace(config().projects[0], repo="acme/other")
+    source.factory_context(other_project)
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.factory_context(config().projects[0])
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_concurrent_same_key_cli_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 4]
+    reset = int(WALL + 900)
+    pull_json = json.dumps({"head": {"sha": SHA}})
+    lock = threading.Lock()
+    cached_reply: list[GhResult] = []
+    first_cached = threading.Event()
+    second_done = threading.Event()
+    runner_calls = [0]
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            with lock:
+                server_remaining[0] -= 1
+                left = server_remaining[0]
+            return response(
+                200,
+                FACTORY_BODY,
+                Date=formatdate(wall[0], usegmt=True),
+                X_RateLimit_Limit=5000,
+                X_RateLimit_Remaining=left,
+                X_RateLimit_Reset=reset,
+            )
+        if any("/actions/runners" in part for part in argv):
+            with lock:
+                runner_calls[0] += 1
+                call_num = runner_calls[0]
+            if call_num == 1:
+                with lock:
+                    server_remaining[0] -= 1
+                    left = server_remaining[0]
+                    reply = response(
+                        200,
+                        '{"runners": []}',
+                        Date=formatdate(wall[0], usegmt=True),
+                        X_RateLimit_Limit=5000,
+                        X_RateLimit_Remaining=left,
+                        X_RateLimit_Reset=reset,
+                    )
+                    cached_reply.append(reply)
+                first_cached.set()
+                assert second_done.wait(5), "second list_runners replay never finished"
+                return reply
+            assert first_cached.wait(5), "first list_runners never populated cache"
+            return cached_reply[0]
+        if any("/pulls/" in part for part in argv):
+            with lock:
+                server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 3
+
+    errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            source.github.list_runners("acme/widgets")
+        except BaseException as exc:
+            errors.append(exc)
+            first_cached.set()
+
+    first = threading.Thread(target=run_first)
+    first.start()
+    assert first_cached.wait(5), "first list_runners never hit server"
+
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.github.list_runners("acme/widgets")
+    second_done.set()
+    first.join(5)
+    assert not first.is_alive(), "first list_runners hung"
+    assert not errors, errors
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
