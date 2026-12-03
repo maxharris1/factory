@@ -1072,7 +1072,7 @@ def test_the_approver_queues_exactly_the_request(
     (path,) = spool.iterdir()
     assert path.name == f"{answer['id']}.json"
     assert re.fullmatch(r"[A-Za-z0-9_-]{16,64}", answer["id"])
-    assert path.stat().st_mode & 0o777 == 0o644
+    assert path.stat().st_mode & 0o777 == 0o640
     text = path.read_text(encoding="utf-8")
     request = json.loads(text)
     assert set(request) == REQUEST_KEYS
@@ -2658,7 +2658,7 @@ def test_the_approver_queues_exactly_the_routing_request(
     assert routing(settings_client, op) == (202, {"id": "recordedRoutingId000000"})
     (path,) = spool.iterdir()
     assert path.name == "recordedRoutingId000000.json"
-    assert path.stat().st_mode & 0o777 == 0o644
+    assert path.stat().st_mode & 0o777 == 0o640
     body = path.read_bytes()
     assert body == ROUTING_BYTES[op]
     keys = {"id", "actor", "requested_at", "target", "op", "expect"}

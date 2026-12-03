@@ -2758,13 +2758,22 @@ cannot reach the orch host, and the orch host's credentials stay there:
    it prepares the pair before the pass. Each records the pair's sign-in
    status before and after.
 
-Setup, by Max: create the spool as an absolute directory, not a symlink,
-owned by the dashboard user with mode 0755; the account the push SSH logs in
-as needs read access. `install` binds it read-write through its drop-in, so
-create it before you run `install`, or run `install` again after. `install`
-adds `factory-dash` with no home directory, so create `/home/factory-dash`
-too if you use the path below. Then add to the orch host's `orch.yml` (or
-`orch.local.yml`):
+Setup, by Max. Create the spool as an absolute directory, not a symlink, owned
+by the dashboard user with a shared group for the orch host applier or push SSH
+login and mode `2750` (group read and search, no group or world write). The
+dashboard writes request files with mode `0640`, and every parent directory on
+the path needs search (`+x`) access for that group. For an existing spool, run
+this one-time update:
+
+```sh
+sudo chgrp <applier-group> /home/factory-dash/settings-spool
+sudo chmod 2750 /home/factory-dash/settings-spool
+```
+
+`install` binds the spool read-write through its drop-in, so create it before
+you run `install`, or run `install` again after. `install` adds `factory-dash`
+with no home directory, so create `/home/factory-dash` too if you use the path
+below. Then add to the orch host's `orch.yml` (or `orch.local.yml`):
 
 ```yaml
 dashboard:

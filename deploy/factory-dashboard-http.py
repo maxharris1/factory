@@ -2691,8 +2691,8 @@ class Spool:
         data = (json.dumps(request, sort_keys=True) + "\n").encode()
         try:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW
-            with os.fdopen(os.open(temp, flags, 0o644, dir_fd=self.fd), "wb") as handle:
-                os.fchmod(handle.fileno(), 0o644)
+            with os.fdopen(os.open(temp, flags, 0o640, dir_fd=self.fd), "wb") as handle:
+                os.fchmod(handle.fileno(), 0o640)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
