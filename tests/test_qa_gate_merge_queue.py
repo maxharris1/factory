@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.merge_queue_support import Board, sha
+from lib.orch_yml import OrchConfig, Project
+from lib.poll_source import LivePollSource
+from tests.merge_queue_support import REPO, Board, sha
 from tests.qa_support import qa_config, qa_report, scenarios
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
@@ -129,3 +131,76 @@ def test_report_mode_carried_approval_enqueues_qa_for_the_new_head(tmp_path: Pat
     assert [
         (job["head"], job["state"]) for job in board.jobs("qa") if job["head"] == sha(2)
     ] == [(sha(2), "queued")]
+
+
+def test_repeated_linear_merged_observation_keeps_carried_head_qa_queued(tmp_path: Path) -> None:
+    board = Board(tmp_path, ship="merge")
+    board.factory = replace(board.factory, qa=qa_config(gate="report"))
+    board.actions.patch_ids.update({sha(1): "1" * 40, sha(2): "2" * 40})
+    pr = board.open("42", sha(1))
+    board.go(pr, "go-42")
+    board.poll()
+    board.finish("claude")
+    board.ready(pr, pr.head, body=scenarios("qa-1"))
+    board.poll()
+    board.finish("codex")
+    pr.conflict()
+    board.approve(pr)
+    board.poll()
+    board.finish("claude")
+    pr.push(sha(2))
+    board.ready(pr, pr.head, body=scenarios("qa-1"))
+    board.poll()
+    board.poll()
+    assert board.actions.merges == [(True, sha(2))]
+
+    board.dispatcher._polled.clear()
+    project = Project(repo=REPO)
+    source = LivePollSource(
+        OrchConfig(poll_seconds=60, projects=(project,)),
+        terminal_sink=board.dispatcher.record_terminal,
+    )
+    source._linear_merged(project, "42", allow_merged=True)
+
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [
+        (sha(1), "cancelled"),
+        (sha(2), "queued"),
+    ]
+    assert board.state("42")["merged_head"] == sha(2)
+
+
+def test_repeated_merged_observation_after_retarget_carry_keeps_merged_head_qa_queued(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, ship="handoff")
+    board.factory = replace(board.factory, qa=qa_config(gate="report"))
+    pr = board.open("42", sha(2))
+    board.ready(pr, sha(2), body=scenarios("qa-1"))
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status) "
+            "VALUES (?, '42', 'approve-1', ?, 'handoff', 'completed')",
+            (REPO.lower(), sha(1)),
+        )
+        connection.execute(
+            "INSERT INTO approval_carries (repo, ticket_id, from_head, to_head, carried_at) "
+            "VALUES (?, '42', ?, ?, 10.0)",
+            (REPO.lower(), sha(1), sha(2)),
+        )
+        connection.commit()
+    snapshot = board.snapshot(pr)
+    board.dispatcher.qa.enqueue(
+        snapshot, snapshot.comments[-1], head=sha(2), review_round=1, trigger="approve"
+    )
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(2), "queued")]
+
+    board.dispatcher.record_terminal(REPO, "42", "merged", snapshot)
+    board.dispatcher._polled.clear()
+    board.dispatcher.record_terminal(REPO, "42", "merged", None)
+    with board.queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        board.dispatcher._enter_merged(connection, REPO, "42", "replay", merged_head=sha(1))
+        connection.commit()
+
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(2), "queued")]
+    assert board.state("42")["merged_head"] == sha(2)

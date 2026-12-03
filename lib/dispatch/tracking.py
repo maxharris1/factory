@@ -27,6 +27,35 @@ def _staggered_first_read(now: float, key: tuple[str, str]) -> float:
     return now + _spread(*key) % STOPPED_POLL_SECONDS - STOPPED_POLL_SECONDS
 
 
+def _carried_tip(
+    connection: sqlite3.Connection, key: tuple[str, str], head: str
+) -> str:
+    rows = connection.execute(
+        """
+        SELECT from_head, to_head FROM approval_carries
+        WHERE repo = ? AND ticket_id = ?
+        ORDER BY carried_at DESC, rowid DESC
+        """,
+        key,
+    ).fetchall()
+    current = head
+    seen = {current}
+    while True:
+        nxt = next(
+            (
+                str(row["to_head"])
+                for row in rows
+                if _matching_head(current, str(row["from_head"])) is not None
+                and str(row["to_head"]) not in seen
+            ),
+            None,
+        )
+        if nxt is None:
+            return current
+        seen.add(nxt)
+        current = nxt
+
+
 class TrackingMixin:
     def _feed(self, source: PollSource) -> None:
         """Run the backlog feeder, then start tracking what it fed.
@@ -131,22 +160,28 @@ class TrackingMixin:
         polled = self._polled.get(key)
         if polled is not None and polled.current_head is not None:
             return polled.current_head
+        persisted = connection.execute(
+            "SELECT merged_head AS head FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+            key,
+        ).fetchone()
+        if persisted is not None and persisted["head"] is not None:
+            return str(persisted["head"])
         for query in (
-            """
-            SELECT head FROM ship_intents
-            WHERE repo = ? AND ticket_id = ? AND status = 'completed'
-            ORDER BY rowid DESC LIMIT 1
-            """,
+            "SELECT approved_head AS head FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             """
             SELECT head FROM external_ship_intents
             WHERE repo = ? AND ticket_id = ? AND status = 'completed'
             ORDER BY rowid DESC LIMIT 1
             """,
-            "SELECT approved_head AS head FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+            """
+            SELECT head FROM ship_intents
+            WHERE repo = ? AND ticket_id = ? AND status = 'completed'
+            ORDER BY rowid DESC LIMIT 1
+            """,
         ):
             row = connection.execute(query, key).fetchone()
             if row is not None and row["head"] is not None:
-                return str(row["head"])
+                return _carried_tip(connection, key, str(row["head"]))
         return None
 
     def _cancel_queued_on_merge(
@@ -179,11 +214,26 @@ class TrackingMixin:
         merged_head: str | None = None,
     ) -> bool:
         key = (repo.lower(), ticket_id)
-        keep_qa_head = self._merged_head(connection, key, merged_head)
         prior = connection.execute(
-            "SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+            "SELECT workflow_state, merged_head FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             key,
         ).fetchone()
+        if (
+            prior is not None
+            and prior["workflow_state"] == "merged"
+            and prior["merged_head"] is not None
+        ):
+            keep_qa_head: str | None = str(prior["merged_head"])
+        else:
+            keep_qa_head = self._merged_head(connection, key, merged_head)
+        also = (
+            {**SETTLE_CLEARS, "merged_head": keep_qa_head}
+            if keep_qa_head is not None
+            else SETTLE_CLEARS
+        )
+        insert: dict[str, object] = {"gate_count": 0, "stuck": 0}
+        if keep_qa_head is not None:
+            insert["merged_head"] = keep_qa_head
         write_workflow_state(
             connection,
             repo,
@@ -191,8 +241,8 @@ class TrackingMixin:
             "merged",
             source="enter-merged",
             at=self.queue.now(),
-            also=SETTLE_CLEARS,
-            insert={"gate_count": 0, "stuck": 0},
+            also=also,
+            insert=insert,
         )
         connection.execute(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ?", key
