@@ -137,6 +137,11 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_NAME = "settings-audit.jsonl"
 LOCK_NAME = "settings-apply.lock"
+WORK_LOCK_NAME = "self-heal-work.lock"
+RETIRED_NAME = "orch-retired"
+ORCH_MOVE_DRAIN = "orch-move"
+EXIT_SKIPPED = 75
+EXIT_RETIRED = 79
 SLOT_MAX_LIMIT = 64
 MAX_REQUEST_BYTES = 4096
 SSH_TIMEOUT_SECONDS = 20
@@ -1406,13 +1411,46 @@ def _describe_tail(entry: AuditEntry) -> str:
 
 USAGE = """\
 orch settings apply [--state DIR] [--orch PATH] [--machines PATH] [--deploy DIR]
-                    [--config DIR]
+                    [--config DIR] [--exit-skipped]
 """
 
 
 def _default_state_dir(environ: Mapping[str, str]) -> Path:
     home = Path(environ.get("HOME") or Path.home())
     return Path(environ.get("ORCH_STATE_DIR") or home / ".local/state/factory")
+
+
+def _retired_marker(config_dir: Path) -> str | None:
+    path = config_dir / RETIRED_NAME
+    if not path.exists():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    first_line = lines[0] if lines else ""
+    return f"{path}: {first_line}"
+
+
+def _orch_move_drain(state_dir: Path) -> Path | None:
+    try:
+        candidates = sorted(state_dir.glob("waiter-*.drain"))
+    except OSError:
+        return None
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if lines and lines[0] == ORCH_MOVE_DRAIN:
+            return path
+    return None
+
+
+def _migration_blocked(state_dir: Path, config_dir: Path) -> bool:
+    return _retired_marker(config_dir) is not None or _orch_move_drain(state_dir) is not None
 
 
 def _local_has_work(spool: LocalSpool, audit_path: Path) -> bool:
@@ -1460,6 +1498,7 @@ class SettingsWatcher:
         interval: float,
         *,
         has_work: HasWork | None = None,
+        blocked: Callable[[], bool] | None = None,
         spawn: dashboard_push.Spawn = subprocess.Popen,
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None],
@@ -1468,6 +1507,7 @@ class SettingsWatcher:
         self.env = dict(env)
         self.interval = interval
         self.has_work = has_work
+        self.blocked = blocked
         self.spawn = spawn
         self.clock = clock
         self.log = log
@@ -1517,6 +1557,12 @@ class SettingsWatcher:
             self._failures = 0
             self._retry_at = None
             return False, None
+        if code == EXIT_SKIPPED:
+            self._retry_at = None
+            return False, None
+        if code == EXIT_RETIRED:
+            self._retry_at = None
+            return True, None
         self._failures += 1
         pause = dashboard_push.backoff_seconds(self._failures)
         self._retry_at = now + pause
@@ -1557,16 +1603,15 @@ class SettingsWatcher:
                     return
                 now = self.clock()
                 busy, message = self._settle_locked(now)
-                if busy or (self._retry_at is not None and now < self._retry_at):
-                    probe = False
-                elif self._failures > 0 or self.has_work is None:
-                    self._spawn_locked()
-                    return
-                else:
-                    probe = True
+                waiting = busy or (self._retry_at is not None and now < self._retry_at)
+                need_probe = not waiting and self._failures == 0 and self.has_work is not None
             if message is not None:
                 self.log(dashboard_push.redact(message))
-            if not probe or self.has_work is None or not self.has_work():
+            if waiting:
+                return
+            if self.blocked is not None and self.blocked():
+                return
+            if need_probe and self.has_work is not None and not self.has_work():
                 return
             with self._lock:
                 if self._stopping.is_set():
@@ -1597,6 +1642,7 @@ def settings_watcher_for(
     if config is None:
         return None
     resolved_state = state_dir if state_dir is not None else _default_state_dir(environ)
+    home = Path(environ.get("HOME") or Path.home())
     argv = [
         sys.executable,
         str(ROOT / "bin" / "orch"),
@@ -1609,6 +1655,7 @@ def settings_watcher_for(
         argv += ["--orch", str(orch)]
     if machines is not None:
         argv += ["--machines", str(machines)]
+    argv.append("--exit-skipped")
     env = {name: environ[name] for name in dashboard_push.CHILD_ENV if name in environ}
     env["ORCH_DB"] = str(db)
     env["PYTHONUNBUFFERED"] = "1"
@@ -1620,6 +1667,7 @@ def settings_watcher_for(
         has_work=None if ssh else functools.partial(
             _local_has_work, LocalSpool(Path(config.spool)), resolved_state / AUDIT_NAME
         ),
+        blocked=functools.partial(_migration_blocked, resolved_state, home / ".config/factory"),
         spawn=spawn,
         clock=clock,
         log=log,
@@ -1652,10 +1700,21 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
     parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
     parser.add_argument("--deploy", type=Path, default=ROOT / "deploy")
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--exit-skipped", action="store_true")
     try:
         args = parser.parse_args(argv[1:])
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
+    home = Path(environ.get("HOME") or Path.home())
+    state_dir = args.state or _default_state_dir(environ)
+    config_dir = args.config or home / ".config/factory"
+    retired = _retired_marker(config_dir)
+    if retired is not None:
+        print(
+            f"settings apply: refusing to run on a host retired as the orch host ({retired})",
+            file=sys.stderr,
+        )
+        return EXIT_RETIRED
     orch_config, findings = load_orch_yml(args.orch, allow_placeholders=True)
     if orch_config is None:
         error = next((f.message for f in findings if f.severity == "error"), "invalid")
@@ -1664,55 +1723,72 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
     settings = orch_config.dashboard.settings
     if settings is None:
         return 0
-    home = Path(environ.get("HOME") or Path.home())
-    state_dir = args.state or _default_state_dir(environ)
+    skip_code = EXIT_SKIPPED if args.exit_skipped else 0
     state_dir.mkdir(parents=True, exist_ok=True)
-    with open(state_dir / LOCK_NAME, "a") as lock:
+    with open(state_dir / WORK_LOCK_NAME, "a") as work_lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(work_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 0
-        db = Path(environ.get("ORCH_DB") or state_dir / "orch.db")
-        try:
-            from lib import device_requests
-
-            config_dir = args.config or home / ".config/factory"
-            restart, pending = services(config_dir, state_dir)
-            applier = Applier(
-                machines=args.machines, state_dir=state_dir, deploy=args.deploy,
-                approver=settings.approver, environ=scrubbed_env(environ, orch_config),
-                restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
-                db=db, repo=self_deploy.own_repo(ROOT),
-                look=functools.partial(device_requests.host_for, args.machines, orch_config,
-                                       config_dir, state_dir, db),
-                deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
-                                                    clock),
+            return skip_code
+        retired = _retired_marker(config_dir)
+        if retired is not None:
+            print(
+                f"settings apply: refusing to run on a host retired as the orch host ({retired})",
+                file=sys.stderr,
             )
-            entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),
-                               settings.spool_owner)
-        except SpoolError as exc:
-            health.record_settings_apply(db, ok=False, reason=str(exc), now=clock())
-            print(f"settings apply: {exc}", file=sys.stderr)
-            return 1
-        except OSError as exc:
-            health.record_settings_apply(db, ok=False, reason=type(exc).__name__, now=clock())
-            print(f"settings apply: {type(exc).__name__}", file=sys.stderr)
-            return 1
-        except Exception as exc:
-            health.record_settings_apply(db, ok=False, reason=type(exc).__name__, now=clock())
-            raise
-        else:
-            failed = [entry for entry in entries if entry.result == FAILED]
-            if failed:
-                noun = "request" if len(failed) == 1 else "requests"
-                detail = failed[0].error or "failed"
-                health.record_settings_apply(
-                    db, ok=False, reason=f"{len(failed)} {noun} failed: {detail}", now=clock()
+            return EXIT_RETIRED
+        drain = _orch_move_drain(state_dir)
+        if drain is not None:
+            print(
+                f"settings apply: skipping pass: orch-move export is draining ({drain})",
+                file=sys.stderr,
+            )
+            return skip_code
+        with open(state_dir / LOCK_NAME, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return skip_code
+            db = Path(environ.get("ORCH_DB") or state_dir / "orch.db")
+            try:
+                from lib import device_requests
+
+                restart, pending = services(config_dir, state_dir)
+                applier = Applier(
+                    machines=args.machines, state_dir=state_dir, deploy=args.deploy,
+                    approver=settings.approver, environ=scrubbed_env(environ, orch_config),
+                    restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
+                    db=db, repo=self_deploy.own_repo(ROOT),
+                    look=functools.partial(device_requests.host_for, args.machines, orch_config,
+                                           config_dir, state_dir, db),
+                    deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
+                                                        clock),
                 )
+                entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),
+                                   settings.spool_owner)
+            except SpoolError as exc:
+                health.record_settings_apply(db, ok=False, reason=str(exc), now=clock())
+                print(f"settings apply: {exc}", file=sys.stderr)
+                return 1
+            except OSError as exc:
+                health.record_settings_apply(db, ok=False, reason=type(exc).__name__, now=clock())
+                print(f"settings apply: {type(exc).__name__}", file=sys.stderr)
+                return 1
+            except Exception as exc:
+                health.record_settings_apply(db, ok=False, reason=type(exc).__name__, now=clock())
+                raise
             else:
-                health.record_settings_apply(db, ok=True, now=clock())
-        finally:
-            _refresh_observed(db, clock())
+                failed = [entry for entry in entries if entry.result == FAILED]
+                if failed:
+                    noun = "request" if len(failed) == 1 else "requests"
+                    detail = failed[0].error or "failed"
+                    health.record_settings_apply(
+                        db, ok=False, reason=f"{len(failed)} {noun} failed: {detail}", now=clock()
+                    )
+                else:
+                    health.record_settings_apply(db, ok=True, now=clock())
+            finally:
+                _refresh_observed(db, clock())
     for entry in entries:
         print(describe(entry))
     return 1 if failed else 0

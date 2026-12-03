@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -3481,6 +3482,7 @@ def test_settings_watcher_child_env_isolates_secrets_and_propagates_cli_flags(
         str(orch_path),
         "--machines",
         str(machines_path),
+        "--exit-skipped",
     ]
     assert set(watcher.env) <= set(dashboard_push.CHILD_ENV) | {"PYTHONUNBUFFERED"}
     assert watcher.env == {
@@ -3513,6 +3515,7 @@ def test_settings_watcher_child_env_isolates_secrets_and_propagates_cli_flags(
         "apply",
         "--state",
         str(env_state),
+        "--exit-skipped",
     ]
 
     from_home = settings_apply.settings_watcher_for(
@@ -3531,6 +3534,7 @@ def test_settings_watcher_child_env_isolates_secrets_and_propagates_cli_flags(
         "apply",
         "--state",
         str(home_dir / ".local/state/factory"),
+        "--exit-skipped",
     ]
 
     error_spawn = _FakeWatcherSpawn(error=OSError(f"exec failed with {TOKEN} and {secrets['FACTORY_WEBHOOK_URL']}"))
@@ -3826,7 +3830,7 @@ def test_settings_watcher_respects_settings_apply_lock_integration(tmp_path: Pat
         fcntl.flock(lock, fcntl.LOCK_EX)
         watcher.tick()
         assert len(children) == 1
-        assert children[0].wait(timeout=30.0) == 0
+        assert children[0].wait(timeout=30.0) == settings_apply.EXIT_SKIPPED
         assert machines_path.read_text(encoding="utf-8") == original_machines
         assert not (state / settings_apply.AUDIT_NAME).exists()
 
@@ -4015,3 +4019,387 @@ def test_settings_watcher_empty_spool_recovery_clears_health_down_integration(
     clock.now = 202.0
     watcher.tick()
     assert len(children) == 3
+
+
+def _intake_paused(db: Path) -> bool:
+    with closing(sqlite3.connect(db, timeout=30)) as connection:
+        return intake_pause.read(connection) is not None
+
+
+def test_settings_watcher_export_barrier_covers_detached_pass_and_retired_markers(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "factory"
+    config_dir.mkdir(parents=True)
+    state = tmp_path / "state"
+    state.mkdir()
+    source_db = state / "orch.db"
+    export_db = tmp_path / "export-orch.db"
+    SQLiteJobQueue(source_db, clock=lambda: NOW - 30)
+    machines_path = _box_codex_machines(tmp_path)
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spool.chmod(0o750)
+    rid_pause = "export-barrier-pause01"
+    _write_spool_request(
+        spool,
+        rid_pause,
+        {
+            "id": rid_pause,
+            "actor": "maxharris1",
+            "requested_at": "2026-11-17T10:00:00Z",
+            "target": "intake",
+            "expect": False,
+            "value": True,
+        },
+    )
+
+    data = yaml.safe_load((ROOT / "orch.yml").read_text(encoding="utf-8"))
+    data["dashboard"] = {
+        "push": {"transport": "ssh", "host": "pc", "remote_dir": "dash"},
+        "settings": {"spool": str(spool), "spool_owner": OWNER, "approver": "maxharris1"},
+    }
+    orch_path = tmp_path / "orch.yml"
+    orch_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    started = tmp_path / "ssh-started"
+    release = tmp_path / "ssh-release"
+    ssh_stub = stub_bin / "ssh"
+    ssh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f": > {shlex.quote(str(started))}\n"
+        f"while [ ! -e {shlex.quote(str(release))} ]; do\n"
+        "    sleep 0.05\n"
+        "done\n"
+        'for last; do :; done\n'
+        'exec sh -c "$last"\n',
+        encoding="utf-8",
+    )
+    ssh_stub.chmod(0o755)
+
+    stub_path = f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
+    environ = {"HOME": str(home), "PATH": stub_path}
+    children, spawn = _record_real_popen()
+    cfg = SettingsConfig(spool=str(spool), spool_owner=OWNER, approver="maxharris1")
+    watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="ssh", host="pc", remote_dir="dash"),
+        db=source_db,
+        orch=orch_path,
+        machines=machines_path,
+        state_dir=state,
+        environ=environ,
+        spawn=spawn,
+        log=lambda _line: None,
+    )
+    assert watcher is not None
+
+    wait_idle: subprocess.Popen[str] | None = None
+    try:
+        watcher.start()
+        deadline = time.monotonic() + 15.0
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.exists(), "detached settings apply pass did not reach ssh stub"
+
+        drain_file = state / "waiter-claude-bot.drain"
+        drain_file.write_text("orch-move\n", encoding="utf-8")
+        retired_file = config_dir / "orch-retired"
+        retired_file.write_text("pc 2026-11-17T12:00:00Z\n", encoding="utf-8")
+
+        watcher.stop()
+        assert len(children) == 1
+        assert children[0].poll() is None, "ordinary watcher stop must leave detached child alive"
+
+        wait_idle = subprocess.Popen(
+            ["bash", str(ROOT / "deploy" / "self-heal.sh"), "wait-idle"],
+            env={
+                "HOME": str(home),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "ORCH_STATE_DIR": str(state),
+                "ORCH_HEAL_IDLE_WAIT": "15",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.3)
+        assert wait_idle.poll() is None, "wait-idle must block until detached settings apply finishes"
+
+        release.write_text("go\n", encoding="utf-8")
+        assert children[0].wait(timeout=30.0) == 0
+        assert wait_idle.wait(timeout=15.0) == 0
+    finally:
+        release.write_text("go\n", encoding="utf-8")
+        if watcher.watching:
+            watcher.stop()
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5.0)
+        if wait_idle is not None and wait_idle.poll() is None:
+            wait_idle.terminate()
+            wait_idle.wait(timeout=5.0)
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
+    backup = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "bin" / "orch"),
+            "backup-db",
+            "--db",
+            str(source_db),
+            "--backup",
+            str(export_db),
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert backup.returncode == 0, backup.stderr
+    assert _intake_paused(source_db) is True
+    assert _intake_paused(export_db) is True
+    audit_path = state / settings_apply.AUDIT_NAME
+    audit_lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert len(audit_lines) == 1
+    assert audit_lines[0]["id"] == rid_pause
+    assert audit_lines[0]["result"] == settings_apply.APPLIED
+
+    health_before = health.read_settings_apply(source_db)
+    assert health_before is not None and health_before.status == "ok"
+
+    rid_resume = "export-barrier-resume2"
+    _write_spool_request(
+        spool,
+        rid_resume,
+        {
+            "id": rid_resume,
+            "actor": "maxharris1",
+            "requested_at": "2026-11-17T10:05:00Z",
+            "target": "intake",
+            "expect": True,
+            "value": False,
+        },
+    )
+    cli_env = {"HOME": str(home), "PATH": stub_path, "ORCH_DB": str(source_db)}
+    base_argv = [
+        "apply",
+        "--state",
+        str(state),
+        "--orch",
+        str(orch_path),
+        "--machines",
+        str(machines_path),
+    ]
+
+    def assert_no_writes() -> None:
+        assert _intake_paused(source_db) is True
+        assert len(audit_path.read_text(encoding="utf-8").splitlines()) == 1
+        assert health.read_settings_apply(source_db) == health_before
+
+    unused_state = tmp_path / "retired-unused-state"
+    assert (
+        settings_apply.main(
+            ["apply", "--state", str(unused_state), "--orch", str(orch_path)],
+            environ=cli_env,
+            clock=lambda: NOW + 10,
+        )
+        == 79
+    )
+    assert not unused_state.exists()
+    assert settings_apply.main(base_argv, environ=cli_env, clock=lambda: NOW + 11) == 79
+    assert (
+        settings_apply.main([*base_argv, "--exit-skipped"], environ=cli_env, clock=lambda: NOW + 12)
+        == 79
+    )
+    assert_no_writes()
+
+    retired_file.unlink()
+    assert settings_apply.main(base_argv, environ=cli_env, clock=lambda: NOW + 13) == 0
+    assert (
+        settings_apply.main([*base_argv, "--exit-skipped"], environ=cli_env, clock=lambda: NOW + 14)
+        == 75
+    )
+    assert_no_writes()
+
+    drain_file.unlink()
+    with open(state / "self-heal-work.lock", "a") as work_lock:
+        fcntl.flock(work_lock, fcntl.LOCK_EX)
+        assert settings_apply.main(base_argv, environ=cli_env, clock=lambda: NOW + 15) == 0
+        assert (
+            settings_apply.main(
+                [*base_argv, "--exit-skipped"], environ=cli_env, clock=lambda: NOW + 16
+            )
+            == 75
+        )
+        assert_no_writes()
+
+
+def test_settings_watcher_recovery_preserved_across_lock_contention_integration(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW - 30)
+    machines_path = _box_codex_machines(tmp_path)
+    machines_config, _ = load_machines_yml(machines_path)
+    spool = tmp_path / "spool"
+    orch_path = _orch_yml(tmp_path, spool)
+    orch_config, _ = load_orch_yml(orch_path, allow_placeholders=True)
+
+    clock = _FakeClock(100.0)
+    logs: list[str] = []
+    children, spawn = _record_real_popen()
+    cfg = SettingsConfig(spool=str(spool), spool_owner=OWNER, approver="maxharris1")
+    watcher = settings_apply.settings_watcher_for(
+        cfg,
+        PushConfig(transport="none"),
+        db=db,
+        orch=orch_path,
+        machines=machines_path,
+        state_dir=state,
+        environ={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        spawn=spawn,
+        clock=clock,
+        log=logs.append,
+    )
+    assert watcher is not None
+
+    watcher.tick()
+    assert len(children) == 1
+    assert children[0].wait(timeout=30.0) == 1
+
+    clock.now = 103.0
+    watcher.tick()
+    assert len(children) == 1
+    assert len(logs) == 1
+
+    clock.now = 133.0
+    watcher.tick()
+    assert len(children) == 2
+    assert children[1].wait(timeout=30.0) == 1
+
+    status = health.read_settings_apply(db)
+    assert status is not None and status.status == "error" and status.failures == 2
+    report = health.load_report(db, time.time(), machines=machines_config, orch=orch_config)
+    assert [c.component for c in report.down] == [health.SETTINGS_APPLY]
+
+    clock.now = 136.0
+    watcher.tick()
+    assert len(children) == 2
+    assert len(logs) == 2
+
+    spool.mkdir()
+    spool.chmod(0o750)
+
+    with open(state / settings_apply.LOCK_NAME, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        clock.now = 196.0
+        watcher.tick()
+        assert len(children) == 3
+        assert children[2].wait(timeout=30.0) == 75
+        still_down = health.read_settings_apply(db)
+        assert still_down is not None and still_down.status == "error" and still_down.failures == 2
+
+    clock.now = 199.0
+    watcher.tick()
+    assert len(children) == 4
+    assert children[3].wait(timeout=30.0) == 0
+
+    recovered = health.read_settings_apply(db)
+    assert recovered is not None and recovered.status == "ok" and recovered.failures == 0
+    recovered_report = health.load_report(
+        db, time.time(), machines=machines_config, orch=orch_config
+    )
+    assert recovered_report.down == ()
+    assert len(logs) == 2
+
+    clock.now = 202.0
+    watcher.tick()
+    clock.now = 205.0
+    watcher.tick()
+    assert len(children) == 4
+
+
+def test_settings_watcher_migration_blocked_and_skipped_exit_state_machine() -> None:
+    pending = [False]
+    blocked = [False]
+    spawn = _FakeWatcherSpawn()
+    clock = _FakeClock(100.0)
+    logs: list[str] = []
+    watcher = settings_apply.SettingsWatcher(
+        ["orch", "settings", "apply", "--exit-skipped"],
+        {},
+        3.0,
+        has_work=lambda: pending[0],
+        blocked=lambda: blocked[0],
+        spawn=spawn,
+        clock=clock,
+        log=logs.append,
+    )
+
+    pending[0] = True
+    watcher.tick()
+    assert len(spawn.calls) == 1
+    spawn.children[0].returncode = 75
+    pending[0] = False
+
+    clock.now = 103.0
+    watcher.tick()
+    assert len(spawn.calls) == 1
+    assert logs == []
+
+    pending[0] = True
+    clock.now = 106.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+    spawn.children[1].returncode = 1
+    pending[0] = False
+
+    clock.now = 109.0
+    watcher.tick()
+    assert len(spawn.calls) == 2
+    assert len(logs) == 1
+
+    clock.now = 139.0
+    watcher.tick()
+    assert len(spawn.calls) == 3
+    spawn.children[2].returncode = 75
+
+    clock.now = 142.0
+    watcher.tick()
+    assert len(spawn.calls) == 4
+    assert len(logs) == 1
+    spawn.children[3].returncode = 79
+
+    clock.now = 145.0
+    watcher.tick()
+    assert len(spawn.calls) == 4
+    assert len(logs) == 1
+
+    blocked[0] = True
+    clock.now = 148.0
+    watcher.tick()
+    assert len(spawn.calls) == 4
+    clock.now = 151.0
+    watcher.tick()
+    assert len(spawn.calls) == 4
+
+    blocked[0] = False
+    clock.now = 154.0
+    watcher.tick()
+    assert len(spawn.calls) == 5
+    spawn.children[4].returncode = 0
+
+    clock.now = 157.0
+    watcher.tick()
+    assert len(spawn.calls) == 5
+    assert len(logs) == 1
