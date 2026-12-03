@@ -5,7 +5,7 @@ import math
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from lib import heal
+from lib import dashboard_accounts, heal
 from lib.dashboard_pages.common import _chip, _e, _panel, _span
 from lib.dashboard_pages.efficiency import METER_CELLS
 from lib.dashboard_pages.machine import _plural, _reach, head
@@ -778,16 +778,31 @@ def _account_row_html(row: AccountRow) -> str:
     )
 
 
-def accounts_panel(rows: tuple[AccountRow, ...]) -> str:
+def accounts_panel(rows: tuple[AccountRow, ...], alerts: str = "") -> str:
     count = f"{_plural(len(rows), 'account')} · {ACCOUNTS_NOTE}"
     inner = '<div class="mc-a-rows">' + "".join(_account_row_html(row) for row in rows) + "</div>" if rows else ""
-    return _panel("mc-accounts", "Accounts", inner, count=count)
+    return _panel("mc-accounts", "Accounts", alerts + inner, count=count)
+
+
+def _attention_list(pairs: list[dict[str, object]]) -> str:
+    rows = []
+    for pair in pairs:
+        label = f"{pair['account']}@{pair['device']}"
+        status = "held" if pair["held"] else "signed-out"
+        href = pair["signin_href"]
+        action = f'<a href="{_e(href)}">Sign in</a>' if href else ""
+        rows.append(
+            f'<li class="mc-a-alert">{_span("mc-a-pair", label)}'
+            f'{_span("mc-a-status", status)}{action}</li>'
+        )
+    return '<ul class="mc-a-alerts">' + "".join(rows) + "</ul>" if rows else ""
 
 
 def main(snapshot: dict) -> str:
+    pairs = dashboard_accounts.attention_pairs(snapshot.get("accounts") or [])
     return (
-        head("accounts.html")
-        + accounts_panel(accounts_model(snapshot))
+        head("accounts.html", len(pairs))
+        + accounts_panel(accounts_model(snapshot), _attention_list(pairs))
         + routing_panel(routing_model(snapshot))
         + rules_panel(rules_model(snapshot))
     )

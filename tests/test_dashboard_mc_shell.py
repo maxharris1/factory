@@ -14,6 +14,7 @@ from lib.dashboard_pages import inbox, mc_shell
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _snapshot, needs_node, run_harness
+from tests.test_dashboard_machine import account_recovery
 from tests.test_dashboard_static import _serve
 
 CURRENT = {
@@ -181,6 +182,44 @@ def _pulse_html(html: str) -> str | None:
 
 def _mc_html(snapshot: dict, name: str = "inbox.html") -> str:
     return mc_shell.mc_page(snapshot, next(page for page in mc_shell.MC_PAGES if page.name == name))
+
+
+@needs_node
+@pytest.mark.parametrize("page", ["machine", "accounts", "inbox", "floor"])
+def test_accounts_nav_and_pulse_follow_pair_recovery(tmp_path: Path, seeded: dict, page: str) -> None:
+    snapshots = account_recovery(seeded)
+    script = render_static_assets(seeded)["app.js"]
+    badges = ["mc-machine", "mc-accounts"] if page in ("machine", "accounts") else ["mc-machine"]
+    ids = [*COUNT_IDS, *(ident + suffix for ident in badges for suffix in ("-n", "-say"))]
+    if page != "floor":
+        ids.append("mc-pulse")
+    polls = []
+    for step, (count, say) in enumerate([(2, ", 2 account/device pairs need attention"),
+                                          (1, ", 1 account/device pair needs attention"), (0, "")]):
+        snapshot = snapshots[step]
+        if step:
+            polls.append(["poll", snapshot])
+        out = run_harness(tmp_path / str(step), POLL_HARNESS, script, snapshots[0], page, ids, polls)
+        for badge in badges:
+            assert out["text"][badge + "-n"] == str(count)
+            assert out["hidden"][badge + "-n"] is (count == 0)
+            assert out["text"][badge + "-say"] == say
+        assert out["text"]["mc-tab-down-say"] == ", 1 down"
+        assert not out["hidden"]["mc-tab-down-n"]
+        html = _mc_html(snapshot, page + ".html")
+        link = re.search(r'<a href="machine.html"[^>]*>(.*?)</a>', _nav(html)).group(1)
+        assert link.startswith("Machine")
+        hidden = "" if count else " hidden"
+        assert f'id="mc-machine-n"{hidden} aria-hidden="true">{count}</span>' in link
+        assert f'id="mc-machine-say">{say}</span>' in link
+        pulse = _pulse_html(html)
+        if page == "floor":
+            assert pulse is None
+        else:
+            assert out["html"]["mc-pulse"] == pulse
+            assert ('href="accounts.html"' in pulse) is bool(count)
+            if count:
+                assert f'accounts <b>{count}</b>' in pulse
 
 
 def _pulse_text(snapshot: dict) -> str:

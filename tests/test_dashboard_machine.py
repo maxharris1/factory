@@ -357,13 +357,39 @@ def test_machine_frame_has_its_heading_and_sub_nav(base: dict) -> None:
     html = render_pages(base)["machine.html"]
     assert '<h1 class="mc-m-title">Machine</h1>' in html
     nav = re.search(r'<nav class="mc-m-sub" aria-label="Machine">(.*?)</nav>', html, flags=re.S).group(1)
-    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav) == [
+    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)', nav) == [
         ("machine.html", ' aria-current="page"', "Health and devices"),
         ("accounts.html", "", "Accounts"),
         ("accounts.html#routing", "", "Routing"),
         ("accounts.html#rules", "", "Rules"),
     ]
     assert "This screen is not built yet." not in html
+
+
+def account_recovery(base: dict) -> list[dict]:
+    snapshots = []
+    for step in range(3):
+        snapshot = _with_health(base, {"known": True, "components": DOWN[:1]})
+        snapshot["generated_at_epoch"] += step
+        mac = {"device": "mac", "status": "signed-out" if step == 0 else "ok"}
+        snapshot["accounts"] = [{"id": "claude-b", "signed_in_on": [
+            mac, {"device": "mini", "status": "ok", "held": step < 2}, mac, {"device": "box", "status": "ok"},
+        ]}]
+        snapshots.append(snapshot)
+    return snapshots
+
+
+def test_accounts_subnav_badge_on_both_machine_pages(base: dict) -> None:
+    expected = [(2, ", 2 account/device pairs need attention"), (1, ", 1 account/device pair needs attention"), (0, "")]
+    for snapshot, (count, say) in zip(account_recovery(base), expected):
+        for page in ("machine.html", "accounts.html"):
+            html = dashboard.render_page(snapshot, page)
+            nav = re.search(r'<nav class="mc-m-sub"[^>]*>(.*?)</nav>', html).group(1)
+            link = re.search(r'<a href="accounts.html"[^>]*>(.*?)</a>', nav).group(1)
+            assert link.startswith("Accounts")
+            hidden = "" if count else " hidden"
+            assert f'id="mc-accounts-n"{hidden} aria-hidden="true">{count}</span>' in link
+            assert f'id="mc-accounts-say">{say}</span>' in link
 
 
 def _script_fix(tmp_path: Path, snapshot: dict, actions: list | None = None) -> str:
