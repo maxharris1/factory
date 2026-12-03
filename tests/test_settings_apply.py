@@ -1995,6 +1995,34 @@ def test_owner_take_applies_only_selected_flags(tmp_path: Path, selected: tuple[
         assert connection.execute("SELECT * FROM jobs").fetchall() == jobs
 
 
+def test_owner_spool_refuses_invalid_unicode_and_applies_the_next_request(tmp_path: Path) -> None:
+    db = _owner_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    invalid = {
+        box.owner(note="\ud800"): "bad-note",
+        box.take([_take_flag("42")], note="\udfff"): "bad-note",
+        box.owner(repo="\ud800"): "bad-repo",
+        box.take([_take_flag("42"), dict(_take_flag("43"), ticket_id="\udfff")]): "bad-ticket_id",
+        box.owner(subject="flag:\ud800"): "bad-subject",
+        box.owner(actor="\ud800"): "bad-actor",
+        box.owner(expect={"state": "waiting-max", "why": "question", "comment_id": "\udfff"}): "bad-expect",
+    }
+    valid = box.owner(note="確認済み 🚀")
+
+    for rid, error in invalid.items():
+        with pytest.raises(settings_apply.BadRequest, match=f"^{error}$"):
+            settings_apply.parse_request((box.spool / f"{rid}.json").read_bytes(), rid)
+    assert [(entry.id, entry.result, entry.error) for entry in box.run()] == [
+        *((rid, "refused", error) for rid, error in invalid.items()),
+        (valid, "applied", None),
+    ]
+    assert box.run() == []
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute("SELECT request_id, note FROM item_owner").fetchall() == [
+            (valid, "確認済み 🚀"),
+        ]
+
+
 def _db_dump(db: Path) -> list[str]:
     with closing(sqlite3.connect(db)) as connection:
         return list(connection.iterdump())

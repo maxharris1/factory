@@ -387,15 +387,21 @@ def current_owner(
     return None if row is None else _record_from_row(tuple(row))
 
 
+def _is_utf8_string(value: object) -> bool:
+    return isinstance(value, str) and re.search(r"[\ud800-\udfff]", value) is None
+
+
 def _parse_item(data: dict) -> OwnerItem:
     for key in ("repo", "ticket_id", "subject"):
-        if not isinstance(data[key], str) or not data[key]:
+        if not _is_utf8_string(data[key]) or not data[key]:
             raise ValueError(f"bad-{key}")
     subject = data["subject"]
     if subject != WAIT_SUBJECT and not (
         subject.startswith(FLAG_PREFIX) and len(subject) > len(FLAG_PREFIX)
     ):
         raise ValueError("bad-subject")
+    if not _is_utf8_string(json.dumps(data["expect"], ensure_ascii=False)):
+        raise ValueError("bad-expect")
     return OwnerItem(data["repo"], data["ticket_id"], subject, data["expect"])
 
 
@@ -412,14 +418,14 @@ def parse_request(
     if op not in OWNER_OPS:
         raise ValueError("bad-op")
     for key in ("id", "actor", "requested_at"):
-        if not isinstance(data[key], str):
+        if not _is_utf8_string(data[key]):
             raise ValueError(f"bad-{key}")
     if data["id"] != stem:
         raise ValueError("id-not-file-name")
     if requested_at_re.fullmatch(data["requested_at"]) is None:
         raise ValueError("bad-requested_at")
     note = data.get("note", "")
-    if not isinstance(note, str):
+    if not _is_utf8_string(note):
         raise ValueError("bad-note")
     if op == "pass":
         item = _parse_item(data)

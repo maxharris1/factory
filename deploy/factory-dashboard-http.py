@@ -1944,14 +1944,18 @@ def ticket_row(status: dict, repo: object, ticket_id: object) -> dict:
     raise ApiError(404, "not-in-snapshot")
 
 
+def _is_utf8_string(value: object) -> bool:
+    return isinstance(value, str) and re.search(r"[\ud800-\udfff]", value) is None
+
+
 def _flag_expect_reason(expect: object) -> str | None:
     if expect is None or expect == {}:
         return None
     if isinstance(expect, dict):
-        if expect.keys() == {"reason"} and isinstance(expect["reason"], str):
+        if expect.keys() == {"reason"} and _is_utf8_string(expect["reason"]):
             return expect["reason"]
         if (expect.keys() == OWNER_WAIT_EXPECT_KEYS and expect["state"] is None
-                and expect["comment_id"] is None and isinstance(expect["why"], str)):
+                and expect["comment_id"] is None and _is_utf8_string(expect["why"])):
             return expect["why"]
     raise ApiError(400, "bad-value")
 
@@ -1961,14 +1965,14 @@ def owner_item(status: dict, item: object, required_owner: str) -> dict:
         raise ApiError(400, "bad-keys")
     repo, ticket_id = item["repo"], item["ticket_id"]
     subject, expect = item["subject"], item["expect"]
-    if not (isinstance(repo, str) and REPO.fullmatch(repo)
-            and isinstance(ticket_id, str) and 1 <= len(ticket_id) <= 64
-            and isinstance(subject, str)):
+    if not (isinstance(repo, str) and _is_utf8_string(subject)
+            and (REPO.fullmatch(repo) or (subject.startswith(FLAG_PREFIX) and repo.lower() == "orch"))
+            and _is_utf8_string(ticket_id) and 1 <= len(ticket_id) <= 64):
         raise ApiError(400, "bad-value")
     if subject == WAIT_SUBJECT:
         if not (isinstance(expect, dict) and expect.keys() == OWNER_WAIT_EXPECT_KEYS
-                and isinstance(expect["state"], str) and isinstance(expect["why"], str)
-                and (expect["comment_id"] is None or isinstance(expect["comment_id"], str))):
+                and _is_utf8_string(expect["state"]) and _is_utf8_string(expect["why"])
+                and (expect["comment_id"] is None or _is_utf8_string(expect["comment_id"]))):
             raise ApiError(400, "bad-value")
         row = ticket_row(status, repo, ticket_id)
         wait = row.get("wait")
@@ -2734,6 +2738,10 @@ class Audit:
             self.fd = -1
 
 
+def spool_bytes(request: dict) -> bytes:
+    return (json.dumps(request, sort_keys=True) + "\n").encode()
+
+
 class Spool:
     """The settings request directory, pinned like the served root. This
     process is its only writer, so the lock makes the pending cap exact."""
@@ -2742,10 +2750,10 @@ class Spool:
         self.fd = open_root(path)
         self.lock = threading.Lock()
 
-    def submit(self, request: dict, applied: set[str], *, max_bytes: int | None = None) -> None:
-        data = (json.dumps(request, sort_keys=True) + "\n").encode()
-        if max_bytes is not None and len(data) > max_bytes:
-            raise ApiError(400, "too-large")
+    def submit(self, request: dict, applied: set[str]) -> None:
+        self.submit_bytes(request["id"], spool_bytes(request), applied)
+
+    def submit_bytes(self, request_id: str, data: bytes, applied: set[str]) -> None:
         with self.lock:
             pending = 0
             for name in os.listdir(self.fd):
@@ -2759,7 +2767,7 @@ class Spool:
                     pending += 1
             if pending >= MAX_PENDING:
                 raise ApiError(429, "busy")
-            self._write(request["id"], data)
+            self._write(request_id, data)
 
     def _write(self, request_id: str, data: bytes) -> None:
         temp, final = f".{request_id}.tmp", f"{request_id}.json"
@@ -3371,7 +3379,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if not required <= payload.keys() <= required | {"note"}:
             raise ApiError(400, "bad-keys")
         note = payload.get("note", "")
-        if not isinstance(note, str) or len(note) > OWNER_NOTE_LIMIT:
+        if not _is_utf8_string(note) or len(note) > OWNER_NOTE_LIMIT:
             raise ApiError(400, "bad-note")
         assert isinstance(self.server, SnapshotServer)
         status = read_status(self.server.source)
@@ -3397,7 +3405,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         }
         if "note" in payload:
             request["note"] = note
-        self.server.spool.submit(request, applied_ids(status), max_bytes=MAX_REQUEST_BYTES)
+        data = spool_bytes(request)
+        if len(data) > MAX_REQUEST_BYTES:
+            raise ApiError(400, "too-large")
+        self.server.spool.submit_bytes(request["id"], data, applied_ids(status))
         return 202, {"id": request["id"]}, []
 
     def _routing_settings(self, session: Session, payload: dict):

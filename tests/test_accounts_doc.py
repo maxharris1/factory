@@ -192,13 +192,16 @@ def refusals(path: Path, raiser: str, scopes: frozenset[str] | None) -> set[tupl
     return found
 
 
-SERVER_SCOPES = frozenset({
-    "_read_json", "_session", "require_approver", "_account_settings", "device_row", "submit", "_write",
+SPOOL_SCOPES = frozenset({"submit", "submit_bytes", "_write"})
+SERVER_SCOPES = SPOOL_SCOPES | frozenset({
+    "_read_json", "_session", "require_approver", "_account_settings", "device_row",
 })
 
 
 @pytest.mark.parametrize("path, raiser, scopes", [
-    ("deploy/factory-dashboard-http.py", "ApiError", SERVER_SCOPES),
+    ("deploy/factory-dashboard-http.py", "ApiError", SERVER_SCOPES - SPOOL_SCOPES),
+    pytest.param("deploy/factory-dashboard-http.py", "ApiError", SPOOL_SCOPES,
+                 id="shared-settings-spool"),
     ("lib/account_settings.py", "Refused", None),
     ("lib/settings_apply.py", "Refused", frozenset({"_approve", "_plan", "_pair"})),
 ])

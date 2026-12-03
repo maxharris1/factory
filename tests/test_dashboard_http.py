@@ -2858,6 +2858,7 @@ def test_a_routing_spool_file_holds_no_session_secrets(
 OWNER_WAIT = {"repo": REPO.upper(), "ticket_id": "43", "subject": "wait",
               "expect": {"state": "waiting-max", "why": "question", "comment_id": "9003"}}
 OWNER_FLAG = {"repo": REPO.upper(), "ticket_id": "13", "subject": "flag:ci-silent", "expect": None}
+ORCH_FLAG = {"repo": "orch", "ticket_id": "poller", "subject": "flag:slow-cycle", "expect": None}
 DROPPED_FLAG = {**OWNER_FLAG, "subject": "flag:dedupe-dropped"}
 OWNER_PASS = {"target": "owner", "op": "pass"}
 PASS_WAIT = {**OWNER_PASS, **OWNER_WAIT}
@@ -2874,6 +2875,9 @@ def owner_site(actions_site):
         **SNAPSHOT,
         "tickets": [ROWS["43"], ROWS["13"], {**ROWS["41"], "owner": {"who": "driver"}}],
         "driver_inbox": [
+            {"repo": "orch", "ticket_id": "poller", "reason": "slow-cycle"},
+            {"repo": "orch", "ticket_id": "cleanup-claude", "reason": "cleanup-failing",
+             "owner": {"who": "approver"}},
             {**inbox, "reason": "ci-silent"},
             {**inbox, "reason": "ship-failed", "owner": {"who": "approver"}},
             {**inbox, "reason": "dedupe-dropped", "owner": {"who": "driver"}},
@@ -2891,7 +2895,10 @@ def owner_site(actions_site):
     take(OWNER_FLAG),
     take({**OWNER_FLAG, "expect": {}},
          {**DROPPED_FLAG, "expect": {"state": None, "why": "dedupe-dropped", "comment_id": None}}),
-], ids=["pass-wait", "pass-flag", "take-wait", "take-flag", "take-batch"])
+    {**OWNER_PASS, **ORCH_FLAG, "ticket_id": "cleanup-claude", "subject": "flag:cleanup-failing",
+     "note": "確認済み 🚀"},
+    take(ORCH_FLAG, OWNER_FLAG),
+], ids=["pass-wait", "pass-flag", "take-wait", "take-flag", "take-batch", "pass-orch", "take-orch"])
 def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
     status, answer = settings_client.post("/api/settings", payload,
                                           **{"X-Forwarded-For": "203.0.113.77"})
@@ -2912,7 +2919,7 @@ def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
         assert isinstance(request, item_owner.OwnerTakeRequest)
         items = request.items
     assert [(item.repo, item.ticket_id, item.subject, item.expect) for item in items] == [
-        (REPO, item["ticket_id"], item["subject"], item["expect"])
+        (item["repo"].lower(), item["ticket_id"], item["subject"], item["expect"])
         for item in payload.get("items", [payload])
     ]
     for secret in (MAX_TOKEN, settings_client.cookies["factory_session"], settings_client.csrf,
@@ -2929,11 +2936,14 @@ def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
     (take({"subject": "wait"}), 400, "bad-keys"),
     (take(None), 400, "bad-keys"),
     (take({**OWNER_FLAG, "note": "per-item"}), 400, "bad-keys"),
+    pytest.param({**PASS_WAIT, "note": "\ud800"}, 400, "bad-note", id="pass-invalid-unicode-note"),
+    pytest.param({**take(OWNER_FLAG), "note": "\udfff"}, 400, "bad-note", id="take-invalid-unicode-note"),
     ({**PASS_WAIT, "note": False}, 400, "bad-note"),
     ({**take(OWNER_FLAG), "note": "a" * 501}, 400, "bad-note"),
     ({"target": "owner", "op": "take", "items": {}}, 400, "bad-items"),
     (take(), 400, "bad-items"),
     (take(OWNER_FLAG, {**OWNER_FLAG, "repo": REPO}), 400, "bad-items"),
+    pytest.param({**PASS_WAIT, "repo": "orch"}, 400, "bad-value", id="orch-wait"),
     ({**PASS_WAIT, "repo": "no-slash"}, 400, "bad-value"),
     ({**PASS_WAIT, "ticket_id": ""}, 400, "bad-value"),
     ({**PASS_WAIT, "ticket_id": "a" * 65}, 400, "bad-value"),
