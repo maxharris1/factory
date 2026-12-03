@@ -125,11 +125,22 @@ def _infra_signal(texts: Iterable[str]) -> str | None:
     return None
 
 
-def run_log(run_logs: Mapping[str, str], name: str) -> str | None:
-    if name in run_logs:
-        return run_logs[name]
+def run_logs_by_job(
+    run_logs: Mapping[str, str], checks: Iterable[FailedCheck | BaseCheck]
+) -> dict[str, str]:
+    """Each check's job log from one run's job-keyed logs, for checks that name exactly one job."""
+    jobs = [(check.name, check.job_id) for check in checks if check.job_id is not None]
+    logs = {job_id: run_logs[name] for name, job_id in jobs if name in run_logs}
     # A check named "CI / test (3/3)", as gh pr checks shows it, is "test (3/3)" in the job column.
-    return run_logs.get(name.rpartition(" / ")[2])
+    unprefixed: dict[str, list[str]] = {}
+    for name, job_id in jobs:
+        if name not in run_logs:
+            unprefixed.setdefault(name.partition(" / ")[2], []).append(job_id)
+    exact = {name for name, _ in jobs}
+    for job, job_ids in unprefixed.items():
+        if job in run_logs and job not in exact and len(job_ids) == 1:
+            logs[job_ids[0]] = run_logs[job]
+    return logs
 
 
 def failing_tests(log_text: str, limit: int | None = FAILING_TESTS) -> list[str]:

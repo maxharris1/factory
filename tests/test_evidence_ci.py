@@ -12,7 +12,7 @@ from lib.evidence.ci import (
     classify_failure,
     classify_logged,
     failing_tests,
-    run_log,
+    run_logs_by_job,
 )
 from tests.spec_docs import spec_text
 
@@ -454,30 +454,54 @@ SHARDED_RUN = {
 def test_a_failed_shard_gets_its_own_log_tail_and_failing_tests(name, job_id, test_id):
     check = FailedCheck(name, run_id="42", job_id=job_id, run_url=RUN_URL, cause="code")
 
-    job = ci_evidence(failed=(check,), logs={job_id: run_log(SHARDED_RUN, name)}).jobs[0]
+    job = ci_evidence(failed=(check,), logs=run_logs_by_job(SHARDED_RUN, (check,))).jobs[0]
 
     assert job.check == name
     assert job.log_tail
     assert failing_tests(job.log_tail) == [test_id]
 
 
+def shard(name: str, job_id: str) -> FailedCheck:
+    return FailedCheck(name, run_id="42", job_id=job_id, run_url=RUN_URL, cause="code")
+
+
 def test_a_check_name_with_no_job_in_the_run_has_no_log():
-    assert run_log(SHARDED_RUN, "test (2/3)") is None
-    assert run_log(SHARDED_RUN, "CI / test (2/3)") is None
+    checks = (shard("test (2/3)", "102"), shard("CI / test (2/3)", "202"))
+
+    assert run_logs_by_job(SHARDED_RUN, checks) == {}
 
 
 def test_an_exact_check_name_wins_over_its_unprefixed_job():
     logs = {"CI / test (3/3)": "exact", "test (3/3)": "bare"}
 
-    assert run_log(logs, "CI / test (3/3)") == "exact"
+    assert run_logs_by_job(logs, (shard("CI / test (3/3)", "103"),)) == {"103": "exact"}
+
+
+def test_a_job_never_gets_the_log_its_sibling_names_exactly():
+    bare, prefixed = shard("test (3/3)", "101"), shard("CI / test (3/3)", "103")
+
+    assert run_logs_by_job({"test (3/3)": "bare"}, (bare, prefixed)) == {"101": "bare"}
+    assert run_logs_by_job({"test (3/3)": "bare"}, (prefixed, bare)) == {"101": "bare"}
+
+
+def test_two_prefixed_checks_that_name_one_job_get_no_log():
+    checks = (shard("CI / test (3/3)", "103"), shard("Nightly / test (3/3)", "203"))
+
+    assert run_logs_by_job({"test (3/3)": "one of them"}, checks) == {}
+
+
+def test_a_reusable_workflow_job_drops_only_the_workflow_prefix():
+    logs = {"test (3/3)": "bare", "backend / test (3/3)": "nested"}
+    checks = (shard("test (3/3)", "101"), shard("CI / backend / test (3/3)", "102"))
+
+    assert run_logs_by_job(logs, checks) == {"101": "bare", "102": "nested"}
+    assert run_logs_by_job({"test (3/3)": "bare"}, checks[1:]) == {}
 
 
 def test_interleaved_shards_keep_their_own_failures():
-    first = FailedCheck("test (1/3)", run_id="42", job_id="101", run_url=RUN_URL, cause="code")
-    third = FailedCheck("CI / test (3/3)", run_id="42", job_id="103", run_url=RUN_URL, cause="code")
-    logs = {check.job_id: run_log(SHARDED_RUN, check.name) for check in (first, third)}
+    first, third = shard("test (1/3)", "101"), shard("CI / test (3/3)", "103")
 
-    jobs = ci_evidence(failed=(first, third), logs=logs).jobs
+    jobs = ci_evidence(failed=(first, third), logs=run_logs_by_job(SHARDED_RUN, (first, third))).jobs
 
     assert [failing_tests(job.log_tail or "") for job in jobs] == [
         ["tests/test_a.py::test_one"],

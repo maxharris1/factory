@@ -1258,7 +1258,7 @@ class ReadyMixin:
         return self._job_logs(repo, failed_checks(result))
 
     def _job_logs(self, repo: str, failed: Sequence[FailedCheck]) -> dict[str, str | None]:
-        from lib.evidence.ci import run_log
+        from lib.evidence.ci import run_logs_by_job
 
         logs: dict[str, str | None] = {}
         if self.ci_logs is None:
@@ -1276,10 +1276,12 @@ class ReadyMixin:
                         self.log(f"ci log: {repo} run {run_id} unavailable: {type(exc).__name__}")
                 if len(self._ci_log_reads) > _CI_LOG_READS:
                     del self._ci_log_reads[next(iter(self._ci_log_reads))]
+            by_job = run_logs_by_job(run_logs, checks)
             for check in checks:
                 if check.job_id is not None:
-                    log = run_log(run_logs, check.name)
-                    logs[check.job_id] = log if log is not None else self._job_log(repo, check.job_id)
+                    logs[check.job_id] = (
+                        by_job[check.job_id] if check.job_id in by_job else self._job_log(repo, check.job_id)
+                    )
         return logs
 
     def _job_log(self, repo: str, job_id: str) -> str | None:

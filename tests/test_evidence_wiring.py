@@ -265,6 +265,34 @@ def test_a_workflow_prefixed_shard_finds_its_job_in_the_run_log(tmp_path: Path) 
     assert failing_tests(job["log_tail"]) == ["tests/test_c.py::test_three"]
 
 
+def test_a_shard_whose_sibling_owns_its_job_name_reads_its_own_job_log(tmp_path: Path) -> None:
+    flow = built(tmp_path)
+    flow.ci_result = CIResult(
+        "failure",
+        "failed: test (3/3), CI / test (3/3)",
+        failed=(FailedCheck("test (3/3)", "42", "101", RUN_URL), FailedCheck("CI / test (3/3)", "42", "103", RUN_URL)),
+    )
+    job_reads: list[str] = []
+
+    def job_log(repo: str, job_id: str) -> str:
+        job_reads.append(job_id)
+        return "2026-12-02T10:00:01Z FAILED tests/test_nested.py::test_check"
+
+    flow.dispatcher.ci_logs = lambda repo, run_id: {
+        "test (3/3)": "2026-12-02T10:00:01Z FAILED tests/test_bare.py::test_check"
+    }
+    flow.dispatcher.ci_job_log = job_log
+
+    assert flow.ready(HEADS[1]) == "queued-ci-fix"
+
+    jobs = evidence(claim(flow, "claude"))["ci"]["jobs"]
+    assert {job["check"]: failing_tests(job["log_tail"]) for job in jobs} == {
+        "test (3/3)": ["tests/test_bare.py::test_check"],
+        "CI / test (3/3)": ["tests/test_nested.py::test_check"],
+    }
+    assert job_reads == ["103"]
+
+
 def test_a_job_log_that_cannot_be_read_still_queues_the_ci_fix(tmp_path: Path) -> None:
     flow = sharded(tmp_path, "test (3/3)")
 
