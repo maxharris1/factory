@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -25,6 +26,7 @@ from lib.queue import (
     Job,
     JobRequest,
     SQLiteJobQueue,
+    _has_table,
     _job,
 )
 
@@ -40,6 +42,7 @@ _STEP_BY_REASON: Mapping[str, RetryStep] = {
     "plan-gaps-2": "plan",
     "update-failed-2": "update",
     "ready-at-base-2": "build",
+    STOPPED_BY_APPROVER: "replay",
 }
 _STEP_BY_STATE: Mapping[str, RetryStep] = {
     "planning": "plan",
@@ -80,6 +83,30 @@ def _with_fields(detail: str | None, **fields: object) -> str | None:
     return json.dumps(context, separators=(",", ":"), sort_keys=True)
 
 
+def _cancelled_slot_held(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    *,
+    harness_only: bool = False,
+) -> bool:
+    if not _has_table(connection, SLOTS_TABLE):
+        return False
+    scope = f" AND jobs.{HARNESS_WORK}" if harness_only else ""
+    return (
+        connection.execute(
+            f"""
+            SELECT 1 FROM jobs
+            JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
+            WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ?{scope}
+              AND jobs.state = 'cancelled'
+            LIMIT 1
+            """,
+            key,
+        ).fetchone()
+        is not None
+    )
+
+
 def _harness_job_active(connection: sqlite3.Connection, key: tuple[str, str]) -> bool:
     return (
         connection.execute(
@@ -92,6 +119,7 @@ def _harness_job_active(connection: sqlite3.Connection, key: tuple[str, str]) ->
             key,
         ).fetchone()
         is not None
+        or _cancelled_slot_held(connection, key, harness_only=True)
     )
 
 
@@ -130,6 +158,7 @@ def _clear_stuck(
             "stuck_reason": None,
             "stuck_source_comment_id": None,
             "stuck_wake_job_id": None,
+            "stuck_since": None,
             **also,
         },
     )
@@ -261,9 +290,9 @@ class RetryCoordinator:
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
             """
-            SELECT stuck, stuck_reason, stuck_source_comment_id, workflow_state,
-                   review_round, plan_gap_count, plan_check_comment_id,
-                   generation, update_failures
+            SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_since,
+                   workflow_state, review_round, plan_gap_count,
+                   plan_check_comment_id, generation, update_failures
             FROM ticket_state
             WHERE repo = ? AND ticket_id = ?
             """,
@@ -283,7 +312,13 @@ class RetryCoordinator:
             return outcome, row["workflow_state"]
         reason = None if row is None else row["stuck_reason"]
         now = self.queue.now()
-        if row is not None and row["stuck"] and reason == STOPPED_BY_APPROVER:
+        if (
+            row is not None
+            and row["stuck"]
+            and reason == STOPPED_BY_APPROVER
+            and row["stuck_since"] is not None
+            and comment.created_at < math.floor(float(row["stuck_since"]))
+        ):
             return record_retry(
                 connection, ticket, comment, reason, None, "rejected-retry-stopped", at=now
             ), None
@@ -566,10 +601,15 @@ class RetryCoordinator:
     ) -> JobRequest | None:
         if step == "replay":
             assert newest is not None
+            attempt = (
+                newest.request.attempt
+                if row["stuck_reason"] == STOPPED_BY_APPROVER
+                else _LAST_ATTEMPT
+            )
             return replace(
                 newest.request,
                 generation=generation,
-                attempt=_LAST_ATTEMPT,
+                attempt=attempt,
                 detail=_with_fields(
                     newest.request.detail,
                     retry_of=newest.id,

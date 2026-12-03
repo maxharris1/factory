@@ -52,6 +52,7 @@ from lib.dispatch.helpers import (
     _round_number,
     _scope,
 )
+from lib.dispatch.retry import _cancelled_slot_held
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
@@ -231,8 +232,11 @@ class JobsMixin:
                 "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
                 (repo, ticket_id),
             ).fetchone()
+            job_in_flight = running is not None or _cancelled_slot_held(
+                connection, (repo, ticket_id)
+            )
             if not (
-                may_hand_off(state, stuck, paused, running is not None)
+                may_hand_off(state, stuck, paused, job_in_flight)
                 and write_workflow_state(
                     connection,
                     repo,

@@ -107,9 +107,10 @@ RETRY_REJECTION_NOTES = {
     "rejected-retry-no-reason": "a retry needs Max's reason in the comment body",
     "rejected-retry-not-stuck": "the ticket is not stuck; nothing to retry",
     "rejected-retry-job-active": (
-        "a job is already queued or running for the ticket; nothing to retry"
+        "a job is already queued, running, or still releasing its slot for the ticket;"
+        " nothing to retry"
     ),
-    "rejected-retry-stopped": "the ticket was stopped by an approver; retry cannot clear it",
+    "rejected-retry-stopped": "the retry comment predates the approver stop",
     REJECTED_QA_NO_SCENARIOS: (
         "the ticket has no live QA scenarios to run; add QA scenarios before re-running QA"
     ),
