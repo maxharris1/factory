@@ -211,6 +211,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "update": _update_scope(detail) if job.request.action == "review" else None,
         "rebase": _rebase_scope(detail) if job.request.action == "review" else None,
         "rebased": job.request.action == "review" and detail.get("source") == "rebase",
+        "prior_findings": finding_items(detail) if job.request.action == "review" else (),
         "onto_from": _onto_from(detail) if job.request.action == "fix" else None,
         "size_flag": _size_flag(detail) if job.request.action == "review" else None,
         "qa": context is not None and context.config.qa is not None,
@@ -765,6 +766,17 @@ def evidence_part(detail: dict[str, object], name: str) -> dict[str, object]:
     evidence = detail.get("evidence")
     part = evidence.get(name) if isinstance(evidence, dict) else None
     return part if isinstance(part, dict) else {}
+
+
+def finding_items(detail: dict[str, object]) -> tuple[dict[str, object], ...]:
+    items = evidence_part(detail, "findings").get("findings")
+    if not isinstance(items, list):
+        return ()
+    return tuple(
+        item
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
+    )
 
 
 def _cut(value: object) -> object:

@@ -134,11 +134,18 @@ def render_brief(
     detail = detail_of(job)
     facts = facts_of(job, detail, context)
     role = "reviewer" if kind == "review" else "builder"
+    full_review = review.REVIEW_MODES[review.review_mode(facts)[0]].full_skills if kind == "review" else True
     router = (
         None
         if kind in _NO_ROUTER
         else skills.resolve(
-            role, bot, factory_root, pin_root, action=job.request.action, ticket_type=facts["ticket_type"]
+            role,
+            bot,
+            factory_root,
+            pin_root,
+            action=job.request.action,
+            ticket_type=facts["ticket_type"],
+            full_review=full_review,
         )
     )
     decided = (

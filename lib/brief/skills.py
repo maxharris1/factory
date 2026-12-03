@@ -59,12 +59,15 @@ ACTION_FILES = {
     "build": (_pstack("skills/tdd/SKILL.md"),),
     "fix": (_pstack("skills/tdd/SKILL.md"),),
 }
-REVIEWER_FILES = (
+REVIEWER_CORE_FILES = (
     _factory("factory-reviewer/SKILL.md"),
     _pstack("skills/poteto-mode/SKILL.md"),
+)
+REVIEWER_FULL_FILES = (
     _pstack("skills/interrogate/SKILL.md"),
     _pstack("skills/blast-radius/SKILL.md"),
 )
+REVIEWER_FILES = (*REVIEWER_CORE_FILES, *REVIEWER_FULL_FILES)
 ADAPTERS = {
     "claude-bot": _pstack("docs/harness/claude-code.md"),
     "codex-bot": _factory("harness/codex.md"),
@@ -119,6 +122,10 @@ def builder_files(action: str, ticket_type: str | None) -> tuple[Pinned, ...]:
     )
 
 
+def reviewer_files(*, full: bool = True) -> tuple[Pinned, ...]:
+    return REVIEWER_FILES if full else REVIEWER_CORE_FILES
+
+
 def skill_paths(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -133,6 +140,7 @@ def resolve(
     *,
     action: str = "build",
     ticket_type: str | None = None,
+    full_review: bool = True,
 ) -> Router | str:
     """The router for role as bot runs it under factory_root, or why there is none."""
     if factory_root is None:
@@ -148,7 +156,10 @@ def resolve(
     except _UNREADABLE as exc:
         return f"skills/skills.lock cannot be read ({exc})"
     pinned = {"files": pin.hashes(), "factory": pin.factory_hashes(), "kit": pin.kit_hashes()}
-    files = (*(builder_files(action, ticket_type) if role == "builder" else REVIEWER_FILES), adapter)
+    files = (
+        *(builder_files(action, ticket_type) if role == "builder" else reviewer_files(full=full_review)),
+        adapter,
+    )
     missing = [item.under(factory_root) for item in files if item.rel not in pinned[item.section]]
     if missing:
         return "not in skills/skills.lock: " + ", ".join(f"`{path}`" for path in missing)
