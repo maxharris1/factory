@@ -1779,17 +1779,17 @@ def test_the_flag_for_a_missing_cli_says_install(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("code, state, expected", [
-    (0, "success", ""),
-    (0, "none", "gh auth missing or expired"),
-    (0, "error", "gh auth missing or expired"),
-    (127, "unclear", "gh CLI not found"),
-    (127, None, "gh CLI not found"),
-    (127, "success", "gh CLI not found"),
-    (0, "timeout", ""),
-    (0, "unclear", ""),
-    (0, None, ""),
-    (1, "none", ""),
-    (1, "error", ""),
+    (0, "success", account_doctor.GH_OK),
+    (0, "none", account_doctor.GH_NOT_LOGGED_IN),
+    (0, "error", account_doctor.GH_NOT_LOGGED_IN),
+    (127, "unclear", account_doctor.GH_CLI_NOT_FOUND),
+    (127, None, account_doctor.GH_CLI_NOT_FOUND),
+    (127, "success", account_doctor.GH_CLI_NOT_FOUND),
+    (0, "timeout", account_doctor.GH_INCONCLUSIVE),
+    (0, "unclear", account_doctor.GH_INCONCLUSIVE),
+    (0, None, account_doctor.GH_INCONCLUSIVE),
+    (1, "none", account_doctor.GH_INCONCLUSIVE),
+    (1, "error", account_doctor.GH_INCONCLUSIVE),
 ], ids=[
     "success", "none", "error", "127-unclear", "127-none", "127-success",
     "timeout", "unclear", "state-none", "exit-1-none", "exit-1-error",
@@ -1842,9 +1842,9 @@ def test_judge_applies_gh_failure_only_to_otherwise_ok_rows() -> None:
                            gh=account_doctor.GH_CLI_NOT_FOUND)
     rows = judged(gh_missing, gh_not_found)
     assert (rows[("one", "box")].status, rows[("one", "box")].detail, rows[("one", "box")].fingerprint) == (
-        "signed-out", account_doctor.GH_NOT_LOGGED_IN, None)
+        "signed-out", account_doctor.GH_NOT_LOGGED_IN, fingerprint(ORG, EMAIL))
     assert (rows[("two", "box")].status, rows[("two", "box")].detail, rows[("two", "box")].fingerprint) == (
-        "signed-out", account_doctor.GH_CLI_NOT_FOUND, None)
+        "signed-out", account_doctor.GH_CLI_NOT_FOUND, fingerprint(ORG_B, EMAIL_B))
 
     shared = judged(
         replace(claude_probe(account="dup-a"), gh=account_doctor.GH_NOT_LOGGED_IN),
@@ -1994,3 +1994,241 @@ def test_doctor_detects_missing_gh_binary_end_to_end(world: World, monkeypatch: 
     ):
         assert held_rows[(account, "pc")] == ("doctor", account_doctor.GH_CLI_NOT_FOUND)
         assert f"install gh for {bot} on pc" in flagged[f"{account}@pc"]
+
+
+def test_doctor_detects_missing_and_invalid_gh_auth_on_cli_without_json(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("lib.self_deploy.own_repo", lambda *_: "owner/factory")
+    canary = "legacy-gh-stderr-canary-4d91"
+    legacy_gh = world.bin / "gh"
+    legacy_gh.write_text(
+        f"""#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--json" ]; then
+    printf 'unknown flag: --json\\n' >&2
+    exit 1
+  fi
+  if [ "$arg" = "--help" ]; then
+    printf 'FLAGS\\n  -a, --active\\n  -h, --hostname string\\n'
+    exit 0
+  fi
+done
+bot=${{ORCH_JOB_BOT:-default}}
+case "$bot" in
+  claude-bot)
+    printf 'You are not logged into any GitHub hosts. To log in, run: gh auth login\\n{canary}\\n' >&2
+    exit 1
+    ;;
+  codex-bot)
+    printf 'github.com\\n  X Failed to log in to github.com account codex-bot (hosts.yml)\\n  - The token in hosts.yml is invalid.\\n{canary}\\n' >&2
+    exit 1
+    ;;
+  *)
+    printf 'github.com\\n  Logged in to github.com account cursor-bot\\n'
+    exit 0
+    ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    legacy_gh.chmod(0o755)
+
+    assert world.doctor() == 0
+    rows = world.rows()
+    for account in ("claude-default", "claude-b", "codex-default"):
+        assert (rows[(account, "pc")].status, rows[(account, "pc")].detail) == (
+            "signed-out", account_doctor.GH_NOT_LOGGED_IN)
+    assert rows[("cursor-default", "pc")].status == "ok"
+    with contextlib.closing(connect(world.db)) as connection:
+        held_rows = {(a, d): (src, reason) for a, d, _, src, reason in holds(connection)}
+        assert connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        dump = "\n".join(connection.iterdump()).encode()
+    for account in ("claude-default", "claude-b", "codex-default"):
+        assert held_rows[(account, "pc")] == ("doctor", account_doctor.GH_NOT_LOGGED_IN)
+    assert ("cursor-default", "pc") not in held_rows
+    printed = capsys.readouterr()
+    for data in (dump, world.db.read_bytes(), printed.out.encode(), printed.err.encode()):
+        assert canary.encode() not in data
+
+
+def test_doctor_detects_missing_gh_auth_with_installed_gh_binary(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from conftest import unguarded_env
+
+    real_gh = shutil.which("gh", path=unguarded_env().get("PATH") or os.environ.get("PATH", ""))
+    if real_gh is None:
+        pytest.skip("gh CLI not installed on test host")
+    monkeypatch.setattr("lib.self_deploy.own_repo", lambda *_: "owner/factory")
+    empty_config = tmp_path / "empty-gh-config"
+    empty_config.mkdir()
+    (world.bin / "gh").unlink()
+    (world.bin / "gh").symlink_to(real_gh)
+    world.profile(f"export GH_CONFIG_DIR={shlex.quote(str(empty_config))}\n")
+
+    assert world.doctor() == 0
+    rows = world.rows()
+    for account in ("claude-default", "claude-b", "codex-default", "cursor-default"):
+        assert (rows[(account, "pc")].status, rows[(account, "pc")].detail) == (
+            "signed-out", account_doctor.GH_NOT_LOGGED_IN)
+    with contextlib.closing(connect(world.db)) as connection:
+        held_rows = {(a, d): reason for a, d, _, _, reason in holds(connection)}
+    assert held_rows[("claude-default", "pc")] == account_doctor.GH_NOT_LOGGED_IN
+
+
+@pytest.mark.parametrize("inconclusive", [
+    (0, "timeout"),
+    (0, "unclear"),
+    (1, "error"),
+    None,
+], ids=["timeout", "unclear", "nonzero", "missing-frame"])
+def test_gh_hold_survives_inconclusive_probe_until_definite_success(
+    tmp_path: Path, inconclusive: tuple[int, str] | None
+) -> None:
+    from lib.device_pool import account_loads
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    assert len(holds(connection)) == 2
+    assert len(attention_rows(connection)) == 2
+    assert account_loads(connection, config, NOW).signed_in_on(config, "pc", "claude") == []
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=inconclusive)
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    assert holds(connection) == [
+        ("claude-b", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN),
+        ("claude-default", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN),
+    ]
+    assert {row[1] for row in attention_rows(connection)} == {"claude-default@pc", "claude-b@pc"}
+    assert account_loads(connection, config, NOW + 120).signed_in_on(config, "pc", "claude") == []
+    assert drops(connection) == [("claude-b", "pc", NOW, 0), ("claude-default", "pc", NOW, 0)]
+
+    account_doctor.run(connection, config, DoctorTransport(), NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+    assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == [
+        "claude-default", "claude-b"]
+
+
+def test_gh_hold_survives_repo_none_pass_while_harness_hold_lifts_on_gh_timeout(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+    account_doctor.run(connection, config, DoctorTransport(), NOW + 120, None)
+    assert len(holds(connection)) == 2
+
+    harness_db = connect(tmp_path / "harness.db")
+    sign_out_claude_b(transport)
+    account_doctor.run(harness_db, config, transport, NOW, "Owner/Factory")
+    assert holds(harness_db) == [("claude-b", "pc", NOW, "doctor", account_doctor.NOT_LOGGED_IN)]
+    timeout_transport = DoctorTransport()
+    timeout_transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
+    account_doctor.run(harness_db, config, timeout_transport, NOW + 120, "Owner/Factory")
+    assert holds(harness_db) == []
+
+
+def test_slow_gh_probe_does_not_erase_completed_harness_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.remote import SshTransport
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / ".bash_profile").write_text(f"export PATH={shlex.quote(str(fake_bin))}:$PATH\n", encoding="utf-8")
+    fake_codex = fake_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\nprintf 'Not logged in\\n'\nexit 1\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text("#!/bin/sh\nsleep 2\nprintf 'success\\n'\n", encoding="utf-8")
+    fake_gh.chmod(0o755)
+    fake_ssh = tmp_path / "fake-ssh"
+    fake_ssh.write_text(
+        f"#!/bin/sh\nexport HOME={shlex.quote(str(fake_home))}\n"
+        'for last in "$@"; do :; done\n'
+        'exec /bin/sh -c "$last"\n',
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+
+    monkeypatch.setattr(account_doctor, "SSH_BINARY", str(fake_ssh))
+    monkeypatch.setattr(account_doctor, "PROBE_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setenv("ORCH_SSH_MUX", "off")
+    config = poller_config(tmp_path)
+    device = config.device("pc")
+    assert device is not None
+    transport = SshTransport()
+
+    without_repo = account_doctor.judge(account_doctor.probe(transport, config, device, "codex", repo=None), NOW)
+    with_repo = account_doctor.judge(account_doctor.probe(transport, config, device, "codex", repo="owner/repo"), NOW)
+    assert [(r.status, r.detail) for r in without_repo] == [("signed-out", account_doctor.NOT_LOGGED_IN)]
+    assert [(r.status, r.detail) for r in with_repo] == [("signed-out", account_doctor.NOT_LOGGED_IN)]
+
+    connection = connect(tmp_path / "orch.db")
+    probes = account_doctor.probe(transport, config, device, "codex", repo="owner/repo")
+    rows = account_doctor.judge(probes, NOW)
+    account_doctor.write(connection, rows, config, "owner/repo", NOW,
+                         gh={(p.account, p.device): p.gh for p in probes})
+    assert holds(connection) == [("codex-default", "pc", NOW, "doctor", account_doctor.NOT_LOGGED_IN)]
+
+
+@pytest.mark.parametrize("frames, expected_default_status, expected_default_detail", [
+    (
+        ((0, 0, claude_reply()), (1, 0, claude_reply())),
+        "mismatch",
+        "same sign-in as account claude-b",
+    ),
+    (
+        ((0, 0, b"not json"), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B))),
+        "signed-out",
+        account_doctor.NOT_UNDERSTOOD,
+    ),
+], ids=["shared-identity-mismatch", "unrecognized-default-status"])
+def test_definite_gh_failure_holds_default_account_even_when_another_diagnostic_takes_precedence(
+    tmp_path: Path,
+    frames: tuple[tuple[int, int, bytes], ...],
+    expected_default_status: str,
+    expected_default_detail: str,
+) -> None:
+    from lib.device_pool import DevicePool
+    from lib.queue import JobRequest
+
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: NOW)
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(*frames, gh=(0, "error"))
+    with contextlib.closing(queue.connect()) as connection:
+        rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+        by_pair = {(row.account, row.device): row for row in rows}
+        assert (by_pair[("claude-default", "pc")].status, by_pair[("claude-default", "pc")].detail) == (
+            expected_default_status, expected_default_detail)
+        assert holds(connection) == [
+            ("claude-b", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN),
+            ("claude-default", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN),
+        ]
+
+    queue.enqueue(
+        JobRequest(
+            repo="Owner/Factory",
+            ticket_id="1",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-1",
+            timeout_seconds=600,
+        ),
+        dedupe_key="c-1",
+    )
+    pool = DevicePool(queue, config)
+    assert pool.claim("claude") is None

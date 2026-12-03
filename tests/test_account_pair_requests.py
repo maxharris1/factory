@@ -671,3 +671,31 @@ def test_run_doctor_from_settings_records_an_unannounced_drop(box: Box) -> None:
 
     assert entry.new == "signed-out"
     assert ("claude-c", "pc", NOW, 0) in _drops(box)
+
+
+def test_a_logout_that_leaves_the_harness_signed_in_still_fails_when_gh_is_broken(box: Box) -> None:
+    logout = Logout(box, "claude")
+    logout.stick.touch()
+    box.world.set_gh("claude-bot", stdout="error\n", code=0)
+    box.applier = replace(box.applier, repo="owner/factory")
+    box.request("signout", account="claude-b")
+
+    (entry,) = box.run()
+
+    line = _signout_line(box)
+    assert (line["result"], line["error"]) == ("failed", "still-signed-in")
+    assert entry.result == "failed"
+    assert ("claude-b", "pc", NOW, 0) in _drops(box)
+
+
+def test_a_logout_that_actually_signs_out_the_harness_succeeds_even_when_gh_is_broken(box: Box) -> None:
+    Logout(box, "claude")
+    box.world.set_gh("claude-bot", stdout="error\n", code=0)
+    box.applier = replace(box.applier, repo="owner/factory")
+    box.request("signout", account="claude-b")
+
+    (entry,) = box.run()
+
+    line = _signout_line(box)
+    assert (line["result"], line["error"]) == ("signed-out", None)
+    assert entry.result == "signed-out"

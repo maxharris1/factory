@@ -566,3 +566,41 @@ def test_freshness_by_pair_reads_each_pair_from_its_numbers(rows: list[StoredRow
     found = freshness_by_pair(rows, NOW)
     assert found == expected
     assert found.get(("claude-default", "mac"), UNREAD) == Freshness("no reading", None)
+
+
+def test_dashboard_accounts_shows_gh_repair_command_for_gh_failure_and_survives_inconclusive_probe(
+    tmp_path: Path,
+) -> None:
+    from tests.test_account_doctor import EMAIL_B, ORG_B, DoctorTransport, claude_reply, framed, poller_config
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+        accounts = by_id(read_accounts(connection, NOW, config))
+        entry = accounts["claude-b"]["signed_in_on"][0]
+        assert entry["status"] == "signed-out"
+        assert entry["command"] == (
+            "env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth login"
+        )
+        assert "claude auth login" not in (entry["command"] or "")
+
+        transport.replies["pc-claude-bot"] = framed(
+            (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
+        account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+        after_timeout = by_id(read_accounts(connection, NOW + 120, config))["claude-b"]["signed_in_on"][0]
+        assert after_timeout["status"] == "signed-out"
+        assert after_timeout["command"] == (
+            "env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth login"
+        )
+
+        transport.replies["pc-claude-bot"] = framed(
+            (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(127, "unclear"))
+        account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+        missing_cli = by_id(read_accounts(connection, NOW + 240, config))["claude-b"]["signed_in_on"][0]
+        assert missing_cli["status"] == "signed-out"
+        assert missing_cli["command"] is None

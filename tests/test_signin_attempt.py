@@ -619,3 +619,101 @@ def test_the_group_marker_is_found_after_any_volume_and_only_the_first_counts(
     output = signin_attempt._Output(io.BufferedReader(_Reads(reads), buffer_size=4096))
     assert output.grouped.wait(5)
     assert output.group == group
+
+
+def test_signin_verdict_does_not_call_a_gh_failure_a_disturbed_account(tmp_path: Path) -> None:
+    import contextlib
+    from lib.account_settings import PairRequest
+    from tests.test_account_doctor import (
+        EMAIL_B,
+        ORG_B,
+        DoctorTransport,
+        framed,
+        poller_config,
+    )
+
+    config = poller_config(tmp_path)
+    machines = tmp_path / "machines.yml"
+    db = tmp_path / "orch.db"
+    transport = DoctorTransport()
+    runner = signin_attempt.Runner(
+        relay=signin_relay.LocalRelay(tmp_path / "spool", tmp_path / "relay"),
+        machines=machines,
+        db=db,
+        transport=transport,
+        repo="owner/factory",
+        clock=lambda: NOW,
+    )
+    device = config.device("pc")
+    assert device is not None
+    attempt = signin_broker.Attempt(
+        request=PairRequest(id="req-1", op="signin", account="claude-b", device="pc", actor="max", requested_at=NOW),
+        harness="claude",
+        device=device,
+        home=config.account_home("pc", "claude", "claude-b") or "",
+        previous="signed-out",
+        config=config,
+    )
+    before = runner._others(config, attempt, account_doctor.observe(config, transport, NOW, repo="owner/factory"))
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    outcome, new = runner._verdict(config, attempt, before, "exit")
+
+    assert (outcome.result, outcome.error, new) == ("failed", "signed-out", "signed-out")
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        row = connection.execute(
+            f"SELECT status, detail FROM {account_doctor.TABLE} WHERE account = 'claude-b' AND device = 'pc'"
+        ).fetchone()
+    assert row == ("signed-out", account_doctor.GH_NOT_LOGGED_IN)
+
+
+def test_signin_verdict_still_detects_real_disturbance_while_gh_is_broken(tmp_path: Path) -> None:
+    import contextlib
+    from lib.account_settings import PairRequest
+    from tests.test_account_doctor import (
+        EMAIL_B,
+        ORG_B,
+        DoctorTransport,
+        framed,
+        poller_config,
+    )
+
+    config = poller_config(tmp_path)
+    machines = tmp_path / "machines.yml"
+    db = tmp_path / "orch.db"
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    runner = signin_attempt.Runner(
+        relay=signin_relay.LocalRelay(tmp_path / "spool", tmp_path / "relay"),
+        machines=machines,
+        db=db,
+        transport=transport,
+        repo="owner/factory",
+        clock=lambda: NOW,
+    )
+    device = config.device("pc")
+    assert device is not None
+    attempt = signin_broker.Attempt(
+        request=PairRequest(id="req-2", op="signin", account="claude-b", device="pc", actor="max", requested_at=NOW),
+        harness="claude",
+        device=device,
+        home=config.account_home("pc", "claude", "claude-b") or "",
+        previous="signed-out",
+        config=config,
+    )
+    before = runner._others(config, attempt, account_doctor.observe(config, transport, NOW, repo="owner/factory"))
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply(org=ORG_C, email=EMAIL_C)),
+        (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)),
+        gh=(0, "error"),
+    )
+    outcome, new = runner._verdict(config, attempt, before, "exit")
+
+    assert (outcome.result, outcome.error, new) == ("mismatch", "disturbed-account", "mismatch")
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        held = connection.execute(f"SELECT account, device, reason FROM {account_doctor.HOLDS}").fetchall()
+    assert ("claude-default", "pc", account_doctor.GH_NOT_LOGGED_IN) in held
+    assert ("claude-b", "pc", account_doctor.GH_NOT_LOGGED_IN) in held

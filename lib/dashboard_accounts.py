@@ -56,6 +56,16 @@ def _sign_ins(connection: sqlite3.Connection) -> dict[tuple[str, str], _SignInRo
     return {(str(account), str(device)): tuple(rest) for account, device, *rest in rows}
 
 
+def _holds(connection: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    try:
+        rows = connection.execute(
+            f"SELECT account, device, reason FROM {account_doctor.HOLDS}"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {(str(account), str(device)): str(reason) for account, device, reason in rows}
+
+
 def doctor_statuses(connection: sqlite3.Connection) -> dict[tuple[str, str], str]:
     return {pair: row[0] for pair, row in _sign_ins(connection).items() if row[0] in _STATUSES}
 
@@ -72,7 +82,11 @@ def _same_login(detail: object, account_id: str, listed: frozenset[str]) -> list
     return sorted((named & listed) - {account_id})
 
 
-def _command(machines: MachinesConfig, device: str, account: Account) -> str | None:
+def _command(machines: MachinesConfig, device: str, account: Account, detail: object) -> str | None:
+    if detail == account_doctor.GH_NOT_LOGGED_IN:
+        return account_doctor.gh_login_command()
+    if detail == account_doctor.GH_CLI_NOT_FOUND:
+        return None
     if account.harness not in _DOCTORED:
         return None
     try:
@@ -86,6 +100,7 @@ def _signed_in_on(
     machines: MachinesConfig,
     account: Account,
     sign_ins: dict[tuple[str, str], _SignInRow],
+    holds: dict[tuple[str, str], str],
     listed: frozenset[str],
     freshness: dict[tuple[str, str], usage_readings.Freshness],
 ) -> list[dict]:
@@ -97,6 +112,7 @@ def _signed_in_on(
             (account.id, device.name), (None, None, None, None, None)
         )
         status = status if status in _STATUSES else None
+        status, detail = account_doctor.shown_status(status, detail, holds.get((account.id, device.name)))
         reading, age, reason = (
             freshness.get((account.id, device.name), usage_readings.UNREAD) if tracked else (None, None, None)
         )
@@ -109,7 +125,7 @@ def _signed_in_on(
             else None,
             "checked_at": epoch.cell(checked_at),
             "same_login_as": _same_login(detail, account.id, listed),
-            "command": None if status == "ok" else _command(machines, device.name, account),
+            "command": None if status == "ok" else _command(machines, device.name, account, detail),
             "login": device.login_for(account.harness),
             "reading": reading,
             "reading_age": age,
@@ -160,6 +176,7 @@ def read_accounts(
     listed = frozenset(account.id for account in accounts)
     declared = frozenset(account.id for account in machines.accounts)
     sign_ins = _sign_ins(connection)
+    holds = _holds(connection)
     stored = _stored(connection)
     windows = usage_readings.newest_by_account(stored, now)
     freshness = usage_readings.freshness_by_pair(stored, now)
@@ -181,7 +198,7 @@ def read_accounts(
             "max_jobs": account.max_jobs,
             "paused": account.paused,
             "read_only": read_only,
-            "signed_in_on": _signed_in_on(machines, account, sign_ins, listed, freshness),
+            "signed_in_on": _signed_in_on(machines, account, sign_ins, holds, listed, freshness),
             **{f"{window}_used": _used(readings.get(window), now) for window in usage_readings.WINDOWS},
             "headroom": usage_readings.headroom(list(readings.values()), now),
             "floor": device_pool.FLOOR,

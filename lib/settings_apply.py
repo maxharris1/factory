@@ -1157,15 +1157,17 @@ class Applier:
                 try:
                     error = blocked or self._logout(
                         device, harness, config.account_home(device.name, harness, request.account))
-                    account_doctor.run(connection, config, self.transport, self.clock(), self.repo,
-                                       deliberate=(request.account, device.name))
+                    rows = account_doctor.run(connection, config, self.transport, self.clock(), self.repo,
+                                              deliberate=(request.account, device.name))
                     new = _signin(connection, request)
                 finally:
                     account_doctor.release_pair(connection, request.account, device.name, request.id)
         except sqlite3.Error:
             return self._entry(request, FAILED, previous, "doctor-db")
-        if error is None and new != "signed-out":
-            error = "unreachable" if new == "unreachable" else "still-signed-in"
+        row = next((r for r in rows if (r.account, r.device) == (request.account, device.name)), None)
+        harness_new = None if row is None else account_doctor.harness_status(row)
+        if error is None and harness_new != "signed-out":
+            error = "unreachable" if harness_new == "unreachable" else "still-signed-in"
         entry = self._entry(request, FAILED if error else SIGNED_OUT, previous, error)
         return replace(entry, new=_clip(new))
 
