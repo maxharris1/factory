@@ -25,7 +25,7 @@ JOB_ID_ENV = "ORCH_JOB_ID"
 
 
 def check_handoff_command(argv: list[str], *, clock: Callable[[], float] = time.time) -> int:
-    parser = _Parser(prog="orch check-handoff", add_help=True)
+    parser = _Parser(prog="orch check-handoff")
     parser.add_argument("--job-id", default=None)
     parser.add_argument("--file", required=True)
     parser.add_argument("--db", default=None)

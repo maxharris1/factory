@@ -1677,3 +1677,165 @@ def test_check_handoff_resolves_metadata_before_stdin_and_documents_usage(
     assert "check-handoff [--job-id ID] --file PATH|- [--db PATH] [--brief PATH]" in cli.USAGE
     rc, out, err = _run_check(["--help"], capsys)
     assert rc == 0 and "orch check-handoff" in out and "--file" in out and err == ""
+
+
+@pytest.mark.parametrize(
+    "brief",
+    [
+        _brief_doc(["- job id: job-42"], {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}}),
+        _brief_doc(["- job id: job-42"], {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": '{"risk": ["low"]}'}),
+        _brief_doc(["- job id: job-42"], {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": {"level": "low"}}}),
+        _brief_doc(["- job id: job-42"], '{"a":' * 10_000 + "1" + "}" * 10_000),
+        _brief_doc(
+            ["- job id: job-42"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": '{"a":' * 10_000 + "1" + "}" * 10_000},
+        ),
+    ],
+    ids=["risk-list-dict", "risk-list-json-str", "risk-dict", "deep-job-data-json", "deep-detail-json"],
+)
+def test_expected_from_brief_rejects_invalid_nested_metadata_and_deep_json(brief: str) -> None:
+    with pytest.raises(ExpectedError):
+        expected_from_brief(brief, "job-42")
+
+
+def test_expected_from_db_rejects_invalid_nested_detail_and_nul_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"risk": ["low"]})),
+        dedupe_key="k-bad-risk",
+    )
+    with pytest.raises(ExpectedError):
+        expected_from_db(db_path, job.id)
+    with pytest.raises(ExpectedError):
+        expected_from_db(Path("bad\x00db"), job.id)
+
+
+def test_resolve_expected_falls_back_from_invalid_db_metadata_and_nul_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    db_job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"risk": ["low"]})),
+        dedupe_key="k-bad-db-fallback",
+    )
+    clean_job = replace(db_job, request=replace(db_job.request, detail=json.dumps({"pr_number": 77})))
+    clean_brief = tmp_path / "clean.md"
+    clean_brief.write_text(
+        render_brief(clean_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    assert resolve_expected(db_job.id, db=db_path, brief=clean_brief).pr == 77
+    assert resolve_expected(db_job.id, db=Path("bad\x00db"), brief=clean_brief).pr == 77
+
+    bad_brief = tmp_path / "bad.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {db_job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ExpectedError) as exc_info:
+        resolve_expected(db_job.id, db=db_path, brief=bad_brief)
+    assert "db:" in str(exc_info.value) and "brief:" in str(exc_info.value)
+
+
+def test_check_handoff_invalid_nested_metadata_and_db_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"risk": ["low"]})
+    handoff = tmp_path / "ready.md"
+    handoff.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    clean_job = replace(job, request=replace(job.request, detail=json.dumps({"pr_number": 7})))
+    clean_brief = tmp_path / "clean-brief.md"
+    clean_brief.write_text(
+        render_brief(clean_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(handoff), "--brief", str(bad_brief)], capsys)
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: ")
+
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path)], capsys)
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: ")
+
+    assert _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(clean_brief)], capsys
+    ) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_JOB_ID", job.id)
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    monkeypatch.setenv("ORCH_JOB_BRIEF", str(clean_brief))
+    assert _run_check(["--file", str(handoff)], capsys) == (0, "ok\n", "")
+
+    rc, out, err = _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(bad_brief)], capsys
+    )
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: ")
+    assert "db:" in err and "brief:" in err
+
+
+def test_check_handoff_subprocess_invalid_nested_metadata_and_db_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"risk": ["low"]})),
+        dedupe_key="k-subproc-bad-risk",
+    )
+    handoff = tmp_path / "ready.md"
+    handoff.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    clean_job = replace(job, request=replace(job.request, detail=json.dumps({"pr_number": 7})))
+    clean_brief = tmp_path / "clean-brief.md"
+    clean_brief.write_text(
+        render_brief(clean_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+
+    base_env = {k: v for k, v in os.environ.items() if k not in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF")}
+    orch = Path(__file__).resolve().parent.parent / "bin" / "orch"
+
+    def run_cli(argv: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**base_env, **(extra_env or {})}
+        return subprocess.run(
+            [sys.executable, str(orch), "check-handoff", *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    for name, argv in [
+        ("brief-only", ["--job-id", job.id, "--file", str(handoff), "--brief", str(bad_brief)]),
+        ("db-only", ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path)]),
+    ]:
+        proc = run_cli(argv)
+        assert proc.returncode == 2 and proc.stdout == "", name
+        assert len(proc.stderr.splitlines()) == 1 and proc.stderr.startswith("orch check-handoff: "), name
+        assert "Traceback" not in proc.stderr, name
+
+    flags_ok = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(clean_brief)])
+    assert flags_ok.returncode == 0 and flags_ok.stdout == "ok\n" and flags_ok.stderr == ""
+
+    env_ok = run_cli(
+        ["--file", str(handoff)],
+        {"ORCH_JOB_ID": job.id, "ORCH_DB": str(db_path), "ORCH_JOB_BRIEF": str(clean_brief)},
+    )
+    assert env_ok.returncode == 0 and env_ok.stdout == "ok\n" and env_ok.stderr == ""
+
+    both_bad = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(bad_brief)])
+    assert both_bad.returncode == 2 and both_bad.stdout == ""
+    assert len(both_bad.stderr.splitlines()) == 1 and both_bad.stderr.startswith("orch check-handoff: ")
+    assert "db:" in both_bad.stderr and "brief:" in both_bad.stderr and "Traceback" not in both_bad.stderr
