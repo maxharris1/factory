@@ -9,10 +9,11 @@ from pathlib import Path
 import pytest
 
 from lib.brief import render_brief
-from lib.dispatch.followups import FollowupReadClient, Followups
+from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.schema import StateSchema
+from lib.dispatch.types import Comment, TrackedTicket
 from lib.eval_report import build_metrics
-from lib.factory_md import parse_factory_context
+from lib.factory_md import FactoryConfig, parse_factory_context
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
     DEFAULT_FOLLOWUP_INTAKE_LABEL,
@@ -2058,3 +2059,718 @@ def test_schema_migrates_followup_filings_check_preserving_rows_and_eval_counts(
             (REPO,),
         ).fetchone()
         assert (row["status"], row["addition"]) == ("auto_closed", None)
+
+
+class _RecordingPort(_StubPort):
+    def __init__(
+        self,
+        projects: Sequence[Project] = (),
+        actions: object | None = None,
+    ) -> None:
+        super().__init__(projects)
+        self._actions = actions
+        self.exceptions: list[tuple[str, str, str, str]] = []
+        self.wakes: list[tuple[str, str, str]] = []
+
+    def _review_actions(self, ticket: object) -> object:
+        if self._actions is None:
+            raise AssertionError("no review actions configured")
+        return self._actions
+
+    def record_poll_exception(
+        self, repo: str, ticket_id: str, exc: BaseException, *, prefix: str = ""
+    ) -> None:
+        self.exceptions.append((repo, ticket_id, prefix, type(exc).__name__))
+
+    def wake_grok_once(
+        self,
+        ticket: TrackedTicket,
+        *,
+        reason: str,
+        source_comment_id: str,
+        detail: str,
+        head: str | None = None,
+        once_key: str | None = None,
+    ) -> None:
+        del detail, head, once_key
+        self.wakes.append((ticket.repo, ticket.ticket_id, f"{reason}:{source_comment_id}"))
+
+
+class _FakeFollowupClient(_FakeReader):
+    def __init__(
+        self,
+        *,
+        issues: dict[tuple[str, int], FollowupIssueSnapshot | BaseException] | None = None,
+        comments: dict[tuple[str, int], Sequence[FollowupIssueComment] | BaseException] | None = None,
+        open_tickets: dict[str, Sequence[OpenTicketRef] | BaseException] | None = None,
+        writer_login: str = "factory-bot",
+        writer_type: str | None = "User",
+    ) -> None:
+        super().__init__(issues=issues, comments=comments, open_tickets=open_tickets)
+        self.writer_login = writer_login
+        self.writer_type = writer_type
+        self.issue_reads: list[tuple[str, int]] = []
+        self.posted_comments: list[tuple[str, int, str, str]] = []
+        self.closed_issues: list[tuple[str, int, str | None, bool]] = []
+        self.comment_errors: dict[tuple[str, int], BaseException] = {}
+        self.close_errors: dict[tuple[str, int], BaseException] = {}
+        self.on_issue_read: dict[tuple[str, int], list[object]] = {}
+        self._next_comment_id = 9000
+
+    def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot:
+        key = (repo.lower(), number)
+        self.issue_reads.append(key)
+        callbacks = self.on_issue_read.get(key)
+        if callbacks:
+            hook = callbacks.pop(0)
+            if callable(hook):
+                hook()
+        return super().read_followup_issue(repo, number)
+
+    def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str:
+        key = (repo.lower(), number)
+        err = self.comment_errors.pop(key, None)
+        if err is not None:
+            raise err
+        existing = list(self.comments.get(key, ()))
+        for item in existing:
+            if marker in item.body.splitlines() and item.author == self.writer_login:
+                return item.id
+        self._next_comment_id += 1
+        comment_id = str(self._next_comment_id)
+        existing.append(
+            FollowupIssueComment(
+                id=comment_id,
+                author=self.writer_login,
+                author_type=self.writer_type,
+                body=body,
+                created_at=NOW,
+            )
+        )
+        self.comments[key] = tuple(existing)
+        snap = self.issues.get(key)
+        if isinstance(snap, FollowupIssueSnapshot) and snap.comment_count is not None:
+            self.issues[key] = FollowupIssueSnapshot(
+                repo=snap.repo,
+                number=snap.number,
+                state=snap.state,
+                is_pull_request=snap.is_pull_request,
+                title=snap.title,
+                body=snap.body,
+                labels=snap.labels,
+                created_at=snap.created_at,
+                author=snap.author,
+                author_type=snap.author_type,
+                comment_count=len(existing),
+            )
+        self.posted_comments.append((repo.lower(), number, body, marker))
+        return comment_id
+
+    def close_issue(
+        self, repo: str, number: int, comment: str | None, *, completed: bool = False
+    ) -> None:
+        key = (repo.lower(), number)
+        err = self.close_errors.pop(key, None)
+        if err is not None:
+            raise err
+        self.closed_issues.append((repo.lower(), number, comment, completed))
+        snap = self.issues.get(key)
+        if isinstance(snap, FollowupIssueSnapshot):
+            self.issues[key] = FollowupIssueSnapshot(
+                repo=snap.repo,
+                number=snap.number,
+                state="closed",
+                is_pull_request=snap.is_pull_request,
+                title=snap.title,
+                body=snap.body,
+                labels=snap.labels,
+                created_at=snap.created_at,
+                author=snap.author,
+                author_type=snap.author_type,
+                comment_count=snap.comment_count,
+            )
+
+
+def _make_sweep_followups(
+    tmp_path: Path,
+    *,
+    now: float = NOW,
+    projects: Sequence[Project] = (),
+    actions: object | None = None,
+) -> tuple[Followups, Path, _RecordingPort]:
+    db_path = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db_path, clock=lambda: now)
+
+    def connect() -> sqlite3.Connection:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    StateSchema(state_path=db_path, connect=connect).initialize()
+    port = _RecordingPort(projects, actions=actions)
+    return Followups(queue=queue, connect=connect, port=port), db_path, port
+
+
+def _filing_statuses(db_path: Path) -> list[tuple[str, str, int | None, str]]:
+    with sqlite3.connect(db_path) as conn:
+        return [
+            (str(r[0]), str(r[1]), r[2], str(r[3]))
+            for r in conn.execute(
+                """
+                SELECT ticket_id, comment_id, issue_number, status
+                FROM followup_filings
+                ORDER BY ticket_id, comment_id
+                """
+            ).fetchall()
+        ]
+
+
+def test_sweep_closes_eligible_multi_verdict_issue_once_and_leaves_neighbour_untouched(
+    tmp_path: Path,
+) -> None:
+    followups, db_path, _port = _make_sweep_followups(tmp_path, now=NOW)
+    title_1, body_1, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
+    title_2, body_2, addition_2 = _followup_payload(pr=42, round_number=5, comment_id="1002")
+    _insert_filing(
+        db_path, ticket_id="42", comment_id="1001", round_number=4, title=title_1, body=body_1, issue_number=300
+    )
+    _insert_filing(
+        db_path,
+        ticket_id="42",
+        comment_id="1002",
+        round_number=5,
+        title=title_2,
+        body=body_2,
+        issue_number=300,
+        addition=addition_2,
+    )
+    title_young, body_young = _insert_filing(
+        db_path, ticket_id="43", comment_id="1003", issue_number=301
+    )
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(number=300, title=title_1, body=body_1, created_at=STALE_AT),
+            (REPO, 301): _snapshot(number=301, title=title_young, body=body_young, created_at=STALE_AT + 1),
+        },
+        comments={
+            (REPO, 300): (
+                FollowupIssueComment("50", "factory-bot", "User", addition_2, STALE_AT + 10),
+            )
+        },
+    )
+    assert isinstance(client, FollowupWriteClient)
+
+    result = followups.sweep(client, client, now=NOW)
+
+    assert result.ran is True
+    assert result.complete is True
+    assert result.closed == (FollowupCloseOutcome(REPO, 300, "closed", 2),)
+    assert result.reconciled == ()
+    assert [(d.group.issue_number, d.reason) for d in result.preserved] == [(301, "too-young")]
+    assert len(client.posted_comments) == 1
+    repo, num, body, marker = client.posted_comments[0]
+    assert (repo, num) == (REPO, 300)
+    assert body == auto_close_comment(REPO, 300)
+    assert marker == auto_close_marker(REPO, 300)
+    assert client.closed_issues == [(REPO, 300, None, False)]
+    assert _filing_statuses(db_path) == [
+        ("42", "1001", 300, "auto_closed"),
+        ("42", "1002", 300, "auto_closed"),
+        ("43", "1003", 301, "commented"),
+    ]
+
+    rerun = followups.sweep(client, client, now=NOW)
+    assert rerun.complete is True
+    assert rerun.closed == ()
+    assert len(client.posted_comments) == 1
+    assert len(client.closed_issues) == 1
+
+
+def test_sweep_refreshes_guards_immediately_before_writing(tmp_path: Path) -> None:
+    followups, db_path, _port = _make_sweep_followups(tmp_path, now=NOW)
+    title_lbl, body_lbl = _insert_filing(db_path, ticket_id="41", comment_id="411", issue_number=300)
+    title_cmt, body_cmt = _insert_filing(db_path, ticket_id="42", comment_id="421", issue_number=301)
+    title_db, body_db = _insert_filing(db_path, ticket_id="43", comment_id="431", issue_number=302)
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(number=300, title=title_lbl, body=body_lbl, created_at=STALE_AT),
+            (REPO, 301): _snapshot(number=301, title=title_cmt, body=body_cmt, created_at=STALE_AT),
+            (REPO, 302): _snapshot(number=302, title=title_db, body=body_db, created_at=STALE_AT),
+        }
+    )
+
+    def add_ready_label() -> None:
+        client.issues[(REPO, 300)] = _snapshot(
+            number=300, title=title_lbl, body=body_lbl, labels=("factory:ready",), created_at=STALE_AT
+        )
+
+    def add_human_comment() -> None:
+        client.comments[(REPO, 301)] = (
+            FollowupIssueComment("77", "alice", "User", "Wait, keeping this.", NOW - 5),
+        )
+
+    def add_pending_filing() -> None:
+        _insert_filing(
+            db_path,
+            ticket_id="43",
+            comment_id="432",
+            round_number=5,
+            status="pending",
+            issue_number=None,
+        )
+
+    client.on_issue_read[(REPO, 300)] = [None, add_ready_label]
+    client.on_issue_read[(REPO, 301)] = [None, add_human_comment]
+    client.on_issue_read[(REPO, 302)] = [None, add_pending_filing]
+
+    result = followups.sweep(client, client, now=NOW)
+
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert result.closed == ()
+    assert {d.group.issue_number: d.reason for d in result.preserved} == {
+        300: "promotion-label",
+        301: "human-comment",
+    }
+    assert [(d.issue_number, d.reason) for d in result.deferred] == [(302, "unfinished-filing")]
+    assert result.complete is False
+    assert _filing_statuses(db_path) == [
+        ("41", "411", 300, "commented"),
+        ("42", "421", 301, "commented"),
+        ("43", "431", 302, "commented"),
+        ("43", "432", None, "pending"),
+    ]
+
+
+def test_sweep_crash_recovery_after_comment_and_after_close_including_github_actions(
+    tmp_path: Path,
+) -> None:
+    followups, db_path, _port = _make_sweep_followups(tmp_path, now=NOW)
+    title_1, body_1, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
+    title_2, body_2, addition_2 = _followup_payload(pr=42, round_number=5, comment_id="1002")
+    _insert_filing(db_path, ticket_id="42", comment_id="1001", title=title_1, body=body_1, issue_number=300)
+    _insert_filing(
+        db_path,
+        ticket_id="42",
+        comment_id="1002",
+        round_number=5,
+        title=title_2,
+        body=body_2,
+        issue_number=300,
+        addition=addition_2,
+    )
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(
+                number=300, title=title_1, body=body_1, author="shared-ops", author_type="User"
+            )
+        },
+        writer_login="shared-ops",
+        writer_type="User",
+    )
+    client.close_errors[(REPO, 300)] = SystemExit("crash after comment before close")
+
+    with pytest.raises(SystemExit, match="crash after comment"):
+        followups.sweep(client, client, now=NOW)
+
+    assert len(client.posted_comments) == 1
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [
+        ("42", "1001", 300, "commented"),
+        ("42", "1002", 300, "commented"),
+    ]
+
+    recovered = followups.sweep(client, client, now=NOW + 60)
+    assert recovered.complete is True
+    assert recovered.closed == (FollowupCloseOutcome(REPO, 300, "closed", 2),)
+    assert len(client.posted_comments) == 1
+    assert client.closed_issues == [(REPO, 300, None, False)]
+    assert _filing_statuses(db_path) == [
+        ("42", "1001", 300, "auto_closed"),
+        ("42", "1002", 300, "auto_closed"),
+    ]
+
+    human_dir = tmp_path / "shared-human"
+    human_dir.mkdir()
+    human_followups, human_db, _ = _make_sweep_followups(human_dir, now=NOW)
+    h_title, h_body = _insert_filing(human_db, ticket_id="44", comment_id="441", issue_number=301)
+    human_client = _FakeFollowupClient(
+        issues={
+            (REPO, 301): _snapshot(
+                number=301, title=h_title, body=h_body, author="shared-ops", author_type="User"
+            )
+        },
+        writer_login="shared-ops",
+        writer_type="User",
+    )
+    human_client.close_errors[(REPO, 301)] = SystemExit("crash before close")
+    with pytest.raises(SystemExit):
+        human_followups.sweep(human_client, human_client, now=NOW)
+
+    human_client.comments[(REPO, 301)] = (
+        *human_client.comments[(REPO, 301)],
+        FollowupIssueComment("9999", "shared-ops", "User", "Actually keep this open.", NOW + 30),
+    )
+    human_retry = human_followups.sweep(human_client, human_client, now=NOW + 60)
+    assert human_retry.complete is True
+    assert human_retry.closed == ()
+    assert [(d.group.issue_number, d.reason) for d in human_retry.preserved] == [
+        (301, "human-comment")
+    ]
+    assert human_client.closed_issues == []
+    assert _filing_statuses(human_db) == [("44", "441", 301, "commented")]
+
+    reconcile_dir = tmp_path / "reconcile"
+    reconcile_dir.mkdir()
+    rec_followups, rec_db, _ = _make_sweep_followups(reconcile_dir, now=NOW)
+    r_title, r_body = _insert_filing(rec_db, ticket_id="45", comment_id="451", issue_number=302)
+    _insert_filing(rec_db, ticket_id="45", comment_id="452", round_number=5, title=r_title, body=r_body, issue_number=302)
+    rec_client = _FakeFollowupClient(
+        issues={
+            (REPO, 302): _snapshot(
+                number=302,
+                state="closed",
+                title=r_title,
+                body=r_body,
+                author="shared-ops",
+                author_type="User",
+            )
+        },
+        comments={
+            (REPO, 302): (
+                FollowupIssueComment(
+                    "8001", "shared-ops", "User", auto_close_comment(REPO, 302), NOW - 10
+                ),
+            )
+        },
+    )
+    rec_result = rec_followups.sweep(rec_client, rec_client, now=NOW)
+    assert rec_result.complete is True
+    assert rec_result.closed == ()
+    assert rec_result.reconciled == (FollowupCloseOutcome(REPO, 302, "reconciled", 2),)
+    assert rec_client.posted_comments == []
+    assert rec_client.closed_issues == []
+    assert _filing_statuses(rec_db) == [
+        ("45", "451", 302, "auto_closed"),
+        ("45", "452", 302, "auto_closed"),
+    ]
+
+    gh_dir = tmp_path / "gh-crash"
+    gh_dir.mkdir()
+    gh_followups, gh_db, _ = _make_sweep_followups(gh_dir, now=NOW)
+    g_title, g_body = _insert_filing(gh_db, ticket_id="46", comment_id="461", issue_number=303)
+    state = {"closed": False, "comments": [], "crash_on_close": True, "posts": 0, "patches": 0}
+
+    def scripted_gh(argv: Sequence[str], timeout: float) -> GhResult:
+        assert timeout > 0
+        rest = tuple(argv[len(GH) :])
+        assert rest[0] == "api"
+        args = rest[1:]
+        if args == ("user",):
+            return GhResult(0, json.dumps({"login": "shared-ops"}), "")
+        if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+            open_list = [] if state["closed"] else [{"number": 303, "body": g_body}]
+            return GhResult(0, json.dumps(open_list), "")
+        if args == (f"repos/{REPO}/issues/303",):
+            return GhResult(
+                0,
+                json.dumps(
+                    _issue_json(
+                        number=303,
+                        state="closed" if state["closed"] else "open",
+                        title=g_title,
+                        body=g_body,
+                        author="shared-ops",
+                        author_type="User",
+                        comments=len(state["comments"]),
+                    )
+                ),
+                "",
+            )
+        if args == ("--paginate", f"repos/{REPO}/issues/303/comments?per_page=100"):
+            return GhResult(0, json.dumps(state["comments"]), "")
+        if args[:3] == ("-X", "POST", f"repos/{REPO}/issues/303/comments"):
+            state["posts"] += 1
+            posted_body = args[4].removeprefix("body=")
+            cid = 700 + state["posts"]
+            state["comments"].append(
+                {
+                    "id": cid,
+                    "user": {"login": "shared-ops", "type": "User"},
+                    "body": posted_body,
+                    "created_at": _iso(NOW),
+                }
+            )
+            return GhResult(0, json.dumps({"id": cid}), "")
+        if args[:3] == ("-X", "PATCH", f"repos/{REPO}/issues/303"):
+            if state["crash_on_close"]:
+                state["crash_on_close"] = False
+                raise SystemExit("simulated crash before close")
+            state["patches"] += 1
+            state["closed"] = True
+            return GhResult(0, json.dumps({"state": "closed"}), "")
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    actions = GitHubReviewActions(runner=scripted_gh)
+    assert isinstance(actions, FollowupWriteClient)
+    with pytest.raises(SystemExit, match="simulated crash before close"):
+        gh_followups.sweep(actions, actions, now=NOW)
+    assert state["posts"] == 1
+    assert state["patches"] == 0
+
+    gh_retry = gh_followups.sweep(actions, actions, now=NOW + 30)
+    assert gh_retry.complete is True
+    assert gh_retry.closed == (FollowupCloseOutcome(REPO, 303, "closed", 1),)
+    assert state["posts"] == 1
+    assert state["patches"] == 1
+    assert _filing_statuses(gh_db) == [("46", "461", 303, "auto_closed")]
+
+
+def test_sweep_leaves_manually_closed_issues_alone_with_zero_writes(tmp_path: Path) -> None:
+    followups, db_path, _port = _make_sweep_followups(tmp_path, now=NOW)
+    title_0, body_0 = _insert_filing(db_path, ticket_id="51", comment_id="511", issue_number=310)
+    title_1, body_1 = _insert_filing(db_path, ticket_id="52", comment_id="521", issue_number=311)
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 310): FollowupIssueSnapshot(
+                repo=REPO,
+                number=310,
+                state="closed",
+                is_pull_request=False,
+                title=title_0,
+                body=body_0,
+                labels=(),
+                created_at=STALE_AT,
+                author="factory-bot",
+                author_type="User",
+                comment_count=0,
+            ),
+            (REPO, 311): FollowupIssueSnapshot(
+                repo=REPO,
+                number=311,
+                state="closed",
+                is_pull_request=False,
+                title=title_1,
+                body=body_1,
+                labels=(),
+                created_at=STALE_AT,
+                author="factory-bot",
+                author_type="User",
+                comment_count=2,
+            ),
+        },
+        comments={
+            (REPO, 311): (
+                FollowupIssueComment("1", "alice", "User", "Fixed elsewhere.", STALE_AT + 10),
+                FollowupIssueComment("2", "alice", "User", auto_close_comment(REPO, 311), STALE_AT + 20),
+            )
+        },
+    )
+
+    result = followups.sweep(client, client, now=NOW)
+
+    assert result.complete is True
+    assert result.closed == ()
+    assert result.reconciled == ()
+    assert {d.group.issue_number: d.reason for d in result.preserved} == {
+        310: "closed",
+        311: "closed",
+    }
+    assert (REPO, 310) not in client.comment_reads
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [
+        ("51", "511", 310, "commented"),
+        ("52", "521", 311, "commented"),
+    ]
+
+
+def test_reopened_with_factory_ready_stays_open_and_auto_closed_issue_is_not_reused(
+    tmp_path: Path,
+) -> None:
+    class _ParkActions:
+        def __init__(self) -> None:
+            self.filed: list[tuple[str, str]] = []
+            self.additions: list[tuple[int, str]] = []
+            self.links: list[tuple[str, str]] = []
+
+        def open_issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...] | None:
+            del ticket, number
+            return ()
+
+        def file_issue(
+            self,
+            ticket: TrackedTicket,
+            title: str,
+            body: str,
+            labels: tuple[str, ...],
+            marker: str,
+            since: float,
+        ) -> int:
+            del ticket, labels, marker, since
+            self.filed.append((title, body))
+            return 350
+
+        def comment_on_issue_once(
+            self, ticket: TrackedTicket, number: int, body: str, marker: str
+        ) -> None:
+            del ticket, marker
+            self.additions.append((number, body))
+
+        def comment_once(self, ticket: TrackedTicket, body: str, marker: str) -> None:
+            del ticket
+            self.links.append((body, marker))
+
+    park_actions = _ParkActions()
+    followups, db_path, _port = _make_sweep_followups(tmp_path, now=NOW, actions=park_actions)
+    title_1, body_1 = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    client = _FakeFollowupClient(
+        issues={(REPO, 300): _snapshot(number=300, title=title_1, body=body_1, created_at=STALE_AT)}
+    )
+
+    first = followups.sweep(client, client, now=NOW)
+    assert first.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
+
+    client.issues[(REPO, 300)] = _snapshot(
+        number=300,
+        state="open",
+        title=title_1,
+        body=body_1,
+        labels=("factory:ready",),
+        created_at=STALE_AT,
+    )
+    after_reopen = followups.sweep(client, client, now=NOW + FOLLOWUP_SWEEP_SECONDS)
+    assert after_reopen.complete is True
+    assert after_reopen.closed == ()
+    assert len(client.closed_issues) == 1
+
+    title_commented, body_commented = _insert_filing(
+        db_path, ticket_id="49", comment_id="4901", issue_number=349
+    )
+    client.issues[(REPO, 349)] = _snapshot(
+        number=349,
+        state="open",
+        title=title_commented,
+        body=body_commented,
+        labels=("factory:ready",),
+        created_at=STALE_AT,
+    )
+    reopened_commented = followups.sweep(client, client, now=NOW + FOLLOWUP_SWEEP_SECONDS)
+    assert reopened_commented.complete is True
+    assert reopened_commented.closed == ()
+    assert [(d.group.issue_number, d.reason) for d in reopened_commented.preserved] == [
+        (349, "promotion-label")
+    ]
+    assert len(client.closed_issues) == 1
+
+    factory = FactoryConfig(
+        base_branch="main",
+        tickets="github",
+        builder_harness="claude",
+        reviewer_harness="codex",
+        rounds_low=1,
+        rounds_high=3,
+        verify="none",
+        ship="merge",
+        skills=(),
+        followup_from_round=4,
+    )
+    pr_ticket = TrackedTicket(
+        repo=REPO,
+        ticket_id="42",
+        factory=factory,
+        comments=(),
+        current_head="a" * 40,
+        ci={},
+        risk="low",
+        pr_number="42",
+        intake_label="factory:ready",
+    )
+    verdict_comment = Comment(
+        id="1002",
+        author="codex-login",
+        body=(
+            "<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round=5/5 head=aaaaaaa verdict=APPROVE risk=low -->\n"
+            "1. [follow-up] lib/x.py:5 new follow-up finding.\n"
+        ),
+        created_at=NOW + 100,
+        url=f"https://github.com/{REPO}/pull/42#issuecomment-1002",
+    )
+    with followups.connect() as conn:
+        followups.record(conn, pr_ticket, verdict_comment, round_number=5)
+        conn.commit()
+    followups.park(pr_ticket)
+
+    assert len(park_actions.filed) == 1
+    assert park_actions.additions == []
+    assert _filing_statuses(db_path) == [
+        ("42", "1001", 300, "auto_closed"),
+        ("42", "1002", 350, "commented"),
+        ("49", "4901", 349, "commented"),
+    ]
+
+
+def test_sweep_if_due_persists_weekly_cadence_and_retry_backoff_on_failures(
+    tmp_path: Path,
+) -> None:
+    followups, db_path, port = _make_sweep_followups(tmp_path, now=NOW)
+    title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    client = _FakeFollowupClient(
+        issues={(REPO, 300): _snapshot(number=300, title=title, body=body, created_at=STALE_AT)},
+        open_tickets={REPO: RuntimeError("gh timeout")},
+    )
+
+    fail_1 = followups.sweep_if_due(client, client, now=NOW)
+    assert fail_1.ran is True
+    assert fail_1.complete is False
+    assert fail_1.dependency_error is not None
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+    sched_1 = followups.sweep_schedule()
+    assert sched_1 == FollowupSweepSchedule(
+        last_completed_at=None,
+        retry_at=NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS,
+        failures=1,
+    )
+
+    reads_before = len(client.open_ticket_reads)
+    skipped = followups.sweep_if_due(client, client, now=NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS - 1)
+    assert skipped.ran is False
+    assert len(client.open_ticket_reads) == reads_before
+
+    client.open_tickets = None
+    client.close_errors[(REPO, 300)] = RuntimeError("502 Bad Gateway")
+    t_retry_1 = NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+    fail_2 = followups.sweep_if_due(client, client, now=t_retry_1)
+    assert fail_2.ran is True
+    assert fail_2.complete is False
+    assert [(d.issue_number, d.reason) for d in fail_2.deferred] == [(300, "write-error")]
+    assert port.exceptions == [(REPO, "300", "followup-sweep: ", "RuntimeError")]
+    sched_2 = followups.sweep_schedule()
+    assert sched_2 == FollowupSweepSchedule(
+        last_completed_at=None,
+        retry_at=t_retry_1 + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS * 2,
+        failures=2,
+    )
+
+    t_retry_2 = t_retry_1 + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS * 2
+    ok = followups.sweep_if_due(client, client, now=t_retry_2)
+    assert ok.ran is True
+    assert ok.complete is True
+    assert ok.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
+    assert followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=t_retry_2, retry_at=None, failures=0
+    )
+
+    reads_after_ok = len(client.open_ticket_reads)
+    not_due = followups.sweep_if_due(client, client, now=t_retry_2 + FOLLOWUP_SWEEP_SECONDS - 1)
+    assert not_due.ran is False
+    assert len(client.open_ticket_reads) == reads_after_ok
+
+    next_week = followups.sweep_if_due(client, client, now=t_retry_2 + FOLLOWUP_SWEEP_SECONDS)
+    assert next_week.ran is True
+    assert next_week.complete is True
+    assert followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=t_retry_2 + FOLLOWUP_SWEEP_SECONDS, retry_at=None, failures=0
+    )
