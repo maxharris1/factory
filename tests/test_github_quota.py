@@ -1,6 +1,9 @@
 import base64
 import json
+import subprocess
 import threading
+from dataclasses import replace
+from typing import Literal
 
 import pytest
 
@@ -915,3 +918,228 @@ def test_cycle_end_reports_core_after_unchanged_rate_limit_probe_in_next_cycle()
     quota.source.github.pull_states("acme/widgets", ["7"])
     second_line = clock.end()
     assert second_line.endswith("; core 1200/5000 resets 14m"), second_line
+
+
+def _overlap_after_external_call(
+    *,
+    report_kind: Literal["200", "304", "probe"] = "200",
+    same_cycle: bool = False,
+    concurrent_write: bool = False,
+    headerless_sent_first: bool = False,
+    headerless_finishes_first: bool = False,
+) -> None:
+    quota = Quota()
+    reset = int(WALL + 900)
+    remaining = RATE_PAUSE_REMAINING + (3 if report_kind == "200" else 2)
+    seen(
+        quota,
+        remaining,
+        reset_in=900,
+        etag='"v1"' if report_kind == "304" else None,
+    )
+
+    remaining -= 1
+    if not same_cycle:
+        quota.wall += 61
+        quota.source.begin_cycle()
+
+    lock = threading.Lock()
+    first_sent = threading.Event()
+    second_sent = threading.Event()
+    other_may_charge = threading.Event()
+    report_observed = threading.Event()
+    other_finished = threading.Event()
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def racing_runner(argv, timeout):
+        nonlocal remaining
+        del timeout
+        if report_kind == "probe" and "rate_limit" in argv:
+            if headerless_sent_first:
+                second_sent.set()
+            else:
+                first_sent.set()
+                assert second_sent.wait(5), "overlapping call was never sent"
+            with lock:
+                left = remaining
+            other_may_charge.set()
+            if headerless_finishes_first:
+                assert other_finished.wait(5), "overlapping call never finished"
+            return GhResult(
+                0,
+                json.dumps(
+                    {"resources": {"core": {"limit": 5000, "remaining": left, "reset": reset}}}
+                ),
+                "",
+            )
+        if any("/contents/factory.md" in part for part in argv):
+            if headerless_sent_first:
+                second_sent.set()
+            else:
+                first_sent.set()
+                assert second_sent.wait(5), "overlapping call was never sent"
+            with lock:
+                if report_kind == "200":
+                    remaining -= 1
+                left = remaining
+            other_may_charge.set()
+            if headerless_finishes_first:
+                assert other_finished.wait(5), "overlapping call never finished"
+            if report_kind == "304":
+                return response(
+                    304,
+                    "",
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=left,
+                    X_RateLimit_Reset=reset,
+                )
+            return response(
+                200,
+                FACTORY_BODY,
+                X_RateLimit_Limit=5000,
+                X_RateLimit_Remaining=left,
+                X_RateLimit_Reset=reset,
+            )
+        if any("/pulls/8" in part or "/issues/8/comments" in part for part in argv):
+            if headerless_sent_first:
+                first_sent.set()
+                assert second_sent.wait(5), "reporting call was never sent"
+            else:
+                second_sent.set()
+            assert other_may_charge.wait(5), "reporting call never reached the server"
+            with lock:
+                remaining -= 1
+            if not headerless_finishes_first:
+                assert report_observed.wait(5), "reporting call never finished"
+            return GhResult(0, "{}" if concurrent_write else pull_json, "")
+        if any("/pulls/9" in part for part in argv):
+            with lock:
+                remaining -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    quota.source.gh_runner = racing_runner
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            first_sent.set()
+            second_sent.set()
+            other_may_charge.set()
+            report_observed.set()
+            other_finished.set()
+
+    if report_kind == "probe":
+        report_action = lambda: quota.source._probe_rate_window(None)
+    elif same_cycle:
+        other_project = replace(config().projects[0], repo="acme/other")
+        report_action = lambda: quota.source.factory_context(other_project)
+    else:
+        report_action = quota.read_factory
+
+    other_action = (
+        (lambda: quota.source.github.post_issue_comment("acme/widgets", 8, "hello"))
+        if concurrent_write
+        else (lambda: quota.source.github.pull_head("acme/widgets", "8"))
+    )
+    report_thread = threading.Thread(target=run_worker, args=(report_action,))
+    other_thread = threading.Thread(target=run_worker, args=(other_action,))
+    first_thread, second_thread = (
+        (other_thread, report_thread) if headerless_sent_first else (report_thread, other_thread)
+    )
+    first_thread.start()
+    assert first_sent.wait(5), "first concurrent call never started"
+    second_thread.start()
+    if headerless_finishes_first:
+        other_thread.join(5)
+        assert not other_thread.is_alive(), "overlapping call hung"
+        other_finished.set()
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting call hung"
+    else:
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting call hung"
+        report_observed.set()
+        other_thread.join(5)
+        assert not other_thread.is_alive(), "overlapping call hung"
+    assert not errors, errors
+    assert remaining == RATE_PAUSE_REMAINING
+
+    with pytest.raises(QuotaDeferred):
+        quota.source.github.pull_head("acme/widgets", "9")
+    assert remaining == RATE_PAUSE_REMAINING
+
+
+def test_stale_anchor_with_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call()
+
+
+def test_same_cycle_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call(same_cycle=True)
+
+
+def test_stale_anchor_304_with_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call(report_kind="304")
+
+
+def test_stale_anchor_probe_with_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call(report_kind="probe")
+
+
+def test_stale_anchor_with_external_call_and_overlapping_write_defers_at_floor() -> None:
+    _overlap_after_external_call(concurrent_write=True)
+
+
+def test_headerless_sent_before_reporting_read_with_external_call_defers_at_floor() -> None:
+    _overlap_after_external_call(headerless_sent_first=True)
+
+
+def test_headerless_finishing_before_reporting_read_with_external_call_defers_at_floor() -> None:
+    _overlap_after_external_call(headerless_finishes_first=True)
+
+
+def test_timed_out_reporting_read_preserves_overlapping_headerless_debit() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    other_project = replace(config().projects[0], repo="acme/other")
+
+    report_sent = threading.Event()
+    plain_finished = threading.Event()
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        if any("/contents/factory.md" in part for part in argv):
+            report_sent.set()
+            assert plain_finished.wait(5), "headerless read never finished"
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if any("/pulls/8" in part for part in argv):
+            return GhResult(0, pull_json, "")
+        return quota.run(argv, timeout)
+
+    quota.source.gh_runner = runner
+    report_errors: list[BaseException] = []
+
+    def run_report() -> None:
+        try:
+            quota.source.factory_context(other_project)
+        except BaseException as exc:
+            report_errors.append(exc)
+            report_sent.set()
+
+    report_thread = threading.Thread(target=run_report)
+    report_thread.start()
+    assert report_sent.wait(5), "reporting read never started"
+    quota.source.github.pull_head("acme/widgets", "8")
+    plain_finished.set()
+    report_thread.join(5)
+    assert not report_thread.is_alive(), "reporting read hung"
+    assert len(report_errors) == 1 and isinstance(report_errors[0], PollSourceError)
+
+    quota.source.gh_runner = quota.run
+    quota.source.github.pull_states("acme/widgets", ["8"])
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
