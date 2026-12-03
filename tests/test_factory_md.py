@@ -1492,7 +1492,9 @@ def test_this_repo_runs_live_app_qa_in_report_mode() -> None:
 
     config, findings = parse_factory_md(ROOT_FACTORY_MD)
     assert findings == []
+    assert config.verify == "none"
     qa = config.qa
+    assert qa.verify == "verify-factory"
     assert (qa.gate, qa.visual_hold) == ("report", False)
     assert [(runner.name, runner.environment) for runner in qa.runners] == [
         ("claude-cloud", "factory-qa"),

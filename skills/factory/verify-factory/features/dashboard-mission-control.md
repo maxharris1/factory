@@ -1,0 +1,38 @@
+# Dashboard Mission Control
+
+An operator opens Mission Control on the default seeded lane and checks Floor, Inbox, Tickets, Report, and Machine. Each screen renders the seeded tickets (`factory#4` fixing with 3 jobs, `factory#5` merged, `factory#6` stuck with `"the build never went green"`), 3 queued jobs, and 5 weekly evals, and responds to interactive controls without console or network errors.
+
+## Sub-features
+
+- `mission-control-floor` renders `#fl-line` stage cells and top navigation links on `/floor.html`.
+- `mission-control-inbox` lists waiting items under `Yours` and `The driver's` and displays the selected ticket decision card in `#in-card`.
+- `mission-control-tickets` filters tickets through `#mc-tk-search` and switches between `Board` and `Table` views.
+- `mission-control-report` loads weekly evals and switches time windows (`week`, `last 4 weeks`, `all time`).
+- `mission-control-machine` renders the Machine heading in read-only mode when no `/api/session` auth is configured.
+
+## How to get to it (user POV)
+
+- Open `http://127.0.0.1:${QA_LANE_PORT:-8787}/floor.html` directly.
+- Use the top navigation links `Floor`, `Inbox`, `Tickets`, `Report`, and `Machine` to move across Mission Control.
+
+## Driving it with verify-factory
+
+Preconditions:
+
+- `deploy/qa-dashboard-lane.py` is running with the default seed (no `QA_LANE_PACK` set).
+- `Doctor` in `../SKILL.md` passes.
+
+- **Floor screen.** Open `/floor.html`. Wait for `document.readyState === 'complete' && document.getElementById('link-text')?.textContent === 'LIVE'` and `document.fonts.ready`. Confirm `#fl-line` shows `[data-stage="build"]` and `[data-stage="shipped"]`, and the top navigation displays `Floor`, `Inbox`, `Tickets`, `Report`, and `Machine`.
+- **Inbox screen.** Click the navigation link `Inbox` (`getByRole('link', { name: /Inbox/ })`). Confirm the `Yours` button (`[data-owner="yours"]`) has `aria-pressed="true"`, displays count `1`, and lists `factory#6` under `Stopped, needs a call`. Click `[data-key="maxharris1/factory#6"]` and confirm `#in-card` (`The decision`) shows `the build never went green`. Click `The driver's` (`[data-owner="driver"]`), then click `Yours` (`[data-owner="yours"]`) to return.
+- **Tickets screen.** Click the navigation link `Tickets` (`getByRole('link', { name: 'Tickets' })`). Fill `factory#4` into `Find any ticket` (`#mc-tk-search`), verify only matching rows remain, then clear `#mc-tk-search`. Click `Table` (`[data-tk-view="table"]`) and confirm `#mc-tk-body[data-view="table"]` renders table rows for `factory#4` and `factory#6`. Click `Board` (`[data-tk-view="board"]`) to switch back.
+- **Report screen.** Click the navigation link `Report` (`getByRole('link', { name: 'Report' })`). Confirm `No weekly report yet.` is absent. Click `last 4 weeks` (`[data-window="four_weeks"]`), `all time` (`[data-window="all"]`), and `week` (`[data-window="week"]`), confirming `aria-pressed="true"` moves to each clicked button and `#mc-rp-week` updates.
+- **Machine screen.** Click the navigation link `Machine` (`getByRole('link', { name: 'Machine' })`). Confirm the `Machine` heading is visible and no write action controls are enabled without `/api/session`.
+- **Proof.** Verify zero unexpected console errors, zero pageerrors, and zero HTTP `>=400` responses other than `GET /api/session -> 404`. Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
+
+## Gotchas
+
+- Never wait for Playwright `networkidle`, because `common_tail.js` polls `/status.json` every 1500 ms.
+- Allow `GET /api/session -> 404` because `deploy/qa-dashboard-lane.py` serves in read-only mode (`actions=None`).
+- Root `/` serves classic `index.html`, not Mission Control; always start this journey at `/floor.html`.
+- Ticket links navigate to `ticket.html#t=<encoded>`, not `/story.html`.
+- `#link-text` changes from `LIVE` to `STALE` 180 s after the lane's initial snapshot because the lane does not rewrite `status.json`.

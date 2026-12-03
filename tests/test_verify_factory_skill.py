@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import replace
+from datetime import date, datetime
+from pathlib import Path
+
+import yaml
+
+from lib.brief import render_qa_brief
+from lib.dashboard_pages.backlog import backlog_model
+from lib.journeys import map_ids, skill_dir
+from lib.load import split_front_matter
+from lib.pstack_pin import ROOT, load_pin, verify_pin
+from lib.queue import JobRequest, SQLiteJobQueue
+from tests.regenerate_brief_snapshots import QA_FACTS
+
+SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
+SKILL_MD = SKILL_ROOT / "SKILL.md"
+FEATURES_DIR = SKILL_ROOT / "features"
+EXPECTED_JOURNEYS = frozenset({
+    "dashboard-mission-control",
+    "dashboard-backlog-gates",
+    "cli-scratch-db",
+})
+EXPECTED_PINNED = frozenset({
+    "verify-factory/SKILL.md",
+    "verify-factory/features/README.md",
+    "verify-factory/features/cli-scratch-db.md",
+    "verify-factory/features/dashboard-backlog-gates.md",
+    "verify-factory/features/dashboard-mission-control.md",
+})
+
+
+def _headings(text: str, level: int) -> list[str]:
+    marker, inside, found = "#" * level + " ", False, []
+    for line in text.splitlines():
+        if line.startswith("```"):
+            inside = not inside
+        elif not inside and line.startswith(marker):
+            found.append(line[len(marker):].strip())
+    return found
+
+
+def _intro_paragraph(text: str) -> str:
+    lines = text.splitlines()
+    h1_index = next(i for i, line in enumerate(lines) if line.startswith("# "))
+    h2_index = next(i for i, line in enumerate(lines[h1_index + 1:], start=h1_index + 1) if line.startswith("## "))
+    return "\n".join(line.strip() for line in lines[h1_index + 1:h2_index] if line.strip())
+
+
+def test_verify_factory_skill_frontmatter_and_sections() -> None:
+    raw, body = split_front_matter(SKILL_MD.read_text(encoding="utf-8"))
+    front = yaml.safe_load(raw)
+    assert front["name"] == "verify-factory"
+    assert isinstance(front["description"], str) and front["description"].strip()
+    assert _headings(body, 2) == ["Launch", "Doctor", "Drive", "Evidence", "Cleanup"]
+
+
+def test_verify_factory_skill_enforces_scratch_db_and_lane_rules() -> None:
+    text = SKILL_MD.read_text(encoding="utf-8")
+    for token in (
+        "deploy/qa-dashboard-lane.py",
+        "QA_LANE_DIR",
+        "QA_LANE_PORT",
+        "QA_LANE_PACK",
+        "ORCH_DB",
+        "ORCH_STATE_DIR",
+        "bin/orch init-db",
+        "/status.json",
+        "/tickets.json",
+        "/evals.json",
+        "/api/session",
+        "link-text",
+        "LIVE",
+    ):
+        assert token in text, token
+    lower = text.lower()
+    assert "never open a live `orch.db`" in lower
+    assert "never kill by process name" in lower
+
+
+def test_verify_factory_feature_map_and_journeys() -> None:
+    readme = (FEATURES_DIR / "README.md").read_text(encoding="utf-8")
+    links = re.findall(r"\]\(\./([^)]+)\)", readme)
+    assert links
+    assert len(links) == len(set(links))
+    linked_files = {FEATURES_DIR / rel for rel in links}
+    actual_journeys = {path for path in FEATURES_DIR.glob("*.md") if path.name != "README.md"}
+    assert linked_files == actual_journeys
+    for path in sorted(actual_journeys):
+        assert path.is_file()
+        text = path.read_text(encoding="utf-8")
+        assert len(_headings(text, 1)) == 1
+        assert _intro_paragraph(text)
+        assert _headings(text, 2) == [
+            "Sub-features",
+            "How to get to it (user POV)",
+            "Driving it with verify-factory",
+            "Gotchas",
+        ]
+
+
+def test_verify_factory_journeys_and_brief_discovery() -> None:
+    skill_paths = tuple(sorted(path.relative_to(ROOT).as_posix() for path in ROOT.rglob("verify-factory/SKILL.md")))
+    assert skill_paths == ("skills/factory/verify-factory/SKILL.md",)
+    assert skill_dir(skill_paths, "verify-factory") == "skills/factory/verify-factory"
+    assert map_ids(path.name for path in FEATURES_DIR.iterdir()) == EXPECTED_JOURNEYS
+    brief = render_qa_brief(replace(QA_FACTS, verify="verify-factory"), "claude-cloud")
+    assert "git ls-files '*/verify-factory/SKILL.md'" in brief
+    assert '"method": "verify-factory"' in brief
+
+
+def test_verify_factory_is_pinned_in_skills_lock() -> None:
+    assert verify_pin(ROOT) == []
+    factory_hashes = load_pin(ROOT).factory_hashes()
+    assert EXPECTED_PINNED <= set(factory_hashes)
+
+
+def _section(text: str, heading: str) -> str:
+    lines, inside, collecting, captured = text.splitlines(), False, False, []
+    for line in lines:
+        if line.startswith("```"):
+            inside = not inside
+        elif not inside and line.startswith("## "):
+            if collecting:
+                break
+            if line[3:].strip() == heading:
+                collecting = True
+                continue
+        if collecting:
+            captured.append(line)
+    assert captured, f"missing section: {heading}"
+    return "\n".join(captured)
+
+
+def _bash_blocks(text: str) -> list[str]:
+    return [match.group(1) for match in re.finditer(r"```bash\n(.*?)```", text, flags=re.DOTALL)]
+
+
+def _orch_commands(text: str) -> list[str]:
+    commands: list[str] = []
+    for block in _bash_blocks(text):
+        joined = re.sub(r"\\\n\s*", " ", block)
+        for line in joined.splitlines():
+            stripped = line.strip()
+            if "python3 bin/orch " in stripped and "<subcommand>" not in stripped:
+                commands.append(stripped)
+    without_fences = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    for match in re.finditer(r"`([^`]+)`", without_fences):
+        cmd = match.group(1).strip()
+        if "python3 bin/orch " in cmd and "<subcommand>" not in cmd:
+            commands.append(cmd)
+    return commands
+
+
+def _seed_scratch_lane(lane_dir: Path) -> Path:
+    spec = importlib.util.spec_from_file_location("qa_dashboard_lane", ROOT / "deploy" / "qa-dashboard-lane.py")
+    assert spec is not None and spec.loader is not None
+    lane = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lane)
+    run_dir = lane_dir / "run"
+    db, evals = run_dir / "orch.db", run_dir / "evals"
+    evals.mkdir(parents=True)
+    lane.write_weeks(evals, date.today())
+    now = time.time()
+    clock = [now]
+    queue = SQLiteJobQueue(db, clock=lambda: clock[0])
+    lane.seed_tickets(queue, clock, now)
+    for ticket, action, recipient in lane.JOBS:
+        request = JobRequest(
+            repo=lane.REPO,
+            ticket_id=ticket,
+            action=action,
+            recipient=recipient,
+            source_comment_id=f"qa-{ticket}",
+            timeout_seconds=600,
+        )
+        queue.enqueue(request, dedupe_key=f"qa-lane-{ticket}")
+    return db
+
+
+def _write_python_shim(shim_dir: Path, log_path: Path, body: str) -> None:
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim = shim_dir / "python3"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\t%s\\n" "${{PYTHONPATH:-}}" "$*" >> "{log_path}"\n'
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+
+def test_verify_factory_doctor_and_docs_adopt_default_lane_dir_and_pkgs(tmp_path: Path) -> None:
+    skill_text = SKILL_MD.read_text(encoding="utf-8")
+    doctor_blocks = _bash_blocks(_section(skill_text, "Doctor"))
+    assert len(doctor_blocks) == 2
+    cli_block = doctor_blocks[1]
+
+    shim_dir = tmp_path / "shim-bin"
+    log_default = tmp_path / "default.log"
+    _write_python_shim(shim_dir, log_default, "exit 0")
+    base_env = {k: v for k, v in os.environ.items() if k not in {"QA_LANE_DIR", "ORCH_DB", "PYTHONPATH"}}
+    base_env["PATH"] = f"{shim_dir}:{os.environ['PATH']}"
+
+    result_default = subprocess.run(
+        ["bash", "-c", cli_block],
+        cwd=ROOT,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result_default.returncode == 0, result_default.stderr
+    default_calls = log_default.read_text(encoding="utf-8").splitlines()
+    status_calls = [line for line in default_calls if "bin/orch status " in line]
+    assert status_calls
+    assert "--db /tmp/factory-qa-lane/run/orch.db" in status_calls[0], status_calls[0]
+    assert "--db /run/orch.db" not in status_calls[0], status_calls[0]
+
+    custom_lane = tmp_path / "custom-lane"
+    pkgs_dir = custom_lane / "pkgs"
+    pkgs_dir.mkdir(parents=True)
+    log_pkgs = tmp_path / "pkgs.log"
+    _write_python_shim(shim_dir, log_pkgs, "exit 0")
+    pkgs_env = {**base_env, "QA_LANE_DIR": str(custom_lane)}
+    result_pkgs = subprocess.run(
+        ["bash", "-c", cli_block],
+        cwd=ROOT,
+        env=pkgs_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result_pkgs.returncode == 0, result_pkgs.stderr
+    pkgs_calls = log_pkgs.read_text(encoding="utf-8").splitlines()
+    assert len(pkgs_calls) >= 2
+    for call in pkgs_calls:
+        pypath, _args = call.split("\t", 1)
+        assert str(pkgs_dir) in pypath.split(":"), call
+    assert any(f"--db {custom_lane}/run/orch.db" in call for call in pkgs_calls), pkgs_calls
+
+    unguarded_pattern = re.compile(r"(?<!\{)\$QA_LANE_DIR/(?:run|snapshot|orch\.yml)")
+    for doc_path in (SKILL_MD, *sorted(FEATURES_DIR.glob("*.md"))):
+        doc_text = doc_path.read_text(encoding="utf-8")
+        assert not unguarded_pattern.search(doc_text), f"unguarded $QA_LANE_DIR path in {doc_path.name}"
+
+    launch_section = _section(skill_text, "Launch")
+    assert "/tmp/factory-qa-lane" in launch_section
+    assert "PYTHONPATH" in launch_section
+    assert "pkgs" in launch_section
+    assert "without starting another instance" in launch_section.lower()
+
+    cleanup_section = _section(skill_text, "Cleanup")
+    assert '[ -n "${LANE_PID:-}" ]' in cleanup_section
+
+
+def test_verify_factory_cli_commands_and_check_config_contract(tmp_path: Path) -> None:
+    bad = subprocess.run(
+        [sys.executable, "bin/orch", "check-config", "--db", str(tmp_path / "orch.db")],
+        cwd=ROOT,
+        env={k: v for k, v in os.environ.items() if k != "ORCH_DB"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2, bad.stderr
+    assert "unrecognized arguments" in bad.stderr
+
+    seeded_lane = tmp_path / "seeded-lane"
+    _seed_scratch_lane(seeded_lane)
+    init_lane = tmp_path / "init-lane"
+    init_lane.mkdir()
+    (init_lane / "orch.yml").write_text(
+        "poll_seconds: 30\n"
+        "grok:\n"
+        "  webhook_url_env: FACTORY_WEBHOOK_URL\n"
+        "  webhook_auth_env: FACTORY_WEBHOOK_AUTH\n"
+        "  webhook_key_env: FACTORY_WEBHOOK_KEY\n"
+        "projects:\n"
+        "  - repo: maxharris1/factory\n"
+        "    factory_ref: main\n",
+        encoding="utf-8",
+    )
+
+    skill_text = SKILL_MD.read_text(encoding="utf-8")
+    cli_doc_text = (FEATURES_DIR / "cli-scratch-db.md").read_text(encoding="utf-8")
+    commands = _orch_commands(skill_text) + _orch_commands(cli_doc_text)
+    assert len(commands) >= 7, commands
+
+    py_bin = str(Path(sys.executable).parent)
+    base_env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
+    base_env["PATH"] = f"{py_bin}:{os.environ['PATH']}"
+
+    for cmd in commands:
+        lane_dir = init_lane if "bin/orch init-db" in cmd else seeded_lane
+        result = subprocess.run(
+            ["bash", "-c", cmd],
+            cwd=ROOT,
+            env={**base_env, "QA_LANE_DIR": str(lane_dir)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"command failed ({result.returncode}): {cmd}\nstderr: {result.stderr}"
+
+    drive_section = _section(skill_text, "Drive")
+    assert "plus `check-config`" not in drive_section
+    assert "no `--db`" in drive_section.lower() or "without `--db`" in drive_section.lower()
+
+    how_section = _section(cli_doc_text, "How to get to it (user POV)")
+    assert "check-config" in how_section
+    assert "no `--db`" in how_section.lower() or "without `--db`" in how_section.lower()
+
+
+def test_verify_factory_doctor_checks_fail_fast(tmp_path: Path) -> None:
+    skill_text = SKILL_MD.read_text(encoding="utf-8")
+    doctor_blocks = _bash_blocks(_section(skill_text, "Doctor"))
+    assert len(doctor_blocks) == 2
+    http_block, cli_block = doctor_blocks
+
+    for failing_path in ("/status.json", "/tickets.json", "/evals.json"):
+        script = (
+            "curl() {\n"
+            '  local url="${@: -1}"\n'
+            f'  case "$url" in *"{failing_path}") return 22 ;; esac\n'
+            "  return 0\n"
+            "}\n"
+            f"{http_block}\n"
+        )
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        assert result.returncode == 22, f"expected 22 when {failing_path} fails, got {result.returncode}"
+
+    ok_script = f"curl() {{ return 0; }}\n{http_block}\n"
+    ok_result = subprocess.run(["bash", "-c", ok_script], capture_output=True, text=True, check=False)
+    assert ok_result.returncode == 0, ok_result.stderr
+
+    for fail_subcmd in ("status", "check-config"):
+        shim_dir = tmp_path / f"shim-{fail_subcmd}"
+        log_path = tmp_path / f"{fail_subcmd}.log"
+        _write_python_shim(
+            shim_dir,
+            log_path,
+            f'case "$*" in *"bin/orch {fail_subcmd}"*) exit 1 ;; esac\nexit 0',
+        )
+        env = {k: v for k, v in os.environ.items() if k not in {"QA_LANE_DIR", "ORCH_DB"}}
+        env["PATH"] = f"{shim_dir}:{os.environ['PATH']}"
+        result = subprocess.run(["bash", "-c", cli_block], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+        assert result.returncode != 0, f"expected non-zero when bin/orch {fail_subcmd} fails"
+
+    shim_ok = tmp_path / "shim-ok"
+    _write_python_shim(shim_ok, tmp_path / "ok.log", "exit 0")
+    env_ok = {k: v for k, v in os.environ.items() if k not in {"QA_LANE_DIR", "ORCH_DB"}}
+    env_ok["PATH"] = f"{shim_ok}:{os.environ['PATH']}"
+    cli_ok = subprocess.run(["bash", "-c", cli_block], cwd=ROOT, env=env_ok, capture_output=True, text=True, check=False)
+    assert cli_ok.returncode == 0, cli_ok.stderr
+
+
+def test_verify_factory_backlog_fed_today_matches_local_day_window() -> None:
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "dashboard_backlog" / "status.json").read_text(encoding="utf-8"))
+    expected_by_hour = (
+        (0, []),
+        (1, ["130"]),
+        (2, ["130", "50"]),
+        (12, ["130", "50"]),
+    )
+    for hour, expected_fed in expected_by_hour:
+        epoch = datetime(2026, 6, 15, hour, 0, 0).timestamp()
+        model = backlog_model({**fixture, "generated_at_epoch": epoch})
+        assert [item["issue"] for item in model.fed] == expected_fed, f"hour={hour}"
+        assert (
+            model.counters.ready,
+            model.counters.fed,
+            model.counters.gated,
+            model.counters.can_start,
+        ) == (17, 2, 14, 1)
+
+    doc = (FEATURES_DIR / "dashboard-backlog-gates.md").read_text(encoding="utf-8")
+    assert "generated_at_epoch" in doc
+    assert "since_midnight" in doc
+    assert "Nothing fed today." in doc
+    assert "3600" in doc and "7200" in doc
+    assert "and `#bl-fed` (`Fed today`) renders fixture tickets `cleffy#130` and `cleffy#50`." not in doc
