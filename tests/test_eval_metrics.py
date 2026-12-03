@@ -689,6 +689,7 @@ def _raw_job(
     head: str = "",
     created: int = 3,
     handoff: str | None = None,
+    state: str = "done",
 ) -> None:
     job_id = f"{action}-{ticket_id}-{connection.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]}"
     connection.execute(
@@ -697,9 +698,9 @@ def _raw_job(
             id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
             timeout_seconds, generation, attempt, head, detail, state, created_at,
             last_activity_at, handoff_comment_id
-        ) VALUES (?, ?, 'owner/repo', ?, ?, 'claude', 's', 60, 1, 1, ?, ?, 'done', ?, 0, ?)
+        ) VALUES (?, ?, 'owner/repo', ?, ?, 'claude', 's', 60, 1, 1, ?, ?, ?, ?, 0, ?)
         """,
-        (job_id, job_id, ticket_id, action, head, json.dumps(detail), _day(created), handoff),
+        (job_id, job_id, ticket_id, action, head, json.dumps(detail), state, _day(created), handoff),
     )
 
 
@@ -1041,3 +1042,64 @@ def test_engine_decision_metrics_report_unrecorded_without_engine_decisions_tabl
     ):
         assert values[name] == Unrecorded("no-engine_decisions-table"), name
         assert payload["metrics"][name] == {"unrecorded": "no-engine_decisions-table"}
+
+
+def test_first_round_approve_rate_splits_by_plan_mode_in_text_and_json(tmp_path: Path) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    with sqlite3.connect(queue.path) as connection:
+        _head_verdict(connection, "1", "v1-1", "A", day=3, review_round=1, lines=80)
+
+        _raw_job(connection, "2", "plan", {"plan_mode": "light"}, created=2, state="failed")
+        _raw_job(connection, "2", "plan", {"plan_mode": "full"}, created=2, state="cancelled")
+        _head_verdict(connection, "2", "v2-1", "R", day=3, review_round=1, lines=80)
+        _head_verdict(connection, "2", "v2-2", "A", day=4, review_round=2, lines=80)
+
+        _head_verdict(connection, "3", "v3-1", "R", day=3, review_round=1, lines=80)
+        _raw_job(connection, "3", "plan", {"plan_mode": "full"}, created=5)
+
+        _raw_job(connection, "4", "plan", {"plan_mode": "light"}, created=2)
+        _head_verdict(connection, "4", "v4-1", "A", day=3, review_round=1, lines=120)
+
+        _raw_job(connection, "5", "plan", {"plan_mode": "full"}, created=2)
+        _raw_job(connection, "5", "plan", {"plan_mode": "light"}, created=3)
+        _head_verdict(connection, "5", "v5-1", "A", day=4, review_round=1, lines=120)
+        _raw_job(connection, "5", "plan", {"plan_mode": "full"}, created=6)
+
+        _raw_job(connection, "6", "plan", {"plan_mode": "light"}, created=2)
+        _head_verdict(connection, "6", "v6-1", "R", day=3, review_round=1, lines=120)
+
+        _raw_job(connection, "7", "plan", {"plan_mode": "full"}, created=2)
+        _head_verdict(connection, "7", "v7-1", "A", day=3, review_round=1, lines=300)
+
+        _raw_job(connection, "8", "plan", {}, created=2)
+        _head_verdict(connection, "8", "v8-1", "R", day=3, review_round=1, lines=300)
+
+        _raw_job(connection, "9", "plan", {"plan_mode": "light"}, created=1)
+        _head_verdict(connection, "9", "v9-1", "R", day=1, review_round=1, lines=120)
+
+    metrics = build_metrics(queue.path, since=SINCE, until=UNTIL)
+    values = _values(metrics)
+    assert values["first-round-approve-rate-plan-none"] == pytest.approx(1 / 3)
+    assert values["first-round-approve-rate-plan-light"] == pytest.approx(2 / 3)
+    assert values["first-round-approve-rate-plan-full"] == pytest.approx(1 / 2)
+
+    text = render_metrics(metrics)
+    assert "first-round-approve-rate-plan-none 0.33\n" in text
+    assert "first-round-approve-rate-plan-light 0.67\n" in text
+    assert "first-round-approve-rate-plan-full 0.50\n" in text
+
+    payload = json.loads(render_metrics_json(metrics))
+    for mode, expected in (("none", round(1 / 3, 4)), ("light", round(2 / 3, 4)), ("full", 0.5)):
+        name = f"first-round-approve-rate-plan-{mode}"
+        assert name in payload["windowed_metrics"]
+        assert payload["metrics"][name] == expected
+
+    empty = build_metrics(queue.path, since=EMPTY[0], until=EMPTY[1])
+    empty_values = _values(empty)
+    empty_text = render_metrics(empty)
+    empty_payload = json.loads(render_metrics_json(empty))
+    for mode in ("none", "light", "full"):
+        name = f"first-round-approve-rate-plan-{mode}"
+        assert empty_values[name] is NO_RATIO
+        assert f"{name} -\n" in empty_text
+        assert empty_payload["metrics"][name] is None
