@@ -1223,6 +1223,31 @@ def feeder_items(connection: sqlite3.Connection) -> list[dict[str, object]]:
     return items
 
 
+def resolve_verify_dir(github: GitHubIntake, repo: str, verify: str, sha: str) -> str:
+    tail = f"/{verify}/SKILL.md"
+    folders = [""]
+    best: str | None = None
+    reads = 0
+    while folders and (best is None or folders[0] < best):
+        if reads == SKILL_WALK_READS:
+            raise RuntimeError(f"verify skill {verify} not found in {SKILL_WALK_READS} tree reads")
+        prefix = heapq.heappop(folders)
+        folder = prefix.removesuffix("/")
+        tree, truncated = github.tree_paths(repo, sha, folder)
+        reads += 1
+        paths = [prefix + path for path in tree]
+        if truncated:
+            for name in github.dir_names(repo, folder, sha):
+                if name.endswith("/"):
+                    heapq.heappush(folders, prefix + name)
+                else:
+                    paths.append(prefix + name)
+        best = min((path for path in (*paths, best) if path and ("/" + path).endswith(tail)), default=None)
+    if best is None:
+        raise RuntimeError(f"verify skill {verify} not found at {sha}")
+    return best.removesuffix("/SKILL.md")
+
+
 class Feeder:
     def __init__(
         self,
@@ -1898,37 +1923,13 @@ class Feeder:
         try:
             sha = self.github.branch_sha(repo, base) if base else None
             if sha is not None:
-                skill = self._skill_dir(repo, verify, sha)
+                skill = resolve_verify_dir(self.github, repo, verify, sha)
                 return map_ids(self.github.dir_names(repo, f"{skill}/features", sha))
             why = f"no {base or 'base'} branch"
         except Exception as exc:
             why = safe_ship_error(exc)
         self.log(f"feeder: {repo}@{base} feature map unreadable: {why}")
         return None
-
-    def _skill_dir(self, repo: str, verify: str, sha: str) -> str:
-        tail = f"/{verify}/SKILL.md"
-        folders = [""]
-        best: str | None = None
-        reads = 0
-        while folders and (best is None or folders[0] < best):
-            if reads == SKILL_WALK_READS:
-                raise RuntimeError(f"verify skill {verify} not found in {SKILL_WALK_READS} tree reads")
-            prefix = heapq.heappop(folders)
-            folder = prefix.removesuffix("/")
-            tree, truncated = self.github.tree_paths(repo, sha, folder)
-            reads += 1
-            paths = [prefix + path for path in tree]
-            if truncated:
-                for name in self.github.dir_names(repo, folder, sha):
-                    if name.endswith("/"):
-                        heapq.heappush(folders, prefix + name)
-                    else:
-                        paths.append(prefix + name)
-            best = min((path for path in (*paths, best) if path and path.endswith(tail)), default=None)
-        if best is None:
-            raise RuntimeError(f"verify skill {verify} not found at {sha}")
-        return best.removesuffix("/SKILL.md")
 
     def _sync_intake_attention(
         self, refused: Sequence[_Candidate], repos: set[str], now: float

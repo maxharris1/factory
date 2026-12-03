@@ -10,7 +10,7 @@ from contextlib import contextmanager, nullcontext
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from lib import project_rules
+from lib import project_rules, verify_upkeep
 from lib.dispatch import ci_board
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
 from lib.dispatch.constants import (
@@ -226,11 +226,19 @@ class PollMixin:
             return None
 
         def closed(refs: tuple[TicketRef, ...]) -> frozenset[tuple[str, str]]:
+            corrections = verify_upkeep.pending_corrections(self.queue)
+            if not refs and not corrections:
+                return frozenset()
+            pulls = (TicketRef(repo, str(number), "github") for repo, _, number in corrections)
             try:
-                return frozenset(probe(refs))
+                observed = frozenset(probe((*refs, *pulls)))
             except Exception as exc:
                 self.record_poll_exception("closed-probe", "-", exc)
                 return frozenset()
+            for repo, pass_id, number in corrections:
+                if (repo, str(number)) in observed:
+                    verify_upkeep.close_correction(self.queue, pass_id, number)
+            return observed.intersection((ref.repo.lower(), ref.ticket_id) for ref in refs)
 
         return closed
 
