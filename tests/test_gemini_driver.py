@@ -387,6 +387,9 @@ def gemini_devices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GeminiDev
     home = tmp_path / "device-home"
     home.mkdir()
     agy = FakeAgy(tmp_path)
+    fake_gh = agy.bin / "gh"
+    fake_gh.write_text("#!/bin/sh\nprintf 'success\\n'\nexit 0\n", encoding="utf-8")
+    fake_gh.chmod(0o755)
     (home / ".bash_profile").write_text(
         f"export PATH={agy.bin}:$PATH\n" + "".join(f"export {name}={value}\n" for name, value in PLANTED_LOGIN.items()),
         encoding="utf-8",

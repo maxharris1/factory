@@ -110,7 +110,9 @@ class Runner:
         config, _ = load_machines_yml(self.machines)
         if config is None:
             raise ValueError("machines.yml is invalid")
-        before = self._others(config, attempt, account_doctor.observe(config, self.transport, self.clock()))
+        before = self._others(
+            config, attempt, account_doctor.observe(config, self.transport, self.clock(), repo=self.repo)
+        )
         end = self._session(attempt)
         self._publish(attempt.request.id, {"state": "verifying"})
         outcome, new = self._verdict(config, attempt, before, end)
@@ -176,7 +178,7 @@ class Runner:
     def _verdict(self, config: MachinesConfig, attempt: Attempt, before: Mapping[str, SignIn],
                  end: End) -> tuple[Outcome, str | None]:
         now = self.clock()
-        rows = account_doctor.observe(config, self.transport, now)
+        rows, gh = account_doctor.observe_with_gh(config, self.transport, now, repo=self.repo)
         after = self._others(config, attempt, rows)
         at = next((index for index, row in enumerate(rows) if (row.account, row.device) ==
                    (attempt.request.account, attempt.device.name)), None)
@@ -187,7 +189,7 @@ class Runner:
                                detail=account_doctor.DISTURBED_ACCOUNT.format(", ".join(changed)))
         try:
             with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
-                account_doctor.write(connection, rows, config, self.repo, now)
+                account_doctor.write(connection, rows, config, self.repo, now, gh=gh)
         except sqlite3.Error:
             return settle(end, Outcome("failed", "doctor-db", None)), None
         if outcome is None:

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from lib.account_doctor import ACCOUNT_TOKEN_VARIABLES, TOKEN_AUTH, Harness, SignIn
+from lib.account_doctor import ACCOUNT_TOKEN_VARIABLES, TOKEN_AUTH, Harness, SignIn, harness_status
 from lib.harness_env import ACCOUNT_ISOLATION
 from lib.remote import _UNTRACE, _login
 
@@ -77,11 +77,14 @@ def settle(end: End, outcome: Outcome) -> Outcome:
 
 def disturbed(before: Mapping[str, SignIn], after: Mapping[str, SignIn]) -> list[str]:
     return sorted(account for account, row in before.items()
-                  if row.status == "ok" and not _unchanged(row, after.get(account)))
+                  if harness_status(row) == "ok" and not _unchanged(row, after.get(account)))
 
 
 def _unchanged(row: SignIn, later: SignIn | None) -> bool:
-    return later is not None and (later.status, later.fingerprint) == (row.status, row.fingerprint)
+    return (
+        later is not None
+        and (harness_status(later), later.fingerprint) == (harness_status(row), row.fingerprint)
+    )
 
 
 _TOKENS = " ".join(ACCOUNT_TOKEN_VARIABLES)

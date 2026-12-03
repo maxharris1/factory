@@ -36,13 +36,22 @@ def _key(repo: str, drop: account_doctor.Drop) -> str:
 
 def _request(repo: str, drop: account_doctor.Drop, takes_jobs: bool) -> JobRequest:
     placed = "Jobs are still placed there." if takes_jobs else "No job is placed there."
-    text = (
-        f"The {drop.harness} sign-in of account {drop.account} on device {drop.device} dropped. "
-        f"The doctor reads: {drop.reading}. {placed} "
-        "Ask Max once to sign in from the dashboard Settings page. "
-        "When Settings has no Sign in for this account and device, give Max the step in the reading. "
-        "Do not run a login, and do not copy a login from another device."
-    )
+    if drop.gh:
+        text = (
+            f"The gh sign-in for account {drop.account} on device {drop.device} dropped. "
+            f"The doctor reads: {drop.reading}. {placed} "
+            "Give Max the gh repair step in the reading. "
+            "Dashboard Settings Sign in only signs in the harness and does not repair gh. "
+            "Do not run a login, and do not copy a login from another device."
+        )
+    else:
+        text = (
+            f"The {drop.harness} sign-in of account {drop.account} on device {drop.device} dropped. "
+            f"The doctor reads: {drop.reading}. {placed} "
+            "Ask Max once to sign in from the dashboard Settings page. "
+            "When Settings has no Sign in for this account and device, give Max the step in the reading. "
+            "Do not run a login, and do not copy a login from another device."
+        )
     return JobRequest(
         repo=repo,
         ticket_id=f"{drop.account}@{drop.device}",

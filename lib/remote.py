@@ -1661,8 +1661,9 @@ class SshTransport:
         """Run argv with input on stdin; a timeout or a failed spawn is unreachable."""
         try:
             completed = self._spawn(argv, timeout=timeout, input=input, capture=True)
-        except subprocess.TimeoutExpired:
-            return Exchanged(SSH_UNREACHABLE, b"", f"timed out after {timeout:g} seconds", timed_out=True)
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout if isinstance(exc.stdout, bytes) else b""
+            return Exchanged(SSH_UNREACHABLE, stdout, f"timed out after {timeout:g} seconds", timed_out=True)
         except OSError as exc:
             return Exchanged(SSH_UNREACHABLE, b"", type(exc).__name__)
         return Exchanged(

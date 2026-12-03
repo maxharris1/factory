@@ -461,3 +461,19 @@ def test_orch_poll_queues_a_device_wake_for_an_unreachable_device(
     probe.up(start)
     probe.down(start + MINUTE, start + 19 * MINUTE)
     assert ("device-unreachable", "ssh@pc") in [row[:2] for row in orch_poll(ssh, orch)]
+
+
+def test_a_gh_drop_wake_directs_max_to_gh_repair_not_dashboard_signin(world: World) -> None:
+    from tests.test_account_doctor import EMAIL_B, ORG_B
+
+    world.transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    world.doctor(NOW)
+    jobs = {job.request.ticket_id: json.loads(job.request.detail or "") for job in world.announce()}
+    detail = jobs["claude-b@pc"]
+    text = detail["detail"]
+    assert "The gh sign-in" in text
+    assert "gh auth login" in detail["reading"]
+    assert "Ask Max once to sign in from the dashboard Settings page." not in text
+    assert "does not repair gh" in text
+    assert "No job is placed there." in text
