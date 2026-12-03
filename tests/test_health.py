@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import health, usage_readings, usage_refresh
+from lib import health, live_settings, usage_readings, usage_refresh
 from lib.cli import main as cli_main
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import NAV_PAGES, render_pages
@@ -3376,3 +3376,86 @@ def test_stale_usage_report_never_exposes_credential_canaries(tmp_path: Path) ->
     for canary in canaries:
         assert canary not in serialized, canary
         assert canary not in rendered, canary
+
+
+def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    dashboard_path = tmp_path / "dashboard-machines.yml"
+    dashboard_path.write_text(USAGE_STALENESS_MACHINES, encoding="utf-8")
+    poller_path = tmp_path / "poller-machines.yml"
+    poller_path.write_text(
+        USAGE_STALENESS_MACHINES.replace(
+            "- {id: claude-stale, harness: claude, signed_in_on: [far]}",
+            "- {id: claude-stale, harness: claude, signed_in_on: [far], paused: true}",
+        ),
+        encoding="utf-8",
+    )
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 10, "read", 90.0, None, ""),
+            ("claude-stale", "far", "claude", NOW - 5000, "probe failed", None, None, "ssh exit 255"),
+            ("claude-missing", "far", "claude", None, "signed-out", None, None, "not logged in"),
+            ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
+        ],
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, poller_path)
+        live_settings.recorded(connection, dashboard_path)
+        connection.commit()
+        live = live_settings.peek(connection)
+        assert live is not None
+        assert live.accounts["claude-stale"].paused is True
+
+    dashboard_machines = health.load_machines(dashboard_path)
+    report = health.load_report(db, NOW, machines=dashboard_machines)
+    broken = system.broken_items(health.report_json(report, NOW))
+    assert [c.bot for c in report.components if c.component == health.ACCOUNT_USAGE] == ["claude-missing"]
+    assert [item["what"] for item in broken] == [f"{health.ACCOUNT_USAGE} · claude-missing"]
+
+    _seed_usage_status(
+        db,
+        [
+            ("claude-default", "far", "claude", NOW - 5000, "probe failed", None, None, "ssh exit 255"),
+        ],
+    )
+    poller_path.write_text(
+        USAGE_STALENESS_MACHINES.replace(
+            "accounts:\n",
+            "accounts:\n  - {id: claude-default, harness: claude, paused: true}\n",
+        ).replace(
+            "- {id: claude-stale, harness: claude, signed_in_on: [far]}",
+            "- {id: claude-stale, harness: claude, signed_in_on: [far], paused: true}",
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, poller_path)
+        live_settings.recorded(connection, dashboard_path)
+        connection.commit()
+
+    implicit_report = health.load_report(db, NOW, machines=dashboard_machines)
+    implicit_broken = system.broken_items(health.report_json(implicit_report, NOW))
+    assert [c.bot for c in implicit_report.components if c.component == health.ACCOUNT_USAGE] == ["claude-missing"]
+    assert [item["what"] for item in implicit_broken] == [f"{health.ACCOUNT_USAGE} · claude-missing"]
+
+    poller_path.write_text(
+        USAGE_STALENESS_MACHINES.replace(
+            "  - name: far\n",
+            "  - name: far\n    enabled: false\n",
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, poller_path)
+        live_settings.recorded(connection, dashboard_path)
+        connection.commit()
+
+    disabled_report = health.load_report(db, NOW, machines=dashboard_machines)
+    disabled_broken = system.broken_items(health.report_json(disabled_report, NOW))
+    assert [c for c in disabled_report.components if c.component == health.ACCOUNT_USAGE] == []
+    assert disabled_broken == []

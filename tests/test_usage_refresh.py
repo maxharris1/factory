@@ -11,8 +11,21 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, codex_app_server, dashboard_usage, lane_limit, schema, self_deploy, usage_readings, usage_refresh
+from lib import (
+    account_doctor,
+    cli,
+    codex_app_server,
+    dashboard_usage,
+    health,
+    lane_limit,
+    live_settings,
+    schema,
+    self_deploy,
+    usage_readings,
+    usage_refresh,
+)
 from lib.commands import ops as ops_command
+from lib.dashboard_pages import system
 from lib.device_pool import DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -1016,3 +1029,299 @@ def test_failure_reason_sanitizes_secrets_and_never_stores_canary_bytes(
             db_file = Path(f"{queue.path}{suffix}")
             if db_file.exists():
                 assert token.encode() not in db_file.read_bytes(), db_file
+
+
+def test_missing_numeric_usage_readings_never_count_as_fresh(world, tmp_path: Path) -> None:
+    queue, connection, path = world
+    config = config_of(path)
+    unavailable = Path(__file__).parent / "fixtures" / "usage" / "claude-2.1.322-get_usage-unavailable.jsonl"
+    empty_claude = json.dumps({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "orch-usage",
+            "response": {"rate_limits_available": True, "rate_limits": {}},
+        },
+    }).encode() + b"\n"
+    null_codex_rollout = json.dumps({"rate_limits": None, "timestamp": "2027-01-15T07:00:00Z"}).encode() + b"\n"
+    empty_gemini = json.dumps({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": []}]}},
+    }).encode()
+
+    transport = Transport()
+    transport.usage["far-claude-bot", None] = unavailable.read_bytes()
+    transport.usage["far-claude-bot", "claude-b"] = empty_claude
+    transport.usage["far-codex-bot", None] = b'{"rateLimits": null, "why": "timed out"}\n' + null_codex_rollout
+    transport.usage["far-gemini-bot", None] = empty_gemini
+
+    results = refresh(world, transport, NOW)
+    rows = stored(connection)
+    assert rows[("claude-default", "far", "five_hour")][2] is None
+    assert rows[("claude-default", "far", "seven_day")][2] is None
+    assert usage_readings.freshness_by_pair(usage_readings.stored(connection) or [], NOW)[
+        "claude-default", "far"
+    ].state == "no reading"
+
+    expected_codex_detail = f"live: timed out; rollout: {usage_refresh.NO_READING}"
+    assert {
+        key: (results[key].outcome, results[key].detail)
+        for key in (("claude-default", "far"), ("claude-b", "far"), ("codex-default", "far"), ("gemini-default", "far"))
+    } == {
+        ("claude-default", "far"): ("probe failed", usage_refresh.NO_READING),
+        ("claude-b", "far"): ("probe failed", usage_refresh.NO_READING),
+        ("codex-default", "far"): ("probe failed", expected_codex_detail),
+        ("gemini-default", "far"): ("probe failed", usage_refresh.NO_READING),
+    }
+    statuses = status_map(connection)
+    assert statuses["claude-default", "far"] == usage_refresh.RefreshStatus(
+        "claude-default", "far", "claude", None, "probe failed", None, None, usage_refresh.NO_READING
+    )
+    assert statuses["claude-b", "far"] == usage_refresh.RefreshStatus(
+        "claude-b", "far", "claude", None, "probe failed", None, None, usage_refresh.NO_READING
+    )
+    assert statuses["codex-default", "far"] == usage_refresh.RefreshStatus(
+        "codex-default", "far", "codex", None, "probe failed", None, None, expected_codex_detail
+    )
+    assert statuses["gemini-default", "far"] == usage_refresh.RefreshStatus(
+        "gemini-default", "far", "gemini", None, "probe failed", None, None, usage_refresh.NO_READING
+    )
+
+    expected_pairs = {("claude-default", "far"), ("claude-b", "far"), ("codex-default", "far"), ("gemini-default", "far")}
+    assert {(item.account, item.device) for item in usage_refresh.stale_accounts(connection, config, NOW)} == expected_pairs
+    broken = system.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
+    assert {(item["what"], item["device"]) for item in broken} >= {
+        (f"{health.ACCOUNT_USAGE} · {account}", "far")
+        for account in ("claude-default", "claude-b", "codex-default", "gemini-default")
+    }
+
+    preserve_dir = tmp_path / "preserve"
+    (preserve_dir / "state").mkdir(parents=True)
+    preserve_queue = SQLiteJobQueue(preserve_dir / "state" / "d.db", clock=lambda: NOW)
+    usage_readings.migrate(preserve_queue.path, preserve_queue.connect, directory=preserve_dir / "backups")
+    with contextlib.closing(preserve_queue.connect()) as preserve_conn:
+        preserve_world = (preserve_queue, preserve_conn, path)
+        refresh(preserve_world, Transport(), NOW - 4000)
+
+        later = Transport()
+        later.usage["far-claude-bot", None] = unavailable.read_bytes()
+        refresh(preserve_world, later, NOW)
+
+        assert status_map(preserve_conn)["claude-default", "far"] == usage_refresh.RefreshStatus(
+            account="claude-default",
+            device="far",
+            harness="claude",
+            refreshed_at=NOW - 4000,
+            outcome="probe failed",
+            headroom_pct=80.0,
+            resets_at=int(usage_readings.iso_time(RESET)),
+            failure_reason=usage_refresh.NO_READING,
+        )
+        stale_by_pair = {
+            (item.account, item.device): item for item in usage_refresh.stale_accounts(preserve_conn, config, NOW)
+        }
+        assert stale_by_pair["claude-default", "far"] == usage_refresh.StaleAccount(
+            account="claude-default",
+            device="far",
+            harness="claude",
+            refreshed_at=NOW - 4000,
+            age_seconds=4000.0,
+            outcome="probe failed",
+            failure_reason=usage_refresh.NO_READING,
+        )
+
+
+def test_cursor_status_reads_manual_record_regardless_of_auth_outcome(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_usage_record import record as record_usage
+
+    machines = """\
+accounts:
+  - {id: cursor-default, harness: cursor}
+  - {id: cursor-b, harness: cursor}
+devices:
+  - name: pc
+    local: true
+    slot_max: 4
+    home: /home/{bot}
+    harnesses: {cursor: cursor-bot}
+  - name: far
+    tailscale_name: far.example.ts.net
+    slot_max: 4
+    harnesses: {cursor: cursor-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: far-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+  - name: far2
+    tailscale_name: far2.example.ts.net
+    slot_max: 4
+    harnesses: {cursor: {bot: cursor-bot, account: cursor-b}}
+    workdir_root: /home/{bot}/work
+    ssh_alias: far2-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+"""
+    path = tmp_path / "machines.yml"
+    path.write_text(machines, encoding="utf-8")
+    config = config_of(path)
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "d.db", clock=lambda: NOW)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+
+    resets_at = int(NOW) + 86400
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    assert record_usage(
+        queue.path,
+        path,
+        account="cursor-default",
+        window="weekly",
+        used=0.35,
+        resets_at=resets_at,
+        observed_at=int(NOW),
+    ) == 0
+
+    cursor_b_ok = json.dumps(
+        {"status": "authenticated", "isAuthenticated": True, "userInfo": {"userId": 99}}
+    ).encode()
+    with contextlib.closing(queue.connect()) as connection:
+        transport = Transport()
+        transport.status["far-cursor-bot"] = Exchanged(SSH_UNREACHABLE, b"", "down")
+        transport.status["far2-cursor-bot"] = framed((0, 0, cursor_b_ok))
+        unreachable_results = usage_refresh.run(connection, config, transport, NOW + 30, None)
+        assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+            "cursor-default", "far", "cursor", float(int(NOW)), "unreachable", 65.0, resets_at, account_doctor.SSH_DOWN
+        )
+        assert status_map(connection)["cursor-default", "pc"] == usage_refresh.RefreshStatus(
+            "cursor-default",
+            "pc",
+            "cursor",
+            float(int(NOW)),
+            "unreachable",
+            65.0,
+            resets_at,
+            "no ssh_alias for cursor on pc",
+        )
+        reported_pairs = {
+            (pair.account, pair.device): pair
+            for pair in usage_refresh.report(unreachable_results, usage_readings.stored(connection) or [], NOW + 30)
+        }
+        assert (
+            reported_pairs["cursor-default", "far"].seven_day,
+            reported_pairs["cursor-default", "far"].reading_age,
+            reported_pairs["cursor-default", "far"].source,
+        ) == (0.35, 30, "usage record")
+
+        unauth = json.dumps({"status": "unauthenticated"}).encode()
+        transport.status["far-cursor-bot"] = framed((0, 0, unauth))
+        usage_refresh.run(connection, config, transport, NOW + 60, None)
+        assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+            "cursor-default",
+            "far",
+            "cursor",
+            float(int(NOW)),
+            "signed-out",
+            65.0,
+            resets_at,
+            account_doctor.NOT_LOGGED_IN,
+        )
+
+        transport.status["far-cursor-bot"] = framed((0, 0, CURSOR_SIGNED_IN))
+        transport.status["far2-cursor-bot"] = framed((0, 0, CURSOR_SIGNED_IN))
+        usage_refresh.run(connection, config, transport, NOW + 90, None)
+        assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+            "cursor-default",
+            "far",
+            "cursor",
+            float(int(NOW)),
+            "mismatch",
+            65.0,
+            resets_at,
+            account_doctor.SHARED_IDENTITY.format("cursor-b"),
+        )
+        assert status_map(connection)["cursor-b", "far2"] == usage_refresh.RefreshStatus(
+            "cursor-b",
+            "far2",
+            "cursor",
+            None,
+            "mismatch",
+            None,
+            None,
+            account_doctor.SHARED_IDENTITY.format("cursor-default"),
+        )
+
+
+def test_stale_accounts_respects_live_settings_effective_switches(tmp_path: Path) -> None:
+    dashboard_path = tmp_path / "dashboard-machines.yml"
+    dashboard_path.write_text(STALE_MACHINES, encoding="utf-8")
+    dashboard_config = config_of(dashboard_path)
+    poller_path = tmp_path / "poller-machines.yml"
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "d.db", clock=lambda: NOW)
+
+    with contextlib.closing(queue.connect()) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        assert [item.account for item in usage_refresh.stale_accounts(reader, dashboard_config, NOW)] == [
+            "claude-b",
+            "claude-default",
+            "codex-default",
+            "gemini-default",
+        ]
+
+    poller_path.write_text(
+        STALE_MACHINES.replace(
+            "- {id: claude-b, harness: claude, signed_in_on: [far]}",
+            "- {id: claude-b, harness: claude, signed_in_on: [far], paused: true}",
+        ),
+        encoding="utf-8",
+    )
+    with contextlib.closing(queue.connect()) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(writer, poller_path)
+        live_settings.recorded(writer, dashboard_path)
+        writer.commit()
+
+    with contextlib.closing(queue.connect()) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        assert [item.account for item in usage_refresh.stale_accounts(reader, dashboard_config, NOW)] == [
+            "claude-default",
+            "codex-default",
+            "gemini-default",
+        ]
+
+    poller_path.write_text(
+        STALE_MACHINES.replace(
+            "accounts:\n",
+            "accounts:\n  - {id: claude-default, harness: claude, paused: true}\n",
+        ),
+        encoding="utf-8",
+    )
+    with contextlib.closing(queue.connect()) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(writer, poller_path)
+        live_settings.recorded(writer, dashboard_path)
+        writer.commit()
+
+    with contextlib.closing(queue.connect()) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        assert [item.account for item in usage_refresh.stale_accounts(reader, dashboard_config, NOW)] == [
+            "claude-b",
+            "codex-default",
+            "gemini-default",
+        ]
+
+    poller_path.write_text(
+        STALE_MACHINES.replace(
+            "  - name: far\n",
+            "  - name: far\n    enabled: false\n",
+        ),
+        encoding="utf-8",
+    )
+    with contextlib.closing(queue.connect()) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(writer, poller_path)
+        live_settings.recorded(writer, dashboard_path)
+        writer.commit()
+
+    with contextlib.closing(queue.connect()) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        assert usage_refresh.stale_accounts(reader, dashboard_config, NOW) == []

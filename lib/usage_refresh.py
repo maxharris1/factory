@@ -36,7 +36,16 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, cast, get_args
 
-from lib import account_doctor, codex_app_server, harnesses, signin_wake, usage_probe, usage_readings, usage_record
+from lib import (
+    account_doctor,
+    codex_app_server,
+    harnesses,
+    live_settings,
+    signin_wake,
+    usage_probe,
+    usage_readings,
+    usage_record,
+)
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
 from lib.remote import ByteTransport
@@ -131,7 +140,8 @@ class Reader:
 def _sourced(harness: str, parse: Callable[[bytes, float], list[Reading]]) -> Callable[[bytes, float], Parsed]:
     def parsed(stdout: bytes, now: float) -> Parsed:
         readings = parse(stdout, now)
-        return Parsed(readings, SOURCES[harness], "" if readings else NO_READING)
+        has_number = usage_readings.measured_at(readings) is not None
+        return Parsed(readings, SOURCES[harness], "" if has_number else NO_READING)
 
     return parsed
 
@@ -156,7 +166,8 @@ def _parse_codex(stdout: bytes, now: float) -> Parsed:
         said = driven.get("why")
         why = said if driven["rateLimits"] is None and said in codex_app_server.WHY else "no number"
     rollout = usage_readings.parse_codex(found, now)
-    return Parsed(rollout, "rollout", f"live: {why}" if rollout else f"live: {why}; rollout: {NO_READING}")
+    has_number = usage_readings.measured_at(rollout) is not None
+    return Parsed(rollout, "rollout", f"live: {why}" if has_number else f"live: {why}; rollout: {NO_READING}")
 
 
 READERS: dict[str, Reader] = {
@@ -231,11 +242,9 @@ def _sanitize_failure_reason(reason: str) -> str:
 def _summarize_readings(
     readings: Sequence[Reading], now: float, harness: str
 ) -> tuple[float | None, float | None, int | None]:
-    if not readings:
-        return None, None, None
     refreshed_at = usage_readings.measured_at(readings)
     if refreshed_at is None:
-        refreshed_at = max((reading.observed_at for reading in readings), default=None)
+        return None, None, None
     fresh = [
         reading
         for reading in readings
@@ -256,33 +265,41 @@ def _summarize_readings(
     return refreshed_at, headroom_pct, tightest.resets_at
 
 
+def _stored_pair_readings(connection: sqlite3.Connection, account: str, device: str) -> list[Reading]:
+    stored_rows = usage_readings.stored(connection, account=account) or []
+    for target_device in (device, usage_readings.EXTERNAL_DEVICE):
+        readings = [
+            reading
+            for srow in stored_rows
+            if (str(srow.account), str(srow.device)) == (account, target_device)
+            and (reading := srow.reading()) is not None
+        ]
+        if usage_readings.measured_at(readings) is not None:
+            return readings
+    return []
+
+
 def _status_values(
     connection: sqlite3.Connection,
     result: Result,
     parsed: Parsed | None,
     now: float,
 ) -> tuple[float | None, float | None, int | None, str]:
+    if result.harness in NOT_TRACKED:
+        readings = _stored_pair_readings(connection, result.account, result.device)
+        refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
+        failure_reason = (
+            ""
+            if result.outcome == "not tracked" and refreshed_at is not None
+            else _sanitize_failure_reason(result.detail)
+        )
+        return refreshed_at, headroom_pct, resets_at, failure_reason
     if result.outcome == "read":
         readings = parsed.readings if parsed is not None else ()
         refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
+        if refreshed_at is None:
+            return None, None, None, _sanitize_failure_reason(result.detail or NO_READING)
         return refreshed_at, headroom_pct, resets_at, ""
-    if result.outcome == "not tracked":
-        stored_rows = usage_readings.stored(connection, account=result.account) or []
-        own = [
-            srow
-            for srow in stored_rows
-            if (str(srow.account), str(srow.device)) == (result.account, result.device)
-        ]
-        own_or_recorded = own or [
-            srow
-            for srow in stored_rows
-            if (str(srow.account), str(srow.device)) == (result.account, usage_readings.EXTERNAL_DEVICE)
-        ]
-        readings = [reading for srow in own_or_recorded if (reading := srow.reading()) is not None]
-        if readings:
-            refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
-            return refreshed_at, headroom_pct, resets_at, ""
-        return None, None, None, _sanitize_failure_reason(result.detail)
     return None, None, None, _sanitize_failure_reason(result.detail)
 
 
@@ -359,11 +376,12 @@ def run(
             results[key] = Result(*key, pair.harness, "probe failed", detail=type(exc).__name__)
             continue
         parsed = READERS[pair.harness].parse(stdout, now)
-        if not parsed.readings:
-            results[key] = Result(*key, pair.harness, "probe failed", detail=parsed.detail)
+        if parsed.readings:
+            stored.append((pair, parsed))
+        if usage_readings.measured_at(parsed.readings) is None:
+            results[key] = Result(*key, pair.harness, "probe failed", detail=parsed.detail or NO_READING)
             continue
         results[key] = Result(*key, pair.harness, "read", source=parsed.source, detail=parsed.detail)
-        stored.append((pair, parsed))
 
     parsed_by_pair = {(pair.account, pair.device): parsed for pair, parsed in stored}
     connection.execute("BEGIN IMMEDIATE")
@@ -473,9 +491,11 @@ def stale_accounts(
     *,
     refused_harnesses: Collection[str] = (),
 ) -> list[StaleAccount]:
+    live = live_settings.peek(connection)
+    effective = live.placement_config(config) if live is not None else config
     refused = frozenset(refused_harnesses)
     candidates: dict[tuple[str, str], str] = {}
-    for device in config.devices:
+    for device in effective.devices:
         if not device.enabled or device.placeholder:
             continue
         for harness in device.harnesses:
@@ -483,8 +503,8 @@ def stale_accounts(
                 continue
             if account_doctor.no_ssh_path(device, harness) is not None:
                 continue
-            for account_id in config.accounts_on(device.name, harness):
-                account = config.account(account_id)
+            for account_id in effective.accounts_on(device.name, harness):
+                account = effective.account(account_id)
                 if account is not None and account.paused:
                     continue
                 candidates.setdefault((account_id, device.name), harness)
