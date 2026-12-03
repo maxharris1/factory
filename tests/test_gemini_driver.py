@@ -95,7 +95,9 @@ AGY_EVENTS = [json.loads(line) for line in AGY_STREAM.read_text(encoding="utf-8"
 AGY_QUOTA = {"event": "result", "result": {"status": "ERROR", "error": "Individual quota limit reached for this model; try again in 2h"}}
 
 
-def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
+def _gemini_session(
+    tmp_path: Path, *, skills: telemetry.SkillReads | None = None
+) -> tuple[telemetry.Session, io.BytesIO]:
     out = io.BytesIO()
     clock = iter(range(2000, 100000))
     session = telemetry.Session(
@@ -110,6 +112,7 @@ def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
         log=lambda message: None,
         stdout=out,
         clock=lambda: float(next(clock)),
+        skills=skills,
     )
     return session, out
 
@@ -345,6 +348,99 @@ def test_agy_all_zero_result_usage_without_prior_steps_marks_usage_seen() -> Non
     empty.feed({"event": "result", "result": {"status": "SUCCESS", "usage": {}}}, NOW)
     assert not empty.usage_seen
     assert (empty.tokens_in, empty.tokens_cached, empty.tokens_out) == (0, 0, 0)
+
+
+def test_an_agy_session_persists_pinned_skill_reads_to_job_telemetry(tmp_path: Path) -> None:
+    skills_root = "/home/gemini-bot/factory/skills"
+    skills = telemetry.SkillReads.pinned(skills_root, pstack_pin.load_pin(ROOT))
+    session, _ = _gemini_session(tmp_path, skills=skills)
+    events = [
+        {"event": "init", "init": {"model": "gemini-3.1-pro"}},
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": {
+                    "name": "read_file",
+                    "parameters": {"Path": f"{skills_root}/pstack/skills/poteto-mode/SKILL.md"},
+                    "output": "# Poteto mode\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "view_file",
+                "tool_info": {
+                    "name": "view_file",
+                    "parameters": {"AbsolutePath": f"{skills_root}/pstack/skills/tdd/SKILL.md"},
+                    "output": "# TDD\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": f"cat {skills_root}/factory/factory-builder/SKILL.md"},
+                    "output": "Command exited with code 0.\n\nCommand output:\n# Builder\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 4,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "view_file",
+                "tool_info": {
+                    "name": "view_file",
+                    "parameters": {"AbsolutePath": f"{skills_root}/pstack/skills/unslop/SKILL.md"},
+                    "error": {"type": "NOT_FOUND", "message": "file not found"},
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 5,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "view_file_outline",
+                "tool_info": {
+                    "name": "view_file_outline",
+                    "parameters": {"AbsolutePath": f"{skills_root}/pstack/skills/arena/SKILL.md"},
+                    "output": "outline\n",
+                },
+            },
+        },
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    ]
+    session.consume(_stream(*events))
+    session.finish(0)
+
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        row = connection.execute(
+            f"SELECT skill_reads FROM {telemetry.TABLE} WHERE job_id = ?", ("job-gem",)
+        ).fetchone()
+    assert row is not None
+    assert json.loads(row[0]) == [
+        "factory/factory-builder/SKILL.md",
+        "pstack/skills/poteto-mode/SKILL.md",
+        "pstack/skills/tdd/SKILL.md",
+    ]
 
 
 def test_an_agy_error_result_is_an_error_and_its_quota_message_a_lane_limit() -> None:

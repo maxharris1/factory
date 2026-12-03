@@ -1916,7 +1916,72 @@ def _exec_done(exit_code: int, output: str = "") -> dict:
     return {"type": "item.completed", "item": item}
 
 
+def _agy_tool_step(
+    tool_name: str,
+    parameters: dict[str, object],
+    *,
+    step_index: int = 1,
+    state: str = "ACTIVE",
+) -> dict:
+    return {
+        "event": "step_update",
+        "step_update": {
+            "step_index": step_index,
+            "state": state,
+            "step_type": "tool",
+            "tool_name": tool_name,
+            "tool_info": {"name": tool_name, "parameters": parameters},
+        },
+    }
+
+
+def _agy_tool_done(
+    tool_name: str,
+    parameters: dict[str, object],
+    *,
+    step_index: int = 1,
+    state: str = "DONE",
+    output: str | None = None,
+    error: object = None,
+    exit_code: object = None,
+    exitCode: object = None,
+    is_error: bool = False,
+    isError: bool = False,
+) -> dict:
+    info: dict[str, object] = {"name": tool_name, "parameters": parameters}
+    if output is not None:
+        info["output"] = output
+    if error is not None:
+        info["error"] = error
+    if exit_code is not None:
+        info["exit_code"] = exit_code
+    if exitCode is not None:
+        info["exitCode"] = exitCode
+    if is_error:
+        info["is_error"] = True
+    if isError:
+        info["isError"] = True
+    return {
+        "event": "step_update",
+        "step_update": {
+            "step_index": step_index,
+            "state": state,
+            "step_type": "tool",
+            "tool_name": tool_name,
+            "tool_info": info,
+        },
+    }
+
+
 def _succeeded(event: dict) -> dict:
+    if event.get("event") == "step_update":
+        step = event["step_update"]
+        return _agy_tool_done(
+            step["tool_name"],
+            step["tool_info"]["parameters"],
+            step_index=step["step_index"],
+            output="ok\n",
+        )
     if event["type"] == "item.started":
         return _exec_done(0)
     return _result(event["message"]["content"][0]["id"])
@@ -1938,15 +2003,30 @@ def _succeeded(event: dict) -> dict:
         (_use("t1", "Bash", {"command": f"cat '{SKILLS}/pstack/skills/arena/SKILL.md"}), []),
         (_exec(f"/bin/zsh -lc 'cd {SKILLS}\ncat factory/factory-builder/SKILL.md > /tmp/out'"), ["factory/factory-builder/SKILL.md"]),
         (_exec(f"bash -lc 'cd $HOME && cat {SKILLS}/pstack/skills/*/SKILL.md'"), []),
+        (_agy_tool_step("read_file", {"Path": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), ["pstack/skills/arena/SKILL.md"]),
+        (_agy_tool_step("default_api:read_file", {"file_path": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), ["pstack/skills/arena/SKILL.md"]),
+        (_agy_tool_step("view_file", {"AbsolutePath": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), ["pstack/skills/arena/SKILL.md"]),
+        (_agy_tool_step("view_file", {"path": f"{SKILLS}/pstack/skills/unslop/SKILL.md"}), ["pstack/skills/unslop/SKILL.md"]),
+        (_agy_tool_step("read_file", {"Path": "/elsewhere/skills/pstack/skills/arena/SKILL.md"}), []),
+        (_agy_tool_step("view_file", {"AbsolutePath": f"{SKILLS}/pstack/skills/arena/notes.md"}), []),
+        (_agy_tool_step("view_file_outline", {"AbsolutePath": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), []),
+        (_agy_tool_step("write_to_file", {"TargetFile": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), []),
+        (_agy_tool_step("run_command", {"CommandLine": f"cat {SKILLS}/pstack/skills/arena/SKILL.md"}), ["pstack/skills/arena/SKILL.md"]),
+        (_agy_tool_step("run_command", {"CommandLine": f"sed -n 1,9p {SKILLS}/pstack/skills/unslop/SKILL.md"}), ["pstack/skills/unslop/SKILL.md"]),
+        (_agy_tool_step("run_command", {"CommandLine": f"grep -n x {SKILLS}/pstack/skills/arena/SKILL.md"}), []),
     ],
     ids=[
         "read", "read-outside-root", "read-not-locked", "skill-tool", "skill-not-locked", "test-f-probe",
         "grep-is-no-read", "sed", "cd-base", "relative-without-cd", "unbalanced-quote",
         "codex-multi-line", "codex-glob",
+        "gemini-read-file-path", "gemini-default-api-read-file", "gemini-view-file-absolute-path", "gemini-view-file-path",
+        "gemini-outside-root", "gemini-not-locked", "gemini-view-file-outline", "gemini-write-to-file",
+        "gemini-run-command-cat", "gemini-run-command-sed", "gemini-run-command-grep",
     ],
 )
 def test_only_reads_of_locked_files_under_the_skills_tree_count(event: dict, expected: list[str]) -> None:
-    summary = _feed(Summary("claude", Scrubber({}), skills=SkillReads(SKILLS, LOCKED)), event, _succeeded(event))
+    harness = "gemini" if event.get("event") == "step_update" else "claude"
+    summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(SKILLS, LOCKED)), event, _succeeded(event))
     assert json.loads(summary.row()["skill_reads"]) == expected
 
 
@@ -1995,11 +2075,100 @@ ARENA = f"{SKILLS}/pstack/skills/arena/SKILL.md"
             ],
             ["pstack/skills/arena/SKILL.md"],
         ),
+        ("gemini", [_agy_tool_step("read_file", {"Path": ARENA})], []),
+        (
+            "gemini",
+            [
+                _agy_tool_step("read_file", {"Path": ARENA}),
+                _agy_tool_done("read_file", {"Path": ARENA}, output="permission denied", error={"message": "EACCES"}),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("view_file", {"AbsolutePath": ARENA}),
+                _agy_tool_done("view_file", {"AbsolutePath": ARENA}, state="ERROR", output="not found"),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, error={"message": "Permission denied"}),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, exit_code=1, output=""),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, exitCode=1, output=""),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, exit_code=True, output="# Arena\n"),
+            ],
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done(
+                    "run_command",
+                    {"CommandLine": f"cat {ARENA}"},
+                    output="Created At: 2026-12-02T00:00:00Z\nCompleted At: 2026-12-02T00:00:01Z\nCommand exited with code 1.\n\nNo output from the command.\n",
+                ),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA} /tmp/gone.md"}),
+                _agy_tool_done(
+                    "run_command",
+                    {"CommandLine": f"cat {ARENA} /tmp/gone.md"},
+                    output="Command exited with code 1.\n\nCommand output:\n# Arena\ncat: /tmp/gone.md: No such file or directory\n",
+                ),
+            ],
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done(
+                    "run_command",
+                    {"CommandLine": f"cat {ARENA}"},
+                    output="Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.\n",
+                ),
+            ],
+            ["pstack/skills/arena/SKILL.md"],
+        ),
     ],
     ids=[
         "claude-no-result", "claude-skill-refused", "claude-read-failed", "claude-read-error-unnamed",
         "claude-bash-failed", "claude-bash-denied", "claude-bash-other-operand-failed", "claude-bash-relative-operand-failed",
         "claude-other-call-result", "codex-not-completed", "codex-failed", "codex-other-operand-failed", "earlier-success-kept",
+        "gemini-active-only", "gemini-read-error-with-output", "gemini-view-error-state",
+        "gemini-denied-command-no-output", "gemini-command-exit-code-1", "gemini-command-camel-exitCode-1",
+        "gemini-command-bool-exit-code-ignored", "gemini-wrapper-exit-1-no-output",
+        "gemini-wrapper-exit-1-partial-cat", "gemini-wrapper-exit-0-body-contains-exit-1",
     ],
 )
 def test_a_skill_file_counts_as_read_unless_its_call_failed_on_it(
@@ -2009,7 +2178,7 @@ def test_a_skill_file_counts_as_read_unless_its_call_failed_on_it(
     assert json.loads(summary.row()["skill_reads"]) == expected
 
 
-@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("harness", ["claude", "codex", "gemini"])
 def test_a_shell_read_that_fails_on_a_later_operand_keeps_the_file_it_printed(tmp_path: Path, harness: str) -> None:
     root = tmp_path / "skills"
     router = root / "factory" / "factory-builder" / "SKILL.md"
@@ -2020,6 +2189,15 @@ def test_a_shell_read_that_fails_on_a_later_operand_keeps_the_file_it_printed(tm
     assert run.returncode == 1 and run.stdout == router.read_text(encoding="utf-8")
     if harness == "claude":
         events = [_use("t1", "Bash", {"command": command}), _result("t1", run.stdout + run.stderr, error=True)]
+    elif harness == "gemini":
+        wrapped = (
+            f"Created At: 2026-12-02T00:00:00Z\nCompleted At: 2026-12-02T00:00:01Z\n"
+            f"Command exited with code {run.returncode}.\n\nCommand output:\n{run.stdout}{run.stderr}"
+        )
+        events = [
+            _agy_tool_step("run_command", {"CommandLine": command}),
+            _agy_tool_done("run_command", {"CommandLine": command}, output=wrapped),
+        ]
     else:
         events = [_exec(command), _exec_done(run.returncode, run.stdout + run.stderr)]
     summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(str(root), LOCKED)), *events)
@@ -2036,7 +2214,7 @@ BSD_SED = """sed() {
 """
 
 
-@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("harness", ["claude", "codex", "gemini"])
 @pytest.mark.parametrize(
     "script, returncode, expected",
     [
@@ -2087,6 +2265,14 @@ def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
     assert run.returncode == returncode
     if harness == "claude":
         events = [_use("t1", "Bash", {"command": command}), _result("t1", run.stdout + run.stderr, error=returncode != 0)]
+    elif harness == "gemini":
+        combined = run.stdout + run.stderr
+        body = f"Command output:\n{combined}" if combined else "No output from the command.\n"
+        wrapped = f"Command exited with code {run.returncode}.\n\n{body}"
+        events = [
+            _agy_tool_step("run_command", {"CommandLine": command}),
+            _agy_tool_done("run_command", {"CommandLine": command}, output=wrapped),
+        ]
     else:
         events = [_exec(command), _exec_done(run.returncode, run.stdout + run.stderr)]
     summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(str(root), LOCKED)), *events)

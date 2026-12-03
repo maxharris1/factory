@@ -658,6 +658,14 @@ class EventLog:
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _GEMINI_USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 _AGY_ERROR_STATES = frozenset({"ERROR", "FAILED", "CANCELLED", "CANCELED", "DENIED"})
+_AGY_READ_TOOLS = frozenset({"read_file", "view_file"})
+_AGY_READ_PATH_KEYS = ("Path", "AbsolutePath", "file_path", "path")
+_AGY_COMMAND_OUTPUT = re.compile(
+    r"\A(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*"
+    r"Command exited with code (?P<code>-?\d+)\."
+    r"(?:\s*\Z|[ \t]*(?:\r?\n)+(?:No output from the command\.?\s*\Z|Command output:(?:[ \t]*\r?\n(?P<body>.*)|\s*\Z)))",
+    re.DOTALL,
+)
 _CLAUDE_REASONS = {
     "success": "success",
     "error_max_turns": "max turns reached",
@@ -756,6 +764,21 @@ def _str(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     return value[: SCRUB_LIMIT + 1]
+
+
+def _first_str(mapping: Mapping[str, object], keys: Sequence[str]) -> str | None:
+    for key in keys:
+        value = _str(mapping.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _agy_command_output(raw: str) -> tuple[bool, str]:
+    match = _AGY_COMMAND_OUTPUT.match(raw)
+    if match is None:
+        return False, raw
+    return int(match.group("code")) != 0, match.group("body") or ""
 
 
 def _drop_oldest(mapping: dict, limit: int) -> None:
@@ -1108,18 +1131,25 @@ class SkillReads:
         trees = (("pstack", pin.files), ("factory", pin.factory), ("cursor-team-kit", pin.kit))
         return cls(root, frozenset(f"{tree}/{rel}" for tree, rows in trees for rel, _ in rows))
 
-    def claude_tool(self, call_id: str, name: str, data: dict) -> None:
+    def file_read(self, call_id: str, path: str | None) -> None:
+        if not path:
+            return
         found: dict[str, str | None] = {}
+        self._path(found, path, None)
+        self._started(call_id, [_Step("always", [], dict.fromkeys(found), [])])
+
+    def claude_tool(self, call_id: str, name: str, data: dict) -> None:
         if name == "Read":
-            self._path(found, _str(data.get("file_path")) or "", None)
-            found = dict.fromkeys(found)
-        elif name == "Skill":
+            self.file_read(call_id, _str(data.get("file_path")))
+            return
+        if name == "Bash":
+            self.command(call_id, _command_text(data.get("command")))
+            return
+        found: dict[str, str | None] = {}
+        if name == "Skill":
             rel = self.skills.get((_str(data.get("skill")) or "").rpartition(":")[2])
             if rel is not None:
                 found[rel] = None
-        elif name == "Bash":
-            self.command(call_id, _command_text(data.get("command")))
-            return
         self._started(call_id, [_Step("always", [], found, [])])
 
     def command(self, call_id: str, text: str) -> None:
@@ -1531,7 +1561,8 @@ class Summary:
         state = step.get("state")
         done = state == "DONE"
         failed_state = isinstance(state, str) and state.upper() in _AGY_ERROR_STATES
-        if (done or failed_state) and not self._totals:
+        terminal = done or failed_state
+        if terminal and not self._totals:
             totals = self._agy_usage(step.get("usage"))
             if totals is not None:
                 self._record_usage(self._step_usage, call_id, totals)
@@ -1547,10 +1578,24 @@ class Summary:
         if call_id not in self._seen_items:
             self._seen_items.add(call_id)
             self._agy_tool(call_id, str(step.get("tool_name") or info.get("name") or "unknown"), info, now)
-        if done:
-            error = info.get("error")
-            message = error.get("message") if isinstance(error, dict) else None
-            self._finished(call_id, bool(error), _text_of(info.get("output") or message or ""))
+        if terminal:
+            raw_output = _text_of(info.get("output"))
+            entry = self._open.get(call_id)
+            is_command = entry is not None and entry[1] is not None
+            wrapper_error, output = _agy_command_output(raw_output) if is_command else (False, raw_output)
+            exit_code = info.get("exit_code")
+            if exit_code is None:
+                exit_code = info.get("exitCode")
+            bad_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+            error = (
+                failed_state
+                or bool(info.get("error"))
+                or bool(info.get("is_error"))
+                or bool(info.get("isError"))
+                or bad_exit
+                or wrapper_error
+            )
+            self._finished(call_id, error, output)
 
     def _agy_tool(self, call_id: str, name: str, info: dict, now: float) -> None:
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
@@ -1560,11 +1605,16 @@ class Summary:
             command = _command_text(params.get("CommandLine") or params.get("command"))
             self._tool(name)
             self.commands += 1
+            if self.skills is not None:
+                self.skills.command(call_id, command)
             step = self._step(now, "command", "command", "running")
         else:
             label = self._tool(name)
             if any(word in lower for word in ("write", "edit", "replace", "patch")):
                 self._touch(params.get("TargetFile") or params.get("file_path") or params.get("path"))
+            bare = lower.removeprefix("default_api:")
+            if self.skills is not None and bare in _AGY_READ_TOOLS:
+                self.skills.file_read(call_id, _first_str(params, _AGY_READ_PATH_KEYS))
             step = self._step(now, "tool", label, "running")
         self._open[call_id] = (step, command)
 
