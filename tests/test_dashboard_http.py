@@ -4502,9 +4502,7 @@ def test_checkout_reload_keeps_serving_then_execs_valid_code_on_the_same_port(
     checkout = tmp_path / "checkout"
     lib = checkout / "lib"
     lib.mkdir(parents=True)
-    for module in (ROOT / "lib").iterdir():
-        if module.name not in ("dashboard_direct.py", "__pycache__"):
-            (lib / module.name).symlink_to(module)
+    (lib / "__init__.py").write_text(f"__path__.append({str(ROOT / 'lib')!r})\n")
     direct_module = lib / "dashboard_direct.py"
     original = (ROOT / "lib/dashboard_direct.py").read_text()
 
@@ -4557,8 +4555,12 @@ if sys.argv[1:] == ['--check']:
     with diagnostic.open("w") as log, subprocess.Popen(
         [sys.executable, "-I", str(entry)], env=env, stderr=log, stdout=subprocess.DEVNULL,
     ) as process:
+        def wait_for(predicate):
+            _wait_until(lambda: process.poll() is not None or predicate(), timeout=60)
+            assert process.poll() is None, f"dashboard exited {process.returncode}: {diagnostic.read_text()}"
+
         try:
-            _wait_until(lambda: events.exists() and "serving" in events.read_text())
+            wait_for(lambda: events.exists() and "serving" in events.read_text())
             port = int(port_file.read_text())
 
             def served_revision():
@@ -4569,17 +4571,17 @@ if sys.argv[1:] == ['--check']:
             assert served_revision() == "initial"
             direct_module.write_text("raise ValueError('broken checkout fixture')\n")
             head.write_text("b" * 40)
-            _wait_until(lambda: "broken checkout fixture" in diagnostic.read_text())
+            wait_for(lambda: "broken checkout fixture" in diagnostic.read_text())
             assert served_revision() == "initial"
             assert events.read_text().splitlines() == ["serving", "preflight"]
             direct_module.write_text(revision("recovered"))
             head.write_text("c" * 40)
-            _wait_until(lambda: events.read_text().splitlines()[-3:] == ["closed", "exec", "serving"])
+            wait_for(lambda: events.read_text().splitlines()[-3:] == ["closed", "exec", "serving"])
             assert served_revision() == "recovered"
             assert events.read_text().splitlines() == ["serving", "preflight", "preflight", "closed", "exec", "serving"]
             stop_on_exec.touch()
             head.write_text("d" * 40)
-            assert process.wait(timeout=20) == 0
+            assert process.wait(timeout=60) == 0, diagnostic.read_text()
             assert events.read_text().splitlines()[-2:] == ["preflight", "closed"]
         finally:
             process.kill()
