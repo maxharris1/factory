@@ -231,9 +231,18 @@ def test_every_header_in_a_brief_parses_once_its_choices_are_filled(
 
 
 def test_factory_md_is_appended_as_an_additional_context_section() -> None:
-    for item, bot in ((job(), "claude-bot"), (job("review", "codex", round="2/3"), "codex-bot")):
-        text = render_brief(item, bot=bot, factory_root=FACTORY_ROOT, context=context(), context_ref="dev")
+    conflict_rule = "Use the catalog generator to resolve conflicts in catalog.json."
+    project, findings = parse_factory_context(FACTORY_MD + f"- {conflict_rule}\n")
+    assert project is not None, findings
+    for item, bot in (
+        (job(), "claude-bot"),
+        (job("review", "codex", round="2/3"), "codex-bot"),
+        (job("fix", kind="rebase"), "claude-bot"),
+    ):
+        text = render_brief(item, bot=bot, factory_root=FACTORY_ROOT, context=project, context_ref="dev")
         section = text.index("## Additional context from factory.md")
+        assert conflict_rule not in text[:section]
+        assert conflict_rule in text[section:]
         assert "owner/repo factory.md at dev" in text[section:]
         assert "Never apply migrations on a hosted Supabase project" in text[section:]
         assert "The reviewer runs `verify-cleffy`." not in text[section:]

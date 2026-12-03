@@ -73,12 +73,16 @@ def test_never_rebase_merges_never_merges(text: str, method: str) -> None:
     assert len(re.findall(r"git merge\b", text)) == method.count("Never run `git merge`") == 1
 
 
-def test_regenerates_supabase_types_on_conflict(method: str) -> None:
-    assert (
-        "If a generated Supabase types file conflicts, take the base side, regenerate it with the "
-        "project's documented types command, and commit the result. If that command cannot run, "
-        "the conflict counts as one you cannot resolve."
-    ) in method
+def test_rebase_method_has_seven_repository_independent_steps(method: str) -> None:
+    steps = re.findall(r"^(\d+)\. (.+)$", method, re.MULTILINE)
+    assert [int(number) for number, _ in steps] == list(range(1, 8))
+    assert "Resolve each conflict" in steps[2][1]
+    assert "git rev-list --merges" in steps[3][1]
+    assert "Run only the tests for the files you touched" in steps[4][1]
+    assert "git push --force-with-lease" in steps[5][1]
+    assert "Post the ready handoff" in steps[6][1]
+    assert "Supabase" not in method
+    assert "types command" not in method
 
 
 def test_checks_for_no_merge_commits(method: str, base: str) -> None:

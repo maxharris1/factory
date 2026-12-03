@@ -12,7 +12,6 @@ from lib.brief.common import (
     detail_of,
     fenced,
     journey_lines,
-    live_lines,
     local_checks,
     read_ticket_line,
     resume_lines,
@@ -60,11 +59,7 @@ def lead(job: Job, facts: dict) -> Lead:
             f"3. Run only the tests for the files you touched plus a short smoke set, {TEST_SCOPE} "
             "Before `ready`, run the router's \"Before ready\" steps.",
             "4. Push, then post the ready handoff below with the head you pushed.",
-            *(
-                journey_lines("ready", facts["qa_plan"])
-                if facts["qa_plan"]
-                else live_lines("ready", job.created_at) if facts["qa"] and not (facts["plan_text"] or facts["plan"]) else []
-            ),
+            *(journey_lines("ready", facts["qa_plan"]) if facts["qa_plan"] else []),
             *answers_lines(detail_of(job)),
             *builder_notes(job, facts),
         ),

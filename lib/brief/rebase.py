@@ -21,15 +21,12 @@ def lead(job: Job, facts: dict) -> Lead:
             if facts["onto_from"]
             else f"2. `git rebase origin/{base}`, without `--rebase-merges`. Never run `git merge`.",
             "3. Resolve each conflict without changing behavior, then `git rebase --continue`.",
-            "4. If a generated Supabase types file conflicts, take the base side, regenerate it with the "
-            "project's documented types command, and commit the result. If that command cannot run, "
-            "the conflict counts as one you cannot resolve.",
-            f"5. Check that `git rev-list --merges origin/{base}..HEAD` prints nothing.",
-            f"6. Run only the tests for the files you touched while resolving conflicts, plus a short "
+            f"4. Check that `git rev-list --merges origin/{base}..HEAD` prints nothing.",
+            f"5. Run only the tests for the files you touched while resolving conflicts, plus a short "
             f"smoke set, {TEST_SCOPE}",
-            f"7. `git push --force-with-lease={branch}:{head} origin HEAD:{branch}`. "
+            f"6. `git push --force-with-lease={branch}:{head} origin HEAD:{branch}`. "
             "Never push with a bare `--force`.",
-            "8. Post the ready handoff below with the head you pushed, and finish the job.",
+            "7. Post the ready handoff below with the head you pushed, and finish the job.",
             "If a conflict cannot be resolved without changing behavior, or the wall-clock budget runs "
             "short: list the files with `git diff --name-only --diff-filter=U`, run "
             f"`git rebase --abort 2>/dev/null; git reset --hard {head}` (the abort ends a rebase still in "

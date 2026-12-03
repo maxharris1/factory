@@ -13,16 +13,15 @@ import pytest
 from markdown_it import MarkdownIt
 
 from lib.brief import render_brief
-from lib.brief.common import LIVE_SECTION_CUTOFF
-from lib.dispatcher import CIResult, Comment, FailedCheck, TrackedTicket
+from lib.brief.common import LIVE_SECTION_CUTOFF, journey_lines, live_lines
+from lib.dispatcher import CIResult, FailedCheck, TrackedTicket
 from lib.evidence.ci import ci_evidence
-from lib.evidence.scenarios import qa_scenarios
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.factory_md import CheckCommand, parse_factory_context
-from lib.brief.common import journey_lines
 from lib.journeys import Journey, QaCheck, QaPlan
 from lib.waiter import ContextResult, Waiter
 from tests.regenerate_brief_snapshots import FACTORY_MD, HEAD, QA_FACTORY_MD, _job, with_qa
+from tests.spec_docs import doc_text
 from tests.test_dispatcher import (
     ANSWERS,
     QUESTIONS,
@@ -889,32 +888,6 @@ def _task_under(factory_md: str, action: str, extra: dict[str, object], created_
     return _task(render_brief(job, bot="claude-bot", context=context, factory_root="/srv/orch/factory"))
 
 
-def test_live_scenarios_are_asked_for_only_with_qa_on_and_no_plan_to_carry_them():
-    assert "## Verify, live" in _task_under(QA_FACTORY_MD, "build", {})
-    assert "## Verify, live" in _task_under(QA_FACTORY_MD, "plan", {})
-    assert "## Verify, live" not in _task_under(QA_FACTORY_MD, "build", {"instruction": PLAN_URL})
-    assert "## Verify, live" not in _task_under(FACTORY_MD, "plan", {})
-
-
-@pytest.mark.parametrize("action", ["plan", "build"])
-def test_live_scenarios_are_asked_for_only_by_jobs_queued_before_the_cutoff(action: str):
-    cutoff = LIVE_SECTION_CUTOFF.timestamp()
-    assert "## Verify, live" in _task_under(QA_FACTORY_MD, action, {}, cutoff - 1)
-    assert "## Verify, live" not in _task_under(QA_FACTORY_MD, action, {}, cutoff)
-
-
-def test_the_example_the_plan_brief_shows_parses_to_its_two_scenarios():
-    task = _task_under(QA_FACTORY_MD, "plan", {})
-    fences = [token.content for token in MarkdownIt("commonmark").parse(task) if token.type == "fence"]
-    examples = [text for text in fences if text.startswith("## Verify, live")]
-    assert len(examples) == 1
-    header = "<!-- orch:v1 kind=plan from=claude-bot role=builder ac=met round=1/2 -->"
-    found = qa_scenarios(None, None, [Comment(id="1", author="claude-bot", body=f"{header}\n{examples[0]}", created_at=1.0)])
-    assert [scenario.id for scenario in found.scenarios] == ["qa-1", "qa-2"]
-    assert found.regression == ("qa-1",)
-    assert [item.criterion for item in found.not_live] == ["ac-3", "ac-4"]
-
-
 QA_PLAN = QaPlan(
     "verify-cleffy",
     "a" * 40,
@@ -926,6 +899,43 @@ FEATURE_FILE = "`features/start-free.md` in the `verify-cleffy` skill's folder"
 FEATURE_ROW = "`features/README.md` in the `verify-cleffy` skill's folder"
 QA_RUNS = "QA runs the brief's `### QA journeys` with `verify-cleffy` against its `### QA criteria`."
 LIVE_ASK = "with a `## Verify, live` section"
+MALFORMED_JOURNEYS = JOURNEYS_BRIEF.replace("- Base: `", "- Base: not-a-sha `")
+
+
+@pytest.mark.parametrize("path, stale_claim", [
+    ("docs/architecture/handoff-format.md", "`qa.enabled: true` ask for it"),
+    ("docs/decisions/204-intake-template.md", "Briefs stop asking for the section by the job's queue time"),
+    ("docs/decisions/204-intake-template.md", "`live_lines` is a later cleanup ticket"),
+], ids=["qa-enabled", "queue-time", "future-cleanup"])
+def test_docs_drop_retired_live_brief_guidance(path: str, stale_claim: str) -> None:
+    text = " ".join(doc_text(path).split())
+    assert stale_claim not in text
+    assert "No brief asks for a `## Verify, live` section" in text
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1], ids=["before-cutoff", "at-cutoff", "after-cutoff"])
+@pytest.mark.parametrize("where", ["plan", "ready"])
+def test_live_lines_is_empty_for_every_queue_time(where: str, offset: int):
+    assert live_lines(where, LIVE_SECTION_CUTOFF.timestamp() + offset) == []
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1], ids=["before-cutoff", "at-cutoff", "after-cutoff"])
+@pytest.mark.parametrize(
+    "action, extra",
+    [
+        ("plan", {}),
+        ("build", {}),
+        ("build", {"instruction": PLAN_URL}),
+        ("plan", {"brief_text": MALFORMED_JOURNEYS}),
+        ("build", {"brief_text": MALFORMED_JOURNEYS}),
+    ],
+    ids=["plan", "planless-build", "build-with-plan", "malformed-plan", "malformed-build"],
+)
+def test_jobs_without_parsed_journeys_omit_live_guidance(action: str, extra: dict[str, object], offset: int):
+    task = _task_under(QA_FACTORY_MD, action, extra, LIVE_SECTION_CUTOFF.timestamp() + offset)
+    assert LIVE_ASK not in task
+    assert "case-happy-01" not in task
+    assert QA_RUNS not in task
 
 
 def test_journey_lines_name_each_new_journeys_file_and_readme_row():
@@ -967,19 +977,13 @@ def test_a_journeys_brief_asks_for_the_journeys_and_no_live_section(action: str,
     assert QA_RUNS in task
     assert FEATURE_FILE in task
     assert LIVE_ASK not in task
+    assert "case-happy-01" not in task
 
 
 def test_a_journeys_brief_asks_for_the_journeys_with_no_factory_md():
     task = _task(_render("build", 1, None, {"brief_text": JOURNEYS_BRIEF}, remote=True))
     assert QA_RUNS in task
     assert LIVE_ASK not in task
-
-
-def test_a_malformed_qa_block_falls_back_to_the_live_section():
-    broken = JOURNEYS_BRIEF.replace("- Base: `", "- Base: not-a-sha `")
-    task = _task_under(QA_FACTORY_MD, "plan", {"brief_text": broken})
-    assert LIVE_ASK in task
-    assert QA_RUNS not in task
 
 
 def _review_under(factory_md: str, qa_criteria: list[str] | None) -> str:
