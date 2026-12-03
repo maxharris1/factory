@@ -6,7 +6,8 @@ KEEP of them into one bundle:
 
     {schema: 1, state: "ok" | "no snapshots" | "no dir", skipped,
      weeks: [{week: "YYYY-MM-DD", since, until,
-              metrics: {key: number | null | "unrecorded"}}]}
+              metrics: {key: number | null | "unrecorded"}}],
+     weekly_digest?: object, model_scorecard?: array}
 
 Weeks are newest first. A candidate is a name starting `weekly-` with
 `.json` in it. A candidate is skipped and counted in `skipped` when its name
@@ -16,8 +17,12 @@ or when it is not UTF-8 JSON (NaN and Infinity included) with an object
 `metrics`. Inside a kept week only METRIC_KEYS are kept, any value but a
 finite number or null, or an integer too large for a float, becomes
 "unrecorded", and a `since` or `until` that is not YYYY-MM-DDTHH:MM:SSZ
-becomes null. While the bundle is over
-MAX_BUNDLE_BYTES, its oldest week is dropped and counted as skipped.
+becomes null. Only the newest readable report supplies the optional
+weekly_digest and model_scorecard at the root. Each section must match
+the producer's fields and types, and its labels are redacted. Sections
+that fit alongside the newest week are kept in declaration order. Older
+weeks are dropped and counted as skipped until the published JSON fits
+MAX_BUNDLE_BYTES.
 `evals_json` adds the snapshot's `generated_at_epoch` beside them, as tickets.json does.
 """
 
@@ -53,19 +58,41 @@ METRIC_KEYS = (
     "wasted-cost-usd",
 )
 
+CAUSE_COUNT = {"cause": "text", "count": "count"}
+ROLLUP_SCHEMA = {
+    "weekly_digest": {
+        "failure_causes": [CAUSE_COUNT],
+        "conflict_files": [{"path": "text", "count": "count"}],
+        "overruled_reasons": [CAUSE_COUNT],
+        "decisions": {"another_round": "count", "overrule": "count", "split": "count"},
+        "qa_by_runner": [{
+            "runner": "text", "passed": "count", "failed": "count", "blocked": "count", "cancelled": "count",
+        }],
+        "account_totals": [{
+            "account": "text", "jobs": "count", "tokens_in": "count", "tokens_cached": "count",
+            "tokens_out": "count", "shadow_usd": "number",
+        }],
+    },
+    "model_scorecard": [{
+        "role": "text", "harness": "text", "model": "text", "effort": "text", "jobs": "count", "tickets": "count",
+        "r1_approve_pct": "nullable_number", "avg_review_rounds": "nullable_number", "fail_pct": "nullable_number",
+        "median_elapsed_seconds": "nullable_number", "shadow_usd_per_ticket": "nullable_number",
+    }],
+}
 
-def collect_weekly(evals_dir: Path) -> dict:
+
+def collect_weekly(evals_dir: Path, epoch: float | None = None) -> dict:
     try:
         dir_fd = os.open(evals_dir, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         return _bundle("no dir", [], 0)
     try:
-        return _collect(dir_fd)
+        return _collect(dir_fd, epoch)
     finally:
         os.close(dir_fd)
 
 
-def _collect(dir_fd: int) -> dict:
+def _collect(dir_fd: int, epoch: float | None) -> dict:
     with os.scandir(dir_fd) as entries:
         names = [entry.name for entry in entries]
     skipped = 0
@@ -78,18 +105,31 @@ def _collect(dir_fd: int) -> dict:
         else:
             dated.append(name)
     weeks: list[dict] = []
+    sections = {}
     for name in sorted(dated, reverse=True):
         if len(weeks) == KEEP:
             break
-        week = _read(dir_fd, name)
-        if week is None:
+        report = _read(dir_fd, name)
+        if report is None:
             skipped += 1
-        else:
-            weeks.append(week)
-    while weeks and len(evals_json(_bundle("ok", weeks, skipped))) > MAX_BUNDLE_BYTES:
-        weeks.pop()
-        skipped += 1
-    return _bundle("ok" if weeks else "no snapshots", weeks, skipped)
+            continue
+        if not weeks:
+            sections = _rollups(report)
+        weeks.append(_week_record(name, report))
+
+    if not weeks:
+        return _bundle("no snapshots", [], skipped)
+    newest = _bundle("ok", weeks[:1], skipped + len(weeks) - 1)
+    bundle = _bundle("ok", weeks, skipped)
+    for key, value in sections.items():
+        candidate = {**newest, key: value}
+        if len(evals_json(candidate, epoch).encode("utf-8")) <= MAX_BUNDLE_BYTES:
+            newest = candidate
+            bundle[key] = value
+    while bundle["weeks"] and len(evals_json(bundle, epoch).encode("utf-8")) > MAX_BUNDLE_BYTES:
+        bundle["weeks"].pop()
+        bundle["skipped"] += 1
+    return bundle if bundle["weeks"] else _bundle("no snapshots", [], bundle["skipped"])
 
 
 def evals_json(bundle: dict | None, epoch: float | None = None) -> str:
@@ -138,6 +178,10 @@ def _read(dir_fd: int, name: str) -> dict | None:
         return None
     if not isinstance(report, dict) or not isinstance(report.get("metrics"), dict):
         return None
+    return report
+
+
+def _week_record(name: str, report: dict) -> dict:
     window = report.get("window")
     window = window if isinstance(window, dict) else {}
     metrics = report["metrics"]
@@ -147,6 +191,34 @@ def _read(dir_fd: int, name: str) -> dict | None:
         "until": _time(window.get("until")),
         "metrics": {key: _value(metrics[key]) for key in METRIC_KEYS if key in metrics},
     }
+
+
+def _rollups(report: dict) -> dict:
+    sections = {}
+    for key, shape in ROLLUP_SCHEMA.items():
+        try:
+            sections[key] = _project(shape, report[key])
+        except (KeyError, ValueError):
+            continue
+    return sections
+
+
+def _project(shape: object, value: object) -> object:
+    if isinstance(shape, dict) and isinstance(value, dict):
+        return {key: _project(field, value[key]) for key, field in shape.items()}
+    if isinstance(shape, list) and isinstance(value, list):
+        return [_project(shape[0], row) for row in value]
+    if shape == "text" and isinstance(value, str):
+        from lib.dashboard import redact
+
+        return redact(value)
+    if shape == "count" and type(value) is int and 0 <= value < 2**53:
+        return value
+    if shape == "nullable_number" and value is None:
+        return None
+    if shape in ("number", "nullable_number") and value is not None and _value(value) != UNRECORDED:
+        return value
+    raise ValueError("invalid rollup field")
 
 
 def _reject(constant: str) -> object:
