@@ -202,7 +202,7 @@ from lib.dispatch.types import (
     StackParent,
 )
 from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
-from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_red
+from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_red, run_log
 from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryContext
 from lib.feeder_gates import (
@@ -2088,7 +2088,7 @@ class Feeder:
         self, repo: str, red: MainRed, runs: Mapping[str, Mapping[str, str] | None]
     ) -> CIEvidence:
         logs = {
-            check.job_id: run_logs.get(check.name)
+            check.job_id: run_log(run_logs, check.name)
             for check in red.checks
             if (run_logs := runs[check.run_id]) is not None
         }

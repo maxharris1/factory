@@ -1258,6 +1258,8 @@ class ReadyMixin:
         return self._job_logs(repo, failed_checks(result))
 
     def _job_logs(self, repo: str, failed: Sequence[FailedCheck]) -> dict[str, str | None]:
+        from lib.evidence.ci import run_log
+
         logs: dict[str, str | None] = {}
         if self.ci_logs is None:
             return logs
@@ -1276,8 +1278,26 @@ class ReadyMixin:
                     del self._ci_log_reads[next(iter(self._ci_log_reads))]
             for check in checks:
                 if check.job_id is not None:
-                    logs[check.job_id] = run_logs.get(check.name)
+                    log = run_log(run_logs, check.name)
+                    logs[check.job_id] = log if log is not None else self._job_log(repo, check.job_id)
         return logs
+
+    def _job_log(self, repo: str, job_id: str) -> str | None:
+        key = (repo.lower(), job_id)
+        if self.ci_job_log is None or key in self._ci_job_log_failures:
+            return None
+        if key in self._ci_job_log_reads:
+            return self._ci_job_log_reads[key]
+        try:
+            log = self._ci_job_log_reads[key] = self.ci_job_log(repo, job_id)
+        except Exception as exc:
+            self._ci_job_log_failures.add(key)
+            if self.log is not None:
+                self.log(f"ci log: {repo} job {job_id} unavailable: {type(exc).__name__}")
+            return None
+        if len(self._ci_job_log_reads) > _CI_LOG_READS:
+            del self._ci_job_log_reads[next(iter(self._ci_job_log_reads))]
+        return log
 
     def _base_checks_for(self, repo: str, base: str) -> Mapping[str, BaseCheck] | None:
         key = (repo.lower(), base)

@@ -125,6 +125,13 @@ def _infra_signal(texts: Iterable[str]) -> str | None:
     return None
 
 
+def run_log(run_logs: Mapping[str, str], name: str) -> str | None:
+    if name in run_logs:
+        return run_logs[name]
+    # A check name carries a "Workflow / " prefix that gh run view --log-failed's job column lacks.
+    return run_logs.get(name.rpartition(" / ")[2])
+
+
 def failing_tests(log_text: str, limit: int | None = FAILING_TESTS) -> list[str]:
     """The test ids on pytest's FAILED and ERROR summary lines, first limit distinct."""
     found: dict[str, None] = {}
