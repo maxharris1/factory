@@ -28,26 +28,37 @@ runs the header and body checks alone, with no comment to read.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import quote
+
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from lib.approve_rule import approve_refusal
 from lib.brief import brief_kind
-from lib.brief.common import BriefError, detail_of, facts_of
+from lib.brief.common import BOTS, BriefError, detail_of, facts_of
 from lib.evidence.scenarios import live_section_refusal
 from lib.github_actions import GH
 from lib.handoff import HandoffError, parse_comment, plan_estimate, plan_estimate_text
 from lib.proof import Required, from_detail, missing
-from lib.queue import Job
+from lib.queue import Job, JobRequest, job_from_row
 
 GH_TIMEOUT_SECONDS = 30.0
 RETRY_DELAYS = (2.0, 8.0)
+MAX_BRIEF_BYTES = 1024 * 1024
+
+_MARKDOWN = MarkdownIt("commonmark")
+_CONTEXT_HEADING = "additional context from factory.md"
+_JOB_META_KEYS = frozenset({"job id", "bot", "action"})
 
 _COMMENT_ID = re.compile(r"^[1-9][0-9]{0,19}$")
 SERVER_ERROR = re.compile(r"HTTP 5\d\d")
@@ -64,6 +75,10 @@ class ReadError(Exception):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+class ExpectedError(Exception):
+    """Job expectations could not be resolved from the database or a brief."""
 
 
 Read = Callable[[str], Mapping[str, object]]
@@ -109,6 +124,203 @@ def expected_for(job: Job, bot: str) -> Expected:
         round=round_text,
         proof=from_detail(detail.get("proof")) if handoff == "ready" else None,
     )
+
+
+def bot_for_job(job: Job) -> str:
+    """Resolve the harness bot name for a job."""
+    if job.request.action == "qa" or job.request.recipient == "qa":
+        return "grok-bot"
+    bot = f"{job.request.recipient}-bot"
+    if bot in BOTS:
+        return bot
+    raise ExpectedError(f"job {job.id!r} has non-harness recipient {job.request.recipient!r}")
+
+
+def expected_from_db(db_path: Path, job_id: str) -> Expected:
+    """Load expected handoff metadata for job_id from orch.db without writing."""
+    _require_job_id(job_id)
+    real = _resolve_file(db_path, "database")
+    try:
+        with contextlib.closing(sqlite3.connect(f"{real.as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'").fetchone() is None:
+                raise ExpectedError(f"database {db_path} has no jobs table")
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise ExpectedError(f"job {job_id!r} not found in {db_path}")
+            job = job_from_row(row, conn)
+    except ExpectedError:
+        raise
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise ExpectedError(f"cannot load job {job_id!r} from {db_path}: {exc}") from exc
+    return expected_for(job, bot_for_job(job))
+
+
+def expected_from_brief(brief_text: str, job_id: str) -> Expected:
+    """Extract expected handoff metadata for job_id from a rendered markdown brief."""
+    _require_job_id(job_id)
+    job_tokens, data_tokens = _brief_sections(brief_text)
+    meta = _parse_job_meta(job_tokens)
+    if meta.get("job id") != job_id:
+        raise ExpectedError(f"brief ## Job id {meta.get('job id')!r} does not match {job_id!r}")
+    payload = _parse_job_data(data_tokens)
+    action = _str_field(payload, "action", required=True)
+    if "action" in meta and meta["action"] != action:
+        raise ExpectedError(f"brief ## Job action {meta['action']!r} does not match {action!r}")
+    head = payload.get("head")
+    if head is not None and not isinstance(head, str):
+        raise ExpectedError("brief ## Job data 'head' must be a string or null")
+    raw_detail = payload.get("detail")
+    if raw_detail is None or isinstance(raw_detail, str):
+        detail: str | None = raw_detail
+    elif isinstance(raw_detail, dict):
+        detail = json.dumps(raw_detail)
+    else:
+        raise ExpectedError("brief ## Job data 'detail' must be an object, string, or null")
+    request = JobRequest(
+        repo=_str_field(payload, "repo", required=True),
+        ticket_id=_str_field(payload, "ticket_id"),
+        action=action,
+        recipient=_str_field(payload, "recipient", required=True),
+        source_comment_id=_str_field(payload, "source_comment_id"),
+        timeout_seconds=_int_field(payload, "timeout_seconds"),
+        generation=_int_field(payload, "generation"),
+        attempt=_int_field(payload, "attempt"),
+        head=head,
+        detail=detail,
+    )
+    job = Job(job_id, "", request, "running", 0.0, 0.0, None, None)
+    bot = bot_for_job(job)
+    if "bot" in meta and meta["bot"] != bot:
+        raise ExpectedError(f"brief ## Job bot {meta['bot']!r} does not match {bot!r}")
+    return expected_for(job, bot)
+
+
+def resolve_expected(job_id: str, *, db: Path | None = None, brief: Path | None = None) -> Expected:
+    """Resolve expected handoff metadata, preferring orch.db and falling back to brief."""
+    _require_job_id(job_id)
+    db_error: ExpectedError | None = None
+    if db is not None:
+        try:
+            return expected_from_db(db, job_id)
+        except ExpectedError as exc:
+            if brief is None:
+                raise
+            db_error = exc
+    if brief is None:
+        raise ExpectedError("need either db or brief to resolve expected handoff")
+    try:
+        return expected_from_brief(_read_brief(brief), job_id)
+    except ExpectedError as brief_error:
+        if db_error is not None:
+            raise ExpectedError(f"db: {db_error}; brief: {brief_error}") from brief_error
+        raise
+
+
+def _require_job_id(job_id: str) -> None:
+    if not job_id or not job_id.strip():
+        raise ExpectedError("job id must not be empty")
+
+
+def _resolve_file(path: Path, label: str) -> Path:
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ExpectedError(f"{label} {path} is unavailable: {exc}") from exc
+    if not real.is_file():
+        raise ExpectedError(f"{label} {path} is not a file")
+    return real
+
+
+def _read_brief(path: Path) -> str:
+    real = _resolve_file(path, "brief")
+    try:
+        with real.open("rb") as handle:
+            raw = handle.read(MAX_BRIEF_BYTES + 1)
+    except OSError as exc:
+        raise ExpectedError(f"cannot read brief {path}: {exc}") from exc
+    if len(raw) > MAX_BRIEF_BYTES:
+        raise ExpectedError(f"brief {path} exceeds {MAX_BRIEF_BYTES} bytes")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ExpectedError(f"brief {path} is not valid UTF-8: {exc}") from exc
+
+
+def _brief_sections(brief_text: str) -> tuple[list[Token], list[Token]]:
+    tokens = _MARKDOWN.parse(brief_text)
+    sections: dict[str, list[Token]] = {}
+    active: tuple[str, int] | None = None
+    for i, token in enumerate(tokens):
+        if token.type != "heading_open" or token.level != 0 or token.tag not in ("h1", "h2"):
+            continue
+        if active is not None:
+            sections[active[0]] = tokens[active[1]:i]
+            active = None
+        title = tokens[i + 1].content.strip().casefold() if i + 1 < len(tokens) and tokens[i + 1].type == "inline" else ""
+        if token.tag == "h2" and title == _CONTEXT_HEADING:
+            break
+        if token.tag == "h2" and title in ("job", "job data"):
+            if title in sections:
+                raise ExpectedError(f"brief has duplicate ## {title} section")
+            close = i + 2 if i + 2 < len(tokens) and tokens[i + 2].type == "heading_close" else i + 1
+            active = (title, close + 1)
+    else:
+        if active is not None:
+            sections[active[0]] = tokens[active[1]:]
+    if "job" not in sections or "job data" not in sections:
+        raise ExpectedError(f"brief is missing {'## Job' if 'job' not in sections else '## Job data'} section")
+    return sections["job"], sections["job data"]
+
+
+def _parse_job_meta(tokens: list[Token]) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    in_bullet = False
+    for i, token in enumerate(tokens):
+        if token.level == 0 and token.type == "bullet_list_open":
+            in_bullet = True
+        elif token.level == 0 and token.type == "bullet_list_close":
+            in_bullet = False
+        elif (
+            in_bullet and token.type == "list_item_open" and token.level == 1
+            and i + 2 < len(tokens) and tokens[i + 1].type == "paragraph_open"
+            and tokens[i + 1].level == 2 and tokens[i + 2].type == "inline"
+        ):
+            key, sep, value = tokens[i + 2].content.partition(":")
+            normalized = key.strip().casefold()
+            if sep and normalized in _JOB_META_KEYS:
+                if normalized in meta:
+                    raise ExpectedError(f"brief ## Job has duplicate {normalized!r} entry")
+                meta[normalized] = value.strip()
+    return meta
+
+
+def _parse_job_data(tokens: list[Token]) -> dict[str, object]:
+    fences = [token for token in tokens if token.type == "fence" and token.level == 0]
+    if len(fences) != 1:
+        raise ExpectedError(f"brief ## Job data must have exactly one fence, found {len(fences)}")
+    try:
+        payload = json.loads(fences[0].content)
+    except ValueError as exc:
+        raise ExpectedError(f"brief ## Job data fence is not valid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ExpectedError("brief ## Job data fence must be a JSON object")
+    return payload
+
+
+def _str_field(payload: Mapping[str, object], key: str, *, required: bool = False) -> str:
+    value = payload.get(key) if required else payload.get(key, "")
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ExpectedError(f"brief ## Job data {key!r} must be a {'non-empty ' if required else ''}string")
+    return value
+
+
+def _int_field(payload: Mapping[str, object], key: str) -> int:
+    value = payload.get(key, 1)
+    if type(value) is not int:
+        raise ExpectedError(f"brief ## Job data {key!r} must be an integer")
+    return value
 
 
 def gh_reader(run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> Read:
