@@ -1214,6 +1214,8 @@ def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
         ("Touches: lib/a.py", True, "low", "full"),
         ("Touches: lib/a.py, lib/b.py", True, "low", "full"),
         ("Mentions lib/a.py and lib/b.py in prose only.", False, "low", "none"),
+        ("````markdown\n```\n````\n\nTouches: lib/a.py, lib/b.py", False, "low", "light"),
+        ("Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py", False, "low", "none"),
     ],
     ids=[
         "one-touch-low",
@@ -1227,6 +1229,8 @@ def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
         "one-touch-plan-first-yes",
         "two-touches-plan-first-yes",
         "prose-only-two-files",
+        "two-touches-after-nested-four-backtick-fence",
+        "one-touch-with-indented-code-example",
     ],
 )
 def test_plan_mode_for_classifies_touches_risk_and_plan_first(
@@ -1344,3 +1348,75 @@ def test_feeder_keeps_main_fix_with_two_or_three_touches_in_building(tmp_path: P
     assert "orch:state/building" in github.labels[(HOME, 501)]
     assert "- Plan mode:" not in head
     assert "- Start: building (it is a main-fix ticket, so it starts building)" in head
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Example of a Markdown code fence:\n\n"
+        + "`" * 4
+        + "markdown\n"
+        + "`" * 3
+        + "\n"
+        + "`" * 4
+        + "\n\nTouches: lib/a.py, lib/b.py",
+        "Example:\n\n~~~~\n~~~\n~~~~\n\nTouches: lib/a.py, lib/b.py",
+    ],
+    ids=["four-backtick-nested-fence", "four-tilde-nested-fence"],
+)
+def test_feeder_counts_real_touches_after_nested_markdown_fences_for_light_plan(
+    tmp_path: Path, extra: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: light\n" in head
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py",
+        "Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py, lib/d.py",
+        "> ```\n> Touches: lib/b.py, lib/c.py\n> ```\n\nTouches: lib/a.py",
+    ],
+    ids=[
+        "indented-code-example-two-paths",
+        "indented-code-example-three-paths",
+        "blockquote-fence-example",
+    ],
+)
+def test_feeder_ignores_touches_inside_markdown_code_examples(
+    tmp_path: Path, extra: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+    assert "- Plan mode:" not in head
+
+
+def test_feeder_ignores_fenced_example_touches_when_choosing_light_over_full_plan(
+    tmp_path: Path,
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    extra = (
+        "Touches: lib/a.py, lib/b.py\n\nOld ticket example:\n\n"
+        + "`" * 4
+        + "markdown\nTouches: lib/c.py, lib/d.py\n"
+        + "`" * 4
+    )
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: light\n" in head

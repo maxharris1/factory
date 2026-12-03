@@ -228,6 +228,7 @@ from lib.feeder_gates import (
     path_matches,
     paths_collide,
     stacked_lines,
+    unfenced_lines,
 )
 from lib.followups import has_marker, split_parent
 from lib.github_actions import TIMEOUT_SECONDS
@@ -969,7 +970,11 @@ def plan_mode_for(body: str, plan_first: bool | None = None, *, risk: str = "low
     """full when Plan first: yes, high risk, or more than 3 touched/named files;
     light when 2-3 Touches: paths; none otherwise."""
     touches = parse_gate_lines(body or "", "").touches
-    files = {match.group(1) for match in FILE_PATH.finditer(body or "")}
+    files = {
+        match.group(1)
+        for line in unfenced_lines(body or "")
+        for match in FILE_PATH.finditer(line)
+    }
     if (
         plan_first
         or risk == "high"
