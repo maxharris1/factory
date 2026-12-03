@@ -4429,3 +4429,193 @@ def test_direct_mode_server_closes_the_snapshot_and_exits_zero_on_sigterm(
     assert process.returncode == 0, stderr
     assert stdout == "snapshot closed\n"
     assert "Traceback" not in stderr
+
+
+SCRIPT_WARNING = "Dashboard HTTP script differs from checkout. Run dashboard-http-service.sh install as root."
+
+
+@pytest.mark.parametrize("layout", ["loose", "packed", "detached"])
+def test_checkout_head_at_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    git = tmp_path / ".git"
+    git.mkdir()
+    sha = "a" * 40
+    (git / "HEAD").write_text(sha if layout == "detached" else "ref: refs/heads/main")
+    if layout == "loose":
+        (git / "refs/heads").mkdir(parents=True)
+        (git / "refs/heads/main").write_text(sha)
+    elif layout == "packed":
+        (git / "packed-refs").write_text(f"# pack-refs with: peeled\n{sha} refs/heads/main\n")
+    (tmp_path / "lib").symlink_to(ROOT / "lib")
+    direct = server_module.DirectConfig(where.db, tmp_path, 3)
+    with server_module.make_server("127.0.0.1", 0, site, direct=direct) as server:
+        assert server.checkout.loaded_sha == sha
+
+
+def test_checkout_reload_discards_a_moving_head_and_throttles_failed_preflights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    head = tmp_path / ".git/HEAD"
+    head.parent.mkdir()
+    head.write_text("a" * 40)
+    checkout = server_module.DirectCheckout(tmp_path)
+    checked = []
+    clock = [100.0]
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def preflight():
+        checked.append(head.read_text())
+        if checked[-1] == "b" * 40:
+            head.write_text("c" * 40)
+            return None
+        return "invalid snapshot" if checked[-1] == "c" * 40 else None
+
+    monkeypatch.setattr(server_module, "checkout_preflight", preflight)
+    head.unlink()
+    assert checkout.valid_update() is None
+    head.write_text("b" * 40)
+    assert checkout.valid_update() is None
+    assert checkout.valid_update() is None
+    assert "invalid snapshot" in capsys.readouterr().err
+    assert checkout.valid_update() is None
+    clock[0] += server_module.CHECKOUT_RETRY_SECONDS
+    assert checkout.valid_update() is None
+    head.write_text("d" * 40)
+    assert checkout.valid_update() == "d" * 40
+    assert checked == [char * 40 for char in "bccd"]
+    assert checkout.loaded_sha == "a" * 40
+
+
+def _wait_until(predicate, timeout: float = 20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    pytest.fail(f"condition did not become true within {timeout}s")
+
+
+def test_checkout_reload_keeps_serving_then_execs_valid_code_on_the_same_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    checkout = tmp_path / "checkout"
+    lib = checkout / "lib"
+    lib.mkdir(parents=True)
+    for module in (ROOT / "lib").iterdir():
+        if module.name not in ("dashboard_direct.py", "__pycache__"):
+            (lib / module.name).symlink_to(module)
+    direct_module = lib / "dashboard_direct.py"
+    original = (ROOT / "lib/dashboard_direct.py").read_text()
+
+    def revision(value):
+        return original + f"""
+collect_snapshot = collect
+def collect(*args, **kwargs):
+    return dict(collect_snapshot(*args, **kwargs), test_revision={value!r})
+"""
+
+    direct_module.write_text(revision("initial"))
+    head = checkout / ".git/HEAD"
+    head.parent.mkdir()
+    head.write_text("a" * 40)
+    port_file = tmp_path / "port"
+    events = tmp_path / "events"
+    stop_on_exec = tmp_path / "stop-on-exec"
+    entry = tmp_path / SERVER_PATH.name
+    probe = f"""
+CHECKOUT_POLL_SECONDS = 0.1
+port_file = Path({str(port_file)!r})
+def record(event):
+    with Path({str(events)!r}).open('a') as log:
+        print(event, file=log)
+make = make_server
+def make_server(host, port, *args):
+    server = make('127.0.0.1', int(port_file.read_text()) if port_file.exists() else 0, *args)
+    port_file.write_text(str(server.server_address[1]))
+    record('serving')
+    return server
+close = SnapshotServer.server_close
+def closing(self):
+    close(self)
+    record('closed')
+SnapshotServer.server_close = closing
+execv = os.execv
+def exec_or_stop(path, argv):
+    if Path({str(stop_on_exec)!r}).exists():
+        signal.raise_signal(signal.SIGTERM)
+    record('exec')
+    execv(path, argv)
+os.execv = exec_or_stop
+if sys.argv[1:] == ['--check']:
+    record('preflight')
+"""
+    entry.write_text(SERVER_PATH.read_text().replace('if __name__ == "__main__":', probe + '\nif __name__ == "__main__":'))
+    env = _direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))
+    env.update(DASHBOARD_FACTORY_DIR=str(checkout), PATH=os.environ.get("PATH", ""))
+    diagnostic = tmp_path / "stderr"
+    with diagnostic.open("w") as log, subprocess.Popen(
+        [sys.executable, "-I", str(entry)], env=env, stderr=log, stdout=subprocess.DEVNULL,
+    ) as process:
+        try:
+            _wait_until(lambda: events.exists() and "serving" in events.read_text())
+            port = int(port_file.read_text())
+
+            def served_revision():
+                code, _, body = _direct_fetch(port, "/status.json")
+                assert code == 200, body
+                return json.loads(body)["test_revision"]
+
+            assert served_revision() == "initial"
+            direct_module.write_text("raise ValueError('broken checkout fixture')\n")
+            head.write_text("b" * 40)
+            _wait_until(lambda: "broken checkout fixture" in diagnostic.read_text())
+            assert served_revision() == "initial"
+            assert events.read_text().splitlines() == ["serving", "preflight"]
+            direct_module.write_text(revision("recovered"))
+            head.write_text("c" * 40)
+            _wait_until(lambda: events.read_text().splitlines()[-3:] == ["closed", "exec", "serving"])
+            assert served_revision() == "recovered"
+            assert events.read_text().splitlines() == ["serving", "preflight", "preflight", "closed", "exec", "serving"]
+            stop_on_exec.touch()
+            head.write_text("d" * 40)
+            assert process.wait(timeout=20) == 0
+            assert events.read_text().splitlines()[-2:] == ["preflight", "closed"]
+        finally:
+            process.kill()
+
+
+def test_script_drift_status_and_machine_warning_clear_on_the_next_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    entry = tmp_path / SERVER_PATH.name
+    entry.write_bytes(b"installed")
+    monkeypatch.setattr(server_module, "ENTRY_SCRIPT", entry)
+    checkout = tmp_path / "checkout"
+    script = checkout / "deploy" / SERVER_PATH.name
+    script.parent.mkdir(parents=True)
+    script.write_bytes(entry.read_bytes())
+    (checkout / "lib").symlink_to(ROOT / "lib")
+    env = _direct_env(site, where.db, DASHBOARD_DB_TTL_SECONDS="1")
+    env["DASHBOARD_FACTORY_DIR"] = str(checkout)
+    with _serving(site, env) as port:
+        def health():
+            code, _, body = _direct_fetch(port, "/status.json")
+            assert code == 200, body
+            return json.loads(body)["health"]["dashboard_http_script"]
+
+        def check(expected):
+            _wait_until(lambda: health() == expected)
+            code, _, page = _direct_fetch(port, "/machine.html")
+            assert code == 200
+            assert (SCRIPT_WARNING.encode() in page) == ("warning" in expected)
+
+        check({"status": "matched"})
+        entry.write_bytes(b"replacement on disk")
+        script.write_bytes(entry.read_bytes())
+        check({"status": "different", "warning": SCRIPT_WARNING})
+        script.unlink()
+        check({"status": "unknown"})
+        script.write_bytes(b"installed")
+        check({"status": "matched"})

@@ -2,8 +2,8 @@
 
 A build is `orch dashboard snapshot`'s own `collect` at the wall clock, and
 it renders every file with `snapshot_text` before it is served, so a read
-never renders and every body is byte-equal to that command's file for the
-same inputs and `now`. orch.db is opened
+never renders. The HTTP server also supplies its installed-script status for
+the snapshot's health report. orch.db is opened
 `mode=ro` with `query_only` (`open_readonly`), and a build writes no file.
 
 The first build runs in the reader's thread, and concurrent first readers
@@ -160,6 +160,7 @@ class DirectSnapshot:
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         report: Callable[[str], None] = _stderr,
+        script_health: Callable[[], dict[str, str]] | None = None,
     ) -> None:
         self._db = db
         self._log = log
@@ -170,6 +171,7 @@ class DirectSnapshot:
         self._clock = clock
         self._wall = wall
         self._report = report
+        self._script_health = script_health
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] | None = None
         self._error = "no build yet"
@@ -225,6 +227,8 @@ class DirectSnapshot:
     def _rebuild(self) -> None:
         try:
             snapshot = self._collect()
+            if self._script_health is not None:
+                snapshot["health"]["dashboard_http_script"] = self._script_health()
             self._bodies = {
                 name: snapshot_text(snapshot, name).encode("utf-8") for name in SNAPSHOT_FILES
             }
