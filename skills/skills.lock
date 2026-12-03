@@ -579,7 +579,7 @@ files:
 factory:
   factory-builder/SKILL.md: 7810e2528d376f199123d42288f57938e4d9686e869d125b5d777be63a2e75c1
   factory-qa/SKILL.md: 2be9237302e97b7124ab6b86446d95bdcfa269a890364d18df97ab073847a85a
-  factory-reviewer/SKILL.md: 4c7c4e5ef0cc8685f0800ad46808316ad5f806a365baae11d01584cbf954ab8c
+  factory-reviewer/SKILL.md: 5cac32e5aa29b09437270f278ec5d5fc986cf2bf3dcce17bb2b922fe9475de4b
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: a6000aaafb0cd92f192e8a57f89b3e96a54718af5d51f65741f8ed020f63f7b9
   harness/gemini.md: 92edac44fbe41cf3b71679c0b14b001e46f9b0c65284dc154e8dde47700da320

@@ -523,6 +523,70 @@ def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
     assert absent_tag not in fix_step
 
 
+@pytest.mark.parametrize(
+    ("block_on", "followup_from", "expected_tag", "absent_tag"),
+    [
+        ("user-impact", None, "`[follow-up]`", "`[minor]`"),
+        ("any-failure", 2, "`[follow-up]`", "`[minor]`"),
+        ("any-failure", None, "`[minor]`", "`[follow-up]`"),
+    ],
+    ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
+)
+def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
+    block_on: str, followup_from: int | None, expected_tag: str, absent_tag: str
+) -> None:
+    facts = {
+        "base": "dev",
+        "head": "d" * 40,
+        "pr": 42,
+        "verify": "none",
+        "verify_unavailable": False,
+        "round_number": 2,
+        "followup_from": followup_from,
+        "block_on": block_on,
+        "stop_on": "rounds",
+        "update": None,
+        "rebase": _REBASE_FACT,
+        "rebased": False,
+        "prior_findings": _OPEN_FINDINGS,
+        "size_flag": None,
+        "start_before_ci": False,
+        "no_ci_base": None,
+        "local_checks": (),
+        "qa_gate": None,
+        "qa_criteria": None,
+        "stack": None,
+    }
+    lines = review_lead(facts).method
+    method = "\n".join(lines)
+    close_step = next(line for line in lines if "Close the earlier rounds first:" in line)
+    assert "Mode: `full`." in method
+    assert f"A new finding in code the delta did not change is {expected_tag} unless it fails a criterion." in close_step
+    assert absent_tag not in close_step
+
+
+def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_followup_filer() -> None:
+    action, recipient, attempt, head, extra = snapshots.CASES["review-rebased"]
+    job = snapshots._job(action, recipient, attempt, head, extra)
+    context, findings = parse_factory_context(snapshots.FACTORY_MD.replace("review:\n", USER_IMPACT))
+    assert context is not None, findings
+    rendered = render_brief(
+        job,
+        bot=f"{recipient}-bot",
+        context=context,
+        context_ref="dev",
+        factory_root=snapshots.BOX_FACTORY_ROOT,
+    )
+    assert "Mode: `full`." in rendered
+    assert "A new finding in code the delta did not change is `[follow-up]` unless it fails a criterion." in rendered
+    assert "[minor]" not in rendered
+    tag = re.search(r"A new finding in code the delta did not change is `(\[[^\]]+\])`", rendered)
+    assert tag is not None
+    assert followup_findings(f"1. {tag.group(1)} f-3. Rule: wrong links. See tests.") == (
+        "1. [follow-up] f-3. Rule: wrong links. See tests.",
+    )
+
+
 def test_a_fix_check_round_closes_findings_by_id_and_reruns_the_gates() -> None:
     text = MODE_CASES["user-impact-fix-round"][1]()
     assert (
@@ -543,4 +607,14 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     text = " ".join(SKILL.read_text().split())
     assert "on every review" not in text
     assert "verify-fix" not in text
-    assert "`fix-check`" in text and "`full`" in text
+    assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
+
+
+def test_shipped_docs_describe_every_review_mode() -> None:
+    root = Path(__file__).resolve().parents[1]
+    handoff = " ".join((root / "docs/architecture/handoff-format.md").read_text().split())
+    config = " ".join((root / "docs/architecture/config.md").read_text().split())
+    assert "`update-check`" in handoff
+    assert "force-pushed" in handoff
+    assert "With `any-failure` or the key absent, nothing changes." not in handoff
+    assert "`any-failure` keeps today's review briefs and verdict handling byte for byte." not in config
