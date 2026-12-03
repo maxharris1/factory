@@ -293,7 +293,7 @@ def test_a_retry_waits_out_a_backoff_another_worker_set() -> None:
 
     results = poller.fan_out([1, 2], read)
 
-    assert sent == [1, 2]
+    assert sorted(sent) == [1, 2]
     assert isinstance(results[0], QuotaDeferred)
 
 

@@ -190,7 +190,7 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
         f'<span class="caret" id="caret" aria-hidden="true">{px_strip("caret", state="link-boot", height=12)}'
         "</span></a>"
         f'<nav class="mc-nav" id="mc-nav" aria-label="Pages">{links}</nav>'
-        '<a class="mc-find" id="mc-find" href="tickets.html" aria-keyshortcuts="/">'
+        '<a class="mc-find" id="mc-find" href="tickets.html?focus=search" aria-keyshortcuts="/">'
         'Find a ticket<kbd aria-hidden="true">/</kbd></a>'
         '<div class="link boot" id="link" role="status" aria-live="polite">'
         '<span class="dot" aria-hidden="true"></span>'

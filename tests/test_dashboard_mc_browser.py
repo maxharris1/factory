@@ -295,6 +295,49 @@ def test_show_all_opens_the_whole_log_and_stays_open_across_a_poll(tmp_path: Pat
     assert opened == polled == {"open": True, "flagged": False, "lines": 52}
 
 
+def _press_slash(chrome: _Chrome) -> None:
+    chrome.send("Input.dispatchKeyEvent", chrome.session, type="keyDown", key="/", code="Slash", text="/")
+    chrome.send("Input.dispatchKeyEvent", chrome.session, type="keyUp", key="/", code="Slash")
+
+
+@pytest.mark.parametrize("origin", ["floor.html", "inbox.html"])
+@pytest.mark.parametrize("trigger", ["slash", "click"])
+@pytest.mark.parametrize("view", ["board", "table"])
+def test_find_ticket_focus(tmp_path: Path, origin: str, trigger: str, view: str) -> None:
+    with _chrome(tmp_path, height=300) as (chrome, site):
+        def find() -> None:
+            if trigger == "slash":
+                _press_slash(chrome)
+            else:
+                chrome.run("document.getElementById('mc-find').click()")
+
+        _open(chrome, site, "tickets.html")
+        assert chrome.run("document.activeElement.id") != "mc-tk-search"
+        _pick_view(chrome, view)
+        _open(chrome, site, origin)
+        find()
+        chrome.wait_for("location.pathname === '/tickets.html' && document.readyState === 'complete' && "
+                        "document.getElementById('link-text').textContent === 'LIVE'", "Tickets live")
+        assert chrome.run(TICKET_VIEWS)[view]
+        assert chrome.run("document.documentElement.scrollHeight > innerHeight")
+        assert chrome.run("[document.activeElement.id, scrollY]") == ["mc-tk-search", 0]
+        assert chrome.run("document.getElementById('topbar').getBoundingClientRect().bottom <= "
+                          "document.activeElement.getBoundingClientRect().top")
+        assert chrome.run("document.activeElement.getBoundingClientRect().bottom <= innerHeight")
+
+        chrome.run("window.__sameTicketPage = true; document.querySelector('#mc-nav [aria-current=page]').focus();"
+                   "scrollTo(0, document.documentElement.scrollHeight)")
+        assert chrome.run("document.getElementById('mc-tk-search').getBoundingClientRect().bottom <= 0")
+        find()
+        assert chrome.run("document.activeElement.id") == "mc-tk-search"
+        assert chrome.run("document.activeElement.getBoundingClientRect().top >= 0")
+        assert chrome.run("document.activeElement.getBoundingClientRect().bottom <= innerHeight")
+        assert chrome.run("window.__sameTicketPage") is True
+        _press_slash(chrome)
+        assert chrome.run("document.getElementById('mc-tk-search').value") == "/"
+        assert chrome.run("window.__sameTicketPage") is True
+
+
 TABS = r"""
 (() => {
   const shown = node => !!node && node.checkVisibility();

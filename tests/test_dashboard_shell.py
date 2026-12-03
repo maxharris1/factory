@@ -946,14 +946,17 @@ def test_current_item_style_is_the_artboards() -> None:
     assert ".nav a{padding:6px 12px;color:var(--hdr-text-2);text-decoration:none;font:500 14px/1.2 var(--sans)}" in css
 
 
-def test_slots_open_the_ticket_page_and_shell_links_only_name_the_pages(base: dict) -> None:
-    pages = render_pages(base)
+def test_slots_open_the_ticket_page(base: dict) -> None:
     codex = next(row for row in base["running"] if row["job"] == "r-codex-")
-    assert f'href="{ticket_page_href(codex)}"' in pages["index.html"]
-    for name, html in pages.items():
-        shell = html[html.index('<header class="topbar"') : html.index("</header>")] + _footer(html)
-        for href in re.findall(r'href="([^"#]+)', shell):
-            assert href in (PAGES if name in PAGES else page.PAGES), (name, href)
+    assert f'href="{ticket_page_href(codex)}"' in page.render_page(base, "index.html")
+
+
+@pytest.mark.parametrize("name", page.PAGES)
+def test_shell_links_only_name_dashboard_pages(base: dict, name: str) -> None:
+    html = page.render_page(base, name)
+    shell = html[html.index('<header class="topbar"') : html.index("</header>")] + _footer(html)
+    for target in re.findall(r'href="([^"?#]+)', shell):
+        assert target in (PAGES if name in PAGES else page.PAGES), (name, target)
 
 
 def test_main_keeps_the_ticket_box_model() -> None:
@@ -1034,8 +1037,9 @@ def test_every_shell_link_lands_on_an_anchor_its_page_renders(base: dict, change
     for name, html in pages.items():
         shell = (html[html.index('<header class="topbar"') : html.index("</header>")]
                  + _footer(html))
-        for href in re.findall(r'href="([^"]+#[^"]+)"', shell) + list(targets.values()):
-            target, anchor = href.split("#")
+        for href in re.findall(r'href="([^"]*#[^"]+)"', shell) + list(targets.values()):
+            link = urllib.parse.urlsplit(href)
+            target, anchor = link.path or name, link.fragment
             if target == "ticket.html":
                 address = urllib.parse.unquote(anchor.removeprefix("t="))
                 assert 'class="jobpage ticketpage"' in ticket_view(snapshot, address), (name, href)
