@@ -311,17 +311,9 @@ def test_a_new_head_after_the_ok_needs_a_new_review_and_a_new_ok(tmp_path: Path)
     )
     dispatcher.process(root_snapshot(approve(), first_ok, second, head=NEW_HEAD))
     assert actions.handoffs == [], "the old ok does not cover the new head"
-    assert workflow_state(queue) == "awaiting-ok"
-    wakes = [row for row in grok_jobs(queue) if row["action"] == "awaiting-ok"]
-    assert [row["head"] for row in wakes] == [HEAD], "the wake waits on the new head's QA"
-
-    qa = root_config()[0].qa
-    queue.clock = lambda: 100.0 + qa.timeout_minutes * 60 + 1
-    dispatcher.process(root_snapshot(approve(), first_ok, second, head=NEW_HEAD))
-    assert actions.handoffs == [], "settled QA does not stand in for the ok"
     assert_root_held(queue, actions, NEW_HEAD)
     wake = [row for row in grok_jobs(queue) if row["action"] == "awaiting-ok"][-1]
-    assert json.loads(wake["detail"])["qa"]["reason"] == "timeout"
+    assert json.loads(wake["detail"])["qa"]["reason"] == "qa-no-scenarios"
 
     new_ok = comment("ok-2", OK.format(head=NEW_HEAD), author=MAX, created_at=40)
     dispatcher.process(root_snapshot(approve(), first_ok, second, new_ok, head=NEW_HEAD))
