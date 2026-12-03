@@ -6,7 +6,9 @@ from round 1 under review.block_on: user-impact. The drain runs after the
 comment pass and before a done wake. A PR's first row files an unlabelled
 issue, so the findings wait outside the queue until the orchestrator promotes
 them. A later row adds its findings as a comment on the PR's newest parked
-issue (open, without the intake label).
+issue (open, without the intake label, and not previously auto-closed by the
+weekly 14-day stale follow-up sweep; auto-closed issues are never reused even
+if reopened and unlabelled).
 Rows go pending -> filed (the issue holds the findings) -> commented (the PR
 links it). Each tracker write first looks for its marker, so a crash between
 a write and its status update never writes twice.
@@ -17,22 +19,34 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
+from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
 from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
+    AutoCloseBodyLimitError,
     FollowupCandidateDecision,
+    FollowupCloseOutcome,
     FollowupDeferred,
     FollowupFilingGroup,
     FollowupIssueComment,
     FollowupIssueSnapshot,
     FollowupSelection,
+    FollowupSweepResult,
+    FollowupSweepSchedule,
     OpenTicketRef,
+    auto_close_comment,
+    auto_close_marker,
+    can_fit_auto_close_body_marker,
+    can_reconcile_auto_close,
     comment_history_mismatch,
+    could_be_auto_closed_by_factory,
     evaluate_followup_eligibility,
     evaluate_followup_issue_guards,
+    find_auto_close_comment,
     followup_addition,
     followup_findings,
     followup_issue,
@@ -42,10 +56,17 @@ from lib.followups import (
     incoming_dependency_refs,
     link_comment,
     link_marker,
+    with_auto_close_body_marker,
 )
 from lib.handoff import parse_comment
 from lib.orch_yml import Project
 from lib.queue import SQLiteJobQueue
+
+
+@dataclass(frozen=True)
+class _CandidateCheck:
+    decision: FollowupCandidateDecision
+    comments: tuple[FollowupIssueComment, ...]
 
 
 @runtime_checkable
@@ -57,6 +78,32 @@ class FollowupReadClient(Protocol):
     ) -> Sequence[FollowupIssueComment]: ...
 
     def list_open_tickets(self, repo: str) -> Sequence[OpenTicketRef]: ...
+
+
+@runtime_checkable
+class FollowupWriteClient(Protocol):
+    def post_issue_comment_once(
+        self, repo: str, number: int, body: str, marker: str
+    ) -> str: ...
+
+    def close_issue(
+        self,
+        repo: str,
+        number: int,
+        comment: str | None,
+        *,
+        completed: bool = False,
+        body: str | None = None,
+    ) -> None: ...
+
+
+def _resolve_writer(
+    writer_for: Callable[[str], FollowupWriteClient | None] | FollowupWriteClient,
+    repo: str,
+) -> FollowupWriteClient | None:
+    if isinstance(writer_for, FollowupWriteClient):
+        return writer_for
+    return writer_for(repo)
 
 
 @runtime_checkable
@@ -167,6 +214,9 @@ class Followups:
         self.queue = queue
         self.connect = connect
         self.port = port
+
+    def linear_inventory_store(self) -> SQLiteLinearOpenInventoryStore:
+        return SQLiteLinearOpenInventoryStore(self.connect)
 
     def record(
         self,
@@ -335,13 +385,25 @@ class Followups:
             self._set_status(key, comment_id, "commented", issue_number)
 
     def _parked_issue(self, ticket: TrackedTicket, actions: ReviewActions) -> int | None:
-        number = self._latest_issue(ticket)
+        number = self._latest_parked_issue(ticket)
         if number is None:
             return None
         labels = actions.open_issue_labels(ticket, number)
         if labels is None or ticket.intake_label in labels:
             return None
         return number
+
+    def _latest_parked_issue(self, ticket: TrackedTicket) -> int | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT issue_number FROM followup_filings
+                WHERE repo = ? AND ticket_id = ? AND status IN ('filed', 'commented')
+                ORDER BY created_at DESC, comment_id DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        return None if row is None else int(row["issue_number"])
 
     def _latest_issue(self, ticket: TrackedTicket) -> int | None:
         with self.connect() as connection:
@@ -469,6 +531,29 @@ class Followups:
         intake_labels: Collection[str] = (),
         factory_logins: Collection[str] = (),
     ) -> FollowupCandidateDecision | FollowupDeferred:
+        checked = self._check_candidate_with_comments(
+            group,
+            reader,
+            referenced_by_open=referenced_by_open,
+            now=now,
+            intake_label=intake_label,
+            intake_labels=intake_labels,
+            factory_logins=factory_logins,
+        )
+        return checked if isinstance(checked, FollowupDeferred) else checked.decision
+
+    def _check_candidate_with_comments(
+        self,
+        group: FollowupFilingGroup,
+        reader: FollowupReadClient,
+        *,
+        referenced_by_open: Collection[Ref],
+        now: float,
+        intake_label: str | None = None,
+        intake_labels: Collection[str] = (),
+        factory_logins: Collection[str] = (),
+        own_notice_comment_id: str | None = None,
+    ) -> _CandidateCheck | FollowupDeferred:
         try:
             issue = reader.read_followup_issue(group.repo, group.issue_number)
         except Exception as exc:
@@ -478,7 +563,7 @@ class Followups:
                 reason="read-error",
                 detail=f"issue read failed: {type(exc).__name__}",
             )
-        return self._evaluate_candidate_snapshot(
+        return self._evaluate_candidate_with_comments(
             group,
             issue,
             reader,
@@ -487,10 +572,12 @@ class Followups:
             intake_label=intake_label,
             intake_labels=intake_labels,
             factory_logins=factory_logins,
+            own_notice_comment_id=own_notice_comment_id,
         )
 
-    @staticmethod
+    @classmethod
     def _evaluate_candidate_snapshot(
+        cls,
         group: FollowupFilingGroup,
         issue: FollowupIssueSnapshot,
         reader: FollowupReadClient,
@@ -501,6 +588,31 @@ class Followups:
         intake_labels: Collection[str] = (),
         factory_logins: Collection[str] = (),
     ) -> FollowupCandidateDecision | FollowupDeferred:
+        checked = cls._evaluate_candidate_with_comments(
+            group,
+            issue,
+            reader,
+            referenced_by_open=referenced_by_open,
+            now=now,
+            intake_label=intake_label,
+            intake_labels=intake_labels,
+            factory_logins=factory_logins,
+        )
+        return checked if isinstance(checked, FollowupDeferred) else checked.decision
+
+    @staticmethod
+    def _evaluate_candidate_with_comments(
+        group: FollowupFilingGroup,
+        issue: FollowupIssueSnapshot,
+        reader: FollowupReadClient,
+        *,
+        referenced_by_open: Collection[Ref],
+        now: float,
+        intake_label: str | None = None,
+        intake_labels: Collection[str] = (),
+        factory_logins: Collection[str] = (),
+        own_notice_comment_id: str | None = None,
+    ) -> _CandidateCheck | FollowupDeferred:
         blocked = evaluate_followup_issue_guards(
             group,
             issue,
@@ -510,9 +622,9 @@ class Followups:
             intake_labels=intake_labels,
         )
         if blocked is not None:
-            return blocked
+            return _CandidateCheck(decision=blocked, comments=())
         try:
-            comments = reader.list_followup_comments(group.repo, group.issue_number)
+            comments = tuple(reader.list_followup_comments(group.repo, group.issue_number))
         except Exception as exc:
             return FollowupDeferred(
                 repo=group.repo,
@@ -528,7 +640,7 @@ class Followups:
                 reason="read-error",
                 detail=mismatch,
             )
-        return evaluate_followup_eligibility(
+        decision = evaluate_followup_eligibility(
             group,
             issue,
             comments,
@@ -537,7 +649,16 @@ class Followups:
             intake_label=intake_label,
             intake_labels=intake_labels,
             factory_logins=factory_logins,
+            own_notice_comment_id=own_notice_comment_id,
         )
+        if decision.reason == "notice-missing":
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="notice-missing",
+                detail=f"auto-close notice {own_notice_comment_id} absent from final read",
+            )
+        return _CandidateCheck(decision=decision, comments=comments)
 
     def select_eligible_followups(
         self,
@@ -547,20 +668,41 @@ class Followups:
         scope_repos: Collection[str] | None = None,
         intake_labels: Mapping[str, str | Collection[str]] | None = None,
         factory_logins: Collection[str] = (),
-        extra_open_tickets: Callable[[], Sequence[OpenTicketRef]] | None = None,
+        extra_open_tickets: Callable[..., Sequence[OpenTicketRef]] | None = None,
     ) -> FollowupSelection:
         current_time = self.queue.now() if now is None else now
         settled, unfinished = self.settled_groups()
-        if not settled:
-            return FollowupSelection(
-                eligible=(),
-                preserved=(),
-                deferred=unfinished,
-                referenced_by_open=frozenset(),
-            )
         wake_routes = {
             repo.lower(): project for repo, project in self.port.wake_routes.items()
         }
+        out_of_scope_preserved: tuple[FollowupCandidateDecision, ...] = ()
+        if wake_routes:
+            in_scope_settled = tuple(
+                group for group in settled if group.repo.lower() in wake_routes
+            )
+            out_of_scope = tuple(
+                group for group in settled if group.repo.lower() not in wake_routes
+            )
+            unfinished = tuple(
+                item for item in unfinished if item.repo.lower() in wake_routes
+            )
+            out_of_scope_preserved = tuple(
+                FollowupCandidateDecision(
+                    group=group,
+                    eligible=False,
+                    reason="unconfigured-repo",
+                    issue=None,
+                )
+                for group in out_of_scope
+            )
+            settled = in_scope_settled
+        if not settled:
+            return FollowupSelection(
+                eligible=(),
+                preserved=out_of_scope_preserved,
+                deferred=unfinished,
+                referenced_by_open=frozenset(),
+            )
         linear_repos = sorted(
             repo for repo, project in wake_routes.items() if _project_uses_linear(project)
         )
@@ -569,7 +711,7 @@ class Followups:
             detail = f"dependency scope incomplete ({err})"
             return FollowupSelection(
                 eligible=(),
-                preserved=(),
+                preserved=out_of_scope_preserved,
                 deferred=(
                     *unfinished,
                     *(
@@ -594,13 +736,28 @@ class Followups:
             try:
                 _collect_open_tickets(reader.list_open_tickets(repo), open_tickets)
             except Exception as exc:
-                return self._dependency_read_failure(settled, unfinished, repo, exc)
+                return self._dependency_read_failure(
+                    settled, unfinished, repo, exc, preserved=out_of_scope_preserved
+                )
         if extra_open_tickets is not None:
             try:
-                _collect_open_tickets(extra_open_tickets(), open_tickets)
+                owner = getattr(extra_open_tickets, "__self__", None)
+                if (
+                    owner is not None
+                    and getattr(owner, "open_linear_tickets", None) == extra_open_tickets
+                    and hasattr(owner, "linear_inventory_store")
+                ):
+                    extra = extra_open_tickets(store=self.linear_inventory_store())
+                else:
+                    extra = extra_open_tickets()
+                _collect_open_tickets(extra, open_tickets)
             except Exception as exc:
                 return self._dependency_read_failure(
-                    settled, unfinished, "extra-open-tickets", exc
+                    settled,
+                    unfinished,
+                    "extra-open-tickets",
+                    exc,
+                    preserved=out_of_scope_preserved,
                 )
         snapshots: list[tuple[FollowupFilingGroup, FollowupIssueSnapshot | FollowupDeferred]] = []
         for group in settled:
@@ -623,13 +780,19 @@ class Followups:
         inconsistency = _inventory_inconsistency(snapshots, open_tickets, repos_in_scope)
         if inconsistency is not None:
             err, detail = inconsistency
-            return self._dependency_failure(settled, unfinished, err=err, detail=detail)
+            return self._dependency_failure(
+                settled,
+                unfinished,
+                err=err,
+                detail=detail,
+                preserved=out_of_scope_preserved,
+            )
         referenced = incoming_dependency_refs(open_tickets.values())
         label_map = {
             repo.lower(): label for repo, label in (intake_labels or {}).items()
         }
         eligible: list[FollowupCandidateDecision] = []
-        preserved: list[FollowupCandidateDecision] = []
+        preserved: list[FollowupCandidateDecision] = list(out_of_scope_preserved)
         deferred: list[FollowupDeferred] = list(unfinished)
         for group, item in snapshots:
             if isinstance(item, FollowupDeferred):
@@ -688,10 +851,11 @@ class Followups:
         *,
         err: str,
         detail: str,
+        preserved: tuple[FollowupCandidateDecision, ...] = (),
     ) -> FollowupSelection:
         return FollowupSelection(
             eligible=(),
-            preserved=(),
+            preserved=preserved,
             deferred=(
                 *unfinished,
                 *(
@@ -715,10 +879,497 @@ class Followups:
         unfinished: tuple[FollowupDeferred, ...],
         scope_label: str,
         exc: Exception,
+        *,
+        preserved: tuple[FollowupCandidateDecision, ...] = (),
     ) -> FollowupSelection:
         return cls._dependency_failure(
             settled,
             unfinished,
             err=f"{scope_label}: {type(exc).__name__}",
             detail=f"dependency read failed ({scope_label}): {type(exc).__name__}",
+            preserved=preserved,
+        )
+
+    def sweep_schedule(self) -> FollowupSweepSchedule:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT last_completed_at, retry_at, failures
+                FROM followup_sweep_state
+                WHERE id = 1
+                """
+            ).fetchone()
+        if row is None:
+            return FollowupSweepSchedule()
+        return FollowupSweepSchedule(
+            last_completed_at=(
+                None if row["last_completed_at"] is None else float(row["last_completed_at"])
+            ),
+            retry_at=None if row["retry_at"] is None else float(row["retry_at"]),
+            failures=int(row["failures"]),
+        )
+
+    def _save_sweep_schedule(self, schedule: FollowupSweepSchedule) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO followup_sweep_state (id, last_completed_at, retry_at, failures)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    last_completed_at = excluded.last_completed_at,
+                    retry_at = excluded.retry_at,
+                    failures = excluded.failures
+                """,
+                (schedule.last_completed_at, schedule.retry_at, schedule.failures),
+            )
+            connection.commit()
+
+    @staticmethod
+    def _group_has_unfinished(
+        connection: sqlite3.Connection, group: FollowupFilingGroup
+    ) -> bool:
+        repo = group.repo.lower()
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM followup_filings
+                WHERE lower(repo) = ? AND issue_number = ? AND status IN ('pending', 'filed')
+                LIMIT 1
+                """,
+                (repo, group.issue_number),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if not group.ticket_ids:
+            return False
+        marks = ", ".join("?" for _ in group.ticket_ids)
+        return (
+            connection.execute(
+                f"""
+                SELECT 1 FROM followup_filings
+                WHERE lower(repo) = ? AND ticket_id IN ({marks})
+                  AND issue_number IS NULL AND status IN ('pending', 'filed')
+                LIMIT 1
+                """,
+                (repo, *group.ticket_ids),
+            ).fetchone()
+            is not None
+        )
+
+    def _is_group_settled(self, group: FollowupFilingGroup) -> bool:
+        with self.connect() as connection:
+            if self._group_has_unfinished(connection, group):
+                return False
+            return (
+                connection.execute(
+                    """
+                    SELECT 1 FROM followup_filings
+                    WHERE lower(repo) = ? AND issue_number = ? AND status = 'commented'
+                    LIMIT 1
+                    """,
+                    (group.repo.lower(), group.issue_number),
+                ).fetchone()
+                is not None
+            )
+
+    def _mark_auto_closed(self, group: FollowupFilingGroup) -> int | None:
+        repo = group.repo.lower()
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if self._group_has_unfinished(connection, group):
+                    connection.rollback()
+                    return None
+                cursor = connection.execute(
+                    """
+                    UPDATE followup_filings
+                    SET status = 'auto_closed'
+                    WHERE lower(repo) = ? AND issue_number = ? AND status = 'commented'
+                    """,
+                    (repo, group.issue_number),
+                )
+                connection.commit()
+                return cursor.rowcount
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def _reconcile_closed(
+        self,
+        decision: FollowupCandidateDecision,
+        reader: FollowupReadClient,
+        *,
+        factory_logins: Collection[str] = (),
+    ) -> FollowupCloseOutcome | FollowupCandidateDecision | FollowupDeferred:
+        group = decision.group
+        issue = decision.issue
+        if issue is None or not could_be_auto_closed_by_factory(group, issue):
+            return decision
+        try:
+            comments = reader.list_followup_comments(group.repo, group.issue_number)
+        except Exception as exc:
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=f"comment read failed: {type(exc).__name__}",
+            )
+        mismatch = comment_history_mismatch(issue, comments)
+        if mismatch is not None:
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=mismatch,
+            )
+        if not can_reconcile_auto_close(
+            group,
+            issue,
+            comments,
+            factory_logins=factory_logins,
+        ):
+            return decision
+        updated = self._mark_auto_closed(group)
+        if updated is None:
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="unfinished-filing",
+                detail="follow-up filing has unfinished rows",
+            )
+        return FollowupCloseOutcome(group.repo, group.issue_number, "reconciled", updated)
+
+    def sweep_if_due(
+        self,
+        reader: FollowupReadClient,
+        writer_for: Callable[[str], FollowupWriteClient | None] | FollowupWriteClient,
+        *,
+        now: float | None = None,
+        scope_repos: Collection[str] | None = None,
+        intake_labels: Mapping[str, str | Collection[str]] | None = None,
+        factory_logins: Collection[str] = (),
+        extra_open_tickets: Callable[..., Sequence[OpenTicketRef]] | None = None,
+    ) -> FollowupSweepResult:
+        started_at = self.queue.now() if now is None else now
+        schedule = self.sweep_schedule()
+        if not schedule.is_due(started_at):
+            return FollowupSweepResult(ran=False, complete=True)
+        result = self.sweep(
+            reader,
+            writer_for,
+            now=now,
+            scope_repos=scope_repos,
+            intake_labels=intake_labels,
+            factory_logins=factory_logins,
+            extra_open_tickets=extra_open_tickets,
+        )
+        finished_at = max(started_at, self.queue.now()) if now is None else now
+        next_schedule = (
+            schedule.on_complete(finished_at)
+            if result.complete
+            else schedule.on_incomplete(finished_at)
+        )
+        self._save_sweep_schedule(next_schedule)
+        return result
+
+    def sweep(
+        self,
+        reader: FollowupReadClient,
+        writer_for: Callable[[str], FollowupWriteClient | None] | FollowupWriteClient,
+        *,
+        now: float | None = None,
+        scope_repos: Collection[str] | None = None,
+        intake_labels: Mapping[str, str | Collection[str]] | None = None,
+        factory_logins: Collection[str] = (),
+        extra_open_tickets: Callable[..., Sequence[OpenTicketRef]] | None = None,
+    ) -> FollowupSweepResult:
+        current_time = self.queue.now() if now is None else now
+        selection = self.select_eligible_followups(
+            reader,
+            now=now,
+            scope_repos=scope_repos,
+            intake_labels=intake_labels,
+            factory_logins=factory_logins,
+            extra_open_tickets=extra_open_tickets,
+        )
+        if selection.dependency_error is not None:
+            return FollowupSweepResult(
+                ran=True,
+                preserved=selection.preserved,
+                deferred=selection.deferred,
+                dependency_error=selection.dependency_error,
+                complete=False,
+            )
+        wake_routes = {
+            repo.lower(): project for repo, project in self.port.wake_routes.items()
+        }
+        label_map = {
+            repo.lower(): label for repo, label in (intake_labels or {}).items()
+        }
+        closed: list[FollowupCloseOutcome] = []
+        reconciled: list[FollowupCloseOutcome] = []
+        preserved: list[FollowupCandidateDecision] = []
+        deferred: list[FollowupDeferred] = list(selection.deferred)
+
+        def record_reconciled(decision: FollowupCandidateDecision) -> None:
+            outcome = self._reconcile_closed(
+                decision,
+                reader,
+                factory_logins=factory_logins,
+            )
+            if isinstance(outcome, FollowupCloseOutcome):
+                reconciled.append(outcome)
+            elif isinstance(outcome, FollowupDeferred):
+                deferred.append(outcome)
+            else:
+                preserved.append(outcome)
+
+        def record_unfinished(group: FollowupFilingGroup) -> None:
+            deferred.append(
+                FollowupDeferred(
+                    repo=group.repo,
+                    issue_number=group.issue_number,
+                    reason="unfinished-filing",
+                    detail="follow-up filing has unfinished rows",
+                )
+            )
+
+        def record_write_error(group: FollowupFilingGroup, exc: Exception) -> None:
+            self.port.record_poll_exception(
+                group.repo, str(group.issue_number), exc, prefix="followup-sweep: "
+            )
+            deferred.append(
+                FollowupDeferred(
+                    repo=group.repo,
+                    issue_number=group.issue_number,
+                    reason="write-error",
+                    detail=f"close failed: {type(exc).__name__}",
+                )
+            )
+
+        for decision in selection.preserved:
+            if decision.issue is not None and could_be_auto_closed_by_factory(
+                decision.group, decision.issue
+            ):
+                record_reconciled(decision)
+            else:
+                preserved.append(decision)
+
+        for decision in selection.eligible:
+            group = decision.group
+            writer = _resolve_writer(writer_for, group.repo)
+            if writer is None:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="no-writer",
+                        detail=f"no writer configured for {group.repo}",
+                    )
+                )
+                continue
+            resolved_intake_labels = self._intake_labels_for(
+                group.repo, label_map, wake_routes
+            )
+            fresh = self._check_candidate_with_comments(
+                group,
+                reader,
+                referenced_by_open=selection.referenced_by_open,
+                now=current_time if now is not None else self.queue.now(),
+                intake_labels=resolved_intake_labels,
+                factory_logins=factory_logins,
+            )
+            if isinstance(fresh, FollowupDeferred):
+                deferred.append(fresh)
+                continue
+            if not fresh.decision.eligible:
+                if fresh.decision.issue is not None and could_be_auto_closed_by_factory(
+                    group, fresh.decision.issue
+                ):
+                    record_reconciled(fresh.decision)
+                else:
+                    preserved.append(fresh.decision)
+                continue
+            if not self._is_group_settled(group):
+                record_unfinished(group)
+                continue
+            assert fresh.decision.issue is not None
+            existing_notice = find_auto_close_comment(
+                fresh.comments,
+                group,
+                fresh.decision.issue,
+                factory_logins=factory_logins,
+            )
+            if existing_notice is None:
+                if not can_fit_auto_close_body_marker(
+                    fresh.decision.issue.body, group.repo, group.issue_number
+                ):
+                    preserved.append(
+                        FollowupCandidateDecision(
+                            group=group,
+                            eligible=False,
+                            reason="body-too-large",
+                            issue=fresh.decision.issue,
+                        )
+                    )
+                    continue
+                try:
+                    posted_comment_id = writer.post_issue_comment_once(
+                        group.repo,
+                        group.issue_number,
+                        auto_close_comment(group.repo, group.issue_number),
+                        auto_close_marker(group.repo, group.issue_number),
+                    )
+                except Exception as exc:
+                    record_write_error(group, exc)
+                    continue
+                if not isinstance(posted_comment_id, str) or not posted_comment_id.strip():
+                    deferred.append(
+                        FollowupDeferred(
+                            repo=group.repo,
+                            issue_number=group.issue_number,
+                            reason="notice-missing",
+                            detail="auto-close notice comment id missing from writer",
+                        )
+                    )
+                    continue
+                post_notice = self._check_candidate_with_comments(
+                    group,
+                    reader,
+                    referenced_by_open=selection.referenced_by_open,
+                    now=current_time if now is not None else self.queue.now(),
+                    intake_labels=resolved_intake_labels,
+                    factory_logins=factory_logins,
+                    own_notice_comment_id=posted_comment_id,
+                )
+                if isinstance(post_notice, FollowupDeferred):
+                    deferred.append(post_notice)
+                    continue
+                if not post_notice.decision.eligible:
+                    if (
+                        post_notice.decision.issue is not None
+                        and could_be_auto_closed_by_factory(
+                            group, post_notice.decision.issue
+                        )
+                    ):
+                        record_reconciled(post_notice.decision)
+                    else:
+                        preserved.append(post_notice.decision)
+                    continue
+                assert post_notice.decision.issue is not None
+                latest_issue = post_notice.decision.issue
+                latest_comments = post_notice.comments
+                notice_comment_id = posted_comment_id
+            else:
+                if not existing_notice.id.strip():
+                    deferred.append(
+                        FollowupDeferred(
+                            repo=group.repo,
+                            issue_number=group.issue_number,
+                            reason="notice-missing",
+                            detail="existing auto-close notice has no comment id",
+                        )
+                    )
+                    continue
+                latest_issue = fresh.decision.issue
+                latest_comments = fresh.comments
+                notice_comment_id = existing_notice.id
+            if not self._is_group_settled(group):
+                record_unfinished(group)
+                continue
+            try:
+                confirmed_issue = reader.read_followup_issue(group.repo, group.issue_number)
+            except Exception as exc:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="read-error",
+                        detail=f"issue read failed: {type(exc).__name__}",
+                    )
+                )
+                continue
+            blocked = evaluate_followup_issue_guards(
+                group,
+                confirmed_issue,
+                referenced_by_open=selection.referenced_by_open,
+                now=current_time if now is not None else self.queue.now(),
+                intake_labels=resolved_intake_labels,
+            )
+            if blocked is not None:
+                if could_be_auto_closed_by_factory(group, confirmed_issue):
+                    record_reconciled(blocked)
+                else:
+                    preserved.append(blocked)
+                continue
+            mismatch = comment_history_mismatch(confirmed_issue, latest_comments)
+            if mismatch is not None:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="read-error",
+                        detail=mismatch,
+                    )
+                )
+                continue
+            if confirmed_issue.body != latest_issue.body:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="body-changed",
+                        detail="issue body changed before close",
+                    )
+                )
+                continue
+            try:
+                closed_body = with_auto_close_body_marker(
+                    confirmed_issue.body, group.repo, group.issue_number, notice_comment_id
+                )
+            except AutoCloseBodyLimitError:
+                preserved.append(
+                    FollowupCandidateDecision(
+                        group=group,
+                        eligible=False,
+                        reason="body-too-large",
+                        issue=confirmed_issue,
+                    )
+                )
+                continue
+            except ValueError:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="notice-missing",
+                        detail="auto-close notice comment id is invalid",
+                    )
+                )
+                continue
+            try:
+                writer.close_issue(
+                    group.repo, group.issue_number, None, body=closed_body
+                )
+            except Exception as exc:
+                record_write_error(group, exc)
+                continue
+            updated = self._mark_auto_closed(group)
+            if updated is None:
+                record_unfinished(group)
+            else:
+                closed.append(
+                    FollowupCloseOutcome(group.repo, group.issue_number, "closed", updated)
+                )
+
+        complete = selection.dependency_error is None and not deferred
+        return FollowupSweepResult(
+            ran=True,
+            closed=tuple(closed),
+            reconciled=tuple(reconciled),
+            preserved=tuple(preserved),
+            deferred=tuple(deferred),
+            dependency_error=selection.dependency_error,
+            complete=complete,
         )

@@ -34,7 +34,7 @@ from lib.dispatch.helpers import (
     trusted_bots,
 )
 from lib.dispatch.eval_log import EvalLog
-from lib.dispatch.followups import Followups
+from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
@@ -47,6 +47,7 @@ from lib.dispatch.ship import ShipCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib import routing_settings
 from lib.factory_md import family_findings
+from lib.followups import OpenTicketRef
 from lib.role_router import Candidate, RoutingConfig, RoutingError, ShareTable
 from lib.dispatch.types import (
     BaseCheck,
@@ -112,6 +113,9 @@ class DispatcherBase:
         moved_head: MovedHeadProbe | None = None,
         stack_bounds: StackBoundsProbe | None = None,
         retarget_delta: RetargetDeltaProbe | None = None,
+        followup_reader: FollowupReadClient | None = None,
+        followup_writer: FollowupWriteClient | None = None,
+        followup_open_tickets: Callable[[], Sequence[OpenTicketRef]] | None = None,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -146,6 +150,9 @@ class DispatcherBase:
         self.moved_head = moved_head
         self.stack_bounds = stack_bounds
         self.retarget_delta = retarget_delta
+        self.followup_reader = followup_reader
+        self.followup_writer = followup_writer
+        self.followup_open_tickets = followup_open_tickets
         self.approvals = approvals if approvals is not None else Approvals()
         self.refused_harnesses = frozenset(refused_harnesses)
         self.ci_logs = ci_logs

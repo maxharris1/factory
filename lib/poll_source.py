@@ -20,7 +20,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
@@ -62,6 +62,13 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.errors_text import kept_name, redacted_fragment
 from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.feeder import FEEDER_TABLE
+from lib.feeder_gates import Ref
+from lib.followups import (
+    LinearOpenInventoryConflict,
+    LinearOpenInventoryState,
+    LinearOpenInventoryStore,
+    OpenTicketRef,
+)
 from lib.factory_md import (
     FactoryConfig,
     FactoryContext,
@@ -171,6 +178,56 @@ query FactoryStates($team: String!, $numbers: [Float!]!, $first: Int!) {
   }
 }
 """.strip()
+LINEAR_OPEN_ISSUES_QUERY = """
+query FactoryOpenIssues(
+  $first: Int!,
+  $after: String,
+  $projects: [ID!]!
+) {
+  issues(
+    first: $first,
+    after: $after,
+    orderBy: createdAt,
+    filter: {
+      project: { id: { in: $projects } }
+      state: { type: { nin: ["completed", "canceled"] } }
+    }
+  ) {
+    nodes {
+      identifier
+      description
+      project { id }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+""".strip()
+LINEAR_OPEN_ISSUES_UPDATED_QUERY = """
+query FactoryOpenIssuesUpdatedSince(
+  $first: Int!,
+  $after: String,
+  $projects: [ID!]!,
+  $updatedSince: DateTimeOrDuration!
+) {
+  issues(
+    first: $first,
+    after: $after,
+    orderBy: createdAt,
+    filter: {
+      project: { id: { in: $projects } }
+      state: { type: { nin: ["completed", "canceled"] } }
+      updatedAt: { gte: $updatedSince }
+    }
+  ) {
+    nodes {
+      identifier
+      description
+      project { id }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+""".strip()
 LINEAR_CLOSED_AT = {"canceled": "canceledAt", "completed": "completedAt"}
 LINEAR_READY_MUTATION = """
 mutation FactoryReadyForReview($issue: String!, $state: String!) {
@@ -204,8 +261,13 @@ LINEAR_SEARCH_COMPLEXITY = 116
 LINEAR_ISSUE_COMPLEXITY = 779
 LINEAR_COMMENTS_COMPLEXITY = 505
 LINEAR_STATES_COMPLEXITY = 250
+LINEAR_OPEN_ISSUES_COMPLEXITY = 250
 LINEAR_STATES_PAGE = 100
 LINEAR_COMMENTS_MAX_PAGES = 20
+LINEAR_OPEN_ISSUES_MAX_EMPTY_PAGES = 5
+LINEAR_OPEN_INVENTORY_TTL_SECONDS = 24 * 60 * 60
+LINEAR_OPEN_INVENTORY_SKEW_SECONDS = 300.0
+LINEAR_OPEN_ISSUES_MAX_DELTA_ROUNDS = 5
 BRANCH_LOOKUPS_PER_REPO = 10
 ORCHESTRATOR = "grok-bot"
 RISKY_PATH = re.compile(r"migration|realtime")
@@ -510,6 +572,144 @@ _TrackedRead = TrackedTicket | None | Literal["deferred"]
 class _ReadBudget(threading.local):
     deadline: float | None = None
     spent: bool = False
+
+
+class _MemoryLinearOpenInventoryStore:
+    def __init__(self) -> None:
+        self._state: LinearOpenInventoryState | None = None
+        self._tickets: dict[Ref, tuple[OpenTicketRef, int]] = {}
+        self._cursors: dict[Literal["scan", "delta"], set[str]] = {
+            "scan": set(),
+            "delta": set(),
+        }
+
+    def load(self) -> LinearOpenInventoryState | None:
+        return self._state
+
+    def clear(self) -> None:
+        self._state = None
+        self._tickets.clear()
+        self._cursors["scan"].clear()
+        self._cursors["delta"].clear()
+
+    def has_cursor(self, phase: Literal["scan", "delta"], cursor: str) -> bool:
+        return cursor in self._cursors[phase]
+
+    def save_state(self, state: LinearOpenInventoryState) -> None:
+        self._state = state
+
+    def save_scan_page(
+        self,
+        state: LinearOpenInventoryState,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+        *,
+        cursor: str | None = None,
+    ) -> None:
+        for ref in page_tickets:
+            if ref in self._tickets:
+                raise LinearOpenInventoryConflict(
+                    f"Linear open issue {ref.key} is listed twice"
+                )
+        if cursor is not None and cursor in self._cursors["scan"]:
+            raise LinearOpenInventoryConflict(
+                "Linear open issues pagination has no valid endCursor"
+            )
+        for ref, ticket in page_tickets.items():
+            self._tickets[ref] = (ticket, 0)
+        if cursor is not None:
+            self._cursors["scan"].add(cursor)
+        self._state = state
+
+    def save_delta_page(
+        self,
+        state: LinearOpenInventoryState,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+        *,
+        round_number: int,
+        cursor: str | None = None,
+        reset_cursors: bool = False,
+    ) -> None:
+        for ref in page_tickets:
+            existing = self._tickets.get(ref)
+            if existing is not None and existing[1] == round_number:
+                raise LinearOpenInventoryConflict(
+                    f"Linear open issue {ref.key} is listed twice"
+                )
+        if not reset_cursors and cursor is not None and cursor in self._cursors["delta"]:
+            raise LinearOpenInventoryConflict(
+                "Linear open issues pagination has no valid endCursor"
+            )
+        for ref, ticket in page_tickets.items():
+            self._tickets[ref] = (ticket, round_number)
+        if reset_cursors:
+            self._cursors["delta"].clear()
+        elif cursor is not None:
+            self._cursors["delta"].add(cursor)
+        self._state = state
+
+    def finish_scan(
+        self,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+    ) -> tuple[OpenTicketRef, ...]:
+        for ref in page_tickets:
+            if ref in self._tickets:
+                raise LinearOpenInventoryConflict(
+                    f"Linear open issue {ref.key} is listed twice"
+                )
+        result = tuple(
+            [*(entry[0] for entry in self._tickets.values()), *page_tickets.values()]
+        )
+        self.clear()
+        return result
+
+    def finish_delta(
+        self,
+        page_tickets: Mapping[Ref, OpenTicketRef],
+        *,
+        round_number: int,
+    ) -> tuple[OpenTicketRef, ...]:
+        for ref in page_tickets:
+            existing = self._tickets.get(ref)
+            if existing is not None and existing[1] == round_number:
+                raise LinearOpenInventoryConflict(
+                    f"Linear open issue {ref.key} is listed twice"
+                )
+        for ref, ticket in page_tickets.items():
+            self._tickets[ref] = (ticket, round_number)
+        result = tuple(entry[0] for entry in self._tickets.values())
+        self.clear()
+        return result
+
+
+def _iso_utc(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_linear_open_nodes(
+    connection: Mapping[str, Any],
+    projects: Mapping[str, Project],
+) -> dict[Ref, OpenTicketRef]:
+    page_tickets: dict[Ref, OpenTicketRef] = {}
+    for item in _array(connection.get("nodes"), "Linear open issue nodes"):
+        raw = _object(item, "Linear open issue")
+        identifier = raw.get("identifier")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise PollSourceError("Linear open issue has no identifier")
+        project_obj = _object(raw.get("project"), "Linear open issue project")
+        project_id = project_obj.get("id")
+        if not isinstance(project_id, str) or project_id not in projects:
+            raise PollSourceError("Linear open issue project is not configured")
+        description = raw.get("description")
+        if description is not None and not isinstance(description, str):
+            raise PollSourceError("Linear open issue description is not readable")
+        key = identifier.strip()
+        ref = Ref("linear", projects[project_id].repo.lower(), key)
+        if ref in page_tickets:
+            raise PollSourceError(f"Linear open issue {key} is listed twice")
+        page_tickets[ref] = OpenTicketRef(
+            ref, "" if description is None else description
+        )
+    return page_tickets
 
 
 @dataclass
@@ -1099,6 +1299,8 @@ class LivePollSource:
         self._linear_discovery_spent = 0
         self._linear_lane: LinearLane = "other"
         self._linear_candidate_cursor: tuple[str, str] | None = None
+        self.linear_inventory_store: LinearOpenInventoryStore | None = None
+        self._memory_linear_inventory_store = _MemoryLinearOpenInventoryStore()
         self._linear_tracked_cursor: tuple[str, str] | None = None
         self._linear_states_cursor: tuple[str, int] | None = None
         self._cycle_errors: list[tuple[str, str, str]] = []
@@ -2138,6 +2340,223 @@ class LivePollSource:
             fresh=True,
             allow_merged=ref.allow_merged,
         )
+
+    def open_linear_tickets(
+        self,
+        *,
+        store: LinearOpenInventoryStore | None = None,
+    ) -> tuple[OpenTicketRef, ...]:
+        projects = {
+            project_id: project
+            for project in self.config.projects
+            for project_id in sorted(project.linear_project_ids)
+        }
+        active_store = (
+            store
+            or self.linear_inventory_store
+            or self._memory_linear_inventory_store
+        )
+        if not projects:
+            active_store.clear()
+            return ()
+        project_ids = tuple(projects)
+        now = self.clock()
+        loaded = active_store.load()
+        if (
+            loaded is None
+            or loaded.project_ids != project_ids
+            or now - loaded.updated_at > LINEAR_OPEN_INVENTORY_TTL_SECONDS
+            or (
+                loaded.phase == "delta"
+                and (loaded.delta_since is None or loaded.delta_rounds < 1)
+            )
+        ):
+            active_store.clear()
+            state = LinearOpenInventoryState(
+                project_ids=project_ids,
+                phase="scan",
+                started_at=now,
+                updated_at=now,
+            )
+            resumed = False
+        else:
+            state = loaded
+            resumed = True
+            if state.phase == "delta":
+                if state.delta_after is not None:
+                    state = replace(state, delta_resumed=True)
+                else:
+                    state = replace(
+                        state,
+                        delta_started_at=now,
+                        delta_resumed=False,
+                        delta_pages=0,
+                    )
+                active_store.save_state(state)
+        try:
+            while state.phase == "scan":
+                document = self._linear_request(
+                    {
+                        "query": LINEAR_OPEN_ISSUES_QUERY,
+                        "variables": {
+                            "first": 100,
+                            "after": state.after_cursor,
+                            "projects": project_ids,
+                        },
+                    }
+                )
+                connection = _object(
+                    _object(document.get("data"), "Linear data").get("issues"),
+                    "Linear issues",
+                )
+                page_tickets = _parse_linear_open_nodes(connection, projects)
+                page = _object(connection.get("pageInfo"), "Linear open issues pageInfo")
+                has_next = page.get("hasNextPage")
+                if not isinstance(has_next, bool):
+                    raise PollSourceError("Linear open issues hasNextPage is not boolean")
+                if not has_next:
+                    finished_at = self.clock()
+                    if not resumed and state.pages == 0:
+                        return active_store.finish_scan(page_tickets)
+                    state = replace(
+                        state,
+                        phase="delta",
+                        pages=state.pages + 1,
+                        empty_pages=0,
+                        after_cursor=None,
+                        delta_since=max(
+                            0.0, state.started_at - LINEAR_OPEN_INVENTORY_SKEW_SECONDS
+                        ),
+                        delta_started_at=finished_at,
+                        delta_after=None,
+                        delta_resumed=False,
+                        delta_rounds=1,
+                        delta_pages=0,
+                        updated_at=finished_at,
+                    )
+                    active_store.save_scan_page(state, page_tickets)
+                    break
+                cursor = page.get("endCursor")
+                if (
+                    not isinstance(cursor, str)
+                    or not cursor
+                    or active_store.has_cursor("scan", cursor)
+                ):
+                    raise PollSourceError(
+                        "Linear open issues pagination has no valid endCursor"
+                    )
+                empty_pages = state.empty_pages + 1 if not page_tickets else 0
+                if empty_pages >= LINEAR_OPEN_ISSUES_MAX_EMPTY_PAGES:
+                    raise PollSourceError(
+                        "Linear open issues returned too many empty pages"
+                    )
+                state = replace(
+                    state,
+                    after_cursor=cursor,
+                    pages=state.pages + 1,
+                    empty_pages=empty_pages,
+                    updated_at=self.clock(),
+                )
+                active_store.save_scan_page(state, page_tickets, cursor=cursor)
+
+            while state.phase == "delta":
+                assert state.delta_since is not None
+                updated_since = _iso_utc(state.delta_since)
+                document = self._linear_request(
+                    {
+                        "query": LINEAR_OPEN_ISSUES_UPDATED_QUERY,
+                        "variables": {
+                            "first": 100,
+                            "after": state.delta_after,
+                            "projects": project_ids,
+                            "updatedSince": updated_since,
+                        },
+                    }
+                )
+                connection = _object(
+                    _object(document.get("data"), "Linear data").get("issues"),
+                    "Linear issues",
+                )
+                page_tickets = _parse_linear_open_nodes(connection, projects)
+                page = _object(connection.get("pageInfo"), "Linear open issues pageInfo")
+                has_next = page.get("hasNextPage")
+                if not isinstance(has_next, bool):
+                    raise PollSourceError("Linear open issues hasNextPage is not boolean")
+                round_number = state.delta_rounds
+                if not has_next:
+                    if state.delta_pages == 0 and not state.delta_resumed:
+                        return active_store.finish_delta(
+                            page_tickets, round_number=round_number
+                        )
+                    if round_number >= LINEAR_OPEN_ISSUES_MAX_DELTA_ROUNDS:
+                        active_store.clear()
+                        raise PollSourceError(
+                            "Linear open issues delta refresh did not converge"
+                        )
+                    next_started_at = self.clock()
+                    base_started_at = (
+                        state.delta_started_at
+                        if state.delta_started_at is not None
+                        else state.started_at
+                    )
+                    state = replace(
+                        state,
+                        delta_since=max(
+                            0.0, base_started_at - LINEAR_OPEN_INVENTORY_SKEW_SECONDS
+                        ),
+                        delta_started_at=next_started_at,
+                        delta_after=None,
+                        delta_resumed=False,
+                        delta_rounds=round_number + 1,
+                        delta_pages=0,
+                        empty_pages=0,
+                        updated_at=next_started_at,
+                    )
+                    active_store.save_delta_page(
+                        state,
+                        page_tickets,
+                        round_number=round_number,
+                        reset_cursors=True,
+                    )
+                    continue
+                cursor = page.get("endCursor")
+                if (
+                    not isinstance(cursor, str)
+                    or not cursor
+                    or active_store.has_cursor("delta", cursor)
+                ):
+                    raise PollSourceError(
+                        "Linear open issues pagination has no valid endCursor"
+                    )
+                empty_pages = state.empty_pages + 1 if not page_tickets else 0
+                if empty_pages >= LINEAR_OPEN_ISSUES_MAX_EMPTY_PAGES:
+                    raise PollSourceError(
+                        "Linear open issues returned too many empty pages"
+                    )
+                state = replace(
+                    state,
+                    delta_after=cursor,
+                    delta_pages=state.delta_pages + 1,
+                    empty_pages=empty_pages,
+                    updated_at=self.clock(),
+                )
+                active_store.save_delta_page(
+                    state,
+                    page_tickets,
+                    round_number=round_number,
+                    cursor=cursor,
+                )
+        except LinearOpenInventoryConflict as exc:
+            active_store.clear()
+            raise PollSourceError(str(exc)) from exc
+        except RetryablePollSourceError:
+            if state.phase == "scan" and state.pages == 0:
+                active_store.clear()
+            raise
+        except Exception:
+            active_store.clear()
+            raise
+        raise PollSourceError("Linear open issues inventory ended in unexpected state")
 
     def _linear_issues(
         self,
@@ -4326,6 +4745,8 @@ def _linear_request_complexity(query: object) -> int:
         return LINEAR_COMMENTS_COMPLEXITY
     if query == LINEAR_STATES_QUERY:
         return LINEAR_STATES_COMPLEXITY
+    if query in (LINEAR_OPEN_ISSUES_QUERY, LINEAR_OPEN_ISSUES_UPDATED_QUERY):
+        return LINEAR_OPEN_ISSUES_COMPLEXITY
     return LINEAR_ISSUE_COMPLEXITY
 
 

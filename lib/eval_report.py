@@ -2244,7 +2244,7 @@ def _followups(
             JOIN ticket_transitions t
               ON lower(t.repo) = lower(f.repo) AND t.ticket_id = f.ticket_id
              AND t.to_state = 'merged'
-            WHERE f.status IN ('filed', 'commented') AND f.issue_number IS NOT NULL
+            WHERE f.status IN ('filed', 'commented', 'auto_closed') AND f.issue_number IS NOT NULL
               AND {clause}
             ORDER BY f.repo, f.ticket_id, f.issue_number
             """,

@@ -23,6 +23,7 @@ from lib.dispatcher import (
     _comment_order,
 )
 from lib.dispatch.types import BaseCheck, CheckRow, PoolRunner, PullReview, RunJob
+from lib.followups import ISSUE_BODY_LIMIT
 from lib.github_actions import (
     GH,
     AlreadyMergedError,
@@ -2608,6 +2609,38 @@ def test_close_issue_as_completed_sends_the_state_reason() -> None:
     assert gh.keys() == [close]
 
 
+def test_close_issue_with_body_sends_state_and_body_in_one_patch() -> None:
+    actions, gh = adapter()
+    close = (
+        "-X",
+        "PATCH",
+        f"{REPO}/issues/307",
+        "-f",
+        "state=closed",
+        "-f",
+        "body=Updated body\n\n<!-- orch-followup-autoclosed repo=owner/repo issue=307 notice=47 -->",
+    )
+    gh.route(close, GhResult(0, "{}", ""))
+
+    actions.close_issue(
+        "owner/repo",
+        307,
+        None,
+        body="Updated body\n\n<!-- orch-followup-autoclosed repo=owner/repo issue=307 notice=47 -->",
+    )
+
+    assert gh.keys() == [close]
+
+
+def test_close_issue_rejects_body_over_github_limit_without_calling_gh() -> None:
+    actions, gh = adapter()
+
+    with pytest.raises(ValueError, match=str(ISSUE_BODY_LIMIT)):
+        actions.close_issue("owner/repo", 307, None, body="x" * (ISSUE_BODY_LIMIT + 1))
+
+    assert gh.keys() == []
+
+
 LABEL = ("-X", "DELETE", f"{REPO}/issues/307/labels/orch%3Astate%2Fabandoned")
 
 
@@ -2701,6 +2734,48 @@ def test_open_issue_labels_reads_an_open_issue_and_hides_a_closed_one() -> None:
     actions, gh = adapter()
     gh.route(ISSUE, issue("closed"))
     assert actions.open_issue_labels(pr(), 307) is None
+
+    actions, gh = adapter()
+    gh.route(
+        ISSUE,
+        GhResult(
+            0,
+            json.dumps(
+                {
+                    "number": 307,
+                    "state": "open",
+                    "labels": [],
+                    "body": (
+                        "Follow-up body\n\n"
+                        "<!-- orch-followup-autoclosed repo=owner/repo issue=307 notice=47 -->"
+                    ),
+                }
+            ),
+            "",
+        ),
+    )
+    assert actions.open_issue_labels(pr(), 307) is None
+
+    actions, gh = adapter()
+    gh.route(
+        ISSUE,
+        GhResult(
+            0,
+            json.dumps(
+                {
+                    "number": 307,
+                    "state": "open",
+                    "labels": [{"name": "urgent"}],
+                    "body": (
+                        "> <!-- orch-followup-autoclosed repo=owner/repo issue=307 notice=47 -->\n"
+                        "<!-- orch-followup-autoclosed repo=owner/repo issue=999 notice=47 -->"
+                    ),
+                }
+            ),
+            "",
+        ),
+    )
+    assert actions.open_issue_labels(pr(), 307) == ("urgent",)
 
 
 def test_comment_on_issue_once_posts_on_the_issue_only_once() -> None:

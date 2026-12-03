@@ -264,12 +264,15 @@ def _runtime(
         moved_head=_moved_head_probe,
         stack_bounds=_stack_bounds_probe,
         retarget_delta=_retarget_delta_probe,
+        followup_reader=source.github,
+        followup_open_tickets=source.open_linear_tickets,
     )
     source.error_sink = dispatcher.record_poll_error
     source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)
     source.github.warning_sink = source.warn
     source.deferral_sink = dispatcher.record_poll_deferral
     source.terminal_sink = dispatcher.record_terminal
+    source.linear_inventory_store = dispatcher.followups.linear_inventory_store()
     if config.linear_webhook is not None:
         source.linear_dirty = linear_webhook.LinearDirtyQueue(path)
         source.active_tickets = dispatcher.active_job_tickets

@@ -105,9 +105,11 @@ from lib.dispatcher import (
 )
 from lib.feeder_gates import github_ref
 from lib.followups import (
+    ISSUE_BODY_LIMIT,
     FollowupIssueComment,
     FollowupIssueSnapshot,
     OpenTicketRef,
+    has_auto_close_body_marker,
     has_marker,
 )
 from lib.handoff import STATES
@@ -618,13 +620,22 @@ class GitHubReviewActions:
         return tuple(sorted(found))
 
     def close_issue(
-        self, repo: str, number: int, comment: str | None, *, completed: bool = False
+        self,
+        repo: str,
+        number: int,
+        comment: str | None,
+        *,
+        completed: bool = False,
+        body: str | None = None,
     ) -> None:
+        if body is not None and len(body) > ISSUE_BODY_LIMIT:
+            raise ValueError(f"issue body exceeds GitHub's {ISSUE_BODY_LIMIT}-character limit")
         if comment is not None:
             self.post_issue_comment(repo, number, comment)
         reason = ("-f", "state_reason=completed") if completed else ()
+        body_arg = ("-f", f"body={body}") if body is not None else ()
         path = f"{_repo_path(repo)}/issues/{_issue_number(number)}"
-        self._call("-X", "PATCH", path, "-f", "state=closed", *reason)
+        self._call("-X", "PATCH", path, "-f", "state=closed", *reason, *body_arg)
 
     def remove_issue_label(self, repo: str, number: int, label: str) -> None:
         try:
@@ -652,8 +663,14 @@ class GitHubReviewActions:
         self._comment_once(ticket.repo, str(_issue_number(number)), body, marker)
 
     def open_issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...] | None:
-        raw = _object(self._json(f"{_repo_path(ticket.repo)}/issues/{_issue_number(number)}"))
+        issue_number = _issue_number(number)
+        raw = _object(self._json(f"{_repo_path(ticket.repo)}/issues/{issue_number}"))
         if raw.get("state") != "open":
+            return None
+        body = raw.get("body")
+        if isinstance(body, str) and has_auto_close_body_marker(
+            body, ticket.repo, issue_number
+        ):
             return None
         return tuple(sorted(_labels([raw.get("labels")])))
 
@@ -681,6 +698,7 @@ class GitHubReviewActions:
         labels = tuple(_labels([raw.get("labels")]))
         created_at = _created_at(raw.get("created_at"))
         author, author_type = _optional_user(raw.get("user"))
+        closed_by, closed_by_type = _optional_user(raw.get("closed_by"))
         resolved_repo = repo
         repository_url = raw.get("repository_url")
         prefix = "https://api.github.com/repos/"
@@ -700,6 +718,8 @@ class GitHubReviewActions:
             author=author,
             author_type=author_type,
             comment_count=comment_count,
+            closed_by=closed_by,
+            closed_by_type=closed_by_type,
         )
 
     def list_followup_comments(
@@ -760,7 +780,8 @@ class GitHubReviewActions:
 
     def issue_has_marker(self, repo: str, number: int, marker: str) -> bool:
         return any(
-            has_marker(comment.body, marker) and comment.author == self._login()
+            has_marker(comment.body, marker)
+            and comment.author.casefold() == self._login().casefold()
             for comment in self.list_comments(repo, str(_issue_number(number)))
         )
 
@@ -773,7 +794,10 @@ class GitHubReviewActions:
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str:
         """The id of this login's comment carrying marker, posting body first when there is none."""
         for comment in self.list_comments(repo, str(_issue_number(number))):
-            if has_marker(comment.body, marker) and comment.author == self._login():
+            if (
+                has_marker(comment.body, marker)
+                and comment.author.casefold() == self._login().casefold()
+            ):
                 return comment.id
         posted = _object(
             self._json(

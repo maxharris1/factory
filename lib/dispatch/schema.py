@@ -361,26 +361,7 @@ class StateSchema:
                 """
             )
             _add_missing_columns(connection, "review_events", {"stop": "TEXT", "finding_ids": "TEXT"})
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS followup_filings (
-                    repo TEXT NOT NULL,
-                    ticket_id TEXT NOT NULL,
-                    comment_id TEXT NOT NULL,
-                    round INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    labels TEXT NOT NULL,
-                    status TEXT NOT NULL
-                        CHECK (status IN ('pending', 'filed', 'commented')),
-                    issue_number INTEGER,
-                    created_at REAL NOT NULL,
-                    addition TEXT,
-                    PRIMARY KEY (repo, ticket_id, comment_id)
-                )
-                """
-            )
-            _add_missing_columns(connection, "followup_filings", {"addition": "TEXT"})
+            ensure_followup_filings(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS decisions (
@@ -1102,6 +1083,116 @@ def _backfill_handoff_approvals(connection: sqlite3.Connection) -> None:
 
 
 QA_LANE_STATES = ("launching", "running", "reported", "dropped", "gap", "cancelled", "timed-out")
+
+
+def _followup_filings_table(name: str) -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {name} (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            comment_id TEXT NOT NULL,
+            round INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            labels TEXT NOT NULL,
+            status TEXT NOT NULL
+                CHECK (status IN ('pending', 'filed', 'commented', 'auto_closed')),
+            issue_number INTEGER,
+            created_at REAL NOT NULL,
+            addition TEXT,
+            PRIMARY KEY (repo, ticket_id, comment_id)
+        )
+        """
+
+
+def _followup_filings_needs_auto_closed(connection: sqlite3.Connection) -> bool:
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'followup_filings'"
+    ).fetchone()
+    return row is not None and "'auto_closed'" not in str(row[0] or "")
+
+
+def ensure_followup_filings(connection: sqlite3.Connection) -> None:
+    connection.execute(_followup_filings_table("followup_filings"))
+    # SQLite cannot widen a CHECK constraint in place.
+    if _followup_filings_needs_auto_closed(connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            if _followup_filings_needs_auto_closed(connection):
+                columns = ", ".join(_column_names(connection, "followup_filings"))
+                connection.execute("DROP TABLE IF EXISTS followup_filings_next")
+                connection.execute(_followup_filings_table("followup_filings_next"))
+                connection.execute(
+                    f"INSERT INTO followup_filings_next ({columns}) "
+                    f"SELECT {columns} FROM followup_filings"
+                )
+                connection.execute("DROP TABLE followup_filings")
+                connection.execute(
+                    "ALTER TABLE followup_filings_next RENAME TO followup_filings"
+                )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    _add_missing_columns(connection, "followup_filings", {"addition": "TEXT"})
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_sweep_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_completed_at REAL,
+            retry_at REAL,
+            failures INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_linear_inventory (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            project_ids TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK (phase IN ('scan', 'delta')),
+            started_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            after_cursor TEXT,
+            pages INTEGER NOT NULL DEFAULT 0,
+            empty_pages INTEGER NOT NULL DEFAULT 0,
+            delta_since REAL,
+            delta_started_at REAL,
+            delta_after TEXT,
+            delta_resumed INTEGER NOT NULL DEFAULT 0,
+            delta_rounds INTEGER NOT NULL DEFAULT 0,
+            delta_pages INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    _add_missing_columns(
+        connection,
+        "followup_linear_inventory",
+        {
+            "delta_pages": "INTEGER NOT NULL DEFAULT 0",
+        },
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_linear_inventory_tickets (
+            tracker TEXT NOT NULL,
+            repo TEXT NOT NULL,
+            ticket_key TEXT NOT NULL,
+            body TEXT NOT NULL,
+            delta_round INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tracker, repo, ticket_key)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_linear_inventory_cursors (
+            phase TEXT NOT NULL CHECK (phase IN ('scan', 'delta')),
+            cursor TEXT NOT NULL,
+            PRIMARY KEY (phase, cursor)
+        )
+        """
+    )
 
 
 def _qa_lanes_table(name: str) -> str:

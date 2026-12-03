@@ -26,6 +26,7 @@ PHASES = (
     "ci-board",
     "factory-reads",
     "ci-pool",
+    "followup-sweep",
     "after-poll",
 )
 AFTER_POLL_STEPS = ("backup", "dashboard-push", "self-deploy")
