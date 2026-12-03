@@ -3,9 +3,10 @@
 The :8090 dashboard server writes each request Max makes on the Settings page
 as one JSON file, `<id>.json`, into its spool directory
 (deploy/factory-dashboard-http.py). It never touches machines.yml. This
-command, run by `deploy/self-heal.sh once` as the checkout owner, reads the
-spool named by orch.yml `dashboard.settings` and applies each request it has
-not seen:
+command, driven by `orch poll` for fast passes (`<=15s`) with
+`deploy/self-heal.sh once` as the 2-minute fallback, runs as the checkout
+owner, reads the spool named by orch.yml `dashboard.settings`, and applies
+each request it has not seen:
 
 * The spool is on `dashboard.push.host` when the dashboard push is ssh, and
   is read there with one BatchMode ssh call using the push's ssh_config;
@@ -96,6 +97,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
@@ -118,7 +120,7 @@ from lib import (
     self_deploy,
 )
 from lib.config_overlay import entry_keys, overlay_path
-from lib.dashboard_config import SettingsConfig, is_approver
+from lib.dashboard_config import PushConfig, SettingsConfig, is_approver
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
@@ -139,6 +141,10 @@ SLOT_MAX_LIMIT = 64
 MAX_REQUEST_BYTES = 4096
 SSH_TIMEOUT_SECONDS = 20
 CLIP = 80
+LOCAL_WATCH_SECONDS = 3.0
+SSH_WATCH_SECONDS = 10.0
+
+HasWork = Callable[[], bool]
 
 APPLIED = "applied"
 PENDING = "pending"
@@ -1404,6 +1410,222 @@ orch settings apply [--state DIR] [--orch PATH] [--machines PATH] [--deploy DIR]
 """
 
 
+def _default_state_dir(environ: Mapping[str, str]) -> Path:
+    home = Path(environ.get("HOME") or Path.home())
+    return Path(environ.get("ORCH_STATE_DIR") or home / ".local/state/factory")
+
+
+def _local_has_work(spool: LocalSpool, audit_path: Path) -> bool:
+    try:
+        info = os.lstat(spool.path)
+    except OSError:
+        return True
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    try:
+        names = [name for name in os.listdir(spool.path) if REQUEST_NAME.fullmatch(name) is not None]
+    except OSError:
+        return True
+    if not names:
+        return False
+    try:
+        done = audited_ids(audit_path)
+    except OSError:
+        return True
+    for name in names:
+        if name[: -len(".json")] in done:
+            continue
+        try:
+            item = spool._file(name)
+        except SpoolError:
+            return True
+        if item is None:
+            continue
+        if not item.regular:
+            return True
+        if is_broker_request(item.body):
+            continue
+        return True
+    return False
+
+
+class SettingsWatcher:
+    """Watches a settings spool for `orch poll` and spawns detached
+    `orch settings apply` passes without waiting for them."""
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        env: Mapping[str, str],
+        interval: float,
+        *,
+        has_work: HasWork | None = None,
+        spawn: dashboard_push.Spawn = subprocess.Popen,
+        clock: Callable[[], float] = time.monotonic,
+        log: Callable[[str], None],
+    ) -> None:
+        self.argv = list(argv)
+        self.env = dict(env)
+        self.interval = interval
+        self.has_work = has_work
+        self.spawn = spawn
+        self.clock = clock
+        self.log = log
+        self._child: object | None = None
+        self._failures = 0
+        self._retry_at: float | None = None
+        self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._loop: health._Loop | None = None
+
+    @property
+    def watching(self) -> bool:
+        with self._lock:
+            loop = self._loop
+        return loop is not None and loop._thread.is_alive()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._loop is not None and self._loop._thread.is_alive():
+                return
+            self._stopping.clear()
+            loop = health._Loop(
+                "settings-apply-watch",
+                self.interval,
+                self.tick,
+                block_signals=False,
+            )
+            self._loop = loop
+            loop.start()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        with self._lock:
+            loop = self._loop
+            self._loop = None
+        if loop is not None:
+            loop.stop()
+
+    def _settle_locked(self, now: float) -> tuple[bool, str | None]:
+        if self._child is None:
+            return False, None
+        code = self._child.poll()
+        if code is None:
+            return True, None
+        self._child = None
+        if code == 0:
+            self._failures = 0
+            self._retry_at = None
+            return False, None
+        self._failures += 1
+        pause = dashboard_push.backoff_seconds(self._failures)
+        self._retry_at = now + pause
+        message = (
+            f"settings apply: failed (exit {code}), {self._failures} in a row; "
+            f"paused for {pause:g}s"
+        )
+        return True, message
+
+    def _record_error(self, exc: BaseException) -> None:
+        now = self.clock()
+        with self._lock:
+            self._failures += 1
+            failures = self._failures
+            pause = dashboard_push.backoff_seconds(failures)
+            self._retry_at = now + pause
+        text = " ".join(str(exc).split()) or type(exc).__name__
+        self.log(
+            f"settings apply: {dashboard_push.redact(text)}, "
+            f"{failures} in a row; paused for {pause:g}s"
+        )
+
+    def _spawn_locked(self) -> None:
+        self._child = self.spawn(
+            self.argv,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            shell=False,
+        )
+
+    def tick(self) -> None:
+        try:
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                now = self.clock()
+                busy, message = self._settle_locked(now)
+                if busy or (self._retry_at is not None and now < self._retry_at):
+                    probe = False
+                elif self._failures > 0 or self.has_work is None:
+                    self._spawn_locked()
+                    return
+                else:
+                    probe = True
+            if message is not None:
+                self.log(dashboard_push.redact(message))
+            if not probe or self.has_work is None or not self.has_work():
+                return
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                now = self.clock()
+                busy, message = self._settle_locked(now)
+                if not busy and (self._retry_at is None or now >= self._retry_at):
+                    self._spawn_locked()
+            if message is not None:
+                self.log(dashboard_push.redact(message))
+        except Exception as exc:
+            self._record_error(exc)
+
+
+def settings_watcher_for(
+    config: SettingsConfig | None,
+    push: PushConfig,
+    *,
+    db: Path,
+    orch: Path | None = None,
+    machines: Path | None = None,
+    state_dir: Path | None = None,
+    environ: Mapping[str, str],
+    spawn: dashboard_push.Spawn = subprocess.Popen,
+    clock: Callable[[], float] = time.monotonic,
+    log: Callable[[str], None],
+) -> SettingsWatcher | None:
+    if config is None:
+        return None
+    resolved_state = state_dir if state_dir is not None else _default_state_dir(environ)
+    argv = [
+        sys.executable,
+        str(ROOT / "bin" / "orch"),
+        "settings",
+        "apply",
+        "--state",
+        str(resolved_state),
+    ]
+    if orch is not None:
+        argv += ["--orch", str(orch)]
+    if machines is not None:
+        argv += ["--machines", str(machines)]
+    env = {name: environ[name] for name in dashboard_push.CHILD_ENV if name in environ}
+    env["ORCH_DB"] = str(db)
+    env["PYTHONUNBUFFERED"] = "1"
+    ssh = push.transport == "ssh"
+    return SettingsWatcher(
+        argv,
+        env,
+        SSH_WATCH_SECONDS if ssh else LOCAL_WATCH_SECONDS,
+        has_work=None if ssh else functools.partial(
+            _local_has_work, LocalSpool(Path(config.spool)), resolved_state / AUDIT_NAME
+        ),
+        spawn=spawn,
+        clock=clock,
+        log=log,
+    )
+
+
 def spool_for(config: SettingsConfig, push: object) -> Spool:
     if getattr(push, "transport", "none") == "ssh":
         return SshSpool(push.host, config.spool, ssh_config=push.ssh_config)
@@ -1443,7 +1665,7 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
     if settings is None:
         return 0
     home = Path(environ.get("HOME") or Path.home())
-    state_dir = args.state or Path(environ.get("ORCH_STATE_DIR") or home / ".local/state/factory")
+    state_dir = args.state or _default_state_dir(environ)
     state_dir.mkdir(parents=True, exist_ok=True)
     with open(state_dir / LOCK_NAME, "a") as lock:
         try:

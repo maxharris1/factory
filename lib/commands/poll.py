@@ -36,6 +36,7 @@ from lib.poll_source import (
 )
 from lib.queue import QueueError, SQLiteJobQueue
 from lib.remote import SshTransport
+from lib.settings_apply import SettingsWatcher, settings_watcher_for
 from lib.state_backup import BackupError, CycleBackup, backup_every, default_backup_path
 from lib.update_check import (
     HeadDiff,
@@ -139,6 +140,28 @@ def _dashboard_pusher(db_path: Path, orch_path: Path | None) -> tuple[PollPusher
         record=lambda ok: health.push_result(db_path, ok, interval=interval, log=log),
     )
     return pusher, float(interval)
+
+
+def _settings_watcher(
+    db_path: Path, orch_path: Path | None, machines_path: Path | None
+) -> SettingsWatcher | None:
+    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config, findings = load_orch_yml(config_path, allow_placeholders=True)
+    if config is None or any(item.severity == "error" for item in findings):
+        return None
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    return settings_watcher_for(
+        config.dashboard.settings,
+        config.dashboard.push,
+        db=db_path,
+        orch=orch_path,
+        machines=machines_path,
+        environ=os.environ,
+        log=log,
+    )
 
 
 def _migrate_usage(path: Path) -> bool:
@@ -420,6 +443,9 @@ def _poll(argv: list[str]) -> int:
                     )
                     if push_timer is not None:
                         push_timer.start()
+                    settings_watcher = _settings_watcher(path, args.orch, args.machines)
+                    if settings_watcher is not None:
+                        settings_watcher.start()
                     signal.signal(signal.SIGTERM, stopper.on_term)
                     try:
                         loop.run(
@@ -429,6 +455,8 @@ def _poll(argv: list[str]) -> int:
                             after_poll=after_poll,
                         )
                     finally:
+                        if settings_watcher is not None:
+                            settings_watcher.stop()
                         if push_timer is not None:
                             push_timer.stop()
                         if watcher is not None:
