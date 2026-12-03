@@ -473,6 +473,14 @@ class ShipCoordinator:
                     if gated[0]:
                         self._set_redrive(ticket, comment_id, "spent", "eligible")
                     continue
+            elif ticket.factory.qa is not None:
+                self.port.qa.enqueue(
+                    ticket,
+                    comment,
+                    head=head,
+                    review_round=_round_number(approve_in_force[1].get("round")) or 0,
+                    trigger="approve",
+                )
             if not self._set_redrive(ticket, comment_id, "spent", "eligible"):
                 continue
             if policy == "merge" and ticket.factory.finish_line == "merge":
@@ -610,8 +618,6 @@ class ShipCoordinator:
         *,
         merged_head: str | None = None,
     ) -> None:
-        """A completed ship's state: merged goes through _enter_merged; any
-        other ship state never overwrites merged or done."""
         if state == "merged":
             self.port._enter_merged(
                 connection, repo, ticket_id, "shipped", merged_head=merged_head
@@ -642,7 +648,8 @@ class ShipCoordinator:
             return False
         if self._has_open_factory_work(ticket, reading_comment_id):
             return False
-        approve = self._standing_approval(ticket)
+        standing = self._standing_approval(ticket)
+        approve = standing[0] if standing is not None else None
         if approve is None and ticket.linear_state_phase != "ready-for-review":
             return False
         head = ticket.current_head
@@ -678,9 +685,19 @@ class ShipCoordinator:
                 connection.commit()
             else:
                 connection.rollback()
+        if written and standing is not None and head is not None:
+            approved_head = standing[1].get("head", "")
+            if approved_head and self.port._approval_carries(ticket, approved_head, head):
+                self.port.qa.enqueue(
+                    ticket,
+                    standing[0],
+                    head=head,
+                    review_round=_round_number(standing[1].get("round")) or 0,
+                    trigger="approve",
+                )
         return written
 
-    def _standing_approval(self, ticket: TrackedTicket) -> Comment | None:
+    def _standing_approval(self, ticket: TrackedTicket) -> tuple[Comment, dict[str, str]] | None:
         latest = self.port._latest_review_verdict(ticket)
         if latest is None:
             return None
@@ -694,7 +711,7 @@ class ShipCoordinator:
             return None
         if self.port._over_cap(ticket, _round_number(fields.get("round"))):
             return None
-        return comment
+        return comment, fields
 
     def _has_open_factory_work(
         self, ticket: TrackedTicket, reading_comment_id: str | None

@@ -6,6 +6,7 @@ from lib.dispatch.helpers import _matching_head
 from lib.dispatch.rebase import LEAVES_MERGE_QUEUE, RebaseStep, newest_rebase, parent_overlap
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, TrackedTicket
+from lib.handoff import HandoffError, parse_comment
 from lib.update_check import RetargetDelta
 
 
@@ -67,7 +68,6 @@ class ApprovalCarryMixin:
         ticket: TrackedTicket,
         rebase: RebaseStep,
         head: str,
-        comment: Comment | None = None,
     ) -> tuple[bool, str]:
         self._write_state_label(ticket, rebase.from_state)
         now = self.queue.now()
@@ -91,7 +91,7 @@ class ApprovalCarryMixin:
             )
             connection.commit()
         if rebase.from_state != "review":
-            source = self._retarget_approval_comment(ticket, rebase, comment)
+            source = self._retarget_approval_comment(ticket, rebase, head)
             if source is not None:
                 self.qa.enqueue(
                     ticket, source, head=head, review_round=rebase.review_round, trigger="approve"
@@ -104,17 +104,48 @@ class ApprovalCarryMixin:
         return True, "retarget-carry"
 
     def _retarget_approval_comment(
-        self, ticket: TrackedTicket, rebase: RebaseStep, comment: Comment | None
+        self, ticket: TrackedTicket, rebase: RebaseStep, head: str
     ) -> Comment | None:
-        if rebase.approve_comment_id is not None:
+        if rebase.from_state in LEAVES_MERGE_QUEUE:
+            if (
+                rebase.approved_head is None
+                or rebase.approve_comment_id is None
+                or not self._approval_carries(ticket, rebase.approved_head, head)
+            ):
+                return None
             return next(
                 (item for item in ticket.comments if item.id == rebase.approve_comment_id),
                 Comment(id=rebase.approve_comment_id, author="", body="", created_at=0),
             )
-        latest = self._latest_review_verdict(ticket)
-        if latest is not None and latest[1].get("verdict") == "APPROVE":
-            return latest[0]
-        return comment
+        if rebase.from_state == "handed-off":
+            latest = self._latest_review_verdict(ticket)
+            if latest is not None and latest[1].get("verdict") != "APPROVE":
+                return None
+            with self._connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT comment_id, head FROM ship_intents
+                    WHERE repo = ? AND ticket_id = ? AND status = 'completed'
+                    ORDER BY rowid DESC LIMIT 1
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id),
+                ).fetchone()
+            if row is None:
+                return None
+            comment_id = str(row["comment_id"])
+            found = next((item for item in ticket.comments if item.id == comment_id), None)
+            approved_head = str(row["head"])
+            if found is not None:
+                try:
+                    parsed_head = parse_comment(found.body).as_dict().get("head")
+                except HandoffError:
+                    parsed_head = None
+                if parsed_head:
+                    approved_head = parsed_head
+            if not self._approval_carries(ticket, approved_head, head):
+                return None
+            return found or Comment(id=comment_id, author="", body="", created_at=0)
+        return None
 
     def _carry_waits(self, ticket: TrackedTicket, approved_head: str) -> bool:
         with self._connect() as connection:

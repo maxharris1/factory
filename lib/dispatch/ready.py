@@ -330,7 +330,7 @@ class ReadyMixin:
                 return False, "retarget-carry-ci-pending"
             delta = self._retarget_delta_read(ticket, retarget, head)
             if held and carries(delta, ticket.factory.exclusive_paths):
-                return self._carry_retarget_approval(ticket, retarget, head, comment)
+                return self._carry_retarget_approval(ticket, retarget, head)
         if result is not None and gate_red is None:
             settled = self._settled_red(ticket, comment, head, result)
             if isinstance(settled, str):
