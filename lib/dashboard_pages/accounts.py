@@ -6,8 +6,10 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 from lib import heal
-from lib.dashboard_pages.common import _e, _panel, _span
-from lib.dashboard_pages.machine import _plural, head
+from lib.dashboard_pages.common import _chip, _e, _panel, _span
+from lib.dashboard_pages.efficiency import METER_CELLS
+from lib.dashboard_pages.machine import _plural, _reach, head
+from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
 
@@ -15,6 +17,18 @@ SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMP
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
 ACCOUNTS_NOTE = "each one belongs on every device that runs its harness"
 RULES_COUNT = "read-only · set in code and in each project's factory.md"
+SIGN_STATES: dict[str, tuple[str, str]] = {
+    "ok": ("ok", "signed in"),
+    "mismatch": ("warn", "signed in to another login"),
+    "signed-out": ("bad", "signed out"),
+    "unreachable": ("bad", "out of reach"),
+    "unchecked": ("muted", "not checked yet"),
+    "absent": ("muted", "not on this device"),
+}
+READ_ONLY_TEXT: dict[str, str] = {
+    "default": "read-only: a device's own login",
+    "external": "read-only: external account",
+}
 
 ROLES = ("build", "review", "plan", "orchestrate", "qa")
 DRAWN_ROLES = ("build", "review")
@@ -115,12 +129,38 @@ SCRIPT = (
         "selfHeal": SELF_HEAL,
         "note": ACCOUNTS_NOTE,
         "rules": RULES_COUNT,
+        "signStates": SIGN_STATES,
+        "readOnly": READ_ONLY_TEXT,
+        "harnessClasses": _HARNESS_CLASSES,
     }, separators=(",", ":")).replace("<", "\\u003c"))
     + read_asset("js/routing_mix.js").replace(
         "__MC_ROUTING__",
         json.dumps(ROUTING_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
     )
 )
+
+
+class Square(NamedTuple):
+    device: str
+    state: str
+
+
+class Room(NamedTuple):
+    left: str
+    tone: str
+    lit: int
+    note: str
+
+
+class AccountRow(NamedTuple):
+    id: str
+    harness: str
+    plan: str | None
+    room: Room
+    windows: str
+    squares: tuple[Square, ...]
+    read_only: str | None
+    strip_key: str
 
 
 class Rule(NamedTuple):
@@ -620,11 +660,134 @@ def rules_panel(rules: Rules) -> str:
     return _panel("rules", "Rules and limits", inner, count=RULES_COUNT)
 
 
+def _floor():
+    from lib.dashboard_pages import floor
+    return floor
+
+
+def _identity_key(raw_hash: object, fallback: str) -> str:
+    return f"h:{raw_hash}" if isinstance(raw_hash, str) and raw_hash else f"n:{fallback}"
+
+
+def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
+    devices = (snapshot.get("slots") or {}).get("devices") or []
+    harness = str(account.get("harness") or "")
+    declared: dict[str, tuple[str, object]] = {}
+    for entry in account.get("signed_in_on") or ():
+        if isinstance(entry, dict) and entry.get("device"):
+            dev_name = str(entry["device"])
+            declared[_identity_key(entry.get("device_hash"), dev_name)] = (dev_name, entry.get("status"))
+    probe_down = {
+        _identity_key(d.get("device_hash"), str(d["name"]))
+        for d in devices
+        if isinstance(d, dict) and d.get("name") and _reach(d.get("probe"))[0] == "out of reach"
+    }
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for d in devices:
+        if not isinstance(d, dict) or not d.get("name"):
+            continue
+        name = str(d["name"])
+        key = _identity_key(d.get("device_hash"), name)
+        if ((harness and harness in (d.get("harnesses") or ())) or key in declared) and key not in seen:
+            seen.add(key)
+            ordered.append((key, name))
+    for key, (dev_name, _) in declared.items():
+        if key not in seen:
+            seen.add(key)
+            ordered.append((key, dev_name))
+    result: list[Square] = []
+    for key, name in ordered:
+        if key not in declared:
+            state = "absent"
+        elif key in probe_down:
+            state = "unreachable"
+        else:
+            status = declared[key][1]
+            if status in SIGN_STATES and status != "absent":
+                state = str(status)
+            else:
+                state = "unchecked"
+        result.append(Square(name, state))
+    return tuple(result)
+
+
+def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
+    usage_by_key = {
+        _identity_key(entry.get("account_hash"), str(entry["account"])): entry
+        for entry in ((snapshot.get("usage") or {}).get("accounts") or ())
+        if isinstance(entry, dict) and entry.get("account")
+    }
+    now = snapshot.get("generated_at_epoch")
+    rows: list[AccountRow] = []
+    for account in snapshot.get("accounts") or ():
+        if not isinstance(account, dict):
+            continue
+        acc_id = str(account.get("id") or account.get("name") or "")
+        acc_hash = _non_empty(account.get("account_hash"))
+        harness = str(account.get("harness") or "")
+        plan = _non_empty(account.get("plan"))
+        usage_entry = usage_by_key.get(_identity_key(acc_hash, acc_id))
+        if usage_entry is not None and now is not None:
+            fr = _floor()._room(usage_entry, now)
+            room = Room(fr.left, fr.tone, fr.lit, fr.note)
+        else:
+            room = Room("n/a", "muted", 0, "")
+        not_tracked = _non_empty(account.get("not_tracked"))
+        detail = room.note or (f"not tracked: {not_tracked}" if not_tracked else "")
+        windows = " · ".join(part for part in (plan, detail) if part)
+        ro = account.get("read_only")
+        read_only = ro if isinstance(ro, str) and ro in READ_ONLY_TEXT else None
+        strip_key = f"head-{harness}-{acc_hash or acc_id}"
+        rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only, strip_key))
+    return tuple(rows)
+
+
+def _account_row_html(row: AccountRow) -> str:
+    tints = _floor().TONE_TINT
+    meter = px_strip(
+        row.strip_key,
+        effect="meter",
+        tint=tints.get(row.room.tone, tints["muted"]),
+        used=row.room.lit,
+        slots=METER_CELLS,
+        still=True,
+        cell=2,
+        height=8,
+    )
+    devs = "".join(
+        f'<span class="mc-a-dv {SIGN_STATES[sq.state][0]}" data-device="{_e(sq.device)}" data-state="{_e(sq.state)}">'
+        f'<span class="mc-a-sq" aria-hidden="true"></span>{_e(sq.device)}{_span("vh", ", " + SIGN_STATES[sq.state][1])}'
+        "</span>"
+        for sq in row.squares
+    )
+    ro = (
+        f'<span class="mc-a-ro">{_chip(READ_ONLY_TEXT[row.read_only], "muted")}</span>'
+        if row.read_only in READ_ONLY_TEXT else ""
+    )
+    return (
+        f'<div class="mc-a-row" data-account="{_e(row.id)}" data-harness="{_e(row.harness)}">'
+        f'<span class="mc-a-who"><span class="mc-a-chip mc-a-rt-h-{_harness_cls(row.harness)}">{_e(row.harness)}</span>'
+        f'<b class="mc-a-id">{_e(row.id)}</b></span>'
+        f'<span class="mc-a-room"><span class="mc-a-meter" aria-hidden="true">{meter}</span>'
+        f'<b class="mc-a-left {row.room.tone}">{_e(row.room.left)}</b></span>'
+        f'<span class="mc-a-win">{_e(row.windows)}</span>'
+        f'<span class="mc-a-devs">{devs}</span>'
+        f"{ro}"
+        "</div>"
+    )
+
+
+def accounts_panel(rows: tuple[AccountRow, ...]) -> str:
+    count = f"{_plural(len(rows), 'account')} · {ACCOUNTS_NOTE}"
+    inner = '<div class="mc-a-rows">' + "".join(_account_row_html(row) for row in rows) + "</div>" if rows else ""
+    return _panel("mc-accounts", "Accounts", inner, count=count)
+
+
 def main(snapshot: dict) -> str:
-    count = f"{_plural(len(snapshot.get('accounts') or []), 'account')} · {ACCOUNTS_NOTE}"
     return (
         head("accounts.html")
-        + _panel("mc-accounts", "Accounts", "", count=count)
+        + accounts_panel(accounts_model(snapshot))
         + routing_panel(routing_model(snapshot))
         + rules_panel(rules_model(snapshot))
     )

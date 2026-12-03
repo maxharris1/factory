@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import hashlib
 import io
 import itertools
 import json
@@ -1355,6 +1356,7 @@ def test_snapshot_usage_has_one_entry_per_account(tmp_path: Path) -> None:
     assert set(accounts) == {"claude", "codex", "cursor"}
     assert accounts["claude"] == {
         "account": "claude-default",
+        "account_hash": hashlib.sha256(b"claude-default").hexdigest()[:16],
         "plan": None,
         "label": None,
         "source": "get_usage",
@@ -1590,9 +1592,9 @@ def test_a_window_left_out_of_three_fresh_readings_is_not_on_the_plan(tmp_path: 
     assert codex["seven_day"] == {"used": 0.68, "resets_at": SEVEN_DAY_RESET, "observed_at": CAPTURED + 1200,
                                   "state": "ok"}
     assert codex["headroom"] == 0.32 and codex["state"] == "ok"
-    assert set(codex) == {"account", "plan", "label", "source", "not_tracked", "bot", "bots", "harness", "devices",
-                          "state", "five_hour", "seven_day", "headroom", "observed_at", "age_seconds", "running",
-                          "max_jobs", "signed_in", "running_on", "doctor", "limited_until", "limit_label",
+    assert set(codex) == {"account", "account_hash", "plan", "label", "source", "not_tracked", "bot", "bots", "harness",
+                          "devices", "state", "five_hour", "seven_day", "headroom", "observed_at", "age_seconds",
+                          "running", "max_jobs", "signed_in", "running_on", "doctor", "limited_until", "limit_label",
                           "recent_placements", "effective_score", "placement_share", "skew"}
     assert set(codex["five_hour"]) == set(codex["seven_day"]) == {"used", "resets_at", "observed_at", "state"}
 

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from lib import lane_limit
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
@@ -24,6 +25,7 @@ from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.test_dashboard_layout import _snapshot
+from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
@@ -37,7 +39,10 @@ STRIPS = {
     "floor.html": {"caret", "band"} | LINE,
     "inbox.html": {"caret", "band"},
     "machine.html": {"caret", "band"},
-    "accounts.html": {"caret", "band"},
+    "accounts.html": {"caret", "band"} | {
+        f"head-{a['harness']}-{a['id']}"
+        for a in json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))["accounts"]
+    },
 }
 
 CLOCK = r"""
@@ -133,12 +138,14 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
           "machine.html": ["#mc-plumb .mc-m-kv"],
-          "accounts.html": ["#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
+          "accounts.html": ["#mc-accounts h2", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
           "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
     panels = ["#band canvas", *PANELS.get(name, [])]
+    if name == "accounts.html" and site.snapshot.get("accounts"):
+        panels.append("#mc-accounts canvas")
     chrome.run(f"window.__panels = {json.dumps(panels)}.map(s => document.querySelector(s)); true")
     site.next_snapshot()
     for i, panel in enumerate(panels):
@@ -167,6 +174,8 @@ def _full_floor(tmp_path: Path) -> dict:
 def _motion(tmp_path: Path, name: str, **opts):
     if name == "floor.html":
         return _chrome(tmp_path, height=3000, snapshot=_full_floor(tmp_path), **opts)
+    if name == "accounts.html":
+        return _chrome(tmp_path, overlay=json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8")), **opts)
     if name != "backlog.html":
         return _chrome(tmp_path, **opts)
     return _chrome(tmp_path, height=2400, pack=True, **opts)
@@ -1890,3 +1899,148 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["policy"] == policy and seen["csp"] == [] and seen["errors"] == [], seen
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert [req["op"] for req in posted] == ["save", "reset"], posted
+
+
+ACCOUNTS_SQUARES = r"""
+(() => Object.fromEntries(
+  [...document.querySelectorAll('#mc-accounts .mc-a-dv')].map(dv => {
+    const sq = dv.querySelector('.mc-a-sq');
+    const st = getComputedStyle(sq);
+    return [dv.getAttribute('data-state'), {
+      bg: st.backgroundColor,
+      borderWidth: st.borderTopWidth,
+      borderStyle: st.borderTopStyle,
+      borderColor: st.borderTopColor,
+      width: Math.round(sq.getBoundingClientRect().width),
+      height: Math.round(sq.getBoundingClientRect().height),
+    }];
+  })
+))()
+"""
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_accounts_rows_have_no_horizontal_scroll_and_distinguish_square_states(tmp_path: Path, width: int) -> None:
+    overlay = json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))
+    overlay["accounts"].append({
+        **overlay["accounts"][0],
+        "id": "claude-interdepartmentalnotificationdeliveryconfiguration",
+        "read_only": "default",
+    })
+    with _chrome(tmp_path, width=width, overlay=overlay) as (chrome, site):
+        _open(chrome, site, "accounts.html")
+        scroll = chrome.run(SCROLL)
+        squares = chrome.run(ACCOUNTS_SQUARES)
+    assert scroll == {"page": 0, "wider": []}
+    assert set(squares) == {"ok", "mismatch", "signed-out", "unreachable", "unchecked", "absent"}, squares
+    assert all(s["width"] == 8 and s["height"] == 8 for s in squares.values()), squares
+    assert squares["signed-out"]["bg"] == squares["unreachable"]["bg"]
+    assert len({squares[k]["bg"] for k in ("ok", "mismatch", "signed-out", "unchecked", "absent")}) == 5, squares
+    assert squares["absent"]["bg"] == "rgba(0, 0, 0, 0)"
+    assert squares["absent"]["borderStyle"] == "solid" and squares["absent"]["borderWidth"] == "1px"
+
+
+ACCOUNTS_ROW_LAYOUT = r"""
+(() => {
+  const overlaps = (a, b) =>
+    a.left < b.right - 0.5 && b.left < a.right - 0.5 &&
+    a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const textRects = node => [...node.childNodes]
+    .filter(n => n.nodeType === 3 && n.textContent.trim())
+    .flatMap(n => {
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      return [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+    });
+  const pairsOverlap = (xs, ys) => xs.some(a => ys.some(b => overlaps(a, b)));
+  return [...document.querySelectorAll('#mc-accounts .mc-a-row')].map(row => {
+    const rowRect = row.getBoundingClientRect();
+    const cells = [...row.children].filter(el => el.checkVisibility());
+    const cellOverlaps = [];
+    for (let i = 0; i < cells.length; i++) {
+      for (let j = i + 1; j < cells.length; j++) {
+        if (overlaps(cells[i].getBoundingClientRect(), cells[j].getBoundingClientRect())) {
+          cellOverlaps.push([cells[i].className, cells[j].className]);
+        }
+      }
+    }
+    const left = row.querySelector('.mc-a-left');
+    const win = row.querySelector('.mc-a-win');
+    const dvs = [...row.querySelectorAll('.mc-a-dv')];
+    const maxRight = el => Math.max(el.getBoundingClientRect().right, ...textRects(el).map(r => r.right));
+    const overRow = [left, win, ...dvs]
+      .filter(el => el && maxRight(el) > rowRect.right + 0.5)
+      .map(el => el.className + ':' + Math.round(maxRight(el)) + '>' + Math.round(rowRect.right));
+    const overViewport = [left, win, ...dvs]
+      .filter(el => el && maxRight(el) > innerWidth + 0.5)
+      .map(el => el.className + ':' + Math.round(maxRight(el)) + '>' + innerWidth);
+    return {
+      account: row.getAttribute('data-account'),
+      leftText: left ? left.textContent : '',
+      devices: dvs.map(d => d.getAttribute('data-device')),
+      leftWinOverlap: left && win ? pairsOverlap(textRects(left), textRects(win)) : false,
+      cellOverlaps,
+      overRow,
+      overViewport,
+    };
+  });
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_accounts_rate_limit_label_and_max_length_device_do_not_overlap_or_overflow(
+    tmp_path: Path, width: int,
+) -> None:
+    overlay = json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))
+    limit_text = lane_limit.label(
+        lane_limit.LaneLimit("claude-bot", "claude", "bot", 1796134800, 1796166600, "event")
+    )
+    long_device = "remote-device-name-for-lossless-accounts-identity-check-len-aaa"
+    assert len(long_device) == 63
+    overlay["usage"]["accounts"][0]["limit_label"] = limit_text
+    overlay["slots"]["devices"].append({
+        "name": long_device,
+        "slot_max": 2,
+        "held": 0,
+        "enabled": True,
+        "drain": False,
+        "local": False,
+        "placeholder": False,
+        "harnesses": ["claude"],
+        "probe": {
+            "tried_at": 1796134740.0,
+            "tried_age_seconds": 60,
+            "answered": True,
+            "answered_at": 1796134740.0,
+            "error": None,
+        },
+        "local_overrides": [],
+    })
+    overlay["accounts"][0]["signed_in_on"].append({
+        "device": long_device,
+        "status": "ok",
+        "auth_method": "oauth",
+        "subscription_type": "max",
+        "checked_at": 1796134740.0,
+        "same_login_as": [],
+        "command": None,
+        "login": "claude-bot",
+        "reading": "ok",
+        "reading_age": 60,
+        "reading_reason": None,
+    })
+
+    with _chrome(tmp_path, width=width, overlay=overlay) as (chrome, site):
+        _open(chrome, site, "accounts.html")
+        scroll = chrome.run(SCROLL)
+        rows = chrome.run(ACCOUNTS_ROW_LAYOUT)
+
+    assert scroll == {"page": 0, "wider": []}
+    assert rows[0]["leftText"] == limit_text
+    assert long_device in rows[0]["devices"]
+    for row in rows:
+        assert not row["leftWinOverlap"], row
+        assert row["cellOverlaps"] == [], row
+        assert row["overRow"] == [], row
+        assert row["overViewport"] == [], row

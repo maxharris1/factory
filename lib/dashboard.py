@@ -229,7 +229,7 @@ from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owne
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
-from lib.dashboard_accounts import read_accounts
+from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
 from lib.dashboard_flow import (
@@ -359,6 +359,7 @@ ATTENTION_REASONS = (
 )
 DRIVER_INBOX_LIMIT = 200
 REPO_LIMIT = 39 + 1 + 100
+DEVICE_NAME_LIMIT = 64
 PULL_STATES = ("queued", "claimed", "acked", "done")
 _WAKE_COLUMNS = {"pull_state", "payload", "claimed_by", "claimed_at", "finished_at", "result", "created_at"}
 
@@ -1081,9 +1082,9 @@ def collect_snapshot(
         "queued": db["queued"],
         "slots": {
             "machines_yml": machines_state,
-            "box": {"name": _clean(host, 40), "running": box_running, "slot_max": box_max},
+            "box": {"name": _clean(host, DEVICE_NAME_LIMIT), "running": box_running, "slot_max": box_max},
             "devices": devices,
-            "held": {_clean(name, 40): count for name, count in held.items() if count},
+            "held": {_clean(name, DEVICE_NAME_LIMIT): count for name, count in held.items() if count},
         },
         "settings": {"results": _settings_results(db_path.parent / SETTINGS_AUDIT, live)},
         "stuck": {
@@ -2379,11 +2380,11 @@ def _read_db(
                 age = _age(now, row["last_activity_at"]) or 0
                 placement = placements.get(str(row["id"]))
                 if placement is not None:
-                    device: str | None = _clean(placement[0], 40)
+                    device: str | None = _clean(placement[0], DEVICE_NAME_LIMIT)
                     started = placement[1]
                     elapsed_from = "placed"
                 else:
-                    device = _clean(host, 40) if row["recipient"] in HARNESSES else None
+                    device = _clean(host, DEVICE_NAME_LIMIT) if row["recipient"] in HARNESSES else None
                     started = None
                     elapsed_from = "queued"
                 if started is None:
@@ -3165,7 +3166,8 @@ def _machines(
         probe = probes.get(item["name"])
         devices.append(
             {
-                "name": _clean(item["name"], 40),
+                "name": _clean(item["name"], DEVICE_NAME_LIMIT),
+                "device_hash": identity_hash(item["name"]),
                 "slot_max": slot_max,
                 "held": held.get(item["name"], 0),
                 "enabled": enabled is True,

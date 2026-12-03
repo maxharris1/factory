@@ -1,0 +1,685 @@
+{
+  "slots": {
+    "machines_yml": "ok",
+    "box": {
+      "name": "box",
+      "running": 1,
+      "slot_max": 2
+    },
+    "held": {
+      "pc": 1
+    },
+    "devices": [
+      {
+        "name": "pc",
+        "slot_max": 4,
+        "held": 1,
+        "enabled": true,
+        "drain": false,
+        "local": false,
+        "placeholder": false,
+        "harnesses": [
+          "claude",
+          "codex",
+          "cursor",
+          "gemini"
+        ],
+        "probe": {
+          "tried_at": 1796134740.0,
+          "tried_age_seconds": 60,
+          "answered": true,
+          "answered_at": 1796134740.0,
+          "error": null
+        },
+        "local_overrides": []
+      },
+      {
+        "name": "mac",
+        "slot_max": 2,
+        "held": 0,
+        "enabled": true,
+        "drain": false,
+        "local": false,
+        "placeholder": false,
+        "harnesses": [
+          "claude",
+          "codex"
+        ],
+        "probe": {
+          "tried_at": 1796134740.0,
+          "tried_age_seconds": 60,
+          "answered": true,
+          "answered_at": 1796134740.0,
+          "error": null
+        },
+        "local_overrides": []
+      },
+      {
+        "name": "box",
+        "slot_max": 2,
+        "held": 0,
+        "enabled": true,
+        "drain": false,
+        "local": true,
+        "placeholder": false,
+        "harnesses": [
+          "claude",
+          "codex",
+          "gemini"
+        ],
+        "probe": null,
+        "local_overrides": []
+      },
+      {
+        "name": "mini",
+        "slot_max": 2,
+        "held": 0,
+        "enabled": true,
+        "drain": false,
+        "local": false,
+        "placeholder": false,
+        "harnesses": [
+          "claude"
+        ],
+        "probe": {
+          "tried_at": 1796134740.0,
+          "tried_age_seconds": 60,
+          "answered": false,
+          "answered_at": 1796134560.0,
+          "error": "unreachable, last reached 3m ago"
+        },
+        "local_overrides": []
+      }
+    ]
+  },
+  "accounts": [
+    {
+      "id": "claude-team",
+      "harness": "claude",
+      "plan": "max",
+      "not_tracked": null,
+      "max_jobs": 4,
+      "paused": false,
+      "read_only": null,
+      "signed_in_on": [
+        {
+          "device": "pc",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "max",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "box",
+          "status": "signed-out",
+          "auth_method": null,
+          "subscription_type": null,
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "no reading",
+          "reading_age": null,
+          "reading_reason": null
+        },
+        {
+          "device": "mini",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "max",
+          "checked_at": 1796134500.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "stale",
+          "reading_age": 300,
+          "reading_reason": null
+        }
+      ],
+      "five_hour_used": 0.22,
+      "seven_day_used": 0.14,
+      "headroom": 0.78,
+      "floor": 0.15,
+      "running": [
+        {
+          "ticket": "101",
+          "kind": "build",
+          "device": "pc"
+        }
+      ]
+    },
+    {
+      "id": "codex-team",
+      "harness": "codex",
+      "plan": "pro",
+      "not_tracked": null,
+      "max_jobs": 2,
+      "paused": false,
+      "read_only": null,
+      "signed_in_on": [
+        {
+          "device": "pc",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "pro",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "codex-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "mac",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "pro",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "codex-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "box",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "pro",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "codex-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        }
+      ],
+      "five_hour_used": 0.16,
+      "seven_day_used": 0.11,
+      "headroom": 0.84,
+      "floor": 0.15,
+      "running": []
+    },
+    {
+      "id": "gemini-team",
+      "harness": "gemini",
+      "plan": "pro",
+      "not_tracked": null,
+      "max_jobs": 2,
+      "paused": false,
+      "read_only": null,
+      "signed_in_on": [
+        {
+          "device": "pc",
+          "status": "mismatch",
+          "auth_method": "oauth",
+          "subscription_type": "pro",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "gemini-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "box",
+          "status": "signed-out",
+          "auth_method": null,
+          "subscription_type": null,
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "gemini-bot",
+          "reading": "no reading",
+          "reading_age": null,
+          "reading_reason": null
+        }
+      ],
+      "five_hour_used": 0.36,
+      "seven_day_used": 0.2,
+      "headroom": 0.64,
+      "floor": 0.15,
+      "running": []
+    },
+    {
+      "id": "codex-host",
+      "harness": "codex",
+      "plan": null,
+      "not_tracked": null,
+      "max_jobs": null,
+      "paused": false,
+      "read_only": "default",
+      "signed_in_on": [
+        {
+          "device": "pc",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": null,
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "codex-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "mac",
+          "status": null,
+          "auth_method": null,
+          "subscription_type": null,
+          "checked_at": null,
+          "same_login_as": [],
+          "command": null,
+          "login": "codex-bot",
+          "reading": "no reading",
+          "reading_age": null,
+          "reading_reason": null
+        },
+        {
+          "device": "box",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": null,
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "codex-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        }
+      ],
+      "five_hour_used": 0.58,
+      "seven_day_used": 0.3,
+      "headroom": 0.42,
+      "floor": 0.15,
+      "running": []
+    },
+    {
+      "id": "claude-low",
+      "harness": "claude",
+      "plan": "max",
+      "not_tracked": null,
+      "max_jobs": 2,
+      "paused": false,
+      "read_only": null,
+      "signed_in_on": [
+        {
+          "device": "pc",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "max",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "mac",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "max",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "box",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "max",
+          "checked_at": 1796134740.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "ok",
+          "reading_age": 60,
+          "reading_reason": null
+        },
+        {
+          "device": "mini",
+          "status": "ok",
+          "auth_method": "oauth",
+          "subscription_type": "max",
+          "checked_at": 1796134500.0,
+          "same_login_as": [],
+          "command": null,
+          "login": "claude-bot",
+          "reading": "stale",
+          "reading_age": 300,
+          "reading_reason": null
+        }
+      ],
+      "five_hour_used": 0.89,
+      "seven_day_used": 0.72,
+      "headroom": 0.11,
+      "floor": 0.15,
+      "running": []
+    }
+  ],
+  "usage": {
+    "state": "ok",
+    "accounts": [
+      {
+        "account": "claude-team",
+        "plan": "max",
+        "label": null,
+        "source": "headers",
+        "not_tracked": null,
+        "bot": "claude-bot",
+        "bots": [
+          "claude-bot"
+        ],
+        "harness": "claude",
+        "devices": [
+          "pc",
+          "box",
+          "mini"
+        ],
+        "five_hour": {
+          "used": 0.22,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "seven_day": {
+          "used": 0.14,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "headroom": 0.78,
+        "observed_at": 1796134740.0,
+        "age_seconds": 60,
+        "running": 1,
+        "max_jobs": 4,
+        "signed_in": [
+          "pc",
+          "mini"
+        ],
+        "running_on": [
+          "pc"
+        ],
+        "doctor": [
+          {
+            "device": "pc",
+            "status": "ok"
+          },
+          {
+            "device": "box",
+            "status": "signed-out"
+          },
+          {
+            "device": "mini",
+            "status": "ok"
+          }
+        ],
+        "state": "ok",
+        "limited_until": null,
+        "limit_label": null,
+        "recent_placements": 4,
+        "effective_score": 0.78,
+        "placement_share": 0.5,
+        "skew": "balanced"
+      },
+      {
+        "account": "codex-team",
+        "plan": "pro",
+        "label": null,
+        "source": "headers",
+        "not_tracked": null,
+        "bot": "codex-bot",
+        "bots": [
+          "codex-bot"
+        ],
+        "harness": "codex",
+        "devices": [
+          "pc",
+          "mac",
+          "box"
+        ],
+        "five_hour": {
+          "used": 0.16,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "seven_day": {
+          "used": 0.11,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "headroom": 0.84,
+        "observed_at": 1796134740.0,
+        "age_seconds": 60,
+        "running": 0,
+        "max_jobs": 2,
+        "signed_in": [
+          "pc",
+          "mac",
+          "box"
+        ],
+        "running_on": [],
+        "doctor": [
+          {
+            "device": "pc",
+            "status": "ok"
+          },
+          {
+            "device": "mac",
+            "status": "ok"
+          },
+          {
+            "device": "box",
+            "status": "ok"
+          }
+        ],
+        "state": "ok",
+        "limited_until": null,
+        "limit_label": null,
+        "recent_placements": 2,
+        "effective_score": 0.84,
+        "placement_share": 0.5,
+        "skew": "balanced"
+      },
+      {
+        "account": "gemini-team",
+        "plan": "pro",
+        "label": null,
+        "source": "headers",
+        "not_tracked": null,
+        "bot": "gemini-bot",
+        "bots": [
+          "gemini-bot"
+        ],
+        "harness": "gemini",
+        "devices": [
+          "pc",
+          "box"
+        ],
+        "five_hour": {
+          "used": 0.36,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "seven_day": {
+          "used": 0.2,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "headroom": 0.64,
+        "observed_at": 1796134740.0,
+        "age_seconds": 60,
+        "running": 0,
+        "max_jobs": 2,
+        "signed_in": [],
+        "running_on": [],
+        "doctor": [
+          {
+            "device": "pc",
+            "status": "mismatch"
+          },
+          {
+            "device": "box",
+            "status": "signed-out"
+          }
+        ],
+        "state": "ok",
+        "limited_until": null,
+        "limit_label": null,
+        "recent_placements": 1,
+        "effective_score": 0.64,
+        "placement_share": 1.0,
+        "skew": "none"
+      },
+      {
+        "account": "codex-host",
+        "plan": null,
+        "label": null,
+        "source": "headers",
+        "not_tracked": null,
+        "bot": "codex-bot",
+        "bots": [
+          "codex-bot"
+        ],
+        "harness": "codex",
+        "devices": [
+          "pc",
+          "mac",
+          "box"
+        ],
+        "five_hour": {
+          "used": 0.58,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "seven_day": {
+          "used": 0.3,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "headroom": 0.42,
+        "observed_at": 1796134740.0,
+        "age_seconds": 60,
+        "running": 0,
+        "max_jobs": null,
+        "signed_in": [
+          "pc",
+          "box"
+        ],
+        "running_on": [],
+        "doctor": [
+          {
+            "device": "pc",
+            "status": "ok"
+          },
+          {
+            "device": "mac",
+            "status": "unchecked"
+          },
+          {
+            "device": "box",
+            "status": "ok"
+          }
+        ],
+        "state": "ok",
+        "limited_until": null,
+        "limit_label": null,
+        "recent_placements": 2,
+        "effective_score": 0.42,
+        "placement_share": 0.5,
+        "skew": "balanced"
+      },
+      {
+        "account": "claude-low",
+        "plan": "max",
+        "label": null,
+        "source": "headers",
+        "not_tracked": null,
+        "bot": "claude-bot",
+        "bots": [
+          "claude-bot"
+        ],
+        "harness": "claude",
+        "devices": [
+          "pc",
+          "mac",
+          "box",
+          "mini"
+        ],
+        "five_hour": {
+          "used": 0.89,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "seven_day": {
+          "used": 0.72,
+          "resets_at": null,
+          "observed_at": 1796134740.0,
+          "state": "ok"
+        },
+        "headroom": 0.11,
+        "observed_at": 1796134740.0,
+        "age_seconds": 60,
+        "running": 0,
+        "max_jobs": 2,
+        "signed_in": [
+          "pc",
+          "mac",
+          "box",
+          "mini"
+        ],
+        "running_on": [],
+        "doctor": [
+          {
+            "device": "pc",
+            "status": "ok"
+          },
+          {
+            "device": "mac",
+            "status": "ok"
+          },
+          {
+            "device": "box",
+            "status": "ok"
+          },
+          {
+            "device": "mini",
+            "status": "ok"
+          }
+        ],
+        "state": "ok",
+        "limited_until": null,
+        "limit_label": null,
+        "recent_placements": 4,
+        "effective_score": 0.11,
+        "placement_share": 0.5,
+        "skew": "balanced"
+      }
+    ]
+  }
+}
