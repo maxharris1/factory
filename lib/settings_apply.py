@@ -473,22 +473,39 @@ class LocalSpool:
 # the directory, then `F <owner> <mode> <name> <base64 body>` per regular
 # request file and `X <owner> <mode> <name>` for anything else.
 REMOTE_LIST = """\
+LC_ALL=C
+export LC_ALL
 d={path}
 stat -c 'D %a %F' -- "$d" || exit 3
 if [ ! -d "$d" ] || [ -L "$d" ]; then exit 0; fi
 cd -- "$d" || exit 3
 ls >/dev/null || exit 3
 for f in *.json; do
-  case "$f" in *[!A-Za-z0-9_.-]*) continue ;; esac
+  stem=${{f%.json}}
+  case "$stem" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+  [ "${{#stem}}" -ge 16 ] && [ "${{#stem}}" -le 64 ] || continue
   if [ -f "$f" ] && [ ! -L "$f" ]; then
-    s=$(stat -c 'F %U %a %n' -- "$f") || continue
-    if ! b=$( (head -c {limit} | base64 | tr -d '\\n') < "$f" ); then
+    if ! s=$(stat -c 'F %U %a %n' -- "$f"); then
+      [ -e "$f" ] && exit 4
+      continue
+    fi
+    if ! b=$(
+      exec 3>&1
+      errs=$(
+        {{
+          {{ (head -c {limit} < "$f") 3>&- || echo 1 >&4; }} \\
+          | {{ base64 3>&- || echo 1 >&4; }} \\
+          | {{ tr -d '\\n' >&3 || echo 1 >&4; }}
+        }} 4>&1
+      )
+      [ -z "$errs" ]
+    ); then
       [ -e "$f" ] && exit 4
       continue
     fi
     printf '%s %s\\n' "$s" "$b"
   else
-    stat -c 'X %U %a %n' -- "$f" 2>/dev/null
+    stat -c 'X %U %a %n' -- "$f" 2>/dev/null || true
   fi
 done
 """

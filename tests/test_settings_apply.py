@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import pwd
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -2302,3 +2303,124 @@ def test_dashboard_http_spool_round_trip_writes_0640_and_applies_routing(
         fake_github.server_close()
         github_thread.join(timeout=5)
         spool.chmod(0o755)
+
+
+def _make_stub(bin_dir: Path, name: str, script: str) -> None:
+    bin_dir.mkdir(exist_ok=True)
+    path = bin_dir / name
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("failure", ["head-empty", "head-partial", "base64", "tr", "stat-file"])
+def test_ssh_spool_post_open_read_and_stat_failures_raise_spool_error_then_apply(
+    tmp_path: Path, failure: str
+) -> None:
+    box = Box(tmp_path)
+    rid = box.request()
+    fake_bin = tmp_path / "fake-bin"
+    if failure == "head-empty":
+        _make_stub(
+            fake_bin,
+            "head",
+            "#!/bin/sh\necho 'head: error reading standard input: Input/output error' >&2\nexit 1\n",
+        )
+    elif failure == "head-partial":
+        _make_stub(
+            fake_bin,
+            "head",
+            "#!/bin/sh\nprintf '{\"id\":'\necho 'head: error reading standard input: Input/output error' >&2\nexit 1\n",
+        )
+    elif failure == "base64":
+        _make_stub(fake_bin, "base64", "#!/bin/sh\necho 'base64: read error' >&2\nexit 1\n")
+    elif failure == "tr":
+        _make_stub(fake_bin, "tr", "#!/bin/sh\necho 'tr: write error' >&2\nexit 1\n")
+    elif failure == "stat-file":
+        real_stat = shutil.which("stat")
+        assert real_stat is not None
+        _make_stub(
+            fake_bin,
+            "stat",
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            "    'F '*) echo 'stat: cannot statx: Input/output error' >&2; exit 1 ;;\n"
+            "  esac\n"
+            "done\n"
+            f'exec {real_stat} "$@"\n',
+        )
+
+    failing_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+
+    def failing_runner(argv, **kwargs):
+        return subprocess.run(
+            ["sh", "-c", argv[-1]], capture_output=True, text=True, check=False, env=failing_env
+        )
+
+    def healthy_runner(argv, **kwargs):
+        return subprocess.run(["sh", "-c", argv[-1]], capture_output=True, text=True, check=False)
+
+    with pytest.raises(settings_apply.SpoolError) as caught:
+        run_pass(box.applier, SshSpool("pc", str(box.spool), runner=failing_runner), OWNER)
+    assert "exit 4" in str(caught.value)
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+    box.unchanged()
+
+    (entry,) = run_pass(box.applier, SshSpool("pc", str(box.spool), runner=healthy_runner), OWNER)
+    assert (entry.id, entry.result) == (rid, "pending")
+
+
+@_SKIP_ROOT
+def test_unreadable_non_request_files_do_not_block_local_or_ssh_spool(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    rid = box.request()
+    decoy_names = [
+        "notes.json",
+        f"{'a' * 15}.json",
+        f"{'a' * 65}.json",
+        "has.dot.1234567890.json",
+        f"\u00e9{'a' * 15}.json",
+    ]
+    decoys: list[Path] = []
+    for name in decoy_names:
+        path = box.spool / name
+        path.write_text("{}", encoding="utf-8")
+        path.chmod(0o000)
+        decoys.append(path)
+
+    def runner(argv, **kwargs):
+        return subprocess.run(["sh", "-c", argv[-1]], capture_output=True, text=True, check=False)
+
+    try:
+        assert [item.name for item in LocalSpool(box.spool).read().files] == [f"{rid}.json"]
+        assert [item.name for item in SshSpool("pc", str(box.spool), runner=runner).read().files] == [
+            f"{rid}.json"
+        ]
+        (entry,) = run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
+        assert (entry.id, entry.result) == (rid, "pending")
+    finally:
+        for path in decoys:
+            path.chmod(0o640)
+
+
+def test_ssh_spool_large_request_completes_without_deadlock_and_is_refused_too_large(
+    tmp_path: Path,
+) -> None:
+    box = Box(tmp_path)
+    rid = "large-request-000001"
+    path = box.spool / f"{rid}.json"
+    path.write_bytes(b'{"id":"' + rid.encode() + b'","pad":"' + b"x" * 81920 + b'"}')
+    path.chmod(0o640)
+
+    def runner(argv, **kwargs):
+        return subprocess.run(
+            ["sh", "-c", argv[-1]], capture_output=True, text=True, check=False, timeout=5
+        )
+
+    listing = SshSpool("pc", str(box.spool), runner=runner).read()
+    assert [item.name for item in listing.files] == [f"{rid}.json"]
+    assert len(listing.files[0].body) == settings_apply.MAX_REQUEST_BYTES + 1
+
+    (entry,) = run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
+    assert (entry.id, entry.result, entry.error) == (rid, "refused", "too-large")
+    box.unchanged()

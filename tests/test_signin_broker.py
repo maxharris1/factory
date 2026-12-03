@@ -987,3 +987,81 @@ def test_once_keeps_the_pair_held_past_the_lease_while_the_login_waits(tmp_path:
     (line,) = attempts.lines(rid)
     assert line["result"] == "ok"
     assert ("codex-b", "pc") not in _holds(attempts.world.db, now[0])
+
+
+_SKIP_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod")
+
+
+class _LocalShTransport:
+    def __init__(self, env: dict[str, str] | None = None):
+        self.env = env
+
+    def exchange(self, argv, *, timeout: float, input: bytes = b""):
+        from lib.remote import Exchanged
+
+        completed = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            input=input,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=self.env,
+        )
+        return Exchanged(
+            completed.returncode,
+            completed.stdout,
+            completed.stderr.decode("utf-8", "replace"),
+        )
+
+
+@_SKIP_ROOT
+def test_ssh_relay_poll_ignores_unreadable_non_request_file(tmp_path: Path) -> None:
+    spool, directory = _local_relay(tmp_path)
+    _spool_request(spool, RID)
+    notes = spool / "notes.json"
+    notes.write_text("{}", encoding="utf-8")
+    notes.chmod(0o000)
+    try:
+        relay = signin_relay.SshRelay(
+            "dash-push", OWNER, str(spool), str(directory), transport=_LocalShTransport()
+        )
+        listing = relay.poll()
+        assert listing.directory and [item.name for item in listing.files] == [f"{RID}.json"]
+    finally:
+        notes.chmod(0o640)
+
+
+@pytest.mark.parametrize("mode", ["empty", "partial"])
+def test_ssh_relay_poll_raises_spool_error_on_post_open_head_failure_then_recovers(
+    tmp_path: Path, mode: str
+) -> None:
+    spool, directory = _local_relay(tmp_path)
+    _spool_request(spool, RID)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    head = fake_bin / "head"
+    if mode == "empty":
+        head.write_text(
+            "#!/bin/sh\necho 'head: error reading standard input: Input/output error' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+    else:
+        head.write_text(
+            "#!/bin/sh\nprintf '{\"id\":'\necho 'head: error reading standard input: Input/output error' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+    head.chmod(0o755)
+    failing_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    failing = signin_relay.SshRelay(
+        "dash-push", OWNER, str(spool), str(directory), transport=_LocalShTransport(env=failing_env)
+    )
+    with pytest.raises(settings_apply.SpoolError) as caught:
+        failing.poll()
+    assert "exit 4" in str(caught.value)
+
+    healthy = signin_relay.SshRelay(
+        "dash-push", OWNER, str(spool), str(directory), transport=_LocalShTransport()
+    )
+    listing = healthy.poll()
+    assert [item.name for item in listing.files] == [f"{RID}.json"]
+    assert json.loads(listing.files[0].body.decode("utf-8")) == {"id": RID}
