@@ -116,12 +116,15 @@ class Db:
         model: str | None = None,
         state: str = "done",
         kind: str | None = None,
+        plan_mode: str | None = None,
     ) -> None:
         detail: dict = {}
         if risk is not None:
             detail["risk"] = risk
         if kind is not None:
             detail["kind"] = kind
+        if plan_mode is not None:
+            detail["plan_mode"] = plan_mode
         if routing is not None:
             detail["routing"] = routing
         with sqlite3.connect(self.path) as connection:
@@ -462,6 +465,20 @@ def test_the_routed_model_stands_in_when_none_was_reported(db: Db, reported: str
     assert [(row.role, row.model) for row in harness_report.rows(db.path)] == [
         ("plan", "p"), ("build", "b"), ("review", "r"),
     ]
+
+
+def test_light_plan_without_planner_does_not_report_builder_model(db: Db) -> None:
+    db.job(
+        "plan-light",
+        "1",
+        "plan",
+        "claude",
+        model=None,
+        routing=_routing(builder="claude", builder_model="b"),
+        plan_mode="light",
+    )
+
+    assert harness_report.rows(db.path)[0].model is None
 
 
 @pytest.mark.parametrize("state", ["queued", "running", "cancelled"])

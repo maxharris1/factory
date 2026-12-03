@@ -9,11 +9,13 @@ import pytest
 from lib.brief import render_brief
 from lib.dispatch.plan import plan_mode_of, plan_slot_for
 from lib.dispatcher import Dispatcher, TrackedTicket
-from lib.factory_md import FactoryConfig, load_factory_md
+from lib.factory_md import FactoryConfig, FactoryRouting, load_factory_md
 from lib.orch_yml import Approvals
 from lib.queue import Job, SQLiteJobQueue
 from lib.role_router import central_routing, resolve_slot, routing_argv_for_detail
 from tests.test_brief import FACTORY_ROOT
+from tests.test_feeder import issue as feeder_issue, make_feeder
+from tests.test_feeder_template import body as feeder_body
 from tests.test_dispatcher import (
     ANSWERS,
     GO,
@@ -577,3 +579,186 @@ def test_retry_unlanded_plan_keeps_plan_mode_and_slot(
     retried = queue.claim("claude")
     assert retried is not None and retried.request.action == "plan"
     _assert_plan_routing(retried, config, expected_mode, expected_effort)
+
+
+def test_unrouted_repo_light_plan_uses_plan_light_slot_and_preserves_legacy_build_routing(
+    tmp_path: Path,
+) -> None:
+    tracy_path = Path(__file__).resolve().parents[1] / "examples" / "tracy" / "factory.md"
+    tracy_text = tracy_path.read_text(encoding="utf-8")
+    config, _ = load_factory_md(tracy_path)
+    assert config.routing is None
+    light = resolve_slot("plan:light", routing=central_routing(), factory=config)
+    assert light.effort == "medium"
+
+    feeder, _, github, _ = make_feeder(tmp_path / "feeder", factory_text=tracy_text)
+    github.issues["owner/app"] = [
+        feeder_issue(7, body=feeder_body(extra="Touches: lib/a.py, lib/b.py"), template=False)
+    ]
+    assert len(feeder.feed_once().fed) == 1
+
+    posted = github.posted[("owner/app", 501)]
+    thread = [
+        comment(item.id, item.body, author="grok-login", created_at=index + 1)
+        for index, item in enumerate(posted)
+    ]
+    dispatcher, queue = setup(tmp_path / "dispatch")
+    dispatcher.process(ticket(*thread, factory_config=config))
+
+    plan_job = queue.claim("claude")
+    assert plan_job is not None and plan_job.request.action == "plan"
+    detail = json.loads(plan_job.request.detail or "{}")
+    assert detail["plan_mode"] == "light"
+    assert detail["routing"]["planner"] == "claude"
+    assert routing_argv_for_detail(
+        ["claude", "-p", "--effort", "high"], harness="claude", detail=plan_job.request.detail
+    ) == ["claude", "-p", "--model", light.model, "--effort", "medium"]
+
+    queue.finish(plan_job.id, owner="claude", handoff_comment_id="q-1")
+    thread.extend(
+        [
+            comment("q-1", QUESTIONS, author="claude-login", created_at=10),
+            comment("ans-1", ANSWERS, author="grok-login", created_at=11),
+        ]
+    )
+    dispatcher.process(ticket(*thread, factory_config=config))
+
+    assert handled_outcome(queue, "ans-1") == "resumed-plan"
+    resumed_job = queue.claim("claude")
+    assert resumed_job is not None and resumed_job.request.action == "plan"
+    resumed_detail = json.loads(resumed_job.request.detail or "{}")
+    assert resumed_detail["plan_mode"] == "light"
+    assert resumed_detail["routing"]["planner"] == "claude"
+    assert routing_argv_for_detail(
+        ["claude", "-p", "--effort", "high"], harness="claude", detail=resumed_job.request.detail
+    ) == ["claude", "-p", "--model", light.model, "--effort", "medium"]
+
+    queue.finish(resumed_job.id, owner="claude", handoff_comment_id="plan-1")
+    thread.append(
+        comment("plan-1", PLAN.format(round=1, ac="unmet"), author="claude-login", created_at=12)
+    )
+    dispatcher.process(ticket(*thread, factory_config=config))
+
+    assert handled_outcome(queue, "plan-1") == "queued-plan-gap"
+    round2_job = queue.claim("claude")
+    assert round2_job is not None and round2_job.request.action == "plan"
+    round2_detail = json.loads(round2_job.request.detail or "{}")
+    assert round2_detail["plan_round"] == 2
+    assert round2_detail["plan_mode"] == "light"
+    assert round2_detail["routing"]["planner"] == "claude"
+    assert routing_argv_for_detail(
+        ["claude", "-p", "--effort", "high"], harness="claude", detail=round2_job.request.detail
+    ) == ["claude", "-p", "--model", light.model, "--effort", "medium"]
+
+    queue.finish(round2_job.id, owner="claude", handoff_comment_id="plan-2")
+    thread.append(
+        comment(
+            "plan-2",
+            "<!-- orch:v1 kind=plan from=claude-bot role=builder round=2/2 ac=met -->\n"
+            + estimated(40),
+            author="claude-login",
+            created_at=13,
+        )
+    )
+    dispatcher.process(ticket(*thread, factory_config=config))
+
+    build_job = queue.claim("claude")
+    assert build_job is not None and build_job.request.action == "build"
+    assert routing_argv_for_detail(
+        ["claude", "-p", "--effort", "high"], harness="claude", detail=build_job.request.detail
+    ) == ["claude", "-p", "--effort", "high"]
+
+
+def test_unrouted_repo_with_legacy_cursor_reviewer_model_hint_survives_light_plan(
+    tmp_path: Path,
+) -> None:
+    tracy_path = Path(__file__).resolve().parents[1] / "examples" / "tracy" / "factory.md"
+    tracy_config, _ = load_factory_md(tracy_path)
+    config = replace(tracy_config, reviewer_harness="cursor", reviewer_model="gpt-5")
+    assert config.routing is None
+
+    dispatcher, queue = setup(tmp_path)
+    brief_comment = comment("brief-1", _brief_comment("light"), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_comment, go, factory_config=config))
+
+    plan_job = queue.claim("claude")
+    assert plan_job is not None and plan_job.request.action == "plan"
+    detail = json.loads(plan_job.request.detail or "{}")
+    assert detail["plan_mode"] == "light"
+    assert detail["routing"]["planner"] == "claude"
+    assert detail["routing"]["plan_effort"] == "medium"
+
+    queue.finish(plan_job.id, owner="claude", handoff_comment_id="plan-1")
+    plan_done = comment(
+        "plan-1",
+        "<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\n"
+        + estimated(40),
+        author="claude-login",
+        created_at=3,
+    )
+    dispatcher.process(ticket(brief_comment, go, plan_done, factory_config=config))
+
+    build_job = queue.claim("claude")
+    assert build_job is not None and build_job.request.action == "build"
+    assert routing_argv_for_detail(
+        ["claude", "-p", "--effort", "high"], harness="claude", detail=build_job.request.detail
+    ) == ["claude", "-p", "--effort", "high"]
+
+
+def test_light_plan_downgrades_to_full_when_builder_harness_has_no_plan_light_slot(
+    tmp_path: Path,
+) -> None:
+    config = _factory_config()
+    dispatcher, queue = setup(tmp_path)
+    brief_comment = comment("brief-1", _brief_comment("light"), author="grok-login", created_at=1)
+    go = comment(
+        "go-1",
+        GO.format(state="planning").replace(" -->", " builder=cursor reviewer=codex -->"),
+        author="grok-login",
+        created_at=2,
+    )
+    dispatcher.process(ticket(brief_comment, go, factory_config=config))
+
+    plan_job = queue.claim("cursor")
+    assert plan_job is not None and plan_job.request.action == "plan"
+    detail = json.loads(plan_job.request.detail or "{}")
+    assert detail["plan_mode"] == "full"
+    rendered = render_brief(plan_job, bot="cursor-bot", factory_root=FACTORY_ROOT, context=None)
+    assert "Write the light plan yourself in one pass." not in rendered
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["override-excludes-builder", "central-missing-routed", "central-missing-unrouted"],
+)
+def test_light_plan_downgrades_to_full_when_light_slot_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "override-excludes-builder":
+        base = _factory_config()
+        assert base.routing is not None
+        slots = dict(base.routing.slots)
+        slots["plan:light"] = (("codex", "gpt-6.2-astra", "medium"),)
+        config = replace(base, routing=FactoryRouting(budget=base.routing.budget, slots=slots))
+    elif case == "central-missing-routed":
+        config = _factory_config()
+        monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: None)
+    else:
+        tracy_path = Path(__file__).resolve().parents[1] / "examples" / "tracy" / "factory.md"
+        config, _ = load_factory_md(tracy_path)
+        monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: None)
+
+    dispatcher, queue = setup(tmp_path)
+    brief_comment = comment("brief-1", _brief_comment("light"), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    dispatcher.process(ticket(brief_comment, go, factory_config=config))
+
+    plan_job = queue.claim("claude")
+    assert plan_job is not None and plan_job.request.action == "plan"
+    detail = json.loads(plan_job.request.detail or "{}")
+    assert detail["plan_mode"] == "full"
+    if case == "override-excludes-builder":
+        assert detail["routing"]["plan_effort"] == "high"
+    rendered = render_brief(plan_job, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert "Write the light plan yourself in one pass." not in rendered

@@ -1362,14 +1362,23 @@ def launched_argv(command: Sequence[str], *, harness: str, model: str | None, ef
     return apply_argv_flags(command, harness=harness, model=model, effort=effort)
 
 
-def routed_slot(routing: dict, *, action: object, harness: str) -> tuple[object, object]:
+def routed_slot(
+    routing: dict, *, action: object, harness: str, plan_mode: object = None
+) -> tuple[object, object]:
     """The (model, effort) a job's routing names for the harness that runs it."""
     side = "reviewer" if action == "review" else "builder"
     side_harness = routing.get(side)
     if side_harness is not None and side_harness != harness:
         return None, None
-    pick = "plan" if action == "plan" and isinstance(routing.get("planner"), str) else side
-    return routing.get(f"{pick}_model"), routing.get(f"{pick}_effort")
+    if action == "plan":
+        planner = routing.get("planner")
+        if isinstance(planner, str):
+            if planner != harness:
+                return None, None
+            return routing.get("plan_model"), routing.get("plan_effort")
+        if plan_mode == "light":
+            return None, None
+    return routing.get(f"{side}_model"), routing.get(f"{side}_effort")
 
 
 def routing_argv_for_detail(
@@ -1390,7 +1399,9 @@ def routing_argv_for_detail(
     routing = parsed.get("routing")
     if not isinstance(routing, dict):
         return list(command)
-    model, effort = routed_slot(routing, action=parsed.get("action"), harness=harness)
+    model, effort = routed_slot(
+        routing, action=parsed.get("action"), harness=harness, plan_mode=parsed.get("plan_mode")
+    )
     if model is None and effort is None:
         return list(command)
     return launched_argv(

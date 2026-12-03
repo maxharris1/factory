@@ -20,7 +20,7 @@ MixVersion = int | Literal["defaults"]
 ROLE_ORDER: tuple[Role, ...] = ("plan", "build", "review")
 _ROLES: dict[str, Role] = {"plan": "plan", "build": "build", "fix": "build", "review": "review"}
 APPROVE, REVISE, BLOCKED = "APPROVE", "REVISE", "BLOCKED"
-_DETAIL_KEYS = ("kind", "risk", "routing")
+_DETAIL_KEYS = ("kind", "plan_mode", "risk", "routing")
 _DETAIL = (
     "CASE WHEN json_valid(detail) THEN json_object("
     + ", ".join(f"'{key}', json_extract(detail, '$.{key}')" for key in (*_DETAIL_KEYS, job_detail.MARKER))
@@ -300,7 +300,9 @@ def _routing(job: _Job) -> dict:
 def _model(job: _Job, reported: str | None) -> str | None:
     if reported is not None and reported != exposure.UNKNOWN:
         return reported
-    routed, _ = routed_slot(_routing(job), action=job.action, harness=job.recipient)
+    routed, _ = routed_slot(
+        _routing(job), action=job.action, harness=job.recipient, plan_mode=job.detail.get("plan_mode")
+    )
     return routed if isinstance(routed, str) else None
 
 

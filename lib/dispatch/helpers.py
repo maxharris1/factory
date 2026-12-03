@@ -453,22 +453,45 @@ def _stored_plan_mode(
     return None
 
 
-def _route_plan_mode(
+def _is_planner_only_picks(picks: RouterPicks) -> bool:
+    return (
+        picks.sample is None
+        and picks.builder.model is None
+        and picks.builder.effort is None
+        and picks.reviewer.model is None
+        and picks.reviewer.effort is None
+    )
+
+
+def _resolve_plan_routing(
     ticket: TrackedTicket,
     mode: Literal["light", "full"],
     refused: frozenset[str] = frozenset(),
-) -> TrackedTicket:
+) -> tuple[Literal["light", "full"], TrackedTicket, Candidate | None]:
     base = ticket.factory_md or ticket.factory
+    central = central_routing()
+    on = ticket.factory.builder_harness
+    if mode == "light":
+        planner = _plan_pick(
+            central,
+            base,
+            refused,
+            on=on,
+            slot="plan:light",
+            require_slot=True,
+        )
+        if planner is not None:
+            if ticket.router_picks is not None:
+                ticket = replace(
+                    ticket, router_picks=replace(ticket.router_picks, planner=planner)
+                )
+            return "light", ticket, planner
+        mode = "full"
     if base.routing is None or ticket.router_picks is None:
-        return ticket
-    planner = _plan_pick(
-        central_routing(),
-        base,
-        refused,
-        on=ticket.router_picks.builder.harness,
-        slot=plan_slot_for(mode),
-    )
-    return replace(ticket, router_picks=replace(ticket.router_picks, planner=planner))
+        return "full", ticket, None
+    planner = _plan_pick(central, base, refused, on=on, slot="plan")
+    ticket = replace(ticket, router_picks=replace(ticket.router_picks, planner=planner))
+    return "full", ticket, planner
 
 
 def _router_picks(
@@ -555,10 +578,20 @@ def _router_picks(
         ),
     )
     plan_slot = plan_slot_for(plan_mode_of(None if brief is None else brief.body))
+    planner = _plan_pick(
+        central,
+        base,
+        refused,
+        on=builder.harness,
+        slot=plan_slot,
+        require_slot=plan_slot == "plan:light",
+    )
+    if planner is None and plan_slot == "plan:light":
+        planner = _plan_pick(central, base, refused, on=builder.harness, slot="plan")
     return RouterPicks(
         builder,
         reviewer,
-        _plan_pick(central, base, refused, on=builder.harness, slot=plan_slot),
+        planner,
         sample=None if build_draw is None and review_draw is None else Sample(build_draw, review_draw),
     )
 
@@ -591,6 +624,7 @@ def _plan_pick(
     *,
     on: str,
     slot: str = "plan",
+    require_slot: bool = False,
 ) -> Candidate | None:
     try:
         resolved = resolve_slot(
@@ -601,6 +635,8 @@ def _plan_pick(
             unavailable_harnesses=set(KNOWN_HARNESSES) - {on},
         )
     except RoutingError:
+        return None
+    if require_slot and resolved.source == "factory-fallback":
         return None
     return Candidate(resolved.harness, resolved.model, resolved.effort)
 
