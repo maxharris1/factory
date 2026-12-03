@@ -23,7 +23,7 @@ budget: medium
 shares:
   gemini:
     build: 0.25
-    review: 0.25
+    review: 0
     min_headroom: 0.15
     max_builds_in_flight: 0
 

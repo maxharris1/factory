@@ -875,9 +875,10 @@ def test_a_fresh_draw_stores_the_gemini_model_of_each_roles_pool(tmp_path: Path)
     dispatcher.process(ticket(comment("go-1", _go(), author="grok-login"), factory_config=ROUTED))
 
     sample = _routing(queue, "build")["sample"]
-    for role in ("build", "review"):
-        model = next(c.model for c in central_pool(central_routing(), role) if c.harness == "gemini")
-        assert (sample[role]["model"], sample[role]["shares_version"], sample[role]["off"]) == (model, "defaults", [])
+    model = next(c.model for c in central_pool(central_routing(), "build") if c.harness == "gemini")
+    build = sample["build"]
+    assert (build["model"], build["shares_version"], build["off"]) == (model, "defaults", [])
+    assert "review" not in sample
 
 
 def _build_routing(queue: SQLiteJobQueue, ticket_id: str) -> dict:
@@ -1075,11 +1076,11 @@ def test_a_save_routes_the_next_new_ticket_and_a_reset_restores_the_defaults(
     reset = _new_ticket(dispatcher, queue, "43")
 
     assert len(live_reads) > reads
-    for role in ("build", "review"):
-        drawn = reset["sample"][role]
-        assert (drawn["harness"], drawn["shares_version"], drawn["off"]) == ("gemini", "defaults", [])
-        assert {"seed", "draw", "share", "skipped_reason"} <= drawn.keys()
-        assert drawn["seed"] == f"owner/repo#43:{role}"
+    drawn = reset["sample"]["build"]
+    assert (drawn["harness"], drawn["shares_version"], drawn["off"]) == ("gemini", "defaults", [])
+    assert {"seed", "draw", "share", "skipped_reason"} <= drawn.keys()
+    assert drawn["seed"] == "owner/repo#43:build"
+    assert "review" not in reset["sample"]
     assert _build_routing(queue, "42") == saved
 
 
@@ -1196,9 +1197,9 @@ def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
 
     routing = _new_ticket(dispatcher, queue, "42")
 
-    for role in ("build", "review"):
-        drawn = routing["sample"][role]
-        assert (drawn["shares_version"], drawn["off"], drawn["share"]) == ("defaults", [], 0.25)
+    drawn = routing["sample"]["build"]
+    assert (drawn["shares_version"], drawn["off"], drawn["share"]) == ("defaults", [], 0.25)
+    assert "review" not in routing["sample"]
 
 
 def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(

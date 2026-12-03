@@ -535,15 +535,15 @@ def test_release_treats_concurrent_404_on_delete_as_already(
     label_client: Client, fake_github: FakeGitHub, audit: Path, monkeypatch
 ) -> None:
     fake_github.issues[(REPO, 34)]["labels"] = [HOLD]
-    original = FakeGitHubHandler._issues_get
+    original = FakeGitHubHandler._issue_json
 
-    def race(self, fake: FakeGitHub) -> bool:
-        handled = original(self, fake)
-        if handled and self.path == f"/repos/{REPO}/issues/34":
-            fake.issues[(REPO, 34)]["labels"].clear()
-        return handled
+    def race(self, repo: str, number: int, issue: dict) -> dict:
+        found = original(self, repo, number, issue)
+        if (repo, number) == (REPO, 34):
+            issue["labels"].clear()
+        return found
 
-    monkeypatch.setattr(FakeGitHubHandler, "_issues_get", race)
+    monkeypatch.setattr(FakeGitHubHandler, "_issue_json", race)
     assert label(label_client, f"{REPO}#34", op="release") == (200, {"result": "already", "label": HOLD})
     assert fake_github.label_removals == []
     assert any(call.startswith(f"DELETE /repos/{REPO}/issues/34/labels/") for call in fake_github.calls)
