@@ -188,7 +188,7 @@ def _seed_ticket(
     ticket_id: str,
     *,
     repo: str = REPO,
-    state: str = "waiting-max",
+    state: str | None = "waiting-max",
     stuck: int = 0,
     queue_hold_head: str | None = None,
     paused_question_id: str | None = None,
@@ -1284,6 +1284,86 @@ def _pass_jobs(db: Path) -> list[sqlite3.Row]:
                 "SELECT * FROM jobs WHERE action = 'passed-to-driver' ORDER BY created_at, id"
             ).fetchall()
         )
+
+
+def _snapshot_wait_expect(tmp_path: Path, db: Path) -> dict:
+    ticket, = _snapshot(tmp_path, db)["tickets"]
+    wait = ticket["wait"]
+    return {"state": ticket["state"], "why": wait["why"], "comment_id": wait["comment_id"]}
+
+
+def _seed_review_stop(connection: sqlite3.Connection, state: str) -> None:
+    _seed_ticket(connection, "101", state=state, paused_question_id="202")
+    connection.execute(
+        "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, '101', 'stop-101', ?)",
+        (REPO, f"{state}-review"),
+    )
+
+
+@pytest.mark.parametrize("state", [None, "capped", "blocked"], ids=["stuck-intake", "capped", "blocked"])
+def test_pass_snapshot_preserves_raw_cause_and_link(tmp_path: Path, state: str | None) -> None:
+    db, _ = _init_db(tmp_path)
+    pr_url = f"https://github.com/{REPO}/pull/101"
+    with _connect(db) as connection:
+        if state is None:
+            raw_id = "stuck-101"
+            _seed_ticket(connection, "101", state=None, stuck=1, stuck_source_comment_id=raw_id)
+            expected = {"state": "intake", "why": "stuck", "comment_id": None}
+        else:
+            raw_id = "stop-101"
+            _seed_review_stop(connection, state)
+            expected = {"state": state, "why": state, "comment_id": "202"}
+        connection.executemany(
+            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, '101', ?, ?)",
+            [(REPO, raw_id, f"{pr_url}#issuecomment-101"), (REPO, "202", f"{pr_url}#issuecomment-202")],
+        )
+
+    expect = _snapshot_wait_expect(tmp_path, db)
+    assert expect == expected
+    req = _pass_request("req-pass-snapshot-01", "101", expect=expect)
+    outcome = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW)
+    assert outcome.result == "applied", outcome
+    with _connect(db) as connection:
+        owner = item_owner.current_owner(connection, REPO, "101", item_owner.WAIT_SUBJECT)
+    assert owner is not None and owner.owner == "driver"
+    job, = _pass_jobs(db)
+    detail = json.loads(job["detail"])
+    assert detail["comment_id"] == raw_id
+    assert detail["link"] == f"{pr_url}#issuecomment-101"
+
+
+def _assert_pass_refused_changed(db: Path, expect: dict) -> None:
+    req = _pass_request("req-pass-snapshot-02", "101", expect=expect)
+    outcome = item_owner.apply_pass(db, req, approver="maxharris1", now=NOW)
+    assert (outcome.result, outcome.error) == ("refused", "changed")
+    assert _pass_jobs(db) == []
+    with _connect(db) as connection:
+        assert item_owner.current_owner(connection, REPO, "101", item_owner.WAIT_SUBJECT) is None
+
+
+def test_pass_snapshot_refuses_stale_numeric_fallback(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_review_stop(connection, "capped")
+
+    expect = _snapshot_wait_expect(tmp_path, db)
+    assert expect["comment_id"] == "202"
+    with _connect(db) as connection:
+        connection.execute(
+            "UPDATE ticket_state SET paused_question_id = '203' WHERE repo = ? AND ticket_id = '101'", (REPO,)
+        )
+
+    _assert_pass_refused_changed(db, expect)
+
+
+def test_pass_snapshot_refuses_unrelated_nonnumeric_id(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "101", paused_question_id="question-101")
+
+    expect = _snapshot_wait_expect(tmp_path, db)
+    assert expect["comment_id"] is None
+    _assert_pass_refused_changed(db, {**expect, "comment_id": "unrelated-question"})
 
 
 def test_pass_sets_driver_and_queues_one_wake(tmp_path: Path) -> None:
