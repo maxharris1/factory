@@ -1466,3 +1466,89 @@ def test_released_populated_rollups_replace_server_markers(tmp_path: Path, seede
     expected = render_page(full_rollups, "report.html")
     assert released["html"]["mc-rp-digest"] == _digest_html(expected)
     assert released["html"]["mc-rp-scorecard"] == _scorecard_html(expected)
+
+
+def _polling_with_errors() -> str:
+    setup = "const steps = [];"
+    output = "JSON.stringify({fetches, steps,"
+    assert setup in POLLING and output in POLLING
+    return (
+        POLLING.replace(
+            setup,
+            f"{setup}\nconst errors = [];\nconsole.error = (...args) => errors.push(args.map(String).join(' '));",
+            1,
+        )
+        .replace(output, "JSON.stringify({fetches, steps, errors,", 1)
+    )
+
+
+def _mixed_version_snapshot(full: dict) -> tuple[dict, dict]:
+    bundle = _bundle(NEWEST, OLDER)
+    bundle["weekly_digest"] = copy.deepcopy(DIGEST_SAMPLE)
+    bundle["model_scorecard"] = copy.deepcopy(SCORECARD_SAMPLE)
+    snap = _measured(_with(full, bundle, TELEMETRY), copy.deepcopy(MEASURES))
+    return snap, bundle
+
+
+@needs_node
+def test_report_refresh_preserves_existing_sections_on_pre_publish_markup(tmp_path: Path, full: dict) -> None:
+    snap, bundle = _mixed_version_snapshot(full)
+    pre_publish_ids = [
+        "mc-rp-week", "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship", "mc-rp-usage",
+        "mc-rp-models", "mc-rp-measures",
+    ]
+    out = run_harness(
+        tmp_path, _polling_with_errors(), render_static_assets(snap)["app.js"],
+        _with(snap, None, TELEMETRY), "report", pre_publish_ids,
+        [["release", None], ["click", {"attr": {"data-window": "all"}}]],
+        evals={**_served(bundle, snap["generated_at_epoch"]), "hold": True},
+    )
+    expected = report.render_main(snap, _window("all"))
+    assert out["errors"] == []
+    assert 'data-window="all" aria-pressed="true"' in out["html"]["mc-rp-windows"]
+    assert "no all-time window" in out["html"]["mc-rp-measures"]
+    assert out["text"]["mc-rp-week"] == html_lib.unescape(_week_line(expected))
+    assert out["html"]["mc-rp-windows"] == _windows_html(expected)
+    assert out["html"]["mc-rp-tiles"] == _tiles_html(expected)
+    assert out["html"]["mc-rp-ship"] == _ship_html(expected)
+    assert out["html"]["mc-rp-usage"] == _usage_html(expected)
+    assert out["html"]["mc-rp-models"] == _models_html(expected)
+    assert out["html"]["mc-rp-measures"] == _measures_html(expected)
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("present_ids", "checked_sections"),
+    [
+        (
+            [i for i in IDS if i != "mc-rp-scorecard"],
+            (("mc-rp-digest", _digest_html), ("mc-rp-measures", _measures_html)),
+        ),
+        (
+            [i for i in IDS if i != "mc-rp-digest"],
+            (("mc-rp-scorecard", _scorecard_html), ("mc-rp-measures", _measures_html)),
+        ),
+        (
+            ["mc-rp-tiles", "mc-rp-measures"],
+            (("mc-rp-tiles", _tiles_html), ("mc-rp-measures", _measures_html)),
+        ),
+        (
+            [i for i in IDS if i != "mc-rp-measures"],
+            (("mc-rp-digest", _digest_html), ("mc-rp-scorecard", _scorecard_html)),
+        ),
+    ],
+    ids=["only-digest", "only-scorecard", "minimal-tiles-and-measures", "no-measures"],
+)
+def test_report_guards_each_section_independently(
+    tmp_path: Path, full: dict, present_ids: list[str], checked_sections: tuple,
+) -> None:
+    snap, bundle = _mixed_version_snapshot(full)
+    out = run_harness(
+        tmp_path, _polling_with_errors(), render_static_assets(snap)["app.js"],
+        _with(snap, None, TELEMETRY), "report", present_ids, [],
+        evals=_served(bundle, snap["generated_at_epoch"]),
+    )
+    expected = report.render_main(snap, _window("week"))
+    assert out["errors"] == []
+    for section_id, extract in checked_sections:
+        assert out["html"][section_id] == extract(expected), section_id
