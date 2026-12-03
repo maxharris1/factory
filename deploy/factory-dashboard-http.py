@@ -56,11 +56,13 @@ DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_D
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
 those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
-the first build at startup, before any request, and on SIGTERM or SIGINT
-waits for a running refresh and exits 0. Every 10 seconds it checks the
-checkout HEAD. A new commit that passes an isolated `--check` triggers a
-clean close and re-exec of the installed script. A failed check keeps the
-listener up and is retried after a minute. `--check` also does one build.
+the first build at startup, before any request. On SIGTERM, SIGINT or reload
+the server interrupts reads and gives admitted mutations up to 15 seconds
+to finish. A running refresh can finish in the remaining time before exit.
+Every 10 seconds it checks the checkout HEAD. A new commit that passes
+an isolated `--check` triggers a clean close and re-exec of the installed
+script. A failed check keeps the listener up and is retried after a minute.
+`--check` also does one build.
 Without DASHBOARD_DB_PATH the other two are ignored and nothing outside the
 standard library is imported.
 
@@ -201,6 +203,7 @@ import pwd
 import re
 import secrets
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -829,6 +832,7 @@ MAX_FLOWS = 4
 MAX_COMMENT = 65536
 MAX_REQUEST = 512 * 1024
 GITHUB_TIMEOUT = 10
+REQUEST_DRAIN_SECONDS = GITHUB_TIMEOUT + 5
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 SHA = re.compile(r"[0-9a-f]{40}")
 REFUSED_FIRST_LINE = re.compile(r"\s*(?:<!--\s*orch:v1\b|`orch:v1\b|/ok\b)")
@@ -3094,6 +3098,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
             session = self._session(actions) if needs_session else None
+            if (handler not in (SnapshotHandler._head, SnapshotHandler._label_state)
+                    and not self.server.admit_mutation(self.connection)):
+                return
             status, body, cookies = handler(self, actions, session, payload)
         except ApiError as exc:
             self._json(exc.status, exc.body, self._ended_session_cookies(actions, exc))
@@ -3739,8 +3746,7 @@ SIGNIN_ROUTES = {
 
 
 class SnapshotServer(ThreadingHTTPServer):
-    # server_close() joins handlers before their audit and snapshot resources close.
-    daemon_threads = False
+    block_on_close = False
 
     def __init__(
         self,
@@ -3749,6 +3755,10 @@ class SnapshotServer(ThreadingHTTPServer):
         actions: ActionsConfig | None = None,
         direct: DirectConfig | None = None,
     ):
+        self._request_condition = threading.Condition()
+        self._reads: set[socket.socket] = set()
+        self._mutations: set[socket.socket] = set()
+        self.draining = threading.Event()
         self.root = root
         self.session_store: SessionStore | None = None
         self.actions: Actions | None = None
@@ -3780,10 +3790,7 @@ class SnapshotServer(ThreadingHTTPServer):
             }
             super().__init__(address, SnapshotHandler)
         except BaseException:
-            os.close(self.root_fd)
-            for held in (self.session_store, self.spool, self.audit, self.relay):
-                if held is not None:
-                    held.close()
+            self.server_close()
             raise
         if self.relay is not None:
             self.sweeper = threading.Thread(target=self._sweep, args=(self.relay,), daemon=True)
@@ -3796,11 +3803,65 @@ class SnapshotServer(ThreadingHTTPServer):
             with contextlib.suppress(OSError):
                 relay.sweep(time.time())
 
+    def process_request_thread(self, request: socket.socket, client_address: tuple) -> None:
+        with self._request_condition:
+            if self.draining.is_set():
+                self.shutdown_request(request)
+                return
+            self._reads.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._request_condition:
+                self._reads.discard(request)
+                self._mutations.discard(request)
+                self._request_condition.notify_all()
+
+    def admit_mutation(self, request: socket.socket) -> bool:
+        with self._request_condition:
+            if self.draining.is_set():
+                return False
+            self._reads.remove(request)
+            self._mutations.add(request)
+            return True
+
+    def handle_error(self, request: socket.socket, client_address: tuple) -> None:
+        if self.draining.is_set() and isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
     def server_close(self) -> None:
-        super().server_close()
-        if isinstance(self.source, DirectSource):
+        deadline = time.monotonic() + REQUEST_DRAIN_SECONDS
+        with self._request_condition:
+            if self.draining.is_set():
+                return
+            self.draining.set()
+            self.sweep_stop.set()
+            self._interrupt(self._reads)
+            self._request_condition.wait_for(
+                lambda: not self._mutations, timeout=deadline - time.monotonic()
+            )
+            self._interrupt(self._mutations)
+            workers_done = not (self._reads or self._mutations)
+
+        cleanup = threading.Thread(target=self._close_resources_after_requests_finish, daemon=True)
+        cleanup.start()
+        if workers_done:
+            cleanup.join(max(0, deadline - time.monotonic()))
+        if hasattr(self, "socket"):
+            super().server_close()
+
+    @staticmethod
+    def _interrupt(requests: set[socket.socket]) -> None:
+        for request in requests:
+            with contextlib.suppress(OSError):
+                request.shutdown(socket.SHUT_RDWR)
+
+    def _close_resources_after_requests_finish(self) -> None:
+        with self._request_condition:
+            self._request_condition.wait_for(lambda: not (self._reads or self._mutations))
+        if isinstance(getattr(self, "source", None), DirectSource):
             self.source.close()
-        self.sweep_stop.set()
         if self.sweeper is not None:
             self.sweeper.join()
         if self.root_fd >= 0:

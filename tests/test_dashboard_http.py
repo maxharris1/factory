@@ -1500,6 +1500,120 @@ def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) 
     }]
 
 
+def test_failed_bind_closes_server_resources_once(site, monkeypatch):
+    attempts = []
+    failure = OSError("bind failed")
+
+    def fail_bind(server):
+        attempts.append(server)
+        raise failure
+
+    monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
+    with pytest.raises(OSError) as raised:
+        server_module.make_server("127.0.0.1", 0, site)
+    assert raised.value is failure
+    server, = attempts
+    assert server.fileno() == server.root_fd == -1
+    server.server_close()
+
+
+@pytest.mark.parametrize("stage", ["accepted", "qa-response"])
+def test_close_interrupts_a_read_and_keeps_its_resources_until_return(site, monkeypatch, stage):
+    server = server_module.make_server("127.0.0.1", 0, site)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+
+    def read_snapshot(*_):
+        entered.set()
+        assert release.wait(5)
+        observed.append(server.source.read("status.json"))
+        finished.set()
+
+    request, peer = socket.socketpair()
+    with peer:
+        if stage == "accepted":
+            monkeypatch.setattr(server, "finish_request", read_snapshot)
+        else:
+            qa = site / "qa" / "run-1"
+            qa.mkdir(parents=True)
+            (qa / "index.html").write_text(INDEX)
+
+            def qa_head(handler, code, content_type, length, headers):
+                assert code == 200 and length == len(INDEX)
+                read_snapshot()
+
+            monkeypatch.setattr(server_module.SnapshotHandler, "_send_head", qa_head)
+            peer.sendall(b"GET /qa/runs/run-1 HTTP/1.0\r\n\r\n")
+        server.process_request(request, ("127.0.0.1", 0))
+        close = threading.Thread(target=server.server_close)
+        try:
+            assert entered.wait(2)
+            close.start()
+            close.join(2)
+            assert not close.is_alive(), "server close waited for a read-only worker"
+            peer.settimeout(1)
+            assert peer.recv(1) == b""
+            assert server.fileno() == -1
+        finally:
+            release.set()
+            if close.ident is not None:
+                close.join(3)
+        assert finished.wait(2)
+        assert observed == [STATUS.encode()]
+        _wait_until(lambda: server.root_fd == -1, timeout=2)
+        server.server_close()
+
+
+@pytest.mark.parametrize("stage", ["reading-body", "posted"])
+def test_close_bounds_actions_and_preserves_admitted_work(
+    act_client, fake_github, audit, monkeypatch, stage,
+):
+    server = act_client.server
+    entered, release = threading.Event(), threading.Event()
+    if stage == "posted":
+        owner, method = server.actions, "post_as_approver"
+        monkeypatch.setattr(server_module, "REQUEST_DRAIN_SECONDS", 0.05, raising=False)
+    else:
+        owner, method = server_module.SnapshotHandler, "_read_json"
+    original = getattr(owner, method)
+
+    def pause_action(*args):
+        result = original(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    def send_action():
+        with contextlib.suppress(http.client.RemoteDisconnected):
+            act(act_client, "43", "answer")
+
+    monkeypatch.setattr(owner, method, pause_action)
+    client = threading.Thread(target=send_action)
+    close = threading.Thread(target=server.server_close)
+    client.start()
+    try:
+        assert entered.wait(3)
+        server.shutdown()
+        close.start()
+        close.join(2)
+        assert not close.is_alive(), "server close exceeded the mutation grace period"
+        assert server.fileno() == -1
+        assert server.audit.fd >= 0
+    finally:
+        release.set()
+        client.join(3)
+        if close.ident is not None:
+            close.join(3)
+    _wait_until(lambda: server.audit.fd == -1, timeout=2)
+    if stage == "posted":
+        assert len(fake_github.posts) == 1
+        entry, = audit_lines(audit)
+        assert entry["result"] == "posted"
+    else:
+        assert fake_github.posts == []
+        assert audit_lines(audit) == []
+
+
 def test_server_drains_posted_action_before_closing_audit(
     act_client: Client, fake_github, audit: Path, monkeypatch,
 ) -> None:
@@ -1511,7 +1625,8 @@ def test_server_drains_posted_action_before_closing_audit(
         if status == 201:
             server.shutdown()
             close.start()
-            _wait_until(lambda: server.fileno() == -1, timeout=3)
+            assert server.draining.wait(3)
+            assert server.fileno() >= 0
         reply(handler, status, payload)
 
     monkeypatch.setattr(FakeGitHubHandler, "_reply", reply_during_shutdown)
