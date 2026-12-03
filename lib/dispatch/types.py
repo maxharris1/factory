@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -28,6 +30,13 @@ class Registration(Enum):
     UNREGISTERED = "unregistered"
 
 
+_SUBSECOND = re.compile(r"[.,]\d+")
+
+
+def has_subsecond_precision(value: object) -> bool:
+    return isinstance(value, str) and _SUBSECOND.search(value) is not None
+
+
 @dataclass(frozen=True)
 class Comment:
     id: str
@@ -36,6 +45,12 @@ class Comment:
     created_at: float
     url: str | None = None
     edited_at: float | None = None
+    created_at_subsecond: bool = field(default=False, compare=False)
+
+    def predates(self, at: float) -> bool:
+        if self.created_at_subsecond or self.created_at != math.floor(self.created_at):
+            return self.created_at < at
+        return self.created_at < math.floor(at)
 
 
 @dataclass(frozen=True)

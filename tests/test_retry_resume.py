@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -7,13 +8,14 @@ import pytest
 
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
-from lib.dispatch.constants import STOPPED_POLL_SECONDS
+from lib.dispatch.constants import BASE_UPDATE_GRACE_SECONDS, STOPPED_POLL_SECONDS
 from lib.dispatch.types import Comment
 from lib.hook_t7 import T7Hook
 from lib.orch_yml import Approvals
+from lib.poll_source import _linear_comment
 from lib.queue import PRE_READY_FAILED, STOPPED_BY_APPROVER, Job
 from tests.merge_queue_support import PR, REPO, Board, sha
-from tests.test_dispatcher import PLAN, RETRY, VERDICT
+from tests.test_dispatcher import PLAN, RETRY, TRUSTED_LOGINS, VERDICT
 from tests.test_remote_start import FakeTransport, config_of, machines_file
 
 REASON = RETRY.format(reason="Max: retry.")
@@ -973,3 +975,385 @@ def test_leftover_slot_on_failed_job_does_not_block_retry(tmp_path: Path) -> Non
 
     assert b.outcome("retry-after-fail") == "queued-retry-build"
     assert b.claim("claude").request.action == "build"
+
+
+def test_retry_replays_stopped_older_review_instead_of_newer_completed_fix(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    b.factory = replace(b.factory, start_before_ci=True)
+    base_snapshot = b.snapshot
+    b.snapshot = lambda pr, *, fresh=False: replace(
+        base_snapshot(pr, fresh=fresh), ready_starts_review=True
+    )
+    p = b.open("42", sha(1))
+    p.ci[sha(1)] = "pending"
+
+    b.ready(p, p.head, "ready-1")
+    b.poll()
+    review = b.claim("codex")
+    assert review.request.action == "review"
+
+    p.conflict()
+    p.ci.clear()
+    b.ready(p, p.head, "ready-2")
+    b.now[0] += BASE_UPDATE_GRACE_SECONDS
+    b.poll()
+    fix = b.claim("claude")
+    assert fix.request.action == "fix"
+
+    p.push(sha(2))
+    fix_ready = b.ready(p, p.head, "ready-fix")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=fix_ready)
+
+    assert b.queue.stop(review.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-stopped-review", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-stopped-review") == "queued-retry-review"
+    row = b.state("42")
+    assert (row["workflow_state"], row["stuck"], row["stuck_reason"], row["stuck_since"]) == (
+        "review", 0, None, None,
+    )
+    replayed = b.claim("codex")
+    assert (replayed.request.action, replayed.request.attempt) == (
+        "review", review.request.attempt,
+    )
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == review.id
+    assert [r["state"] for r in b.jobs("fix")] == ["done"]
+
+
+def test_retry_replays_stopped_older_plan_instead_of_newer_completed_build(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    assert plan.request.action == "plan"
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build = b.claim("claude")
+    assert build.request.action == "build"
+    b.queue.finish(build.id, owner="claude", handoff_comment_id="build-ready")
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+
+    b.post(p, "retry-stopped-plan", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-stopped-plan") == "queued-retry-plan"
+    row = b.state("42")
+    assert (row["workflow_state"], row["stuck"], row["stuck_reason"], row["stuck_since"]) == (
+        "planning", 0, None, None,
+    )
+    replayed = b.claim("claude")
+    assert (replayed.request.action, replayed.request.attempt) == ("plan", plan.request.attempt)
+    assert json.loads(replayed.request.detail or "{}")["retry_of"] == plan.id
+    assert [r["state"] for r in b.jobs("build")] == ["done"]
+
+
+def test_retry_stopped_ticket_never_replays_other_job_when_stop_target_missing(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build = b.claim("claude")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id="build-ready")
+
+    with b.queue.connect() as connection:
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET stuck = 1,
+                stuck_reason = ?,
+                stuck_source_comment_id = 'stop:deadbeef',
+                stuck_since = ?
+            WHERE repo = ? AND ticket_id = '42'
+            """,
+            (STOPPED_BY_APPROVER, b.now[0], REPO.lower()),
+        )
+
+    b.post(p, "retry-missing-target", REASON, "grok-login")
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-missing-target") == "retried-no-job"
+    assert [r["state"] for r in b.jobs("build")] == ["done"]
+
+
+def test_retry_blocks_stranded_recovery_while_cancelled_job_holds_slot(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path, box_enabled=False)))
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan_claimed = pool.claim("claude")
+    assert plan_claimed is not None
+    plan, _ = plan_claimed
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build_claimed = pool.claim("claude")
+    assert build_claimed is not None
+    build, _ = build_claimed
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    assert pool.placement(plan.id) is not None
+
+    off = tmp_path / "off"
+    off.mkdir()
+    monitor = DeviceMonitor(
+        pool,
+        config_of(machines_file(off, box_enabled=True, pc=False)),
+        FakeTransport(check=255),
+        alive=lambda *_: True,
+    )
+    b.dispatcher.devices = b.dispatcher.retry.devices = monitor
+
+    b.post(p, "retry-held-stranded", REASON, "grok-login")
+    b.dispatcher.process(b.snapshot(p))
+
+    assert b.outcome("retry-held-stranded") == "rejected-retry-job-active"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert pool.placement(plan.id) is not None
+    assert [r["state"] for r in b.jobs("build")] == ["running"]
+    assert [r["state"] for r in b.jobs("plan")] == ["cancelled"]
+
+
+def test_retry_blocks_non_stuck_stranded_recovery_while_cancelled_job_holds_slot(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path, box_enabled=False)))
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan_claimed = pool.claim("claude")
+    assert plan_claimed is not None
+    plan, _ = plan_claimed
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build_claimed = pool.claim("claude")
+    assert build_claimed is not None
+    _build, _ = build_claimed
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ticket_state SET stuck = 0, stuck_reason = NULL, stuck_since = NULL "
+            "WHERE repo = ? AND ticket_id = '42'",
+            (REPO.lower(),),
+        )
+
+    off = tmp_path / "off"
+    off.mkdir()
+    monitor = DeviceMonitor(
+        pool,
+        config_of(machines_file(off, box_enabled=True, pc=False)),
+        FakeTransport(check=255),
+        alive=lambda *_: True,
+    )
+    b.dispatcher.devices = b.dispatcher.retry.devices = monitor
+
+    b.post(p, "retry-non-stuck-held", REASON, "grok-login")
+    b.dispatcher.process(b.snapshot(p))
+
+    assert b.outcome("retry-non-stuck-held") == "rejected-retry-job-active"
+    assert pool.placement(plan.id) is not None
+    assert [r["state"] for r in b.jobs("build")] == ["running"]
+
+
+def test_retry_stopped_ticket_rejects_stranded_other_job_even_after_slot_release(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    pool = DevicePool(b.queue, config_of(machines_file(tmp_path, box_enabled=False)))
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan_claimed = pool.claim("claude")
+    assert plan_claimed is not None
+    plan, _ = plan_claimed
+
+    b.go(p, "go-build", state="building")
+    b.poll()
+    build_claimed = pool.claim("claude")
+    assert build_claimed is not None
+    _build, _ = build_claimed
+
+    assert b.queue.stop(plan.id, actor="max").outcome == "stopped"
+    assert pool.release(plan.id, owner="claude") is True
+
+    off = tmp_path / "off"
+    off.mkdir()
+    monitor = DeviceMonitor(
+        pool,
+        config_of(machines_file(off, box_enabled=True, pc=False)),
+        FakeTransport(check=255),
+        alive=lambda *_: True,
+    )
+    b.dispatcher.devices = b.dispatcher.retry.devices = monitor
+
+    b.post(p, "retry-other-stranded", REASON, "grok-login")
+    b.dispatcher.process(b.snapshot(p))
+
+    assert b.outcome("retry-other-stranded") == "rejected-retry-job-active"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert [r["state"] for r in b.jobs("build")] == ["running"]
+
+
+def test_retry_rejects_linear_subsecond_retry_predating_stop_and_accepts_later(
+    tmp_path: Path,
+) -> None:
+    trusted = {
+        **TRUSTED_LOGINS,
+        "linear": {"linear:max": frozenset({"grok-bot"})},
+    }
+    b = Board(tmp_path, trusted_logins=trusted)
+    p = b.open("42", sha(1))
+    b.now[0] = 50.0
+    b.go(p, "go")
+    b.poll()
+    job = b.claim("claude")
+
+    early_ms = _linear_comment(
+        {
+            "id": "linear-retry-123",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.123Z",
+            "user": {"id": "max"},
+        }
+    )
+    early_zero_ms = _linear_comment(
+        {
+            "id": "linear-retry-000",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.000Z",
+            "user": {"id": "max"},
+        }
+    )
+    assert early_ms is not None and early_zero_ms is not None
+    p.comments.append(early_ms)
+
+    b.now[0] = 100.8
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("linear-retry-123") == "rejected-retry-stopped"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert b.queue.claim("claude") is None
+
+    p.comments.append(early_zero_ms)
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("linear-retry-000") == "rejected-retry-stopped"
+    row = b.state("42")
+    assert (row["stuck"], row["stuck_reason"]) == (1, STOPPED_BY_APPROVER)
+    assert b.queue.claim("claude") is None
+
+    later_ms = _linear_comment(
+        {
+            "id": "linear-retry-900",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.900Z",
+            "user": {"id": "max"},
+        }
+    )
+    assert later_ms is not None
+    p.comments.append(later_ms)
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("linear-retry-900") == "queued-retry-build"
+    assert b.state("42")["stuck"] == 0
+    assert b.claim("claude").request.action == "build"
+
+
+def test_retry_rejects_same_second_github_retry_handled_before_stop(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.now[0] = 50.0
+    b.go(p, "go")
+    b.poll()
+    job = b.claim("claude")
+
+    b.now[0] = 100.8
+    assert b.queue.stop(job.id, actor="max").outcome == "stopped"
+
+    with b.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO handled_times VALUES (?, ?, ?, ?)",
+            (REPO.lower(), "42", "retry-seen-early", 100.2),
+        )
+
+    p.comments.append(
+        Comment(id="retry-seen-early", author="grok-login", body=REASON, created_at=100)
+    )
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+    assert b.outcome("retry-seen-early") == "rejected-retry-stopped"
+    assert b.state("42")["stuck"] == 1
+    assert b.queue.claim("claude") is None
+
+
+def test_dispatcher_predates_preserves_subsecond_linear_ordering(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    ticket = b.snapshot(p)
+
+    early_ms = _linear_comment(
+        {
+            "id": "lin-123",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.123Z",
+            "user": {"id": "max"},
+        }
+    )
+    early_zero = _linear_comment(
+        {
+            "id": "lin-000",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.000Z",
+            "user": {"id": "max"},
+        }
+    )
+    later_ms = _linear_comment(
+        {
+            "id": "lin-900",
+            "body": REASON,
+            "createdAt": "1970-01-01T00:01:40.900Z",
+            "user": {"id": "max"},
+        }
+    )
+    gh_same_sec = Comment(id="gh-100", author="grok-login", body=REASON, created_at=100)
+    assert early_ms is not None and early_zero is not None and later_ms is not None
+
+    assert b.dispatcher._predates(ticket, early_ms, 100.8) is True
+    assert b.dispatcher._predates(ticket, early_zero, 100.8) is True
+    assert b.dispatcher._predates(ticket, later_ms, 100.8) is False
+    assert b.dispatcher._predates(ticket, gh_same_sec, 100.8) is False

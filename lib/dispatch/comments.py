@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import sqlite3
 from collections.abc import Mapping, Sequence
 
@@ -464,7 +463,7 @@ class CommentsMixin:
         """True when comment came before work first queued at queued_at:
         GitHub dates it to an earlier second, or the dispatcher handled it
         first. GitHub stamps comments in whole seconds."""
-        if comment.created_at < math.floor(queued_at):
+        if comment.predates(queued_at):
             return True
         with self._connect() as connection:
             row = connection.execute(

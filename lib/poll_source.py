@@ -55,6 +55,7 @@ from lib.dispatch.types import (
     StackedOn,
     StackParent,
     ci_fresh,
+    has_subsecond_precision,
     pr_ci,
 )
 from lib.brief_comment import before_factory_md
@@ -5016,6 +5017,7 @@ def _linear_comment(value: object) -> Comment | None:
         created_at=_linear_time(created_at, "createdAt"),
         url=url if isinstance(url, str) and url else None,
         edited_at=_linear_time(edited_at, "editedAt") if edited_at is not None else None,
+        created_at_subsecond=has_subsecond_precision(created_at),
     )
 
 
