@@ -23,7 +23,10 @@
 #backlog .gate-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:4px}
 #backlog .bl-filters{display:flex;flex-wrap:wrap;min-width:0;max-width:100%}
 #backlog .bl-btn{display:inline-block;max-width:100%;padding:6px 12px;border:1px solid var(--line-hi);background:var(--dim);color:var(--text);font:500 12px/1.4 var(--mono);cursor:pointer;overflow-wrap:anywhere}
-#backlog .bl-btn:hover{position:relative;z-index:1;border-color:var(--ok);color:var(--ok)}
+#backlog .bl-btn:enabled:hover{position:relative;z-index:1;border-color:var(--ok);color:var(--ok)}
+#backlog .bl-btn:disabled{color:var(--muted);cursor:default}
+#backlog .bl-label-action{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;max-width:100%;font:12px/1.5 var(--mono);color:var(--text-2)}
+#backlog .bl-explain{margin:0 0 8px;font:13px/1.5 var(--sans);color:var(--text-2)}
 #backlog .bl-filters .bl-btn{margin-right:-1px;margin-bottom:-1px}
 #backlog .bl-btn[aria-pressed="true"]{position:relative;z-index:1;border-color:var(--ok);color:var(--ok)}
 #backlog .gate-legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin:0;font:12px/1.5 var(--mono);color:var(--text-2)}
