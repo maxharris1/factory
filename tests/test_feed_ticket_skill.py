@@ -114,3 +114,87 @@ def test_feed_ticket_skill_example_passes_feeder_intake_and_gates() -> None:
     assert re.search(r"\S+\.\w+:\d+", example)
     assert "## Acceptance criteria" in example
     assert "## Out of scope" in example
+
+
+def _ticket_with_criteria(criteria: list[str], extra_headers: str = "") -> str:
+    bullets = "\n".join(f"- {item}" for item in criteria)
+    return (
+        "Risk: low\n"
+        "Plan first: no\n"
+        "Depends on: none\n"
+        "Touches: lib/app.py\n"
+        f"{extra_headers}\n"
+        "## Goal\n"
+        "Verify criterion routing.\n\n"
+        "## Acceptance criteria\n"
+        f"{bullets}\n\n"
+        "## Out of scope\n"
+        "- Unrelated harnesses.\n"
+    )
+
+
+def test_feed_ticket_skill_documents_auto_ops_routing() -> None:
+    text = SKILL_MD.read_text(encoding="utf-8")
+    assert "- Untagged items go to the reviewer." not in text
+    for token in (
+        "no-criteria",
+        "Manually",
+        "By hand",
+        "Install",
+        "Restart",
+        "Reboot",
+        "Rotate",
+        "on the box",
+        "Max",
+        "operator",
+        "runs",
+        "installs",
+        "restarts",
+        "sets",
+        "rotates",
+        "deploys",
+    ):
+        assert token in text, f"missing auto-ops contract token: {token}"
+    assert re.search(
+        r"\b(?:Install|Restart|Reboot|Rotate)(?:\s*[/|,]\s*(?:Install|Restart|Reboot|Rotate)){3}\s+the\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    assert re.search(r"qa:.*precedence.*ops", text, flags=re.IGNORECASE)
+    assert re.search(r"observable outcomes?.*imperatives?", text, flags=re.IGNORECASE)
+
+
+def test_feeder_auto_ops_routing_contract() -> None:
+    auto_ops_items = (
+        "Install the new skill into every harness directory without errors.",
+        "Restart the worker daemon after upgrade.",
+        "Reboot the host after patching.",
+        "Rotate the signing key after cutover.",
+        "Manually remove the stale lockfile.",
+        "By hand verify the launchd plist.",
+        "Confirm the socket exists on the box.",
+        "Max runs the migration script.",
+        "Verify the operator restarts the service.",
+        "Confirm an operator deploys the bundle.",
+    )
+    for item in auto_ops_items:
+        intake = parse_intake(_ticket_with_criteria([item]), ())
+        assert intake.criteria == (), f"expected auto-ops for {item!r}"
+        assert intake.ops_criteria == (item,), f"expected ops_criteria for {item!r}"
+        assert [defect.code for defect in intake.defects] == ["no-criteria"]
+
+    outcome = "The new skill installs into every harness directory without errors."
+    outcome_intake = parse_intake(_ticket_with_criteria([outcome]), ())
+    assert outcome_intake.criteria == (outcome,)
+    assert outcome_intake.ops_criteria == ()
+    assert outcome_intake.defects == ()
+
+    qa_item = "qa: Install the new skill on the box and verify it loads."
+    qa_intake = parse_intake(
+        _ticket_with_criteria([qa_item], extra_headers="Features: skill-install\n"),
+        (),
+    )
+    assert qa_intake.criteria == (qa_item,)
+    assert qa_intake.ops_criteria == ()
+    assert len(qa_intake.qa_criteria) == 1
+    assert qa_intake.defects == ()
