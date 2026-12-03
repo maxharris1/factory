@@ -354,6 +354,7 @@ class T4Mixin:
                 review_round,
                 self._generation(ticket.repo, ticket.ticket_id),
                 dedupe_key=key,
+                workflow_state="awaiting-ok" if state == "awaiting-ok" else "fixing",
             )
         if state == "review":
             self._set_workflow_state(ticket, "fixing")

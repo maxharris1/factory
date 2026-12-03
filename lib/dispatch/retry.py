@@ -10,8 +10,20 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
-from lib.dispatch.constants import HARNESS_WORK, UPDATE_FAILURES_TO_STOP
-from lib.dispatch.helpers import _comment_link, _queue_state, _scope, _stored_plan_mode
+from lib.dispatch.constants import (
+    FIX_REPLAY_STATES,
+    HARNESS_WORK,
+    SETTLE_CLEARS,
+    UPDATE_FAILURES_TO_STOP,
+)
+from lib.dispatch.helpers import (
+    _comment_link,
+    _detail_field,
+    _detail_round_number,
+    _queue_state,
+    _scope,
+    _stored_plan_mode,
+)
 from lib.dispatch.plan import gap_of
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
@@ -27,6 +39,7 @@ from lib.queue import (
     SQLiteJobQueue,
     _has_table,
     _job,
+    plan_round,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +70,28 @@ _REPLAY_STATE: Mapping[str, str] = {
     "review": "review",
     "update-from-main": "updating",
 }
+_LEGACY_BUILDING_FIX_PREFIXES = ("t2:", "base-update:", "retry:")
+_LEGACY_AWAITING_OK_FIX_PREFIXES = ("t4-held:", "t2:", "base-update:", "retry:")
+
+
+def _replay_state(target: Job, current_state: str | None) -> str | None:
+    action = target.request.action
+    if action in _REPLAY_STATE:
+        return _REPLAY_STATE[action]
+    if action == "fix":
+        recorded = _detail_field(target.request.detail, "workflow_state")
+        if recorded in FIX_REPLAY_STATES:
+            return recorded
+        if current_state == "building" and target.dedupe_key.startswith(
+            _LEGACY_BUILDING_FIX_PREFIXES
+        ):
+            return "building"
+        if current_state == "awaiting-ok" and target.dedupe_key.startswith(
+            _LEGACY_AWAITING_OK_FIX_PREFIXES
+        ):
+            return "awaiting-ok"
+        return "fixing"
+    return current_state
 
 
 def _retry_step(
@@ -225,6 +260,17 @@ def _clear_stuck(
     at: float,
     **also: object,
 ) -> None:
+    clears: dict[str, object] = (
+        {**SETTLE_CLEARS, "stuck_since": None}
+        if state != "waiting-max"
+        else {
+            "stuck": 0,
+            "stuck_reason": None,
+            "stuck_source_comment_id": None,
+            "stuck_wake_job_id": None,
+            "stuck_since": None,
+        }
+    )
     write_workflow_state(
         connection,
         ticket.repo,
@@ -232,14 +278,7 @@ def _clear_stuck(
         state,
         source="retry",
         at=at,
-        also={
-            "stuck": 0,
-            "stuck_reason": None,
-            "stuck_source_comment_id": None,
-            "stuck_wake_job_id": None,
-            "stuck_since": None,
-            **also,
-        },
+        also={**clears, **also},
     )
 
 
@@ -280,6 +319,7 @@ class RetryPort(Protocol):
         plan_round: int | None = None,
         plan_mode: str | None = None,
         unmapped: str | None = None,
+        workflow_state: str | None = None,
     ) -> str: ...
 
     def _lose_running_job(
@@ -474,8 +514,14 @@ class RetryCoordinator:
         if step == "plan":
             state = "planning"
             gaps = min(gaps, _LAST_PLAN_GAP_COUNT)
+        elif step == "build":
+            state = "building"
+        elif step == "ci-fix":
+            state = state if state in FIX_REPLAY_STATES else "fixing"
         elif step == "replay" and target is not None:
-            state = _REPLAY_STATE.get(target.request.action, state)
+            state = _replay_state(target, state)
+            if target.request.action == "plan":
+                gaps = max(0, plan_round(target.request.detail) - 1)
         elif step == "update":
             state = (
                 "updating"
@@ -503,7 +549,7 @@ class RetryCoordinator:
             None
             if step is None
             else self._retry_request(
-                connection, ticket, comment, row, step, target, generation, gaps
+                connection, ticket, comment, row, step, target, generation, gaps, state
             )
         )
         if request is None:
@@ -688,6 +734,7 @@ class RetryCoordinator:
         target: Job | None,
         generation: int,
         gaps: int,
+        state: str | None,
     ) -> JobRequest | None:
         if step == "replay":
             assert target is not None
@@ -696,16 +743,23 @@ class RetryCoordinator:
                 if row["stuck_reason"] == STOPPED_BY_APPROVER
                 else _LAST_ATTEMPT
             )
+            extra: dict[str, object] = {
+                "retry_of": target.id,
+                "retry_comment": comment.id,
+                "resume": True,
+            }
+            if target.request.action == "fix" and state in FIX_REPLAY_STATES:
+                extra["workflow_state"] = state
+            if target.request.action == "review":
+                next_round = int(row["review_round"]) + 1
+                if _detail_round_number(target.request.detail) != next_round:
+                    cap = self.port._effective_cap(ticket, connection)
+                    extra["round"] = f"{next_round}/{cap}"
             return replace(
                 target.request,
                 generation=generation,
                 attempt=attempt,
-                detail=_with_fields(
-                    target.request.detail,
-                    retry_of=target.id,
-                    retry_comment=comment.id,
-                    resume=True,
-                ),
+                detail=_with_fields(target.request.detail, **extra),
             )
         head = None
         round_number = int(row["review_round"]) + 1
@@ -723,6 +777,7 @@ class RetryCoordinator:
                 cap=self.port._effective_cap(ticket, connection),
                 instruction=(result.log if result else None) or f"CI failed on {head}",
                 resume=True,
+                workflow_state=state,
             )
         elif step == "update":
             head = ticket.current_head

@@ -76,6 +76,7 @@ MERGED_BEFORE_HANDOFF = "merged before handoff"
 LINEAR_HANDOFF_QUERY = "orch:v1 kind=brief OR orch:v1 kind=go"
 REVISE_ROUND_STATES = ("review", "awaiting-ok")
 APPROVE_ROUND_STATES = (*REVISE_ROUND_STATES, "fixing", "merge-queue", "waiting-external", "ship")
+FIX_REPLAY_STATES: frozenset[str] = frozenset({"building", "fixing", "awaiting-ok"})
 GROK_WAKE_REASONS = (
     "blocked",
     "capped",
