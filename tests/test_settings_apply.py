@@ -36,7 +36,7 @@ from lib import (
     settings_apply,
 )
 from lib.dashboard import collect_snapshot
-from lib.dashboard_pages import inbox, machine, mc_shell, system
+from lib.dashboard_pages import inbox, machine, mc_shell, shell, system
 from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -2898,7 +2898,7 @@ def test_settings_apply_without_heartbeats_never_fabricates_unrelated_down_alert
     assert run_apply() == 1
     code, data = run_health_json()
     assert code == 3
-    assert data["known"] is True
+    assert data["known"] is False
     assert [(c["component"], c["state"]) for c in data["components"]] == [
         (health.SETTINGS_APPLY, health.DOWN)
     ]
@@ -2911,3 +2911,181 @@ def test_settings_apply_without_heartbeats_never_fabricates_unrelated_down_alert
     code, data = run_health_json()
     assert (code, data["known"], data["components"]) == (0, False, [])
     assert health.read_heartbeats(db) is None
+
+
+def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    _safe_box_storage(monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW - 30)
+    assert not health.health_path(db).exists()
+
+    machines_path = _box_codex_machines(tmp_path)
+    machines_config, findings = load_machines_yml(machines_path)
+    assert machines_config is not None
+    assert not any(item.severity == "error" for item in findings), findings
+
+    orch_path = _orch_yml(tmp_path, tmp_path / "absent-spool")
+    orch_config, _ = load_orch_yml(orch_path, allow_placeholders=True)
+    assert orch_config is not None
+    assert orch_config.dashboard is not None
+    unconfigured_orch = dataclasses.replace(
+        orch_config, dashboard=dataclasses.replace(orch_config.dashboard, settings=None)
+    )
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    environ = {"HOME": str(tmp_path), "ORCH_DB": str(db)}
+    clock = [NOW]
+
+    drain_file = heal.drain_path(state, "codex-bot")
+    ack_file = heal.drain_ack_path(state, "codex-bot")
+    drain_content = "target-sha-1234\n"
+    ack_content = "target-sha-1234\n"
+    drain_file.write_text(drain_content, encoding="utf-8")
+    ack_file.write_text(ack_content, encoding="utf-8")
+
+    tunnel_label = "tunnel @ box"
+    alerted_reason = f"{health.PORT_HELD}: 443 on edge"
+    heal.save_state(
+        state / heal.STATE_NAME,
+        {tunnel_label: heal.KeyState(alerted=alerted_reason)},
+    )
+
+    facts = heal.Facts(
+        device="box",
+        owned=frozenset({"waiter:codex-bot", "linear-webhook"}),
+        held=frozenset(),
+        listener_busy=False,
+        db=db,
+        account="codex-bot",
+    )
+
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("self-heal runner must not be called on unknown heartbeat health")
+
+    def fail_post(*_args, **_kwargs):
+        raise AssertionError("self-heal poster must not be called on unknown heartbeat health")
+
+    seeded_decision = heal.Decision(
+        "waiter", "box", "codex-bot", "waiter:codex-bot", "drain", "draining", None, None, None
+    )
+
+    def run_apply() -> int:
+        code = settings_apply.main(
+            [
+                "apply",
+                "--state",
+                str(state),
+                "--orch",
+                str(orch_path),
+                "--machines",
+                str(machines_path),
+                "--config",
+                str(config_dir),
+            ],
+            environ=environ,
+            clock=lambda: clock[0],
+        )
+        capsys.readouterr()
+        return code
+
+    for pass_num, now in ((1, NOW), (2, NOW + 10)):
+        clock[0] = now
+        assert run_apply() == 1
+        assert health.read_heartbeats(db) is None
+        if pass_num == 1:
+            heal.publish([seeded_decision], facts, now, lambda _line: None)
+            assert health.read_heartbeats(db) is None
+
+        report = health.load_report(db, now, machines=machines_config, orch=orch_config)
+        report_data = health.report_json(report, now)
+        assert report.known is False
+        assert report_data["known"] is False
+
+        actions = heal.heal(
+            report_data,
+            facts=facts,
+            state_dir=state,
+            deploy=tmp_path,
+            webhook=heal.Webhook(),
+            environ={},
+            now=now,
+            run=fail_run,
+            post=fail_post,
+        )
+        assert actions == []
+        assert drain_file.is_file() and drain_file.read_text(encoding="utf-8") == drain_content
+        assert ack_file.is_file() and ack_file.read_text(encoding="utf-8") == ack_content
+        saved = heal.load_state(state / heal.STATE_NAME, lambda _line: None)
+        assert saved[tunnel_label].alerted == alerted_reason
+        decisions = heal.read_decisions(db)
+        assert decisions[("waiter", "box", "codex-bot")][:6] == (
+            "waiter", "box", "codex-bot", "waiter:codex-bot", "drain", "draining"
+        )
+
+    assert [c.component for c in report.components] == [health.SETTINGS_APPLY]
+    assert [c.component for c in report.down] == [health.SETTINGS_APPLY]
+
+    out = io.StringIO()
+    cli_code = health.main(
+        ["--db", str(db), "--orch", str(orch_path), "--machines", str(machines_path)],
+        stdout=out,
+        clock=lambda: clock[0],
+    )
+    cli_text = out.getvalue()
+    assert cli_code == 3
+    assert "no heartbeats recorded yet" in cli_text
+    assert "settings-apply @ box down" in cli_text
+
+    snapshot = collect_snapshot(
+        db, tmp_path / "poller.log", now=clock[0], machines_path=machines_path, alive=None, orch=orch_config
+    )
+    assert [(item["kind"], item["what"], item["device"]) for item in system.broken_items(snapshot["health"])] == [
+        ("down", "settings-apply", "box")
+    ]
+    fix_html = machine.needs_fixing(machine.needs_model(snapshot))
+    assert '<span class="count bad">1</span>' in fix_html
+    assert "settings-apply on box" in fix_html
+    assert "spool unreadable" in fix_html
+    assert '<p class="empty">Health is unknown.</p>' in fix_html
+    assert inbox.machine_down(snapshot) == 1
+    assert mc_shell.pulse_model(snapshot).down == 1
+    box_card = machine.devices_model(snapshot).cards[0]
+    assert box_card.comps == ()
+    assert box_card.note.startswith("health unknown · ")
+    comp_seg = next(seg for seg in shell.status_segments(snapshot) if seg["key"] == "components")
+    assert (comp_seg["text"], comp_seg["state"]) == ("components unknown", "bad")
+    comp_html = system._components(snapshot)
+    assert "unknown" in comp_html
+    assert "no heartbeats recorded yet" in comp_html
+    assert any(
+        item["kind"] == "down" and item["component"] == "settings-apply @ box"
+        for item in snapshot["attention"]["items"]
+    )
+
+    unconfigured_report = health.load_report(db, clock[0], machines=machines_config, orch=unconfigured_orch)
+    assert unconfigured_report.known is False
+    assert unconfigured_report.down == ()
+    unconfigured_snap = collect_snapshot(
+        db,
+        tmp_path / "poller.log",
+        now=clock[0],
+        machines_path=machines_path,
+        alive=None,
+        orch=unconfigured_orch,
+    )
+    assert system.broken_items(unconfigured_snap["health"]) == []
+    assert inbox.machine_down(unconfigured_snap) is None
+    assert mc_shell.pulse_model(unconfigured_snap).down is None
+    unconfigured_fix = machine.needs_fixing(machine.needs_model(unconfigured_snap))
+    assert '<p class="empty">Health is unknown.</p>' in unconfigured_fix
+    assert "count bad" not in unconfigured_fix
+    assert "settings-apply" not in unconfigured_fix
+    unconfigured_seg = next(
+        seg for seg in shell.status_segments(unconfigured_snap) if seg["key"] == "components"
+    )
+    assert (unconfigured_seg["text"], unconfigured_seg["state"]) == ("components unknown", "muted")

@@ -188,9 +188,10 @@ def driver_waiting(snapshot: dict) -> int | None:
 
 def machine_down(snapshot: dict) -> int | None:
     health = snapshot.get("health") or {}
+    down = sum(row.get("configured") is not False and row["state"] == "down" for row in health.get("components") or [])
     if not health.get("known"):
-        return None
-    return sum(row.get("configured") is not False and row["state"] == "down" for row in health.get("components") or [])
+        return down or None
+    return down
 
 
 def gated(snapshot: dict) -> int | None:

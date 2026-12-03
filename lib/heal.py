@@ -281,6 +281,8 @@ def observe(report: Mapping, states: dict[str, KeyState], now: float) -> None:
     """Record each component's process (pid, started_at); a change that no
     self-heal restart since the last look explains counts toward flapping.
     A component seen running its pending update target clears it."""
+    if not report.get("known"):
+        return
     for item in report.get("components") or ():
         landed = states.get(item.get("label"))
         if landed is not None and item.get("version") == landed.target:

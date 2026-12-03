@@ -334,14 +334,20 @@ def _fault(fault: Fault) -> str:
     return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3>{chips}<ul class="mc-m-facts">{facts}</ul>{act}</div>'
 
 
+def _unknown_health(needs: Needs) -> str:
+    line = f"Health is unknown: {_e(needs.error)}." if needs.error else "Health is unknown."
+    return f'<p class="empty">{line}</p>'
+
+
 def needs_fixing(needs: Needs) -> str:
-    if not needs.known:
-        line = f"Health is unknown: {_e(needs.error)}." if needs.error else "Health is unknown."
-        return _panel("mc-fix", "Needs fixing", f'<p class="empty">{line}</p>')
     if not needs.faults:
-        return _panel("mc-fix", "Needs fixing", '<p class="empty">Nothing needs fixing.</p>')
+        body = _unknown_health(needs) if not needs.known else '<p class="empty">Nothing needs fixing.</p>'
+        return _panel("mc-fix", "Needs fixing", body)
     count = sum(fault.count for fault in needs.faults)
-    return _panel("mc-fix", "Needs fixing", "".join(map(_fault, needs.faults)), count=count, count_cls="count bad")
+    body = "".join(map(_fault, needs.faults))
+    if not needs.known:
+        body += _unknown_health(needs)
+    return _panel("mc-fix", "Needs fixing", body, count=count, count_cls="count bad")
 
 
 def _card(card: Card) -> str:

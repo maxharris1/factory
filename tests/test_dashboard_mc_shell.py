@@ -246,6 +246,13 @@ def test_machine_reads_ok_and_unknown(busy: dict) -> None:
     assert _pulse_text(calm).endswith("machine ok")
     calm["health"] = {"known": False}
     assert _pulse_text(calm).endswith("machine unknown")
+    calm["health"] = {
+        "known": False,
+        "components": [{"component": "settings-apply", "device": "box", "state": "down", "configured": True}],
+    }
+    assert _pulse_text(calm).endswith("machine 1 down")
+    calm["health"]["components"][0]["configured"] = False
+    assert _pulse_text(calm).endswith("machine unknown")
 
 
 def test_slowest_point_picks_the_longest_median_and_ci_uses_its_lane_wait(seeded: dict) -> None:
@@ -339,6 +346,31 @@ def test_the_script_pulse_is_the_server_pulse(tmp_path: Path, request, case: str
     assert out["text"]["mc-pulse"] == re.sub(r"<[^>]+>", "", server)
     assert re.findall(r'href="([^"]+)"', out["html"]["mc-pulse"]) == re.findall(r'href="([^"]+)"', server)
     assert re.findall(r'data-metric="([^"]+)"', out["html"]["mc-pulse"]) == re.findall(r'data-metric="([^"]+)"', server)
+
+
+@needs_node
+@pytest.mark.parametrize(("configured", "expected_down"), [(True, "1"), (False, "0")])
+def test_the_script_pulse_matches_server_for_settings_only_unknown_health(
+    tmp_path: Path, busy: dict, configured: bool, expected_down: str
+) -> None:
+    snapshot = copy.deepcopy(busy)
+    snapshot["health"] = {
+        "known": False,
+        "error": None,
+        "components": [{
+            "component": "settings-apply",
+            "device": "box",
+            "bot": "",
+            "state": "down",
+            "configured": configured,
+        }],
+    }
+    script = render_static_assets(snapshot)["app.js"]
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "inbox", ["mc-pulse", *COUNT_IDS], [])
+    server = _pulse_html(_mc_html(snapshot))
+    assert out["html"]["mc-pulse"] == server
+    assert out["text"]["mc-tab-down-n"] == expected_down
+    assert out["hidden"]["mc-tab-down-n"] is (not configured)
 
 
 ARTBOARDS = Path(__file__).resolve().parents[1] / "docs/design/mission-control/rethink/reference/artboards"

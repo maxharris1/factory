@@ -3005,9 +3005,12 @@ def test_non_heartbeat_writes_and_forget_keep_heartbeats_unknown_until_first_bea
     assert health.record_settings_apply(db, ok=False, reason="err two", now=NOW - 10)
     assert health.read_heartbeats(db) is None
     down_report = health.load_report(db, NOW, machines=machines, orch=configured)
-    assert down_report.known is True
+    assert down_report.known is False
     assert [c.component for c in down_report.components] == [health.SETTINGS_APPLY]
     assert [c.component for c in down_report.down] == [health.SETTINGS_APPLY]
+    lines = health.render_lines(down_report, NOW)
+    assert "  no heartbeats recorded yet" in lines
+    assert any("settings-apply @ box down" in line for line in lines)
 
     assert health.record_settings_apply(db, ok=True, now=NOW)
     assert health.read_heartbeats(db) is None
@@ -3079,7 +3082,7 @@ def test_build_report_with_only_settings_apply_down_fabricates_no_slots_or_waite
         expected=health.expected_components(machines, orch(settings=SimpleNamespace(relay=None))),
         settings_apply=down_status,
     )
-    assert configured.known is True
+    assert configured.known is False
     assert [c.component for c in configured.components] == [health.SETTINGS_APPLY]
     assert [c.component for c in configured.down] == [health.SETTINGS_APPLY]
     assert configured.no_waiter == ()
@@ -3091,7 +3094,7 @@ def test_build_report_with_only_settings_apply_down_fabricates_no_slots_or_waite
         expected=health.expected_components(machines, orch(settings=None)),
         settings_apply=down_status,
     )
-    assert unconfigured.known is True
+    assert unconfigured.known is False
     assert [c.component for c in unconfigured.components] == [health.SETTINGS_APPLY]
     assert unconfigured.components[0].configured is False
     assert unconfigured.down == ()

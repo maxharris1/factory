@@ -193,6 +193,14 @@ def test_a_process_change_self_heal_caused_is_not_flapping() -> None:
     assert states[component()["label"]].changes == []
 
 
+def test_observe_ignores_unknown_report() -> None:
+    label = component()["label"]
+    states = {label: KeyState(process=[10, NOW - 600], observed_at=NOW - 60, target=CHECKOUT)}
+    unknown = {"known": False, "code_version": CHECKOUT, "components": [component(pid=99, version=CHECKOUT)]}
+    heal.observe(unknown, states, NOW)
+    assert states == {label: KeyState(process=[10, NOW - 600], observed_at=NOW - 60, target=CHECKOUT)}
+
+
 # --- heal: acting, logging, escalating --------------------------------------------------------
 
 

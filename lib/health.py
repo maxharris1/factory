@@ -1763,7 +1763,7 @@ def build_report(
         since = _down_since(c, tunnel_held_since)
         if since is not None and now - since > tunnel_alert_seconds:
             attention.append(Attention(TUNNEL_DOWN, c.label, c.reason, since, c.anchor))
-    return HealthReport(known=True, components=tuple(components), no_waiter=tuple(flags),
+    return HealthReport(known=has_heartbeats, components=tuple(components), no_waiter=tuple(flags),
                         code_version=checkout, devices=checkouts, attention=tuple(attention))
 
 
@@ -2307,6 +2307,23 @@ def age_text(seconds: float) -> str:
     return f"{seconds // 86400}d"
 
 
+def _component_line(c: Component, code_version: str, now: float) -> str:
+    notes = [c.reason] if c.reason else []
+    if c.last_cycle_seconds is not None:
+        notes.append(f"last cycle {int(c.last_cycle_seconds)}s")
+    reason = f" ({', '.join(notes)})" if notes else ""
+    if not c.configured:
+        reason += " (not configured)"
+    if c.stale_code:
+        reason += f", stale code (running {c.version}, checkout {code_version})"
+    if c.last_seen is None:
+        seen = "never seen"
+    else:
+        seen = f"last seen {et(c.last_seen)} ({age_text(now - c.last_seen)} ago)"
+    pid = f", pid {c.pid}" if c.pid is not None else ""
+    return f"  {c.label} {c.state}{reason}, {seen}{pid}"
+
+
 def render_lines(report: HealthReport, now: float) -> list[str]:
     """The Health section of `orch status` and `orch health`."""
     devices = [_device_line(d) for d in report.devices if d.state != device_sync.SYNCED]
@@ -2314,7 +2331,13 @@ def render_lines(report: HealthReport, now: float) -> list[str]:
     if report.error is not None:
         return ["Health", f"  unknown: {report.error}", *storage, *devices]
     if not report.known:
-        return ["Health", "  no heartbeats recorded yet", *storage, *devices]
+        return [
+            "Health",
+            "  no heartbeats recorded yet",
+            *(_component_line(c, report.code_version, now) for c in report.components),
+            *storage,
+            *devices,
+        ]
     header = f"{len(report.components)} components, {len(report.down)} down"
     if report.stale_code:
         header += f", {len(report.stale_code)} stale code"
@@ -2322,22 +2345,7 @@ def render_lines(report: HealthReport, now: float) -> list[str]:
         header += f", {len(report.devices_out_of_sync)} devices out of sync"
     if report.storage_alerts:
         header += f", {len(report.storage_alerts)} inode alert{'' if len(report.storage_alerts) == 1 else 's'}"
-    lines = [f"Health ({header})"]
-    for c in report.components:
-        notes = [c.reason] if c.reason else []
-        if c.last_cycle_seconds is not None:
-            notes.append(f"last cycle {int(c.last_cycle_seconds)}s")
-        reason = f" ({', '.join(notes)})" if notes else ""
-        if not c.configured:
-            reason += " (not configured)"
-        if c.stale_code:
-            reason += f", stale code (running {c.version}, checkout {report.code_version})"
-        if c.last_seen is None:
-            seen = "never seen"
-        else:
-            seen = f"last seen {et(c.last_seen)} ({age_text(now - c.last_seen)} ago)"
-        pid = f", pid {c.pid}" if c.pid is not None else ""
-        lines.append(f"  {c.label} {c.state}{reason}, {seen}{pid}")
+    lines = [f"Health ({header})", *(_component_line(c, report.code_version, now) for c in report.components)]
     for flag in report.no_waiter:
         count = len(flag.jobs)
         lines.append(f"  no waiter for {flag.harness}: {count} queued job{'' if count == 1 else 's'}")
