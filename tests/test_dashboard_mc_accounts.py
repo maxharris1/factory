@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 from html import unescape
 import json
@@ -9,16 +10,18 @@ from pathlib import Path
 
 import pytest
 
-from lib import heal, role_router, routing_settings
-from lib.dashboard import render_pages, render_static_assets
+from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import accounts, system
 from lib.dashboard_pages.shell import LIVE_PAGES
 from lib.dashboard_static import read_asset
 from tests import test_dashboard_routing_editor as live_editor
+from tests.test_dashboard import add_job, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
+from tests.test_remote_start import config_of
 
 ROOT = Path(__file__).resolve().parent.parent
 PACK = Path(__file__).parent / "fixtures" / "dashboard_accounts" / "status.json"
@@ -2704,3 +2707,188 @@ def test_dashboard_accounts_pack_renders_every_page(base: dict) -> None:
     assert re.findall(r'data-account="([^"]+)"', panel_html) == [
         "claude-team", "codex-team", "gemini-team", "codex-host", "claude-low",
     ]
+
+
+def _parse_account_squares(panel_html: str, account_id: str) -> list[tuple[str, str]]:
+    match = re.search(
+        rf'<div class="mc-a-row" data-account="{re.escape(account_id)}"[^>]*>(.*?)</div>',
+        panel_html,
+        flags=re.S,
+    )
+    assert match is not None, (account_id, panel_html)
+    return [
+        (unescape(dev), unescape(state))
+        for dev, state in re.findall(r'data-device="([^"]+)" data-state="([^"]+)"', match.group(1))
+    ]
+
+
+@needs_node
+def test_long_valid_device_names_preserve_lossless_account_squares_and_down_probes(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    local_48 = "review-device-with-a-valid-name-over-forty-chars"
+    prefix_60 = "remote-device-name-for-lossless-accounts-identity-check-len-"
+    remote_63_down = prefix_60 + "aaa"
+    remote_63_absent = prefix_60 + "bbb"
+    assert len(local_48) == 48 and len(remote_63_down) == 63 and len(remote_63_absent) == 63
+    assert all(machines_yml._NAME.fullmatch(n) for n in (local_48, remote_63_down, remote_63_absent))
+
+    repro_dir = tmp_path / "repro"
+    repro_dir.mkdir()
+    repro_db = repro_dir / "orch.db"
+    make_db(repro_db)
+    repro_machines = repro_dir / "machines.yml"
+    repro_machines.write_text(
+        f"orch_host: {local_48}\n"
+        "devices:\n"
+        f"  - name: {local_48}\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n",
+        encoding="utf-8",
+    )
+    config_of(repro_machines)
+    repro_snap = collect_snapshot(repro_db, repro_dir / "poll.log", now=now, machines_path=repro_machines)
+    (repro_row,) = accounts.accounts_model(repro_snap)
+    assert repro_row.squares == (accounts.Square(local_48, "unchecked"),)
+    repro_js = _script(repro_dir / "node", repro_snap, "accounts", ["mc-accounts"])
+    assert repro_js["mc-accounts"] == _inner(accounts.main(repro_snap), "mc-accounts")
+    assert _parse_account_squares(repro_js["mc-accounts"], repro_row.id) == [(local_48, "unchecked")]
+
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    multi_db = multi_dir / "orch.db"
+    make_db(multi_db)
+    multi_machines = multi_dir / "machines.yml"
+    multi_machines.write_text(
+        f"orch_host: {local_48}\n"
+        "accounts:\n"
+        f"  - {{id: codex-shared, harness: codex, signed_in_on: [{local_48}, {remote_63_down}]}}\n"
+        "devices:\n"
+        f"  - name: {local_48}\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    home: /home/{bot}\n"
+        f"  - name: {remote_63_down}\n"
+        "    tailscale_name: down.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: down-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        "    home: /home/{bot}\n"
+        f"  - name: {remote_63_absent}\n"
+        "    tailscale_name: absent.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses: {codex: codex-bot}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: absent-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        "    home: /home/{bot}\n",
+        encoding="utf-8",
+    )
+    cfg = config_of(multi_machines)
+    with contextlib.closing(sqlite3.connect(multi_db)) as conn, conn:
+        account_doctor.write(
+            conn,
+            (
+                account_doctor.SignIn(
+                    "codex-shared", remote_63_down, "ok", "chatgpt", None, "aaaaaaaaaaaa", now - 300, "",
+                ),
+            ),
+            cfg,
+            None,
+            now - 300,
+        )
+        conn.execute(
+            "CREATE TABLE device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, harness TEXT NOT NULL, "
+            "os_user TEXT NOT NULL, placed_at REAL NOT NULL, account TEXT)"
+        )
+        add_job(conn, "job-long-dev", action="build", recipient="codex", state="running", ticket_id="91")
+        conn.execute(
+            "INSERT INTO device_slots VALUES (?, ?, ?, ?, ?, ?)",
+            ("job-long-dev", remote_63_down, "codex", "codex-bot", now - 120, "codex-shared"),
+        )
+    health.HealthStore(
+        multi_db,
+        devices=frozenset({local_48, remote_63_down, remote_63_absent}),
+        clock=lambda: now - 30,
+    ).checked(health.DEVICE_PROBE, remote_63_down, pid=101)
+
+    multi_snap = collect_snapshot(multi_db, multi_dir / "poll.log", now=now, machines_path=multi_machines)
+    assert multi_snap["slots"]["box"]["name"] == local_48
+    assert [d["name"] for d in multi_snap["slots"]["devices"]] == [local_48, remote_63_down, remote_63_absent]
+    assert multi_snap["slots"]["held"] == {remote_63_down: 1}
+    assert [r["device"] for r in multi_snap["running"]] == [remote_63_down]
+    for name in (
+        multi_snap["slots"]["box"]["name"],
+        *(d["name"] for d in multi_snap["slots"]["devices"]),
+        *multi_snap["slots"]["held"],
+        *(r["device"] for r in multi_snap["running"]),
+    ):
+        assert "…" not in name
+
+    expected_squares = (
+        accounts.Square(local_48, "unchecked"),
+        accounts.Square(remote_63_down, "unreachable"),
+        accounts.Square(remote_63_absent, "absent"),
+    )
+    by_id = {row.id: row for row in accounts.accounts_model(multi_snap)}
+    assert by_id["codex-shared"].squares == expected_squares
+    multi_ssr = _inner(accounts.main(multi_snap), "mc-accounts")
+    multi_js = _script(multi_dir / "node", multi_snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert multi_js == multi_ssr
+    expected_pairs = [(sq.device, sq.state) for sq in expected_squares]
+    assert _parse_account_squares(multi_ssr, "codex-shared") == expected_pairs
+    assert _parse_account_squares(multi_js, "codex-shared") == expected_pairs
+
+
+@needs_node
+def test_rate_limited_account_row_renders_limit_label_and_css_allows_wrapping(tmp_path: Path, base: dict) -> None:
+    snap = _pack_snapshot(base)
+    snap["generated_at_epoch"] = 1796134800
+    limit_text = lane_limit.label(
+        lane_limit.LaneLimit("claude-bot", "claude", "bot", 1796134800, 1796166600, "event")
+    )
+    snap["usage"]["accounts"][0]["limit_label"] = limit_text
+
+    rows = accounts.accounts_model(snap)
+    first = rows[0]
+    assert first.room.left == limit_text and first.room.tone == "bad"
+    assert first.windows == "max · 1 running · 4 recent placements"
+
+    ssr = _inner(accounts.main(snap), "mc-accounts")
+    js = _script(tmp_path, snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert js == ssr
+    assert limit_text in unescape(_text(ssr))
+    assert "max · 1 running · 4 recent placements" in unescape(_text(ssr))
+
+    css_rules: dict[str, dict[str, str]] = {}
+    for selector, body in _top_level_rules(read_asset("css/accounts.css")):
+        decls: dict[str, str] = {}
+        for part in body.split(";"):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                decls[k.strip()] = v.strip()
+        for sel in selector.split(","):
+            css_rules.setdefault(sel.strip(), {}).update(decls)
+
+    room_css = css_rules[".mc-a-room"]
+    assert room_css.get("flex") != "0 0 140px"
+    assert room_css.get("min-width") == "140px"
+    assert room_css.get("max-width") == "100%"
+
+    left_css = css_rules[".mc-a-left"]
+    assert left_css.get("white-space") != "nowrap"
+    assert left_css.get("overflow-wrap") == "anywhere"
+    assert left_css.get("min-width") == "0"
+
+    devs_css = css_rules[".mc-a-devs"]
+    assert devs_css.get("max-width") == "100%"
+    assert devs_css.get("min-width") == "0"
+
+    dv_css = css_rules[".mc-a-dv"]
+    assert dv_css.get("white-space") != "nowrap"
+    assert dv_css.get("max-width") == "100%"
+    assert dv_css.get("min-width") == "0"
+    assert dv_css.get("overflow-wrap") == "anywhere"
