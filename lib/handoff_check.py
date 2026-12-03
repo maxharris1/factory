@@ -22,7 +22,8 @@ job names one. A plan needs an `Estimate: <n>` body line (#1021). A ready
 for a job whose detail lists `proof` needs a `## Proof` entry for each
 criterion it names (lib/proof.py, #1032). A plan or ready posted, by its
 GitHub created_at, from 2026-12-15 on may not carry a `## Verify, live`
-section (lib/evidence/scenarios.py live_section_refusal).
+section (lib/evidence/scenarios.py live_section_refusal). body_problems
+runs the header and body checks alone, with no comment to read.
 """
 
 from __future__ import annotations
@@ -208,10 +209,52 @@ def problems(
     login = str(user.get("login") or "") if isinstance(user, Mapping) else ""
     if expected.bot not in _bots_for(trusted_logins, login):
         found.append(f"author {login or '(none)'} is not a trusted_logins login for {expected.bot}")
+    check = _check_body(
+        expected,
+        str(comment.get("body") or ""),
+        posted_at=_posted_at(comment.get("created_at")),
+        subject=f"comment {comment_id}",
+    )
+    found.extend(check.problems)
+    if check.ready_head is None:
+        return found
+    if expected.pr is not None:
+        pull = _pull(repo, number, read)
+        if pull is None:
+            found.append(f"#{number} is not a PR")
+    if pull is not None and not _same_head(check.ready_head, pull.sha):
+        found.append(
+            f"head={check.ready_head} is not the head of #{number} ({pull.sha or 'unknown'})"
+        )
+    return found
+
+
+def body_problems(
+    expected: Expected,
+    body: str,
+    *,
+    posted_at: float | None = None,
+    subject: str = "handoff",
+) -> list[str]:
+    """Why a handoff body does not fit the job, as `orch job done` checks it,
+    without the comment's repo, PR, author and PR-head checks."""
+    return _check_body(expected, body, posted_at=posted_at, subject=subject).problems
+
+
+@dataclass(frozen=True)
+class _BodyCheck:
+    problems: list[str]
+    ready_head: str | None = None
+
+
+def _check_body(
+    expected: Expected, handoff_text: str, *, posted_at: float | None, subject: str
+) -> _BodyCheck:
     try:
-        handoff = parse_comment(str(comment.get("body") or ""))
+        handoff = parse_comment(handoff_text)
     except HandoffError as exc:
-        return [*found, f"comment {comment_id} has no valid orch:v1 header ({exc})"]
+        return _BodyCheck([f"{subject} has no valid orch:v1 header ({exc})"])
+    found: list[str] = []
     fields = handoff.as_dict()
     kind = fields.get("kind")
     role = fields.get("role", "qa" if kind == "qa" else None)
@@ -220,10 +263,10 @@ def problems(
     if role != expected.role:
         found.append(f"role={role} is not {expected.role}")
     if kind == "questions" and expected.kind != "qa":
-        return found
+        return _BodyCheck(found)
     if kind != expected.kind:
         allowed = "" if expected.kind == "qa" else " (or questions)"
-        return [*found, f"kind={kind} is not {expected.kind}{allowed}"]
+        return _BodyCheck([*found, f"kind={kind} is not {expected.kind}{allowed}"])
     if expected.round is not None and fields.get("round") != expected.round:
         found.append(f"round={fields.get('round')} is not {expected.round}")
     if kind == "verdict" and expected.head is not None:
@@ -242,23 +285,14 @@ def problems(
         )
     if kind == "ready" and expected.proof is not None:
         found.extend(missing(expected.proof, handoff.body))
-    posted = _posted_at(comment.get("created_at"))
-    if kind in ("plan", "ready") and posted is not None:
-        live = live_section_refusal(handoff.body, posted)
+    if kind in ("plan", "ready") and posted_at is not None:
+        live = live_section_refusal(handoff.body, posted_at)
         if live is not None:
             found.append(f"{kind} {live}")
     refusal = approve_refusal(fields, handoff.body)
     if refusal is not None:
         found.append(refusal.message)
-    if kind == "ready" and expected.pr is not None:
-        pull = _pull(repo, number, read)
-        if pull is None:
-            found.append(f"#{number} is not a PR")
-    if kind == "ready" and pull is not None and not _same_head(fields["head"], pull.sha):
-        found.append(
-            f"head={fields['head']} is not the head of #{number} ({pull.sha or 'unknown'})"
-        )
-    return found
+    return _BodyCheck(found, fields["head"] if kind == "ready" else None)
 
 
 def _posted_at(created_at: object) -> float | None:
