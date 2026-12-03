@@ -1,6 +1,10 @@
 import base64
 import json
+import subprocess
 import threading
+from dataclasses import replace
+from email.utils import formatdate
+from typing import Literal
 
 import pytest
 
@@ -39,12 +43,14 @@ FACTORY_BODY = json.dumps(
 
 
 def response(status: int, body: str = "{}", **headers: object) -> GhResult:
-    reason = {200: "OK", 403: "Forbidden", 429: "Too Many Requests"}[status]
+    reason = {200: "OK", 304: "Not Modified", 403: "Forbidden", 429: "Too Many Requests"}[status]
     lines = [f"HTTP/2.0 {status} {reason}"]
     lines += [f"{name.replace('_', '-')}: {value}" for name, value in headers.items()]
     stdout = "\r\n".join(lines) + "\r\n\r\n" + body
     if status == 200:
         return GhResult(0, stdout, "")
+    if status == 304:
+        return GhResult(1, stdout, "gh: HTTP 304")
     return GhResult(1, stdout, f"gh: API rate limit exceeded (HTTP {status})")
 
 
@@ -88,6 +94,12 @@ class Quota:
             return self.factory.pop(0)
         if any("/check-runs" in part for part in call):
             return self.checks.pop(0)
+        if "graphql" in call:
+            return GhResult(
+                0,
+                json.dumps({"data": {"repository": {"p7": {"state": "OPEN"}}}}),
+                "",
+            )
         return GhResult(0, "[]", "")
 
     def read_factory(self) -> None:
@@ -525,16 +537,15 @@ def test_pace(window: RateWindow | None, billed: int, expected: Pacing) -> None:
     assert 30.0 <= got.interval_seconds <= MAX_POLL_INTERVAL_SECONDS
 
 
-def seen(quota: Quota, remaining: int, reset_in: float = 900) -> None:
-    quota.factory.append(
-        response(
-            200,
-            FACTORY_BODY,
-            X_RateLimit_Limit=5000,
-            X_RateLimit_Remaining=remaining,
-            X_RateLimit_Reset=int(WALL + reset_in),
-        )
-    )
+def seen(quota: Quota, remaining: int, reset_in: float = 900, etag: str | None = None) -> None:
+    headers: dict[str, object] = {
+        "X_RateLimit_Limit": 5000,
+        "X_RateLimit_Remaining": remaining,
+        "X_RateLimit_Reset": int(WALL + reset_in),
+    }
+    if etag is not None:
+        headers["ETag"] = etag
+    quota.factory.append(response(200, FACTORY_BODY, **headers))
     quota.read_factory()
 
 
@@ -647,3 +658,831 @@ def test_fresh_ticket_reads_stop_at_the_floor_when_only_some_responses_carry_hea
 
     assert left[0] >= RATE_PAUSE_REMAINING
     assert source.pacing(30.0, 1, 0.0) == pace(window(left[0], 900), WALL, 30.0, 1, 0.0)
+
+
+def test_fresh_200_report_supersedes_earlier_unbilled_connection_failure() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.pull_head("acme/widgets", "7")
+
+    quota.source.gh_runner = quota.run
+    quota.wall += 61
+    seen(quota, RATE_PAUSE_REMAINING + 1)
+
+    assert quota.source.pacing(30.0, 1, 0.0) == pace(
+        window(RATE_PAUSE_REMAINING + 1, 900), quota.wall, 30.0, 1, 0.0
+    )
+    quota.comments()
+
+
+def test_fresh_304_report_supersedes_earlier_unbilled_connection_failure() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2, etag='"v1"')
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.pull_head("acme/widgets", "7")
+
+    quota.source.gh_runner = quota.run
+    quota.wall += 61
+    quota.factory.append(
+        response(
+            304,
+            "",
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=RATE_PAUSE_REMAINING + 2,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    quota.read_factory()
+
+    quota.comments()
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def test_fresh_report_after_failed_write_supersedes_unbilled_write_estimate() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.post_issue_comment("acme/widgets", 7, "hello")
+
+    quota.source.gh_runner = quota.run
+    quota.wall += 61
+    seen(quota, RATE_PAUSE_REMAINING + 1)
+
+    quota.comments()
+
+
+def test_fresh_rate_limit_probe_after_failed_write_supersedes_unbilled_write_estimate() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.post_issue_comment("acme/widgets", 7, "hello")
+
+    quota.source.gh_runner = quota.run
+    quota.probe = GhResult(
+        0,
+        json.dumps(
+            {
+                "resources": {
+                    "core": {
+                        "limit": 5000,
+                        "remaining": RATE_PAUSE_REMAINING + 2,
+                        "reset": int(WALL + 900),
+                    }
+                }
+            }
+        ),
+        "",
+    )
+    quota.source._probe_rate_window(None)
+
+    quota.comments()
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def test_fresh_report_supersedes_prior_failure_while_charging_concurrent_headerless_read() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 3)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.pull_head("acme/widgets", "7")
+
+    quota.wall += 61
+    quota.factory.append(
+        response(
+            200,
+            FACTORY_BODY,
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=RATE_PAUSE_REMAINING + 2,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+
+    report_sent = threading.Event()
+    plain_sent = threading.Event()
+    report_charged = threading.Event()
+    report_observed = threading.Event()
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def racing_runner(argv, timeout):
+        if any("/contents/factory.md" in part for part in argv):
+            report_sent.set()
+            assert plain_sent.wait(5), "headerless read was never sent"
+            result = quota.run(argv, timeout)
+            report_charged.set()
+            return result
+        if any("/pulls/8" in part for part in argv):
+            plain_sent.set()
+            assert report_charged.wait(5), "reporting read never reached the server"
+            assert report_observed.wait(5), "reporting read never finished"
+            return GhResult(0, pull_json, "")
+        return quota.run(argv, timeout)
+
+    quota.source.gh_runner = racing_runner
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            report_sent.set()
+            plain_sent.set()
+            report_charged.set()
+            report_observed.set()
+
+    report_thread = threading.Thread(target=run_worker, args=(quota.read_factory,))
+    plain_thread = threading.Thread(
+        target=run_worker, args=(lambda: quota.source.github.pull_head("acme/widgets", "8"),)
+    )
+    report_thread.start()
+    assert report_sent.wait(5), "reporting read never started"
+    plain_thread.start()
+    report_thread.join(5)
+    assert not report_thread.is_alive(), "reporting read hung"
+    report_observed.set()
+    plain_thread.join(5)
+    assert not plain_thread.is_alive(), "headerless read hung"
+    assert not errors, errors
+
+    quota.source.gh_runner = quota.run
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def test_cycle_end_reports_core_after_304_matches_headerless_estimate() -> None:
+    quota = Quota()
+    clock = CycleClock(wall=lambda: quota.wall, monotonic=lambda: quota.mono)
+    quota.source.cycle_clock = clock
+
+    clock.start()
+    quota.source.begin_cycle()
+    seen(quota, 1200, reset_in=900, etag='"v1"')
+    quota.comments()
+    first_line = clock.end()
+    assert first_line.endswith("; core 1199/5000 resets 15m"), first_line
+
+    quota.wall += 61
+    quota.mono += 61
+    clock.start()
+    quota.source.begin_cycle()
+    quota.factory.append(
+        response(
+            304,
+            "",
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=1199,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    quota.read_factory()
+    second_line = clock.end()
+    assert second_line.endswith("; core 1199/5000 resets 14m"), second_line
+
+
+def test_cycle_end_reports_core_after_unchanged_304_in_next_cycle() -> None:
+    quota = Quota()
+    clock = CycleClock(wall=lambda: quota.wall, monotonic=lambda: quota.mono)
+    quota.source.cycle_clock = clock
+
+    clock.start()
+    quota.source.begin_cycle()
+    seen(quota, 1200, reset_in=900, etag='"v1"')
+    first_line = clock.end()
+    assert first_line.endswith("; core 1200/5000 resets 15m"), first_line
+
+    quota.wall += 61
+    quota.mono += 61
+    clock.start()
+    quota.source.begin_cycle()
+    quota.factory.append(
+        response(
+            304,
+            "",
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=1200,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    quota.read_factory()
+    second_line = clock.end()
+    assert second_line.endswith("; core 1200/5000 resets 14m"), second_line
+
+
+def test_cycle_end_reports_core_after_unchanged_rate_limit_probe_in_next_cycle() -> None:
+    quota = Quota()
+    clock = CycleClock(wall=lambda: quota.wall, monotonic=lambda: quota.mono)
+    quota.source.cycle_clock = clock
+
+    clock.start()
+    quota.source.begin_cycle()
+    seen(quota, 1200, reset_in=900)
+    first_line = clock.end()
+    assert first_line.endswith("; core 1200/5000 resets 15m"), first_line
+
+    quota.wall += 61
+    quota.mono += 61
+    clock.start()
+    quota.source.begin_cycle()
+    quota.probe = GhResult(
+        0,
+        json.dumps(
+            {"resources": {"core": {"limit": 5000, "remaining": 1200, "reset": int(WALL + 900)}}}
+        ),
+        "",
+    )
+    quota.source._probe_rate_window(None)
+    quota.source.github.pull_states("acme/widgets", ["7"])
+    second_line = clock.end()
+    assert second_line.endswith("; core 1200/5000 resets 14m"), second_line
+
+
+def _overlap_after_external_call(
+    *,
+    report_kind: Literal["200", "304", "probe"] = "200",
+    same_cycle: bool = False,
+    concurrent_write: bool = False,
+    headerless_sent_first: bool = False,
+    headerless_finishes_first: bool = False,
+) -> None:
+    quota = Quota()
+    reset = int(WALL + 900)
+    remaining = RATE_PAUSE_REMAINING + (3 if report_kind == "200" else 2)
+    seen(
+        quota,
+        remaining,
+        reset_in=900,
+        etag='"v1"' if report_kind == "304" else None,
+    )
+
+    remaining -= 1
+    if not same_cycle:
+        quota.wall += 61
+        quota.source.begin_cycle()
+
+    lock = threading.Lock()
+    first_sent = threading.Event()
+    second_sent = threading.Event()
+    other_may_charge = threading.Event()
+    report_observed = threading.Event()
+    other_finished = threading.Event()
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def racing_runner(argv, timeout):
+        nonlocal remaining
+        del timeout
+        if report_kind == "probe" and "rate_limit" in argv:
+            if headerless_sent_first:
+                second_sent.set()
+            else:
+                first_sent.set()
+                assert second_sent.wait(5), "overlapping call was never sent"
+            with lock:
+                left = remaining
+            other_may_charge.set()
+            if headerless_finishes_first:
+                assert other_finished.wait(5), "overlapping call never finished"
+            return GhResult(
+                0,
+                json.dumps(
+                    {"resources": {"core": {"limit": 5000, "remaining": left, "reset": reset}}}
+                ),
+                "",
+            )
+        if any("/contents/factory.md" in part for part in argv):
+            if headerless_sent_first:
+                second_sent.set()
+            else:
+                first_sent.set()
+                assert second_sent.wait(5), "overlapping call was never sent"
+            with lock:
+                if report_kind == "200":
+                    remaining -= 1
+                left = remaining
+            other_may_charge.set()
+            if headerless_finishes_first:
+                assert other_finished.wait(5), "overlapping call never finished"
+            if report_kind == "304":
+                return response(
+                    304,
+                    "",
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=left,
+                    X_RateLimit_Reset=reset,
+                )
+            return response(
+                200,
+                FACTORY_BODY,
+                X_RateLimit_Limit=5000,
+                X_RateLimit_Remaining=left,
+                X_RateLimit_Reset=reset,
+            )
+        if any("/pulls/8" in part or "/issues/8/comments" in part for part in argv):
+            if headerless_sent_first:
+                first_sent.set()
+                assert second_sent.wait(5), "reporting call was never sent"
+            else:
+                second_sent.set()
+            assert other_may_charge.wait(5), "reporting call never reached the server"
+            with lock:
+                remaining -= 1
+            if not headerless_finishes_first:
+                assert report_observed.wait(5), "reporting call never finished"
+            return GhResult(0, "{}" if concurrent_write else pull_json, "")
+        if any("/pulls/9" in part for part in argv):
+            with lock:
+                remaining -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    quota.source.gh_runner = racing_runner
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            first_sent.set()
+            second_sent.set()
+            other_may_charge.set()
+            report_observed.set()
+            other_finished.set()
+
+    if report_kind == "probe":
+        report_action = lambda: quota.source._probe_rate_window(None)
+    elif same_cycle:
+        other_project = replace(config().projects[0], repo="acme/other")
+        report_action = lambda: quota.source.factory_context(other_project)
+    else:
+        report_action = quota.read_factory
+
+    other_action = (
+        (lambda: quota.source.github.post_issue_comment("acme/widgets", 8, "hello"))
+        if concurrent_write
+        else (lambda: quota.source.github.pull_head("acme/widgets", "8"))
+    )
+    report_thread = threading.Thread(target=run_worker, args=(report_action,))
+    other_thread = threading.Thread(target=run_worker, args=(other_action,))
+    first_thread, second_thread = (
+        (other_thread, report_thread) if headerless_sent_first else (report_thread, other_thread)
+    )
+    first_thread.start()
+    assert first_sent.wait(5), "first concurrent call never started"
+    second_thread.start()
+    if headerless_finishes_first:
+        other_thread.join(5)
+        assert not other_thread.is_alive(), "overlapping call hung"
+        other_finished.set()
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting call hung"
+    else:
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting call hung"
+        report_observed.set()
+        other_thread.join(5)
+        assert not other_thread.is_alive(), "overlapping call hung"
+    assert not errors, errors
+    assert remaining == RATE_PAUSE_REMAINING
+
+    with pytest.raises(QuotaDeferred):
+        quota.source.github.pull_head("acme/widgets", "9")
+    assert remaining == RATE_PAUSE_REMAINING
+
+
+def test_stale_anchor_with_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call()
+
+
+def test_same_cycle_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call(same_cycle=True)
+
+
+def test_stale_anchor_304_with_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call(report_kind="304")
+
+
+def test_stale_anchor_probe_with_external_call_and_overlapping_headerless_read_defers_at_floor() -> None:
+    _overlap_after_external_call(report_kind="probe")
+
+
+def test_stale_anchor_with_external_call_and_overlapping_write_defers_at_floor() -> None:
+    _overlap_after_external_call(concurrent_write=True)
+
+
+def test_headerless_sent_before_reporting_read_with_external_call_defers_at_floor() -> None:
+    _overlap_after_external_call(headerless_sent_first=True)
+
+
+def test_headerless_finishing_before_reporting_read_with_external_call_defers_at_floor() -> None:
+    _overlap_after_external_call(headerless_finishes_first=True)
+
+
+def test_timed_out_reporting_read_preserves_overlapping_headerless_debit() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    other_project = replace(config().projects[0], repo="acme/other")
+
+    report_sent = threading.Event()
+    plain_finished = threading.Event()
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        if any("/contents/factory.md" in part for part in argv):
+            report_sent.set()
+            assert plain_finished.wait(5), "headerless read never finished"
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if any("/pulls/8" in part for part in argv):
+            return GhResult(0, pull_json, "")
+        return quota.run(argv, timeout)
+
+    quota.source.gh_runner = runner
+    report_errors: list[BaseException] = []
+
+    def run_report() -> None:
+        try:
+            quota.source.factory_context(other_project)
+        except BaseException as exc:
+            report_errors.append(exc)
+            report_sent.set()
+
+    report_thread = threading.Thread(target=run_report)
+    report_thread.start()
+    assert report_sent.wait(5), "reporting read never started"
+    quota.source.github.pull_head("acme/widgets", "8")
+    plain_finished.set()
+    report_thread.join(5)
+    assert not report_thread.is_alive(), "reporting read hung"
+    assert len(report_errors) == 1 and isinstance(report_errors[0], PollSourceError)
+
+    quota.source.gh_runner = quota.run
+    quota.source.github.pull_states("acme/widgets", ["8"])
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def _cached_cli_response(
+    argv: list[str],
+    cache: dict[tuple[str, ...], tuple[float, GhResult]],
+    now: float,
+    key: tuple[str, ...],
+    fetch,
+) -> GhResult:
+    if "--cache" in argv:
+        hit = cache.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    result = fetch()
+    if "--cache" in argv:
+        cache[key] = (now + 60.0, result)
+    return result
+
+
+def test_same_cycle_cli_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            def fetch() -> GhResult:
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    FACTORY_BODY,
+                    Date=formatdate(wall[0], usegmt=True),
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("factory.md",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.factory_reads()
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_same_cycle_cli_304_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            def fetch() -> GhResult:
+                if any(part.startswith("If-None-Match:") for part in argv):
+                    return response(
+                        304,
+                        "",
+                        Date=formatdate(wall[0], usegmt=True),
+                        X_RateLimit_Limit=5000,
+                        X_RateLimit_Remaining=server_remaining[0],
+                        X_RateLimit_Reset=reset,
+                    )
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    FACTORY_BODY,
+                    Date=formatdate(wall[0], usegmt=True),
+                    ETag='"v1"',
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("factory.md",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 2
+
+    wall[0] += 61
+    source.begin_cycle()
+    source.factory_context(config().projects[0])
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.factory_reads()
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_cli_cache_replay_under_clock_skew_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            def fetch() -> GhResult:
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    FACTORY_BODY,
+                    Date=formatdate(wall[0] + 5, usegmt=True),
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("factory.md",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 4
+    source.factory_reads()
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_list_runners_cli_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    cache: dict[tuple[str, ...], tuple[float, GhResult]] = {}
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/actions/runners" in part for part in argv):
+            def fetch() -> GhResult:
+                server_remaining[0] -= 1
+                return response(
+                    200,
+                    '{"runners": []}',
+                    Date=formatdate(wall[0], usegmt=True),
+                    X_RateLimit_Limit=5000,
+                    X_RateLimit_Remaining=server_remaining[0],
+                    X_RateLimit_Reset=reset,
+                )
+
+            return _cached_cli_response(argv, cache, wall[0], ("runners",), fetch)
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.github.list_runners("acme/widgets")
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.github.list_runners("acme/widgets")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_external_warm_cli_cache_replay_with_equal_remaining_preserves_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 3]
+    reset = int(WALL + 900)
+    pull_json = json.dumps({"head": {"sha": SHA}})
+    external_cached = response(
+        200,
+        FACTORY_BODY,
+        Date=formatdate(WALL, usegmt=True),
+        X_RateLimit_Limit=5000,
+        X_RateLimit_Remaining=RATE_PAUSE_REMAINING + 2,
+        X_RateLimit_Reset=reset,
+    )
+
+    def runner(argv, timeout):
+        del timeout
+        if any("acme/other/contents/factory.md" in part for part in argv):
+            server_remaining[0] -= 1
+            return response(
+                200,
+                FACTORY_BODY,
+                Date=formatdate(wall[0], usegmt=True),
+                X_RateLimit_Limit=5000,
+                X_RateLimit_Remaining=server_remaining[0],
+                X_RateLimit_Reset=reset,
+            )
+        if any("acme/widgets/contents/factory.md" in part for part in argv):
+            return external_cached
+        if any("/pulls/" in part for part in argv):
+            server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    other_project = replace(config().projects[0], repo="acme/other")
+    source.factory_context(other_project)
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.factory_context(config().projects[0])
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+
+
+def test_concurrent_same_key_cli_cache_replay_preserves_headerless_debit_at_floor() -> None:
+    wall = [WALL]
+    server_remaining = [RATE_PAUSE_REMAINING + 4]
+    reset = int(WALL + 900)
+    pull_json = json.dumps({"head": {"sha": SHA}})
+    lock = threading.Lock()
+    cached_reply: list[GhResult] = []
+    first_cached = threading.Event()
+    second_done = threading.Event()
+    runner_calls = [0]
+
+    def runner(argv, timeout):
+        del timeout
+        if any("/contents/factory.md" in part for part in argv):
+            with lock:
+                server_remaining[0] -= 1
+                left = server_remaining[0]
+            return response(
+                200,
+                FACTORY_BODY,
+                Date=formatdate(wall[0], usegmt=True),
+                X_RateLimit_Limit=5000,
+                X_RateLimit_Remaining=left,
+                X_RateLimit_Reset=reset,
+            )
+        if any("/actions/runners" in part for part in argv):
+            with lock:
+                runner_calls[0] += 1
+                call_num = runner_calls[0]
+            if call_num == 1:
+                with lock:
+                    server_remaining[0] -= 1
+                    left = server_remaining[0]
+                    reply = response(
+                        200,
+                        '{"runners": []}',
+                        Date=formatdate(wall[0], usegmt=True),
+                        X_RateLimit_Limit=5000,
+                        X_RateLimit_Remaining=left,
+                        X_RateLimit_Reset=reset,
+                    )
+                    cached_reply.append(reply)
+                first_cached.set()
+                assert second_done.wait(5), "second list_runners replay never finished"
+                return reply
+            assert first_cached.wait(5), "first list_runners never populated cache"
+            return cached_reply[0]
+        if any("/pulls/" in part for part in argv):
+            with lock:
+                server_remaining[0] -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected argv {argv}")
+
+    source = LivePollSource(config(), gh_runner=runner, wall=lambda: wall[0], clock=lambda: 1000.0)
+    source.factory_context(config().projects[0])
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 3
+
+    errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            source.github.list_runners("acme/widgets")
+        except BaseException as exc:
+            errors.append(exc)
+            first_cached.set()
+
+    first = threading.Thread(target=run_first)
+    first.start()
+    assert first_cached.wait(5), "first list_runners never hit server"
+
+    source.github.pull_head("acme/widgets", "7")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    wall[0] += 1
+    source.github.list_runners("acme/widgets")
+    second_done.set()
+    first.join(5)
+    assert not first.is_alive(), "first list_runners hung"
+    assert not errors, errors
+    assert server_remaining[0] == RATE_PAUSE_REMAINING + 1
+
+    source.github.pull_head("acme/widgets", "8")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING
+    with pytest.raises(QuotaDeferred):
+        source.github.pull_head("acme/widgets", "9")
+    assert server_remaining[0] == RATE_PAUSE_REMAINING

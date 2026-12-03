@@ -1,11 +1,13 @@
 import json
 import random
 import re
+import sqlite3
 import subprocess
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +15,7 @@ from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatcher import TicketRef, TrackedTicket
 from lib.github_actions import GhResult
 from lib.orch_yml import LinearConfig, OrchConfig, Project
-from lib.poll_source import HTTPResult, LivePollSource, PollCycleError
+from lib.poll_source import GhCacheExpiries, HTTPResult, LivePollSource, PollCycleError
 from tests.test_live_poll import FACTORY, FakeGh, linear_issue
 from tests.test_poll_tracked_read_cost import (
     ALIAS,
@@ -678,3 +680,239 @@ def test_a_factory_read_that_spends_the_budget_defers_instead_of_failing(
     assert cycle["cycle errors"] == []
     assert cycle["tickets"] == ()
     assert world.deferrals == [f"tracked-read budget deferred {REPO} x2"]
+
+
+def _source_issue_pull(number: int) -> Pull:
+    item = pull(number)
+    rest = item.rest
+    item.rest = lambda rest=rest: dict(rest(), body="Fixes #99")
+    return item
+
+
+def _serve_with_source_issue(repo: Repo, argv: list[str], timeout: float) -> GhResult:
+    if f"repos/{repo.name}/issues/99" in argv:
+        return GhResult(0, 'HTTP/2.0 200 OK\r\netag: "v1"\r\n\r\n{"body":"source"}', "")
+    return repo(argv, timeout)
+
+
+class _BlockedCacheWriter:
+    def __init__(self, db: Path, hold_seconds: float = 0.8) -> None:
+        init = sqlite3.connect(str(db), timeout=30, isolation_level=None)
+        try:
+            init.execute("PRAGMA journal_mode=WAL")
+        finally:
+            init.close()
+        self.gh_cache = GhCacheExpiries(db)
+        self._writer = sqlite3.connect(
+            str(db), timeout=30, isolation_level=None, check_same_thread=False
+        )
+        self.pull_started = threading.Event()
+        self.locked = threading.Event()
+        self.delete_attempted = threading.Event()
+        self.released = threading.Event()
+        self._hold_seconds = hold_seconds
+        self.gh_cache._connection.set_trace_callback(self._trace)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _trace(self, sql: str) -> None:
+        if self.locked.is_set() and "DELETE FROM gh_cache_expiry" in sql:
+            self.delete_attempted.set()
+
+    def _run(self) -> None:
+        locked = False
+        try:
+            if not self.pull_started.wait(5):
+                return
+            self._writer.execute("BEGIN IMMEDIATE")
+            locked = True
+            self.locked.set()
+            if self.delete_attempted.wait(5):
+                time.sleep(self._hold_seconds)
+        finally:
+            if locked:
+                self._writer.execute("ROLLBACK")
+            self.released.set()
+
+    def release(self) -> None:
+        self.pull_started.set()
+        self.locked.set()
+        self.delete_attempted.set()
+        self._thread.join(timeout=5)
+
+    def __enter__(self) -> "_BlockedCacheWriter":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+        self._writer.close()
+
+
+def test_cli_cache_write_does_not_spend_unrelated_native_repo_budget(tmp_path: Path) -> None:
+    fallback_name = "acme/fallback"
+    independent_name = "acme/independent"
+    fallback_repo = Repo(fallback_name, pull(12))
+    independent_repo = Repo(independent_name, _source_issue_pull(30))
+    comments_during_write = False
+    issue_during_write = False
+    deferrals: list[str] = []
+    errors: list[tuple[str, str, str]] = []
+
+    with _BlockedCacheWriter(tmp_path / "cache.db") as writer:
+        class StubGitHubHttp:
+            def run(self, args: list[str], account: str | None, timeout: float) -> GhResult | None:
+                nonlocal comments_during_write, issue_during_write
+                argv = ["gh", *args]
+                if repo_of(argv) != independent_name:
+                    return None
+                if any("contents/factory.md" in part for part in argv):
+                    time.sleep(0.5)
+                elif f"repos/{independent_name}/pulls/30" in argv:
+                    writer.pull_started.set()
+                    assert writer.delete_attempted.wait(5)
+                elif any(f"repos/{independent_name}/issues/30/comments" in part for part in argv):
+                    comments_during_write = not writer.released.is_set()
+                elif f"repos/{independent_name}/issues/99" in argv:
+                    issue_during_write = not writer.released.is_set()
+                result = _serve_with_source_issue(independent_repo, argv, timeout)
+                return GhResult(result.returncode, result.stdout, result.stderr, replayed=False)
+
+            def close(self) -> None:
+                pass
+
+        def gh_runner(argv: list[str], timeout: float) -> GhResult:
+            if f"repos/{fallback_name}/pulls/12" in argv:
+                assert writer.locked.wait(5)
+            return fallback_repo(list(argv), timeout)
+
+        source = LivePollSource(
+            OrchConfig(
+                poll_seconds=60,
+                projects=(
+                    Project(fallback_name, factory_ref="main"),
+                    Project(independent_name, factory_ref="main"),
+                ),
+            ),
+            gh_runner=gh_runner,
+            github_http=StubGitHubHttp(),
+            gh_cache=writer.gh_cache,
+            error_sink=lambda *error: errors.append(error),
+            deferral_sink=deferrals.append,
+            clock=time.monotonic,
+            wall=lambda: WALL,
+            sleep=lambda seconds: None,
+            tracked_read_budget_seconds=1.0,
+            read_workers=2,
+        )
+        try:
+            source.begin_cycle()
+            tracked = source.tracked_tickets(
+                (
+                    TicketRef(fallback_name, "12", "github"),
+                    TicketRef(independent_name, "30", "github"),
+                )
+            )
+            source.end_cycle()
+        finally:
+            writer.release()
+            source.close()
+
+    assert writer.delete_attempted.is_set()
+    assert comments_during_write
+    assert issue_during_write
+    assert [(ticket.repo, ticket.ticket_id) for ticket in tracked] == [
+        (fallback_name, "12"),
+        (independent_name, "30"),
+    ]
+    assert deferrals == []
+    assert errors == []
+
+
+def test_cli_cache_write_does_not_spend_unrelated_cli_repo_budget(tmp_path: Path) -> None:
+    fallback_name = "acme/fallback"
+    independent_name = "acme/independent"
+    db = tmp_path / "cache.db"
+    fallback_repo = Repo(fallback_name, pull(12))
+    independent_repo = Repo(independent_name, _source_issue_pull(30))
+    config = OrchConfig(
+        poll_seconds=60,
+        projects=(
+            Project(fallback_name, factory_ref="main"),
+            Project(independent_name, factory_ref="main"),
+        ),
+    )
+    with LivePollSource(
+        config,
+        gh_runner=lambda argv, timeout: _serve_with_source_issue(
+            independent_repo, list(argv), timeout
+        ),
+        github_http=None,
+        gh_cache=GhCacheExpiries(db),
+        clock=time.monotonic,
+        wall=lambda: WALL,
+        sleep=lambda seconds: None,
+        read_workers=1,
+    ) as warm:
+        warm.begin_cycle()
+        warm.tracked_tickets((TicketRef(independent_name, "30", "github"),))
+        warm.end_cycle()
+
+    comments_during_write = False
+    issue_during_write = False
+    deferrals: list[str] = []
+    errors: list[tuple[str, str, str]] = []
+
+    with _BlockedCacheWriter(db) as writer:
+        def gh_runner(argv: list[str], timeout: float) -> GhResult:
+            nonlocal comments_during_write, issue_during_write
+            call = list(argv)
+            if repo_of(call) == independent_name:
+                if any("contents/factory.md" in part for part in call):
+                    time.sleep(0.5)
+                elif f"repos/{independent_name}/pulls/30" in call:
+                    writer.pull_started.set()
+                    assert writer.delete_attempted.wait(5)
+                elif any(f"repos/{independent_name}/issues/30/comments" in part for part in call):
+                    comments_during_write = not writer.released.is_set()
+                elif f"repos/{independent_name}/issues/99" in call:
+                    issue_during_write = not writer.released.is_set()
+                return _serve_with_source_issue(independent_repo, call, timeout)
+            if f"repos/{fallback_name}/pulls/12" in call:
+                assert writer.locked.wait(5)
+            return fallback_repo(call, timeout)
+
+        source = LivePollSource(
+            config,
+            gh_runner=gh_runner,
+            github_http=None,
+            gh_cache=writer.gh_cache,
+            error_sink=lambda *error: errors.append(error),
+            deferral_sink=deferrals.append,
+            clock=time.monotonic,
+            wall=lambda: WALL,
+            sleep=lambda seconds: None,
+            tracked_read_budget_seconds=1.0,
+            read_workers=2,
+        )
+        try:
+            source.begin_cycle()
+            tracked = source.tracked_tickets(
+                (
+                    TicketRef(fallback_name, "12", "github"),
+                    TicketRef(independent_name, "30", "github"),
+                )
+            )
+            source.end_cycle()
+        finally:
+            writer.release()
+            source.close()
+
+    assert writer.delete_attempted.is_set()
+    assert comments_during_write
+    assert issue_during_write
+    assert [(ticket.repo, ticket.ticket_id) for ticket in tracked] == [
+        (fallback_name, "12"),
+        (independent_name, "30"),
+    ]
+    assert deferrals == []
+    assert errors == []
