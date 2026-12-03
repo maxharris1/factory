@@ -1161,8 +1161,7 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
             delta_after TEXT,
             delta_resumed INTEGER NOT NULL DEFAULT 0,
             delta_rounds INTEGER NOT NULL DEFAULT 0,
-            delta_pages INTEGER NOT NULL DEFAULT 0,
-            delta_changed INTEGER NOT NULL DEFAULT 0
+            delta_pages INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -1171,7 +1170,6 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
         "followup_linear_inventory",
         {
             "delta_pages": "INTEGER NOT NULL DEFAULT 0",
-            "delta_changed": "INTEGER NOT NULL DEFAULT 0",
         },
     )
     connection.execute(

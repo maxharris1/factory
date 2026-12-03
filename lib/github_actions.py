@@ -105,6 +105,7 @@ from lib.dispatcher import (
 )
 from lib.feeder_gates import github_ref
 from lib.followups import (
+    ISSUE_BODY_LIMIT,
     FollowupIssueComment,
     FollowupIssueSnapshot,
     OpenTicketRef,
@@ -627,6 +628,8 @@ class GitHubReviewActions:
         completed: bool = False,
         body: str | None = None,
     ) -> None:
+        if body is not None and len(body) > ISSUE_BODY_LIMIT:
+            raise ValueError(f"issue body exceeds GitHub's {ISSUE_BODY_LIMIT}-character limit")
         if comment is not None:
             self.post_issue_comment(repo, number, comment)
         reason = ("-f", "state_reason=completed") if completed else ()

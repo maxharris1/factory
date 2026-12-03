@@ -27,6 +27,7 @@ from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
 from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
+    AutoCloseBodyLimitError,
     FollowupCandidateDecision,
     FollowupCloseOutcome,
     FollowupDeferred,
@@ -39,6 +40,7 @@ from lib.followups import (
     OpenTicketRef,
     auto_close_comment,
     auto_close_marker,
+    can_fit_auto_close_body_marker,
     can_reconcile_auto_close,
     comment_history_mismatch,
     could_be_auto_closed_by_factory,
@@ -1207,6 +1209,18 @@ class Followups:
                 None,
             )
             if existing_notice is None:
+                if not can_fit_auto_close_body_marker(
+                    fresh.decision.issue.body, group.repo, group.issue_number
+                ):
+                    deferred.append(
+                        FollowupDeferred(
+                            repo=group.repo,
+                            issue_number=group.issue_number,
+                            reason="body-too-large",
+                            detail="issue body has no room for auto-close marker without truncation",
+                        )
+                    )
+                    continue
                 try:
                     posted_comment_id = writer.post_issue_comment_once(
                         group.repo,
@@ -1252,6 +1266,7 @@ class Followups:
                     continue
                 assert post_notice.decision.issue is not None
                 latest_issue = post_notice.decision.issue
+                latest_comments = post_notice.comments
                 notice_comment_id = posted_comment_id
             else:
                 if not existing_notice.id.strip():
@@ -1265,14 +1280,71 @@ class Followups:
                     )
                     continue
                 latest_issue = fresh.decision.issue
+                latest_comments = fresh.comments
                 notice_comment_id = existing_notice.id
             if not self._is_group_settled(group):
                 record_unfinished(group)
                 continue
             try:
-                closed_body = with_auto_close_body_marker(
-                    latest_issue.body, group.repo, group.issue_number, notice_comment_id
+                confirmed_issue = reader.read_followup_issue(group.repo, group.issue_number)
+            except Exception as exc:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="read-error",
+                        detail=f"issue read failed: {type(exc).__name__}",
+                    )
                 )
+                continue
+            blocked = evaluate_followup_issue_guards(
+                group,
+                confirmed_issue,
+                referenced_by_open=selection.referenced_by_open,
+                now=current_time if now is not None else self.queue.now(),
+                intake_labels=resolved_intake_labels,
+            )
+            if blocked is not None:
+                if could_be_auto_closed_by_factory(group, confirmed_issue):
+                    record_reconciled(blocked)
+                else:
+                    preserved.append(blocked)
+                continue
+            mismatch = comment_history_mismatch(confirmed_issue, latest_comments)
+            if mismatch is not None:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="read-error",
+                        detail=mismatch,
+                    )
+                )
+                continue
+            if confirmed_issue.body != latest_issue.body:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="body-changed",
+                        detail="issue body changed before close",
+                    )
+                )
+                continue
+            try:
+                closed_body = with_auto_close_body_marker(
+                    confirmed_issue.body, group.repo, group.issue_number, notice_comment_id
+                )
+            except AutoCloseBodyLimitError:
+                deferred.append(
+                    FollowupDeferred(
+                        repo=group.repo,
+                        issue_number=group.issue_number,
+                        reason="body-too-large",
+                        detail="issue body has no room for auto-close marker without truncation",
+                    )
+                )
+                continue
             except ValueError:
                 deferred.append(
                     FollowupDeferred(

@@ -595,16 +595,6 @@ class _MemoryLinearOpenInventoryStore:
     def has_cursor(self, phase: Literal["scan", "delta"], cursor: str) -> bool:
         return cursor in self._cursors[phase]
 
-    def delta_page_has_changes(
-        self,
-        page_tickets: Mapping[Ref, OpenTicketRef],
-    ) -> bool:
-        for ref, ticket in page_tickets.items():
-            existing = self._tickets.get(ref)
-            if existing is None or existing[0].body != ticket.body:
-                return True
-        return False
-
     def save_state(self, state: LinearOpenInventoryState) -> None:
         self._state = state
 
@@ -638,8 +628,7 @@ class _MemoryLinearOpenInventoryStore:
         round_number: int,
         cursor: str | None = None,
         reset_cursors: bool = False,
-        reset_changed: bool = False,
-    ) -> bool:
+    ) -> None:
         for ref in page_tickets:
             existing = self._tickets.get(ref)
             if existing is not None and existing[1] == round_number:
@@ -650,19 +639,13 @@ class _MemoryLinearOpenInventoryStore:
             raise LinearOpenInventoryConflict(
                 "Linear open issues pagination has no valid endCursor"
             )
-        changed = self.delta_page_has_changes(page_tickets)
         for ref, ticket in page_tickets.items():
             self._tickets[ref] = (ticket, round_number)
         if reset_cursors:
             self._cursors["delta"].clear()
         elif cursor is not None:
             self._cursors["delta"].add(cursor)
-        self._state = (
-            replace(state, delta_changed=False)
-            if reset_changed
-            else replace(state, delta_changed=state.delta_changed or changed)
-        )
-        return changed
+        self._state = state
 
     def finish_scan(
         self,
@@ -2408,7 +2391,6 @@ class LivePollSource:
                         delta_started_at=now,
                         delta_resumed=False,
                         delta_pages=0,
-                        delta_changed=False,
                     )
                 active_store.save_state(state)
         try:
@@ -2450,7 +2432,6 @@ class LivePollSource:
                         delta_resumed=False,
                         delta_rounds=1,
                         delta_pages=0,
-                        delta_changed=False,
                         updated_at=finished_at,
                     )
                     active_store.save_scan_page(state, page_tickets)
@@ -2503,14 +2484,7 @@ class LivePollSource:
                     raise PollSourceError("Linear open issues hasNextPage is not boolean")
                 round_number = state.delta_rounds
                 if not has_next:
-                    round_changed = state.delta_changed or active_store.delta_page_has_changes(
-                        page_tickets
-                    )
-                    single_page_round = state.delta_pages == 0 and not state.delta_resumed
-                    clean_validation_repeat = (
-                        round_number >= 2 and not state.delta_resumed and not round_changed
-                    )
-                    if single_page_round or clean_validation_repeat:
+                    if state.delta_pages == 0 and not state.delta_resumed:
                         return active_store.finish_delta(
                             page_tickets, round_number=round_number
                         )
@@ -2535,7 +2509,6 @@ class LivePollSource:
                         delta_resumed=False,
                         delta_rounds=round_number + 1,
                         delta_pages=0,
-                        delta_changed=False,
                         empty_pages=0,
                         updated_at=next_started_at,
                     )
@@ -2544,7 +2517,6 @@ class LivePollSource:
                         page_tickets,
                         round_number=round_number,
                         reset_cursors=True,
-                        reset_changed=True,
                     )
                     continue
                 cursor = page.get("endCursor")
@@ -2568,14 +2540,12 @@ class LivePollSource:
                     empty_pages=empty_pages,
                     updated_at=self.clock(),
                 )
-                changed = active_store.save_delta_page(
+                active_store.save_delta_page(
                     state,
                     page_tickets,
                     round_number=round_number,
                     cursor=cursor,
                 )
-                if changed and not state.delta_changed:
-                    state = replace(state, delta_changed=True)
         except LinearOpenInventoryConflict as exc:
             active_store.clear()
             raise PollSourceError(str(exc)) from exc

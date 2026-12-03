@@ -87,7 +87,10 @@ _AUTO_CLOSE_NOTICE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 AUTO_CLOSE_BODY_MARKER_PATTERN = re.compile(
     r"^<!-- orch-followup-autoclosed repo=([^\s]+) issue=([1-9][0-9]*) notice=([A-Za-z0-9_.-]+) -->$"
 )
-_FOLLOWUP_VERDICT_MARKER = re.compile(r"^<!-- orch-followup verdict=\S+ -->$")
+
+
+class AutoCloseBodyLimitError(ValueError):
+    """Raised when stamping an auto-close marker would exceed GitHub's issue body limit."""
 
 
 def auto_close_marker(repo: str, issue_number: int) -> str:
@@ -135,45 +138,19 @@ def with_auto_close_body_marker(
     candidate = f"{body}\n\n{marker}" if body else marker
     if len(candidate) <= ISSUE_BODY_LIMIT:
         return candidate
-    lines = body.splitlines()
-    verdict_lines = tuple(
-        dict.fromkeys(
-            line.strip()
-            for line in lines
-            if _FOLLOWUP_VERDICT_MARKER.fullmatch(line.strip()) is not None
-        )
+    raise AutoCloseBodyLimitError(
+        f"issue body has no room for auto-close marker within {ISSUE_BODY_LIMIT} characters"
     )
-    prefix_lines = [
-        line
-        for line in lines
-        if _FOLLOWUP_VERDICT_MARKER.fullmatch(line.strip()) is None
-    ]
-    while prefix_lines and not prefix_lines[-1].strip():
-        prefix_lines.pop()
-    if prefix_lines and prefix_lines[-1].strip() == _CUT_NOTE:
-        prefix_lines.pop()
-        while prefix_lines and not prefix_lines[-1].strip():
-            prefix_lines.pop()
-    prefix = "\n".join(prefix_lines).rstrip()
-    tail_sections = [_CUT_NOTE]
-    if verdict_lines:
-        tail_sections.append("\n".join(verdict_lines))
-    tail_sections.append(marker)
-    tail = "\n\n".join(tail_sections)
-    room = ISSUE_BODY_LIMIT - len(tail) - 2
-    if room <= 0:
-        if len(tail) <= ISSUE_BODY_LIMIT:
-            return tail
-        minimal = (
-            f"{chr(10).join(verdict_lines)}\n\n{marker}" if verdict_lines else marker
-        )
-        return minimal[:ISSUE_BODY_LIMIT]
-    if len(prefix) > room:
-        cut = prefix.rfind("\n", 0, room)
-        trimmed = prefix[: cut if cut > 0 else room].rstrip()
-    else:
-        trimmed = prefix
-    return f"{trimmed}\n\n{tail}" if trimmed else tail
+
+
+def can_fit_auto_close_body_marker(
+    body: str, repo: str, issue_number: int, notice_comment_id: str = "1"
+) -> bool:
+    try:
+        with_auto_close_body_marker(body, repo, issue_number, notice_comment_id)
+    except AutoCloseBodyLimitError:
+        return False
+    return True
 
 
 def auto_close_comment(repo: str, issue_number: int) -> str:
@@ -482,7 +459,6 @@ class LinearOpenInventoryState:
     delta_resumed: bool = False
     delta_rounds: int = 0
     delta_pages: int = 0
-    delta_changed: bool = False
 
 
 class LinearOpenInventoryConflict(ValueError):
@@ -495,11 +471,6 @@ class LinearOpenInventoryStore(Protocol):
     def clear(self) -> None: ...
 
     def has_cursor(self, phase: Literal["scan", "delta"], cursor: str) -> bool: ...
-
-    def delta_page_has_changes(
-        self,
-        page_tickets: Mapping[Ref, OpenTicketRef],
-    ) -> bool: ...
 
     def save_state(self, state: LinearOpenInventoryState) -> None: ...
 
@@ -519,8 +490,7 @@ class LinearOpenInventoryStore(Protocol):
         round_number: int,
         cursor: str | None = None,
         reset_cursors: bool = False,
-        reset_changed: bool = False,
-    ) -> bool: ...
+    ) -> None: ...
 
     def finish_scan(
         self,

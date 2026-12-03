@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from typing import Literal
 
 from lib.feeder_gates import Ref
@@ -28,8 +27,8 @@ class SQLiteLinearOpenInventoryStore:
                 id, project_ids, phase, started_at, updated_at,
                 after_cursor, pages, empty_pages, delta_since,
                 delta_started_at, delta_after, delta_resumed, delta_rounds,
-                delta_pages, delta_changed
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                delta_pages
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 project_ids = excluded.project_ids,
                 phase = excluded.phase,
@@ -43,8 +42,7 @@ class SQLiteLinearOpenInventoryStore:
                 delta_after = excluded.delta_after,
                 delta_resumed = excluded.delta_resumed,
                 delta_rounds = excluded.delta_rounds,
-                delta_pages = excluded.delta_pages,
-                delta_changed = excluded.delta_changed
+                delta_pages = excluded.delta_pages
             """,
             (
                 json.dumps(list(state.project_ids)),
@@ -60,7 +58,6 @@ class SQLiteLinearOpenInventoryStore:
                 1 if state.delta_resumed else 0,
                 state.delta_rounds,
                 state.delta_pages,
-                1 if state.delta_changed else 0,
             ),
         )
 
@@ -124,23 +121,6 @@ class SQLiteLinearOpenInventoryStore:
                     f"Linear open issue {ref.key} is listed twice"
                 )
 
-    @staticmethod
-    def _page_has_changes(
-        connection: sqlite3.Connection,
-        page_tickets: Mapping[Ref, OpenTicketRef],
-    ) -> bool:
-        for ref, ticket in page_tickets.items():
-            row = connection.execute(
-                """
-                SELECT body FROM followup_linear_inventory_tickets
-                WHERE tracker = ? AND repo = ? AND ticket_key = ?
-                """,
-                (ref.tracker, ref.repo, ref.key),
-            ).fetchone()
-            if row is None or str(row["body"]) != ticket.body:
-                return True
-        return False
-
     def load(self) -> LinearOpenInventoryState | None:
         with self.connect() as connection:
             row = connection.execute(
@@ -148,7 +128,7 @@ class SQLiteLinearOpenInventoryStore:
                 SELECT project_ids, phase, started_at, updated_at,
                        after_cursor, pages, empty_pages, delta_since,
                        delta_started_at, delta_after, delta_resumed, delta_rounds,
-                       delta_pages, delta_changed
+                       delta_pages
                 FROM followup_linear_inventory
                 WHERE id = 1
                 """
@@ -190,7 +170,6 @@ class SQLiteLinearOpenInventoryStore:
             delta_resumed=bool(int(row["delta_resumed"])),
             delta_rounds=int(row["delta_rounds"]),
             delta_pages=int(row["delta_pages"]),
-            delta_changed=bool(int(row["delta_changed"])),
         )
 
     def clear(self) -> None:
@@ -214,13 +193,6 @@ class SQLiteLinearOpenInventoryStore:
                 (phase, cursor),
             ).fetchone()
         return row is not None
-
-    def delta_page_has_changes(
-        self,
-        page_tickets: Mapping[Ref, OpenTicketRef],
-    ) -> bool:
-        with self.connect() as connection:
-            return self._page_has_changes(connection, page_tickets)
 
     def save_state(self, state: LinearOpenInventoryState) -> None:
         with self.connect() as connection:
@@ -290,13 +262,11 @@ class SQLiteLinearOpenInventoryStore:
         round_number: int,
         cursor: str | None = None,
         reset_cursors: bool = False,
-        reset_changed: bool = False,
-    ) -> bool:
+    ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 self._check_delta_duplicates(connection, page_tickets, round_number)
-                changed = self._page_has_changes(connection, page_tickets)
                 connection.executemany(
                     """
                     INSERT INTO followup_linear_inventory_tickets (
@@ -329,14 +299,8 @@ class SQLiteLinearOpenInventoryStore:
                         raise LinearOpenInventoryConflict(
                             "Linear open issues pagination has no valid endCursor"
                         ) from exc
-                persisted_state = (
-                    replace(state, delta_changed=False)
-                    if reset_changed
-                    else replace(state, delta_changed=state.delta_changed or changed)
-                )
-                self._upsert_state(connection, persisted_state)
+                self._upsert_state(connection, state)
                 connection.commit()
-                return changed
             except BaseException:
                 if connection.in_transaction:
                     connection.rollback()

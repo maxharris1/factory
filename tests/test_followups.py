@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from lib.followups import (
     FOLLOWUP_SWEEP_RETRY_MAX_SECONDS,
     FOLLOWUP_SWEEP_SECONDS,
     ISSUE_BODY_LIMIT,
+    AutoCloseBodyLimitError,
     FollowupCloseOutcome,
     FollowupFilingGroup,
     FollowupIssueComment,
@@ -36,6 +38,7 @@ from lib.followups import (
     auto_close_body_notice_ids,
     auto_close_comment,
     auto_close_marker,
+    can_fit_auto_close_body_marker,
     evaluate_followup_eligibility,
     followup_addition,
     followup_issue,
@@ -5407,7 +5410,7 @@ def test_f8_dependency_added_between_fresh_multipage_scan_pages_under_60s_blocks
     assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
 
 
-def test_auto_close_body_marker_helpers_and_body_limit_truncation() -> None:
+def test_auto_close_body_marker_helpers_refuse_truncation_over_body_limit() -> None:
     marker = auto_close_body_marker("Owner/Repo", 300, "47")
     assert marker == "<!-- orch-followup-autoclosed repo=owner/repo issue=300 notice=47 -->"
     for bad_id in ("", "   ", "47 48", "47 -->", "id/1"):
@@ -5426,40 +5429,33 @@ def test_auto_close_body_marker_helpers_and_body_limit_truncation() -> None:
     assert has_auto_close_body_marker(mixed_body, REPO, 300) is True
     assert has_auto_close_body_marker(f"> {marker}", REPO, 300) is False
 
-    title, short_body, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
+    _title, short_body, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
     stamped = with_auto_close_body_marker(short_body, REPO, 300, "47")
     assert stamped.endswith(marker)
     assert with_auto_close_body_marker(stamped, REPO, 300, "47") == stamped
 
+    exact_body = "x" * (ISSUE_BODY_LIMIT - len(marker) - 2)
+    assert can_fit_auto_close_body_marker(exact_body, REPO, 300, "47") is True
+    exact_stamped = with_auto_close_body_marker(exact_body, REPO, 300, "47")
+    assert len(exact_stamped) == ISSUE_BODY_LIMIT
+    assert exact_stamped == f"{exact_body}\n\n{marker}"
+    assert with_auto_close_body_marker(exact_stamped, REPO, 300, "47") == exact_stamped
+
+    one_over_body = "x" * (ISSUE_BODY_LIMIT - len(marker) - 1)
     huge_finding = "1. [follow-up] " + ("lib/a.py:1 detail line\n" * 4000)
-    huge_title, huge_body = followup_issue(
+    _huge_title, huge_body = followup_issue(
         REPO, 42, 4, f"https://github.com/{REPO}/pull/42#issuecomment-1001", "1001", (huge_finding,), "low"
     )
     assert len(huge_body) <= ISSUE_BODY_LIMIT
-    group = FollowupFilingGroup(
-        repo=REPO,
-        issue_number=300,
-        ticket_ids=("42",),
-        comment_ids=("1001",),
-        titles=(huge_title,),
-    )
     for raw_body in (
+        one_over_body,
         huge_body,
         ("x" * (ISSUE_BODY_LIMIT - len("<!-- orch-followup verdict=1001 -->") - 2))
         + "\n\n<!-- orch-followup verdict=1001 -->",
     ):
-        trimmed = with_auto_close_body_marker(raw_body, REPO, 300, "47")
-        assert len(trimmed) <= ISSUE_BODY_LIMIT
-        assert has_auto_close_body_marker(trimmed, REPO, 300) is True
-        assert auto_close_body_notice_ids(trimmed, REPO, 300) == ("47",)
-        assert "cut to fit GitHub's issue size limit" in trimmed
-        assert (
-            has_followup_provenance(
-                group, _snapshot(number=300, title=huge_title, body=trimmed, created_at=STALE_AT)
-            )
-            is True
-        )
-        assert with_auto_close_body_marker(trimmed, REPO, 300, "47") == trimmed
+        assert can_fit_auto_close_body_marker(raw_body, REPO, 300, "47") is False
+        with pytest.raises(AutoCloseBodyLimitError):
+            with_auto_close_body_marker(raw_body, REPO, 300, "47")
 
 
 def test_f4_pre_recovery_reuse_blocked_and_plain_reopen_reconciles_without_reclosing(
@@ -5712,3 +5708,460 @@ def test_f8_multipage_delta_non_convergence_fails_closed_and_clears_checkpoint(
     assert recovered.complete is True
     assert recovered.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
     assert _filing_statuses(db_path) == [("42", "1001", 300, "auto_closed")]
+
+
+def test_f8_edit_between_round_two_multipage_delta_pages_never_closes_resumed_or_fresh(
+    tmp_path: Path,
+) -> None:
+    resumed_dir = tmp_path / "resumed-2001"
+    resumed_dir.mkdir()
+    r_config = _linear_sweep_config(resumed_dir)
+    r_now = [NOW]
+    r_issues: list[dict[str, object]] = [
+        {"identifier": f"ENG-{idx}", "description": "", "updatedAt": _iso(NOW - 3600)}
+        for idx in range(1, 2002)
+    ]
+    r_delta_starts = [0]
+    r_mutated = [False]
+    r_base = _scripted_linear_inventory_transport(r_issues, cursors_seen=[])
+
+    def r_transport(url: str, headers: object, body: bytes, timeout: float) -> HTTPResult:
+        payload = json.loads(body.decode("utf-8"))
+        variables = payload["variables"]
+        is_delta = "updatedSince" in variables
+        after = variables.get("after")
+        if is_delta and after is None:
+            r_delta_starts[0] += 1
+        response = r_base(url, headers, body, timeout)
+        if is_delta and after is None and r_delta_starts[0] == 2 and not r_mutated[0]:
+            r_mutated[0] = True
+            r_issues[0]["description"] = f"Depends on: {REPO}#300"
+            r_issues[0]["updatedAt"] = _iso(r_now[0] + 1)
+        return response
+
+    r_followups, r_db, _ = _make_sweep_followups(resumed_dir, now=NOW, projects=r_config.projects)
+    r_title, r_body = _insert_filing(r_db, ticket_id="42", comment_id="1001", issue_number=300)
+    r_client = _FakeFollowupClient(
+        issues={(REPO, 300): _snapshot(number=300, title=r_title, body=r_body, created_at=STALE_AT)},
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), r_body),), OTHER_REPO: ()},
+    )
+
+    first_source = LivePollSource(
+        r_config,
+        environ={"LINEAR_KEY": "test-secret"},
+        linear_transport=r_transport,
+        clock=lambda: r_now[0],
+    )
+    try:
+        first_source.begin_cycle()
+        r_first = r_followups.sweep_if_due(
+            r_client, r_client, now=r_now[0], extra_open_tickets=first_source.open_linear_tickets
+        )
+    finally:
+        first_source.close()
+    assert r_first.complete is False
+    assert r_client.closed_issues == []
+
+    retry_at = r_followups.sweep_schedule().retry_at
+    assert retry_at is not None
+    r_now[0] = retry_at
+    for idx in range(101):
+        r_issues[idx]["updatedAt"] = _iso(retry_at - 60)
+
+    second_source = LivePollSource(
+        r_config,
+        environ={"LINEAR_KEY": "test-secret"},
+        linear_transport=r_transport,
+        clock=lambda: r_now[0],
+    )
+    try:
+        second_source.begin_cycle()
+        r_second = r_followups.sweep_if_due(
+            r_client, r_client, now=r_now[0], extra_open_tickets=second_source.open_linear_tickets
+        )
+    finally:
+        second_source.close()
+    assert r_mutated[0] is True
+    assert r_second.complete is False
+    assert r_second.closed == ()
+    assert r_client.closed_issues == []
+    assert _filing_statuses(r_db) == [("42", "1001", 300, "commented")]
+
+    r_recovered = r_second
+    for _ in range(5):
+        if r_recovered.complete:
+            break
+        next_retry = r_followups.sweep_schedule().retry_at
+        assert next_retry is not None
+        r_now[0] = next_retry
+        retry_source = LivePollSource(
+            r_config,
+            environ={"LINEAR_KEY": "test-secret"},
+            linear_transport=r_transport,
+            clock=lambda: r_now[0],
+        )
+        try:
+            retry_source.begin_cycle()
+            r_recovered = r_followups.sweep_if_due(
+                r_client,
+                r_client,
+                now=r_now[0],
+                extra_open_tickets=retry_source.open_linear_tickets,
+            )
+        finally:
+            retry_source.close()
+    assert r_recovered.complete is True
+    assert r_recovered.closed == ()
+    assert r_client.closed_issues == []
+    assert [(d.group.issue_number, d.reason) for d in r_recovered.preserved] == [
+        (300, "incoming-dependency")
+    ]
+    assert _filing_statuses(r_db) == [("42", "1001", 300, "commented")]
+
+    fresh_dir = tmp_path / "fresh-101"
+    fresh_dir.mkdir()
+    f_config = _linear_sweep_config(fresh_dir)
+    f_now = [NOW]
+    f_issues: list[dict[str, object]] = [
+        {"identifier": f"ENG-{idx}", "description": "", "updatedAt": _iso(NOW - 60)}
+        for idx in range(1, 102)
+    ]
+    f_delta_starts = [0]
+    f_mutated = [False]
+    f_base = _scripted_linear_inventory_transport(f_issues, cursors_seen=[])
+
+    def f_transport(url: str, headers: object, body: bytes, timeout: float) -> HTTPResult:
+        payload = json.loads(body.decode("utf-8"))
+        variables = payload["variables"]
+        is_delta = "updatedSince" in variables
+        after = variables.get("after")
+        if is_delta and after is None:
+            f_delta_starts[0] += 1
+        response = f_base(url, headers, body, timeout)
+        if is_delta and after is None and f_delta_starts[0] == 2 and not f_mutated[0]:
+            f_mutated[0] = True
+            f_issues[0]["description"] = f"Depends on: {REPO}#300"
+            f_issues[0]["updatedAt"] = _iso(f_now[0] + 1)
+        return response
+
+    f_followups, f_db, _ = _make_sweep_followups(fresh_dir, now=NOW, projects=f_config.projects)
+    f_title, f_body = _insert_filing(f_db, ticket_id="42", comment_id="1001", issue_number=300)
+    f_client = _FakeFollowupClient(
+        issues={(REPO, 300): _snapshot(number=300, title=f_title, body=f_body, created_at=STALE_AT)},
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), f_body),), OTHER_REPO: ()},
+    )
+    f_source = LivePollSource(
+        f_config,
+        environ={"LINEAR_KEY": "test-secret"},
+        linear_transport=f_transport,
+        clock=lambda: f_now[0],
+    )
+    try:
+        f_source.begin_cycle()
+        f_first = f_followups.sweep_if_due(
+            f_client, f_client, now=f_now[0], extra_open_tickets=f_source.open_linear_tickets
+        )
+        assert f_mutated[0] is True
+        assert f_first.complete is False
+        assert f_first.closed == ()
+        assert f_client.closed_issues == []
+        assert _filing_statuses(f_db) == [("42", "1001", 300, "commented")]
+
+        f_retry_at = f_followups.sweep_schedule().retry_at
+        assert f_retry_at is not None
+        f_now[0] = f_retry_at
+        f_source.begin_cycle()
+        f_recovered = f_followups.sweep_if_due(
+            f_client, f_client, now=f_now[0], extra_open_tickets=f_source.open_linear_tickets
+        )
+    finally:
+        f_source.close()
+    assert f_recovered.complete is True
+    assert f_recovered.closed == ()
+    assert f_client.closed_issues == []
+    assert [(d.group.issue_number, d.reason) for d in f_recovered.preserved] == [
+        (300, "incoming-dependency")
+    ]
+    assert _filing_statuses(f_db) == [("42", "1001", 300, "commented")]
+
+
+def test_f12_full_size_issue_defers_without_truncating_content_or_posting_notice(
+    tmp_path: Path,
+) -> None:
+    full_dir = tmp_path / "full-size"
+    full_dir.mkdir()
+    url = f"https://github.com/{REPO}/pull/42#issuecomment-1001"
+    probe_finding = "1. [follow-up] Important restoration instruction  KEEP THIS"
+    _, probe_body = followup_issue(REPO, 42, 4, url, "1001", (probe_finding,), "low")
+    pad = ISSUE_BODY_LIMIT - len(probe_body)
+    finding = f"1. [follow-up] Important restoration instruction {'x' * pad} KEEP THIS"
+    title, body = followup_issue(REPO, 42, 4, url, "1001", (finding,), "low")
+    assert len(body) == ISSUE_BODY_LIMIT
+    assert "Important restoration instruction" in body
+    assert "KEEP THIS" in body
+    assert "cut to fit GitHub's issue size limit" not in body
+
+    state: dict[str, object] = {
+        "state": "open",
+        "body": body,
+        "labels": [],
+        "closed_by": None,
+        "comments": [],
+        "patches": 0,
+    }
+
+    def runner(argv: Sequence[str], timeout: float) -> GhResult:
+        assert timeout > 0
+        args = tuple(argv[len(GH) + 1 :])
+        if args == ("user",):
+            return GhResult(0, json.dumps({"login": "shared-ops"}), "")
+        if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+            open_list = [] if state["state"] != "open" else [{"number": 300, "body": state["body"]}]
+            return GhResult(0, json.dumps(open_list), "")
+        if args == (f"repos/{REPO}/issues/300",):
+            payload = _issue_json(
+                number=300,
+                state=str(state["state"]),
+                title=title,
+                body=str(state["body"]),
+                labels=tuple(state["labels"]),
+                created_at=STALE_AT,
+                author="shared-ops",
+                author_type="User",
+                comments=len(state["comments"]),
+            )
+            payload["closed_by"] = state["closed_by"]
+            return GhResult(0, json.dumps(payload), "")
+        if args == ("--paginate", f"repos/{REPO}/issues/300/comments?per_page=100"):
+            return GhResult(0, json.dumps(state["comments"]), "")
+        if args[:3] == ("-X", "POST", f"repos/{REPO}/issues/300/comments"):
+            posted_body = args[4].removeprefix("body=")
+            state["comments"].append(
+                {
+                    "id": 47,
+                    "user": {"login": "shared-ops", "type": "User"},
+                    "body": posted_body,
+                    "created_at": _iso(NOW),
+                }
+            )
+            return GhResult(0, json.dumps({"id": 47}), "")
+        if args[:3] == ("-X", "PATCH", f"repos/{REPO}/issues/300"):
+            state["patches"] = int(state["patches"]) + 1
+            _apply_patch_fields(args[3:], state)
+            state["closed_by"] = {"login": "shared-ops", "type": "User"}
+            return GhResult(0, json.dumps({"state": state["state"]}), "")
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    actions = GitHubReviewActions(runner=runner)
+    followups, db_path, _ = _make_sweep_followups(full_dir, now=NOW, actions=actions)
+    _insert_filing(db_path, ticket_id="42", comment_id="1001", title=title, body=body, issue_number=300)
+
+    result = followups.sweep(actions, actions, now=NOW, factory_logins=("shared-ops",))
+    assert result.complete is False
+    assert result.closed == ()
+    assert [(d.issue_number, d.reason) for d in result.deferred] == [(300, "body-too-large")]
+    assert state["patches"] == 0
+    assert state["comments"] == []
+    assert state["state"] == "open"
+    assert state["body"] == body
+    assert len(str(state["body"])) == ISSUE_BODY_LIMIT
+    assert "Important restoration instruction" in str(state["body"])
+    assert "KEEP THIS" in str(state["body"])
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+
+    existing_dir = tmp_path / "existing-notice-over-limit"
+    existing_dir.mkdir()
+    real_notice_id = "1234567890"
+    real_marker = auto_close_body_marker(REPO, 301, real_notice_id)
+    e_url = f"https://github.com/{REPO}/pull/43#issuecomment-1002"
+    _, e_probe = followup_issue(REPO, 43, 4, e_url, "1002", (probe_finding,), "low")
+    target_len = ISSUE_BODY_LIMIT - len(real_marker) - 1
+    e_pad = target_len - len(e_probe)
+    e_finding = f"1. [follow-up] Important restoration instruction {'y' * e_pad} KEEP THIS"
+    e_title, e_body = followup_issue(REPO, 43, 4, e_url, "1002", (e_finding,), "low")
+    assert len(e_body) == target_len
+    assert len(e_body) + 2 + len(real_marker) == ISSUE_BODY_LIMIT + 1
+
+    e_state: dict[str, object] = {
+        "state": "open",
+        "body": e_body,
+        "labels": [],
+        "closed_by": None,
+        "comments": [
+            {
+                "id": int(real_notice_id),
+                "user": {"login": "shared-ops", "type": "User"},
+                "body": auto_close_comment(REPO, 301),
+                "created_at": _iso(NOW - 30),
+            }
+        ],
+        "patches": 0,
+    }
+
+    def e_runner(argv: Sequence[str], timeout: float) -> GhResult:
+        assert timeout > 0
+        args = tuple(argv[len(GH) + 1 :])
+        if args == ("user",):
+            return GhResult(0, json.dumps({"login": "shared-ops"}), "")
+        if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+            open_list = [] if e_state["state"] != "open" else [{"number": 301, "body": e_state["body"]}]
+            return GhResult(0, json.dumps(open_list), "")
+        if args == (f"repos/{REPO}/issues/301",):
+            payload = _issue_json(
+                number=301,
+                state=str(e_state["state"]),
+                title=e_title,
+                body=str(e_state["body"]),
+                labels=tuple(e_state["labels"]),
+                created_at=STALE_AT,
+                author="shared-ops",
+                author_type="User",
+                comments=len(e_state["comments"]),
+            )
+            payload["closed_by"] = e_state["closed_by"]
+            return GhResult(0, json.dumps(payload), "")
+        if args == ("--paginate", f"repos/{REPO}/issues/301/comments?per_page=100"):
+            return GhResult(0, json.dumps(e_state["comments"]), "")
+        if args[:3] == ("-X", "PATCH", f"repos/{REPO}/issues/301"):
+            e_state["patches"] = int(e_state["patches"]) + 1
+            _apply_patch_fields(args[3:], e_state)
+            return GhResult(0, json.dumps({"state": e_state["state"]}), "")
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    e_actions = GitHubReviewActions(runner=e_runner)
+    e_followups, e_db, _ = _make_sweep_followups(existing_dir, now=NOW, actions=e_actions)
+    _insert_filing(
+        e_db, ticket_id="43", comment_id="1002", title=e_title, body=e_body, issue_number=301
+    )
+
+    e_result = e_followups.sweep(e_actions, e_actions, now=NOW, factory_logins=("shared-ops",))
+    assert e_result.complete is False
+    assert e_result.closed == ()
+    assert [(d.issue_number, d.reason) for d in e_result.deferred] == [(301, "body-too-large")]
+    assert e_state["patches"] == 0
+    assert e_state["state"] == "open"
+    assert e_state["body"] == e_body
+    assert _filing_statuses(e_db) == [("43", "1002", 301, "commented")]
+
+
+def test_f12_maintainer_body_edit_during_final_comment_read_defers_and_preserves_edit(
+    tmp_path: Path,
+) -> None:
+    class _HookedFollowupClient(_FakeFollowupClient):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.on_comment_read: dict[tuple[str, int], list[object]] = {}
+
+        def list_followup_comments(self, repo: str, number: int) -> tuple[FollowupIssueComment, ...]:
+            result = super().list_followup_comments(repo, number)
+            hooks = self.on_comment_read.get((repo.lower(), number))
+            if hooks:
+                hook = hooks.pop(0)
+                if callable(hook):
+                    hook()
+            return result
+
+    fresh_dir = tmp_path / "fresh-notice"
+    fresh_dir.mkdir()
+    followups, db_path, _ = _make_sweep_followups(fresh_dir, now=NOW)
+    title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    edit_note = "\n\nMaintainer correction: keep this restoration context."
+    client = _HookedFollowupClient(
+        issues={(REPO, 300): _snapshot(number=300, title=title, body=body, created_at=STALE_AT, comment_count=0)},
+    )
+
+    def edit_body_fresh() -> None:
+        snap = client.issues[(REPO, 300)]
+        assert isinstance(snap, FollowupIssueSnapshot)
+        client.issues[(REPO, 300)] = replace(snap, body=snap.body + edit_note)
+
+    client.on_comment_read[(REPO, 300)] = [None, None, edit_body_fresh]
+    first = followups.sweep(client, client, now=NOW)
+    assert first.closed == ()
+    assert first.complete is False
+    assert [(d.issue_number, d.reason) for d in first.deferred] == [(300, "body-changed")]
+    assert client.closed_issues == []
+    assert isinstance(client.issues[(REPO, 300)], FollowupIssueSnapshot)
+    assert client.issues[(REPO, 300)].state == "open"
+    assert edit_note in client.issues[(REPO, 300)].body
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+
+    second = followups.sweep(client, client, now=NOW + 60)
+    assert second.complete is True
+    assert second.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
+    assert client.issues[(REPO, 300)].state == "closed"
+    assert edit_note in client.issues[(REPO, 300)].body
+    assert has_auto_close_body_marker(client.issues[(REPO, 300)].body, REPO, 300) is True
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "auto_closed")]
+
+    retry_dir = tmp_path / "existing-notice"
+    retry_dir.mkdir()
+    r_followups, r_db, _ = _make_sweep_followups(retry_dir, now=NOW)
+    r_title, r_body = _insert_filing(r_db, ticket_id="43", comment_id="1002", issue_number=301)
+    retry_note = "\n\nMaintainer retry correction: preserve during existing-notice close."
+    existing_notice = FollowupIssueComment(
+        id="77",
+        author="factory-bot",
+        author_type="User",
+        body=auto_close_comment(REPO, 301),
+        created_at=NOW - 30,
+    )
+    r_client = _HookedFollowupClient(
+        issues={
+            (REPO, 301): _snapshot(
+                number=301, title=r_title, body=r_body, created_at=STALE_AT, comment_count=1
+            )
+        },
+        comments={(REPO, 301): (existing_notice,)},
+    )
+
+    def edit_body_retry() -> None:
+        snap = r_client.issues[(REPO, 301)]
+        assert isinstance(snap, FollowupIssueSnapshot)
+        r_client.issues[(REPO, 301)] = replace(snap, body=snap.body + retry_note)
+
+    r_client.on_comment_read[(REPO, 301)] = [None, edit_body_retry]
+    r_first = r_followups.sweep(r_client, r_client, now=NOW)
+    assert r_first.closed == ()
+    assert r_first.complete is False
+    assert [(d.issue_number, d.reason) for d in r_first.deferred] == [(301, "body-changed")]
+    assert r_client.closed_issues == []
+    assert isinstance(r_client.issues[(REPO, 301)], FollowupIssueSnapshot)
+    assert r_client.issues[(REPO, 301)].state == "open"
+    assert retry_note in r_client.issues[(REPO, 301)].body
+    assert _filing_statuses(r_db) == [("43", "1002", 301, "commented")]
+
+    r_second = r_followups.sweep(r_client, r_client, now=NOW + 60)
+    assert r_second.complete is True
+    assert r_second.closed == (FollowupCloseOutcome(REPO, 301, "closed", 1),)
+    assert r_client.issues[(REPO, 301)].state == "closed"
+    assert retry_note in r_client.issues[(REPO, 301)].body
+    assert has_auto_close_body_marker(r_client.issues[(REPO, 301)].body, REPO, 301) is True
+    assert _filing_statuses(r_db) == [("43", "1002", 301, "auto_closed")]
+
+    manual_dir = tmp_path / "manual-close"
+    manual_dir.mkdir()
+    m_followups, m_db, _ = _make_sweep_followups(manual_dir, now=NOW)
+    m_title, m_body = _insert_filing(m_db, ticket_id="44", comment_id="1003", issue_number=302)
+    m_client = _HookedFollowupClient(
+        issues={
+            (REPO, 302): _snapshot(
+                number=302, title=m_title, body=m_body, created_at=STALE_AT, comment_count=0
+            )
+        },
+    )
+
+    def manual_close() -> None:
+        snap = m_client.issues[(REPO, 302)]
+        assert isinstance(snap, FollowupIssueSnapshot)
+        m_client.issues[(REPO, 302)] = replace(
+            snap, state="closed", closed_by="maintainer", closed_by_type="User"
+        )
+
+    m_client.on_comment_read[(REPO, 302)] = [None, None, manual_close]
+    m_result = m_followups.sweep(m_client, m_client, now=NOW)
+    assert m_result.closed == ()
+    assert m_result.reconciled == ()
+    assert m_client.closed_issues == []
+    assert [(d.group.issue_number, d.reason) for d in m_result.preserved] == [(302, "closed")]
+    assert _filing_statuses(m_db) == [("44", "1003", 302, "commented")]

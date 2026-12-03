@@ -23,6 +23,7 @@ from lib.dispatcher import (
     _comment_order,
 )
 from lib.dispatch.types import BaseCheck, CheckRow, PoolRunner, PullReview, RunJob
+from lib.followups import ISSUE_BODY_LIMIT
 from lib.github_actions import (
     GH,
     AlreadyMergedError,
@@ -2629,6 +2630,15 @@ def test_close_issue_with_body_sends_state_and_body_in_one_patch() -> None:
     )
 
     assert gh.keys() == [close]
+
+
+def test_close_issue_rejects_body_over_github_limit_without_calling_gh() -> None:
+    actions, gh = adapter()
+
+    with pytest.raises(ValueError, match=str(ISSUE_BODY_LIMIT)):
+        actions.close_issue("owner/repo", 307, None, body="x" * (ISSUE_BODY_LIMIT + 1))
+
+    assert gh.keys() == []
 
 
 LABEL = ("-X", "DELETE", f"{REPO}/issues/307/labels/orch%3Astate%2Fabandoned")
