@@ -21,6 +21,7 @@ from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
+from tests import test_dashboard_tickets2 as tickets2_test
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
@@ -1150,6 +1151,164 @@ def test_no_horizontal_scroll_on_the_tickets_table_at_390(tmp_path: Path) -> Non
         scroll = chrome.run(SCROLL)
     assert shown["table"] and shown["rows"] > 0, shown
     assert scroll == {"page": 0, "wider": []}
+
+
+TICKETS_LAYOUT = r"""
+(() => {
+  const box = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const one = s => box(document.querySelector(s));
+  const widths = sel => [...document.querySelectorAll(sel)].map(n => Math.round(n.getBoundingClientRect().width));
+  return {
+    filters: [...document.querySelector('.mc-tk-filters').children].map(box),
+    cols: [...document.querySelectorAll('.mc-tk-board .mc-tk-col')].map(box),
+    panels: ['#mc-tk-open', '#mc-tk-shipped', '#mc-tk-log'].map(one),
+    theadVisible: document.querySelector('.mc-tk-table thead').checkVisibility(),
+    thWidths: widths('.mc-tk-table thead th'),
+    tdWidths: widths('.mc-tk-table tbody tr.mc-tk-row:not([hidden]) td').slice(0, 6),
+  };
+})()
+"""
+
+
+def _tickets_long_folded(tmp_path: Path) -> dict:
+    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    repo = "north/interdepartmentalnotificationdeliveryconfiguration"
+    template = dict(snap["tickets"][0])
+    snap["tickets"].append(dict(
+        template,
+        repo=repo,
+        ticket_id="999",
+        source="#999",
+        pr="1999",
+        title="fix(layout): " + "unbrokenverylongsegmentwithoutanyspaces" * 4,
+        state="building",
+        stuck=False,
+        wait=None,
+        state_age_seconds=900,
+    ))
+    return snap
+
+
+def test_tickets_log_fold_opens_lists_tickets_and_stays_open_across_a_poll(tmp_path: Path) -> None:
+    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    fold_js = r"""
+    (() => {
+      const det = document.querySelector('#mc-tk-log-body details.mc-tk-fold');
+      const links = [...det.querySelectorAll('.mc-tk-fold-link')].map(a => ({
+        key: a.getAttribute('data-ticket'),
+        shown: a.checkVisibility(),
+      }));
+      return {
+        open: det.open,
+        title: det.querySelector('.mc-tk-fold-title').textContent,
+        links,
+      };
+    })()
+    """
+    with _chrome(tmp_path, snapshot=snap) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        closed = chrome.run(fold_js)
+        chrome.run("document.querySelector('#mc-tk-log-body details.mc-tk-fold summary').click(); true")
+        opened = chrome.run(fold_js)
+        _rerendered(chrome, site, "tickets.html")
+        polled = chrome.run(fold_js)
+    want_keys = ["maxharris1/cleffy#302", "maxharris1/cleffy#303", "maxharris1/factory#304"]
+    assert closed["open"] is False and closed["title"] == "3 tickets, same path", closed
+    assert [x["key"] for x in closed["links"]] == want_keys
+    assert all(not x["shown"] for x in closed["links"]), closed
+    assert opened == polled, (opened, polled)
+    assert opened["open"] is True and all(x["shown"] for x in opened["links"]), opened
+
+
+def test_tickets_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    with _chrome(tmp_path, snapshot=snap) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "tickets.html")
+        board_layout = chrome.run(TICKETS_LAYOUT)
+        board_scroll = chrome.run(SCROLL)
+        _pick_view(chrome, "table")
+        table_layout = chrome.run(TICKETS_LAYOUT)
+        table_scroll = chrome.run(SCROLL)
+    assert board_scroll == {"page": 0, "wider": []}
+    assert table_scroll == {"page": 0, "wider": []}
+    filters = board_layout["filters"]
+    assert len(filters) == 3
+    assert max(b[1] for b in filters) < min(b[3] for b in filters), filters
+    assert all(left[2] < right[0] for left, right in zip(filters, filters[1:])), filters
+    cols = board_layout["cols"]
+    assert len(cols) == 6 and len({c[1] for c in cols}) == 1, cols
+    assert all(left[2] < right[0] for left, right in zip(cols, cols[1:])), cols
+    panels = board_layout["panels"]
+    assert all(above[3] < below[1] for above, below in zip(panels, panels[1:])), panels
+    assert table_layout["theadVisible"] is True
+    flex_width = (1440 - 48 - 32) - (190 + 60 + 90 + 5 * 14)
+    expected = (190, round(flex_width * 2.4 / 4.9), round(flex_width * 1.3 / 4.9),
+                round(flex_width * 1.2 / 4.9), 60, 90)
+    for widths in (table_layout["thWidths"], table_layout["tdWidths"]):
+        assert len(widths) == 6
+        assert all(abs(got - want) <= 2 for got, want in zip(widths, expected)), (widths, expected)
+
+
+def test_tickets_wraps_cleanly_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
+    (tmp_path / "snap").mkdir()
+    snap = _tickets_long_folded(tmp_path / "snap")
+    with _chrome(tmp_path, width=390, snapshot=snap) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        board_layout = chrome.run(TICKETS_LAYOUT)
+        board_scroll = chrome.run(SCROLL)
+        chrome.run("document.querySelector('#mc-tk-shipped-body details summary').click(); true")
+        chrome.run("document.querySelector('#mc-tk-log-body details.mc-tk-fold summary').click(); true")
+        open_drawers_scroll = chrome.run(SCROLL)
+        _pick_view(chrome, "table")
+        chrome.run("const b = document.querySelector('[data-tk-tmore]'); if (b) b.click(); true")
+        table_layout = chrome.run(TICKETS_LAYOUT)
+        table_scroll = chrome.run(SCROLL)
+    cols = board_layout["cols"]
+    assert len(cols) == 6
+    assert all(above[3] <= below[1] and above[0] == below[0] for above, below in zip(cols, cols[1:])), cols
+    assert board_scroll == {"page": 0, "wider": []}
+    assert open_drawers_scroll == {"page": 0, "wider": []}
+    assert table_layout["theadVisible"] is False
+    assert table_scroll == {"page": 0, "wider": []}
+
+
+def test_tickets_panel_titles_sit_on_one_line_with_their_square_at_390(tmp_path: Path) -> None:
+    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    js = r"""
+    (() => Object.fromEntries(['mc-tk-open', 'mc-tk-shipped', 'mc-tk-log'].map(id => {
+      const span = document.querySelector('#' + id + ' h2 > span:first-child');
+      const range = document.createRange();
+      range.selectNodeContents(span.firstChild);
+      const box = span.getBoundingClientRect();
+      const text = range.getBoundingClientRect();
+      return [id, Math.abs(box.top - text.top) <= 1 && Math.abs(box.bottom - text.bottom) <= 1];
+    })))()
+    """
+    with _chrome(tmp_path, width=390, snapshot=snap) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        titles = chrome.run(js)
+    assert titles == {"mc-tk-open": True, "mc-tk-shipped": True, "mc-tk-log": True}
+
+
+def test_tickets_renders_real_snapshot_data_only_in_chrome(tmp_path: Path) -> None:
+    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    with _chrome(tmp_path, snapshot=snap) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        chrome.run("document.querySelector('#mc-tk-shipped-body details summary').click(); true")
+        chrome.run("document.querySelector('#mc-tk-log-body details.mc-tk-fold summary').click(); true")
+        board_text = chrome.run("document.body.innerText")
+        _pick_view(chrome, "table")
+        chrome.run("const b = document.querySelector('[data-tk-tmore]'); if (b) b.click(); true")
+        table_text = chrome.run("document.body.innerText")
+    for label, text in (("board", board_text), ("table", table_text)):
+        assert not re.search(r"\[[^\]]*\]", text), (label, re.search(r"\[[^\]]*\]", text))
+        assert not re.search(r"\bNEW\b", text), label
+        for sample in tickets2_test.ARTBOARD_SAMPLES:
+            assert sample not in text, (label, sample)
 
 
 INBOX = r"""
