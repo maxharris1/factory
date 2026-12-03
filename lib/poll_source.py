@@ -1059,6 +1059,7 @@ class LivePollSource:
         self._rate_windows: dict[Account, RateWindow] = {}
         self._quota_states: dict[Account, _QuotaState] = {}
         self._quota_inflight: dict[Account, set[int]] = {}
+        self._gh_cache_inflight: dict[tuple[str, ...], set[int]] = {}
         self._quota_debits: dict[Account, list[tuple[int, int]]] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
@@ -3392,7 +3393,9 @@ class LivePollSource:
 
     def _run_gh_read(self, argv: list[str]) -> GhResult:
         account = self._account(argv)
-        active_seq: int | None = self._admit(account)
+        cache_entry = _gh_cache_key(argv)
+        cache_key = None if cache_entry is None else cache_entry[0]
+        active_seq: int | None = self._admit(account, cache_key)
         try:
             self._check_hangs("github")
             route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
@@ -3403,10 +3406,20 @@ class LivePollSource:
                     left = deadline - self.clock()
                     timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
                     started_wall = self.wall()
+                    if cache_key is not None:
+                        with self._state_lock:
+                            started_cache_replayed = self.gh_cache.replays(
+                                cache_key, started_wall
+                            ) or any(
+                                other < active_seq
+                                for other in self._gh_cache_inflight.get(cache_key, ())
+                            )
+                    else:
+                        started_cache_replayed = False
                     try:
                         result = self._read(argv, self._for_reads(argv, account), account, timeout)
                     except subprocess.TimeoutExpired:
-                        self._end_call(account, active_seq)
+                        self._end_call(account, active_seq, cache_key)
                         active_seq = None
                         self._require_budget()
                         pause = GH_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
@@ -3421,17 +3434,25 @@ class LivePollSource:
                             f"{route} could not run: {type(exc).__name__}"
                         ) from exc
                     else:
-                        self._observe_quota(argv, account, result, started_wall, active_seq)
+                        self._observe_quota(
+                            argv,
+                            account,
+                            result,
+                            started_wall,
+                            active_seq,
+                            cache_entry,
+                            started_cache_replayed,
+                        )
                         active_seq = None
                         return result
                     self.sleep(pause)
                     attempt += 1
-                    active_seq = self._admit(account)
+                    active_seq = self._admit(account, cache_key)
         finally:
             if active_seq is not None:
-                self._end_call(account, active_seq)
+                self._end_call(account, active_seq, cache_key)
 
-    def _admit(self, account: Account) -> int:
+    def _admit(self, account: Account, cache_key: tuple[str, ...] | None = None) -> int:
         with self._state_lock:
             left = self._backoffs.get(account, 0.0) - self.clock()
             if left > 0:
@@ -3455,16 +3476,32 @@ class LivePollSource:
                     f"shedding {clock.open_phase} reads: GitHub core "
                     f"{window.remaining}/{window.limit} left"
                 )
-            return self._begin_call(account)
+            return self._begin_call(account, cache_key)
 
-    def _begin_call(self, account: Account) -> int:
+    def _begin_call(self, account: Account, cache_key: tuple[str, ...] | None = None) -> int:
         with self._state_lock:
             seq = self._next_seq()
             self._quota_inflight.setdefault(account, set()).add(seq)
+            if cache_key is not None:
+                self._gh_cache_inflight.setdefault(cache_key, set()).add(seq)
             return seq
 
-    def _end_call(self, account: Account, sent_at: int) -> None:
+    def _release_cache_inflight(
+        self, cache_key: tuple[str, ...] | None, sent_at: int
+    ) -> None:
+        if cache_key is None:
+            return
+        inflight = self._gh_cache_inflight.get(cache_key)
+        if inflight is not None:
+            inflight.discard(sent_at)
+            if not inflight:
+                del self._gh_cache_inflight[cache_key]
+
+    def _end_call(
+        self, account: Account, sent_at: int, cache_key: tuple[str, ...] | None = None
+    ) -> None:
         with self._state_lock:
+            self._release_cache_inflight(cache_key, sent_at)
             inflight = self._quota_inflight.get(account)
             if inflight is not None:
                 inflight.discard(sent_at)
@@ -3531,7 +3568,14 @@ class LivePollSource:
         return [*self._read_prefix, *argv[argv.index("gh") + 1 :]]
 
     def _observe_quota(
-        self, argv: list[str], account: Account, result: GhResult, started_wall: float, seq: int
+        self,
+        argv: list[str],
+        account: Account,
+        result: GhResult,
+        started_wall: float,
+        seq: int,
+        cache_entry: tuple[tuple[str, ...], float] | None = None,
+        started_cache_replayed: bool = False,
     ) -> None:
         route = _call_route(argv)
         status = _status_code(result.stderr)
@@ -3544,12 +3588,6 @@ class LivePollSource:
         cacheable = result.returncode == 0 or (
             status is not None and status < 500 and status != 403
         )
-        if result.replayed is None:
-            replayed = _dated_replay(
-                headers, started_wall, self._refetch_from_gh_cache(argv, cacheable, started_wall)
-            )
-        else:
-            replayed = result.replayed
         own = None
         if headers.get("x-ratelimit-resource", "core") == "core":
             own = _rate_window(
@@ -3557,11 +3595,25 @@ class LivePollSource:
                 headers.get("x-ratelimit-remaining"),
                 headers.get("x-ratelimit-reset"),
             )
-        kind = _call_kind(route, status, replayed)
         requests = _request_count(argv, result)
-        billed = requests if kind == "billed" else 0
+        cache_key = None if cache_entry is None else cache_entry[0]
         with self._state_lock:
-            self._record_quota(account, seq, own, billed, replayed=replayed)
+            self._release_cache_inflight(cache_key, seq)
+            if result.replayed is None:
+                if cache_entry is None:
+                    cache_replayed = False
+                else:
+                    key, cache_ttl = cache_entry
+                    if not self.gh_cache.replays(key, started_wall) and cacheable:
+                        self.gh_cache.keep(key, started_wall + cache_ttl, started_wall)
+                    cache_replayed = started_cache_replayed
+                replayed = _dated_replay(headers, started_wall, cache_replayed)
+                quota_replayed = replayed or cache_replayed
+            else:
+                replayed = quota_replayed = result.replayed
+            kind = _call_kind(route, status, replayed)
+            billed = requests if kind == "billed" else 0
+            self._record_quota(account, seq, own, billed, replayed=quota_replayed)
             if own is not None:
                 self._restore_floor(account, seq)
             if self.cycle_clock is not None:
@@ -3602,19 +3654,6 @@ class LivePollSource:
             self.wall() + seconds, ZoneInfo("America/New_York")
         ).strftime("%H:%M:%S")
         return f"github reads paused {minutes}m{secs:02d}s until {until} ET ({basis})"
-
-    def _refetch_from_gh_cache(
-        self, argv: Sequence[str], cacheable: bool, started_wall: float
-    ) -> bool:
-        cached = _gh_cache_key(argv)
-        if cached is None:
-            return False
-        key, ttl = cached
-        if self.gh_cache.replays(key, started_wall):
-            return True
-        if cacheable:
-            self.gh_cache.keep(key, started_wall + ttl, started_wall)
-        return False
 
     def _quota_wait(
         self, retry_after: str | None, account: Account, text: str
@@ -3698,7 +3737,14 @@ class LivePollSource:
         if window.reset_epoch <= self.wall():
             self._prune_quota_debits(account, None, inflight)
             return
-        fresh_report = own is not None and not replayed and own.remaining <= state.reported
+        fresh_report = (
+            own is not None
+            and not replayed
+            and (
+                own.remaining < state.reported
+                or (own.remaining == state.reported and (billed == 0 or own.remaining == 0))
+            )
+        )
         if fresh_report:
             state.reported = own.remaining
             state.sent_at = max(sent_at, state.sent_at)
