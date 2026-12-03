@@ -4,13 +4,16 @@ The ticket's builder criteria (lib/feeder.py parse_intake) each need one
 entry in the ready's `## Proof` section, keyed by the criterion's id: its
 own `ac-<n>:` prefix, else `ac-<position>` among the builder criteria. A
 `review` criterion's entry gives the command in a code span and its output
-in a fenced block. A `qa` criterion's entry gives the verify skill's command
-and output and names each journey the criterion binds (lib/journeys.py
-qa_tag), or says `unverified` and gives the failed doctor command and its
-output instead. A bare `qa` tag binds the ticket's Features journeys, read
-from whole lines of the brief's ticket quote, else from the source issue's
-full body. When neither shows a Features line, its journeys are None and only
-the `unverified` form proves it.
+in a fenced block, references an earlier valid `review` entry whose own
+command and output block are non-empty, or references a top-level shared
+command and fenced-output block at the start of `## Proof` while naming the
+assertion or test that covers the criterion. A `qa` criterion's entry gives
+the verify skill's command and output and names each journey the criterion
+binds (lib/journeys.py qa_tag), or says `unverified` and gives the failed
+doctor command and its output instead. A bare `qa` tag binds the ticket's
+Features journeys, read from whole lines of the brief's ticket quote, else
+from the source issue's full body. When neither shows a Features line, its
+journeys are None and only the `unverified` form proves it.
 
 The dispatcher stores what a ticket requires in the job detail under
 `proof`; `orch job done` refuses a ready that misses an entry.
@@ -19,7 +22,7 @@ The dispatcher stores what a ticket requires in the job detail under
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal, NamedTuple, get_args
 
 from markdown_it import MarkdownIt
@@ -30,13 +33,52 @@ from lib.journeys import qa_tag
 Kind = Literal["review", "qa"]
 
 _ID = re.compile(r"^ac-\d+$")
+_AC_ID = re.compile(r"\bac-\d+\b", re.IGNORECASE)
 _PREFIX = re.compile(r"^(ac-\d+)\s*:\s*", re.IGNORECASE)
 _ENTRY_ID = re.compile(r"^\s*(ac-\d+)\b", re.IGNORECASE)
 _UNVERIFIED = re.compile(r"\bunverified\b", re.IGNORECASE)
 _CUT = re.compile(r"\n\[cut at \d+ characters\]\Z")
 _FENCE_CLOSE = re.compile(r"^ *(`{3,}|~{3,})\s*$")
+_LEADING_KIND = re.compile(r"^\s*(?:\((?:review|qa)\)|(?:review|qa))\s*:?\s*", re.IGNORECASE)
+_WORD = re.compile(r"[a-z0-9_]+")
 _HEADING = "proof"
 _MARKDOWN = MarkdownIt("commonmark")
+
+_REF_BRIDGE = (
+    r"(?:the|same|shared|verification|test|pytest|proof|command|output|run|suite|entry|in|from|of|for|with|as)"
+)
+_CHAINED_IDS = r"(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)(?:entry\s+)?ac-\d+)*"
+_ENTRY_REF = re.compile(
+    r"\b(?:"
+    r"same(?:\s+(?:shared|verification|test|pytest|proof|command|output|run|suite|and|or)(?:/(?:output|command|run))?){0,5}"
+    r"\s+as\s+(?:(?:the|entry|proof|run|in|for|of)\s+){0,3}"
+    r"|(?:covered|proven|proved|verified|tested|shown|validated)\s+(?:by|in|under|with)\s+(?:" + _REF_BRIDGE + r"\s+){0,5}"
+    r"|see\s+(?:" + _REF_BRIDGE + r"\s+){0,5}"
+    r"|(?:shared|shares|reuses?)\s+(?:" + _REF_BRIDGE + r"\s+){0,5}"
+    r"|included\s+in\s+(?:" + _REF_BRIDGE + r"\s+){0,5}"
+    r"|(?:run|output|command)\s+(?:in|from|of)\s+(?:(?:the|entry|proof)\s+){0,2}"
+    r")ac-\d+\b" + _CHAINED_IDS,
+    re.IGNORECASE,
+)
+_SHARED_REF = re.compile(
+    r"\b(?:"
+    r"shared\s+(?:(?:verification|test|pytest|proof)\s+)?(?:run|block|command|output|verification|execution)(?:\s+above)?"
+    r"|(?:(?:same|shared)\s+)?(?:(?:verification|test|pytest|proof)\s+)?(?:run|command|output|block)\s+(?:as\s+)?above"
+    r"|(?:same\s+as|(?:covered|proven|proved|verified|tested|shown|validated)\s+(?:by|in|under|with)|see)"
+    r"\s+(?:the\s+)?(?:shared\s+)?above"
+    r")\b",
+    re.IGNORECASE,
+)
+_SHARED_FILLER = frozenset({
+    "covered", "verified", "proven", "proved", "tested", "same", "see", "uses", "using",
+    "shared", "run", "block", "command", "output", "above", "below", "top", "level",
+    "review", "qa", "all", "test", "tests", "assertion", "assertions", "check", "checks",
+    "passed", "passes", "pass", "passing", "ok", "green", "works", "working", "done",
+    "clean", "succeeded", "succeeds", "success", "result", "results", "proof", "entry",
+    "section", "criterion", "criteria", "from", "by", "in", "for", "with", "per", "as",
+    "of", "on", "to", "at", "the", "this", "that", "it", "is", "are", "was", "were",
+    "and", "or", "a", "an", "no", "issues", "looks", "good", "fine", "lgtm",
+})
 
 
 @dataclass(frozen=True)
@@ -52,12 +94,55 @@ class _CutFence(NamedTuple):
     closing_line: int
 
 
-@dataclass
+@dataclass(frozen=True)
+class _Direct:
+    pass
+
+
+@dataclass(frozen=True)
+class _EntryRef:
+    targets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _SharedRef:
+    assertion: str
+
+
+@dataclass(frozen=True)
+class _Incomplete:
+    reason: str
+
+
+_ProofSource = _Direct | _EntryRef | _SharedRef | _Incomplete
+
+
+@dataclass(frozen=True)
+class _SharedBlock:
+    codes: int
+    outputs: int
+    empty_fences: int
+
+    @property
+    def valid(self) -> bool:
+        return self.codes > 0 and self.outputs > 0 and self.empty_fences == 0
+
+
+@dataclass(frozen=True)
 class _Entry:
-    codes: int = 0
-    outputs: int = 0
-    text: list[str] = field(default_factory=list)
-    prose: list[str] = field(default_factory=list)
+    order: int
+    codes: int
+    outputs: int
+    empty_fences: int
+    text: list[str]
+    prose: list[str]
+    source: _ProofSource
+
+
+@dataclass(frozen=True)
+class _ProofSection:
+    shared: _SharedBlock | None
+    entries: dict[str, _Entry]
 
 
 def required(brief: str, issue_body: str | None = None) -> tuple[Required, ...]:
@@ -127,22 +212,28 @@ def from_detail(value: object) -> tuple[Required, ...] | None:
 
 def missing(items: tuple[Required, ...], ready_body: str) -> list[str]:
     """Why the ready's Proof section does not prove items; empty when it does."""
-    entries = _entries(ready_body)
-    absent = [item.id for item in items if item.id not in entries]
+    section = _parse_section(ready_body)
+    absent = [item.id for item in items if item.id not in section.entries]
     found = [f"ready has no Proof entry for {', '.join(absent)}"] if absent else []
+    required_by_id = {item.id: item for item in items}
     for item in items:
-        entry = entries.get(item.id)
+        entry = section.entries.get(item.id)
         if entry is not None:
-            found.extend(_problems(item, entry))
+            found.extend(_problems(item, entry, section, required_by_id))
     return found
 
 
-def _problems(item: Required, entry: _Entry) -> list[str]:
+def _problems(
+    item: Required,
+    entry: _Entry,
+    section: _ProofSection,
+    required_by_id: dict[str, Required],
+) -> list[str]:
     name = f"Proof entry {item.id} ({item.kind})"
-    shown = entry.codes > 0 and entry.outputs > 0
-    text = "\n".join(entry.text)
     if item.kind == "review":
-        return [] if shown else [f"{name} needs the command in backticks and its output in a fenced block"]
+        return _review_problems(name, item, entry, section, required_by_id)
+    shown = entry.codes > 0 and entry.outputs > 0 and entry.empty_fences == 0
+    text = "\n".join(entry.text)
     if _UNVERIFIED.search("\n".join(entry.prose)):
         return [] if shown else [
             f"{name} is unverified but lacks the doctor command in backticks and its output in a fenced block"
@@ -164,28 +255,205 @@ def _problems(item: Required, entry: _Entry) -> list[str]:
     return found
 
 
-def _entries(body: str) -> dict[str, _Entry]:
+def _review_problems(
+    name: str,
+    item: Required,
+    entry: _Entry,
+    section: _ProofSection,
+    required_by_id: dict[str, Required],
+) -> list[str]:
+    source = entry.source
+    if isinstance(source, _Direct):
+        return []
+    if isinstance(source, _Incomplete):
+        return [f"{name} {source.reason}"]
+    if isinstance(source, _EntryRef):
+        return _entry_ref_problems(name, item, entry, source.targets, section.entries, required_by_id)
+    return _shared_ref_problems(name, source.assertion, section.shared)
+
+
+def _entry_ref_problems(
+    name: str,
+    item: Required,
+    entry: _Entry,
+    targets: tuple[str, ...],
+    entries: dict[str, _Entry],
+    required_by_id: dict[str, Required],
+) -> list[str]:
+    found: list[str] = []
+    for target in targets:
+        if target == item.id:
+            found.append(f"{name} cannot reference itself ({target})")
+        elif target not in entries:
+            found.append(f"{name} references missing Proof entry {target}")
+        elif _has_cycle(item.id, target, entries):
+            found.append(f"{name} has a circular reference through {target}")
+        elif entries[target].order >= entry.order:
+            found.append(f"{name} cannot forward-reference later Proof entry {target}")
+        elif target not in required_by_id or required_by_id[target].kind != "review":
+            found.append(f"{name} cannot reference non-review Proof entry {target}")
+        elif _UNVERIFIED.search("\n".join(entries[target].prose)):
+            found.append(f"{name} cannot reference unverified Proof entry {target}")
+        elif not isinstance(entries[target].source, _Direct):
+            found.append(
+                f"{name} references {target}, which does not have its own valid command and non-empty fenced output block"
+            )
+    return found
+
+
+def _shared_ref_problems(name: str, assertion: str, shared: _SharedBlock | None) -> list[str]:
+    found: list[str] = []
+    if shared is None:
+        found.append(f"{name} references a shared verification run, but ## Proof has no top-level shared block")
+    elif shared.empty_fences > 0:
+        found.append(f"{name} references a shared verification run whose fenced output block is empty")
+    elif not shared.valid:
+        found.append(
+            f"{name} references a shared verification run, but the top-level block needs the command in backticks "
+            "and its output in a fenced block"
+        )
+    if not assertion:
+        found.append(
+            f"{name} references a shared verification run but does not name the assertion or test covering it"
+        )
+    return found
+
+
+def _has_cycle(start: str, target: str, entries: dict[str, _Entry]) -> bool:
+    def walk(node: str, path: frozenset[str]) -> bool:
+        if node in path:
+            return True
+        entry = entries.get(node)
+        if entry is None or not isinstance(entry.source, _EntryRef):
+            return False
+        next_path = path | {node}
+        return any(walk(nxt, next_path) for nxt in entry.source.targets)
+
+    return walk(target, frozenset({start}))
+
+
+def _parse_section(body: str) -> _ProofSection:
     tokens = _parse_with_raw_output(body or "")
+    section = _section(tokens)
     entries: dict[str, _Entry] = {}
-    for start, end in _top_level_items(tokens, _section(tokens)):
+    first_entry_start = section.stop
+    for start, end in _top_level_items(tokens, section):
         first = tokens[start + 2] if tokens[start + 1].type == "paragraph_open" else None
         match = _ENTRY_ID.match(_inline_text(first)) if first is not None else None
-        if match is None or match.group(1).lower() in entries:
+        if match is None:
+            continue
+        if first_entry_start == section.stop:
+            first_entry_start = start
+        entry_id = match.group(1).lower()
+        if entry_id in entries:
             continue
         id_span = _leading_code(first)
-        entry = _Entry()
+        codes = 0
+        outputs = 0
+        empty_fences = 0
+        text: list[str] = []
+        prose: list[str] = []
+        non_id_codes: list[str] = []
+        post_prefix_parts: list[str] = []
         for token in tokens[start:end]:
             if token.type == "inline":
-                entry.codes += sum(
-                    child.type == "code_inline" and child is not id_span for child in token.children or ()
-                )
-                entry.text.append(_inline_text(token))
-                entry.prose.append(_inline_text(token, ("text", "softbreak", "hardbreak")))
+                for child in token.children or ():
+                    if child.type == "code_inline" and child is not id_span:
+                        codes += 1
+                        non_id_codes.append(child.content)
+                inline_str = _inline_text(token)
+                text.append(inline_str)
+                prose.append(_inline_text(token, ("text", "softbreak", "hardbreak")))
+                post_prefix_parts.append(inline_str[match.end():] if token is first else inline_str)
             elif token.type in ("fence", "code_block"):
-                entry.outputs += bool(token.content.strip())
-                entry.text.append(token.content)
-        entries[match.group(1).lower()] = entry
-    return entries
+                if token.content.strip():
+                    outputs += 1
+                else:
+                    empty_fences += 1
+                text.append(token.content)
+        post_prefix = "\n".join(post_prefix_parts)
+        source = _classify_entry(codes, outputs, empty_fences, post_prefix, non_id_codes)
+        entries[entry_id] = _Entry(
+            order=len(entries),
+            codes=codes,
+            outputs=outputs,
+            empty_fences=empty_fences,
+            text=text,
+            prose=prose,
+            source=source,
+        )
+    shared = _shared_block(tokens, section.start, first_entry_start)
+    return _ProofSection(shared=shared, entries=entries)
+
+
+def _shared_block(tokens: list[Token], start: int, stop: int) -> _SharedBlock | None:
+    codes = 0
+    outputs = 0
+    empty_fences = 0
+    list_depth = 0
+    in_heading = False
+    for index in range(start, stop):
+        token = tokens[index]
+        if token.type in ("bullet_list_open", "ordered_list_open"):
+            list_depth += 1
+        elif token.type in ("bullet_list_close", "ordered_list_close"):
+            list_depth -= 1
+        elif token.type == "heading_open":
+            in_heading = True
+        elif token.type == "heading_close":
+            in_heading = False
+        elif list_depth == 0 and not in_heading:
+            if token.type == "inline":
+                codes += sum(child.type == "code_inline" for child in token.children or ())
+            elif token.type in ("fence", "code_block"):
+                if token.content.strip():
+                    outputs += 1
+                else:
+                    empty_fences += 1
+    return _SharedBlock(codes, outputs, empty_fences) if (codes or outputs or empty_fences) else None
+
+
+def _classify_entry(
+    codes: int,
+    outputs: int,
+    empty_fences: int,
+    post_prefix: str,
+    non_id_codes: list[str],
+) -> _ProofSource:
+    if empty_fences > 0:
+        return _Incomplete("has an empty fenced output block")
+    if codes > 0 and outputs > 0:
+        return _Direct()
+    targets = tuple(dict.fromkeys(
+        target.lower()
+        for ref in _ENTRY_REF.finditer(post_prefix)
+        for target in _AC_ID.findall(ref.group(0))
+    ))
+    if targets:
+        return _EntryRef(targets)
+    if _SHARED_REF.search(post_prefix):
+        return _SharedRef(_extract_shared_assertion(post_prefix, non_id_codes))
+    return _Incomplete("needs the command in backticks and its output in a fenced block")
+
+
+def _extract_shared_assertion(post_prefix: str, non_id_codes: list[str]) -> str:
+    for code in non_id_codes:
+        stripped = code.strip()
+        if not stripped or _ID.fullmatch(stripped.lower()):
+            continue
+        if _meaningful_words(stripped):
+            return stripped
+    prose = _LEADING_KIND.sub("", post_prefix)
+    words = _meaningful_words(prose)
+    return " ".join(words)
+
+
+def _meaningful_words(text: str) -> list[str]:
+    cleaned = _AC_ID.sub(" ", _SHARED_REF.sub(" ", text))
+    return [
+        word for word in _WORD.findall(cleaned.lower())
+        if any(char.isalpha() for char in word) and word not in _SHARED_FILLER
+    ]
 
 
 def _parse_with_raw_output(body: str) -> list[Token]:

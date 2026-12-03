@@ -340,3 +340,286 @@ def test_a_list_fence_opened_on_the_marker_line_inside_proof_keeps_raw_output() 
 def test_a_cut_fence_whose_closer_sits_too_deep_still_returns() -> None:
     ready = _ready("- ac-1 (review): `pytest -q`\n  ```\n1 passed\n\n- ac-2 x\n          ```\n  text\n  ```")
     assert missing(REVIEW_ITEMS[:1], ready) == []
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "Same run as ac-1.",
+        "Covered by ac-1.",
+        "Same verification run as entry ac-1.",
+        "Verified in ac-1.",
+        "See ac-1.",
+        "Reuses the run from ac-1.",
+        "Reuse ac-1.",
+        "Included in ac-1.",
+        "Same run as `ac-1` (`test_accepts_shared_run`).",
+    ],
+)
+def test_a_review_entry_may_reference_an_earlier_valid_review_entry(ref: str) -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q tests/test_proof.py`\n  ```\n  2 passed\n  ```",
+        f"- ac-2 (review): {ref}",
+    )
+    assert missing(REVIEW_ITEMS[:2], ready) == []
+
+
+def test_an_earlier_entry_reference_follows_section_order_not_numeric_id() -> None:
+    ready = _ready(
+        "- ac-2 (review): `pytest -q tests/test_proof.py`\n  ```\n  2 passed\n  ```",
+        "- ac-1 (review): Same run as ac-2.",
+    )
+    assert missing(REVIEW_ITEMS[:2], ready) == []
+
+
+def test_a_review_entry_may_reference_a_top_level_shared_block_with_a_test_name() -> None:
+    ready = (
+        "Done.\n\n## Proof\n"
+        "Shared run: `pytest -q tests/test_proof.py`\n"
+        "```\n3 passed\n```\n"
+        "- ac-1 (review): Shared run above (`test_accepts_shared`).\n"
+        "- ac-2 (review): Covered by the shared run above; asserts missing IDs are rejected.\n"
+    )
+    assert missing(REVIEW_ITEMS[:2], ready) == []
+
+
+def test_a_top_level_shared_block_under_a_subheading_counts() -> None:
+    ready = (
+        "Done.\n\n## Proof\n"
+        "### Shared run\n"
+        "`pytest -q tests/test_proof.py`\n"
+        "```\n3 passed\n```\n"
+        "- ac-1 (review): Same as above (`test_shared_block`).\n"
+        "- ac-2 (review): Same run as above (`test_circular_refs`).\n"
+        "- ac-3 (review): Covered by the shared verification run; checks empty fence rejection.\n"
+    )
+    assert missing(REVIEW_ITEMS, ready) == []
+
+
+def test_a_direct_review_entry_that_mentions_another_id_still_passes() -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q tests/test_a.py`\n  ```\n  1 passed\n  ```",
+        "- ac-2 (review): Extends ac-1 (and see ac-99 for context): `pytest -q tests/test_b.py`\n  ```\n  1 passed\n  ```",
+    )
+    assert missing(REVIEW_ITEMS[:2], ready) == []
+
+
+def test_missing_ids_are_still_reported_when_a_shared_block_exists() -> None:
+    ready = (
+        "Done.\n\n## Proof\n"
+        "Shared run: `pytest -q`\n"
+        "```\n2 passed\n```\n"
+        "- ac-1 (review): Shared run above (`test_one`).\n"
+    )
+    assert missing(REVIEW_ITEMS[:2], ready) == ["ready has no Proof entry for ac-2"]
+
+
+def test_a_review_entry_cannot_reference_itself() -> None:
+    ready = _ready("- ac-1 (review): Same run as ac-1.")
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem
+
+
+def test_circular_review_references_are_rejected() -> None:
+    two_way = _ready(
+        "- ac-1 (review): Same run as ac-2.",
+        "- ac-2 (review): Same run as ac-1.",
+    )
+    problems = missing(REVIEW_ITEMS[:2], two_way)
+    assert len(problems) == 2
+    assert any("ac-1 (review)" in p for p in problems)
+    assert any("ac-2 (review)" in p for p in problems)
+
+    three_way = _ready(
+        "- ac-1 (review): Covered by ac-2.",
+        "- ac-2 (review): Covered by ac-3.",
+        "- ac-3 (review): Covered by ac-1.",
+    )
+    three_problems = missing(REVIEW_ITEMS, three_way)
+    assert len(three_problems) == 3
+
+
+def test_a_forward_reference_to_a_later_entry_is_rejected() -> None:
+    ready = _ready(
+        "- ac-1 (review): Same run as ac-2.",
+        "- ac-2 (review): `pytest -q tests/test_proof.py`\n  ```\n  2 passed\n  ```",
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-1 (review)" in problem and "ac-2" in problem
+
+
+def test_a_dangling_reference_is_rejected() -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q`\n  ```\n  1 passed\n  ```",
+        "- ac-2 (review): Covered by ac-99.",
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-2 (review)" in problem and "ac-99" in problem
+
+
+def test_a_transitive_reference_chain_is_rejected() -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q`\n  ```\n  3 passed\n  ```",
+        "- ac-2 (review): Same run as ac-1.",
+        "- ac-3 (review): Same run as ac-2.",
+    )
+    (problem,) = missing(REVIEW_ITEMS, ready)
+    assert "ac-3 (review)" in problem and "ac-2" in problem
+
+
+def test_referencing_an_entry_that_uses_a_shared_block_is_rejected() -> None:
+    ready = (
+        "Done.\n\n## Proof\n"
+        "Shared run: `pytest -q`\n"
+        "```\n2 passed\n```\n"
+        "- ac-1 (review): Shared run above (`test_one`).\n"
+        "- ac-2 (review): Same run as ac-1.\n"
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-2 (review)" in problem and "ac-1" in problem
+
+
+def test_referencing_an_incomplete_entry_is_rejected() -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q`, 2 passed",
+        "- ac-2 (review): Same run as ac-1.",
+    )
+    problems = missing(REVIEW_ITEMS[:2], ready)
+    assert len(problems) == 2
+    assert any("ac-1 (review)" in p for p in problems)
+    assert any("ac-2 (review)" in p and "ac-1" in p for p in problems)
+
+
+def test_a_review_entry_cannot_reference_a_qa_entry() -> None:
+    items = (Required("ac-1", "qa", ("search",)), Required("ac-2", "review"))
+    ready = _ready(
+        "- ac-1 (qa): `verify run search`\n  ```\n  search PASS\n  ```",
+        "- ac-2 (review): Same run as ac-1.",
+    )
+    (problem,) = missing(items, ready)
+    assert "ac-2 (review)" in problem and "ac-1" in problem
+
+
+def test_a_review_entry_cannot_reference_an_unverified_entry() -> None:
+    review_unverified = _ready(
+        "- ac-1 (review): unverified. `verify doctor`\n  ```\n  doctor failed\n  ```",
+        "- ac-2 (review): Same run as ac-1.",
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], review_unverified)
+    assert "ac-2 (review)" in problem and "ac-1" in problem
+
+    qa_unverified_items = (Required("ac-1", "qa", ("search",)), Required("ac-2", "review"))
+    qa_unverified = _ready(
+        "- ac-1 (qa): unverified. `verify doctor`\n  ```\n  chrome not found\n  ```",
+        "- ac-2 (review): Covered by ac-1.",
+    )
+    (qa_problem,) = missing(qa_unverified_items, qa_unverified)
+    assert "ac-2 (review)" in qa_problem and "ac-1" in qa_problem
+
+
+def test_a_casual_mention_without_reference_phrasing_is_rejected() -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q`\n  ```\n  1 passed\n  ```",
+        "- ac-2 (review): Derived from ac-1, everything works.",
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-2 (review)" in problem
+
+
+@pytest.mark.parametrize(
+    "second_entry",
+    [
+        "- ac-2 (review): `pytest -q`\n  ```\n  1 passed\n  ```\n  ```\n  \n  ```",
+        "- ac-2 (review): Same run as ac-1.\n  ```\n  \n  ```",
+    ],
+)
+def test_an_empty_fenced_block_on_an_entry_always_fails(second_entry: str) -> None:
+    ready = _ready(
+        "- ac-1 (review): `pytest -q`\n  ```\n  1 passed\n  ```",
+        second_entry,
+    )
+    (problem,) = missing(REVIEW_ITEMS[:2], ready)
+    assert "ac-2 (review)" in problem and "empty" in problem
+
+
+@pytest.mark.parametrize(
+    "shared_header",
+    [
+        "Shared run: `pytest -q`\n```\n   \n```\n",
+        "Shared run: `pytest -q`\n```\n1 passed\n```\n```\n\n```\n",
+        "Shared run:\n```\n2 passed\n```\n",
+        "Shared run: `pytest -q`, 2 passed.\n",
+        "### Shared run `pytest -q`\n```\n2 passed\n```\n",
+        "- Note: `pytest -q`\n  ```\n  2 passed\n  ```\n",
+    ],
+    ids=[
+        "empty-fence",
+        "valid-plus-empty-fence",
+        "missing-command",
+        "missing-output",
+        "command-only-in-heading",
+        "inside-non-entry-list",
+    ],
+)
+def test_an_invalid_top_level_shared_block_is_rejected(shared_header: str) -> None:
+    ready = f"Done.\n\n## Proof\n{shared_header}- ac-1 (review): Shared run above (`test_one`).\n"
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem
+
+
+def test_a_shared_block_placed_after_entries_does_not_count() -> None:
+    ready = (
+        "Done.\n\n## Proof\n"
+        "- ac-1 (review): Shared run above (`test_one`).\n\n"
+        "Shared run: `pytest -q`\n"
+        "```\n2 passed\n```\n"
+    )
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "- ac-1 (review): Shared run above.",
+        "- ac-1 (review): Covered by the shared run above; all tests passed.",
+        "- ac-1 (review): Shared run above (`ac-1`).",
+        "- ac-1 (review): Shared run above (`passed`).",
+    ],
+)
+def test_a_shared_reference_must_name_the_assertion_or_test(entry: str) -> None:
+    ready = (
+        "Done.\n\n## Proof\n"
+        "Shared run: `pytest -q`\n"
+        "```\n2 passed\n```\n"
+        f"{entry}\n"
+    )
+    (problem,) = missing(REVIEW_ITEMS[:1], ready)
+    assert "ac-1 (review)" in problem
+
+
+def test_a_qa_entry_cannot_use_shared_or_earlier_entry_references_or_empty_fences() -> None:
+    items = (Required("ac-1", "review"), Required("ac-2", "qa", ("search",)))
+    ref_ready = _ready(
+        "- ac-1 (review): `verify run search`\n  ```\n  search PASS\n  ```",
+        "- ac-2 (qa): Same run as ac-1 (search).",
+    )
+    (ref_problem,) = missing(items, ref_ready)
+    assert "ac-2 (qa)" in ref_problem
+
+    shared_ready = (
+        "Done.\n\n## Proof\n"
+        "Shared run: `verify run search`\n"
+        "```\nsearch PASS\n```\n"
+        "- ac-1 (review): Shared run above (`search_test`).\n"
+        "- ac-2 (qa): Shared run above (search).\n"
+    )
+    (shared_problem,) = missing(items, shared_ready)
+    assert "ac-2 (qa)" in shared_problem
+
+    empty_fence_ready = _ready(
+        "- ac-1 (review): `pytest -q`\n  ```\n  1 passed\n  ```",
+        "- ac-2 (qa): `verify run search`\n  ```\n  search PASS\n  ```\n  ```\n  \n  ```",
+    )
+    (empty_problem,) = missing(items, empty_fence_ready)
+    assert "ac-2 (qa)" in empty_problem
