@@ -340,9 +340,10 @@ def test_finish_records_orchestrator_telemetry_and_weekly_eval_spend(tmp_path: P
     # Verify eval_report spend split captures orchestrator spend.
     with sqlite3.connect(db) as conn:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        productive, wasted = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
+        productive, wasted, estimated = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
     assert productive == pytest.approx(0.42)
     assert wasted == pytest.approx(0.0)
+    assert estimated == 0.0
 
 
 def test_spend_counts_every_released_and_finished_attempt(tmp_path: Path) -> None:
@@ -372,7 +373,7 @@ def test_spend_counts_every_released_and_finished_attempt(tmp_path: Path) -> Non
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job.id,)).fetchone()
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        productive, wasted = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
+        productive, wasted, _ = eval_report._spend_split(conn, tables, eval_report.MetricWindow())
     assert (row["tokens_in"], row["tokens_out"], row["turns"]) == (50_300, 5_030, 3)
     assert productive == pytest.approx(round(3.0 + unreported, 4))
     assert wasted == 0.0

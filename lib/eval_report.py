@@ -173,7 +173,7 @@ from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
 from lib.load import Finding
 from lib.orch_yml import load_orch_yml
-from lib.pricing import effective_cost_usd
+from lib.pricing import resolve_cost
 from lib.rule_engine import GRANT_RULES, RULE_NAMES
 from lib.schema import AUT0_REPO
 
@@ -1157,6 +1157,7 @@ _OPERATIONAL_METRICS = (
     "wasted-wakes",
     "productive-cost-usd",
     "wasted-cost-usd",
+    "estimated-cost-usd",
 )
 _ENGINE_METRICS = (
     "engine-grants-total",
@@ -2094,34 +2095,44 @@ def _wasted_wakes(
 
 def _spend_split(
     connection: sqlite3.Connection, tables: set[str], window: MetricWindow
-) -> tuple[MetricValue, MetricValue]:
+) -> tuple[MetricValue, MetricValue, MetricValue]:
     for table in ("jobs", "job_telemetry"):
         if table not in tables:
             missing = _missing(table)
-            return missing, missing
+            return missing, missing, missing
+    columns = _columns(connection, "job_telemetry")
+    flag = "t.cost_estimated" if "cost_estimated" in columns else "NULL"
+    unknown = "t.tokens_unknown" if "tokens_unknown" in columns else "NULL"
     clause, bounds = window.sql("j.created_at")
     productive = 0.0
     wasted = 0.0
-    for state, harness, cost_usd, t_in, t_cached, t_out in connection.execute(
-        "SELECT j.state, t.harness, t.cost_usd, t.tokens_in, t.tokens_cached, t.tokens_out "
+    estimated = 0.0
+    readings = connection.execute(
+        f"SELECT j.state, t.harness, t.cost_usd, {flag}, {unknown}, "
+        "t.tokens_in, t.tokens_cached, t.tokens_out "
         "FROM job_telemetry t JOIN jobs j ON j.id = t.job_id "
         f"WHERE {clause}",
         bounds,
-    ):
-        eff = effective_cost_usd(
+    )
+    for state, harness, cost_usd, cost_estimated, tokens_unknown, t_in, t_cached, t_out in readings:
+        cost = resolve_cost(
             str(harness or ""),
             cost_usd,
+            cost_estimated=cost_estimated,
+            tokens_unknown=tokens_unknown,
             tokens_in=_count(t_in),
             tokens_cached=_count(t_cached),
             tokens_out=_count(t_out),
         )
-        if eff is None:
+        if cost.cost_usd is None:
             continue
         if state in ("failed", "cancelled"):
-            wasted += eff
+            wasted += cost.cost_usd
         else:
-            productive += eff
-    return round(productive, 4), round(wasted, 4)
+            productive += cost.cost_usd
+        if cost.estimated:
+            estimated += cost.cost_usd
+    return round(productive, 4), round(wasted, 4), round(estimated, 4)
 
 
 def _operational_metrics(
@@ -2171,7 +2182,7 @@ def _operational_metrics(
         (),
     )
     wasted_wakes = _wasted_wakes(connection, tables, window)
-    productive_cost, wasted_cost = _spend_split(connection, tables, window)
+    productive_cost, wasted_cost, estimated_cost = _spend_split(connection, tables, window)
     return [
         ("poll-errors", poll_errors),
         ("stuck-jobs", stuck_jobs),
@@ -2183,6 +2194,7 @@ def _operational_metrics(
         ("wasted-wakes", wasted_wakes),
         ("productive-cost-usd", productive_cost),
         ("wasted-cost-usd", wasted_cost),
+        ("estimated-cost-usd", estimated_cost),
     ]
 
 
