@@ -196,6 +196,12 @@ def _printed(response: Response, read: ApiRead, first: bool, last: bool) -> str:
     return head + body
 
 
+def _rate_headers(response: Response) -> dict[str, str] | None:
+    return {
+        name.lower(): value for name, value in response.headers if name.lower().startswith("x-ratelimit-")
+    } or None
+
+
 def _is_json(response: Response) -> bool:
     return _JSON_TYPE.search(dict(response.headers).get("Content-Type", "")) is not None
 
@@ -453,14 +459,23 @@ class GitHubHttp:
             if token is None:
                 return None
             replayed = True
+            rate_headers = None
             while page is not None:
                 response, token, hit = self._fetch(page, account, token, deadline)
                 next_path = _next_path(response) if read.paginate else None
                 message = _error_message(response, read.body is not None)
                 stdout += _printed(response, read, first=page is read, last=next_path is None)
                 replayed = replayed and hit
+                if not hit:
+                    rate_headers = _rate_headers(response)
                 page = None if message or next_path is None else replace(read, path=next_path)
-            return GhResult(1 if message else 0, stdout, f"gh: {message}\n" if message else "", replayed=replayed)
+            return GhResult(
+                1 if message else 0,
+                stdout,
+                f"gh: {message}\n" if message else "",
+                replayed=replayed,
+                rate_headers=rate_headers,
+            )
         except TimeoutError:
             raise
         except socket.gaierror:

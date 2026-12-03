@@ -100,7 +100,6 @@ def emitting_run(workers: int, delays: list[float]) -> tuple[object, ...]:
             pass
         lane_clock.add_source(f"source {item}", 0.25)
         lane_clock.add_deferral(f"clock {item}")
-        lane_clock.note_core(5000 - item, 5000, WALL + 600)
         return item * 10
 
     clock.start()
@@ -120,6 +119,23 @@ def test_ordering_is_input_order_under_shuffled_latency() -> None:
     for seed in range(50):
         rng = random.Random(seed)
         assert emitting_run(6, [rng.uniform(0, 0.02) for _ in range(12)]) == sequential, seed
+
+
+def test_a_quota_note_lands_when_it_is_observed() -> None:
+    poller = source()
+    clock = CycleClock(wall=lambda: WALL, monotonic=lambda: 0.0)
+    poller.cycle_clock = clock
+
+    def read(item: int) -> None:
+        time.sleep(0.05 if item == 0 else 0.0)
+        poller.cycle_clock.add_call("GET route", "billed")
+        poller.cycle_clock.note_core(4990 - item, 5000, WALL + 600)
+
+    clock.start()
+    with clock.phase("tracked-read"):
+        poller.fan_out(range(2), read)
+
+    assert clock.end().endswith("; core 4990/5000 resets 10m")
 
 
 def test_one_items_exception_leaves_siblings_and_order() -> None:

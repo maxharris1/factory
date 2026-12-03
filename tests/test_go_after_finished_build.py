@@ -211,6 +211,14 @@ def test_a_later_job_clears_the_dedupe_dropped_flag(tmp_path: Path, recipient: s
     assert _attention(queue) == []
 
 
+def test_passed_to_driver_wake_does_not_clear_the_dedupe_dropped_flag(tmp_path: Path) -> None:
+    queue = flagged(tmp_path)
+
+    enqueue(queue, "passed-to-driver", "grok")
+
+    assert _attention(queue) == ["dedupe-dropped"]
+
+
 def test_a_workflow_state_change_clears_the_dedupe_dropped_flag(tmp_path: Path) -> None:
     queue = flagged(tmp_path)
 

@@ -593,10 +593,10 @@ def two_installations_end_line(read_workers: int) -> str:
     return cycle["end line"]
 
 
-def test_the_cycle_end_line_reports_the_last_read_installations_quota() -> None:
+def test_the_cycle_end_line_reports_the_most_constrained_installations_quota() -> None:
     serial = two_installations_end_line(1)
 
-    assert "core 4000/5000" in serial
+    assert "core 994/5000" in serial
     assert two_installations_end_line(6) == serial
 
 

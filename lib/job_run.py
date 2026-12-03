@@ -10,9 +10,11 @@ same process that runs the command:
   every 15 seconds, or a third of the job's timeout if that is shorter; an
   --interval override is capped at 30 seconds and at a third of the
   timeout, so a live job never looks stale: lib/job_state.py);
-* it stops for good on the first QueueError (the job was finished, failed or
-  timed out, e.g. by the command's own `orch job done`), and retries
-  transient storage errors at the next interval;
+* it stops for good on the first QueueError (the job was finished, failed,
+  cancelled or timed out, e.g. by the command's own `orch job done`), and
+  retries transient storage errors at the next interval; on JobCancelledError,
+  a local run stops its command (SIGTERM, then SIGKILL after the kill grace)
+  without starting one whose gate has not yet opened;
 * it stops when the command exits, and dies with this process, so no loop
   can outlive the job;
 * with a `Budget` (#199: the job's timeout_seconds, printed in the brief),
@@ -87,7 +89,7 @@ from lib.process_tree import (
     processes,
     scope_prefix,
 )
-from lib.queue import QueueError
+from lib.queue import JobCancelledError, QueueError
 from lib.remote import KEEPER
 
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
@@ -264,12 +266,18 @@ class Budget:
 
 class Heartbeat:
     def __init__(
-        self, beat: Beat, interval: float, log: Log, on_end: Callable[[], None] | None = None
+        self,
+        beat: Beat,
+        interval: float,
+        log: Log,
+        on_end: Callable[[], None] | None = None,
+        on_cancel: Callable[[], None] | None = None,
     ):
         self._beat = beat
         self._interval = interval
         self._log = log
         self._on_end = on_end
+        self._on_cancel = on_cancel
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="orch-heartbeat", daemon=True)
 
@@ -285,6 +293,13 @@ class Heartbeat:
         while not self._stop.wait(self._interval):
             try:
                 self._beat()
+            except JobCancelledError as exc:
+                if self._on_cancel is not None:
+                    self._on_cancel()
+                self._log(f"heartbeat stopped: {_one_line(exc)}")
+                if self._on_end is not None:
+                    self._on_end()
+                return
             except QueueError as exc:
                 self._log(f"heartbeat stopped: {_one_line(exc)}")
                 if self._on_end is not None:
@@ -353,7 +368,8 @@ def run(
     may use before its gate opens, so every descendant inherits the pin.
     """
     beat()
-    heartbeat = Heartbeat(beat, interval, log)
+    cancelled = threading.Event()
+    heartbeat = Heartbeat(beat, interval, log, on_cancel=cancelled.set)
     child: subprocess.Popen[bytes] | None = None
     keeper: subprocess.Popen[bytes] | None = None
     reader: threading.Thread | None = None
@@ -383,6 +399,9 @@ def run(
         if pending:
             log(f"not starting {argv[0]}: got signal {pending[0]}")
             return 128 + pending[0]
+        if cancelled.is_set():
+            log(f"not starting {argv[0]}: the job was cancelled")
+            return 128 + signal.SIGTERM
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -396,6 +415,12 @@ def run(
         except OSError as exc:
             log(f"not starting {argv[0]}: cannot start the session keeper: {_one_line(exc)}")
             return 127
+        if pending:
+            log(f"not starting {argv[0]}: got signal {pending[0]}")
+            return 128 + pending[0]
+        if cancelled.is_set():
+            log(f"not starting {argv[0]}: the job was cancelled")
+            return 128 + signal.SIGTERM
         spawn = list(argv)
         read_end = write_end = report_read = report_write = -1
         gated = started is not None or sys.platform == "darwin"
@@ -449,24 +474,30 @@ def run(
                 child.wait()
 
             try:
-                unstarted = _await_gate(child, report_read, budget, pending)
+                unstarted = _await_gate(child, report_read, budget, pending, cancelled)
             except BaseException:
                 unstart()
                 raise
             if unstarted is not None:
                 unstart()
                 log(f"not starting {argv[0]}: {unstarted}")
-                return 128 + pending[0] if pending else 127
+                if pending:
+                    return 128 + pending[0]
+                if unstarted == "the job was cancelled":
+                    return 128 + signal.SIGTERM
+                return 127
         scope = entered_scope(child.pid, tag, log) if prefix else None
         if gated and cpu_cap is not None:
             _cap_cpus(child.pid, tag, cpu_cap, log)
         if gated:
             gate = write_end
+            stopped_before_go = False
 
             def go() -> None:
-                nonlocal at_gate
+                nonlocal at_gate, stopped_before_go
                 at_gate = False
-                if pending:
+                if pending or cancelled.is_set():
+                    stopped_before_go = True
                     return
                 try:
                     os.write(gate, b"go\n")
@@ -493,11 +524,15 @@ def run(
                 os.close(report_read)
                 raise
             os.close(write_end)
-            if pending:
+            if pending or stopped_before_go:
                 os.close(report_read)
-                log(f"not starting {argv[0]}: got signal {pending[0]}")
+                if pending:
+                    log(f"not starting {argv[0]}: got signal {pending[0]}")
+                    child.wait()
+                    return 128 + pending[0]
+                log(f"not starting {argv[0]}: the job was cancelled")
                 child.wait()
-                return 128 + pending[0]
+                return 128 + signal.SIGTERM
             try:
                 said = os.read(report_read, 1)
             except BaseException:
@@ -516,7 +551,7 @@ def run(
                 child.send_signal(signum)
         tree = tree_of(scope)
         try:
-            code = _wait(child, budget, argv[0], log, tree, status)
+            code = _wait(child, budget, argv[0], log, tree, cancelled, status)
         finally:
             tree.end(log)
             child.wait()
@@ -591,11 +626,15 @@ def _subreaper(on: bool) -> bool | None:
 
 
 def _await_gate(
-    child: subprocess.Popen[bytes], report: int, budget: Budget | None, pending: list[int]
+    child: subprocess.Popen[bytes],
+    report: int,
+    budget: Budget | None,
+    pending: list[int],
+    cancelled: threading.Event,
 ) -> str | None:
     """None once the gate says "g", else why it never ran: systemd-run can exit
     long after spawn without exec'ing the gate (#1140 r1 f-1)."""
-    while not pending:
+    while not pending and not cancelled.is_set():
         left = None if budget is None else budget.remaining()
         if left == 0:
             assert budget is not None
@@ -606,7 +645,9 @@ def _await_gate(
             if os.read(report, 1) == b"g":
                 return None
             return f"the gate never started: its launcher exited {child.wait()}"
-    return f"got signal {pending[0]}"
+    if pending:
+        return f"got signal {pending[0]}"
+    return "the job was cancelled"
 
 
 def _past_budget(code: int, budget: Budget | None) -> int:
@@ -622,32 +663,41 @@ def _wait(
     name: str,
     log: Log,
     tree: Tree,
+    cancelled: threading.Event,
     status: int | None = None,
 ) -> int:
-    """The command's exit status, stopping it once the budget runs out.
-
-    Without `status` the command is the child, and this returns once it is
-    reaped. With `status` (#846, the macOS anchor's report pipe) the child is
-    the anchor, and this returns once the anchor reports the command's
-    status; past the budget, the SIGKILL goes to the whole tree in one round.
-    While it waits it tracks the child's process tree every TRACK_SECONDS.
-    """
     exited = _Exit(child, status)
+    was_cancelled = False
+    next_track = 0.0
     while True:
-        tree.track_if_listable()
-        timeout = TRACK_SECONDS if budget is None else min(TRACK_SECONDS, budget.remaining())
+        now = time.monotonic()
+        if now >= next_track:
+            tree.track_if_listable()
+            now = time.monotonic()
+            next_track = now + TRACK_SECONDS
+        timeout = 0.0 if cancelled.is_set() else min(max(0.0, next_track - now), 0.2)
+        if budget is not None:
+            timeout = min(timeout, budget.remaining())
         code = exited.wait(timeout)
         if code is not None:
             return code
+        if cancelled.is_set():
+            was_cancelled = True
+            break
         if budget is not None and budget.remaining() <= 0:
             break
-    assert budget is not None
-    budget.expired = True
-    log(f"{name} ran past its {budget.describe()}; stopping pid {child.pid} (SIGTERM)")
-    budget.signum = signal.SIGTERM
+    if was_cancelled:
+        log(f"job cancelled; stopping {name} (pid {child.pid}) (SIGTERM)")
+        grace_seconds = budget.grace if budget is not None else KILL_GRACE_SECONDS
+    else:
+        assert budget is not None
+        budget.expired = True
+        log(f"{name} ran past its {budget.describe()}; stopping pid {child.pid} (SIGTERM)")
+        budget.signum = signal.SIGTERM
+        grace_seconds = budget.grace
     tree.track_if_listable()
     child.send_signal(signal.SIGTERM)
-    grace = time.monotonic() + budget.grace
+    grace = time.monotonic() + grace_seconds
     while True:
         tree.track_if_listable()
         code = exited.wait(max(0.0, min(0.2, grace - time.monotonic())))
@@ -655,8 +705,10 @@ def _wait(
             return code
         if time.monotonic() >= grace:
             break
-    log(f"{name} (pid {child.pid}) ignored SIGTERM for {budget.grace:g}s; killing it (SIGKILL)")
-    budget.signum = signal.SIGKILL
+    log(f"{name} (pid {child.pid}) ignored SIGTERM for {grace_seconds:g}s; killing it (SIGKILL)")
+    if not was_cancelled:
+        assert budget is not None
+        budget.signum = signal.SIGKILL
     tree.track_if_listable()
     if status is None:
         child.kill()

@@ -18,7 +18,17 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib import heal, intake_pause, live_settings, role_router, routing_settings, settings_apply
+from lib import (
+    attention,
+    heal,
+    intake_pause,
+    item_owner,
+    live_settings,
+    role_router,
+    routing_settings,
+    settings_apply,
+)
+from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
@@ -152,6 +162,46 @@ class Box:
         rid = f"request-{self.count:04d}-abcdefghij"
         body = {"id": rid, "actor": actor, "requested_at": "2026-11-17T10:00:00Z",
                 "target": "intake", "expect": expect, "value": value, **extra}
+        path = self.spool / f"{rid}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        path.chmod(0o644)
+        return rid
+
+    def owner(
+        self,
+        op: str = "pass",
+        *,
+        repo: str = "maxharris1/factory",
+        ticket_id: str = "42",
+        subject: str = "wait",
+        expect: object = _OMIT,
+        note: object = _OMIT,
+        actor: str = "maxharris1",
+        omit: tuple[str, ...] = (),
+        **extra,
+    ) -> str:
+        self.count += 1
+        rid = f"request-{self.count:04d}-abcdefghij"
+        body: dict[str, object] = {
+            "id": rid,
+            "actor": actor,
+            "requested_at": "2026-11-17T10:00:00Z",
+            "target": "owner",
+            "op": op,
+            "repo": repo,
+            "ticket_id": ticket_id,
+            "subject": subject,
+            "expect": (
+                {"state": "waiting-max", "why": "question", "comment_id": "q-42"}
+                if expect is _OMIT
+                else expect
+            ),
+        }
+        if note is not _OMIT:
+            body["note"] = note
+        body.update(extra)
+        for key in omit:
+            body.pop(key, None)
         path = self.spool / f"{rid}.json"
         path.write_text(json.dumps(body), encoding="utf-8")
         path.chmod(0o644)
@@ -1707,3 +1757,279 @@ def test_a_spool_error_still_refreshes(tmp_path: Path, capsys) -> None:
     assert code == 1
     assert "spool unreadable" in capsys.readouterr().err
     assert _routing_live_row(db) == (NOW - 7 * 86400, NOW)
+
+
+def _owner_db(tmp_path: Path, *, ticket_id: str = "42") -> Path:
+    db = tmp_path / "owner-orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+
+    def connect() -> sqlite3.Connection:
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    StateSchema(state_path=db, connect=connect).initialize()
+    with closing(connect()) as connection:
+        connection.execute(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+            ("maxharris1/factory", ticket_id, NOW - 100),
+        )
+        connection.execute(
+            """
+            INSERT INTO ticket_state (
+                repo, ticket_id, gate_count, stuck, workflow_state, paused_question_id
+            ) VALUES (?, ?, 0, 0, 'waiting-max', 'q-42')
+            """,
+            ("maxharris1/factory", ticket_id),
+        )
+        connection.commit()
+    return db
+
+
+def _owner_pass_jobs(db: Path) -> list[tuple]:
+    with closing(sqlite3.connect(db)) as connection:
+        return list(
+            connection.execute(
+                "SELECT id, action, recipient, ticket_id, detail FROM jobs "
+                "WHERE action = 'passed-to-driver' ORDER BY created_at, id"
+            ).fetchall()
+        )
+
+
+def test_owner_pass_applies_without_touching_machines_claims_or_services(tmp_path: Path) -> None:
+    db = _owner_db(tmp_path)
+    box = Box(tmp_path, db=db)
+
+    def forbidden_claims():
+        raise AssertionError("owner requests must not take the claim lock")
+
+    box.applier = dataclasses.replace(box.applier, claims=forbidden_claims)
+    rid = box.owner("pass", note=f"go ahead with {TOKEN}")
+
+    (entry,) = box.run()
+
+    box.unchanged()
+    assert (
+        entry.id,
+        entry.actor,
+        entry.target,
+        entry.field,
+        entry.previous,
+        entry.new,
+        entry.result,
+        entry.error,
+    ) == (rid, "maxharris1", "owner", "pass", "approver", "driver", "applied", None)
+    assert settings_apply.describe(entry) == f'settings: {rid} applied owner.pass "approver" -> "driver"'
+    audit_text = (box.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
+    assert TOKEN not in audit_text
+    assert TOKEN not in settings_apply.describe(entry)
+
+    jobs = _owner_pass_jobs(db)
+    assert len(jobs) == 1
+    assert jobs[0][1:4] == ("passed-to-driver", "grok", "42")
+    assert TOKEN not in jobs[0][4]
+    with closing(sqlite3.connect(db)) as connection:
+        rec = item_owner.current_owner(connection, "maxharris1/factory", "42", item_owner.WAIT_SUBJECT)
+    assert rec is not None
+    assert rec.owner == "driver"
+    assert TOKEN not in rec.note
+
+
+def test_owner_pass_second_tab_refused_and_crash_replay_queues_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _owner_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    rid1 = box.owner("pass", note="first pass")
+
+    real_append = settings_apply.append_audit
+
+    def fail_once(path, entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(settings_apply, "append_audit", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        box.run()
+
+    assert len(_owner_pass_jobs(db)) == 1
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+
+    monkeypatch.setattr(settings_apply, "append_audit", real_append)
+    rid2 = box.owner("pass", note="second tab")
+
+    replayed, second = box.run()
+
+    box.unchanged()
+    assert (replayed.id, replayed.result, replayed.previous, replayed.new, replayed.error) == (
+        rid1,
+        "applied",
+        "approver",
+        "driver",
+        None,
+    )
+    assert (second.id, second.result, second.previous, second.new, second.error) == (
+        rid2,
+        "refused",
+        "driver",
+        "driver",
+        "already-passed",
+    )
+    assert (
+        settings_apply.describe(second)
+        == f'settings: {rid2} refused owner.pass "driver" -> "driver" (already-passed)'
+    )
+    assert len(_owner_pass_jobs(db)) == 1
+    assert box.run() == []
+
+
+def test_owner_pass_refuses_non_approver_without_leaking_actor_or_note(tmp_path: Path) -> None:
+    db = _owner_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    rid = box.owner("pass", actor=f"evil-{TOKEN}", note=f"secret-{TOKEN}")
+
+    (entry,) = box.run()
+
+    box.unchanged()
+    assert (entry.id, entry.actor, entry.result, entry.error, entry.target, entry.field) == (
+        rid,
+        "(other)",
+        "refused",
+        "not-approver",
+        "owner",
+        "pass",
+    )
+    audit_text = (box.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
+    assert TOKEN not in audit_text
+    assert TOKEN not in settings_apply.describe(entry)
+    assert _owner_pass_jobs(db) == []
+
+
+def test_owner_pass_refuses_missing_db_and_fails_corrupt_db(tmp_path: Path) -> None:
+    missing_db = tmp_path / "missing.db"
+    box_missing = Box(tmp_path / "m", db=missing_db)
+    rid_missing = box_missing.owner("pass")
+
+    (entry_missing,) = box_missing.run()
+
+    box_missing.unchanged()
+    assert not missing_db.exists()
+    assert (
+        entry_missing.id,
+        entry_missing.actor,
+        entry_missing.result,
+        entry_missing.error,
+        entry_missing.target,
+        entry_missing.field,
+    ) == (rid_missing, None, "refused", "no-orch-db", "owner", "pass")
+
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_text("not a sqlite database", encoding="utf-8")
+    box_corrupt = Box(tmp_path / "c", db=corrupt_db)
+    rid_corrupt = box_corrupt.owner("pass")
+
+    (entry_corrupt,) = box_corrupt.run()
+
+    box_corrupt.unchanged()
+    assert (
+        entry_corrupt.id,
+        entry_corrupt.actor,
+        entry_corrupt.result,
+        entry_corrupt.error,
+        entry_corrupt.target,
+        entry_corrupt.field,
+    ) == (rid_corrupt, None, "failed", "owner-db", "owner", "pass")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error"),
+    [
+        ({"extra": 1}, "bad-keys"),
+        ({"omit": ("expect",)}, "bad-keys"),
+        ({"op": "take"}, "bad-op"),
+        ({"subject": "other"}, "bad-subject"),
+        ({"subject": "flag:"}, "bad-subject"),
+        ({"note": 123}, "bad-note"),
+        ({"note": None}, "bad-note"),
+        ({"id": "different-request-id-0001"}, "id-not-file-name"),
+        ({"requested_at": "not-a-timestamp"}, "bad-requested_at"),
+        ({"repo": ""}, "bad-repo"),
+        ({"ticket_id": ""}, "bad-ticket_id"),
+    ],
+)
+def test_owner_pass_parse_errors_are_refused_cleanly(
+    tmp_path: Path, kwargs: dict[str, object], expected_error: str
+) -> None:
+    db = _owner_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    rid = box.owner(**kwargs)
+
+    (entry,) = box.run()
+
+    box.unchanged()
+    assert (entry.id, entry.result, entry.error) == (rid, "refused", expected_error)
+    assert _owner_pass_jobs(db) == []
+
+
+def test_owner_pass_dedupe_dropped_spool_preserves_flag_and_refuses_second_tab(
+    tmp_path: Path,
+) -> None:
+    db = _owner_db(tmp_path)
+    subject = item_owner.flag_subject(attention.DEDUPE_DROPPED)
+    with closing(sqlite3.connect(db)) as connection:
+        attention.raise_flag(
+            connection, ("maxharris1/factory", "42", attention.DEDUPE_DROPPED), "dropped", NOW - 20
+        )
+        item_owner.record_owner(
+            connection,
+            repo="maxharris1/factory",
+            ticket_id="42",
+            subject=subject,
+            owner="approver",
+            note="taking flag",
+            set_by="maxharris1",
+            set_at=NOW - 10,
+            request_id="req-take-dedupe-0001",
+        )
+        connection.commit()
+
+    box = Box(tmp_path, db=db)
+    rid1 = box.owner(
+        "pass",
+        subject=subject,
+        expect={"reason": attention.DEDUPE_DROPPED},
+        note="requeue dropped job",
+    )
+    rid2 = box.owner(
+        "pass",
+        subject=subject,
+        expect={"reason": attention.DEDUPE_DROPPED},
+        note="second tab",
+    )
+
+    first, second = box.run()
+
+    box.unchanged()
+    assert (first.id, first.result, first.error, first.previous, first.new) == (
+        rid1,
+        "applied",
+        None,
+        "approver",
+        "driver",
+    )
+    assert (second.id, second.result, second.error, second.previous, second.new) == (
+        rid2,
+        "refused",
+        "already-passed",
+        "driver",
+        "driver",
+    )
+    assert len(_owner_pass_jobs(db)) == 1
+    with closing(sqlite3.connect(db)) as connection:
+        flags = connection.execute(
+            "SELECT reason FROM needs_attention WHERE repo = 'maxharris1/factory' AND ticket_id = '42'"
+        ).fetchall()
+        current = item_owner.current_owner(connection, "maxharris1/factory", "42", subject)
+    assert flags == [(attention.DEDUPE_DROPPED,)]
+    assert current is not None
+    assert current.owner == "driver"
+    assert current.request_id == rid1

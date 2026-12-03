@@ -45,8 +45,9 @@ whose job is no longer running (done, failed or timed out) and whose
   tag (lib/remote.py). The check first fences the tag's launch, so one
   still in transit from a runner since lost can never start after it.
   Gone releases the slot. A worker still running
-  there with no runner on the box is an orphan: it is sent SIGTERM and the
-  slot is kept until a later poll finds it gone. An unreachable device, a
+  there with no runner on the box is an orphan: it is sent SIGTERM, then
+  SIGKILL after KILL_AFTER_SECONDS, and the slot is kept until a later poll
+  finds it gone. An unreachable device, a
   check that cannot tell, or a remote start with no recorded tag keeps
   the slot.
 
@@ -109,6 +110,7 @@ import contextlib
 import os
 import signal
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,6 +167,7 @@ SignIns = Callable[[MachinesConfig, float, bool], object]
 MemoryRead = Callable[[Device, bool], MemoryReading]
 
 DISK_CHECK_SECONDS = 60 * 60
+KILL_AFTER_SECONDS = 60
 _MEMORY_MARK = "#orch-memory"
 _LINUX_MEMORY = {"meminfo": "cat /proc/meminfo", "pressure/memory": "cat /proc/pressure/memory"}
 _DARWIN_MEMORY = {"memsize": "sysctl -n hw.memsize", "vm_stat": "vm_stat"}
@@ -298,6 +301,7 @@ class DeviceMonitor:
         device_wake: Callable[[MachinesConfig, float], object] | None = None,
         disk_wake: Callable[[MachinesConfig, float], object] | None = None,
         cgroup_root: Path = CGROUP_ROOT,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.pool = pool
         self.config = config
@@ -312,10 +316,12 @@ class DeviceMonitor:
         self.disk_wake = disk_wake
         self._disk_checked: float | None = None
         self.cgroup_root = cgroup_root
+        self.clock = clock
         self._memory_held: set[str] = set()
         self._memory_notes: dict[str, str] = {}
         self._stamp: str | None = None
         self._signed: tuple[float, str | None] | None = None
+        self._stop_signaled: dict[str, float] = {}
 
     def reload(self) -> None:
         """Adopt machines.yml again if it or its overlay changed since the last
@@ -430,6 +436,11 @@ class DeviceMonitor:
             self._remote(device, slots, now, lost_after, on_lost, released, stopped, lost)
             self._sweep_orphans(device, now, stopped, forgotten)
         self.pool.forget_health(keep=self.pool.used().keys())
+        if self._stop_signaled:
+            held_ids = {slot.placement.job_id for slot in self.pool.held()}
+            self._stop_signaled = {
+                job_id: since for job_id, since in self._stop_signaled.items() if job_id in held_ids
+            }
         return MonitorResult(tuple(released), tuple(stopped), tuple(lost), tuple(forgotten))
 
     def liveness(self, placement: Placement) -> Liveness:
@@ -591,9 +602,15 @@ class DeviceMonitor:
             answered = reached if answered is None else (answered or reached)
             if status == GONE:
                 self._release(slot, released)
+                self._stop_signaled.pop(placement.job_id, None)
                 held -= 1
-            elif status == RUNNING and stop_worker(self.transport, target):
-                stopped.append(placement.job_id)
+            elif status == RUNNING:
+                first = self._stop_signaled.get(placement.job_id)
+                kill = first is not None and self.clock() - first >= KILL_AFTER_SECONDS
+                if stop_worker(self.transport, target, kill=kill):
+                    if first is None:
+                        self._stop_signaled[placement.job_id] = self.clock()
+                    stopped.append(placement.job_id)
         if answered is None and held and probe is not None:
             answered = probe_device(self.transport, probe)
         failing_since = None

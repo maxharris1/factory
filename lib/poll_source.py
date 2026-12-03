@@ -869,6 +869,9 @@ def poller_http(config: OrchConfig, environ: Mapping[str, str]) -> GitHubHttp:
 
 
 class _ReplayedSink:
+    def __init__(self, records_failure: bool = False) -> None:
+        self._records_failure = records_failure
+
     def __set_name__(self, owner: type, name: str) -> None:
         self._name = f"_{name}"
 
@@ -879,7 +882,16 @@ class _ReplayedSink:
         effects = source._effects()
         if sink is None or effects is None:
             return sink
-        return lambda *args: effects.append(lambda: sink(*args))
+        if not self._records_failure:
+            return lambda *args: effects.append(lambda: sink(*args))
+
+        def record(repo: str, ticket_id: str, *rest: Any) -> None:
+            try:
+                sink(repo, ticket_id, *rest)
+            except Exception as exc:
+                source._record(repo, ticket_id, exc)
+
+        return lambda *args: effects.append(lambda: record(*args))
 
     def __set__(self, source: LivePollSource, sink: Any) -> None:
         setattr(source, self._name, sink)
@@ -904,7 +916,7 @@ class _ReplayedClock:
         self._effects.append(lambda: self._clock.add_deferral(reason))
 
     def note_core(self, remaining: int, limit: int, reset_epoch: float) -> None:
-        self._effects.append(lambda: self._clock.note_core(remaining, limit, reset_epoch))
+        self._clock.note_core(remaining, limit, reset_epoch)
 
     @contextmanager
     def source(self, name: str) -> Iterator[None]:
@@ -962,7 +974,7 @@ class _OrderedReads:
 class LivePollSource:
     error_sink = _ReplayedSink()
     warning_sink = _ReplayedSink()
-    terminal_sink = _ReplayedSink()
+    terminal_sink = _ReplayedSink(records_failure=True)
 
     def __init__(
         self,
@@ -1037,8 +1049,7 @@ class LivePollSource:
         self._closed_reads: set[tuple[str, str]] = set()
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
-        # Each account's newest window as a serial walk would have noted it.
-        self._noted_windows: dict[Account, RateWindow] = {}
+        self._reported: dict[Account, tuple[RateWindow, int]] = {}
         self._throttled = False
         self._floor_lifted: dict[Account, int] = {}
         self._read_seq = 0
@@ -1322,82 +1333,91 @@ class LivePollSource:
         """Open PRs that may start tracking; exclude, (repo lowercased, PR
         number) pairs already tracked, are skipped unread (#108: a tracked
         PR is read by tracked_tickets on its own cadence)."""
+        projects = [
+            project
+            for project in self.config.projects
+            if not project.linear_project_ids
+        ]
         tickets: list[TrackedTicket] = []
-        for project in self.config.projects:
-            if project.linear_project_ids:
-                continue
+        for outcome in self.fan_out(
+            projects,
+            lambda project: self._project_candidates(project, label_prefix, exclude),
+        ):
+            if isinstance(outcome, Exception):
+                raise outcome
+            tickets.extend(outcome)
+        return tuple(tickets)
+
+    def _project_candidates(
+        self,
+        project: Project,
+        label_prefix: str,
+        exclude: frozenset[tuple[str, str]],
+    ) -> list[TrackedTicket]:
+        tickets: list[TrackedTicket] = []
+        try:
+            factory = self._factory(project)
+        except Exception as exc:
+            self._record(project.repo, "-", exc)
+            return []
+        if factory.tickets != "github":
+            return []
+        endpoint = f"repos/{project.repo}/issues?state=open&per_page=100"
+        try:
+            pages = self._gh_list(endpoint)
+        except Exception as exc:
+            self._record(project.repo, "-", exc)
+            return []
+        listed: set[str] = set()
+        for item in pages:
             try:
-                factory = self._factory(project)
+                raw_items = _array(item, "GitHub issue page")
             except Exception as exc:
                 self._record(project.repo, "-", exc)
                 continue
-            if factory.tickets != "github":
-                continue
-            endpoint = f"repos/{project.repo}/issues?state=open&per_page=100"
-            try:
-                pages = self._gh_list(endpoint)
-            except Exception as exc:
-                self._record(project.repo, "-", exc)
-                continue
-            listed: set[str] = set()
-            for item in pages:
+            for raw in raw_items:
                 try:
-                    raw_items = _array(item, "GitHub issue page")
+                    issue = _object(raw, "GitHub issue")
+                    if "pull_request" not in issue:
+                        continue
+                    labelled = _has_label(issue.get("labels"), label_prefix)
+                    if not labelled and not project.ready_starts_review:
+                        continue
+                    number = str(
+                        _positive_int(issue.get("number"), "issue number")
+                    )
+                    listed.add(number)
+                    if (project.repo.lower(), number) in exclude:
+                        continue
+                    comments = (
+                        None
+                        if labelled
+                        else self._comments_for(project.repo, number, issue)
+                    )
+                    if comments is not None and not _has_ready(comments):
+                        continue
+                    ticket = self._github_ticket(
+                        project,
+                        factory,
+                        number,
+                        comments=comments,
+                        listed=issue,
+                    )
+                    if not labelled:
+                        ticket = replace(ticket, admitted_by_ready=True)
+                    tickets.append(ticket)
                 except Exception as exc:
-                    self._record(project.repo, "-", exc)
-                    continue
-                for raw in raw_items:
-                    try:
-                        issue = _object(raw, "GitHub issue")
-                        if "pull_request" not in issue:
-                            continue
-                        # Issue #59: a ready_starts_review project builds its
-                        # PRs outside the queue, so nothing writes the
-                        # orch:state/ label before tracking starts. Its open
-                        # PRs are candidates on a parseable ready;
-                        # Dispatcher._starts_tracking then admits them only
-                        # on a trusted builder ready naming the PR head
-                        # (admitted_by_ready: a Grok brief/go does not count). Other projects stay label-only and
-                        # pay no comment read here.
-                        labelled = _has_label(issue.get("labels"), label_prefix)
-                        if not labelled and not project.ready_starts_review:
-                            continue
-                        number = str(
-                            _positive_int(issue.get("number"), "issue number")
-                        )
-                        listed.add(number)
-                        if (project.repo.lower(), number) in exclude:
-                            continue
-                        comments = (
-                            None
-                            if labelled
-                            else self._comments_for(project.repo, number, issue)
-                        )
-                        if comments is not None and not _has_ready(comments):
-                            continue
-                        ticket = self._github_ticket(
-                            project,
-                            factory,
-                            number,
-                            comments=comments,
-                            listed=issue,
-                        )
-                        if not labelled:
-                            # Not cached: the flag describes this
-                            # discovery, not the PR snapshot.
-                            ticket = replace(ticket, admitted_by_ready=True)
-                        tickets.append(ticket)
-                    except Exception as exc:
-                        if isinstance(exc, _TerminalTicket):
-                            continue
-                        ticket_id = _ticket_hint(raw)
-                        self._record(project.repo, ticket_id, exc)
+                    if isinstance(exc, _TerminalTicket):
+                        continue
+                    ticket_id = _ticket_hint(raw)
+                    self._record(project.repo, ticket_id, exc)
+        with self._state_lock:
             self._candidate_comments = {
                 key: held
                 for key, held in self._candidate_comments.items()
                 if key[0] != project.repo.lower() or key[1] in listed
             }
-        return tuple(tickets)
+        return tickets
 
     def _comments_for(
         self, repo: str, number: str, issue: dict[str, Any]
@@ -1410,7 +1430,8 @@ class LivePollSource:
             return held[2]
         comments = self.github.list_comments(repo, number)
         if valid:
-            self._candidate_comments[key] = (*stamp, comments)
+            with self._state_lock:
+                self._candidate_comments[key] = (*stamp, comments)
         return comments
 
     @contextmanager
@@ -3332,6 +3353,7 @@ class LivePollSource:
         call = list(argv)
         name = _gh_source(call)
         began = self.clock()
+        sent_at = self._next_seq()
         try:
             result = self.gh_runner(call, timeout)
         except subprocess.TimeoutExpired:
@@ -3342,7 +3364,7 @@ class LivePollSource:
                 self.cycle_clock.add_source(name, self.clock() - began)
         route = _call_route(call)
         kind = "graphql" if route.endswith(" graphql") else "billed"
-        self._spend(kind, 1, LOGIN)
+        self._spend(kind, 1, LOGIN, sent_at)
         if self.cycle_clock is not None:
             self.cycle_clock.add_call(route, kind)
         return result
@@ -3411,6 +3433,10 @@ class LivePollSource:
                     f"shedding {clock.open_phase} reads: GitHub core "
                     f"{window.remaining}/{window.limit} left"
                 )
+            return self._next_seq()
+
+    def _next_seq(self) -> int:
+        with self._state_lock:
             seq = self._read_seq
             self._read_seq += 1
             return seq
@@ -3427,13 +3453,6 @@ class LivePollSource:
             raise subprocess.TimeoutExpired(forked, timeout)
         return self.gh_runner(forked, left)
 
-    def _note_core(self, account: Account, observed: RateWindow) -> None:
-        with self._state_lock:
-            window = _merged_window(self._noted_windows.get(account), observed)
-            self._noted_windows[account] = window
-            if self._cycle_clock is not None:
-                self._cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
-
     def _for_reads(self, argv: list[str], account: Account) -> list[str]:
         if account is LOGIN:
             return list(argv)
@@ -3444,7 +3463,7 @@ class LivePollSource:
     ) -> None:
         route = _call_route(argv)
         status = _status_code(result.stderr)
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(result.rate_headers or {})
         if result.stdout.startswith("HTTP/"):
             try:
                 status, headers, _ = _included_response(result.stdout)
@@ -3459,23 +3478,23 @@ class LivePollSource:
             )
         else:
             replayed = result.replayed
-        own = _rate_window(
-            headers.get("x-ratelimit-limit"),
-            headers.get("x-ratelimit-remaining"),
-            headers.get("x-ratelimit-reset"),
-        )
+        own = None
+        if headers.get("x-ratelimit-resource", "core") == "core":
+            own = _rate_window(
+                headers.get("x-ratelimit-limit"),
+                headers.get("x-ratelimit-remaining"),
+                headers.get("x-ratelimit-reset"),
+            )
         kind = _call_kind(route, status, replayed)
         requests = _request_count(argv, result)
         with self._state_lock:
             if own is not None:
-                window = _merged_window(self._rate_windows.get(account), own)
-                self._rate_windows[account] = window
+                self._report(account, own, seq)
                 self._restore_floor(account, seq)
-                self._apply(functools.partial(self._note_core, account, window))
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind, requests)
             if own is None:
-                self._spend(kind, requests, account)
+                self._spend(kind, requests, account, seq)
             if result.returncode == 0 or not rate_limited(status, result.stdout, result.stderr):
                 self._throttled = False
                 return
@@ -3558,13 +3577,33 @@ class LivePollSource:
             self._secondary_calm_at[account] = now + wait + SECONDARY_BACKOFF_MAX_SECONDS
         return wait, "secondary"
 
-    def _spend(self, kind: CallKind, requests: int, account: Account) -> None:
+    def _report(self, account: Account, window: RateWindow, sent_at: int) -> None:
+        reported = self._reported.get(account)
+        if reported is None or _newer_window(reported[0], window):
+            self._reported[account] = (window, sent_at)
+            self._rate_windows[account] = window
+            self._note_core()
+
+    def _spend(self, kind: CallKind, requests: int, account: Account, sent_at: int) -> None:
+        """Charge a read GitHub reported no quota for, unless the newest
+        report came from a request sent after it. GitHub counts a request when
+        it arrives, so that report already includes this one."""
         with self._state_lock:
             window = self._live_window(account)
-            if kind == "billed" and window is not None:
-                self._rate_windows[account] = replace(
-                    window, remaining=max(window.remaining - requests, 0)
-                )
+            reported = self._reported.get(account)
+            if kind != "billed" or window is None or (reported is not None and sent_at < reported[1]):
+                return
+            self._rate_windows[account] = replace(
+                window, remaining=max(window.remaining - requests, 0)
+            )
+            self._note_core()
+
+    def _note_core(self) -> None:
+        windows = [w for w in map(self._live_window, self._rate_windows) if w is not None]
+        if self.cycle_clock is None or not windows:
+            return
+        window = min(windows, key=lambda w: (w.remaining, w.reset_epoch))
+        self.cycle_clock.note_core(window.remaining, window.limit, window.reset_epoch)
 
     def pacing(self, base_interval: float, recent_billed: int, cycle_seconds: float) -> Pacing:
         with self._state_lock:
@@ -3590,6 +3629,7 @@ class LivePollSource:
     def _probe_rate_window(self, account: Account) -> None:
         read = [*self.gh, "api", "rate_limit"]
         forked = self._for_reads(read, account)
+        sent_at = self._next_seq()
         if account is not LOGIN:
             # rate_limit names no owner, so the helper takes it from GH_REPO.
             forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
@@ -3608,7 +3648,7 @@ class LivePollSource:
         window = _rate_window(core.get("limit"), core.get("remaining"), core.get("reset"))
         if window is not None:
             with self._state_lock:
-                self._rate_windows[account] = _merged_window(self._rate_windows.get(account), window)
+                self._report(account, window, sent_at)
 
     def _timed(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.source(name)
@@ -3842,14 +3882,10 @@ def _rate_window(limit: object, remaining: object, reset: object) -> RateWindow 
         return None
 
 
-def _merged_window(old: RateWindow | None, new: RateWindow) -> RateWindow:
-    if (
-        old is None
-        or new.reset_epoch > old.reset_epoch
-        or (new.reset_epoch == old.reset_epoch and new.remaining < old.remaining)
-    ):
-        return new
-    return old
+def _newer_window(old: RateWindow, new: RateWindow) -> bool:
+    return new.reset_epoch > old.reset_epoch or (
+        new.reset_epoch == old.reset_epoch and new.remaining < old.remaining
+    )
 
 
 def _included_response(text: str) -> tuple[int, dict[str, str], str]:
