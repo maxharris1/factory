@@ -385,13 +385,17 @@ class PollMixin:
         self, reader: FollowupReadClient
     ) -> Callable[[str], FollowupWriteClient | None]:
         def resolve(repo: str) -> FollowupWriteClient | None:
+            key = repo.lower()
+            if self.wake_routes and key not in self.wake_routes:
+                return None
             if self.followup_writer is not None:
                 return self.followup_writer
             if isinstance(self.review_actions, Mapping):
-                action = self.review_actions.get(repo.lower())
-                if isinstance(action, FollowupWriteClient):
-                    return action
-            elif isinstance(self.review_actions, FollowupWriteClient):
+                for configured, action in self.review_actions.items():
+                    if configured.lower() == key:
+                        return action if isinstance(action, FollowupWriteClient) else None
+                return None
+            if isinstance(self.review_actions, FollowupWriteClient):
                 return self.review_actions
             if isinstance(reader, FollowupWriteClient):
                 return reader

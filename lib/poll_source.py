@@ -233,6 +233,7 @@ LINEAR_OPEN_ISSUES_COMPLEXITY = 250
 LINEAR_STATES_PAGE = 100
 LINEAR_COMMENTS_MAX_PAGES = 20
 LINEAR_OPEN_ISSUES_MAX_PAGES = 100
+LINEAR_OPEN_INVENTORY_TTL_SECONDS = 24 * 60 * 60
 BRANCH_LOOKUPS_PER_REPO = 10
 ORCHESTRATOR = "grok-bot"
 RISKY_PATH = re.compile(r"migration|realtime")
@@ -537,6 +538,16 @@ _TrackedRead = TrackedTicket | None | Literal["deferred"]
 class _ReadBudget(threading.local):
     deadline: float | None = None
     spent: bool = False
+
+
+@dataclass
+class _LinearOpenInventory:
+    project_ids: tuple[str, ...]
+    updated_at: float
+    after: str | None = None
+    pages: int = 0
+    seen_cursors: set[str] = field(default_factory=set)
+    tickets: dict[Ref, OpenTicketRef] = field(default_factory=dict)
 
 
 @dataclass
@@ -1126,6 +1137,7 @@ class LivePollSource:
         self._linear_discovery_spent = 0
         self._linear_lane: LinearLane = "other"
         self._linear_candidate_cursor: tuple[str, str] | None = None
+        self._linear_open_inventory: _LinearOpenInventory | None = None
         self._linear_tracked_cursor: tuple[str, str] | None = None
         self._linear_states_cursor: tuple[str, int] | None = None
         self._cycle_errors: list[tuple[str, str, str]] = []
@@ -2173,59 +2185,83 @@ class LivePollSource:
             for project_id in sorted(project.linear_project_ids)
         }
         if not projects:
+            self._linear_open_inventory = None
             return ()
         project_ids = tuple(projects)
-        after: str | None = None
-        pages = 0
-        seen_cursors: set[str] = set()
-        tickets: dict[Ref, OpenTicketRef] = {}
-        while True:
-            document = self._linear_request(
-                {
-                    "query": LINEAR_OPEN_ISSUES_QUERY,
-                    "variables": {
-                        "first": 100,
-                        "after": after,
-                        "projects": project_ids,
-                    },
-                }
-            )
-            pages += 1
-            connection = _object(
-                _object(document.get("data"), "Linear data").get("issues"),
-                "Linear issues",
-            )
-            for item in _array(connection.get("nodes"), "Linear open issue nodes"):
-                raw = _object(item, "Linear open issue")
-                identifier = raw.get("identifier")
-                if not isinstance(identifier, str) or not identifier.strip():
-                    raise PollSourceError("Linear open issue has no identifier")
-                project_obj = _object(raw.get("project"), "Linear open issue project")
-                project_id = project_obj.get("id")
-                if not isinstance(project_id, str) or project_id not in projects:
-                    raise PollSourceError("Linear open issue project is not configured")
-                description = raw.get("description")
-                if description is not None and not isinstance(description, str):
-                    raise PollSourceError("Linear open issue description is not readable")
-                key = identifier.strip()
-                ref = Ref("linear", projects[project_id].repo.lower(), key)
-                if ref in tickets:
-                    raise PollSourceError(f"Linear open issue {key} is listed twice")
-                tickets[ref] = OpenTicketRef(ref, "" if description is None else description)
-            page = _object(connection.get("pageInfo"), "Linear open issues pageInfo")
-            has_next = page.get("hasNextPage")
-            if not isinstance(has_next, bool):
-                raise PollSourceError("Linear open issues hasNextPage is not boolean")
-            if not has_next:
-                break
-            if pages >= LINEAR_OPEN_ISSUES_MAX_PAGES:
-                raise PollSourceError("Linear open issues exceeded page limit")
-            cursor = page.get("endCursor")
-            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-                raise PollSourceError("Linear open issues pagination has no valid endCursor")
-            seen_cursors.add(cursor)
-            after = cursor
-        return tuple(tickets.values())
+        now = self.clock()
+        inventory = self._linear_open_inventory
+        if (
+            inventory is None
+            or inventory.project_ids != project_ids
+            or now - inventory.updated_at > LINEAR_OPEN_INVENTORY_TTL_SECONDS
+        ):
+            inventory = _LinearOpenInventory(project_ids=project_ids, updated_at=now)
+            self._linear_open_inventory = inventory
+        try:
+            while True:
+                document = self._linear_request(
+                    {
+                        "query": LINEAR_OPEN_ISSUES_QUERY,
+                        "variables": {
+                            "first": 100,
+                            "after": inventory.after,
+                            "projects": project_ids,
+                        },
+                    }
+                )
+                connection = _object(
+                    _object(document.get("data"), "Linear data").get("issues"),
+                    "Linear issues",
+                )
+                page_tickets: dict[Ref, OpenTicketRef] = {}
+                for item in _array(connection.get("nodes"), "Linear open issue nodes"):
+                    raw = _object(item, "Linear open issue")
+                    identifier = raw.get("identifier")
+                    if not isinstance(identifier, str) or not identifier.strip():
+                        raise PollSourceError("Linear open issue has no identifier")
+                    project_obj = _object(raw.get("project"), "Linear open issue project")
+                    project_id = project_obj.get("id")
+                    if not isinstance(project_id, str) or project_id not in projects:
+                        raise PollSourceError("Linear open issue project is not configured")
+                    description = raw.get("description")
+                    if description is not None and not isinstance(description, str):
+                        raise PollSourceError("Linear open issue description is not readable")
+                    key = identifier.strip()
+                    ref = Ref("linear", projects[project_id].repo.lower(), key)
+                    if ref in page_tickets or ref in inventory.tickets:
+                        raise PollSourceError(f"Linear open issue {key} is listed twice")
+                    page_tickets[ref] = OpenTicketRef(
+                        ref, "" if description is None else description
+                    )
+                page = _object(connection.get("pageInfo"), "Linear open issues pageInfo")
+                has_next = page.get("hasNextPage")
+                if not isinstance(has_next, bool):
+                    raise PollSourceError("Linear open issues hasNextPage is not boolean")
+                if not has_next:
+                    inventory.tickets.update(page_tickets)
+                    self._linear_open_inventory = None
+                    return tuple(inventory.tickets.values())
+                if inventory.pages + 1 >= LINEAR_OPEN_ISSUES_MAX_PAGES:
+                    raise PollSourceError("Linear open issues exceeded page limit")
+                cursor = page.get("endCursor")
+                if (
+                    not isinstance(cursor, str)
+                    or not cursor
+                    or cursor in inventory.seen_cursors
+                ):
+                    raise PollSourceError("Linear open issues pagination has no valid endCursor")
+                inventory.tickets.update(page_tickets)
+                inventory.pages += 1
+                inventory.seen_cursors.add(cursor)
+                inventory.after = cursor
+                inventory.updated_at = self.clock()
+        except RetryablePollSourceError:
+            if inventory.pages == 0:
+                self._linear_open_inventory = None
+            raise
+        except BaseException:
+            self._linear_open_inventory = None
+            raise
 
     def _linear_issues(
         self,

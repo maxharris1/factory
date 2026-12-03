@@ -12,7 +12,7 @@ from lib.brief import render_brief
 from lib.commands.poll import _runtime as poll_runtime
 from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.schema import StateSchema
-from lib.dispatch.types import Comment, TrackedTicket
+from lib.dispatch.types import Comment, TicketRef, TrackedTicket
 from lib.dispatcher import Dispatcher, PollLoop
 from lib.eval_report import build_metrics
 from lib.factory_md import FactoryConfig, parse_factory_context
@@ -394,6 +394,8 @@ def _snapshot(
     created_at: float = STALE_AT,
     author: str | None = "factory-bot",
     author_type: str | None = "User",
+    closed_by: str | None = None,
+    closed_by_type: str | None = None,
 ) -> FollowupIssueSnapshot:
     default_title, default_body, _ = _followup_payload(repo=repo)
     return FollowupIssueSnapshot(
@@ -407,6 +409,8 @@ def _snapshot(
         created_at=created_at,
         author=author,
         author_type=author_type,
+        closed_by=closed_by,
+        closed_by_type=closed_by_type,
     )
 
 
@@ -423,6 +427,8 @@ def _issue_json(
     author_type: str | None = "User",
     is_pr: bool = False,
     comments: int = 0,
+    closed_by: str | None = None,
+    closed_by_type: str | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "number": number,
@@ -434,6 +440,7 @@ def _issue_json(
         "repository_url": f"https://api.github.com/repos/{repo}",
         "user": None if author is None else {"login": author, "type": author_type},
         "comments": comments,
+        "closed_by": None if closed_by is None else {"login": closed_by, "type": closed_by_type},
     }
     if is_pr:
         payload["pull_request"] = {"url": f"https://api.github.com/repos/{repo}/pulls/{number}"}
@@ -2165,6 +2172,8 @@ class _FakeFollowupClient(_FakeReader):
                 author=snap.author,
                 author_type=snap.author_type,
                 comment_count=len(existing),
+                closed_by=snap.closed_by,
+                closed_by_type=snap.closed_by_type,
             )
         self.posted_comments.append((repo.lower(), number, body, marker))
         return comment_id
@@ -2191,6 +2200,8 @@ class _FakeFollowupClient(_FakeReader):
                 author=snap.author,
                 author_type=snap.author_type,
                 comment_count=snap.comment_count,
+                closed_by=self.writer_login,
+                closed_by_type=self.writer_type,
             )
 
 
@@ -2437,6 +2448,8 @@ def test_sweep_crash_recovery_after_comment_and_after_close_including_github_act
                 body=r_body,
                 author="shared-ops",
                 author_type="User",
+                closed_by="shared-ops",
+                closed_by_type="User",
             )
         },
         comments={
@@ -2841,6 +2854,7 @@ def test_dispatcher_weekly_sweep_runs_without_active_prs_enforces_all_guards_and
     titles_bodies: dict[int, tuple[str, str]] = {}
     gh_calls: list[tuple[str, ...]] = []
     posted: list[tuple[int, str]] = []
+    comments_by_issue: dict[int, list[dict[str, object]]] = {}
     closed: list[int] = []
     closed_set: set[int] = set()
 
@@ -2852,7 +2866,9 @@ def test_dispatcher_weekly_sweep_runs_without_active_prs_enforces_all_guards_and
                 title=titles_bodies[300][0],
                 body=titles_bodies[300][1],
                 created_at=STALE_AT,
-                comments=1 if 300 in closed_set else 0,
+                comments=len(comments_by_issue.get(300, ())),
+                closed_by="factory-bot" if 300 in closed_set else None,
+                closed_by_type="User" if 300 in closed_set else None,
             ),
             301: _issue_json(
                 number=301,
@@ -2860,7 +2876,9 @@ def test_dispatcher_weekly_sweep_runs_without_active_prs_enforces_all_guards_and
                 title=titles_bodies[301][0],
                 body=titles_bodies[301][1],
                 created_at=STALE_AT + 1,
-                comments=1 if 301 in closed_set else 0,
+                comments=len(comments_by_issue.get(301, ())),
+                closed_by="factory-bot" if 301 in closed_set else None,
+                closed_by_type="User" if 301 in closed_set else None,
             ),
             302: _issue_json(
                 number=302,
@@ -2960,12 +2978,22 @@ def test_dispatcher_weekly_sweep_runs_without_active_prs_enforces_all_guards_and
             ]
             return GhResult(0, json.dumps(p1) + "\n" + json.dumps(p2), "")
         if len(args) == 2 and args[0] == "--paginate" and args[1].endswith("/comments?per_page=100"):
-            return GhResult(0, "[]", "")
+            num = int(args[1].split("/")[-2])
+            return GhResult(0, json.dumps(comments_by_issue.get(num, [])), "")
         if args[:2] == ("-X", "POST") and args[2].endswith("/comments"):
             num = int(args[2].split("/")[-2])
             body = args[4].removeprefix("body=")
             posted.append((num, body))
-            return GhResult(0, json.dumps({"id": 900 + len(posted)}), "")
+            cid = 900 + len(posted)
+            comments_by_issue.setdefault(num, []).append(
+                {
+                    "id": cid,
+                    "user": {"login": "factory-bot", "type": "User"},
+                    "body": body,
+                    "created_at": _iso(now[0]),
+                }
+            )
+            return GhResult(0, json.dumps({"id": cid}), "")
         if args[:2] == ("-X", "PATCH") and args[2].startswith(f"repos/{REPO}/issues/"):
             num = int(args[2].rsplit("/", 1)[1])
             closed.append(num)
@@ -3258,3 +3286,706 @@ def test_live_poll_source_open_linear_tickets_paginates_and_fails_closed(tmp_pat
         assert rt_dispatcher.followup_open_tickets == rt_source.open_linear_tickets
     finally:
         rt_source.close()
+
+
+def test_sweep_rechecks_eligibility_after_notice_post_before_closing_via_github_actions(
+    tmp_path: Path,
+) -> None:
+    def run_race(case_name: str, mutate_on_post: object) -> tuple[FollowupSweepResult, dict[str, object], Path]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        followups, db_path, _port = _make_sweep_followups(case_dir, now=NOW)
+        title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+        state: dict[str, object] = {
+            "state": "open",
+            "labels": [],
+            "comments": [],
+            "closed_by": None,
+            "posts": 0,
+            "patches": 0,
+        }
+
+        def runner(argv: Sequence[str], timeout: float) -> GhResult:
+            assert timeout > 0
+            rest = tuple(argv[len(GH) :])
+            assert rest[0] == "api"
+            args = rest[1:]
+            if args == ("user",):
+                return GhResult(0, json.dumps({"login": "factory-bot"}), "")
+            if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+                open_list = [] if state["state"] != "open" else [{"number": 300, "body": body}]
+                return GhResult(0, json.dumps(open_list), "")
+            if args == (f"repos/{REPO}/issues/300",):
+                payload = _issue_json(
+                    number=300,
+                    state=str(state["state"]),
+                    title=title,
+                    body=body,
+                    labels=tuple(state["labels"]),
+                    created_at=STALE_AT,
+                    author="factory-bot",
+                    author_type="User",
+                    comments=len(state["comments"]),
+                )
+                payload["closed_by"] = state["closed_by"]
+                return GhResult(0, json.dumps(payload), "")
+            if args == ("--paginate", f"repos/{REPO}/issues/300/comments?per_page=100"):
+                return GhResult(0, json.dumps(state["comments"]), "")
+            if args[:3] == ("-X", "POST", f"repos/{REPO}/issues/300/comments"):
+                state["posts"] = int(state["posts"]) + 1
+                posted_body = args[4].removeprefix("body=")
+                cid = 900 + int(state["posts"])
+                state["comments"].append(
+                    {
+                        "id": cid,
+                        "user": {"login": "factory-bot", "type": "User"},
+                        "body": posted_body,
+                        "created_at": _iso(NOW),
+                    }
+                )
+                assert callable(mutate_on_post)
+                mutate_on_post(state)
+                return GhResult(0, json.dumps({"id": cid}), "")
+            if args[:3] == ("-X", "PATCH", f"repos/{REPO}/issues/300"):
+                state["patches"] = int(state["patches"]) + 1
+                state["state"] = "closed"
+                state["closed_by"] = {"login": "factory-bot", "type": "User"}
+                return GhResult(0, json.dumps({"state": "closed"}), "")
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        actions = GitHubReviewActions(runner=runner)
+        result = followups.sweep(actions, actions, now=NOW)
+        return result, state, db_path
+
+    def add_ready(state: dict[str, object]) -> None:
+        state["labels"].append("factory:ready")
+
+    res_ready, state_ready, db_ready = run_race("race-ready", add_ready)
+    assert res_ready.closed == ()
+    assert res_ready.reconciled == ()
+    assert [(d.group.issue_number, d.reason) for d in res_ready.preserved] == [(300, "promotion-label")]
+    assert state_ready["state"] == "open"
+    assert state_ready["patches"] == 0
+    assert _filing_statuses(db_ready) == [("42", "1001", 300, "commented")]
+
+    def add_human_comment(state: dict[str, object]) -> None:
+        state["comments"].append(
+            {
+                "id": 999,
+                "user": {"login": "alice", "type": "User"},
+                "body": "Keeping this open for next sprint.",
+                "created_at": _iso(NOW + 1),
+            }
+        )
+
+    res_human, state_human, db_human = run_race("race-human", add_human_comment)
+    assert res_human.closed == ()
+    assert res_human.reconciled == ()
+    assert [(d.group.issue_number, d.reason) for d in res_human.preserved] == [(300, "human-comment")]
+    assert state_human["state"] == "open"
+    assert state_human["patches"] == 0
+    assert _filing_statuses(db_human) == [("42", "1001", 300, "commented")]
+
+    def manual_close(state: dict[str, object]) -> None:
+        state["state"] = "closed"
+        state["closed_by"] = {"login": "alice", "type": "User"}
+
+    res_closed, state_closed, db_closed = run_race("race-closed", manual_close)
+    assert res_closed.closed == ()
+    assert res_closed.reconciled == ()
+    assert [(d.group.issue_number, d.reason) for d in res_closed.preserved] == [(300, "closed")]
+    assert state_closed["patches"] == 0
+    assert _filing_statuses(db_closed) == [("42", "1001", 300, "commented")]
+
+
+def test_live_poll_source_open_linear_tickets_resumes_across_cycles_for_large_inventories(
+    tmp_path: Path,
+) -> None:
+    def make_linear_config(case_dir: Path) -> object:
+        orch_yml = case_dir / "orch.yml"
+        orch_yml.write_text(
+            "poll_seconds: 60\n"
+            "linear:\n"
+            "  api_key_env: LINEAR_KEY\n"
+            "trusted_logins:\n"
+            "  factory-bot: [grok-bot]\n"
+            "trusted_linear_users:\n"
+            "  linear:user-1: [grok-bot]\n"
+            "projects:\n"
+            f"  - repo: {REPO}\n"
+            f"  - repo: {OTHER_REPO}\n"
+            "    linear_project_ids: [proj-1]\n",
+            encoding="utf-8",
+        )
+        config, findings = load_orch_yml(orch_yml)
+        assert config is not None
+        assert [f for f in findings if f.severity == "error"] == []
+        return config
+
+    def run_inventory_case(
+        name: str,
+        *,
+        total_issues: int,
+        last_description: str = "",
+        ordinary_requests_per_cycle: int = 0,
+    ) -> tuple[FollowupSweepResult, _FakeFollowupClient, list[str | None]]:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        config = make_linear_config(case_dir)
+        now = [NOW]
+        open_cursors_seen: list[str | None] = []
+        ordinary_calls_this_cycle = [0]
+
+        def transport(url: str, headers: object, body: bytes, timeout: float) -> HTTPResult:
+            del url, headers, timeout
+            payload = json.loads(body.decode("utf-8"))
+            query = str(payload.get("query", ""))
+            variables = payload.get("variables", {})
+            if "FactoryPoll" in query:
+                ordinary_calls_this_cycle[0] += 1
+                after = variables.get("after")
+                return HTTPResult(
+                    200,
+                    json.dumps(
+                        {
+                            "data": {
+                                "searchIssues": {
+                                    "nodes": [],
+                                    "pageInfo": {
+                                        "hasNextPage": after is None,
+                                        "endCursor": "search-1" if after is None else None,
+                                    },
+                                }
+                            }
+                        }
+                    ),
+                )
+            if "FactoryStates" in query:
+                ordinary_calls_this_cycle[0] += 1
+                return HTTPResult(200, json.dumps({"data": {"issues": {"nodes": []}}}))
+            assert "FactoryOpenIssues" in query
+            after = variables.get("after")
+            open_cursors_seen.append(after)
+            start_idx = 0 if after is None else int(str(after).removeprefix("cursor-"))
+            end_idx = min(start_idx + 100, total_issues)
+            nodes = [
+                {
+                    "identifier": f"ENG-{idx}",
+                    "description": last_description if idx == total_issues else "",
+                    "project": {"id": "proj-1"},
+                }
+                for idx in range(start_idx + 1, end_idx + 1)
+            ]
+            has_next = end_idx < total_issues
+            return HTTPResult(
+                200,
+                json.dumps(
+                    {
+                        "data": {
+                            "issues": {
+                                "nodes": nodes,
+                                "pageInfo": {
+                                    "hasNextPage": has_next,
+                                    "endCursor": f"cursor-{end_idx}" if has_next else None,
+                                },
+                            }
+                        }
+                    }
+                ),
+            )
+
+        source = LivePollSource(
+            config,
+            environ={"LINEAR_KEY": "test-secret"},
+            linear_transport=transport,
+            clock=lambda: now[0],
+        )
+        followups, db_path, _port = _make_sweep_followups(case_dir, now=NOW, projects=config.projects)
+        title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+        client = _FakeFollowupClient(
+            issues={(REPO, 300): _snapshot(number=300, title=title, body=body, created_at=STALE_AT)},
+            open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), body),), OTHER_REPO: ()},
+        )
+        state_refs = tuple(
+            TicketRef(repo=OTHER_REPO, ticket_id=f"T{i}-1", tracker="linear")
+            for i in range(1, max(0, ordinary_requests_per_cycle - 2) + 1)
+        )
+
+        def spend_ordinary_budget() -> None:
+            ordinary_calls_this_cycle[0] = 0
+            if ordinary_requests_per_cycle > 0:
+                source.linear_candidates("orch:v1", exclude=frozenset())
+            if state_refs:
+                source.linear_states(state_refs)
+            assert ordinary_calls_this_cycle[0] == ordinary_requests_per_cycle
+
+        try:
+            source.begin_cycle()
+            spend_ordinary_budget()
+            first = followups.sweep_if_due(
+                client, client, now=now[0], extra_open_tickets=source.open_linear_tickets
+            )
+            assert first.ran is True
+            assert first.complete is False
+            assert client.closed_issues == []
+            calls_after_first = len(open_cursors_seen)
+
+            now[0] = NOW + 60
+            source.begin_cycle()
+            spend_ordinary_budget()
+            skipped = followups.sweep_if_due(
+                client, client, now=now[0], extra_open_tickets=source.open_linear_tickets
+            )
+            assert skipped.ran is False
+            assert len(open_cursors_seen) == calls_after_first
+
+            now[0] = NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+            source.begin_cycle()
+            spend_ordinary_budget()
+            second = followups.sweep_if_due(
+                client, client, now=now[0], extra_open_tickets=source.open_linear_tickets
+            )
+            return second, client, open_cursors_seen
+        finally:
+            source.close()
+
+    res_2001, client_2001, cursors_2001 = run_inventory_case("inv-2001", total_issues=2001)
+    assert res_2001.complete is True
+    assert res_2001.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
+    assert len(client_2001.closed_issues) == 1
+    assert len(cursors_2001) == 21
+    assert cursors_2001[-1] == "cursor-2000"
+
+    res_1201, client_1201, cursors_1201 = run_inventory_case(
+        "inv-1201", total_issues=1201, ordinary_requests_per_cycle=8
+    )
+    assert res_1201.complete is True
+    assert res_1201.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
+    assert len(client_1201.closed_issues) == 1
+    assert len(cursors_1201) == 13
+    assert cursors_1201[-1] == "cursor-1200"
+
+    res_dep, client_dep, cursors_dep = run_inventory_case(
+        "inv-2001-dep", total_issues=2001, last_description=f"Depends on: {REPO}#300"
+    )
+    assert res_dep.complete is True
+    assert res_dep.closed == ()
+    assert client_dep.closed_issues == []
+    assert [(d.group.issue_number, d.reason) for d in res_dep.preserved] == [
+        (300, "incoming-dependency")
+    ]
+    assert len(cursors_dep) == 21
+
+
+def test_sweep_retry_after_login_rotation_leaves_single_auto_close_notice(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake-rotate"
+    fake_dir.mkdir()
+    followups, db_path, _port = _make_sweep_followups(fake_dir, now=NOW)
+    title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(
+                number=300, title=title, body=body, author="factory-old", author_type="User"
+            )
+        },
+        writer_login="factory-old",
+        writer_type="User",
+    )
+    client.close_errors[(REPO, 300)] = RuntimeError("transient close error")
+    first = followups.sweep(
+        client, client, now=NOW, factory_logins=("factory-old", "factory-new")
+    )
+    assert first.complete is False
+    assert len(client.posted_comments) == 1
+    assert client.closed_issues == []
+
+    client.writer_login = "factory-new"
+    second = followups.sweep(
+        client, client, now=NOW + 60, factory_logins=("factory-old", "factory-new")
+    )
+    assert second.complete is True
+    assert second.closed == (FollowupCloseOutcome(REPO, 300, "closed", 1),)
+    assert [c.author for c in client.comments[(REPO, 300)]] == ["factory-old"]
+    assert len(client.posted_comments) == 1
+    assert client.closed_issues == [(REPO, 300, None, False)]
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "auto_closed")]
+
+    gh_dir = tmp_path / "gh-rotate"
+    gh_dir.mkdir()
+    gh_followups, gh_db, _ = _make_sweep_followups(gh_dir, now=NOW)
+    g_title, g_body = _insert_filing(gh_db, ticket_id="43", comment_id="1002", issue_number=301)
+    gh_state: dict[str, object] = {
+        "login": "factory-old",
+        "closed": False,
+        "comments": [],
+        "fail_close": True,
+        "posts": 0,
+        "patches": 0,
+    }
+
+    def runner(argv: Sequence[str], timeout: float) -> GhResult:
+        assert timeout > 0
+        rest = tuple(argv[len(GH) :])
+        assert rest[0] == "api"
+        args = rest[1:]
+        if args == ("user",):
+            return GhResult(0, json.dumps({"login": gh_state["login"]}), "")
+        if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+            open_list = [] if gh_state["closed"] else [{"number": 301, "body": g_body}]
+            return GhResult(0, json.dumps(open_list), "")
+        if args == (f"repos/{REPO}/issues/301",):
+            return GhResult(
+                0,
+                json.dumps(
+                    _issue_json(
+                        number=301,
+                        state="closed" if gh_state["closed"] else "open",
+                        title=g_title,
+                        body=g_body,
+                        author="factory-old",
+                        author_type="User",
+                        comments=len(gh_state["comments"]),
+                    )
+                ),
+                "",
+            )
+        if args == ("--paginate", f"repos/{REPO}/issues/301/comments?per_page=100"):
+            return GhResult(0, json.dumps(gh_state["comments"]), "")
+        if args[:3] == ("-X", "POST", f"repos/{REPO}/issues/301/comments"):
+            gh_state["posts"] = int(gh_state["posts"]) + 1
+            posted_body = args[4].removeprefix("body=")
+            cid = 800 + int(gh_state["posts"])
+            gh_state["comments"].append(
+                {
+                    "id": cid,
+                    "user": {"login": str(gh_state["login"]), "type": "User"},
+                    "body": posted_body,
+                    "created_at": _iso(NOW),
+                }
+            )
+            return GhResult(0, json.dumps({"id": cid}), "")
+        if args[:3] == ("-X", "PATCH", f"repos/{REPO}/issues/301"):
+            if gh_state["fail_close"]:
+                gh_state["fail_close"] = False
+                return GhResult(1, "", "gh: Bad Gateway (HTTP 502)\n")
+            gh_state["patches"] = int(gh_state["patches"]) + 1
+            gh_state["closed"] = True
+            return GhResult(0, json.dumps({"state": "closed"}), "")
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    actions_1 = GitHubReviewActions(runner=runner)
+    gh_first = gh_followups.sweep(
+        actions_1, actions_1, now=NOW, factory_logins=("factory-old", "factory-new")
+    )
+    assert gh_first.complete is False
+    assert gh_state["posts"] == 1
+    assert gh_state["patches"] == 0
+
+    gh_state["login"] = "factory-new"
+    actions_2 = GitHubReviewActions(runner=runner)
+    gh_second = gh_followups.sweep(
+        actions_2, actions_2, now=NOW + 60, factory_logins=("factory-old", "factory-new")
+    )
+    assert gh_second.complete is True
+    assert gh_second.closed == (FollowupCloseOutcome(REPO, 301, "closed", 1),)
+    assert gh_state["posts"] == 1
+    assert gh_state["patches"] == 1
+    assert _filing_statuses(gh_db) == [("43", "1002", 301, "auto_closed")]
+
+    case_actions = GitHubReviewActions(runner=runner)
+    gh_state["login"] = "Factory-Old"
+    marker = auto_close_marker(REPO, 301)
+    assert case_actions.issue_has_marker(REPO, 301, marker) is True
+    assert case_actions.post_issue_comment_once(REPO, 301, auto_close_comment(REPO, 301), marker) == "801"
+    assert gh_state["posts"] == 1
+
+
+def test_sweep_reconcile_requires_factory_closer_and_leaves_manual_closes_commented(
+    tmp_path: Path,
+) -> None:
+    fake_dir = tmp_path / "manual-none"
+    fake_dir.mkdir()
+    followups, db_path, _port = _make_sweep_followups(fake_dir, now=NOW)
+    title, body = _insert_filing(db_path, ticket_id="42", comment_id="1001", issue_number=300)
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(
+                number=300, title=title, body=body, author="shared-ops", author_type="User"
+            )
+        },
+        writer_login="shared-ops",
+        writer_type="User",
+    )
+    client.close_errors[(REPO, 300)] = SystemExit("crash after notice before close")
+    with pytest.raises(SystemExit):
+        followups.sweep(client, client, now=NOW)
+    assert len(client.posted_comments) == 1
+    assert client.closed_issues == []
+
+    client.issues[(REPO, 300)] = _snapshot(
+        number=300, state="closed", title=title, body=body, author="shared-ops", author_type="User"
+    )
+    retry = followups.sweep(client, client, now=NOW + 60)
+    assert retry.complete is True
+    assert retry.closed == ()
+    assert retry.reconciled == ()
+    assert [(d.group.issue_number, d.reason) for d in retry.preserved] == [(300, "closed")]
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+
+    for case_name, closed_by, expect_reconciled in (
+        ("human-closer", {"login": "alice", "type": "User"}, False),
+        ("unrelated-bot-closer", {"login": "stale[bot]", "type": "Bot"}, False),
+        ("factory-closer", {"login": "shared-ops", "type": "User"}, True),
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        c_followups, c_db, _ = _make_sweep_followups(case_dir, now=NOW)
+        c_title, c_body = _insert_filing(c_db, ticket_id="44", comment_id="1044", issue_number=305)
+        gh_calls: list[tuple[str, ...]] = []
+
+        def runner(
+            argv: Sequence[str],
+            timeout: float,
+            *,
+            c_title: str = c_title,
+            c_body: str = c_body,
+            closed_by: dict[str, str] = closed_by,
+            gh_calls: list[tuple[str, ...]] = gh_calls,
+        ) -> GhResult:
+            assert timeout > 0
+            rest = tuple(argv[len(GH) :])
+            assert rest[0] == "api"
+            args = rest[1:]
+            gh_calls.append(args)
+            if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+                return GhResult(0, "[]", "")
+            if args == (f"repos/{REPO}/issues/305",):
+                payload = _issue_json(
+                    number=305,
+                    state="closed",
+                    title=c_title,
+                    body=c_body,
+                    author="shared-ops",
+                    author_type="User",
+                    comments=1,
+                )
+                payload["closed_by"] = closed_by
+                return GhResult(0, json.dumps(payload), "")
+            if args == ("--paginate", f"repos/{REPO}/issues/305/comments?per_page=100"):
+                return GhResult(
+                    0,
+                    json.dumps(
+                        [
+                            {
+                                "id": 501,
+                                "user": {"login": "shared-ops", "type": "User"},
+                                "body": auto_close_comment(REPO, 305),
+                                "created_at": _iso(NOW - 10),
+                            }
+                        ]
+                    ),
+                    "",
+                )
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        actions = GitHubReviewActions(runner=runner)
+        res = c_followups.sweep(actions, actions, now=NOW)
+        assert res.complete is True
+        assert res.closed == ()
+        assert all("-X" not in call for call in gh_calls)
+        if expect_reconciled:
+            assert res.reconciled == (FollowupCloseOutcome(REPO, 305, "reconciled", 1),)
+            assert res.preserved == ()
+            assert _filing_statuses(c_db) == [("44", "1044", 305, "auto_closed")]
+        else:
+            assert res.reconciled == ()
+            assert [(d.group.issue_number, d.reason) for d in res.preserved] == [(305, "closed")]
+            assert _filing_statuses(c_db) == [("44", "1044", 305, "commented")]
+
+
+def test_shipped_docs_document_auto_closed_followup_reuse_exclusion() -> None:
+    handoff_doc = (ROOT / "docs/architecture/handoff-format.md").read_text(encoding="utf-8")
+    factory_doc = (ROOT / "factory.md").read_text(encoding="utf-8")
+    for text in (handoff_doc, factory_doc):
+        assert "auto-closed" in text
+        assert "14-day" in text
+        assert "reopen" in text.lower()
+
+
+def test_dispatcher_sweep_skips_unconfigured_repos_and_never_falls_back_to_reader_writer(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "orch.db"
+    now = [NOW]
+    title, body, _ = _followup_payload(repo=REPO, pr=42, round_number=4, comment_id="1001")
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(
+                repo=REPO,
+                number=300,
+                title=title,
+                body=body,
+                labels=("queue:ready",),
+                created_at=STALE_AT,
+            )
+        },
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), body),), OTHER_REPO: ()},
+    )
+    dispatcher_1 = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions={REPO: client, OTHER_REPO: client},
+        projects=(
+            Project(repo=REPO, intake=Intake(label="queue:ready")),
+            Project(repo=OTHER_REPO),
+        ),
+        followup_reader=client,
+    )
+    _insert_filing(db_path, repo=REPO, ticket_id="42", comment_id="1001", issue_number=300)
+
+    source = _EmptyPollSource()
+    dispatcher_1.poll_once(source)
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+
+    reads_before = len(client.open_ticket_reads)
+    issue_reads_before = len(client.issue_reads)
+    now[0] = NOW + FOLLOWUP_SWEEP_SECONDS
+    dispatcher_2 = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions={OTHER_REPO: client},
+        projects=(Project(repo=OTHER_REPO),),
+        followup_reader=client,
+    )
+    dispatcher_2.poll_once(source)
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert client.issues[(REPO, 300)].state == "open"
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+    assert REPO not in client.open_ticket_reads[reads_before:]
+    assert all(repo != REPO for repo, _ in client.issue_reads[issue_reads_before:])
+    assert dispatcher_2.followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=now[0], retry_at=None, failures=0
+    )
+
+    no_proj_db = tmp_path / "no_proj.db"
+    no_proj_client = _FakeFollowupClient(
+        issues={(REPO, 300): _snapshot(repo=REPO, number=300, title=title, body=body, created_at=STALE_AT)},
+        open_tickets={REPO: (OpenTicketRef(github_ref(REPO, 300), body),)},
+    )
+    no_proj_dispatcher = _make_dispatcher(
+        no_proj_db,
+        clock=lambda: NOW,
+        review_actions={OTHER_REPO: no_proj_client},
+        projects=(),
+        followup_reader=no_proj_client,
+    )
+    _insert_filing(no_proj_db, repo=REPO, ticket_id="42", comment_id="1001", issue_number=300)
+    no_proj_dispatcher.poll_once(source)
+    assert no_proj_client.posted_comments == []
+    assert no_proj_client.closed_issues == []
+    assert no_proj_client.issues[(REPO, 300)].state == "open"
+    assert _filing_statuses(no_proj_db) == [("42", "1001", 300, "commented")]
+
+
+def test_sweep_if_due_backs_off_from_completion_time_for_slow_sweeps(tmp_path: Path) -> None:
+    db_path = tmp_path / "slow_fail.db"
+    now = [0.0]
+
+    class _SlowReader(_FakeFollowupClient):
+        def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot:
+            now[0] += 15.0
+            return super().read_followup_issue(repo, number)
+
+    issues: dict[tuple[str, int], FollowupIssueSnapshot | BaseException] = {}
+    open_list: list[OpenTicketRef] = []
+    client = _SlowReader(issues=issues)
+    dispatcher = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions=client,
+        projects=(Project(repo=REPO),),
+        followup_reader=client,
+        followup_writer=client,
+    )
+    for idx in range(1, 62):
+        issue_num = 300 + idx
+        title, body = _insert_filing(
+            db_path,
+            ticket_id=str(idx),
+            comment_id=str(1000 + idx),
+            issue_number=issue_num,
+            created_at=-FOLLOWUP_STALE_SECONDS - 10,
+        )
+        if idx <= 60:
+            issues[(REPO, issue_num)] = _snapshot(
+                number=issue_num,
+                title=title,
+                body=body,
+                labels=("urgent",),
+                created_at=-FOLLOWUP_STALE_SECONDS - 10,
+            )
+            open_list.append(OpenTicketRef(github_ref(REPO, issue_num), body))
+        else:
+            issues[(REPO, issue_num)] = RuntimeError("503 unavailable")
+    client.open_tickets = {REPO: tuple(open_list)}
+
+    source = _EmptyPollSource()
+    dispatcher.poll_once(source)
+    assert now[0] == 915.0
+    assert len(client.open_ticket_reads) == 1
+    assert dispatcher.followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=None, retry_at=1815.0, failures=1
+    )
+
+    now[0] = 975.0
+    dispatcher.poll_once(source)
+    assert len(client.open_ticket_reads) == 1
+
+    now[0] = 1814.0
+    dispatcher.poll_once(source)
+    assert len(client.open_ticket_reads) == 1
+
+    now[0] = 1815.0
+    dispatcher.poll_once(source)
+    assert len(client.open_ticket_reads) == 2
+
+    ok_db = tmp_path / "slow_ok.db"
+    ok_now = [0.0]
+
+    class _SlowOkClient(_FakeFollowupClient):
+        def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot:
+            ok_now[0] += 120.0
+            return super().read_followup_issue(repo, number)
+
+    ok_client = _SlowOkClient()
+    ok_dispatcher = _make_dispatcher(
+        ok_db,
+        clock=lambda: ok_now[0],
+        review_actions=ok_client,
+        projects=(Project(repo=REPO),),
+        followup_reader=ok_client,
+        followup_writer=ok_client,
+    )
+    ok_title, ok_body = _insert_filing(
+        ok_db,
+        ticket_id="99",
+        comment_id="1099",
+        issue_number=399,
+        created_at=-FOLLOWUP_STALE_SECONDS - 10,
+    )
+    ok_client.issues[(REPO, 399)] = _snapshot(
+        number=399,
+        title=ok_title,
+        body=ok_body,
+        labels=("urgent",),
+        created_at=-FOLLOWUP_STALE_SECONDS - 10,
+    )
+    ok_dispatcher.poll_once(source)
+    assert ok_now[0] == 120.0
+    assert ok_dispatcher.followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=120.0, retry_at=None, failures=0
+    )

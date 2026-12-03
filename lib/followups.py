@@ -5,7 +5,8 @@ an already-raised rule `[follow-up]` instead of `[blocking]`. The brief and
 the poller both ask followups_active, so they cannot disagree on the round.
 The poller parks a trusted verdict's `[follow-up]` items on one unlabelled
 issue per PR: the first verdict files it (followup_issue), later verdicts add
-a comment to it while it stays open and out of the queue (followup_addition),
+a comment to it while it stays open, lacks the intake label, and has not been
+auto-closed by the weekly 14-day stale follow-up sweep (followup_addition),
 and each verdict links it from the PR (link_comment). Each write carries
 a hidden marker keyed on the verdict comment id, so a retry after a crash
 finds the earlier write instead of repeating it.
@@ -358,6 +359,8 @@ class FollowupIssueSnapshot:
     author: str | None = None
     author_type: str | None = None
     comment_count: int | None = None
+    closed_by: str | None = None
+    closed_by_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -498,6 +501,15 @@ def has_followup_provenance(
     )
 
 
+def _is_exact_auto_close_body(body: str, group: FollowupFilingGroup) -> bool:
+    marker = auto_close_marker(group.repo, group.issue_number)
+    if not has_marker(body, marker):
+        return False
+    return _normalize_text(body) == _normalize_text(
+        auto_close_comment(group.repo, group.issue_number)
+    )
+
+
 def is_auto_close_comment(
     comment: FollowupIssueComment,
     group: FollowupFilingGroup,
@@ -507,16 +519,95 @@ def is_auto_close_comment(
 ) -> bool:
     if not comment.author or not comment.author.strip():
         return False
-    marker = auto_close_marker(group.repo, group.issue_number)
-    if not has_marker(comment.body, marker):
-        return False
-    if _normalize_text(comment.body) != _normalize_text(
-        auto_close_comment(group.repo, group.issue_number)
-    ):
+    if not _is_exact_auto_close_body(comment.body, group):
         return False
     if _is_github_bot(comment.author, comment.author_type):
         return True
     return comment.author.casefold() in _attributable_logins(issue, factory_logins)
+
+
+def is_auto_close_closer(
+    issue: FollowupIssueSnapshot,
+    comments: Sequence[FollowupIssueComment],
+    group: FollowupFilingGroup,
+    *,
+    factory_logins: Collection[str] = (),
+) -> bool:
+    if not issue.closed_by or not issue.closed_by.strip():
+        return False
+    closer = issue.closed_by.strip().casefold()
+    if closer in _attributable_logins(issue, factory_logins):
+        return True
+    notice_authors = {
+        comment.author.casefold()
+        for comment in comments
+        if comment.author
+        and is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
+    }
+    return closer in notice_authors
+
+
+def could_be_auto_closed_by_factory(
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    *,
+    intake_label: str | None = None,
+    intake_labels: Collection[str] = (),
+    factory_logins: Collection[str] = (),
+) -> bool:
+    if not has_followup_provenance(group, issue):
+        return False
+    if issue.state.lower() != "closed":
+        return False
+    if issue.comment_count == 0:
+        return False
+    if not issue.closed_by or not issue.closed_by.strip():
+        return False
+    if not (
+        _is_github_bot(issue.closed_by, issue.closed_by_type)
+        or issue.closed_by.strip().casefold() in _attributable_logins(issue, factory_logins)
+    ):
+        return False
+    current_labels = {label.casefold() for label in issue.labels}
+    if current_labels & _promotion_labels(intake_label, intake_labels):
+        return False
+    if current_labels & FOLLOWUP_URGENT_LABELS:
+        return False
+    return True
+
+
+def can_reconcile_auto_close(
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    comments: Sequence[FollowupIssueComment],
+    *,
+    intake_label: str | None = None,
+    intake_labels: Collection[str] = (),
+    factory_logins: Collection[str] = (),
+) -> bool:
+    if not could_be_auto_closed_by_factory(
+        group,
+        issue,
+        intake_label=intake_label,
+        intake_labels=intake_labels,
+        factory_logins=factory_logins,
+    ):
+        return False
+    if comment_history_mismatch(issue, comments) is not None:
+        return False
+    if not any(
+        is_auto_close_comment(comment, group, issue, factory_logins=factory_logins)
+        for comment in comments
+    ):
+        return False
+    if not is_auto_close_closer(
+        issue, comments, group, factory_logins=factory_logins
+    ):
+        return False
+    return all(
+        is_machine_followup_comment(comment, group, issue, factory_logins=factory_logins)
+        for comment in comments
+    )
 
 
 def is_machine_followup_comment(
@@ -525,7 +616,14 @@ def is_machine_followup_comment(
     issue: FollowupIssueSnapshot,
     *,
     factory_logins: Collection[str] = (),
+    own_notice_comment_id: str | None = None,
 ) -> bool:
+    if (
+        own_notice_comment_id is not None
+        and comment.id == own_notice_comment_id
+        and _is_exact_auto_close_body(comment.body, group)
+    ):
+        return True
     if not comment.author or not comment.author.strip():
         return False
     if _is_github_bot(comment.author, comment.author_type):
@@ -644,6 +742,7 @@ def evaluate_followup_eligibility(
     intake_label: str | None = None,
     intake_labels: Collection[str] = (),
     factory_logins: Collection[str] = (),
+    own_notice_comment_id: str | None = None,
 ) -> FollowupCandidateDecision:
     blocked = evaluate_followup_issue_guards(
         group,
@@ -660,7 +759,13 @@ def evaluate_followup_eligibility(
             group=group, eligible=False, reason="comment-count-mismatch", issue=issue
         )
     if any(
-        not is_machine_followup_comment(comment, group, issue, factory_logins=factory_logins)
+        not is_machine_followup_comment(
+            comment,
+            group,
+            issue,
+            factory_logins=factory_logins,
+            own_notice_comment_id=own_notice_comment_id,
+        )
         for comment in comments
     ):
         return FollowupCandidateDecision(

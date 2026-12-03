@@ -681,6 +681,7 @@ class GitHubReviewActions:
         labels = tuple(_labels([raw.get("labels")]))
         created_at = _created_at(raw.get("created_at"))
         author, author_type = _optional_user(raw.get("user"))
+        closed_by, closed_by_type = _optional_user(raw.get("closed_by"))
         resolved_repo = repo
         repository_url = raw.get("repository_url")
         prefix = "https://api.github.com/repos/"
@@ -700,6 +701,8 @@ class GitHubReviewActions:
             author=author,
             author_type=author_type,
             comment_count=comment_count,
+            closed_by=closed_by,
+            closed_by_type=closed_by_type,
         )
 
     def list_followup_comments(
@@ -760,7 +763,8 @@ class GitHubReviewActions:
 
     def issue_has_marker(self, repo: str, number: int, marker: str) -> bool:
         return any(
-            has_marker(comment.body, marker) and comment.author == self._login()
+            has_marker(comment.body, marker)
+            and comment.author.casefold() == self._login().casefold()
             for comment in self.list_comments(repo, str(_issue_number(number)))
         )
 
@@ -773,7 +777,10 @@ class GitHubReviewActions:
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str:
         """The id of this login's comment carrying marker, posting body first when there is none."""
         for comment in self.list_comments(repo, str(_issue_number(number))):
-            if has_marker(comment.body, marker) and comment.author == self._login():
+            if (
+                has_marker(comment.body, marker)
+                and comment.author.casefold() == self._login().casefold()
+            ):
                 return comment.id
         posted = _object(
             self._json(
