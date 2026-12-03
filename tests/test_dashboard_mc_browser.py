@@ -24,6 +24,7 @@ from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.test_dashboard_layout import _snapshot
+from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
@@ -37,7 +38,10 @@ STRIPS = {
     "floor.html": {"caret", "band"} | LINE,
     "inbox.html": {"caret", "band"},
     "machine.html": {"caret", "band"},
-    "accounts.html": {"caret", "band"},
+    "accounts.html": {"caret", "band"} | {
+        f"head-{a['harness']}-{a['id']}"
+        for a in json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))["accounts"]
+    },
 }
 
 CLOCK = r"""
@@ -133,7 +137,7 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
           "machine.html": ["#mc-plumb .mc-m-kv"],
-          "accounts.html": ["#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
+          "accounts.html": ["#mc-accounts canvas", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
           "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
@@ -167,6 +171,8 @@ def _full_floor(tmp_path: Path) -> dict:
 def _motion(tmp_path: Path, name: str, **opts):
     if name == "floor.html":
         return _chrome(tmp_path, height=3000, snapshot=_full_floor(tmp_path), **opts)
+    if name == "accounts.html":
+        return _chrome(tmp_path, overlay=json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8")), **opts)
     if name != "backlog.html":
         return _chrome(tmp_path, **opts)
     return _chrome(tmp_path, height=2400, pack=True, **opts)
@@ -1890,3 +1896,42 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["policy"] == policy and seen["csp"] == [] and seen["errors"] == [], seen
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert [req["op"] for req in posted] == ["save", "reset"], posted
+
+
+ACCOUNTS_SQUARES = r"""
+(() => Object.fromEntries(
+  [...document.querySelectorAll('#mc-accounts .mc-a-dv')].map(dv => {
+    const sq = dv.querySelector('.mc-a-sq');
+    const st = getComputedStyle(sq);
+    return [dv.getAttribute('data-state'), {
+      bg: st.backgroundColor,
+      borderWidth: st.borderTopWidth,
+      borderStyle: st.borderTopStyle,
+      borderColor: st.borderTopColor,
+      width: Math.round(sq.getBoundingClientRect().width),
+      height: Math.round(sq.getBoundingClientRect().height),
+    }];
+  })
+))()
+"""
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_accounts_rows_have_no_horizontal_scroll_and_distinguish_square_states(tmp_path: Path, width: int) -> None:
+    overlay = json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))
+    overlay["accounts"].append({
+        **overlay["accounts"][0],
+        "id": "claude-interdepartmentalnotificationdeliveryconfiguration",
+        "read_only": "default",
+    })
+    with _chrome(tmp_path, width=width, overlay=overlay) as (chrome, site):
+        _open(chrome, site, "accounts.html")
+        scroll = chrome.run(SCROLL)
+        squares = chrome.run(ACCOUNTS_SQUARES)
+    assert scroll == {"page": 0, "wider": []}
+    assert set(squares) == {"ok", "mismatch", "signed-out", "unreachable", "unchecked", "absent"}, squares
+    assert all(s["width"] == 8 and s["height"] == 8 for s in squares.values()), squares
+    assert squares["signed-out"]["bg"] == squares["unreachable"]["bg"]
+    assert len({squares[k]["bg"] for k in ("ok", "mismatch", "signed-out", "unchecked", "absent")}) == 5, squares
+    assert squares["absent"]["bg"] == "rgba(0, 0, 0, 0)"
+    assert squares["absent"]["borderStyle"] == "solid" and squares["absent"]["borderWidth"] == "1px"

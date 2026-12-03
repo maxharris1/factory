@@ -21,6 +21,7 @@ from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_har
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
 
 ROOT = Path(__file__).resolve().parent.parent
+PACK = Path(__file__).parent / "fixtures" / "dashboard_accounts" / "status.json"
 PROJECTS = [
     {"repo": "maxharris1/factory", "tracker": "github", "status": "ok", "ship": "handoff", "approver": "max",
      "rounds": {"low": 2, "high": 3}},
@@ -1138,11 +1139,15 @@ def test_live_pages_carry_no_accounts_markup(base: dict) -> None:
 
 
 def test_accounts_loads_no_external_asset(base: dict) -> None:
-    snapshot = _with(base, projects=PROJECTS)
-    for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
-                       ("SCRIPT", accounts.SCRIPT)):
-        for pattern in EXTERNAL if name == "accounts.html" else [*EXTERNAL, r"\sstyle="]:
-            assert not re.search(pattern, text), (name, pattern)
+    pack = json.loads(PACK.read_text(encoding="utf-8"))
+    for snapshot in (_with(base, projects=PROJECTS), _with(base, projects=PROJECTS, **pack)):
+        for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
+                           ("SCRIPT", accounts.SCRIPT)):
+            for pattern in EXTERNAL:
+                assert not re.search(pattern, text), (name, pattern)
+            if name != "accounts.html":
+                outside = re.sub(r'<canvas class="px"[^>]*></canvas>', "", text) if name == "main" else text
+                assert not re.search(r"\sstyle=", outside), (name, "style=")
 
 
 def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
@@ -2419,3 +2424,283 @@ def test_mix_actions_render_inside_detail_between_apply_and_report(tmp_path, bas
     out_html = next(step["grab"] for step in signed_out["steps"] if "grab" in step)
     assert "mc-a-rt-actions" not in out_html and "re-form" not in out_html
     assert out_html == _inner(accounts.main(snapshot), "routing")
+
+
+def _pack_snapshot(base: dict) -> dict:
+    return _with(base, **json.loads(PACK.read_text(encoding="utf-8")))
+
+
+def _usage_entry(
+    account_id: str,
+    harness: str,
+    *,
+    state: str = "ok",
+    headroom: float | None = 0.78,
+    five_hour: dict | None = None,
+    seven_day: dict | None = None,
+    age_seconds: int | None = 60,
+    running: int = 0,
+    recent_placements: int = 0,
+    limit_label: str | None = None,
+    not_tracked: str | None = None,
+    plan: str | None = None,
+) -> dict:
+    return {
+        "account": account_id,
+        "plan": plan,
+        "label": None,
+        "source": "headers",
+        "not_tracked": not_tracked,
+        "bot": f"{harness}-bot",
+        "bots": [f"{harness}-bot"],
+        "harness": harness,
+        "devices": ["pc"],
+        "five_hour": five_hour or {"used": 0.22, "resets_at": None, "observed_at": 1796134740.0, "state": "ok"},
+        "seven_day": seven_day or {"used": 0.14, "resets_at": None, "observed_at": 1796134740.0, "state": "ok"},
+        "headroom": headroom,
+        "observed_at": None if age_seconds is None else 1796134740.0,
+        "age_seconds": age_seconds,
+        "running": running,
+        "max_jobs": 2,
+        "signed_in": ["pc"],
+        "running_on": [],
+        "doctor": [{"device": "pc", "status": "ok"}],
+        "state": state,
+        "limited_until": None,
+        "limit_label": limit_label,
+        "recent_placements": recent_placements,
+        "effective_score": headroom,
+        "placement_share": None,
+        "skew": "none",
+    }
+
+
+def _device(name: str, harnesses: list[str], *, probe: dict | None = None) -> dict:
+    return {
+        "name": name,
+        "slot_max": 2,
+        "held": 0,
+        "enabled": True,
+        "drain": False,
+        "local": probe is None,
+        "placeholder": False,
+        "harnesses": harnesses,
+        "probe": probe,
+        "local_overrides": [],
+    }
+
+
+def test_one_square_per_device_that_runs_the_harness(base: dict) -> None:
+    up_probe = {"tried_at": 1796134740.0, "tried_age_seconds": 30, "answered": True,
+                "answered_at": 1796134740.0, "error": None}
+    down_probe = {"tried_at": 1796134740.0, "tried_age_seconds": 30, "answered": False,
+                  "answered_at": 1796134560.0, "error": "unreachable"}
+    snap = _with(
+        base,
+        slots={
+            "machines_yml": "ok",
+            "box": {"name": "box", "running": 0, "slot_max": 2},
+            "held": {},
+            "devices": [
+                _device("alpha", ["claude", "codex"], probe=up_probe),
+                _device("beta", ["claude"], probe=up_probe),
+                _device("gamma", ["codex"], probe=up_probe),
+                _device("delta", ["claude"], probe=up_probe),
+                _device("epsilon", ["claude"], probe=down_probe),
+                _device("zeta", ["claude"], probe=up_probe),
+                _device("eta", ["claude"], probe=up_probe),
+            ],
+        },
+        accounts=[
+            {
+                "id": "claude-all-states",
+                "harness": "claude",
+                "plan": "max",
+                "not_tracked": None,
+                "max_jobs": 2,
+                "paused": False,
+                "read_only": None,
+                "signed_in_on": [
+                    {"device": "alpha", "status": "ok"},
+                    {"device": "beta", "status": "mismatch"},
+                    {"device": "delta", "status": "signed-out"},
+                    {"device": "epsilon", "status": "ok"},
+                    {"device": "zeta", "status": None},
+                    {"device": "orphan", "status": "unreachable"},
+                ],
+                "five_hour_used": 0.2,
+                "seven_day_used": 0.1,
+                "headroom": 0.8,
+                "floor": 0.15,
+                "running": [],
+            },
+        ],
+    )
+
+    (row,) = accounts.accounts_model(snap)
+    assert row.squares == (
+        accounts.Square("alpha", "ok"),
+        accounts.Square("beta", "mismatch"),
+        accounts.Square("delta", "signed-out"),
+        accounts.Square("epsilon", "unreachable"),
+        accounts.Square("zeta", "unchecked"),
+        accounts.Square("eta", "absent"),
+        accounts.Square("orphan", "unreachable"),
+    )
+    assert all(sq.device != "gamma" for sq in row.squares)
+    assert {sq.state for sq in row.squares} == set(accounts.SIGN_STATES)
+
+    panel_html = _section(accounts.main(snap), "mc-accounts")
+    parsed = re.findall(
+        r'<span class="mc-a-dv ([^"]+)" data-device="([^"]+)" data-state="([^"]+)">'
+        r'<span class="mc-a-sq" aria-hidden="true"></span>([^<]*)<span class="vh">([^<]*)</span></span>',
+        panel_html,
+    )
+    assert parsed == [
+        ("ok", "alpha", "ok", "alpha", ", signed in"),
+        ("warn", "beta", "mismatch", "beta", ", signed in to another login"),
+        ("bad", "delta", "signed-out", "delta", ", signed out"),
+        ("bad", "epsilon", "unreachable", "epsilon", ", out of reach"),
+        ("muted", "zeta", "unchecked", "zeta", ", not checked yet"),
+        ("muted", "eta", "absent", "eta", ", not on this device"),
+        ("bad", "orphan", "unreachable", "orphan", ", out of reach"),
+    ]
+
+
+def test_account_rows_show_headroom_windows_and_read_only_chips(base: dict) -> None:
+    now = base["generated_at_epoch"]
+    snap = _with(
+        base,
+        accounts=[
+            {"id": "acc-ok", "harness": "claude", "plan": "max", "read_only": None, "signed_in_on": []},
+            {"id": "acc-warn", "harness": "codex", "plan": "pro", "read_only": "default", "signed_in_on": []},
+            {"id": "acc-bad", "harness": "claude", "plan": "max", "read_only": None, "signed_in_on": []},
+            {"id": "acc-five", "harness": "codex", "plan": "pro", "read_only": None, "signed_in_on": []},
+            {"id": "acc-lim", "harness": "claude", "plan": "max", "read_only": None, "signed_in_on": []},
+            {"id": "acc-untracked", "harness": "cursor", "plan": "pro", "not_tracked": "no local header",
+             "read_only": "external", "signed_in_on": []},
+            {"id": "acc-noread", "harness": "gemini", "plan": None, "read_only": None, "signed_in_on": []},
+            {"id": "acc-missing", "harness": "claude", "plan": "team", "not_tracked": "manual",
+             "read_only": None, "signed_in_on": []},
+        ],
+        usage={
+            "state": "ok",
+            "accounts": [
+                _usage_entry("acc-ok", "claude", headroom=0.78, running=1, recent_placements=2,
+                             five_hour={"used": 0.22, "resets_at": now + 3600, "observed_at": now - 60, "state": "ok"}),
+                _usage_entry("acc-warn", "codex", headroom=0.42),
+                _usage_entry("acc-bad", "claude", headroom=0.11),
+                _usage_entry(
+                    "acc-five", "codex", headroom=0.65,
+                    five_hour={"used": 0.35, "resets_at": now + 1800, "observed_at": now - 60, "state": "ok"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+                _usage_entry("acc-lim", "claude", headroom=0.5, limit_label="limit until 12:30 UTC"),
+                _usage_entry(
+                    "acc-untracked", "cursor", state="not tracked", headroom=None, not_tracked="no local header",
+                    age_seconds=None,
+                    five_hour={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+                _usage_entry(
+                    "acc-noread", "gemini", state="no reading", headroom=None, age_seconds=None,
+                    five_hour={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+            ],
+        },
+    )
+
+    rows = {row.id: row for row in accounts.accounts_model(snap)}
+    assert rows["acc-ok"].room == accounts.Room("78%", "ok", 16, "resets in 1h 00m · 1 running · 2 recent placements")
+    assert rows["acc-ok"].windows == "max · resets in 1h 00m · 1 running · 2 recent placements"
+    assert rows["acc-warn"].room.left == "42%" and rows["acc-warn"].room.tone == "warn"
+    assert rows["acc-warn"].read_only == "default"
+    assert rows["acc-bad"].room.left == "11%" and rows["acc-bad"].room.tone == "bad"
+    assert rows["acc-five"].room.tone == "neutral" and "5-hour only" in rows["acc-five"].windows
+    assert rows["acc-lim"].room.left == "limit until 12:30 UTC" and rows["acc-lim"].room.tone == "bad"
+    assert rows["acc-untracked"].room.left == "unknown" and rows["acc-untracked"].room.lit == 0
+    assert rows["acc-untracked"].read_only == "external"
+    assert "not tracked: no local header" in rows["acc-untracked"].windows
+    assert rows["acc-noread"].room.left == "unknown" and "no reading · never read" in rows["acc-noread"].windows
+    assert rows["acc-missing"].room == accounts.Room("n/a", "muted", 0, "")
+    assert rows["acc-missing"].windows == "team · not tracked: manual"
+
+    panel_html = _section(accounts.main(snap), "mc-accounts")
+    assert "read-only: a device&#x27;s own login" in panel_html
+    assert "read-only: external account" in panel_html
+    assert panel_html.count('<span class="mc-a-ro">') == 2
+
+
+@needs_node
+def test_the_script_accounts_panel_is_the_server_accounts_panel(tmp_path: Path, base: dict) -> None:
+    pack_snap = _pack_snapshot(base)
+    out = _script(tmp_path, pack_snap, "accounts", ["mc-accounts"])
+    assert out["mc-accounts"] == _inner(accounts.main(pack_snap), "mc-accounts")
+
+    now = base["generated_at_epoch"]
+    edge_before = _with(
+        base,
+        slots=pack_snap["slots"],
+        accounts=[
+            {"id": "claude-resets", "harness": "claude", "plan": "max", "read_only": None,
+             "signed_in_on": [{"device": "pc", "status": "ok"}]},
+            {"id": "cursor-ext", "harness": "cursor", "plan": None, "not_tracked": "manual",
+             "read_only": "external", "signed_in_on": [{"device": "pc", "status": "mismatch"}]},
+            {"id": "missing-usage", "harness": "grok", "plan": "team", "read_only": "default",
+             "signed_in_on": [{"device": "extra", "status": None}]},
+        ],
+        usage={
+            "state": "ok",
+            "accounts": [
+                _usage_entry("claude-resets", "claude", headroom=0.72, running=1, recent_placements=3,
+                             five_hour={"used": 0.28, "resets_at": now + 5400, "observed_at": now - 45, "state": "ok"}),
+                _usage_entry(
+                    "cursor-ext", "cursor", state="not tracked", headroom=None, not_tracked="manual", age_seconds=None,
+                    five_hour={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                    seven_day={"used": None, "resets_at": None, "observed_at": None, "state": "no reading"},
+                ),
+            ],
+        },
+    )
+    edge_after = copy.deepcopy(edge_before)
+    edge_after["generated_at_epoch"] += 5
+    edge_after["accounts"][0]["signed_in_on"][0]["status"] = "signed-out"
+    edge_after["usage"]["accounts"][0]["headroom"] = 0.14
+    edge_after["usage"]["accounts"][0]["five_hour"]["used"] = 0.86
+
+    polled = _script(tmp_path / "edge", edge_before, "accounts", ["mc-accounts"], [["poll", edge_after]])
+    assert polled["mc-accounts"] == _inner(accounts.main(edge_after), "mc-accounts")
+    assert 'data-state="signed-out"' in polled["mc-accounts"]
+    assert "14%" in _text(polled["mc-accounts"])
+
+
+@needs_node
+def test_no_artboard_sample_or_placeholder_on_the_accounts_page(tmp_path: Path, base: dict) -> None:
+    snap = _pack_snapshot(base)
+    server_html = accounts.main(snap)
+    script_panels = _script(tmp_path, snap, "accounts", ["mc-accounts", "routing", "rules"])
+    script_html = "".join(script_panels[k] for k in ("mc-accounts", "routing", "rules"))
+    samples = (
+        "claude-max-2", "gemini-ultra", "cursor-ultra", "5 subscriptions",
+        "7m 34s", "43s ago", "1h 43m", "2d 6h", "13% used", "3 running",
+    )
+    expected_ids = [acc["id"] for acc in snap["accounts"]]
+    for surface in (server_html, script_html):
+        text = unescape(_text(surface))
+        assert not re.search(r"\[[^\]]*\]", text), text
+        assert not re.search(r"\bNEW\b", text), text
+        for sample in samples:
+            assert sample not in text, (sample, text)
+    for accounts_surface in (_section(server_html, "mc-accounts"), script_panels["mc-accounts"]):
+        assert re.findall(r'data-account="([^"]+)"', accounts_surface) == expected_ids
+
+
+def test_dashboard_accounts_pack_renders_every_page(base: dict) -> None:
+    snap = _pack_snapshot(base)
+    pages = render_pages(snap)
+    assert "accounts.html" in pages
+    panel_html = _section(pages["accounts.html"], "mc-accounts")
+    assert re.findall(r'data-account="([^"]+)"', panel_html) == [
+        "claude-team", "codex-team", "gemini-team", "codex-host", "claude-low",
+    ]
