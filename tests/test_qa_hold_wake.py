@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.constants import RETRY_REJECTION_NOTES
 from lib.factory_md import HoldConfig
 from lib.queue import cancel_queued
 from lib.update_check import HeadDiff
-from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.test_qa_heads import ISSUE, QA_BRIEF
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -239,3 +241,208 @@ def test_a_shootout_run_changes_neither_the_wake_timing_nor_its_detail(
     without = drive(tmp_path / "without", False)
     assert without == drive(tmp_path / "with", True)
     assert without[0] == (1 if primary_reports else None)
+
+
+def _rerun_qa(note: str = "Re-run live QA.") -> str:
+    return f"<!-- orch:v1 kind=retry from=approver role=approver -->\n\n**Re-run QA**\n{note}\n"
+
+
+def _rejected_wakes(run: Harness, comment_id: str) -> list[dict]:
+    return [
+        json.loads(detail)
+        for (detail,) in run.rows(
+            "SELECT detail FROM jobs WHERE action = 'rejected' AND source_comment_id = ? ORDER BY rowid",
+            comment_id,
+        )
+    ]
+
+
+def test_qa_no_scenarios_wakes_at_once_and_says_why(tmp_path: Path) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=diff)
+    approve(run, body="")
+
+    assert polls_until_wake(run) == 1
+    assert wakes(run)[0]["qa"] == {
+        "result": None,
+        "reason": "qa-no-scenarios",
+        "summary": "No QA run: qa-no-scenarios.",
+    }
+
+
+def test_rerun_qa_without_live_scenarios_is_rejected_and_preserves_reported_row(
+    tmp_path: Path,
+) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=diff)
+    approve(run, body="")
+    run.poll(3)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+
+    run.post("rr-1", _rerun_qa("Try QA again."))
+    run.poll()
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
+        ("rejected-qa-no-scenarios",)
+    ]
+    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_A) == [
+        ("none", "reported", None, "qa-no-scenarios")
+    ]
+    assert run.qa_jobs() == []
+    [wake] = _rejected_wakes(run, "rr-1")
+    assert wake["outcome"] == "rejected-qa-no-scenarios"
+    assert wake["note"] == RETRY_REJECTION_NOTES["rejected-qa-no-scenarios"]
+
+    run.post("rr-2", _rerun_qa("Try QA again."))
+    run.poll()
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-2'") == [
+        ("rejected-qa-no-scenarios",)
+    ]
+    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_A) == [
+        ("none", "reported", None, "qa-no-scenarios")
+    ]
+    assert run.qa_jobs() == []
+
+
+def test_rerun_qa_with_historical_empty_smoke_row_is_rejected(tmp_path: Path) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=diff)
+    approve(run, body="")
+    run.poll(3)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+
+    with run.queue.connect() as connection:
+        connection.execute("DELETE FROM qa_runs WHERE head = ?", (HEAD_A,))
+        connection.execute(
+            """
+            INSERT INTO jobs (
+                id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
+                timeout_seconds, generation, attempt, head, detail, state, created_at,
+                last_activity_at, finished_at
+            ) VALUES (?, ?, ?, ?, 'qa', 'qa', 'r1', 600, 1, 1, ?, ?, 'done', ?, ?, ?)
+            """,
+            (
+                "hist-smoke-job",
+                f"qa:maxharris1/factory#763:smoke:{HEAD_A}:claude-cloud:primary",
+                "maxharris1/factory",
+                "763",
+                HEAD_A,
+                json.dumps(
+                    {
+                        "action": "qa",
+                        "head": HEAD_A,
+                        "scope": "smoke",
+                        "runner": "claude-cloud",
+                        "arm": "primary",
+                        "scenarios": [],
+                        "live": [],
+                        "regression": [],
+                        "new": [],
+                        "run_id": "hist-smoke-run",
+                        "pr_number": "812",
+                    }
+                ),
+                run.now[0],
+                run.now[0],
+                run.now[0],
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO qa_runs (
+                run_id, repo, ticket_id, head, patch_id, round, attempt, scope, runner, arm,
+                job_id, state, result, reason, started_at, finished_at
+            ) VALUES (?, ?, ?, ?, 'p1', 1, 1, 'smoke', 'claude-cloud', 'primary',
+                      'hist-smoke-job', 'reported', 'BLOCKED', NULL, ?, ?)
+            """,
+            ("hist-smoke-run", "maxharris1/factory", "763", HEAD_A, run.now[0], run.now[0]),
+        )
+        connection.commit()
+
+    run.post("rr-1", _rerun_qa("Retry historical smoke."))
+    run.poll()
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
+        ("rejected-qa-no-scenarios",)
+    ]
+    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_A) == [
+        ("smoke", "reported", "BLOCKED", None)
+    ]
+    assert run.rows("SELECT id FROM jobs WHERE action = 'qa'") == [("hist-smoke-job",)]
+
+
+def test_rerun_qa_at_head_that_dropped_scenarios_does_not_replay_prior_head(tmp_path: Path) -> None:
+    diffs = {
+        (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+        (HEAD_A, HEAD_B): HeadDiff("p2", (("src/app.tsx", 8),)),
+    }
+    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=lambda _r, _b, s, h: diffs[(s, h)])
+
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.post("q1", qa_report(HEAD_A, "PASS", body=TABLE))
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "REVISE"))
+    run.poll()
+    run.finish("claude", "r2")
+
+    run.post("r2", ready(HEAD_B, "2/3", body=""), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", "2/3"))
+    run.poll(3)
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
+        ("none", "reported", None, "qa-no-scenarios")
+    ]
+    qa_jobs_before = run.qa_jobs()
+
+    run.post("rr-1", _rerun_qa("Re-run after scenarios were dropped."))
+    run.poll()
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
+        ("rejected-qa-no-scenarios",)
+    ]
+    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
+        ("none", "reported", None, "qa-no-scenarios")
+    ]
+    assert run.qa_jobs() == qa_jobs_before
+
+
+def test_rerun_qa_recovers_after_live_scenarios_are_added(tmp_path: Path) -> None:
+    def diff(repo, base, since, head):
+        return HeadDiff("p1", (("src/app.tsx", 12),))
+
+    run = held(tmp_path, qa_config(paths=("src/**",)), qa_diff=diff)
+    approve(run, body="")
+    run.poll(3)
+
+    run.post("rr-1", _rerun_qa("Before scenarios exist."))
+    run.poll()
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
+        ("rejected-qa-no-scenarios",)
+    ]
+
+    run.thread.base = replace(run.thread.base, brief_comment=QA_BRIEF, issue_body=ISSUE)
+    run.post("rr-2", _rerun_qa("Scenarios added."))
+    run.poll()
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-2'") == [
+        ("queued-rerun-qa",)
+    ]
+    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ? ORDER BY rowid", HEAD_A) == [
+        ("none", "cancelled", None, "rerun-qa"),
+        ("full", "queued", None, None),
+    ]
+    assert [(job["scope"], job["scenarios"], job["head"]) for job in run.qa_jobs()] == [
+        ("full", ["qa-1", "qa-2"], HEAD_A)
+    ]

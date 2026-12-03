@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.qa import NoRun, ScopeInput, decide_scope
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
 
@@ -143,12 +144,43 @@ def test_a_diff_since_the_last_qa_head_outside_qa_paths_carries_its_result(tmp_p
     assert _at_b(run) == ([], [("none", "reported", "FAIL", f"carried:{_run_id(run, HEAD_A)}")])
 
 
-def test_no_live_scenario_and_a_diff_under_qa_paths_runs_smoke(tmp_path: Path) -> None:
+def test_no_live_scenario_and_a_diff_under_qa_paths_records_qa_no_scenarios(tmp_path: Path) -> None:
     run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=FakeDiff({(None, HEAD_A): HeadDiff("p1", SRC)}))
     run.post("r1", ready(HEAD_A), head=HEAD_A)
     run.poll()
 
-    assert [(job["scope"], job["scenarios"]) for job in run.qa_jobs()] == [("smoke", [])]
+    assert run.qa_jobs() == []
+    assert [row[1:] for row in run.qa_runs()] == [
+        ("none", "claude-cloud", "primary", "reported", None, "qa-no-scenarios")
+    ]
+
+
+@pytest.mark.parametrize("live_ids", [None, ()], ids=["none", "empty"])
+@pytest.mark.parametrize(
+    ("touched", "expected_reason"),
+    [(True, "qa-no-scenarios"), (False, "qa-not-required")],
+    ids=["touched", "untouched"],
+)
+def test_decide_scope_with_no_live_scenarios_returns_covered_no_run(
+    live_ids: tuple[str, ...] | None, touched: bool, expected_reason: str
+) -> None:
+    decision = decide_scope(
+        ScopeInput(
+            live_ids=live_ids,
+            baseline=None,
+            same_patch_pass=None,
+            touched=touched,
+            lines=10 if touched else 0,
+            full_rerun_lines=400,
+            unpassed=(),
+        )
+    )
+    assert decision == NoRun(expected_reason)
+
+
+def test_no_run_rejects_unknown_reason_without_result() -> None:
+    with pytest.raises(ValueError, match="unsupported no-run reason"):
+        NoRun("unexpected-reason")
 
 
 def test_no_live_scenario_and_no_diff_under_qa_paths_records_qa_not_required(tmp_path: Path) -> None:

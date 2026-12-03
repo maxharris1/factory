@@ -14,11 +14,11 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_checkable
 
 from lib import job_detail
 from lib.approver_commands import SlashQa
-from lib.dispatch.constants import ORCHESTRATOR
+from lib.dispatch.constants import ORCHESTRATOR, REJECTED_QA_NO_SCENARIOS
 from lib.dispatch.helpers import _comment_link, _scope
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, QaDiff, TrackedTicket
@@ -57,6 +57,10 @@ class ScopeInput:
     unpassed: tuple[str, ...]
 
 
+CoveredNoRunReason = Literal["qa-not-required", "qa-no-scenarios"]
+COVERED_NO_RUN_REASONS: Final[frozenset[str]] = frozenset(get_args(CoveredNoRunReason))
+
+
 @dataclass(frozen=True)
 class Run:
     scope: str
@@ -68,6 +72,24 @@ class NoRun:
     reason: str
     result: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.result is None and self.reason not in COVERED_NO_RUN_REASONS:
+            raise ValueError(f"unsupported no-run reason without result: {self.reason!r}")
+
+
+@dataclass(frozen=True)
+class _RerunPlan:
+    run: Run
+    runner: str
+    patch_id: str | None
+    review_round: int
+    attempt: int
+    live: LiveScenarios | None
+
+    def __post_init__(self) -> None:
+        if not self.run.scenario_ids:
+            raise ValueError("rerun plan requires at least one scenario id")
+
 
 def decide_scope(facts: ScopeInput) -> Run | NoRun:
     """The first match wins (docs/SPEC.md section 4.2.1)."""
@@ -75,8 +97,8 @@ def decide_scope(facts: ScopeInput) -> Run | NoRun:
         return NoRun(f"carried:{facts.same_patch_pass.run_id}", "PASS")
     if facts.baseline is not None and not facts.touched:
         return NoRun(f"carried:{facts.baseline.run_id}", facts.baseline.result)
-    if facts.live_ids is None:
-        return Run("smoke", ()) if facts.touched else NoRun("qa-not-required")
+    if not facts.live_ids:
+        return NoRun("qa-no-scenarios") if facts.touched else NoRun("qa-not-required")
     if facts.baseline is None or facts.lines is None or facts.lines > facts.full_rerun_lines:
         return Run("full", facts.live_ids)
     return Run("targeted", facts.unpassed or facts.live_ids)
@@ -679,7 +701,7 @@ class QaCoordinator:
                 return Running()
             case ("reported", "PASS"):
                 return Covered()
-            case ("reported", None) if row["reason"] == "qa-not-required":
+            case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
                 return Covered()
             case ("reported", "FAIL") if cause == "drift":
                 return Drifted(report_id or "")
@@ -815,6 +837,73 @@ class QaCoordinator:
             dedupe_key=dedupe_key,
         )
 
+    def _resolve_rerun_plan(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        qa: QaConfig,
+        head: str,
+        row: sqlite3.Row,
+        *,
+        head_skipped: bool,
+    ) -> _RerunPlan | None:
+        from lib.evidence.scenarios import LiveScenarios, Scenario
+
+        last = (
+            None
+            if head_skipped
+            else connection.execute(
+                """
+                SELECT qa_runs.run_id, qa_runs.head, qa_runs.patch_id, qa_runs.round,
+                       qa_runs.attempt, qa_runs.scope, qa_runs.runner, jobs.id AS job_id, jobs.detail
+                FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
+                WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.arm = 'primary'
+                ORDER BY CASE WHEN qa_runs.head = ? THEN 0 ELSE 1 END, qa_runs.rowid DESC
+                LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, head),
+            ).fetchone()
+        )
+        if last is not None:
+            detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
+            scenarios = tuple(detail.get("scenarios") or ())
+            if scenarios:
+                live = LiveScenarios(
+                    scenarios=tuple(
+                        Scenario(
+                            item["id"],
+                            item["criterion"],
+                            item["steps"],
+                            item["passes"],
+                            item["pack"],
+                            tuple(item["saves"]),
+                        )
+                        for item in detail.get("live") or ()
+                    ),
+                    regression=tuple(detail.get("regression") or ()),
+                    new=tuple(detail.get("new") or ()),
+                )
+                return _RerunPlan(
+                    run=Run(last["scope"], scenarios),
+                    runner=str(last["runner"]),
+                    patch_id=last["patch_id"],
+                    review_round=int(last["round"]),
+                    attempt=int(last["attempt"]) + 1 if last["head"] == head else 1,
+                    live=live,
+                )
+        live = self._live(ticket)
+        live_ids = () if live is None else tuple(scenario.id for scenario in live.scenarios)
+        if not live_ids:
+            return None
+        return _RerunPlan(
+            run=Run("full", live_ids),
+            runner=qa.runners[0].name,
+            patch_id=None,
+            review_round=int(row["review_round"]),
+            attempt=int(last["attempt"]) + 1 if last is not None and last["head"] == head else 1,
+            live=live,
+        )
+
     def rerun_hold_in_transaction(
         self,
         connection: sqlite3.Connection,
@@ -823,34 +912,30 @@ class QaCoordinator:
         row: sqlite3.Row,
     ) -> tuple[str, Job | None, str | None]:
         """Re-run primary live QA at the held PR's current head (E4-1 Re-run QA)."""
-        from lib.evidence.scenarios import LiveScenarios, Scenario
-
         qa = ticket.factory.qa
         head = ticket.current_head
         assert qa is not None and head is not None
         key = (ticket.repo.lower(), ticket.ticket_id)
-        active = connection.execute(
+        head_rows = connection.execute(
             """
-            SELECT 1 FROM qa_runs
+            SELECT state, scope, reason FROM qa_runs
             WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
-              AND state IN ('queued', 'running')
-            LIMIT 1
+            ORDER BY rowid DESC
             """,
             (*key, head),
-        ).fetchone()
-        if active is not None:
+        ).fetchall()
+        if any(item["state"] in OPEN_STATES for item in head_rows):
             return "rejected-retry-job-active", None, None
-        last = connection.execute(
-            """
-            SELECT qa_runs.run_id, qa_runs.head, qa_runs.patch_id, qa_runs.round,
-                   qa_runs.attempt, qa_runs.scope, qa_runs.runner, jobs.id AS job_id, jobs.detail
-            FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
-            WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.arm = 'primary'
-            ORDER BY CASE WHEN qa_runs.head = ? THEN 0 ELSE 1 END, qa_runs.rowid DESC
-            LIMIT 1
-            """,
-            (*key, head),
-        ).fetchone()
+        head_skipped = bool(
+            head_rows
+            and head_rows[0]["scope"] == "none"
+            and head_rows[0]["reason"] in COVERED_NO_RUN_REASONS
+        )
+        plan = self._resolve_rerun_plan(
+            connection, ticket, qa, head, row, head_skipped=head_skipped
+        )
+        if plan is None:
+            return REJECTED_QA_NO_SCENARIOS, None, None
         connection.execute(
             """
             UPDATE qa_runs
@@ -864,47 +949,20 @@ class QaCoordinator:
             """,
             (*key, head),
         )
-        if last is not None:
-            detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
-            scenarios = tuple(detail.get("scenarios") or ())
-            live: LiveScenarios | None = LiveScenarios(
-                scenarios=tuple(
-                    Scenario(
-                        item["id"], item["criterion"], item["steps"], item["passes"], item["pack"],
-                        tuple(item["saves"]),
-                    )
-                    for item in detail.get("live") or ()
-                ),
-                regression=tuple(detail.get("regression") or ()),
-                new=tuple(detail.get("new") or ()),
-            )
-            run = Run(last["scope"], scenarios)
-            runner = str(last["runner"])
-            patch_id = last["patch_id"]
-            review_round = int(last["round"])
-            attempt = int(last["attempt"]) + 1 if last["head"] == head else 1
-        else:
-            live = self._live(ticket)
-            live_ids = () if live is None else tuple(scenario.id for scenario in live.scenarios)
-            run = Run("full", live_ids) if live_ids else Run("smoke", ())
-            runner = qa.runners[0].name
-            patch_id = None
-            review_round = int(row["review_round"])
-            attempt = 1
         job = self._queue_run(
             connection,
             ticket,
             qa,
             comment,
             head,
-            patch_id,
-            review_round,
+            plan.patch_id,
+            plan.review_round,
             int(row["generation"]),
-            run,
-            runner,
+            plan.run,
+            plan.runner,
             "primary",
-            live,
-            attempt=attempt,
+            plan.live,
+            attempt=plan.attempt,
             dedupe_key=f"qa-rerun:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
         )
         return "queued-rerun-qa", job, "awaiting-ok"
