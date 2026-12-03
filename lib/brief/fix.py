@@ -42,12 +42,6 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     )
 
 
-def quoted_findings(detail: dict[str, object], facts: dict) -> list[dict[str, object]]:
-    if _qa_only(detail) or detail.get("kind") == "reopen":
-        return []
-    return _open_findings(detail) if _revise_verdict_url(detail, facts) else []
-
-
 def _qa_only(detail: dict[str, object]) -> bool:
     qa = detail.get("qa_findings")
     return isinstance(qa, dict) and qa.get("link") == detail.get("instruction")

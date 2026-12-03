@@ -142,7 +142,7 @@ def test_a_round_two_fix_brief_shows_each_open_finding_once() -> None:
         for field in ("text", "rule"):
             value = finding[field]
             assert task.count(value) >= 1, f"{finding['id']} {field} is not quoted"
-            assert data.count(json.dumps(value)[1:-1]) <= 1, f"{finding['id']} {field} repeats in Job data"
+            assert data.count(json.dumps(value)[1:-1]) == 0, f"{finding['id']} {field} appears in Job data"
         assert text.count(finding["text"]) == 1
 
 
@@ -151,11 +151,13 @@ def test_the_build_brief_is_at_least_15_percent_smaller() -> None:
     assert len(box.encode()) <= 0.85 * BUILD_BRIEF_BYTES_BEFORE
 
 
-def test_a_fix_brief_with_no_router_keeps_its_findings_in_job_data() -> None:
+def test_a_fix_brief_with_no_router_omits_findings_from_job_data() -> None:
     evidence = evidence_bundle(2)
     job = _job("fix", "claude", 1, HEAD, {"round": "2/3", "instruction": ROUND_ONE_VERDICT.url, "evidence": evidence})
     text = render_brief(job, bot="claude-bot", context=None, factory_root=None)
     data = _section(text, "## Job data")
-    assert "(quoted in the What to do section)" not in text
+    for placeholder in ("(quoted in the Method section)", "(quoted in the What to do section)", "(left out: this job"):
+        assert placeholder not in text
     for finding in evidence["findings"]["findings"]:
-        assert json.dumps(finding["text"])[1:-1] in data
+        assert json.dumps(finding["text"])[1:-1] not in data
+        assert json.dumps(finding["rule"])[1:-1] not in data

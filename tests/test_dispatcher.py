@@ -8135,7 +8135,8 @@ def assert_fresh_plan_on_factory_pr(queue: SQLiteJobQueue, source: str) -> None:
     assert not {"instruction", "plan_round", "plan_text", "unmapped"} & detail.keys()
     assert detail["pr_number"] == FACTORY_PR
     assert detail["post_to"].startswith(f"PR #{FACTORY_PR} ")
-    brief = render_brief(plan, bot="claude-bot", context=None)
+    brief = render_brief(plan, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
+    assert "Do not start the work." not in brief
     for text in (plan.request.detail or "", brief):
         assert "wrong-pr-plan" not in text
         assert re.search(rf"(?<![0-9A-Za-z]){WRONG_PR}(?![0-9A-Za-z])", text) is None
@@ -8176,7 +8177,7 @@ def test_replan_accepts_a_job_id_that_contains_the_wrong_pr_number(
     dispatcher.process(factory_pr_ticket(retry()))
 
     (plan,) = queued_harness_jobs(queue)
-    brief = render_brief(plan, bot="claude-bot", context=None)
+    brief = render_brief(plan, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
     assert "13380000000040008000000000000001" in brief
     assert_fresh_plan_on_factory_pr(queue, "retry-1")
 

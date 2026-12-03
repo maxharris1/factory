@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from lib.brief import render_brief
 from lib.dispatch.types import RetryableStateError
 from lib.update_check import RebaseScope
 from tests.merge_queue_support import Board, sha
@@ -222,7 +223,9 @@ def test_a_rebase_review_reusing_round_one_carries_the_range_diff(tmp_path: Path
     flow.finish("claude", f"ready-{HEADS[1][:6]}")
     assert flow.ready(HEADS[1]) == "queued-review"
     flow.finish("codex", "revise-1/1")
-    assert flow.revise("1/1") == "capped-review"
+    body = VERDICT.format(round="1/1", head=flow.head, verdict="REVISE", risk="high")
+    body += "- [blocking] f-73: Export drops rows.\n"
+    assert flow.post("revise-1/1", body, "codex-login") == "capped-review"
     flow.dispatcher.rebase_classifier = lambda *args: RebaseScope(HEADS[1], HEADS[4], HEADS[5])
     assert rebase_then_ready(flow, HEADS[2]) == "queued-review"
     assert newest_review(flow).get("rebase") == {
@@ -230,6 +233,18 @@ def test_a_rebase_review_reusing_round_one_carries_the_range_diff(tmp_path: Path
         "reviewed_base": HEADS[4],
         "base": HEADS[5],
     }
+    review = flow.queue.claim("codex")
+    assert review is not None
+    rendered = render_brief(
+        review, bot="codex-bot", context=None, factory_root="/srv/orch/factory"
+    )
+    prose, _, job_data = rendered.partition("## Job data\n")
+    assert "Carry each forward" in prose
+    assert "## Earlier rounds\n" in prose
+    assert "f-73" in prose
+    assert "Export drops rows." in prose
+    assert "f-73" not in job_data
+    assert "Export drops rows." not in job_data
 
 
 def test_a_noop_ready_naming_a_head_the_pr_left_is_stale(tmp_path: Path) -> None:

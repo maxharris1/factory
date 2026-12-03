@@ -693,7 +693,6 @@ def test_brief_skills_includes_kit_deslop_and_inline_avoids_duplicate_ac_prefix(
         criteria_text=None,
         criteria_source="ticket #1",
         criteria=(("ac-1", "ac-1: Already numbered."), ("ac-2", "Plain criterion.")),
-        fields={},
     )
     rendered = ticket_section(text, review=False, criteria_url="https://example.test/1")
     assert rendered is not None

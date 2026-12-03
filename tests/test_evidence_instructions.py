@@ -286,3 +286,40 @@ def test_the_header_is_not_part_of_the_prose():
 
 def test_causes_are_the_closed_set():
     assert CAUSES == ("go", "extra-round", "answers")
+
+
+def test_bare_slash_go_returns_empty_prose_distinct_from_edited():
+    bare = Comment(id="80", author="maxharris1", body="/go", created_at=1.0, url="https://github.com/o/r/pull/7#issuecomment-80")
+    edited = Comment(id="81", author="maxharris1", body="/go\nEdited", created_at=2.0, edited_at=3.0, url="https://github.com/o/r/pull/7#issuecomment-81")
+    approvers = frozenset({"maxharris1"})
+    bare_bundle = _bundle((bare,), "80", action="review", detail={}, approvers=approvers)
+    edited_bundle = _bundle((edited,), "81", action="review", detail={}, approvers=approvers)
+    assert (bare_bundle.cause, bare_bundle.prose) == ("go", "")
+    assert (edited_bundle.cause, edited_bundle.prose) == ("go", None)
+
+
+@pytest.mark.parametrize("replayed_prose", ["", None, "Keep main's side."], ids=["empty-unedited", "none-edited", "text"])
+def test_retry_preserves_empty_prose_distinct_from_edited_none(replayed_prose):
+    retry = _comment("retry", "Retry after worker crash.", cid="90", at=4.0)
+    url = "https://github.com/o/r/pull/7#issuecomment-80"
+    bundle = _bundle(
+        (retry,),
+        "90",
+        action="fix",
+        detail={
+            "resume": True,
+            "retry_of": "job-1",
+            "evidence": {
+                "instructions": {
+                    "cause": "extra-round",
+                    "prose": replayed_prose,
+                    "url": url,
+                    "prior_instruction": None,
+                }
+            },
+        },
+    )
+    assert bundle.cause == "extra-round"
+    assert bundle.prose == replayed_prose
+    assert bundle.url == url
+    assert bundle.retry_of == "job-1"

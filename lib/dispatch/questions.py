@@ -167,6 +167,34 @@ def _every_option(offers: list[_Offer]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(loose + nested))
 
 
+def _prior_answer_id(prior: Mapping[str, object]) -> str | None:
+    if prior.get("resume") is not True:
+        return None
+    instruction = prior.get("instruction")
+    if not isinstance(instruction, str):
+        return None
+    if instruction.startswith("comment:"):
+        return instruction.removeprefix("comment:") or None
+    _, marker, comment_id = instruction.partition("#issuecomment-")
+    if marker and comment_id:
+        return comment_id.split("#", 1)[0].split("?", 1)[0] or None
+    return None
+
+
+def _resume_answer_ids(prior: Mapping[str, object], comment_id: str) -> tuple[str, ...]:
+    existing = prior.get("resume_answer_ids")
+    ids = (
+        [item for item in existing if isinstance(item, str) and item]
+        if isinstance(existing, list)
+        else []
+    )
+    if not ids and (recovered := _prior_answer_id(prior)) is not None:
+        ids.append(recovered)
+    if comment_id and comment_id not in ids:
+        ids.append(comment_id)
+    return tuple(ids)
+
+
 class QuestionsMixin:
     def _t5_questions(
         self,
@@ -448,6 +476,15 @@ class QuestionsMixin:
         prior = step.prior or {}
         rebase = prior.get("rebase") if prior.get("kind") == "rebase" else None
         rebase_step = RebaseStep(**rebase) if isinstance(rebase, dict) else None
+        merge_only_kind = (
+            "merge-only" if step.action == "fix" and prior.get("kind") == "merge-only" else None
+        )
+        method_only = (
+            rebase_step is not None
+            or merge_only_kind is not None
+            or step.action == "update-from-main"
+        )
+        resume_answer_ids = _resume_answer_ids(prior, comment.id) if method_only else ()
         if grant is not None:
             connection.execute(
                 """
@@ -490,6 +527,7 @@ class QuestionsMixin:
                         plan_text=step.plan_text,
                         resume=True,
                         cap=self._effective_cap(ticket, connection),
+                        kind=merge_only_kind,
                         update=update,
                         rebase=review_rebase,
                         source=source,
@@ -497,11 +535,12 @@ class QuestionsMixin:
                         plan_mode=step.plan_mode,
                         ci_failure=(
                             red_checks(ticket, step.head)
-                            if step.action == "fix" and rebase_step is None
+                            if step.action == "fix" and rebase_step is None and merge_only_kind is None
                             else ()
                         ),
                         rebase_step=rebase_step,
                         unmapped=step.unmapped,
+                        resume_answer_ids=resume_answer_ids,
                         connection=connection,
                     ),
                 ),

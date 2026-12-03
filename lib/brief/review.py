@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from lib.brief.common import (
-    _HEAD, _URL, Lead, command_code, evidence_part, fenced, local_checks, pr_ref, stack_lines,
+    _HEAD, _URL, Lead, command_code, evidence_part, fenced, local_checks, pr_ref, review_resume_lines, stack_lines,
 )
 from lib.factory_md import padded_estimate
 from lib.followups import followup_start, followups_active
@@ -108,7 +108,12 @@ def _tags(facts: dict) -> str:
 
 
 def evidence_sections(detail: dict[str, object], facts: dict) -> list[str]:
-    if (facts["round_number"] or 1) > 1:
+    if (
+        (facts["round_number"] or 1) > 1
+        or facts.get("rebased")
+        or facts.get("prior_findings")
+        or facts.get("rebase")
+    ):
         return [_earlier_rounds_section(evidence_part(detail, "findings"), facts.get("prior_findings") or ())]
     return []
 
@@ -229,7 +234,7 @@ def review_mode(facts: dict) -> tuple[str, str]:
     return "full", "factory.md `review.block_on` is `any-failure`, so every round reviews the whole PR."
 
 
-def lead(facts: dict) -> Lead:
+def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     head = facts["head"] or "the PR head"
     later_round = (facts["round_number"] or 1) > 1
@@ -329,6 +334,7 @@ def lead(facts: dict) -> Lead:
             ),
             f"Mode: `{mode}`. {reason} {gate}",
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
+            *(review_resume_lines(detail, facts) if detail is not None else ()),
         ),
         ("The verdict names each `ac-<n>` with an owner, a state and evidence, and each finding in the Handoff form.",),
     )

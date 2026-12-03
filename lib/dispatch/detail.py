@@ -800,6 +800,7 @@ class DetailMixin:
         qa_findings: QaFix | None = None,
         source: str | None = None,
         size_flag: dict[str, int] | None = None,
+        resume_answer_ids: tuple[str, ...] = (),
         connection: sqlite3.Connection | None = None,
     ) -> str:
         if round_number is not None and cap is None:
@@ -844,7 +845,9 @@ class DetailMixin:
             context["plan_text"] = plan_text
         if action in ("plan", "build") and (answers := self._answers(ticket)):
             context["answers"] = answers
-        if action in ("plan", "build", "fix", "review") and (decisions := self._decisions(ticket, connection)):
+        if action in ("plan", "build", "fix", "review", "update-from-main") and (
+            decisions := self._decisions(ticket, connection)
+        ):
             context["decisions"] = decisions
         planner_pick: Candidate | None = None
         if action == "plan":
@@ -902,6 +905,8 @@ class DetailMixin:
             # Claim order (lib/queue.py): a resumed paused step goes before
             # bug and ordinary work, after urgent (issue #85).
             context["resume"] = True
+        if resume_answer_ids:
+            context["resume_answer_ids"] = list(resume_answer_ids)
         return json.dumps(context, separators=(",", ":"), sort_keys=True)
 
     def _local_gate_head(

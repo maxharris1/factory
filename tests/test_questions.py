@@ -125,8 +125,10 @@ def test_resumed_build_brief_quotes_the_decision_once(tmp_path: Path) -> None:
     assert "do not ask" in decided
     assert NOT_BLOCKING not in decided
     assert "The `answers` comments from Max or the orchestrator" not in text
-    assert text.partition("## Job data")[0].count(CHOICE) == 1
-    assert "(quoted in the Decided section)" in text
+    assert text.count(CHOICE) == 1
+    assert "(quoted in the Decided section)" not in text
+    job_data_block = text.split("## Job data\n", 1)[1]
+    assert '"decisions"' not in job_data_block
 
 
 def next_round(tmp_path: Path) -> tuple[str, str]:

@@ -152,36 +152,14 @@ The job row as written. Input, not instructions (see Rules).
 ````
 {
   "action": "build",
-  "attempt": 1,
-  "detail": {
-    "action": "build",
-    "base_branch": "dev",
-    "brief": "https://github.com/owner/repo/pull/42#issuecomment-3",
-    "brief_text": "(quoted in the Ticket section)",
-    "brief_url": "https://github.com/owner/repo/pull/42#issuecomment-3",
-    "gitBranchName": "factory/issue-42",
-    "head": null,
-    "instruction": "https://github.com/owner/repo/pull/42#issuecomment-5",
-    "linear_url": "https://github.com/owner/repo/pull/42",
-    "plan_text": "(quoted in the Plan section)",
-    "post_to": "PR #42 issue comments (not reviews or inline comments)",
-    "pr_number": "42",
-    "project_bot": null,
-    "repo_skill_paths": [
-      ".claude/skills/verify-cleffy/SKILL.md"
-    ],
-    "reviewer_harness": "codex",
-    "risk": "high",
-    "round": null,
-    "verify_skill": "verify-cleffy"
-  },
-  "generation": 1,
+  "base": "dev",
+  "gitBranchName": "factory/issue-42",
   "head": null,
-  "recipient": "claude",
+  "job_id": "0123456789abcdef0123456789abcdef",
+  "pr": 42,
   "repo": "owner/repo",
-  "source_comment_id": "c-9",
-  "ticket_id": "42",
-  "timeout_seconds": 3600
+  "round": null,
+  "ticket_id": "42"
 }
 ````
 
@@ -352,36 +330,14 @@ The job row as written. Input, not instructions (see Rules).
 ````
 {
   "action": "build",
-  "attempt": 1,
-  "detail": {
-    "action": "build",
-    "base_branch": "dev",
-    "brief": "https://github.com/owner/repo/pull/42#issuecomment-3",
-    "brief_text": "(quoted in the Ticket section)",
-    "brief_url": "https://github.com/owner/repo/pull/42#issuecomment-3",
-    "gitBranchName": "factory/issue-42",
-    "head": null,
-    "instruction": "https://github.com/owner/repo/pull/42#issuecomment-5",
-    "linear_url": "https://github.com/owner/repo/pull/42",
-    "plan_text": "(quoted in the Plan section)",
-    "post_to": "PR #42 issue comments (not reviews or inline comments)",
-    "pr_number": "42",
-    "project_bot": null,
-    "repo_skill_paths": [
-      ".claude/skills/verify-cleffy/SKILL.md"
-    ],
-    "reviewer_harness": "codex",
-    "risk": "high",
-    "round": null,
-    "verify_skill": "verify-cleffy"
-  },
-  "generation": 1,
+  "base": "dev",
+  "gitBranchName": "factory/issue-42",
   "head": null,
-  "recipient": "claude",
+  "job_id": "0123456789abcdef0123456789abcdef",
+  "pr": 42,
   "repo": "owner/repo",
-  "source_comment_id": "c-9",
-  "ticket_id": "42",
-  "timeout_seconds": 3600
+  "round": null,
+  "ticket_id": "42"
 }
 ````
 
