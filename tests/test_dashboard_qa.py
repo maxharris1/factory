@@ -25,12 +25,12 @@ CAP = 2
 
 def _run(connection, run_id: str, ticket_id: str, *, repo: str = REPO, head: str = "h2", scope: str = "full",
          runner: str = "claude-cloud", arm: str = "primary", state: str = "reported", result: str | None = None,
-         started_at: float = NOW - 900, finished_at: float | None = None) -> None:
+         reason: str | None = None, started_at: float = NOW - 900, finished_at: float | None = None) -> None:
     connection.execute(
         "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
-        "started_at, finished_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "reason, started_at, finished_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (run_id, repo, ticket_id, head, scope, runner, arm, None if scope == "none" else f"j-{run_id[:8]}",
-         state, result, started_at, finished_at),
+         state, result, reason, started_at, finished_at),
     )
 
 
@@ -264,6 +264,7 @@ def test_ac1_scenarios_count_only_the_head_slices_and_lanes_count_every_launched
     {"scope": "targeted", "state": "cancelled"},
     {"scope": "targeted", "state": "stale"},
     {"scope": "none", "state": "reported", "result": "PASS", "finished_at": NOW - 10},
+    {"scope": "none", "state": "reported", "result": None, "reason": "qa-no-scenarios", "finished_at": NOW - 10},
 ])
 def test_a_hidden_run_at_the_newest_head_never_brings_back_an_older_heads_result(tmp_path: Path, newer: dict) -> None:
     def build(connection) -> None:
@@ -276,3 +277,42 @@ def test_a_hidden_run_at_the_newest_head_never_brings_back_an_older_heads_result
     card = _card(_server(snapshot)["pipeline"], f"{REPO}#{RUNNING[0]}")
     assert _qa_lines(card) == []
     assert _links(card) == []
+
+
+@layout.needs_node
+def test_qa_no_scenarios_renders_clean_card_and_classifies_rejected_rerun(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _run(
+            connection,
+            "f" * 32,
+            RUNNING[0],
+            scope="none",
+            state="reported",
+            result=None,
+            reason="qa-no-scenarios",
+            finished_at=NOW - 10,
+        )
+        connection.execute(
+            "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+            (REPO, RUNNING[0], "c-qa-no-scen", "rejected-qa-no-scenarios"),
+        )
+
+    snapshot = _one_ticket(tmp_path, build)
+    assert snapshot["qa"]["runs"] == []
+    assert [
+        (row["outcome"], row["kind"]) for row in snapshot["poller"]["verdicts"]
+    ] == [("rejected-qa-no-scenarios", "rejected")]
+
+    bare = copy.deepcopy(snapshot)
+    del bare["qa"]
+    assert render_pages(snapshot)["job.html"] == render_pages(bare)["job.html"]
+
+    pipeline = _server(snapshot)["pipeline"]
+    card = _card(pipeline, f"{REPO}#{RUNNING[0]}")
+    card_text = _text(card)
+    assert _qa_lines(card) == []
+    assert _links(card) == []
+    assert "QA" not in card_text
+    assert "BLOCKED" not in card_text
+    assert "error" not in card_text.lower()
+    assert _script(tmp_path, snapshot)["html"]["pipeline"] == pipeline
