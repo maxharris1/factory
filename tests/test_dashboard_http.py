@@ -22,6 +22,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import pytest
 
+from lib import item_owner
 from lib.dashboard_pages.qa_evidence import run_page
 from lib.qa_storage import check_id
 from tests.test_qa_evidence import RUN as QA_RUN
@@ -1485,6 +1486,20 @@ def test_each_action_posts_its_body_as_max(
     }]
 
 
+def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) -> None:
+    row = {**ROWS["43"], "owner": {"who": "driver"}}
+    (actions_site / "status.json").write_text(json.dumps({"tickets": [row]}))
+
+    status, answer = act(act_client, "43", "answer")
+    assert (status, answer) == (201, {"url": f"https://github.com/{REPO}/issues/43#issuecomment-1"})
+    assert fake_github.posts == [(REPO, 43, f"{ANSWERS_LINE}\n\n{WINTER_WORDS}", "maxharris1")]
+    assert audit_lines(audit) == [{
+        "at": "2026-01-15T20:04:00Z", "login": "maxharris1", "repo": REPO, "ticket_id": "43",
+        "action": "answer", "expect_state": "waiting-max", "head": None,
+        "result": "posted", "url": answer["url"],
+    }]
+
+
 def test_words_are_quoted_line_by_line_and_blank_lines_kept(act_client, fake_github) -> None:
     assert act(act_client, "43", "answer", "  one  \n\n  two\r\nthree   \n\n")[0] == 201
     assert fake_github.posts[0][2].endswith(
@@ -2838,6 +2853,168 @@ def test_a_routing_spool_file_holds_no_session_secrets(
     session = settings_client.server.actions.session
     for secret in (MAX_TOKEN, session.session_id, session.csrf, "127.0.0.1", "203.0.113.77"):
         assert secret not in text
+
+
+OWNER_WAIT = {"repo": REPO.upper(), "ticket_id": "43", "subject": "wait",
+              "expect": {"state": "waiting-max", "why": "question", "comment_id": "9003"}}
+OWNER_FLAG = {"repo": REPO.upper(), "ticket_id": "13", "subject": "flag:ci-silent", "expect": None}
+ORCH_FLAG = {"repo": "orch", "ticket_id": "poller", "subject": "flag:slow-cycle", "expect": None}
+DROPPED_FLAG = {**OWNER_FLAG, "subject": "flag:dedupe-dropped"}
+OWNER_PASS = {"target": "owner", "op": "pass"}
+PASS_WAIT = {**OWNER_PASS, **OWNER_WAIT}
+
+
+def take(*items):
+    return {"target": "owner", "op": "take", "items": list(items)}
+
+
+@pytest.fixture
+def owner_site(actions_site):
+    inbox = {"repo": REPO, "ticket_id": "13"}
+    snapshot = {
+        **SNAPSHOT,
+        "tickets": [ROWS["43"], ROWS["13"], {**ROWS["41"], "owner": {"who": "driver"}}],
+        "driver_inbox": [
+            {"repo": "orch", "ticket_id": "poller", "reason": "slow-cycle"},
+            {"repo": "orch", "ticket_id": "cleanup-claude", "reason": "cleanup-failing",
+             "owner": {"who": "approver"}},
+            {**inbox, "reason": "ci-silent"},
+            {**inbox, "reason": "ship-failed", "owner": {"who": "approver"}},
+            {**inbox, "reason": "dedupe-dropped", "owner": {"who": "driver"}},
+        ],
+    }
+    (actions_site / "status.json").write_text(json.dumps(snapshot))
+
+
+@pytest.mark.parametrize("payload", [
+    PASS_WAIT,
+    {**OWNER_PASS, **OWNER_FLAG, "subject": "flag:ship-failed", "expect": {"reason": "ship-failed"},
+     "note": "Investigate CI"},
+    take({**OWNER_WAIT, "ticket_id": "41",
+          "expect": {"state": "waiting-max", "why": "plan-size", "comment_id": None}}),
+    take(OWNER_FLAG),
+    take({**OWNER_FLAG, "expect": {}},
+         {**DROPPED_FLAG, "expect": {"state": None, "why": "dedupe-dropped", "comment_id": None}}),
+    {**OWNER_PASS, **ORCH_FLAG, "ticket_id": "cleanup-claude", "subject": "flag:cleanup-failing",
+     "note": "確認済み 🚀"},
+    take(ORCH_FLAG, OWNER_FLAG),
+], ids=["pass-wait", "pass-flag", "take-wait", "take-flag", "take-batch", "pass-orch", "take-orch"])
+def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
+    status, answer = settings_client.post("/api/settings", payload,
+                                          **{"X-Forwarded-For": "203.0.113.77"})
+    assert status == 202 and set(answer) == {"id"}
+    (path,) = spool.iterdir()
+    assert path.name == f"{answer['id']}.json"
+    assert path.stat().st_mode & 0o777 == 0o640
+    body = path.read_bytes()
+    request = settings_apply.parse_request(body, path.stem)
+    assert request.id == answer["id"] and request.actor == "maxharris1"
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
+    assert request.note == payload.get("note", "")
+    assert set(json.loads(body)) == set(payload) | {"actor", "requested_at", "id"}
+    if payload["op"] == "pass":
+        assert isinstance(request, item_owner.OwnerPassRequest)
+        items = [request]
+    else:
+        assert isinstance(request, item_owner.OwnerTakeRequest)
+        items = request.items
+    assert [(item.repo, item.ticket_id, item.subject, item.expect) for item in items] == [
+        (item["repo"].lower(), item["ticket_id"], item["subject"], item["expect"])
+        for item in payload.get("items", [payload])
+    ]
+    for secret in (MAX_TOKEN, settings_client.cookies["factory_session"], settings_client.csrf,
+                   "127.0.0.1", "203.0.113.77"):
+        assert secret.encode() not in body
+
+
+@pytest.mark.parametrize("payload,status,code", [
+    ({**PASS_WAIT, "op": "swap"}, 400, "bad-op"),
+    ({**PASS_WAIT, "op": []}, 400, "bad-op"),
+    ({"target": "owner", "op": "pass"}, 400, "bad-keys"),
+    ({**PASS_WAIT, "actor": "other"}, 400, "bad-keys"),
+    ({**take(OWNER_FLAG), "id": "client-id"}, 400, "bad-keys"),
+    (take({"subject": "wait"}), 400, "bad-keys"),
+    (take(None), 400, "bad-keys"),
+    (take({**OWNER_FLAG, "note": "per-item"}), 400, "bad-keys"),
+    pytest.param({**PASS_WAIT, "note": "\ud800"}, 400, "bad-note", id="pass-invalid-unicode-note"),
+    pytest.param({**take(OWNER_FLAG), "note": "\udfff"}, 400, "bad-note", id="take-invalid-unicode-note"),
+    ({**PASS_WAIT, "note": False}, 400, "bad-note"),
+    ({**take(OWNER_FLAG), "note": "a" * 501}, 400, "bad-note"),
+    ({"target": "owner", "op": "take", "items": {}}, 400, "bad-items"),
+    (take(), 400, "bad-items"),
+    (take(OWNER_FLAG, {**OWNER_FLAG, "repo": REPO}), 400, "bad-items"),
+    pytest.param({**PASS_WAIT, "repo": "orch"}, 400, "bad-value", id="orch-wait"),
+    ({**PASS_WAIT, "repo": "no-slash"}, 400, "bad-value"),
+    ({**PASS_WAIT, "ticket_id": ""}, 400, "bad-value"),
+    ({**PASS_WAIT, "ticket_id": "a" * 65}, 400, "bad-value"),
+    ({**PASS_WAIT, "subject": "flag:"}, 400, "bad-value"),
+    ({**PASS_WAIT, "subject": "flag:" + "a" * 65}, 400, "bad-value"),
+    ({**PASS_WAIT, "expect": {}}, 400, "bad-value"),
+    ({**PASS_WAIT, "expect": {**OWNER_WAIT["expect"], "comment_id": 9003}}, 400, "bad-value"),
+    (take({**OWNER_FLAG, "expect": {"reason": None}}), 400, "bad-value"),
+    (take({**OWNER_FLAG, "expect": OWNER_WAIT["expect"]}), 400, "bad-value"),
+    ({**PASS_WAIT, "ticket_id": "missing"}, 404, "not-in-snapshot"),
+    (take({**OWNER_FLAG, "subject": "flag:missing"}), 404, "not-in-snapshot"),
+    ({**PASS_WAIT, "ticket_id": "13"}, 409, "changed"),
+    *[({**PASS_WAIT, "expect": {**OWNER_WAIT["expect"], key: "old"}}, 409, "changed")
+      for key in ("state", "why", "comment_id")],
+    ({**OWNER_PASS, **OWNER_FLAG}, 409, "changed"),
+    (take(OWNER_WAIT), 409, "changed"),
+    (take(OWNER_FLAG, {**DROPPED_FLAG, "expect": {"reason": "old"}}),
+     409, "changed"),
+])
+def test_owner_settings_refuses(settings_client, owner_site, spool, payload, status, code):
+    assert settings_client.post("/api/settings", payload) == (status, {"error": code})
+    assert list(spool.iterdir()) == []
+
+
+def test_owner_settings_full_spool(settings_client, owner_site, spool):
+    ids = seed(spool, 20)
+    assert settings_client.post("/api/settings", PASS_WAIT) == (429, {"error": "busy"})
+    assert {p.name: p.read_bytes() for p in spool.iterdir()} == {f"{i}.json": b"{}" for i in ids}
+
+
+def test_owner_settings_requires_approver_session_and_csrf(settings_client, spool):
+    assert settings_client.post("/api/settings", PASS_WAIT, **{"X-Factory-CSRF": None}) == (
+        403, {"error": "csrf"})
+    settings_client.cookies.clear()
+    assert settings_client.post("/api/settings", PASS_WAIT) == (401, {"error": "no-session"})
+    _forge(settings_client, "someone-else")
+    assert settings_client.post("/api/settings", PASS_WAIT) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("size", [4096, 4097])
+def test_owner_settings_serialized_size(settings_client, owner_site, spool, monkeypatch, size):
+    rid = "fixedOwnerRequest000001"
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: WINTER.utctimetuple())
+    payload = {**take(OWNER_FLAG), "note": ""}
+    envelope = {**payload, "actor": "maxharris1", "id": rid, "requested_at": "2026-01-15T20:04:00Z"}
+    padding = size - len((json.dumps(envelope, sort_keys=True) + "\n").encode())
+    emojis, remainder = divmod(padding, len(json.dumps("🚀")) - 2)
+    payload["note"] = "🚀" * emojis + "x" * remainder
+    assert len(payload["note"]) <= item_owner.NOTE_LIMIT
+    envelope.update(note=payload["note"])
+    assert len((json.dumps(envelope, sort_keys=True) + "\n").encode()) == size
+    status, answer = settings_client.post("/api/settings", payload)
+    if size == 4096:
+        assert (status, answer) == (202, {"id": rid})
+        (path,) = spool.iterdir()
+        assert len(path.read_bytes()) == size
+    else:
+        assert (status, answer) == (400, {"error": "too-large"})
+        assert list(spool.iterdir()) == []
+
+
+def test_owner_settings_constants_match_applier():
+    assert server_module.OWNER_OPS == item_owner.OWNER_OPS
+    assert server_module.WAIT_SUBJECT == item_owner.WAIT_SUBJECT
+    assert server_module.FLAG_PREFIX == item_owner.FLAG_PREFIX
+    assert server_module.OWNER_ITEM_KEYS == item_owner._ITEM_KEYS
+    assert server_module.OWNER_WAIT_EXPECT_KEYS == item_owner._WAIT_EXPECT_KEYS
+    assert server_module.OWNER_NOTE_LIMIT == item_owner.NOTE_LIMIT
+    assert server_module.MAX_REQUEST_BYTES == settings_apply.MAX_REQUEST_BYTES
 
 
 INTAKE_BYTES = {
