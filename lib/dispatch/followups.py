@@ -46,6 +46,7 @@ from lib.followups import (
     could_be_auto_closed_by_factory,
     evaluate_followup_eligibility,
     evaluate_followup_issue_guards,
+    find_auto_close_comment,
     followup_addition,
     followup_findings,
     followup_issue,
@@ -53,7 +54,6 @@ from lib.followups import (
     followup_start,
     followups_active,
     incoming_dependency_refs,
-    is_auto_close_comment,
     link_comment,
     link_marker,
     with_auto_close_body_marker,
@@ -1195,29 +1195,22 @@ class Followups:
                 record_unfinished(group)
                 continue
             assert fresh.decision.issue is not None
-            existing_notice = next(
-                (
-                    comment
-                    for comment in fresh.comments
-                    if is_auto_close_comment(
-                        comment,
-                        group,
-                        fresh.decision.issue,
-                        factory_logins=factory_logins,
-                    )
-                ),
-                None,
+            existing_notice = find_auto_close_comment(
+                fresh.comments,
+                group,
+                fresh.decision.issue,
+                factory_logins=factory_logins,
             )
             if existing_notice is None:
                 if not can_fit_auto_close_body_marker(
                     fresh.decision.issue.body, group.repo, group.issue_number
                 ):
-                    deferred.append(
-                        FollowupDeferred(
-                            repo=group.repo,
-                            issue_number=group.issue_number,
+                    preserved.append(
+                        FollowupCandidateDecision(
+                            group=group,
+                            eligible=False,
                             reason="body-too-large",
-                            detail="issue body has no room for auto-close marker without truncation",
+                            issue=fresh.decision.issue,
                         )
                     )
                     continue
@@ -1336,12 +1329,12 @@ class Followups:
                     confirmed_issue.body, group.repo, group.issue_number, notice_comment_id
                 )
             except AutoCloseBodyLimitError:
-                deferred.append(
-                    FollowupDeferred(
-                        repo=group.repo,
-                        issue_number=group.issue_number,
+                preserved.append(
+                    FollowupCandidateDecision(
+                        group=group,
+                        eligible=False,
                         reason="body-too-large",
-                        detail="issue body has no room for auto-close marker without truncation",
+                        issue=confirmed_issue,
                     )
                 )
                 continue

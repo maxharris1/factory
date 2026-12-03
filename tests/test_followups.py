@@ -19,6 +19,7 @@ from lib.eval_report import build_metrics
 from lib.factory_md import FactoryConfig, parse_factory_context
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
+    AUTO_CLOSE_PREFLIGHT_NOTICE_ID,
     DEFAULT_FOLLOWUP_INTAKE_LABEL,
     FOLLOWUP_AUTO_CLOSE_NOTICE,
     FOLLOWUP_STALE_SECONDS,
@@ -5457,6 +5458,17 @@ def test_auto_close_body_marker_helpers_refuse_truncation_over_body_limit() -> N
         with pytest.raises(AutoCloseBodyLimitError):
             with_auto_close_body_marker(raw_body, REPO, 300, "47")
 
+    assert AUTO_CLOSE_PREFLIGHT_NOTICE_ID == str(2**64 - 1)
+    preflight_marker = auto_close_body_marker(REPO, 300, AUTO_CLOSE_PREFLIGHT_NOTICE_ID)
+    preflight_exact = "x" * (ISSUE_BODY_LIMIT - len(preflight_marker) - 2)
+    preflight_over = "x" * (ISSUE_BODY_LIMIT - len(preflight_marker) - 1)
+    literal_placeholder_over = (
+        f"{preflight_marker}\n" + ("x" * (ISSUE_BODY_LIMIT - len(preflight_marker) - 1))
+    )
+    assert can_fit_auto_close_body_marker(preflight_exact, REPO, 300) is True
+    assert can_fit_auto_close_body_marker(preflight_over, REPO, 300) is False
+    assert can_fit_auto_close_body_marker(literal_placeholder_over, REPO, 300) is False
+
 
 def test_f4_pre_recovery_reuse_blocked_and_plain_reopen_reconciles_without_reclosing(
     tmp_path: Path,
@@ -5957,9 +5969,12 @@ def test_f12_full_size_issue_defers_without_truncating_content_or_posting_notice
     _insert_filing(db_path, ticket_id="42", comment_id="1001", title=title, body=body, issue_number=300)
 
     result = followups.sweep(actions, actions, now=NOW, factory_logins=("shared-ops",))
-    assert result.complete is False
+    assert result.complete is True
     assert result.closed == ()
-    assert [(d.issue_number, d.reason) for d in result.deferred] == [(300, "body-too-large")]
+    assert result.deferred == ()
+    assert [(d.group.issue_number, d.reason) for d in result.preserved] == [
+        (300, "body-too-large")
+    ]
     assert state["patches"] == 0
     assert state["comments"] == []
     assert state["state"] == "open"
@@ -6035,9 +6050,12 @@ def test_f12_full_size_issue_defers_without_truncating_content_or_posting_notice
     )
 
     e_result = e_followups.sweep(e_actions, e_actions, now=NOW, factory_logins=("shared-ops",))
-    assert e_result.complete is False
+    assert e_result.complete is True
     assert e_result.closed == ()
-    assert [(d.issue_number, d.reason) for d in e_result.deferred] == [(301, "body-too-large")]
+    assert e_result.deferred == ()
+    assert [(d.group.issue_number, d.reason) for d in e_result.preserved] == [
+        (301, "body-too-large")
+    ]
     assert e_state["patches"] == 0
     assert e_state["state"] == "open"
     assert e_state["body"] == e_body
@@ -6165,3 +6183,343 @@ def test_f12_maintainer_body_edit_during_final_comment_read_defers_and_preserves
     assert m_client.closed_issues == []
     assert [(d.group.issue_number, d.reason) for d in m_result.preserved] == [(302, "closed")]
     assert _filing_statuses(m_db) == [("44", "1003", 302, "commented")]
+
+
+def _sized_followup_issue(
+    *,
+    pr: int,
+    comment_id: str,
+    target_len: int,
+    marker_text: str = "KEEP THIS",
+) -> tuple[str, str]:
+    url = f"https://github.com/{REPO}/pull/{pr}#issuecomment-{comment_id}"
+    probe_finding = f"1. [follow-up] Important restoration instruction  {marker_text}"
+    _, probe_body = followup_issue(REPO, pr, 4, url, comment_id, (probe_finding,), "low")
+    pad = target_len - len(probe_body)
+    assert pad >= 0
+    finding = f"1. [follow-up] Important restoration instruction {'x' * pad} {marker_text}"
+    title, body = followup_issue(REPO, pr, 4, url, comment_id, (finding,), "low")
+    assert len(body) == target_len
+    return title, body
+
+
+def test_f15_body_size_exclusion_preserves_weekly_cadence_without_perpetual_retry(
+    tmp_path: Path,
+) -> None:
+    full_dir = tmp_path / "full-size-weekly"
+    full_dir.mkdir()
+    db_path = full_dir / "orch.db"
+    now = [NOW]
+    title, body = _sized_followup_issue(pr=42, comment_id="1001", target_len=ISSUE_BODY_LIMIT)
+    client = _FakeFollowupClient(
+        issues={
+            (REPO, 300): _snapshot(
+                number=300, title=title, body=body, created_at=STALE_AT, comment_count=0
+            )
+        }
+    )
+    dispatcher = _make_dispatcher(
+        db_path,
+        clock=lambda: now[0],
+        review_actions=client,
+        projects=(Project(repo=REPO),),
+        followup_reader=client,
+        followup_writer=client,
+    )
+    _insert_filing(db_path, ticket_id="42", comment_id="1001", title=title, body=body, issue_number=300)
+
+    source = _EmptyPollSource()
+    read_counts: list[int] = []
+    for offset in (0, 60, 900, 2700, 6300, 13500, 27900, 49500):
+        now[0] = NOW + offset
+        dispatcher.poll_once(source)
+        read_counts.append(len(client.open_ticket_reads))
+
+    assert read_counts == [1, 1, 1, 1, 1, 1, 1, 1]
+    snap = client.issues[(REPO, 300)]
+    assert isinstance(snap, FollowupIssueSnapshot)
+    assert snap.state == "open"
+    assert snap.body == body
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+    assert dispatcher.followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=NOW, retry_at=None, failures=0
+    )
+
+    now[0] = NOW + FOLLOWUP_SWEEP_SECONDS
+    dispatcher.poll_once(source)
+    assert len(client.open_ticket_reads) == 2
+    snap_after = client.issues[(REPO, 300)]
+    assert isinstance(snap_after, FollowupIssueSnapshot)
+    assert snap_after.state == "open"
+    assert snap_after.body == body
+    assert client.posted_comments == []
+    assert client.closed_issues == []
+    assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+    assert dispatcher.followups.sweep_schedule() == FollowupSweepSchedule(
+        last_completed_at=NOW + FOLLOWUP_SWEEP_SECONDS, retry_at=None, failures=0
+    )
+
+    transient_dir = tmp_path / "transient-inventory-failure"
+    transient_dir.mkdir()
+    t_db = transient_dir / "orch.db"
+    t_now = [NOW]
+    t_client = _FakeFollowupClient(open_tickets={REPO: RuntimeError("transient outage")})
+    t_dispatcher = _make_dispatcher(
+        t_db,
+        clock=lambda: t_now[0],
+        review_actions=t_client,
+        projects=(Project(repo=REPO),),
+        followup_reader=t_client,
+        followup_writer=t_client,
+    )
+    t_title, t_body = _insert_filing(t_db, ticket_id="43", comment_id="1002", issue_number=301)
+    t_client.issues[(REPO, 301)] = _snapshot(
+        number=301, title=t_title, body=t_body, created_at=STALE_AT, comment_count=0
+    )
+
+    t_dispatcher.poll_once(_EmptyPollSource())
+    t_schedule = t_dispatcher.followups.sweep_schedule()
+    assert t_schedule.last_completed_at is None
+    assert t_schedule.failures == 1
+    assert t_schedule.retry_at == NOW + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+
+
+def test_f16_near_limit_fresh_notice_never_posts_misleading_notice_and_preserves_candidate(
+    tmp_path: Path,
+) -> None:
+    def run_scripted_case(
+        case_dir: Path,
+        *,
+        issue_number: int,
+        title: str,
+        body: str,
+        posted_comment_id: int,
+        initial_comments: Sequence[dict[str, object]] = (),
+        on_issue_get: object | None = None,
+    ) -> tuple[Followups, Path, GitHubReviewActions, dict[str, object]]:
+        case_dir.mkdir()
+        state: dict[str, object] = {
+            "state": "open",
+            "body": body,
+            "labels": [],
+            "closed_by": None,
+            "comments": list(initial_comments),
+            "patches": 0,
+            "issue_gets": 0,
+        }
+
+        def runner(argv: Sequence[str], timeout: float) -> GhResult:
+            assert timeout > 0
+            args = tuple(argv[len(GH) + 1 :])
+            if args == ("user",):
+                return GhResult(0, json.dumps({"login": "shared-ops"}), "")
+            if args == ("--paginate", f"repos/{REPO}/issues?state=open&per_page=100"):
+                open_list = (
+                    []
+                    if state["state"] != "open"
+                    else [{"number": issue_number, "body": state["body"]}]
+                )
+                return GhResult(0, json.dumps(open_list), "")
+            if args == (f"repos/{REPO}/issues/{issue_number}",):
+                state["issue_gets"] = int(state["issue_gets"]) + 1
+                if callable(on_issue_get):
+                    on_issue_get(int(state["issue_gets"]), state)
+                payload = _issue_json(
+                    number=issue_number,
+                    state=str(state["state"]),
+                    title=title,
+                    body=str(state["body"]),
+                    labels=tuple(state["labels"]),
+                    created_at=STALE_AT,
+                    author="shared-ops",
+                    author_type="User",
+                    comments=len(state["comments"]),
+                )
+                payload["closed_by"] = state["closed_by"]
+                return GhResult(0, json.dumps(payload), "")
+            if args == ("--paginate", f"repos/{REPO}/issues/{issue_number}/comments?per_page=100"):
+                return GhResult(0, json.dumps(state["comments"]), "")
+            if args[:3] == ("-X", "POST", f"repos/{REPO}/issues/{issue_number}/comments"):
+                posted_body = args[4].removeprefix("body=")
+                state["comments"].append(
+                    {
+                        "id": posted_comment_id,
+                        "user": {"login": "shared-ops", "type": "User"},
+                        "body": posted_body,
+                        "created_at": _iso(NOW),
+                    }
+                )
+                return GhResult(0, json.dumps({"id": posted_comment_id}), "")
+            if args[:3] == ("-X", "PATCH", f"repos/{REPO}/issues/{issue_number}"):
+                state["patches"] = int(state["patches"]) + 1
+                _apply_patch_fields(args[3:], state)
+                state["closed_by"] = {"login": "shared-ops", "type": "User"}
+                return GhResult(0, json.dumps({"state": state["state"]}), "")
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        actions = GitHubReviewActions(runner=runner)
+        followups, db_path, _ = _make_sweep_followups(case_dir, now=NOW, actions=actions)
+        return followups, db_path, actions, state
+
+    near_title, near_body = _sized_followup_issue(pr=42, comment_id="1001", target_len=65466)
+    assert len(near_body) == 65466
+    followups, db_path, actions, state = run_scripted_case(
+        tmp_path / "near-limit-65466",
+        issue_number=300,
+        title=near_title,
+        body=near_body,
+        posted_comment_id=8234567890,
+    )
+    _insert_filing(
+        db_path, ticket_id="42", comment_id="1001", title=near_title, body=near_body, issue_number=300
+    )
+
+    for pass_idx in range(8):
+        sweep_now = NOW + pass_idx * FOLLOWUP_SWEEP_SECONDS
+        result = followups.sweep_if_due(
+            actions, actions, now=sweep_now, factory_logins=("shared-ops",)
+        )
+        assert result.ran is True
+        assert result.complete is True
+        assert result.closed == ()
+        assert result.deferred == ()
+        assert [(d.group.issue_number, d.reason) for d in result.preserved] == [
+            (300, "body-too-large")
+        ]
+        assert len(state["comments"]) == 0
+        assert state["patches"] == 0
+        assert state["state"] == "open"
+        assert state["body"] == near_body
+        assert followups.sweep_schedule() == FollowupSweepSchedule(
+            last_completed_at=sweep_now, retry_at=None, failures=0
+        )
+        assert _filing_statuses(db_path) == [("42", "1001", 300, "commented")]
+
+    max_u64 = str(2**64 - 1)
+    exact_marker = auto_close_body_marker(REPO, 301, max_u64)
+    exact_len = ISSUE_BODY_LIMIT - len(exact_marker) - 2
+    exact_title, exact_body = _sized_followup_issue(pr=43, comment_id="1002", target_len=exact_len)
+    e_followups, e_db, e_actions, e_state = run_scripted_case(
+        tmp_path / "exact-u64-boundary",
+        issue_number=301,
+        title=exact_title,
+        body=exact_body,
+        posted_comment_id=2**64 - 1,
+    )
+    _insert_filing(
+        e_db, ticket_id="43", comment_id="1002", title=exact_title, body=exact_body, issue_number=301
+    )
+
+    e_result = e_followups.sweep_if_due(e_actions, e_actions, now=NOW, factory_logins=("shared-ops",))
+    assert e_result.ran is True
+    assert e_result.complete is True
+    assert e_result.closed == (FollowupCloseOutcome(REPO, 301, "closed", 1),)
+    assert len(e_state["comments"]) == 1
+    assert e_state["patches"] == 1
+    assert e_state["state"] == "closed"
+    assert len(str(e_state["body"])) == ISSUE_BODY_LIMIT
+    assert str(e_state["body"]) == f"{exact_body}\n\n{exact_marker}"
+    assert "Important restoration instruction" in str(e_state["body"])
+    assert "KEEP THIS" in str(e_state["body"])
+    assert _filing_statuses(e_db) == [("43", "1002", 301, "auto_closed")]
+
+    over_marker = auto_close_body_marker(REPO, 302, max_u64)
+    over_len = ISSUE_BODY_LIMIT - len(over_marker) - 1
+    over_title, over_body = _sized_followup_issue(pr=44, comment_id="1003", target_len=over_len)
+    o_followups, o_db, o_actions, o_state = run_scripted_case(
+        tmp_path / "one-over-u64-boundary",
+        issue_number=302,
+        title=over_title,
+        body=over_body,
+        posted_comment_id=2**64 - 1,
+    )
+    _insert_filing(
+        o_db, ticket_id="44", comment_id="1003", title=over_title, body=over_body, issue_number=302
+    )
+
+    o_result = o_followups.sweep_if_due(o_actions, o_actions, now=NOW, factory_logins=("shared-ops",))
+    assert o_result.ran is True
+    assert o_result.complete is True
+    assert o_result.closed == ()
+    assert o_result.deferred == ()
+    assert [(d.group.issue_number, d.reason) for d in o_result.preserved] == [
+        (302, "body-too-large")
+    ]
+    assert len(o_state["comments"]) == 0
+    assert o_state["patches"] == 0
+    assert o_state["state"] == "open"
+    assert o_state["body"] == over_body
+    assert _filing_statuses(o_db) == [("44", "1003", 302, "commented")]
+
+    short_marker = auto_close_body_marker(REPO, 303, "47")
+    short_len = ISSUE_BODY_LIMIT - len(short_marker) - 2
+    short_title, short_body = _sized_followup_issue(pr=45, comment_id="1004", target_len=short_len)
+    s_followups, s_db, s_actions, s_state = run_scripted_case(
+        tmp_path / "existing-short-notice",
+        issue_number=303,
+        title=short_title,
+        body=short_body,
+        posted_comment_id=8234567890,
+        initial_comments=(
+            {
+                "id": 47,
+                "user": {"login": "shared-ops", "type": "User"},
+                "body": auto_close_comment(REPO, 303),
+                "created_at": _iso(NOW - 30),
+            },
+        ),
+    )
+    _insert_filing(
+        s_db, ticket_id="45", comment_id="1004", title=short_title, body=short_body, issue_number=303
+    )
+
+    s_result = s_followups.sweep_if_due(s_actions, s_actions, now=NOW, factory_logins=("shared-ops",))
+    assert s_result.ran is True
+    assert s_result.complete is True
+    assert s_result.closed == (FollowupCloseOutcome(REPO, 303, "closed", 1),)
+    assert len(s_state["comments"]) == 1
+    assert s_state["patches"] == 1
+    assert s_state["state"] == "closed"
+    assert len(str(s_state["body"])) == ISSUE_BODY_LIMIT
+    assert str(s_state["body"]) == f"{short_body}\n\n{short_marker}"
+    assert _filing_statuses(s_db) == [("45", "1004", 303, "auto_closed")]
+
+    mid_title, mid_initial_body, _ = _followup_payload(pr=46, round_number=4, comment_id="1005")
+    _, mid_grown_body = _sized_followup_issue(pr=46, comment_id="1005", target_len=65466)
+
+    def grow_before_pre_notice(read_count: int, st: dict[str, object]) -> None:
+        if read_count == 2:
+            st["body"] = mid_grown_body
+
+    m_followups, m_db, m_actions, m_state = run_scripted_case(
+        tmp_path / "mid-sweep-growth",
+        issue_number=304,
+        title=mid_title,
+        body=mid_initial_body,
+        posted_comment_id=8234567890,
+        on_issue_get=grow_before_pre_notice,
+    )
+    _insert_filing(
+        m_db,
+        ticket_id="46",
+        comment_id="1005",
+        title=mid_title,
+        body=mid_initial_body,
+        issue_number=304,
+    )
+
+    m_result = m_followups.sweep_if_due(m_actions, m_actions, now=NOW, factory_logins=("shared-ops",))
+    assert m_result.ran is True
+    assert m_result.complete is True
+    assert m_result.closed == ()
+    assert m_result.deferred == ()
+    assert [(d.group.issue_number, d.reason) for d in m_result.preserved] == [
+        (304, "body-too-large")
+    ]
+    assert len(m_state["comments"]) == 0
+    assert m_state["patches"] == 0
+    assert m_state["state"] == "open"
+    assert m_state["body"] == mid_grown_body
+    assert _filing_statuses(m_db) == [("46", "1005", 304, "commented")]

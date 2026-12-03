@@ -84,6 +84,7 @@ def link_marker(comment_id: str) -> str:
 
 
 _AUTO_CLOSE_NOTICE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+AUTO_CLOSE_PREFLIGHT_NOTICE_ID = str(2**64 - 1)
 AUTO_CLOSE_BODY_MARKER_PATTERN = re.compile(
     r"^<!-- orch-followup-autoclosed repo=([^\s]+) issue=([1-9][0-9]*) notice=([A-Za-z0-9_.-]+) -->$"
 )
@@ -144,8 +145,12 @@ def with_auto_close_body_marker(
 
 
 def can_fit_auto_close_body_marker(
-    body: str, repo: str, issue_number: int, notice_comment_id: str = "1"
+    body: str, repo: str, issue_number: int, notice_comment_id: str | None = None
 ) -> bool:
+    if notice_comment_id is None:
+        marker = auto_close_body_marker(repo, issue_number, AUTO_CLOSE_PREFLIGHT_NOTICE_ID)
+        candidate = f"{body}\n\n{marker}" if body else marker
+        return len(candidate) <= ISSUE_BODY_LIMIT
     try:
         with_auto_close_body_marker(body, repo, issue_number, notice_comment_id)
     except AutoCloseBodyLimitError:
@@ -653,6 +658,28 @@ def is_auto_close_comment(
     return comment.author.casefold() in _attributable_logins(issue, factory_logins)
 
 
+def find_auto_close_comment(
+    comments: Sequence[FollowupIssueComment],
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    *,
+    factory_logins: Collection[str] = (),
+) -> FollowupIssueComment | None:
+    return next(
+        (
+            comment
+            for comment in comments
+            if is_auto_close_comment(
+                comment,
+                group,
+                issue,
+                factory_logins=factory_logins,
+            )
+        ),
+        None,
+    )
+
+
 def could_be_auto_closed_by_factory(
     group: FollowupFilingGroup,
     issue: FollowupIssueSnapshot,
@@ -859,6 +886,22 @@ def evaluate_followup_eligibility(
     ):
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="notice-missing", issue=issue
+        )
+    if own_notice_comment_id is not None:
+        notice_id_for_fit: str | None = own_notice_comment_id
+    else:
+        existing_notice = find_auto_close_comment(
+            comments, group, issue, factory_logins=factory_logins
+        )
+        notice_id_for_fit = None if existing_notice is None else existing_notice.id
+    if (
+        notice_id_for_fit is None
+        or _AUTO_CLOSE_NOTICE_ID.fullmatch(notice_id_for_fit) is not None
+    ) and not can_fit_auto_close_body_marker(
+        issue.body, group.repo, group.issue_number, notice_id_for_fit
+    ):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="body-too-large", issue=issue
         )
     return FollowupCandidateDecision(
         group=group, eligible=True, reason="eligible", issue=issue
