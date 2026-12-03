@@ -80,6 +80,8 @@ ROUTING_CONFIG = {
         "first": " · first",
         "budgetSep": " budget · effort up to ",
         "shareOfPrefix": " of every 100 jobs",
+        "underOneShare": "<1%",
+        "underOneNote": "fewer than 1 of every 100 jobs",
         "drawnLeadPrefix": "Out of every 100 ",
         "drawnLeadSuffix": " jobs, this is who gets them.",
         "orderedLeadPrefix": "Configured preference order for ",
@@ -355,8 +357,8 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
 
         if listed and on and share is not None and (share > 0 or tracked_defaults):
             seat_kind = "share"
-            value = f"{share}%"
-            note = f"{share}{t['shareOfPrefix']}"
+            value = f"{share}%" if share > 0 else t["underOneShare"]
+            note = f"{share}{t['shareOfPrefix']}" if share > 0 else t["underOneNote"]
             live = True
             if share > 0 and remaining > 0:
                 pct = min(share, remaining)

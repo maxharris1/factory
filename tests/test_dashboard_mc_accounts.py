@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from html import unescape
 import re
 import sqlite3
 from pathlib import Path
@@ -158,7 +159,7 @@ def _routing_snapshot(
     )
 
 
-def _routing_rows(html: str) -> list[dict[str, str]]:
+def _routing_rows(html: str) -> list[dict[str, object]]:
     rows = []
     pattern = re.compile(
         r'<div class="mc-a-rt-row [^"]*" data-harness="([^"]+)" data-seat="([^"]+)">(.*?)</div>',
@@ -168,16 +169,17 @@ def _routing_rows(html: str) -> list[dict[str, str]]:
         model = re.search(r'<span class="mc-a-rt-field mc-a-rt-model">([^<]*)</span>', body)
         effort = re.search(r'<span class="mc-a-rt-field mc-a-rt-effort">([^<]*)</span>', body)
         lean = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
-        val = re.search(r'<b class="mc-a-rt-val[^"]*">([^<]*)</b>', body)
+        val = re.search(r'<b class="(mc-a-rt-val[^"]*)">([^<]*)</b>', body)
         note = re.search(r'<span class="mc-a-rt-note">([^<]*)</span>', body)
         rows.append({
-            "harness": harness,
-            "seat": seat_kind,
-            "model": model.group(1) if model else "",
-            "effort": effort.group(1) if effort else "",
-            "lean": lean.group(1) if lean else "",
-            "value": val.group(1) if val else "",
-            "note": note.group(1) if note else "",
+            "harness": unescape(harness),
+            "seat": unescape(seat_kind),
+            "model": unescape(model.group(1)) if model else "",
+            "effort": unescape(effort.group(1)) if effort else "",
+            "lean": unescape(lean.group(1)) if lean else "",
+            "value": unescape(val.group(2)) if val else "",
+            "note": unescape(note.group(1)) if note else "",
+            "live": val is not None and "mc-a-rt-live" in val.group(1).split(),
         })
     return rows
 
@@ -759,7 +761,7 @@ def test_tracked_defaults_sub_half_percent_share_shows_by_list_order_not_fallbac
     ]
     assert build_view.summary == "by list order"
     assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in build_view.rows] == [
-        ("gemini", "share", "0%", "0 of every 100 jobs", True),
+        ("gemini", "share", "<1%", "fewer than 1 of every 100 jobs", True),
     ]
     assert "fallback only" not in build_view.summary
     build_ssr = _section(_page(build_snap), "routing")
@@ -795,7 +797,7 @@ def test_tracked_defaults_sub_half_percent_share_shows_by_list_order_not_fallbac
     ]
     assert review_view.summary == "by list order"
     assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in review_view.rows] == [
-        ("gemini", "share", "0%", "0 of every 100 jobs", True),
+        ("gemini", "share", "<1%", "fewer than 1 of every 100 jobs", True),
     ]
     assert "fallback only" not in _section(_page(review_snap), "routing")
     review_out = run_harness(
@@ -810,7 +812,7 @@ def test_tracked_defaults_sub_half_percent_share_shows_by_list_order_not_fallbac
     ]
     assert "fallback only" not in _text(review_out["html"]["routing"])
     assert [(r["harness"], r["seat"], r["value"], r["note"]) for r in _routing_rows(review_out["html"]["routing"])] == [
-        ("gemini", "share", "0%", "0 of every 100 jobs"),
+        ("gemini", "share", "<1%", "fewer than 1 of every 100 jobs"),
     ]
 
     mixed_snap = _routing_snapshot(
@@ -845,7 +847,7 @@ def test_tracked_defaults_sub_half_percent_share_shows_by_list_order_not_fallbac
     ]
     assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in mixed_build.rows] == [
         ("claude", "share", "25%", "25 of every 100 jobs", True),
-        ("gemini", "share", "0%", "0 of every 100 jobs", True),
+        ("gemini", "share", "<1%", "fewer than 1 of every 100 jobs", True),
     ]
     mixed_out = _script(tmp_path, mixed_snap, "accounts", ["routing"])
     assert mixed_out["routing"] == _inner(accounts.main(mixed_snap), "routing")
@@ -885,6 +887,80 @@ def test_tracked_defaults_sub_half_percent_share_shows_by_list_order_not_fallbac
     assert saved_zero_out["routing"] == _inner(accounts.main(saved_zero), "routing")
     assert "fallback only" in _text(saved_zero_out["routing"])
     assert "by list order" not in _text(saved_zero_out["routing"])
+
+
+@needs_node
+def test_positive_sub_percent_tracked_default_share_never_reads_as_zero_fallback(
+    tmp_path: Path, base: dict,
+) -> None:
+    routing_yml = tmp_path / "routing.yml"
+    yml_text = "\n".join([
+        "shares:",
+        "  gemini:",
+        "    build: 0.004",
+        "roles:",
+        "  build:",
+        "    - harness: codex",
+        "    - harness: gemini",
+        "  review:",
+        "    - harness: claude",
+        "",
+    ])
+    routing_yml.write_text(yml_text, encoding="utf-8")
+
+    config, findings = role_router.parse_routing_yml(yml_text)
+    assert config is not None and not findings
+    drawn = role_router.draw(
+        "build",
+        role_router.TicketFacts("org/project", 350, "high", True),
+        role_router.defaults_table(config),
+        config.roles["build"],
+        {},
+        shares=config.shares,
+    )
+    assert drawn is not None
+    assert drawn.harness == "gemini"
+    assert drawn.picked is True
+    assert drawn.share == 0.004
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        snap = _with(
+            base,
+            routing=role_router.role_matrix(routing_yml),
+            routing_editor=routing_settings.editor(conn, routing_yml, now=1),
+            mix=routing_settings.mix(conn),
+        )
+    finally:
+        conn.close()
+
+    expected_rows = [
+        ("codex", "list_order", "list order", "by list order", True),
+        ("gemini", "share", "<1%", "fewer than 1 of every 100 jobs", True),
+    ]
+    ssr_main = accounts.main(snap)
+    ssr_routing = _section(_page(snap), "routing")
+    assert [(r["harness"], r["seat"], r["value"], r["note"], r["live"]) for r in _routing_rows(ssr_routing)] == expected_rows
+    assert "&lt;1%" in ssr_routing
+
+    poll = copy.deepcopy(snap)
+    poll["generated_at_epoch"] += 2
+    out = run_harness(
+        tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "accounts", ["routing"],
+        [["poll", poll]],
+    )
+    assert out["html"]["routing"] == _inner(ssr_main, "routing")
+    assert [(r["harness"], r["seat"], r["value"], r["note"], r["live"]) for r in _routing_rows(out["html"]["routing"])] == expected_rows
+    assert "&lt;1%" in out["html"]["routing"]
+
+    ssr_text = unescape(_text(ssr_routing))
+    js_text = out["text"]["routing"]
+    for surface in (ssr_text, js_text):
+        assert "<1%" in surface
+        assert "fewer than 1 of every 100 jobs" in surface
+        assert "0%" not in surface
+        assert "0 of every 100 jobs" not in surface
+        assert "fallback only" not in surface
 
 
 def test_accounts_page_inventory_matches_shipped_routing_panel() -> None:
