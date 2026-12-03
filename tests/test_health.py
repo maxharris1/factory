@@ -3038,6 +3038,34 @@ def test_non_heartbeat_writes_and_forget_keep_heartbeats_unknown_until_first_bea
     ]
 
 
+def test_prepare_runs_once_per_store_while_tables_prepare_lazily(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list[sqlite3.Connection] = []
+
+    def prepare_without_wal(self: health.HealthStore, connection: sqlite3.Connection) -> None:
+        calls.append(connection)
+
+    monkeypatch.setattr(health.HealthStore, "_prepare", prepare_without_wal)
+    db, _ = make_db(tmp_path)
+    writer = store(db, NOW)
+
+    writer.record_settings_apply(ok=True, now=NOW)
+    assert len(calls) == 1
+    assert health.read_heartbeats(db) is None
+
+    writer.record_disk([disk("box", "device", free=50 * health.GIB, used=20, at=NOW)])
+    assert len(calls) == 1
+    assert health.read_heartbeats(db) is None
+
+    writer.beat("poller", "box", pid=101, version="unknown")
+    assert len(calls) == 1
+    rows = health.read_heartbeats(db)
+    assert rows is not None and [(r.component, r.device, r.pid) for r in rows] == [
+        ("poller", "box", 101)
+    ]
+
+
 def test_build_report_with_only_settings_apply_down_fabricates_no_slots_or_waiter_flags(
     tmp_path: Path,
 ) -> None:

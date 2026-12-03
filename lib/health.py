@@ -475,7 +475,8 @@ class HealthStore:
         self.devices = frozenset(devices)
         self.clock = clock
         self.uptime = uptime if uptime is not None else (lambda: read_uptime(clock))
-        self._prepared: set[str] = set()
+        self._prepared: bool = False
+        self._tables_prepared: set[str] = set()
         self._prepare_lock = threading.Lock()
 
     def _connect(self, busy: float = BUSY_SECONDS, *, table: str | None = TABLE) -> sqlite3.Connection:
@@ -484,20 +485,22 @@ class HealthStore:
         connection = sqlite3.connect(self.path, timeout=busy)
         try:
             with self._prepare_lock:
-                if "wal" not in self._prepared or (table is not None and table not in self._prepared):
-                    self._prepare(connection, table)
+                if not self._prepared:
+                    self._prepare(connection)
+                    self._prepared = True
+                if table is not None and table not in self._tables_prepared:
+                    self._prepare_table(connection, table)
+                    self._tables_prepared.add(table)
         except BaseException:
             connection.close()
             raise
         return connection
 
-    def _prepare(self, connection: sqlite3.Connection, table: str | None) -> None:
-        if "wal" not in self._prepared:
-            connection.execute("PRAGMA journal_mode = WAL")
-            share_sidecars(self.path)
-            self._prepared.add("wal")
-        if table is None or table in self._prepared:
-            return
+    def _prepare(self, connection: sqlite3.Connection) -> None:
+        connection.execute("PRAGMA journal_mode = WAL")
+        share_sidecars(self.path)
+
+    def _prepare_table(self, connection: sqlite3.Connection, table: str) -> None:
         with connection:
             if table == TABLE:
                 connection.execute(_SCHEMA)
@@ -513,7 +516,6 @@ class HealthStore:
                 connection.execute(_SETTINGS_APPLY_SCHEMA)
             else:
                 raise HealthError(f"unknown table {table!r}")
-        self._prepared.add(table)
 
     def _write(self, sql: str, params: tuple, busy: float = BUSY_SECONDS, *, table: str = TABLE) -> int:
         connection = self._connect(busy, table=table)
