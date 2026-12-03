@@ -48,8 +48,8 @@ ROUTING_CONFIG = {
             "that harness may take. A mix that leaves a builder with no reviewer is refused."
         ),
         "ordered": (
-            "No ratio is drawn for this role: the first harness in the configured preference order "
-            "with headroom takes the job."
+            "No ratio is drawn for this role. Candidates are listed in configured preference order "
+            "rather than assigned by share."
         ),
     },
     "text": {
@@ -77,15 +77,15 @@ ROUTING_CONFIG = {
         "allOff": "all off",
         "noHarnesses": "no harnesses",
         "noCandidates": "no candidates",
-        "takesJob": "takes the job",
-        "afterHeadroom": "only when those above have no headroom",
+        "firstPreference": "first in configured order",
+        "laterPreference": "later in configured order",
         "first": " · first",
         "budgetSep": " budget · effort up to ",
         "shareOfPrefix": " of every 100 jobs",
         "drawnLeadPrefix": "Out of every 100 ",
         "drawnLeadSuffix": " jobs, this is who gets them.",
-        "orderedLeadPrefix": "Configured preference order. The first one with headroom takes every ",
-        "orderedLeadSuffix": " job.",
+        "orderedLeadPrefix": "Configured preference order for ",
+        "orderedLeadSuffix": " candidates.",
         "emptyDrawnPrefix": "No harnesses configured for ",
         "emptyOrderedPrefix": "No candidates configured for ",
         "emptyMissingRolePrefix": "No routing entry for ",
@@ -398,8 +398,11 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
         })
 
     assigned = 100 - remaining
+    tracked_defaults = "version" in editor and editor["version"] is None
     has_list_order = any(item["seat_kind"] == "list_order" for item in staged)
-    if has_list_order and remaining > 0:
+    has_share = any(item["seat_kind"] == "share" for item in staged)
+    show_rest = remaining > 0 and (has_list_order or (tracked_defaults and has_share))
+    if show_rest:
         if assigned == 0:
             rest_label = t["byListOrder"]
         elif remaining >= 20:
@@ -424,7 +427,7 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
         ))
 
     summary_parts = [f"{item['harness']} {item['share']}" for item in staged if item["seat_kind"] == "share"]
-    if has_list_order and remaining > 0:
+    if show_rest:
         summary_parts.append(f"{remaining} {t['byListOrder']}" if summary_parts else t["byListOrder"])
     if summary_parts:
         summary = " · ".join(summary_parts)
@@ -475,7 +478,7 @@ def _ordered_role_view(
             effort=effort,
             lean=None,
             value=_ordinal(idx),
-            note=t["takesJob"] if idx == 1 else t["afterHeadroom"],
+            note=t["firstPreference"] if idx == 1 else t["laterPreference"],
             live=idx == 1,
             seat_kind="ordered",
         ))

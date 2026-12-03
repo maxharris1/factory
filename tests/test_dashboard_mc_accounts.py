@@ -140,11 +140,12 @@ def _routing_snapshot(
         if routing_state == "ok"
         else {"state": routing_state, "roles": [], "waiters": {}, **({"errors": errors or []} if routing_state == "invalid" else {})}
     )
+    resolved_mix = {"version": 7, "saved_at": 1765000200} if mix is None else mix
     editor = {
         "state": editor_state,
-        "version": None if not isinstance(mix, dict) else mix.get("version"),
+        "version": resolved_mix.get("version") if isinstance(resolved_mix, dict) else None,
         "saved_by": None,
-        "saved_at": None if not isinstance(mix, dict) else mix.get("saved_at"),
+        "saved_at": resolved_mix.get("saved_at") if isinstance(resolved_mix, dict) else None,
         "rows": (default_editor if editor_rows is None else editor_rows) if editor_state == "ok" else [],
         "audit": [],
         "live": {"state": "missing", "since": None, "computed_at": None, "roles": None},
@@ -153,7 +154,7 @@ def _routing_snapshot(
         base,
         routing=routing,
         routing_editor=editor,
-        mix={"version": 7, "saved_at": 1765000200} if mix is None else mix,
+        mix=resolved_mix,
     )
 
 
@@ -384,9 +385,9 @@ def test_ordered_roles_use_base_row_file_order_not_subtypes_and_update_on_poll(
 
     plan_before = snaps[0]
     assert [(r["harness"], r["model"], r["effort"], r["value"], r["note"]) for r in _routing_rows(plan_before)] == [
-        ("gemini", "gem-plan", "medium", "1st", "takes the job"),
-        ("claude", "cla-plan", "low", "2nd", "only when those above have no headroom"),
-        ("codex", "cdx-plan", "medium", "3rd", "only when those above have no headroom"),
+        ("gemini", "gem-plan", "medium", "1st", "first in configured order"),
+        ("claude", "cla-plan", "low", "2nd", "later in configured order"),
+        ("codex", "cdx-plan", "medium", "3rd", "later in configured order"),
     ]
     assert "gem-plan · first" in plan_before
     assert "light-only-model" not in plan_before
@@ -538,6 +539,196 @@ def test_routing_joins_real_role_matrix_and_editor_with_clamped_effort_and_subty
         ("cursor", "claude-perf-real", "medium", "list_order"),
     ]
     assert "xhigh" not in _text(routing)
+
+
+@needs_node
+def test_ordered_roles_describe_configured_preference_without_headroom_assignment_promise(
+    tmp_path: Path, base: dict,
+) -> None:
+    snap = _with(
+        base,
+        routing=role_router.role_matrix(ROOT / "config/routing.yml"),
+        mix={"version": None, "saved_at": None},
+    )
+    model = accounts.routing_model(snap)
+    forbidden = (
+        "takes every",
+        "takes the job",
+        "with headroom takes",
+        "only when those above have no headroom",
+        "no headroom",
+    )
+    ordered_views = [rv for rv in model.roles if not rv.drawn]
+    assert [rv.role for rv in ordered_views] == ["plan", "orchestrate", "qa"]
+    for rv in ordered_views:
+        assert "No ratio is drawn for this role" in rv.rule
+        assert rv.segments[0].label.endswith(" · first")
+        assert rv.rows[0].value == "1st"
+        surfaces = [rv.lead, rv.rule, *(row.note for row in rv.rows)]
+        for text in surfaces:
+            low = text.lower()
+            for phrase in forbidden:
+                assert phrase not in low, (rv.role, phrase, text)
+
+    out = run_harness(
+        tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "accounts", ["routing"],
+        [
+            ["press", ["data-role", "plan"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "orchestrate"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "qa"]],
+            ["snap", ["routing"]],
+        ],
+    )
+    snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
+    for role, html in zip(("plan", "orchestrate", "qa"), snaps):
+        low = _text(html).lower()
+        assert "no ratio is drawn for this role" in low, role
+        for phrase in forbidden:
+            assert phrase not in low, (role, phrase)
+        rows = _routing_rows(html)
+        assert rows and rows[0]["value"] == "1st"
+        assert " · first" in html
+
+
+@needs_node
+def test_tracked_defaults_show_unassigned_remainder_by_list_order_without_saved_override_drift(
+    tmp_path: Path, base: dict,
+) -> None:
+    routing_yml = tmp_path / "routing.yml"
+    routing_yml.write_text(
+        "\n".join([
+            "budget: medium",
+            "shares:",
+            "  gemini:",
+            "    build: 0.25",
+            "roles:",
+            "  build:",
+            "    - harness: gemini",
+            "      model: gemini-review-probe",
+            "  review:",
+            "    - harness: codex",
+            "      model: gpt-6.2-sol",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    conn = sqlite3.connect(":memory:")
+    try:
+        snap = _with(
+            base,
+            routing=role_router.role_matrix(routing_yml),
+            routing_editor=routing_settings.editor(conn, routing_yml, now=1765000200.0),
+            mix=routing_settings.mix(conn),
+        )
+    finally:
+        conn.close()
+
+    model = accounts.routing_model(snap)
+    build_view = model.roles[0]
+    assert build_view.summary == "gemini 25 · 75 by list order"
+    assert [(s.harness, s.pct, s.label, s.kind) for s in build_view.segments] == [
+        ("gemini", 25, "gemini-review-probe · 25", "harness"),
+        ("rest", 75, "by list order · 75", "rest"),
+    ]
+
+    out = _script(tmp_path, snap, "accounts", ["routing"])
+    assert out["routing"] == _inner(accounts.main(snap), "routing")
+    build_bar = re.search(r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', out["routing"], flags=re.S).group(1)
+    assert re.findall(r'class="mc-a-rt-seg ([^"]+)" data-t="(\d+)" data-o="(\d+)">([^<]*)</span>', build_bar) == [
+        ("mc-a-rt-h-gemini", "2", "5", "gemini-review-probe · 25"),
+        ("mc-a-rt-seg-rest", "7", "5", "by list order · 75"),
+    ]
+    assert "gemini 25 · 75 by list order" in _text(out["routing"])
+
+    review_yml = tmp_path / "routing_review.yml"
+    review_yml.write_text(
+        "\n".join([
+            "budget: medium",
+            "shares:",
+            "  gemini:",
+            "    build: 0.25",
+            "    review: 0.40",
+            "roles:",
+            "  build:",
+            "    - harness: gemini",
+            "      model: gemini-review-probe",
+            "  review:",
+            "    - harness: gemini",
+            "      model: gemini-review-probe",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    conn = sqlite3.connect(":memory:")
+    try:
+        review_snap = _with(
+            base,
+            routing=role_router.role_matrix(review_yml),
+            routing_editor=routing_settings.editor(conn, review_yml, now=1765000200.0),
+            mix=routing_settings.mix(conn),
+        )
+    finally:
+        conn.close()
+    review_view = accounts.routing_model(review_snap).roles[1]
+    assert review_view.summary == "gemini 40 · 60 by list order"
+    assert [(s.harness, s.pct, s.label, s.kind) for s in review_view.segments] == [
+        ("gemini", 40, "gemini-review-probe · 40", "harness"),
+        ("rest", 60, "by list order · 60", "rest"),
+    ]
+    review_out = run_harness(
+        tmp_path, POLL_HARNESS, render_static_assets(review_snap)["app.js"], review_snap, "accounts", ["routing"],
+        [["press", ["data-role", "review"]]],
+    )
+    review_bar = re.search(
+        r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', review_out["html"]["routing"], flags=re.S,
+    ).group(1)
+    assert re.findall(r'class="mc-a-rt-seg ([^"]+)" data-t="(\d+)" data-o="(\d+)">([^<]*)</span>', review_bar) == [
+        ("mc-a-rt-h-gemini", "4", "0", "gemini-review-probe · 40"),
+        ("mc-a-rt-seg-rest", "6", "0", "by list order · 60"),
+    ]
+    assert "gemini 40 · 60 by list order" in _text(review_out["html"]["routing"])
+
+    drifted = _routing_snapshot(
+        base,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-m", "medium", "high", 1),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("codex", "cdx-r", "medium", "high", 1),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "claude", "difficulty": "hard",
+             "build": _seat("cla-m", listed=True, on=True, share=60),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "grok", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False, share=40, flag="unlisted"),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "codex", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False),
+             "review": _seat("cdx-r", listed=True, on=True, share=100)},
+        ],
+        mix={"version": 9, "saved_at": 1765000200},
+    )
+    drifted_build = accounts.routing_model(drifted).roles[0]
+    assert drifted_build.summary == "claude 60"
+    assert [(s.harness, s.pct, s.kind) for s in drifted_build.segments] == [("claude", 60, "harness")]
+    drifted_js = _script(tmp_path, drifted, "accounts", ["routing"])
+    assert drifted_js["routing"] == _inner(accounts.main(drifted), "routing")
+    assert "by list order" not in _text(drifted_js["routing"])
+
+
+def test_accounts_page_inventory_matches_shipped_routing_panel() -> None:
+    readme = (ROOT / "lib/dashboard_pages/README.md").read_text(encoding="utf-8")
+    row = next(line for line in readme.splitlines() if line.startswith("| `accounts.html` "))
+    routing_html = _section(accounts.main({}), "routing")
+    assert 'href="health.html#routing-editor"' not in routing_html
+    assert "health.html#routing-editor" not in row
+    assert "routing_mix.js" in row
+    assert "routing_panel" in row and "routing_model" in row
 
 
 @needs_node
