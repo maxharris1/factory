@@ -69,7 +69,8 @@ def instructions_evidence(
     replayed = _replayed_instructions(detail)
     if cause is None and replayed is not None:
         cause = _text(replayed, "cause") if replayed.get("cause") in CAUSES else None
-        prose = _text(replayed, "prose")
+        raw_prose = replayed.get("prose")
+        prose = raw_prose if isinstance(raw_prose, str) else None
         url = _text(replayed, "url")
         prior_instruction = _text(replayed, "prior_instruction")
     return InstructionsEvidence(

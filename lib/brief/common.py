@@ -653,6 +653,7 @@ def decisions(detail: dict[str, object]) -> list[dict]:
 _DECISION_CHARS = 600
 _DECIDED_BYTES = 4096
 _DECISION_ID = re.compile(r"\b(?:f|ac|qa)-[0-9]+\b")
+_OPTION_LINE = re.compile(r"(?m)^[ \t]*(?:Default:|[-*]|\d+[.)])[ \t]+(.+)$")
 _GO = {"go", "/go"}
 _BARE_ROUND = {"", "another round", "another round from mission control"}
 _ROUND_ECHOES = _BARE_ROUND | _GO | {"fix round"}
@@ -682,8 +683,8 @@ def _decision_context(item: dict, accepts_question: bool) -> str:
     question = item["question"]
     if accepts_question:
         context = (question.partition("\n**Questions**\n")[2] or question).strip()
-        listed = set(re.findall(r"(?m)^[ \t]*(?:Default:|[-*]|\d+[.)])[ \t]+(.+)$", context))
-        options = [option for option in item["options"] if option not in listed]
+        listed = {match.strip() for match in _OPTION_LINE.findall(context)}
+        options = [option for option in item["options"] if option.strip() and option.strip() not in listed]
         if options:
             context += "\nOptions: " + ", ".join(options)
         return context
@@ -790,20 +791,47 @@ _RESUME_CAUSES = {
 }
 
 
-def _resume_decisions(
-    detail: dict[str, object], url: str | None, source_comment_id: str | None = None
+def _answer_id_from_link(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if value.startswith("comment:"):
+        return value.removeprefix("comment:") or None
+    _, marker, comment_id = value.partition("#issuecomment-")
+    if marker and comment_id:
+        return comment_id.split("#", 1)[0].split("?", 1)[0] or None
+    return None
+
+
+def _is_rebase_marker(item: dict) -> bool:
+    return item["question"].startswith(("rebase:", "rebase-conflict:"))
+
+
+def _method_decision_block(item: dict) -> str:
+    choice = item["choice"].strip()
+    context = item["question"].strip()
+    if context:
+        listed = {match.strip() for match in _OPTION_LINE.findall(context)}
+        options = [option for option in item["options"] if option.strip() and option.strip() not in listed]
+        if options:
+            context += "\nOptions: " + ", ".join(options)
+        return f"{context}\nRuling: {choice}"
+    options = [option for option in item["options"] if option.strip()]
+    if options:
+        return f"Options: {', '.join(options)}\nRuling: {choice}"
+    return f"Ruling: {choice}"
+
+
+def _resume_decisions_from(
+    entries: list[dict],
+    detail: dict[str, object],
+    url: str | None,
+    source_comment_id: str | None = None,
 ) -> list[dict]:
-    entries = decisions(detail)
     if url:
         matched = [item for item in entries if item.get("url") == url]
         if matched:
             return matched
-    instruction = detail.get("instruction")
-    answer_id = (
-        instruction.removeprefix("comment:")
-        if isinstance(instruction, str) and instruction.startswith("comment:")
-        else None
-    ) or source_comment_id
+    answer_id = _answer_id_from_link(detail.get("instruction")) or source_comment_id
     if not answer_id:
         return []
     return [
@@ -813,20 +841,93 @@ def _resume_decisions(
     ]
 
 
-def _accepted_ruling(
+def _method_rulings(
     detail: dict[str, object], url: str | None, source_comment_id: str | None = None
-) -> str | None:
-    matched = _resume_decisions(detail, url, source_comment_id)
-    if not any(_accepts_question(item["choice"]) and _has_guidance(item) for item in matched):
-        return None
-    parts: list[str] = []
-    for item in matched:
-        if not _has_guidance(item):
-            continue
-        choice = item["choice"].strip()
-        context = _decision_context(item, _accepts_question(choice))
-        parts.append(f"{context}\nRuling: {choice}" if context else f"Ruling: {choice}")
-    return "\n\n".join(parts) or None
+) -> tuple[list[dict], list[dict]]:
+    entries = decisions(detail)
+    current_all = _resume_decisions_from(entries, detail, url, source_comment_id)
+    current = [item for item in current_all if not _is_rebase_marker(item) and _has_guidance(item)]
+    current_answer_ids = {item["answer_id"] for item in current_all}
+    if not current_answer_ids:
+        fallback = (
+            _answer_id_from_link(detail.get("instruction"))
+            or _answer_id_from_link(url)
+            or (source_comment_id if isinstance(source_comment_id, str) and source_comment_id else None)
+        )
+        if fallback is not None:
+            current_answer_ids.add(fallback)
+    raw_resume_ids = detail.get("resume_answer_ids")
+    resume_ids = (
+        [item for item in raw_resume_ids if isinstance(item, str) and item]
+        if isinstance(raw_resume_ids, list)
+        else []
+    )
+    if resume_ids:
+        earlier_ids = [aid for aid in resume_ids if aid not in current_answer_ids]
+        by_id: dict[str, list[dict]] = {}
+        for item in entries:
+            if not _is_rebase_marker(item) and _has_guidance(item):
+                by_id.setdefault(item["answer_id"], []).append(item)
+        earlier = [item for aid in earlier_ids for item in by_id.get(aid, ())]
+    elif current_all:
+        current_objs = {id(item) for item in current_all}
+        first_idx = next(
+            (idx for idx, item in enumerate(entries) if id(item) in current_objs),
+            len(entries),
+        )
+        scoped = entries[:first_idx]
+        last_rebase = max(
+            (idx for idx, item in enumerate(scoped) if item["question"].startswith("rebase:")),
+            default=None,
+        )
+        if last_rebase is not None:
+            scoped = scoped[last_rebase + 1 :]
+        first_conflict = next(
+            (idx for idx, item in enumerate(scoped) if item["question"].startswith("rebase-conflict:")),
+            None,
+        )
+        if first_conflict is not None:
+            earlier = [
+                item
+                for item in scoped[first_conflict + 1 :]
+                if item["answer_id"] not in current_answer_ids
+                and not _is_rebase_marker(item)
+                and _has_guidance(item)
+            ]
+        else:
+            earlier = []
+    else:
+        earlier = []
+    return earlier, current
+
+
+def _quoted_ruling_blocks(items: list[dict], *, show_source: bool = False) -> list[str]:
+    groups: list[list[dict]] = []
+    by_answer: dict[str, list[dict]] = {}
+    for item in items:
+        answer_id = item["answer_id"]
+        group = by_answer.get(answer_id)
+        if group is None:
+            group = []
+            by_answer[answer_id] = group
+            groups.append(group)
+        group.append(item)
+    blocks: list[str] = []
+    include_source = show_source or len(groups) > 1
+    for group in groups:
+        body = "\n\n".join(_method_decision_block(item) for item in group)
+        blocks.append(fenced(str(_cut(body))))
+        if include_source and (valid_url := _url_or(group[0].get("url"), "")):
+            blocks.append(f"From {valid_url}.")
+    return blocks
+
+
+def _edited_resume_line(who: str, where: str, url: str | None) -> str:
+    return (
+        f"This job resumes a paused step after {who}{where}. It was edited after it was "
+        f"posted, so it is not quoted here: read it at {url or 'the PR'} and do what it says "
+        "within this brief's rules."
+    )
 
 
 def resume_lines(
@@ -851,18 +952,47 @@ def resume_lines(
                 f"This job resumes a paused step after {who}{where}. It is quoted in the Decided "
                 "section below: do what it decided within this brief's rules."
             ]
-    if not isinstance(prose, str):
-        return [
-            f"This job resumes a paused step after {who}{where}. It was edited after it was "
-            f"posted, so it is not quoted here: read it at {url or 'the PR'} and do what it says "
-            "within this brief's rules."
-        ]
-    if not show_decided:
-        if (accepted := _accepted_ruling(detail, url, source_comment_id)) is not None:
+        if not isinstance(prose, str):
+            return [_edited_resume_line(who, where, url)]
+    else:
+        earlier, current = _method_rulings(detail, url, source_comment_id)
+        if not isinstance(prose, str):
+            lines = [_edited_resume_line(who, where, url)]
+            if earlier:
+                lines.extend([
+                    "Earlier rulings from this paused step still apply, oldest first, quoted as data:",
+                    *_quoted_ruling_blocks(earlier, show_source=True),
+                    "Do what they decided within this brief's rules.",
+                ])
+            return lines
+        if earlier and current:
+            return [
+                f"This job resumes a paused step after {who}{where}. Applicable rulings for this "
+                "step, oldest first, quoted as data:",
+                *_quoted_ruling_blocks([*earlier, *current]),
+                "Do what they decided within this brief's rules.",
+            ]
+        if current:
             return [
                 f"This job resumes a paused step after {who}{where}. It decided, quoted as data:",
-                fenced(str(_cut(accepted))),
+                *_quoted_ruling_blocks(current),
                 "Do what it decided within this brief's rules.",
+            ]
+        if earlier:
+            if prose == "":
+                return [
+                    f"This job resumes a paused step after {who}{where}. Earlier rulings from this "
+                    "paused step still apply, oldest first, quoted as data:",
+                    *_quoted_ruling_blocks(earlier, show_source=True),
+                    "Do what they decided within this brief's rules.",
+                ]
+            return [
+                f"This job resumes a paused step after {who}{where}. It reads, quoted as data:",
+                fenced(str(_cut(prose))),
+                "Do what it says within this brief's rules.",
+                "Earlier rulings from this paused step still apply, oldest first, quoted as data:",
+                *_quoted_ruling_blocks(earlier, show_source=True),
+                "Do what they decided within this brief's rules.",
             ]
     if prose == "":
         return [f"This job resumes a paused step after {who}{where}."]

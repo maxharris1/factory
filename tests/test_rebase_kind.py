@@ -8,13 +8,16 @@ from pathlib import Path
 
 import pytest
 
+from lib import job_detail
 from lib.brief import brief_kind, render_brief
 from lib.brief.common import detail_of
 from lib.dispatch.rebase import conflict_files
 from lib.dispatch.types import CIResult
 from lib.orch_yml import Approvals
+from lib.orchestrate import answers_for
 from lib.queue import Job, JobRequest
 from tests.merge_queue_support import PR, READY, Board, sha
+from tests.test_dispatcher import RETRY, fail_once_through_t6
 from tests.test_lifecycle import HEADS, Flow, jobs, outcome
 
 REBASE = "<!-- orch:v1 kind=rebase from=grok-bot role=orchestrator -->\nRebase onto the base.\n"
@@ -822,3 +825,467 @@ def test_resumed_merge_only_with_go_conveys_question_and_ruling(
     assert "Decided" not in prose
     assert '"decisions"' not in job_data
     assert question not in job_data
+
+
+@pytest.mark.parametrize("mode", ["answers-go", "slash-go"])
+def test_resumed_rebase_with_questions_heading_keeps_preceding_proposal(
+    tmp_path: Path, mode: str
+) -> None:
+    question = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    comment_url = "https://github.com/owner/repo/pull/42#issuecomment-121"
+    if mode == "slash-go":
+        approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+        flow.dispatcher.approvals = approvals
+        flow.dispatcher.holds.approvals = approvals
+        flow.add("121", "/go", "max-login")
+        expected_ruling = "Ruling: /go"
+    else:
+        flow.add("121", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+        expected_ruling = "Ruling: Go."
+    flow.comments[-1] = replace(flow.comments[-1], url=comment_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "upstream rounding" in prose
+    assert "May I apply this conflict resolution?" in prose
+    assert expected_ruling in prose
+    assert comment_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "upstream rounding" not in job_data
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["plain-option", "paired-option", "slash-go-option"],
+)
+def test_resumed_rebase_with_option_choice_keeps_question_and_options(
+    tmp_path: Path, mode: str
+) -> None:
+    question = (
+        "Conflicts in `src/parser.py`.\n\n"
+        "**Questions**\n"
+        "Which resolution for `src/parser.py`?\n"
+        "- A: keep upstream rounding\n"
+        "- B: keep PR truncation"
+    )
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    comment_url = "https://github.com/owner/repo/pull/42#issuecomment-125"
+    if mode == "slash-go-option":
+        approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+        flow.dispatcher.approvals = approvals
+        flow.dispatcher.holds.approvals = approvals
+        flow.add("125", "/go\nB.", "max-login")
+    elif mode == "paired-option":
+        flow.add("125", answers_for([("Which resolution for `src/parser.py`?", "B.")]), "grok-login")
+    else:
+        flow.add("125", ANSWERS.replace("Keep main's side.", "B."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=comment_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "A: keep upstream rounding" in prose
+    assert "B: keep PR truncation" in prose
+    assert "Ruling: B." in prose
+    assert comment_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "keep PR truncation" not in job_data
+
+
+def test_resumed_rebase_paused_twice_retains_both_rulings_and_scopes_to_current_rebase(
+    tmp_path: Path,
+) -> None:
+    flow = Flow(tmp_path)
+    assert flow.go() == "queued-build"
+    flow.finish("claude", "build-q-1")
+    assert (
+        flow.post("build-q-1", QUESTIONS + "Which export format ships first?\n", "claude-login")
+        == "waiting-max"
+    )
+    assert (
+        flow.post(
+            "build-a-1",
+            ANSWERS.replace("Keep main's side.", "CSV only for build."),
+            "grok-login",
+        )
+        == "resumed-build"
+    )
+    flow.finish("claude", f"ready-{HEADS[1][:6]}")
+    assert flow.ready(HEADS[1]) == "queued-review"
+    flow.finish("codex", "review-held")
+
+    assert flow.post("rebase-1", REBASE, "grok-login") == "queued-rebase"
+    flow.finish("claude", "conflict-1")
+    q1 = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    assert flow.post("conflict-1", QUESTIONS + q1 + "\n", "claude-login") == "waiting-max"
+    url1 = "https://github.com/owner/repo/pull/42#issuecomment-201"
+    flow.add("201", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=url1)
+    flow.dispatcher.process(flow.snapshot())
+    flow.finish("claude", "conflict-2")
+
+    q2 = (
+        "Conflicts in `src/retry.py`.\n"
+        "- A: keep main's backoff\n"
+        "- B: keep PR's jitter"
+    )
+    assert flow.post("conflict-2", QUESTIONS + q2 + "\n", "claude-login") == "waiting-max"
+    url2 = "https://github.com/owner/repo/pull/42#issuecomment-202"
+    flow.add("202", ANSWERS.replace("Keep main's side.", "B."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=url2)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed_second = flow.finish("claude", f"ready-{HEADS[2][:6]}")
+    brief = render_brief(resumed_second, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "upstream rounding" in prose
+    assert "Ruling: Go." in prose
+    assert "src/retry.py" in prose
+    assert "A: keep main's backoff" in prose
+    assert "B: keep PR's jitter" in prose
+    assert "Ruling: B." in prose
+    assert prose.index("upstream rounding") < prose.index("keep PR's jitter")
+    assert url1 in prose and url2 in prose
+    assert "CSV only for build." not in brief
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+
+    assert flow.ready(HEADS[2]) == "queued-review"
+    flow.finish("codex", "review-held-2")
+    assert flow.post("rebase-2", REBASE, "grok-login") == "queued-rebase"
+    flow.finish("claude", "conflict-3")
+    q3 = "Conflicts in `src/new.py`. I propose keeping PR's schema.\n\n**Questions**\nProceed?"
+    assert flow.post("conflict-3", QUESTIONS + q3 + "\n", "claude-login") == "waiting-max"
+    url3 = "https://github.com/owner/repo/pull/42#issuecomment-203"
+    flow.add("203", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=url3)
+    flow.dispatcher.process(flow.snapshot())
+
+    next_rebase_resumed = flow.finish("claude")
+    next_brief = render_brief(next_rebase_resumed, bot="claude-bot", context=None)
+    next_prose, _, next_job_data = next_brief.partition("## Job data\n")
+    assert "src/new.py" in next_prose
+    assert "PR's schema" in next_prose
+    assert "Ruling: Go." in next_prose
+    assert "upstream rounding" not in next_brief
+    assert "keep PR's jitter" not in next_brief
+    assert "CSV only for build." not in next_brief
+    assert '"decisions"' not in next_job_data
+
+
+def test_resumed_rebase_bare_slash_go_survives_auto_and_manual_retry(tmp_path: Path) -> None:
+    question = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login", "grok-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
+    go_url = "https://github.com/owner/repo/pull/42#issuecomment-301"
+    flow.add("301", "/go", "max-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=go_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    first = flow.queue.claim("claude")
+    assert first is not None and first.request.attempt == 1
+    first_brief = render_brief(first, bot="claude-bot", context=None)
+    assert "src/parser.py" in first_brief
+    assert "upstream rounding" in first_brief
+    assert "Ruling: /go" in first_brief
+    assert "edited after it was posted" not in first_brief
+
+    flow.queue.finish(first.id, owner="claude", handoff_comment_id=None)
+    flow.dispatcher.reconcile_jobs()
+    auto_retry = flow.queue.claim("claude")
+    assert auto_retry is not None and auto_retry.request.attempt == 2
+    auto_brief = render_brief(auto_retry, bot="claude-bot", context=None)
+    assert "src/parser.py" in auto_brief
+    assert "upstream rounding" in auto_brief
+    assert "Ruling: /go" in auto_brief
+    assert "edited after it was posted" not in auto_brief
+
+    flow.queue.finish(auto_retry.id, owner="claude", handoff_comment_id=None)
+    flow.dispatcher.reconcile_jobs()
+    assert flow.state()["stuck"] == 1
+
+    assert (
+        flow.post("retry-302", RETRY.format(reason="Max: runner repaired."), "grok-login")
+        == "queued-retry-fix"
+    )
+    manual_retry = flow.queue.claim("claude")
+    assert manual_retry is not None
+    assert detail_of(manual_retry)["evidence"]["instructions"]["prose"] == ""
+    manual_brief = render_brief(manual_retry, bot="claude-bot", context=None)
+    prose, _, job_data = manual_brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "upstream rounding" in prose
+    assert "May I apply this conflict resolution?" in prose
+    assert "Ruling: /go" in prose
+    assert go_url in prose
+    assert "edited after it was posted" not in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "upstream rounding" not in job_data
+
+
+def test_resumed_rebase_edited_bare_slash_go_stays_edited_on_manual_retry(tmp_path: Path) -> None:
+    question = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login", "grok-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
+    go_url = "https://github.com/owner/repo/pull/42#issuecomment-305"
+    flow.add("305", "/go", "max-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=go_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    fail_once_through_t6(flow.dispatcher, flow.queue, times=2)
+    assert flow.state()["stuck"] == 1
+    with flow.queue.connect() as connection:
+        row = connection.execute(
+            "SELECT id, detail FROM jobs WHERE action = 'fix' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        edited = json.loads(job_detail.load_row(connection, row["id"], row["detail"]) or "{}")
+        edited["evidence"]["instructions"]["prose"] = None
+        inline, spill = job_detail.split(json.dumps(edited))
+        if spill is not None:
+            job_detail.write(job_detail.root(connection), row["id"], spill)
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (inline, row["id"]))
+    assert (
+        flow.post("retry-306", RETRY.format(reason="Max: runner repaired."), "grok-login")
+        == "queued-retry-fix"
+    )
+    manual_retry = flow.queue.claim("claude")
+    assert manual_retry is not None
+    assert detail_of(manual_retry)["evidence"]["instructions"]["prose"] is None
+    brief = render_brief(manual_retry, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert f"read it at {go_url}" in prose
+    assert "edited after it was posted" in prose
+    assert "upstream rounding" not in brief
+    assert "Ruling:" not in brief
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+
+
+def test_resumed_merge_only_with_questions_heading_options_and_replay() -> None:
+    url1 = "https://github.com/owner/repo/pull/42#issuecomment-401"
+    url2 = "https://github.com/owner/repo/pull/42#issuecomment-402"
+    q1 = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    q2 = (
+        "Conflicts in `src/retry.py`.\n"
+        "- A: keep main's backoff\n"
+        "- B: keep PR's jitter"
+    )
+    detail = {
+        "kind": "merge-only",
+        "action": "fix",
+        "base_branch": "main",
+        "gitBranchName": "factory/issue-42",
+        "head": HEADS[1],
+        "pr_number": "42",
+        "resume": True,
+        "resume_answer_ids": ["401", "402"],
+        "decisions": [
+            {
+                "question": "Which export format?",
+                "options": [],
+                "choice": "CSV only.",
+                "answerer": "grok-login",
+                "answered_at": 1700000000,
+                "url": "https://github.com/owner/repo/pull/42#issuecomment-400",
+                "answer_id": "400",
+                "position": 0,
+            },
+            {
+                "question": q1,
+                "options": [],
+                "choice": "/go",
+                "answerer": "max-login",
+                "answered_at": 1700000100,
+                "url": url1,
+                "answer_id": "401",
+                "position": 0,
+            },
+            {
+                "question": q2,
+                "options": ["A: keep main's backoff", "B: keep PR's jitter"],
+                "choice": "B.",
+                "answerer": "grok-login",
+                "answered_at": 1700000200,
+                "url": url2,
+                "answer_id": "402",
+                "position": 0,
+            },
+        ],
+        "evidence": {
+            "instructions": {
+                "cause": "answers",
+                "prose": "B.",
+                "url": url2,
+                "prior_instruction": None,
+                "plan_attempt": None,
+                "retry_of": None,
+                "findings": [],
+            }
+        },
+    }
+    job = Job(
+        id="job-merge-replay",
+        dedupe_key="k",
+        request=JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="fix",
+            recipient="claude",
+            source_comment_id="402",
+            timeout_seconds=3600,
+            head=HEADS[1],
+            detail=json.dumps(detail),
+        ),
+        state="running",
+        created_at=0.0,
+        last_activity_at=0.0,
+        finished_at=None,
+        handoff_comment_id=None,
+    )
+    brief = render_brief(job, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "upstream rounding" in prose
+    assert "Ruling: /go" in prose
+    assert "src/retry.py" in prose
+    assert "A: keep main's backoff" in prose
+    assert "B: keep PR's jitter" in prose
+    assert "Ruling: B." in prose
+    assert "CSV only." not in brief
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+
+
+def test_resumed_rebase_edited_second_pause_keeps_first_ruling_without_leaking_second(
+    tmp_path: Path,
+) -> None:
+    q1 = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    flow, _ = conflicted(tmp_path, QUESTIONS + q1 + "\n")
+    url1 = "https://github.com/owner/repo/pull/42#issuecomment-411"
+    flow.add("411", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=url1)
+    flow.dispatcher.process(flow.snapshot())
+    flow.finish("claude", "conflict-2")
+
+    q2 = (
+        "Conflicts in `src/retry.py`.\n"
+        "- A: keep main's backoff\n"
+        "- B: keep PR's jitter"
+    )
+    assert flow.post("conflict-2", QUESTIONS + q2 + "\n", "claude-login") == "waiting-max"
+    url2 = "https://github.com/owner/repo/pull/42#issuecomment-412"
+    flow.add("412", ANSWERS.replace("Keep main's side.", "B."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=url2)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    detail = detail_of(resumed)
+    detail["evidence"]["instructions"]["prose"] = None
+    edited_job = replace(resumed, request=replace(resumed.request, detail=json.dumps(detail)))
+    brief = render_brief(edited_job, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert f"read it at {url2}" in prose
+    assert "edited after it was posted" in prose
+    assert "src/retry.py" not in brief
+    assert "keep PR's jitter" not in brief
+    assert "Ruling: B." not in brief
+    assert "src/parser.py" in prose
+    assert "upstream rounding" in prose
+    assert "Ruling: Go." in prose
+    assert url1 in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+
+
+def test_update_from_main_paused_twice_retains_both_rulings_via_dispatcher(tmp_path: Path) -> None:
+    board, pr = approved(tmp_path, "handoff")
+    pr.conflict()
+    board.poll()
+
+    first_update = board.claim("claude")
+    assert first_update.request.action == "update-from-main"
+    board.queue.finish(first_update.id, owner="claude", handoff_comment_id="conflict-1")
+
+    q1 = (
+        "Conflicts in `src/parser.py`. I propose keeping upstream rounding.\n\n"
+        "**Questions**\nMay I apply this conflict resolution?"
+    )
+    board.post(pr, "conflict-1", QUESTIONS + q1 + "\n", "claude-login")
+    board.poll()
+    assert board.outcome("conflict-1") == "waiting-max"
+
+    url1 = "https://github.com/owner/repo/pull/42#issuecomment-501"
+    board.post(pr, "501", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+    pr.comments[-1] = replace(pr.comments[-1], url=url1)
+    board.poll()
+    assert board.outcome("501") == "resumed-update-from-main"
+
+    second_update = board.claim("claude")
+    assert second_update.request.action == "update-from-main"
+    board.queue.finish(second_update.id, owner="claude", handoff_comment_id="conflict-2")
+
+    q2 = (
+        "Conflicts in `src/retry.py`.\n"
+        "- A: keep main's backoff\n"
+        "- B: keep PR's jitter"
+    )
+    board.post(pr, "conflict-2", QUESTIONS + q2 + "\n", "claude-login")
+    board.poll()
+    assert board.outcome("conflict-2") == "waiting-max"
+
+    url2 = "https://github.com/owner/repo/pull/42#issuecomment-502"
+    board.post(pr, "502", ANSWERS.replace("Keep main's side.", "B."), "grok-login")
+    pr.comments[-1] = replace(pr.comments[-1], url=url2)
+    board.poll()
+    assert board.outcome("502") == "resumed-update-from-main"
+
+    resumed = board.claim("claude")
+    assert resumed.request.action == "update-from-main"
+    assert brief_kind(resumed) == "merge-only"
+    assert detail_of(resumed)["resume_answer_ids"] == ["501", "502"]
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "upstream rounding" in prose
+    assert "Ruling: Go." in prose
+    assert "src/retry.py" in prose
+    assert "A: keep main's backoff" in prose
+    assert "B: keep PR's jitter" in prose
+    assert "Ruling: B." in prose
+    assert prose.index("upstream rounding") < prose.index("keep PR's jitter")
+    assert url1 in prose and url2 in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "upstream rounding" not in job_data

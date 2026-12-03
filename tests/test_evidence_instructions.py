@@ -296,3 +296,30 @@ def test_bare_slash_go_returns_empty_prose_distinct_from_edited():
     edited_bundle = _bundle((edited,), "81", action="review", detail={}, approvers=approvers)
     assert (bare_bundle.cause, bare_bundle.prose) == ("go", "")
     assert (edited_bundle.cause, edited_bundle.prose) == ("go", None)
+
+
+@pytest.mark.parametrize("replayed_prose", ["", None, "Keep main's side."], ids=["empty-unedited", "none-edited", "text"])
+def test_retry_preserves_empty_prose_distinct_from_edited_none(replayed_prose):
+    retry = _comment("retry", "Retry after worker crash.", cid="90", at=4.0)
+    url = "https://github.com/o/r/pull/7#issuecomment-80"
+    bundle = _bundle(
+        (retry,),
+        "90",
+        action="fix",
+        detail={
+            "resume": True,
+            "retry_of": "job-1",
+            "evidence": {
+                "instructions": {
+                    "cause": "extra-round",
+                    "prose": replayed_prose,
+                    "url": url,
+                    "prior_instruction": None,
+                }
+            },
+        },
+    )
+    assert bundle.cause == "extra-round"
+    assert bundle.prose == replayed_prose
+    assert bundle.url == url
+    assert bundle.retry_of == "job-1"
