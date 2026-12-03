@@ -3408,7 +3408,7 @@ class LivePollSource:
                     LOGIN, None, 1 if kind == "billed" else 0, in_flight
                 )
             if reconcile:
-                self._probe_rate_window(LOGIN)
+                self._probe_rate_window(LOGIN, deadline=began + timeout)
             if self.cycle_clock is not None:
                 self.cycle_clock.add_call(route, kind)
             return result
@@ -3425,17 +3425,23 @@ class LivePollSource:
         account = self._account(argv)
         cache_entry = _gh_cache_key(argv)
         cache_key = None if cache_entry is None else cache_entry[0]
-        call: _InFlightCall | None = self._admit(account)
+        deadline = self.clock() + self.read_deadline_seconds
+        call: _InFlightCall | None = self._admit(account, deadline=deadline)
         cli_cache_seq: int | None = None
         try:
             self._check_hangs("github")
             route = f"gh api {_route(argv[argv.index('api') + 1 :])}" if "api" in argv else "gh"
             with self._timed(_gh_source(argv)):
-                deadline = self.clock() + self.read_deadline_seconds
                 attempt = 1
                 while True:
+                    budget = self._require_budget()
                     left = deadline - self.clock()
-                    timeout = min(self.gh_call_timeout_seconds, left, self._require_budget())
+                    if left <= 0:
+                        self._hung("github")
+                        raise RetryablePollSourceError(
+                            f"{route} timed out after {attempt} attempts"
+                        )
+                    timeout = min(self.gh_call_timeout_seconds, left, budget)
                     started_wall = self.wall()
                     cli_cache_seq = None
                     started_cache_replayed = False
@@ -3482,13 +3488,14 @@ class LivePollSource:
                             cache_entry,
                             cli_cache_seq,
                             started_cache_replayed,
+                            deadline=deadline,
                         )
                         call = None
                         cli_cache_seq = None
                         return result
                     self.sleep(pause)
                     attempt += 1
-                    call = self._admit(account)
+                    call = self._admit(account, deadline=deadline)
         finally:
             self._leave_gh_cache(cache_key, cli_cache_seq)
             if call is not None:
@@ -3526,7 +3533,7 @@ class LivePollSource:
             return False
         return window is not None and window.reset_epoch == flagged
 
-    def _admit(self, account: Account) -> _InFlightCall:
+    def _admit(self, account: Account, *, deadline: float | None = None) -> _InFlightCall:
         reconciled = False
         while True:
             with self._state_lock:
@@ -3561,7 +3568,7 @@ class LivePollSource:
                         f"shedding {clock.open_phase} reads: GitHub core "
                         f"{window.remaining}/{window.limit} left"
                     )
-            self._probe_rate_window(account)
+            self._probe_rate_window(account, deadline=deadline)
 
     def _next_seq(self, account: Account) -> _InFlightCall:
         with self._state_lock:
@@ -3622,17 +3629,11 @@ class LivePollSource:
         cache_entry: tuple[tuple[str, ...], float] | None = None,
         cli_cache_seq: int | None = None,
         started_cache_replayed: bool = False,
+        *,
+        deadline: float | None = None,
     ) -> None:
         route = _call_route(argv)
-        status = _status_code(result.stderr)
-        headers: dict[str, str] = dict(result.rate_headers or {})
-        if result.stdout.startswith("HTTP/"):
-            try:
-                status, included_headers, _ = _included_response(result.stdout)
-            except PollSourceError:
-                pass
-            else:
-                headers.update(included_headers)
+        status, headers = _response_headers(result)
         cacheable = result.returncode == 0 or (
             status is not None and status < 500 and status != 403
         )
@@ -3673,19 +3674,46 @@ class LivePollSource:
                 self.cycle_clock.add_call(route, kind, requests)
             if not limited:
                 self._throttled = False
-        if reconcile:
-            self._probe_rate_window(account)
+        if reconcile and not limited:
+            self._probe_rate_window(account, deadline=deadline)
         if not limited:
             return
+        self._record_rate_limit(
+            account,
+            route,
+            status,
+            headers,
+            result,
+            call.seq,
+            allow_probe=True,
+            deadline=deadline,
+        )
+
+    def _record_rate_limit(
+        self,
+        account: Account,
+        route: str,
+        status: int | None,
+        headers: Mapping[str, str],
+        result: GhResult,
+        seq: int,
+        *,
+        allow_probe: bool = True,
+        deadline: float | None = None,
+    ) -> None:
         seconds, basis = self._quota_wait(
-            headers.get("retry-after"), account, f"{result.stdout}\n{result.stderr}"
+            headers.get("retry-after"),
+            account,
+            f"{result.stdout}\n{result.stderr}",
+            allow_probe=allow_probe,
+            deadline=deadline,
         )
         with self._state_lock:
             self._backoffs[account] = max(self._backoffs.get(account, 0.0), self.clock() + seconds)
             if basis == "retry-after":
                 self._floor_lifted[account] = self._read_seq
             else:
-                self._restore_floor(account, call.seq)
+                self._restore_floor(account, seq)
             if self._throttled:
                 return
             self._throttled = True
@@ -3712,7 +3740,13 @@ class LivePollSource:
         return f"github reads paused {minutes}m{secs:02d}s until {until} ET ({basis})"
 
     def _quota_wait(
-        self, retry_after: str | None, account: Account, text: str
+        self,
+        retry_after: str | None,
+        account: Account,
+        text: str,
+        *,
+        allow_probe: bool = True,
+        deadline: float | None = None,
     ) -> tuple[float, str]:
         try:
             seconds = float(retry_after)
@@ -3723,8 +3757,8 @@ class LivePollSource:
         basis = "reset"
         with self._state_lock:
             window = self._live_window(account)
-        if window is None:
-            self._probe_rate_window(account)
+        if window is None and allow_probe:
+            self._probe_rate_window(account, deadline=deadline, record_throttle=False)
             basis = "probe"
             with self._state_lock:
                 window = self._live_window(account)
@@ -3862,7 +3896,25 @@ class LivePollSource:
         window = self._rate_windows.get(account)
         return window if window is not None and window.reset_epoch > self.wall() else None
 
-    def _probe_rate_window(self, account: Account) -> None:
+    def _probe_timeout(self, deadline: float | None = None) -> float | None:
+        now = self.clock()
+        timeout = self.gh_call_timeout_seconds
+        if deadline is not None:
+            timeout = min(timeout, deadline - now)
+        if self._read_budget.deadline is not None:
+            timeout = min(timeout, self._read_budget.deadline - now)
+        return timeout if timeout > 0 else None
+
+    def _probe_rate_window(
+        self,
+        account: Account,
+        *,
+        deadline: float | None = None,
+        record_throttle: bool = True,
+    ) -> None:
+        timeout = self._probe_timeout(deadline)
+        if timeout is None:
+            return
         read = [*self.gh, "api", "rate_limit"]
         forked = self._for_reads(read, account)
         call = self._next_seq(account)
@@ -3870,10 +3922,33 @@ class LivePollSource:
             if account is not LOGIN:
                 forked.insert(len(self.gh) - 1, f"GH_REPO={account}/{account}")
             try:
-                result = self._read(read, forked, account, self.gh_call_timeout_seconds)
+                result = self._read(read, forked, account, timeout)
             except (subprocess.TimeoutExpired, OSError):
                 return
             if result.returncode != 0:
+                status, headers = _response_headers(result)
+                own = None
+                if headers.get("x-ratelimit-resource", "core") == "core":
+                    own = _rate_window(
+                        headers.get("x-ratelimit-limit"),
+                        headers.get("x-ratelimit-remaining"),
+                        headers.get("x-ratelimit-reset"),
+                    )
+                if own is not None:
+                    with self._state_lock:
+                        self._record_quota(account, own, 0, call, replayed=False)
+                        self._restore_floor(account, call.seq)
+                if record_throttle and rate_limited(status, result.stdout, result.stderr):
+                    self._record_rate_limit(
+                        account,
+                        _call_route(read),
+                        status,
+                        headers,
+                        result,
+                        call.seq,
+                        allow_probe=False,
+                        deadline=deadline,
+                    )
                 return
             try:
                 core = json.loads(result.stdout)["resources"]["core"]
@@ -4148,6 +4223,19 @@ def _included_response(text: str) -> tuple[int, dict[str, str], str]:
         if colon:
             headers[name.strip().lower()] = value.strip()
     return int(status_match.group(1)), headers, body
+
+
+def _response_headers(result: GhResult) -> tuple[int | None, dict[str, str]]:
+    status = _status_code(result.stderr)
+    headers: dict[str, str] = dict(result.rate_headers or {})
+    if result.stdout.startswith("HTTP/"):
+        try:
+            status, included_headers, _ = _included_response(result.stdout)
+        except PollSourceError:
+            pass
+        else:
+            headers.update(included_headers)
+    return status, headers
 
 
 def _object(value: object, source: str) -> dict[str, Any]:
