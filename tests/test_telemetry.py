@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import job_run, telemetry, waiter
+from lib import job_run, pricing, telemetry, waiter
 from lib.pstack_pin import load_pin
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.telemetry import (
@@ -533,6 +533,80 @@ def _row(db: Path, job_id: str = "job-abc") -> dict:
     with sqlite3.connect(db) as connection:
         connection.row_factory = sqlite3.Row
         return dict(connection.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job_id,)).fetchone())
+
+
+@pytest.mark.parametrize(
+    ("stored", "marker", "unknown", "tokens_in", "expected", "estimated"),
+    [
+        (4.50, 1, 0, 1_000_000, 4.50, True),
+        (0.0, 0, 1, 0, 0.0, False),
+        (1.25, None, None, 0, 1.25, False),
+        (None, None, None, 1_000_000, 2.50, True),
+        (-1, 0, 0, 1_000_000, 2.50, True),
+        (float("inf"), 1, 0, 1_000_000, 2.50, True),
+        pytest.param(10**400, 0, 0, 1_000_000, 2.50, True, id="oversized-stored-cost"),
+        pytest.param(None, None, 0, 10**400, None, False, id="oversized-token-count"),
+        (False, None, 0, 1_000_000, 2.50, True),
+        (None, None, 1, 1_000_000, None, False),
+        (None, None, 0, 0, None, False),
+    ],
+)
+def test_resolve_cost_preserves_provenance(stored, marker, unknown, tokens_in, expected, estimated) -> None:
+    usage = dict(tokens_in=tokens_in, tokens_cached=0, tokens_out=0)
+    cost = pricing.resolve_cost("codex", stored, cost_estimated=marker, tokens_unknown=unknown, **usage)
+    assert (cost.cost_usd, cost.estimated) == (expected, estimated)
+    assert cost.reported_usd == (None if estimated else expected)
+    assert cost.flag == (None if expected is None else int(estimated))
+
+
+@pytest.mark.parametrize(
+    ("harness", "rates", "expected"),
+    [
+        ("claude", None, 3.75),
+        ("custom", {"custom": (1, 1, 2, 1)}, 2.0),
+        ("unpriced", None, None),
+        ("custom", {"custom": (1, 1, float("inf"), 1)}, None),
+    ],
+)
+def test_resolver_and_scalar_price_cache_writes(harness, rates, expected) -> None:
+    usage = dict(tokens_in=1_000_000, tokens_cached=0, tokens_cache_write=1_000_000, tokens_out=0)
+    cost = pricing.resolve_cost(harness, None, pricing=rates, **usage)
+    assert cost.cost_usd == pricing.effective_cost_usd(harness, None, pricing=rates, **usage) == expected
+    assert cost.estimated == (expected is not None)
+
+
+@pytest.mark.parametrize(
+    ("unknown", "writes", "known"), [(0, 0, True), (1, 1, False), (None, 0, False), (None, 1, True)]
+)
+def test_tokens_known_uses_legacy_counts_only_without_a_flag(unknown, writes, known) -> None:
+    assert pricing.tokens_known(unknown, tokens_in=0, tokens_cached=0, tokens_out=0, tokens_cache_write=writes) is known
+
+
+@pytest.mark.parametrize(
+    ("cost_fields", "expected"),
+    [
+        ({"total_cost_usd": 1.25}, (1.25, 0)),
+        ({"cost_usd": 0}, (0.0, 0)),
+        ({}, (None, None)),
+        ({"total_cost_usd": -1}, (None, None)),
+    ],
+)
+def test_session_records_only_cli_cost_and_its_marker(tmp_path: Path, cost_fields, expected) -> None:
+    session, db, _, messages = _session(tmp_path)
+    session.consume(io.BytesIO(b'{"type":"assistant","message":{"usage":{"input_tokens":1000000}}}\n'))
+    session.flush()
+    live = _row(db)
+    assert (live["tokens_in"], live["cost_usd"], live["cost_estimated"]) == (1_000_000, None, None)
+
+    result = json.dumps({"type": "result", **cost_fields})
+    session.consume(io.BytesIO((result + "\n").encode()))
+    session.flush()
+    live = _row(db)
+    assert (live["cost_usd"], live["cost_estimated"]) == expected
+    session.finish(0)
+    final = _row(db)
+    assert (final["cost_usd"], final["cost_estimated"]) == expected
+    assert messages == []
 
 
 def test_session_tees_the_stream_and_writes_the_scrubbed_summary(tmp_path: Path) -> None:
@@ -1778,7 +1852,7 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
         connection.execute(OLD_DDL)
         connection.execute(
             "INSERT INTO job_telemetry VALUES ('old', 'b', 'claude', 'r', 1, 2, NULL, NULL, 1, 0, 0, '{}',"
-            " 0, 0, 0, NULL, NULL, 0, 0, 0, NULL, NULL, NULL, '[]')"
+            " 0, 0, 0, NULL, NULL, 0, 0, 0, 1.25, NULL, NULL, '[]')"
         )
     session, _, _, messages = _session(tmp_path)
     session.consume(io.BytesIO("".join(line + "\n" for line in fixture_lines("claude_tasks_v2_stream.jsonl")).encode()))
@@ -1790,6 +1864,7 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     old = _row(db, "old")
     assert all(old[name] is None for name in LIVE_RUN)  # NULL: an older runner recorded nothing
     assert old["suite_wait_seconds"] is None
+    assert (old["cost_usd"], old["cost_estimated"]) == (1.25, None)
 
 
 def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
@@ -1821,8 +1896,9 @@ def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
         assert messages == []
         assert json.loads(_row(db, job)["plan"]) == []
     with sqlite3.connect(db) as connection:
-        columns = [row[1] for row in connection.execute("PRAGMA table_info(job_telemetry)")]
-    assert columns == list(telemetry.COLUMNS)
+        columns = connection.execute("PRAGMA table_info(job_telemetry)").fetchall()
+    assert [row[1] for row in columns] == list(telemetry.COLUMNS)
+    assert columns[-1][1:5] == ("cost_estimated", "INTEGER", 0, None)
 
 
 def test_cli_job_run_writes_the_live_run_and_counters_only_writes_none(tmp_path: Path) -> None:

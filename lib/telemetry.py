@@ -152,6 +152,7 @@ from lib.harnesses.codex import CODEX_EVENTS as _CODEX_EVENTS
 from lib.job_state import SIGNED_OUT, USAGE_LIMIT, record_job_event
 from lib.machines_yml import DEFAULT_ORCH_HOST, default_account
 from lib.usage_readings import Reading, parse_codex, parse_rate_limit_event, store
+from lib.pricing import DEFAULT_PRICING, effective_cost_usd, estimate_cost_usd, reported_cost
 from lib.pstack_pin import ROOT as FACTORY_CHECKOUT
 from lib.pstack_pin import Pin, load_pin
 
@@ -217,6 +218,7 @@ COLUMNS = (
     "slot_hours_lost",
     "skill_reads",
     "suite_wait_seconds",
+    "cost_estimated",
 )
 LIVE_RUN_COLUMNS = ("plan", "current_task", "last_finished", "subagents")
 ADDED_COLUMNS = {
@@ -225,6 +227,7 @@ ADDED_COLUMNS = {
     "slot_hours_lost": "REAL",
     "skill_reads": "TEXT",
     "suite_wait_seconds": "INTEGER",
+    "cost_estimated": "INTEGER",
 }
 
 DDL = f"""
@@ -260,7 +263,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     tokens_unknown INTEGER,
     slot_hours_lost REAL,
     skill_reads TEXT,
-    suite_wait_seconds INTEGER
+    suite_wait_seconds INTEGER,
+    cost_estimated INTEGER
 )
 """
 INDEX = f"CREATE INDEX IF NOT EXISTS {TABLE}_updated ON {TABLE} (updated_at)"
@@ -2323,11 +2327,9 @@ class Summary:
         if totals is not None:
             self.usage_seen = True
             self.tokens_in, self.tokens_cached, self.tokens_out = totals
-        cost = event.get("total_cost_usd", event.get("cost_usd"))
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            cost = float(cost)
-            if math.isfinite(cost) and cost >= 0:
-                self.cost_usd = cost
+        cost = reported_cost(event.get("total_cost_usd", event.get("cost_usd")))
+        if cost is not None:
+            self.cost_usd = cost
         subtype = event.get("subtype")
         reason = _CLAUDE_REASONS.get(subtype) if isinstance(subtype, str) else None
         if reason is None:
@@ -2592,14 +2594,12 @@ class Summary:
             "tokens_out": _int(self.tokens_out),
             "tokens_unknown": 0 if self.usage_seen else 1,
             "cost_usd": self.cost_usd,
+            "cost_estimated": 0 if self.cost_usd is not None else None,
             "last_event_at": self.last_event_at,
             "steps": json.dumps(list(self.steps)),
             "skill_reads": None if self.skills is None else self.skills.row(),
             **(dict.fromkeys(LIVE_RUN_COLUMNS) if self.live is None else self.live.row(self.scrub)),
         }
-
-
-from lib.pricing import DEFAULT_PRICING, effective_cost_usd, estimate_cost_usd
 
 
 def exit_reason(code: int | None, cli_reason: str | None) -> str:
