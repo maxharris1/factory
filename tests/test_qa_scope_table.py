@@ -14,7 +14,7 @@ pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
 
 def test_the_first_ready_queues_a_full_run_with_every_live_scenario(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2")), head=HEAD_A)
     run.poll()
 
@@ -28,7 +28,7 @@ def test_the_first_ready_queues_a_full_run_with_every_live_scenario(tmp_path: Pa
 
 
 def test_without_shootout_one_job_goes_to_the_first_runner(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(shootout=False))
+    run = Harness(tmp_path, qa_config(gate="block", shootout=False))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
 
@@ -38,6 +38,9 @@ def test_without_shootout_one_job_goes_to_the_first_runner(tmp_path: Path) -> No
 def test_with_shootout_each_runner_gets_a_job_at_the_same_head(tmp_path: Path) -> None:
     run = Harness(tmp_path, qa_config(shootout=True))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
     run.poll()
 
     assert [(job["runner"], job["arm"], job["head"]) for job in run.qa_jobs()] == [
@@ -60,7 +63,7 @@ def test_with_qa_off_no_qa_row_or_job_is_written(tmp_path: Path) -> None:
 
 
 def test_a_second_poll_at_the_same_head_queues_no_second_run(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll(3)
 
@@ -68,7 +71,7 @@ def test_a_second_poll_at_the_same_head_queues_no_second_run(tmp_path: Path) -> 
 
 
 def test_a_failed_qa_job_cancels_its_run_and_is_never_retried(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.now[0] += 3601
@@ -127,7 +130,7 @@ SRC = (("src/app.py", 10),)
 
 def test_a_head_with_the_patch_id_of_a_passed_head_carries_the_pass(tmp_path: Path) -> None:
     diff = FakeDiff({(None, HEAD_A): HeadDiff("p1", SRC), (HEAD_A, HEAD_B): HeadDiff("p1", SRC)})
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=diff)
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=diff)
     _fixed(run, "PASS")
 
     assert _at_b(run) == ([], [("none", "reported", "PASS", f"carried:{_run_id(run, HEAD_A)}")])
@@ -138,14 +141,14 @@ def test_a_diff_since_the_last_qa_head_outside_qa_paths_carries_its_result(tmp_p
     diff = FakeDiff(
         {(None, HEAD_A): HeadDiff("p1", SRC), (HEAD_A, HEAD_B): HeadDiff("p2", (("docs/x.md", 4),))}
     )
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=diff)
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=diff)
     _fixed(run, "FAIL")
 
     assert _at_b(run) == ([], [("none", "reported", "FAIL", f"carried:{_run_id(run, HEAD_A)}")])
 
 
 def test_no_live_scenario_and_a_diff_under_qa_paths_records_qa_no_scenarios(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=FakeDiff({(None, HEAD_A): HeadDiff("p1", SRC)}))
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=FakeDiff({(None, HEAD_A): HeadDiff("p1", SRC)}))
     run.post("r1", ready(HEAD_A), head=HEAD_A)
     run.poll()
 
@@ -185,7 +188,7 @@ def test_no_run_rejects_unknown_reason_without_result() -> None:
 
 def test_no_live_scenario_and_no_diff_under_qa_paths_records_qa_not_required(tmp_path: Path) -> None:
     diff = FakeDiff({(None, HEAD_A): HeadDiff("p1", (("README.md", 3),))})
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=diff)
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=diff)
     run.post("r1", ready(HEAD_A), head=HEAD_A)
     run.poll()
 
@@ -202,14 +205,14 @@ def test_a_fix_over_full_rerun_lines_under_qa_paths_runs_full(tmp_path: Path) ->
             (HEAD_A, HEAD_B): HeadDiff("p2", (("src/a.py", 300), ("src/b.py", 101), ("docs/x.md", 900))),
         }
     )
-    run = Harness(tmp_path, qa_config(paths=("src/",), full_rerun_lines=400), qa_diff=diff)
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",), full_rerun_lines=400), qa_diff=diff)
     _fixed(run, "FAIL")
 
     assert _at_b(run)[0] == [("full", ["qa-1", "qa-2"])]
 
 
 def test_when_git_cannot_tell_a_fix_runs_full_and_carries_nothing(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=FakeDiff({}))
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=FakeDiff({}))
     _fixed(run, "PASS")
 
     assert _at_b(run)[0] == [("full", ["qa-1", "qa-2"])]
@@ -222,7 +225,7 @@ TABLE = "| Flow | Proves | Result | Evidence |\n|---|---|---|---|\n"
 
 
 def test_a_ready_after_a_fix_runs_targeted_on_the_scenarios_that_did_not_pass(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=_small_fix())
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=_small_fix())
     report = TABLE + "| qa-1 | ac-1 | Verified | video |\n| qa-2 | ac-2 | Failed | video |\n"
     _fixed(run, "FAIL", report=report)
 
@@ -230,7 +233,7 @@ def test_a_ready_after_a_fix_runs_targeted_on_the_scenarios_that_did_not_pass(tm
 
 
 def test_a_scenario_never_reported_counts_as_not_passed(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=_small_fix())
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=_small_fix())
     report = TABLE + "| qa-1 | ac-1 | Verified | video |\n| qa-2 | ac-2 | Failed | video |\n"
     _fixed(run, "FAIL", fixed_live=scenarios("qa-1", "qa-2", "qa-3"), report=report)
 
@@ -238,7 +241,7 @@ def test_a_scenario_never_reported_counts_as_not_passed(tmp_path: Path) -> None:
 
 
 def test_a_targeted_run_after_every_scenario_passed_carries_every_live_id(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=_small_fix())
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=_small_fix())
     report = TABLE + "| qa-1 | ac-1 | Verified | video |\n| qa-2 | ac-2 | Verified | video |\n"
     _fixed(run, "PASS", report=report)
 

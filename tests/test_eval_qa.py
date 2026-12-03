@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import cli
+from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatcher import CIResult, Comment
 from lib.eval_report import build_metrics, render_metrics, render_qa
 from lib.poll_source import _linear_comment
@@ -225,7 +226,7 @@ def test_cli_prints_the_qa_section_after_the_metrics(tmp_path: Path, capsys) -> 
 
 
 def test_a_fail_on_a_head_the_reviewer_approved_counts_while_ci_is_red(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.post("101", qa_report(HEAD_A, "FAIL"))
@@ -244,7 +245,7 @@ def test_a_fail_on_a_head_the_reviewer_approved_counts_while_ci_is_red(tmp_path:
 
 
 def test_a_fail_on_a_head_the_reviewer_revised_does_not_count(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.post("101", qa_report(HEAD_A, "FAIL"))
@@ -261,8 +262,13 @@ def test_a_fail_on_a_head_the_reviewer_revised_does_not_count(tmp_path: Path) ->
 def _shootout_pair(run: Harness, comments: list[Comment]) -> None:
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    run.now[0] += STOPPED_POLL_SECONDS
     run.thread.comments.extend(comments)
     run.poll()
+    run.now[0] += STOPPED_POLL_SECONDS
 
 
 def _disagreed(db: Path) -> list[str]:

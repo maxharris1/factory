@@ -6,26 +6,33 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatcher import Comment
 from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
 
-def _fixed_to_head_b(run: Harness, *, shootout: bool = False) -> None:
+def _fixed_to_head_b(run: Harness) -> None:
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
-    run.finish("codex", "v1")
-    run.post("v1", verdict(HEAD_A, "REVISE"))
-    run.poll()
-    run.finish("claude", "r2")
     run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
     run.poll()
 
 
 def test_a_new_head_cancels_the_open_runs_and_their_jobs_at_the_old_head(tmp_path: Path) -> None:
     run = Harness(tmp_path, qa_config(shootout=True))
-    _fixed_to_head_b(run)
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    run.now[0] += STOPPED_POLL_SECONDS
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", "2/3"))
+    run.poll()
 
     old = run.rows(
         "SELECT qa_runs.state, qa_runs.reason, jobs.state FROM qa_runs"
@@ -37,16 +44,12 @@ def test_a_new_head_cancels_the_open_runs_and_their_jobs_at_the_old_head(tmp_pat
 
 
 def test_a_running_job_at_the_old_head_keeps_running_and_its_run_is_cancelled(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     assert run.queue.claim("qa") is not None
     run.poll()
     assert [row[4] for row in run.qa_runs()] == ["running"]
-    run.finish("codex", "v1")
-    run.post("v1", verdict(HEAD_A, "REVISE"))
-    run.poll()
-    run.finish("claude", "r2")
     run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
     run.poll()
 
@@ -55,7 +58,7 @@ def test_a_running_job_at_the_old_head_keeps_running_and_its_run_is_cancelled(tm
 
 
 def test_a_result_for_an_old_head_is_recorded_stale_and_queues_nothing(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     _fixed_to_head_b(run)
     jobs_before = run.rows("SELECT id, state FROM jobs ORDER BY rowid")
 
@@ -74,6 +77,10 @@ def test_a_result_at_the_current_head_reports_its_run(tmp_path: Path) -> None:
     run = Harness(tmp_path, qa_config(shootout=True))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    run.now[0] += STOPPED_POLL_SECONDS
     run.post("q1", qa_report(HEAD_A, "PASS", arm="shootout", runner="cursor-cloud"))
     run.post("q2", qa_report(HEAD_A, "FAIL", arm="primary", runner="cursor-cloud"))
     run.poll()
@@ -87,7 +94,7 @@ def test_a_result_at_the_current_head_reports_its_run(tmp_path: Path) -> None:
 
 
 def test_a_qa_comment_from_a_builder_is_not_recorded(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.post("q1", qa_report(HEAD_A, "PASS").replace("from=grok-bot", "from=claude-bot"))
@@ -108,7 +115,7 @@ def test_with_qa_off_a_qa_comment_stays_unhandled(tmp_path: Path) -> None:
 
 
 def test_qa_detail_carries_live_bodies_and_regression(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     body = (
         "\n## Verify, live\n"
         "- qa-1 (ac-1): Open the page with pack demo. Pass: it shows the title. Saves: after screenshot.\n"
@@ -146,7 +153,7 @@ ISSUE = "## Acceptance criteria\n- qa(search): search finds a note\n- qa: export
 
 
 def test_qa_detail_live_comes_from_the_brief_for_a_ticket_with_map_ids(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config(), brief=QA_BRIEF, issue_body=ISSUE)
+    run = Harness(tmp_path, qa_config(gate="block"), brief=QA_BRIEF, issue_body=ISSUE)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-7")), head=HEAD_A)
     run.poll()
 
@@ -162,7 +169,7 @@ def test_qa_detail_live_comes_from_the_brief_for_a_ticket_with_map_ids(tmp_path:
 
 def test_an_edited_qa_tag_drops_the_brief_scenarios_and_records_qa_no_scenarios(tmp_path: Path) -> None:
     edited = "## Acceptance criteria\n- qa(bulk-export): search finds a note\n- qa: export works\n"
-    run = Harness(tmp_path, qa_config(), brief=QA_BRIEF, issue_body=edited)
+    run = Harness(tmp_path, qa_config(gate="block"), brief=QA_BRIEF, issue_body=edited)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-7")), head=HEAD_A)
     run.poll()
 
