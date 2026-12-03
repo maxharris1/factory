@@ -1251,6 +1251,9 @@ DEVICE_OUTCOMES = {
          "pending: a device deploy pass is running"),
         ({"result": "refused", "error": "conflict: local changes in lib/heal.py"}, "bad",
          "refused: conflict: local changes in lib/heal.py"),
+        ({"result": "failed", "new": "def5678", "pending": ["waiter-codex-bot"],
+          "error": "restart waiter-claude-bot exited 1"}, "bad",
+         "failed: restart pending: waiter-codex-bot · restart waiter-claude-bot exited 1"),
     ],
 }
 DEVICE_POSTS = {
@@ -1289,6 +1292,7 @@ def test_restart_and_update_code_post_then_show_their_result(
     result = next(step for step in out["steps"] if step.get("read") == "result")
     assert result["ctl"]["pc"]["component"]["value"] == "waiters", "the chosen component survives a poll"
     assert f'<div class="mc-m-out {tone}" role="status">{text}</div>' in _card(out["html"]["mc-devices"], "pc")
+    assert f'<div class="mc-m-out {tone}" role="status">{text}</div>' in _card(_page_devices(later), "pc")
 
 
 @needs_node
@@ -1365,6 +1369,10 @@ def _applier_row(tmp_path: Path, **host: object) -> dict:
      " · waiter-codex-bot owned by another account (no self-heal pass names it)"),
     ({"codes": [1, 0]}, "bad",
      "failed: restarted waiter-claude-bot, waiter-codex-bot · restart waiter-claude-bot exited 1"),
+    ({"owned": frozenset({"waiter:claude-bot"}), "codes": [1]}, "bad",
+     "failed: restarted waiter-claude-bot"
+     " · waiter-codex-bot owned by another account (no self-heal pass names it)"
+     " · restart waiter-claude-bot exited 1"),
 ])
 def test_a_mixed_all_waiters_restart_names_what_ran_and_why_the_rest_did_not(
     tmp_path: Path, base: dict, host: dict, tone: str, text: str,

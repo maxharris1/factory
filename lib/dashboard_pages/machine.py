@@ -226,23 +226,21 @@ def _device_action(snapshot: dict, name: str) -> dict | None:
 def _row_text(row: dict) -> tuple[str, str]:
     result, error, restart = row.get("result"), row.get("error"), row.get("target") == "restart"
     ran = ["restarted " + ", ".join(row["restarted"])] if restart and row.get("restarted") else []
+    pending = row.get("pending") or []
+    if row.get("waiting"):
+        notes = [WAITING]
+    elif pending:
+        notes = ["; ".join(pending) if restart else "restart pending: " + ", ".join(pending)]
+    else:
+        notes = []
+    tail = [*notes, str(error)] if error else notes
     if result == "applied":
-        parts = ["applied", *ran]
-        if row.get("target") == "update-code" and row.get("new"):
-            parts.append(f"at {row['new']}")
-        if error:
-            parts.append(str(error))
-        return "ok", " · ".join(parts)
-    if result == "pending":
-        pending = row.get("pending") or []
-        notes = "; ".join(pending) if restart else "restart pending: " + ", ".join(pending)
-        details = [*ran, WAITING] if row.get("waiting") else [*ran, notes] if pending else [*ran]
-        if error:
-            details.append(str(error))
-        return "warn", "pending: " + " · ".join(details) if details else "pending"
-    if result in ("refused", "failed"):
-        details = [*ran, str(error)] if error else ran
-        return "bad", f"{result}: " + " · ".join(details) if details else result
+        moved = [f"at {row['new']}"] if row.get("target") == "update-code" and row.get("new") else []
+        return "ok", " · ".join(["applied", *ran, *moved, *tail])
+    if result in ("pending", "refused", "failed"):
+        details = [*ran, *tail]
+        tone = "warn" if result == "pending" else "bad"
+        return tone, f"{result}: " + " · ".join(details) if details else result
     if result == "superseded":
         return "muted", f"superseded by {row['superseded_by']}" if row.get("superseded_by") else "superseded"
     return "muted", f"{result}: {error}" if error else str(result or "")
