@@ -176,7 +176,7 @@ from lib.load import Finding
 from lib.orch_yml import load_orch_yml
 from lib.pricing import resolve_cost
 from lib.rule_engine import GRANT_RULES, RULE_NAMES
-from lib.schema import AUT0_REPO
+from lib.schema import AUT0_REPO, routed_effort_applies
 
 EventKind = Literal["enter", "comment", "wake", "end"]
 RiskName = Literal["low", "high"]
@@ -2819,6 +2819,11 @@ def _qa_link(row: _QaRow, pr: str) -> str:
 
 _SCORECARD_ROLES = {"plan": "plan", "build": "build", "fix": "build", "review": "review"}
 _SCORECARD_ROLE_ORDER = {"plan": 0, "build": 1, "review": 2}
+_SCORECARD_REVISE_OUTCOMES = (*REVISE_OUTCOMES, "waiting-max-repeat", "waiting-max-unsat")
+_SCORECARD_REJECTED_PREFIXES = (
+    "rejected", "stale", "duplicate", "superseded", "refused", "ignored", "after-", "ticket-",
+)
+_SCORECARD_REJECTED_OUTCOMES = frozenset({"abandoned", "blocked-review"})
 
 
 class _ScorecardJob(NamedTuple):
@@ -2869,30 +2874,84 @@ def _finite_elapsed(value: object) -> float | None:
     return None
 
 
-def _approval_comment_ids(connection: sqlite3.Connection, tables: set[str]) -> set[str]:
-    approvals: set[str] = set()
+def _is_rejected_handled_outcome(outcome: str) -> bool:
+    return outcome in _SCORECARD_REJECTED_OUTCOMES or outcome.startswith(_SCORECARD_REJECTED_PREFIXES)
+
+
+def _approval_comment_ids(connection: sqlite3.Connection, tables: set[str]) -> set[tuple[str, str, str]]:
+    approvals: set[tuple[str, str, str]] = set()
     sources = (
-        ("ship_intents", {"comment_id"}, "SELECT comment_id FROM ship_intents WHERE comment_id IS NOT NULL", ()),
-        ("review_events", {"comment_id", "outcome"},
-         "SELECT comment_id FROM review_events WHERE outcome = ? AND comment_id IS NOT NULL", (HELD_APPROVE_OUTCOME,)),
-        ("ship_holds", {"approve_comment_id"},
-         "SELECT approve_comment_id FROM ship_holds WHERE approve_comment_id IS NOT NULL", ()),
-        ("verdict_acceptances", {"comment_id"},
-         "SELECT comment_id FROM verdict_acceptances WHERE comment_id IS NOT NULL", ()),
+        (
+            "ship_intents",
+            {"repo", "ticket_id", "comment_id"},
+            "SELECT lower(repo), ticket_id, comment_id FROM ship_intents WHERE comment_id IS NOT NULL",
+            (),
+        ),
+        (
+            "review_events",
+            {"repo", "ticket_id", "comment_id", "outcome"},
+            "SELECT lower(repo), ticket_id, comment_id FROM review_events "
+            "WHERE outcome = ? AND comment_id IS NOT NULL",
+            (HELD_APPROVE_OUTCOME,),
+        ),
+        (
+            "ship_holds",
+            {"repo", "ticket_id", "approve_comment_id"},
+            "SELECT lower(repo), ticket_id, approve_comment_id FROM ship_holds "
+            "WHERE approve_comment_id IS NOT NULL",
+            (),
+        ),
+        (
+            "verdict_acceptances",
+            {"repo", "ticket_id", "comment_id"},
+            "SELECT lower(repo), ticket_id, comment_id FROM verdict_acceptances WHERE comment_id IS NOT NULL",
+            (),
+        ),
     )
     for table, required, sql, params in sources:
         if table in tables and required <= _columns(connection, table):
-            approvals.update(str(row[0]) for row in connection.execute(sql, params))
+            approvals.update(
+                (str(repo).lower(), str(ticket_id), str(comment_id))
+                for repo, ticket_id, comment_id in connection.execute(sql, params)
+            )
     return approvals
 
 
 def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], list[_ScorecardVerdict]]:
+    epoch.register(connection)
     if "verdict_heads" not in tables:
         return {}
     cols = _columns(connection, "verdict_heads")
     if not {"repo", "ticket_id", "comment_id"} <= cols:
         return {}
     approvals = _approval_comment_ids(connection, tables)
+    has_review_events = (
+        "review_events" in tables
+        and {"repo", "ticket_id", "comment_id", "outcome"} <= _columns(connection, "review_events")
+    )
+    accepted_revises: set[tuple[str, str, str]] = set()
+    rejected_handled: set[tuple[str, str, str]] = set()
+    if has_review_events:
+        marks = ", ".join("?" for _ in _SCORECARD_REVISE_OUTCOMES)
+        accepted_revises = {
+            (str(repo).lower(), str(ticket_id), str(comment_id))
+            for repo, ticket_id, comment_id in connection.execute(
+                f"SELECT lower(repo), ticket_id, comment_id FROM review_events "
+                f"WHERE outcome IN ({marks}) AND comment_id IS NOT NULL",
+                _SCORECARD_REVISE_OUTCOMES,
+            )
+        }
+    elif "handled_comments" in tables and {"repo", "ticket_id", "comment_id", "outcome"} <= _columns(
+        connection, "handled_comments"
+    ):
+        rejected_handled = {
+            (str(repo).lower(), str(ticket_id), str(comment_id))
+            for repo, ticket_id, comment_id, outcome in connection.execute(
+                "SELECT lower(repo), ticket_id, comment_id, outcome FROM handled_comments "
+                "WHERE comment_id IS NOT NULL AND outcome IS NOT NULL"
+            )
+            if _is_rejected_handled_outcome(str(outcome).strip().lower())
+        }
     round_col = "review_round" if "review_round" in cols else "NULL"
     verdict_col = "verdict" if "verdict" in cols else "NULL"
     order = f"posted_at IS NULL, {epoch.sql('posted_at')}, rowid" if "posted_at" in cols else "rowid"
@@ -2900,14 +2959,26 @@ def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dic
     for repo, ticket_id, comment_id, review_round, verdict in connection.execute(
         f"SELECT lower(repo), ticket_id, comment_id, {round_col}, {verdict_col} FROM verdict_heads ORDER BY {order}"
     ):
-        rows = verdicts[(str(repo).lower(), str(ticket_id))]
+        repo_key = str(repo).lower()
+        ticket_key = str(ticket_id)
+        comment_key = (repo_key, ticket_key, str(comment_id))
+        verdict_text = verdict.strip().upper() if isinstance(verdict, str) else ""
+        if comment_key in approvals:
+            approved = True
+        elif has_review_events:
+            if comment_key not in accepted_revises:
+                continue
+            approved = False
+        else:
+            if verdict_text in ("APPROVE", "BLOCKED") or comment_key in rejected_handled:
+                continue
+            approved = False
+        rows = verdicts[(repo_key, ticket_key)]
         round_no = (
             review_round
             if isinstance(review_round, int) and not isinstance(review_round, bool) and review_round > 0
             else len(rows) + 1
         )
-        verdict_text = verdict.strip().upper() if isinstance(verdict, str) else ""
-        approved = verdict_text == "APPROVE" if verdict_text else str(comment_id) in approvals
         rows.append(_ScorecardVerdict(round_no, approved))
     return verdicts
 
@@ -2920,13 +2991,7 @@ def _model_scorecard(
     if not {"id", "repo", "ticket_id", "action", "state", "created_at"} <= job_cols:
         return ()
 
-    has_job_detail = connection.execute(
-        "SELECT 1 FROM pragma_function_list WHERE name = 'job_detail' LIMIT 1"
-    ).fetchone() is not None
-    detail_col = (
-        "job_detail(j.id, j.detail)" if ("detail" in job_cols and has_job_detail)
-        else ("j.detail" if "detail" in job_cols else "NULL")
-    )
+    detail_col = "job_detail(j.id, j.detail)" if "detail" in job_cols else "NULL"
     recipient_col = "j.recipient" if "recipient" in job_cols else "NULL"
 
     exp_cols = _columns(connection, "job_exposure") if "job_exposure" in tables else set()
@@ -2966,6 +3031,8 @@ def _model_scorecard(
         if routed_harness and harness != "unknown" and routed_harness != harness:
             routed_model = routed_effort = None
         model = _known_text(exp_model) or routed_model or "unknown"
+        if not routed_effort_applies(harness, model):
+            routed_effort = None
         effort = _known_text(exp_effort) or routed_effort or "unknown"
 
         shadow_usd: float | None = None

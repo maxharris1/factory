@@ -31,6 +31,7 @@ from lib import exposure, harnesses
 from lib.factory_md import FactoryConfig, FactoryRouting, resolved_family
 from lib.load import Finding, load_yaml
 from lib.pstack_pin import ROOT
+from lib.schema import EFFORT_OPTION_HARNESSES, GEMINI_MODELS_WITHOUT_EFFORT
 
 ROUTING_PATH = Path("config") / "routing.yml"
 
@@ -1289,10 +1290,8 @@ def _without_option(
 _PROMPT_OPTIONS: Mapping[str, frozenset[str]] = MappingProxyType(
     {"gemini": frozenset({"-p", "--print", "--prompt"})}
 )
-# Harnesses whose CLI takes `--effort <level>` (agy's levels are EFFORTS).
-_EFFORT_OPTION_HARNESSES = frozenset({"claude", "gemini"})
-# agy rejects --effort for these models, so they launch with none.
-_GEMINI_MODELS_WITHOUT_EFFORT = frozenset({"gemini-3.8-flash"})
+_EFFORT_OPTION_HARNESSES = EFFORT_OPTION_HARNESSES
+_GEMINI_MODELS_WITHOUT_EFFORT = GEMINI_MODELS_WITHOUT_EFFORT
 
 
 def _insert_index(argv: Sequence[str], harness: str) -> int:
@@ -1331,7 +1330,7 @@ def apply_argv_flags(
     if effort is not None:
         if not isinstance(effort, str) or effort not in EFFORTS:
             raise RoutingError(f"invalid effort level {effort!r}")
-    if harness == "gemini" and model in _GEMINI_MODELS_WITHOUT_EFFORT:
+    if harness == "gemini" and (model or "").lower() in _GEMINI_MODELS_WITHOUT_EFFORT:
         argv = _without_option(argv, ("--effort",))
     elif effort is not None:
         if harness in _EFFORT_OPTION_HARNESSES:

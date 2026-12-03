@@ -1420,6 +1420,9 @@ def _seed_scorecard_schema(db: sqlite3.Connection) -> None:
             head TEXT NOT NULL, review_round INTEGER, posted_at REAL, verdict TEXT
         );
         CREATE TABLE ship_intents (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL);
+        CREATE TABLE review_events (
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL, outcome TEXT NOT NULL
+        );
         """
     )
 
@@ -1480,7 +1483,11 @@ def test_model_scorecard_aggregates_roles_dimensions_and_verdicts(tmp_path: Path
                 ("owner/repo", "2", "c3", "cccc", None, 165.0, None),
             ],
         )
-        db.execute("INSERT INTO ship_intents VALUES ('owner/repo', '2', 'c3')")
+        db.executemany(
+            "INSERT INTO ship_intents VALUES ('owner/repo', ?, ?)",
+            [("1", "c1"), ("2", "c3")],
+        )
+        db.execute("INSERT INTO review_events VALUES ('owner/repo', '2', 'c2', 'queued-review-fix')")
 
     metrics = build_metrics(path, since="1970-01-01T00:01:40Z", until="1970-01-01T00:03:20Z")
     expected = (
@@ -1612,3 +1619,293 @@ def test_model_scorecard_reads_sidecar_detail_strictly_read_only(tmp_path: Path)
     finally:
         state_dir.chmod(stat.S_IRWXU)
         path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_model_scorecard_ignores_rejected_edited_approvals_in_dispatcher_flow(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from tests.test_dispatcher import (
+        READY,
+        VERDICT,
+        CIResult,
+        comment,
+        seed_builder_job,
+        setup,
+        ticket,
+    )
+
+    dispatcher, queue = setup(tmp_path, now=[100.0])
+    seed_builder_job(queue)
+    head = "a" * 40
+    dispatcher.process(
+        ticket(
+            comment(f"ready-{head}", READY.format(head=head), author="claude-login"),
+            head=head,
+            ci={head: CIResult("success")},
+        )
+    )
+    review = queue.claim("codex")
+    assert review is not None
+    queue.finish(review.id, owner="codex", handoff_comment_id="verdict-clean")
+
+    clean_revise = comment(
+        "verdict-clean",
+        VERDICT.format(round="1/3", head=head, verdict="REVISE", risk="high"),
+        author="codex-login",
+        created_at=105.0,
+    )
+    edited_r1 = replace(
+        comment(
+            "verdict-edited-r1",
+            VERDICT.format(round="1/3", head=head, verdict="APPROVE", risk="high"),
+            author="codex-login",
+            created_at=106.0,
+        ),
+        edited_at=107.0,
+    )
+    edited_r12 = replace(
+        comment(
+            "verdict-edited-r12",
+            VERDICT.format(round="12/3", head=head, verdict="APPROVE", risk="high"),
+            author="codex-login",
+            created_at=108.0,
+        ),
+        edited_at=109.0,
+    )
+    dispatcher.process(
+        ticket(clean_revise, edited_r1, edited_r12, head=head, ci={head: CIResult("success")})
+    )
+
+    with queue.connect() as db:
+        outcomes = dict(
+            db.execute(
+                "SELECT comment_id, outcome FROM handled_comments WHERE repo = 'owner/repo' AND ticket_id = '42'"
+            ).fetchall()
+        )
+        state = db.execute(
+            "SELECT workflow_state, review_round FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()
+    assert outcomes["verdict-clean"] == "queued-review-fix"
+    assert outcomes["verdict-edited-r1"] == "rejected-edited"
+    assert outcomes["verdict-edited-r12"] == "rejected-edited"
+    assert tuple(state) == ("fixing", 1)
+
+    rows = {(row.role, row.harness): row for row in build_metrics(queue.path).model_scorecard}
+    assert (rows[("build", "claude")].r1_approve_pct, rows[("build", "claude")].avg_review_rounds) == (0.0, 1.0)
+    assert (rows[("review", "codex")].r1_approve_pct, rows[("review", "codex")].avg_review_rounds) == (0.0, 1.0)
+
+
+def test_model_scorecard_verdict_evidence_sources_and_rejected_filtering(tmp_path: Path) -> None:
+    path = tmp_path / "verdict_evidence.db"
+    with sqlite3.connect(path) as db:
+        _seed_scorecard_schema(db)
+        db.executescript(
+            """
+            CREATE TABLE ship_holds (
+                repo TEXT NOT NULL, ticket_id TEXT NOT NULL, approve_comment_id TEXT NOT NULL
+            );
+            CREATE TABLE verdict_acceptances (
+                repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL
+            );
+            CREATE TABLE handled_comments (
+                repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL, outcome TEXT NOT NULL
+            );
+            """
+        )
+        jobs = [
+            ("j-rej", "only-rejected", "m-only-rejected"),
+            ("j-hold", "ship-hold", "m-approvals"),
+            ("j-acc", "verdict-acceptance", "m-approvals"),
+            ("j-held-base", "held-base", "m-approvals"),
+            ("j-rep", "rev-repeat", "m-revises"),
+            ("j-unsat", "rev-unsat", "m-revises"),
+            ("j-cap", "rev-capped", "m-revises"),
+            ("j-ans", "rev-answered", "m-revises"),
+            ("j-null", "null-round", "m-null-round"),
+        ]
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) "
+            "VALUES (?, 'owner/repo', ?, 'build', 'claude', 'done', '{}', 100.0)",
+            [(job_id, ticket_id) for job_id, ticket_id, _ in jobs],
+        )
+        db.executemany(
+            "INSERT INTO job_exposure VALUES (?, 'claude', ?, 'medium')",
+            [(job_id, model) for job_id, _, model in jobs],
+        )
+        db.executemany(
+            "INSERT INTO verdict_heads VALUES ('owner/repo', ?, ?, 'aaaa', ?, ?, ?)",
+            [
+                ("only-rejected", "rej-edited-approve", 1, 101.0, "APPROVE"),
+                ("only-rejected", "rej-unreg-revise", 2, 102.0, "REVISE"),
+                ("only-rejected", "rej-stale-approve", 3, 103.0, "APPROVE"),
+                ("only-rejected", "rej-over-cap-revise", 4, 104.0, "REVISE"),
+                ("ship-hold", "c-hold", 1, 105.0, "APPROVE"),
+                ("verdict-acceptance", "c-acc", 1, 106.0, "APPROVE"),
+                ("held-base", "c-held-base", 1, 107.0, "APPROVE"),
+                ("rev-repeat", "c-rep", 1, 108.0, "REVISE"),
+                ("rev-repeat", "c-blocked", 5, 109.0, "BLOCKED"),
+                ("rev-unsat", "c-unsat", 1, 110.0, "REVISE"),
+                ("rev-capped", "c-cap", 1, 111.0, "REVISE"),
+                ("rev-answered", "c-ans", 1, 112.0, "REVISE"),
+                ("null-round", "rej-before-1", None, 113.0, "REVISE"),
+                ("null-round", "rej-before-2", None, 114.0, "APPROVE"),
+                ("null-round", "acc-after-rej", None, 115.0, "APPROVE"),
+            ],
+        )
+        db.execute("INSERT INTO ship_holds VALUES ('owner/repo', 'ship-hold', 'c-hold')")
+        db.execute("INSERT INTO verdict_acceptances VALUES ('owner/repo', 'verdict-acceptance', 'c-acc')")
+        db.execute("INSERT INTO ship_intents VALUES ('owner/repo', 'null-round', 'acc-after-rej')")
+        db.executemany(
+            "INSERT INTO review_events VALUES ('owner/repo', ?, ?, ?)",
+            [
+                ("held-base", "c-held-base", "held-base-update"),
+                ("rev-repeat", "c-rep", "waiting-max-repeat"),
+                ("rev-repeat", "c-blocked", "blocked-review"),
+                ("rev-unsat", "c-unsat", "waiting-max-unsat"),
+                ("rev-capped", "c-cap", "capped-review"),
+                ("rev-answered", "c-ans", "answered-fix"),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO handled_comments VALUES ('owner/repo', ?, ?, ?)",
+            [
+                ("only-rejected", "rej-edited-approve", "rejected-edited"),
+                ("only-rejected", "rej-unreg-revise", "rejected-unregistered-verdict"),
+                ("only-rejected", "rej-stale-approve", "stale-approve"),
+                ("only-rejected", "rej-over-cap-revise", "rejected-over-cap"),
+                ("null-round", "rej-before-1", "rejected-unregistered-verdict"),
+                ("null-round", "rej-before-2", "rejected-edited"),
+            ],
+        )
+
+    rows = {row.model: row for row in build_metrics(path).model_scorecard}
+    assert (rows["m-only-rejected"].r1_approve_pct, rows["m-only-rejected"].avg_review_rounds) == (None, None)
+    assert (rows["m-approvals"].r1_approve_pct, rows["m-approvals"].avg_review_rounds) == (100.0, 1.0)
+    assert (rows["m-revises"].r1_approve_pct, rows["m-revises"].avg_review_rounds) == (0.0, 1.0)
+    assert (rows["m-null-round"].r1_approve_pct, rows["m-null-round"].avg_review_rounds) == (100.0, 1.0)
+
+    legacy = tmp_path / "legacy_no_review_events.db"
+    with sqlite3.connect(legacy) as db:
+        db.executescript(
+            """
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, repo TEXT NOT NULL, ticket_id TEXT NOT NULL, action TEXT NOT NULL,
+                recipient TEXT, source_comment_id TEXT, head TEXT, state TEXT NOT NULL, detail TEXT,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE verdict_heads (
+                repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL,
+                head TEXT NOT NULL, review_round INTEGER, posted_at TEXT, verdict TEXT
+            );
+            CREATE TABLE handled_comments (
+                repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL, outcome TEXT NOT NULL
+            );
+            CREATE TABLE ship_intents (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, comment_id TEXT NOT NULL);
+            """
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES ('j1', 'owner/repo', '1', 'build', 'claude', NULL, NULL, 'done', '{}', 100.0)"
+        )
+        db.executemany(
+            "INSERT INTO verdict_heads VALUES ('owner/repo', '1', ?, 'aaaa', NULL, ?, ?)",
+            [
+                ("rej-1", "1970-01-01 00:01:41", "REVISE"),
+                ("unacc-approve", "1970-01-01 00:01:42", "APPROVE"),
+                ("acc-1", "1970-01-01 00:01:43", "APPROVE"),
+            ],
+        )
+        db.execute("INSERT INTO handled_comments VALUES ('owner/repo', '1', 'rej-1', 'rejected-unregistered-verdict')")
+        db.execute("INSERT INTO ship_intents VALUES ('owner/repo', '1', 'acc-1')")
+
+    [legacy_row] = build_metrics(legacy).model_scorecard
+    assert (legacy_row.r1_approve_pct, legacy_row.avg_review_rounds) == (100.0, 1.0)
+
+
+def test_model_scorecard_gemini_flash_review_excludes_stripped_routed_effort(tmp_path: Path) -> None:
+    from lib import exposure
+    from lib.queue import JobRequest, SQLiteJobQueue
+    from lib.role_router import routing_argv_for_detail
+
+    detail = json.dumps(
+        {
+            "action": "review",
+            "routing": {
+                "reviewer": "gemini",
+                "reviewer_model": "gemini-3.8-flash",
+                "reviewer_effort": "medium",
+            },
+        }
+    )
+    launched = routing_argv_for_detail(["agy", "--effort", "low"], harness="gemini", detail=detail)
+    assert launched == ["agy", "--model", "gemini-3.8-flash"]
+    recorded = exposure.gather(
+        argv=launched,
+        harness="gemini",
+        brief=None,
+        host="box",
+        factory_root=None,
+        shell=lambda _script, _args: None,
+        launch_dir=None,
+    )
+    assert (recorded.harness, recorded.model, recorded.effort) == ("gemini", "gemini-3.8-flash", "unknown")
+
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    job = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="7",
+            action="review",
+            recipient="gemini",
+            source_comment_id="ready-7",
+            timeout_seconds=1800,
+            detail=detail,
+        ),
+        dedupe_key="review:7",
+    )
+    claimed = queue.claim("gemini")
+    assert claimed is not None and claimed.id == job.id
+    with queue.connect() as db:
+        exposure.ensure_table(db)
+        exposure.write(db, job.id, recorded, 100.0)
+    queue.finish(job.id, owner="gemini", handoff_comment_id="verdict-7")
+
+    metrics = build_metrics(queue.path)
+    assert [(r.role, r.harness, r.model, r.effort) for r in metrics.model_scorecard] == [
+        ("review", "gemini", "gemini-3.8-flash", "unknown")
+    ]
+    payload = json.loads(render_metrics_json(metrics))["model_scorecard"]
+    assert [(r["role"], r["harness"], r["model"], r["effort"]) for r in payload] == [
+        ("review", "gemini", "gemini-3.8-flash", "unknown")
+    ]
+
+
+def test_model_scorecard_effort_matches_launcher_support(tmp_path: Path) -> None:
+    path = tmp_path / "effort_support.db"
+    flash_build = json.dumps(
+        {"routing": {"builder": "gemini", "builder_model": "gemini-3.8-flash", "builder_effort": "medium"}}
+    )
+    neon_build = json.dumps(
+        {"routing": {"builder": "gemini", "builder_model": "gemini-4-neon", "builder_effort": "high"}}
+    )
+    cursor_build = json.dumps(
+        {"routing": {"builder": "cursor", "builder_model": "claude-opus-4-6", "builder_effort": "high"}}
+    )
+    with sqlite3.connect(path) as db:
+        _seed_scorecard_schema(db)
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at) "
+            "VALUES (?, 'owner/repo', ?, 'build', ?, 'done', ?, 100.0)",
+            [
+                ("j-flash", "1", "gemini", flash_build),
+                ("j-neon", "2", "gemini", neon_build),
+                ("j-cursor", "3", "cursor", cursor_build),
+            ],
+        )
+        db.execute("INSERT INTO job_exposure VALUES ('j-neon', 'gemini', 'gemini-4-neon', 'unknown')")
+
+    rows = {(row.harness, row.model): row.effort for row in build_metrics(path).model_scorecard}
+    assert rows == {
+        ("cursor", "claude-opus-4-6"): "unknown",
+        ("gemini", "gemini-3.8-flash"): "unknown",
+        ("gemini", "gemini-4-neon"): "high",
+    }
