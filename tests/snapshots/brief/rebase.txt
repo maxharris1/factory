@@ -9,11 +9,10 @@ Rebase PR #42 onto `origin/dev`, nothing else.
 1. Check out `factory/issue-42` at 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6 and run `git fetch origin dev`.
 2. `git rebase origin/dev`, without `--rebase-merges`. Never run `git merge`.
 3. Resolve each conflict without changing behavior, then `git rebase --continue`.
-4. If a generated Supabase types file conflicts, take the base side, regenerate it with the project's documented types command, and commit the result. If that command cannot run, the conflict counts as one you cannot resolve.
-5. Check that `git rev-list --merges origin/dev..HEAD` prints nothing.
-6. Run only the tests for the files you touched while resolving conflicts, plus a short smoke set, in the foreground; never the whole suite, in the background or in chunks.
-7. `git push --force-with-lease=factory/issue-42:3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6 origin HEAD:factory/issue-42`. Never push with a bare `--force`.
-8. Post the ready handoff below with the head you pushed, and finish the job.
+4. Check that `git rev-list --merges origin/dev..HEAD` prints nothing.
+5. Run only the tests for the files you touched while resolving conflicts, plus a short smoke set, in the foreground; never the whole suite, in the background or in chunks.
+6. `git push --force-with-lease=factory/issue-42:3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6 origin HEAD:factory/issue-42`. Never push with a bare `--force`.
+7. Post the ready handoff below with the head you pushed, and finish the job.
 If a conflict cannot be resolved without changing behavior, or the wall-clock budget runs short: list the files with `git diff --name-only --diff-filter=U`, run `git rebase --abort 2>/dev/null; git reset --hard 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6` (the abort ends a rebase still in progress, the reset undoes one that already finished), check that `git rev-parse HEAD` prints `3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6`, push nothing, and post a `questions` handoff that names each file. That questions handoff is the job's handoff.
 Title the PR with the source issue, then a Conventional Commits title: `#<issue>: type(scope): subject` (the issue's number, not the PR's), or `<KEY>: type(scope): subject` for a Linear ticket. Fix any other title with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit --title`.
 CI runs the full suite and is the gate: a red CI comes back to you as a fix job. Print mode stops background tasks after your last turn, and unpushed work is lost.
@@ -123,11 +122,10 @@ Rebase PR #42 onto `origin/dev`, nothing else.
 1. Check out `factory/issue-42` at 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6 and run `git fetch origin dev`.
 2. `git rebase origin/dev`, without `--rebase-merges`. Never run `git merge`.
 3. Resolve each conflict without changing behavior, then `git rebase --continue`.
-4. If a generated Supabase types file conflicts, take the base side, regenerate it with the project's documented types command, and commit the result. If that command cannot run, the conflict counts as one you cannot resolve.
-5. Check that `git rev-list --merges origin/dev..HEAD` prints nothing.
-6. Run only the tests for the files you touched while resolving conflicts, plus a short smoke set, in the foreground; never the whole suite, in the background or in chunks.
-7. `git push --force-with-lease=factory/issue-42:3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6 origin HEAD:factory/issue-42`. Never push with a bare `--force`.
-8. Post the ready handoff below with the head you pushed, and finish the job.
+4. Check that `git rev-list --merges origin/dev..HEAD` prints nothing.
+5. Run only the tests for the files you touched while resolving conflicts, plus a short smoke set, in the foreground; never the whole suite, in the background or in chunks.
+6. `git push --force-with-lease=factory/issue-42:3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6 origin HEAD:factory/issue-42`. Never push with a bare `--force`.
+7. Post the ready handoff below with the head you pushed, and finish the job.
 If a conflict cannot be resolved without changing behavior, or the wall-clock budget runs short: list the files with `git diff --name-only --diff-filter=U`, run `git rebase --abort 2>/dev/null; git reset --hard 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6` (the abort ends a rebase still in progress, the reset undoes one that already finished), check that `git rev-parse HEAD` prints `3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6`, push nothing, and post a `questions` handoff that names each file. That questions handoff is the job's handoff.
 Title the PR with the source issue, then a Conventional Commits title: `#<issue>: type(scope): subject` (the issue's number, not the PR's), or `<KEY>: type(scope): subject` for a Linear ticket. Fix any other title with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit --title`.
 CI runs the full suite and is the gate: a red CI comes back to you as a fix job. Print mode stops background tasks after your last turn, and unpushed work is lost.
