@@ -32,6 +32,14 @@ def review_brief(**extra: object) -> str:
 
 def test_update_brief_names_the_reviewed_head_and_remerge_diff() -> None:
     brief = review_brief(round="1/3", **UPDATE)
+    assert "Mode: `update-check`." in brief
+    assert "Mode: `full`" not in brief
+    assert "Mode: full" not in brief
+    assert "blast-radius" not in brief
+    assert "interrogate/SKILL.md" not in brief
+    assert "blast-radius/SKILL.md" not in brief
+    assert "Verify only how the merge resolved conflicts and whether previously met `ac-<n>` still hold." in brief
+    assert "In the verdict, say which checks did not run." in brief
     assert f"The code at `{LAST}` was already reviewed" in brief
     assert f"`git show --remerge-diff {MERGE}`" in brief
     assert "read the whole diff" not in brief.lower()

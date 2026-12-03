@@ -9,10 +9,19 @@ from pathlib import Path
 import pytest
 
 from lib.brief import render_brief
-from lib.brief.skills import ACTION_FILES, PLAYBOOKS, REVIEWER_FILES, builder_files
+from lib.brief.skills import (
+    ACTION_FILES,
+    PLAYBOOKS,
+    REVIEWER_CORE_FILES,
+    REVIEWER_FILES,
+    builder_files,
+    resolve,
+)
+from lib.factory_md import parse_factory_context
 from lib.ticket_type import ticket_type_of
 from lib.pstack_models import brief_lines
 from lib.pstack_pin import load_pin
+from tests.regenerate_brief_snapshots import FACTORY_MD, UPDATE, evidence_bundle
 from tests.test_brief import job
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -415,3 +424,58 @@ def test_a_plan_whose_how_or_architect_is_unpinned_fails_closed(tmp_path: Path, 
 )
 def test_the_type_comes_only_from_the_briefs_header_lines(brief_text: str, expected: str | None) -> None:
     assert ticket_type_of(brief_text) == expected
+
+
+INTERROGATE = f"{PSTACK}/interrogate/SKILL.md"
+BLAST_RADIUS = f"{PSTACK}/blast-radius/SKILL.md"
+
+
+def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_full() -> None:
+    full = resolve("reviewer", "codex-bot", FACTORY_ROOT)
+    scoped = resolve("reviewer", "codex-bot", FACTORY_ROOT, full_review=False)
+    assert not isinstance(full, str) and not isinstance(scoped, str)
+    assert len(full.paths) == len(REVIEWER_FILES) + 1
+    assert INTERROGATE in full.paths and BLAST_RADIUS in full.paths
+    assert len(scoped.paths) == len(REVIEWER_CORE_FILES) + 1
+    assert INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
+
+
+def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() -> None:
+    user_impact, findings = parse_factory_context(
+        FACTORY_MD.replace("review:\n", "review:\n  block_on: user-impact\n")
+    )
+    assert user_impact is not None, findings
+
+    update_named = _named(_brief("review", "codex", {"round": "1/3", **UPDATE}))
+    assert INTERROGATE not in update_named and BLAST_RADIUS not in update_named
+    assert f"{FACTORY_ROOT}/skills/factory/factory-reviewer/SKILL.md" in update_named
+    assert f"{PSTACK}/poteto-mode/SKILL.md" in update_named
+
+    fix_evidence_named = _named(_brief("review", "codex", {"round": "2/3", "evidence": evidence_bundle(2)}))
+    assert INTERROGATE not in fix_evidence_named and BLAST_RADIUS not in fix_evidence_named
+
+    fix_user_impact_named = _named(
+        render_brief(
+            job("review", "codex", round="2/3"),
+            bot="codex-bot",
+            context=user_impact,
+            factory_root=FACTORY_ROOT,
+        )
+    )
+    assert INTERROGATE not in fix_user_impact_named and BLAST_RADIUS not in fix_user_impact_named
+
+    full_round_one = _named(_brief("review", "codex", {"round": "1/3"}))
+    assert INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
+
+    full_rebased = _named(
+        _brief(
+            "review",
+            "codex",
+            {
+                "round": "2/3",
+                "evidence": evidence_bundle(2),
+                "rebase": {"last_reviewed_head": "a" * 40, "reviewed_base": "e" * 40, "base": "f" * 40},
+            },
+        )
+    )
+    assert INTERROGATE in full_rebased and BLAST_RADIUS in full_rebased
