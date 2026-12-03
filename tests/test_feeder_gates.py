@@ -171,6 +171,88 @@ def test_parse_gate_lines_respects_commonmark_fence_rules(body: str) -> None:
     assert parse_gate_lines(body, HOME).blocked_by == frozenset({ref(300)})
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "<!-- template example\n```\nDepends on: #999\n```\n-->\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<!--\nDepends on: #999\nBlocked by: #998\nConflicts with: #997\n"
+            "Touches: lib/hidden.py\n-->\nDepends on: #300\nBlocked by: #301\n"
+            "Conflicts with: #302\nTouches: lib/live.py",
+            GateLines(
+                blocked_by=frozenset({ref(300), ref(301)}),
+                conflicts_with=frozenset({ref(302)}),
+                touches=frozenset({"lib/live.py"}),
+            ),
+        ),
+        (
+            "<!-- Depends on: #999 -->\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "Depends on: #300 <!-- Depends on: #999 -->",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "<!-- note --> Depends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "Depends on: #300 <!-- hidden\n#999\n--> and #301",
+            GateLines(blocked_by=frozenset({ref(300), ref(301)})),
+        ),
+        (
+            "<!-- a --> <!-- b\nDepends on: #999\n-->\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "```\n<!--\n```\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "Use `<!--` to start a comment.\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "\\<!--\nDepends on: #300\n-->",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "Depends on: #300\n<!-- unclosed\nDepends on: #999",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "- <!-- hidden\n  Depends on: #999\n  -->\n- Depends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+        (
+            "> <!-- hidden\n> Depends on: #999\n> -->\nDepends on: #300",
+            GateLines(blocked_by=frozenset({ref(300)})),
+        ),
+    ],
+)
+def test_parse_gate_lines_ignores_html_comments_while_respecting_code_and_escapes(
+    body: str, expected: GateLines
+) -> None:
+    assert parse_gate_lines(body, HOME) == expected
+
+
+def test_feeder_ignores_fenced_depends_on_inside_html_comment_example(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, box=3)
+    github.issues[HOME] = [
+        issue(
+            7,
+            body="<!-- template example\n```\nDepends on: #999\n```\n-->\nDepends on: #300",
+        )
+    ]
+    github.statuses = {ref(300): DONE, ref(999): OPEN}
+    assert fed_heads(github, feeder.feed_once()) == ["factory/issue-7"]
+    assert states(tmp_path)["7"] == ("fed", None)
+
+
 def test_parse_touches_and_conflicts() -> None:
     body = (
         "Touches: `lib/a.py`, ./lib/b.py and docs/,  .github/workflows/ci.yml.\n"

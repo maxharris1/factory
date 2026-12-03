@@ -734,11 +734,7 @@ class GitHubReviewActions:
                     raise GitHubAdapterError("issue body is not readable")
                 body = "" if raw_body is None else raw_body
                 if issue_num in by_number:
-                    if by_number[issue_num].body != body:
-                        raise GitHubAdapterError(
-                            f"open issue #{issue_num} changed during pagination"
-                        )
-                    continue
+                    raise GitHubAdapterError(f"open issue #{issue_num} is listed twice")
                 by_number[issue_num] = OpenTicketRef(github_ref(repo, issue_num), body)
         return tuple(by_number[num] for num in sorted(by_number))
 

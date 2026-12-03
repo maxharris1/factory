@@ -437,6 +437,19 @@ def is_machine_followup_comment(
     return False
 
 
+def _promotion_labels(
+    intake_label: str | None = None,
+    intake_labels: Collection[str] = (),
+) -> set[str]:
+    labels = {DEFAULT_FOLLOWUP_INTAKE_LABEL.casefold()}
+    if intake_label and intake_label.strip():
+        labels.add(intake_label.strip().casefold())
+    for label in intake_labels:
+        if label and label.strip():
+            labels.add(label.strip().casefold())
+    return labels
+
+
 def evaluate_followup_issue_guards(
     group: FollowupFilingGroup,
     issue: FollowupIssueSnapshot,
@@ -444,6 +457,7 @@ def evaluate_followup_issue_guards(
     referenced_by_open: Collection[Ref],
     now: float,
     intake_label: str | None = None,
+    intake_labels: Collection[str] = (),
 ) -> FollowupCandidateDecision | None:
     if issue.repo.lower() != group.repo.lower() or issue.number != group.issue_number:
         return FollowupCandidateDecision(
@@ -469,9 +483,7 @@ def evaluate_followup_issue_guards(
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="too-young", issue=issue
         )
-    promotion_labels = {DEFAULT_FOLLOWUP_INTAKE_LABEL.casefold()}
-    if intake_label and intake_label.strip():
-        promotion_labels.add(intake_label.strip().casefold())
+    promotion_labels = _promotion_labels(intake_label, intake_labels)
     current_labels = {label.casefold() for label in issue.labels}
     if current_labels & promotion_labels:
         return FollowupCandidateDecision(
@@ -516,6 +528,7 @@ def evaluate_followup_eligibility(
     referenced_by_open: Collection[Ref],
     now: float,
     intake_label: str | None = None,
+    intake_labels: Collection[str] = (),
     factory_logins: Collection[str] = (),
 ) -> FollowupCandidateDecision:
     blocked = evaluate_followup_issue_guards(
@@ -524,6 +537,7 @@ def evaluate_followup_eligibility(
         referenced_by_open=referenced_by_open,
         now=now,
         intake_label=intake_label,
+        intake_labels=intake_labels,
     )
     if blocked is not None:
         return blocked

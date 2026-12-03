@@ -34,6 +34,7 @@ except one labelled factory:main-fix. A begun feed goes on.
 from __future__ import annotations
 
 import re
+import string
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -59,6 +60,7 @@ FILE_PATH = re.compile(
 )
 
 _MARKDOWN = MarkdownIt("commonmark")
+_ASCII_PUNCTUATION = frozenset(string.punctuation)
 _GATE_LINE = re.compile(
     r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
     r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches)\b(?P<rest>.*)$",
@@ -126,24 +128,92 @@ def stacked_lines(lines: GateLines, parent: frozenset[Ref]) -> GateLines | None:
     return replace(lines, blocked_by=lines.blocked_by - named)
 
 
-def unfenced_lines(body: str) -> Iterator[str]:
-    text = re.sub(r"\r\n?", "\n", body or "")
-    code = {
+def _code_lines(text: str) -> set[int]:
+    return {
         index
         for token in _MARKDOWN.parse(text)
         if token.type in ("fence", "code_block") and token.map
         for index in range(*token.map)
     }
+
+
+def unfenced_lines(body: str) -> Iterator[str]:
+    text = re.sub(r"\r\n?", "\n", body or "")
+    code = _code_lines(text)
     for index, line in enumerate(text.split("\n")):
         if index not in code:
             yield line
+
+
+def _find_code_span_end(text: str, start: int, ticks: int) -> int | None:
+    length = len(text)
+    pos = start
+    while pos < length:
+        ch = text[pos]
+        if ch == "\n":
+            probe = pos + 1
+            while probe < length and text[probe] in (" ", "\t"):
+                probe += 1
+            if probe < length and text[probe] == "\n":
+                return None
+            pos += 1
+        elif ch == "`":
+            run_end = pos + 1
+            while run_end < length and text[run_end] == "`":
+                run_end += 1
+            if run_end - pos == ticks:
+                return run_end
+            pos = run_end
+        else:
+            pos += 1
+    return None
+
+
+def _strip_html_comments(text: str) -> str:
+    out: list[str] = []
+    length = len(text)
+    pos = 0
+    while pos < length:
+        ch = text[pos]
+        if ch == "\\" and pos + 1 < length and text[pos + 1] in _ASCII_PUNCTUATION:
+            out.append(text[pos : pos + 2])
+            pos += 2
+        elif ch == "`":
+            run_end = pos + 1
+            while run_end < length and text[run_end] == "`":
+                run_end += 1
+            span_end = _find_code_span_end(text, run_end, run_end - pos)
+            if span_end is not None:
+                out.append(text[pos:span_end])
+                pos = span_end
+            else:
+                out.append(text[pos:run_end])
+                pos = run_end
+        elif text.startswith("<!--", pos):
+            end = text.find("-->", pos + 2)
+            if end == -1:
+                break
+            pos = end + 3
+        else:
+            out.append(ch)
+            pos += 1
+    return "".join(out)
+
+
+def _visible_gate_lines(body: str) -> Iterator[str]:
+    text = re.sub(r"\r\n?", "\n", body or "")
+    code = _code_lines(text)
+    non_code = "\n".join(
+        "" if index in code else line for index, line in enumerate(text.split("\n"))
+    )
+    yield from _strip_html_comments(non_code).split("\n")
 
 
 def parse_gate_lines(body: str, repo: str) -> GateLines:
     blocked: set[Ref] = set()
     touches: set[str] = set()
     conflicts: set[Ref] = set()
-    for line in unfenced_lines(body):
+    for line in _visible_gate_lines(body):
         match = _GATE_LINE.match(line)
         if match is None:
             continue

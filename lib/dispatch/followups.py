@@ -21,7 +21,7 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
-from lib.feeder_gates import Ref
+from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
     FollowupCandidateDecision,
     FollowupDeferred,
@@ -114,14 +114,11 @@ def _collect_open_tickets(
                 "open ticket entries must be OpenTicketRef with Ref and str body"
             )
         normalized = Ref(ticket.ref.tracker, ticket.ref.repo.lower(), ticket.ref.key)
-        existing = seen.get(normalized)
-        if existing is not None:
-            if existing.body != ticket.body:
-                raise ValueError(
-                    f"conflicting open ticket body for {normalized.tracker}:"
-                    f"{normalized.repo}#{normalized.key}"
-                )
-            continue
+        if normalized in seen:
+            raise ValueError(
+                f"duplicate open ticket {normalized.tracker}:"
+                f"{normalized.repo}#{normalized.key}"
+            )
         seen[normalized] = OpenTicketRef(normalized, ticket.body)
 
 
@@ -435,6 +432,7 @@ class Followups:
         referenced_by_open: Collection[Ref],
         now: float,
         intake_label: str | None = None,
+        intake_labels: Collection[str] = (),
         factory_logins: Collection[str] = (),
     ) -> FollowupCandidateDecision | FollowupDeferred:
         try:
@@ -446,12 +444,36 @@ class Followups:
                 reason="read-error",
                 detail=f"issue read failed: {type(exc).__name__}",
             )
+        return self._evaluate_candidate_snapshot(
+            group,
+            issue,
+            reader,
+            referenced_by_open=referenced_by_open,
+            now=now,
+            intake_label=intake_label,
+            intake_labels=intake_labels,
+            factory_logins=factory_logins,
+        )
+
+    @staticmethod
+    def _evaluate_candidate_snapshot(
+        group: FollowupFilingGroup,
+        issue: FollowupIssueSnapshot,
+        reader: FollowupReadClient,
+        *,
+        referenced_by_open: Collection[Ref],
+        now: float,
+        intake_label: str | None = None,
+        intake_labels: Collection[str] = (),
+        factory_logins: Collection[str] = (),
+    ) -> FollowupCandidateDecision | FollowupDeferred:
         blocked = evaluate_followup_issue_guards(
             group,
             issue,
             referenced_by_open=referenced_by_open,
             now=now,
             intake_label=intake_label,
+            intake_labels=intake_labels,
         )
         if blocked is not None:
             return blocked
@@ -479,6 +501,7 @@ class Followups:
             referenced_by_open=referenced_by_open,
             now=now,
             intake_label=intake_label,
+            intake_labels=intake_labels,
             factory_logins=factory_logins,
         )
 
@@ -488,7 +511,7 @@ class Followups:
         *,
         now: float | None = None,
         scope_repos: Collection[str] | None = None,
-        intake_labels: Mapping[str, str] | None = None,
+        intake_labels: Mapping[str, str | Collection[str]] | None = None,
         factory_logins: Collection[str] = (),
         extra_open_tickets: Callable[[], Sequence[OpenTicketRef]] | None = None,
     ) -> FollowupSelection:
@@ -545,21 +568,60 @@ class Followups:
                 return self._dependency_read_failure(
                     settled, unfinished, "extra-open-tickets", exc
                 )
-        referenced = incoming_dependency_refs(open_tickets.values())
+        snapshots: list[tuple[FollowupFilingGroup, FollowupIssueSnapshot | FollowupDeferred]] = []
+        for group in settled:
+            try:
+                issue = reader.read_followup_issue(group.repo, group.issue_number)
+            except Exception as exc:
+                snapshots.append(
+                    (
+                        group,
+                        FollowupDeferred(
+                            repo=group.repo,
+                            issue_number=group.issue_number,
+                            reason="read-error",
+                            detail=f"issue read failed: {type(exc).__name__}",
+                        ),
+                    )
+                )
+                continue
+            snapshots.append((group, issue))
+        effective_open_tickets = dict(open_tickets)
+        for _group, item in snapshots:
+            if not isinstance(item, FollowupIssueSnapshot) or item.state.lower() != "open":
+                continue
+            issue_ref = github_ref(item.repo, item.number)
+            listed = effective_open_tickets.get(issue_ref)
+            if listed is not None:
+                if listed.body != item.body:
+                    ticket_label = f"{issue_ref.repo}#{issue_ref.key}"
+                    return self._dependency_failure(
+                        settled,
+                        unfinished,
+                        err=f"{ticket_label}: open ticket body changed during pass",
+                        detail=f"open ticket body changed during pass ({ticket_label})",
+                    )
+            else:
+                effective_open_tickets[issue_ref] = OpenTicketRef(issue_ref, item.body)
+        referenced = incoming_dependency_refs(effective_open_tickets.values())
         label_map = {
             repo.lower(): label for repo, label in (intake_labels or {}).items()
         }
         eligible: list[FollowupCandidateDecision] = []
         preserved: list[FollowupCandidateDecision] = []
         deferred: list[FollowupDeferred] = list(unfinished)
-        for group in settled:
-            intake_label = self._intake_label_for(group.repo, label_map, wake_routes)
-            outcome = self.check_candidate(
+        for group, item in snapshots:
+            if isinstance(item, FollowupDeferred):
+                deferred.append(item)
+                continue
+            resolved_intake_labels = self._intake_labels_for(group.repo, label_map, wake_routes)
+            outcome = self._evaluate_candidate_snapshot(
                 group,
+                item,
                 reader,
                 referenced_by_open=referenced,
                 now=current_time,
-                intake_label=intake_label,
+                intake_labels=resolved_intake_labels,
                 factory_logins=factory_logins,
             )
             if isinstance(outcome, FollowupDeferred):
@@ -576,28 +638,36 @@ class Followups:
         )
 
     @staticmethod
-    def _intake_label_for(
+    def _intake_labels_for(
         repo: str,
-        label_map: Mapping[str, str],
+        label_map: Mapping[str, str | Collection[str]],
         wake_routes: Mapping[str, Project],
-    ) -> str | None:
+    ) -> tuple[str, ...]:
         key = repo.lower()
-        if key in label_map:
-            return label_map[key]
+        labels: list[str] = []
+        configured = label_map.get(key)
+        if isinstance(configured, str):
+            if configured.strip():
+                labels.append(configured.strip())
+        elif configured is not None:
+            for item in configured:
+                if item and item.strip():
+                    labels.append(item.strip())
         project = wake_routes.get(key)
-        if project is None or project.intake is None or not project.intake.label:
-            return None
-        return project.intake.label
+        if project is not None and project.intake is not None:
+            for candidate in (project.intake.label, project.intake.natural_label):
+                if candidate and candidate.strip():
+                    labels.append(candidate.strip())
+        return tuple(dict.fromkeys(labels))
 
     @staticmethod
-    def _dependency_read_failure(
+    def _dependency_failure(
         settled: tuple[FollowupFilingGroup, ...],
         unfinished: tuple[FollowupDeferred, ...],
-        scope_label: str,
-        exc: Exception,
+        *,
+        err: str,
+        detail: str,
     ) -> FollowupSelection:
-        err = f"{scope_label}: {type(exc).__name__}"
-        detail = f"dependency read failed ({scope_label}): {type(exc).__name__}"
         return FollowupSelection(
             eligible=(),
             preserved=(),
@@ -615,4 +685,19 @@ class Followups:
             ),
             referenced_by_open=frozenset(),
             dependency_error=err,
+        )
+
+    @classmethod
+    def _dependency_read_failure(
+        cls,
+        settled: tuple[FollowupFilingGroup, ...],
+        unfinished: tuple[FollowupDeferred, ...],
+        scope_label: str,
+        exc: Exception,
+    ) -> FollowupSelection:
+        return cls._dependency_failure(
+            settled,
+            unfinished,
+            err=f"{scope_label}: {type(exc).__name__}",
+            detail=f"dependency read failed ({scope_label}): {type(exc).__name__}",
         )
