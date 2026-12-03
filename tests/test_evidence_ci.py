@@ -12,6 +12,7 @@ from lib.evidence.ci import (
     classify_failure,
     classify_logged,
     failing_tests,
+    run_log,
 )
 from tests.spec_docs import spec_text
 
@@ -432,3 +433,55 @@ def test_every_failed_check_must_be_explained_by_the_base():
 
     assert not base_red([SHARD, lint], {"7": _failed(FLAKE)}, base, {"b1": _failed(FLAKE)})
     assert not base_red([], {}, base, {})
+
+
+SHARDED_RUN = {
+    "test (1/3)": "2026-12-02T10:00:00Z collected 400 items\n"
+    "2026-12-02T10:00:01Z FAILED tests/test_a.py::test_one - assert 1 == 2",
+    "test (3/3)": "2026-12-02T10:00:00Z collected 400 items\n"
+    "2026-12-02T10:00:02Z FAILED tests/test_c.py::test_three[x] - KeyError",
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "job_id", "test_id"),
+    [
+        ("test (1/3)", "101", "tests/test_a.py::test_one"),
+        ("test (3/3)", "103", "tests/test_c.py::test_three[x]"),
+        ("CI / test (3/3)", "103", "tests/test_c.py::test_three[x]"),
+    ],
+)
+def test_a_failed_shard_gets_its_own_log_tail_and_failing_tests(name, job_id, test_id):
+    check = FailedCheck(name, run_id="42", job_id=job_id, run_url=RUN_URL, cause="code")
+
+    job = ci_evidence(failed=(check,), logs={job_id: run_log(SHARDED_RUN, name)}).jobs[0]
+
+    assert job.check == name
+    assert job.log_tail
+    assert failing_tests(job.log_tail) == [test_id]
+
+
+def test_a_check_name_with_no_job_in_the_run_has_no_log():
+    assert run_log(SHARDED_RUN, "test (2/3)") is None
+    assert run_log(SHARDED_RUN, "CI / test (2/3)") is None
+
+
+def test_an_exact_check_name_wins_over_its_unprefixed_job():
+    logs = {"CI / test (3/3)": "exact", "test (3/3)": "bare"}
+
+    assert run_log(logs, "CI / test (3/3)") == "exact"
+
+
+def test_interleaved_shards_keep_their_own_failures():
+    first = FailedCheck("test (1/3)", run_id="42", job_id="101", run_url=RUN_URL, cause="code")
+    third = FailedCheck("CI / test (3/3)", run_id="42", job_id="103", run_url=RUN_URL, cause="code")
+    logs = {check.job_id: run_log(SHARDED_RUN, check.name) for check in (first, third)}
+
+    jobs = ci_evidence(failed=(first, third), logs=logs).jobs
+
+    assert [failing_tests(job.log_tail or "") for job in jobs] == [
+        ["tests/test_a.py::test_one"],
+        ["tests/test_c.py::test_three[x]"],
+    ]
+    assert "test_c.py" not in (jobs[0].log_tail or "")
+    assert "test_a.py" not in (jobs[1].log_tail or "")
