@@ -138,12 +138,14 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 
 PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
           "machine.html": ["#mc-plumb .mc-m-kv"],
-          "accounts.html": ["#mc-accounts canvas", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
+          "accounts.html": ["#mc-accounts h2", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
           "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
     panels = ["#band canvas", *PANELS.get(name, [])]
+    if name == "accounts.html" and site.snapshot.get("accounts"):
+        panels.append("#mc-accounts canvas")
     chrome.run(f"window.__panels = {json.dumps(panels)}.map(s => document.querySelector(s)); true")
     site.next_snapshot()
     for i, panel in enumerate(panels):
@@ -1991,7 +1993,6 @@ def test_accounts_rate_limit_label_and_max_length_device_do_not_overlap_or_overf
     tmp_path: Path, width: int,
 ) -> None:
     overlay = json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))
-    overlay["generated_at_epoch"] = 1796134800
     limit_text = lane_limit.label(
         lane_limit.LaneLimit("claude-bot", "claude", "bot", 1796134800, 1796166600, "event")
     )
