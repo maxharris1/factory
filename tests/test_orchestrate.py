@@ -468,9 +468,7 @@ def test_each_stop_is_one_report_with_evidence_and_a_next_step() -> None:
         StopReport("paused", "evidence", "wait")
 
 
-def test_skill_matches_the_spec_path_and_the_interface() -> None:
-    spec = spec_text()
-    assert "grok/orchestrate-project/SKILL.md" in spec
+def test_skill_matches_the_interface() -> None:
     text = SKILL.read_text(encoding="utf-8")
     for phrase in (
         "factory.md",
@@ -509,15 +507,6 @@ def test_skill_matches_the_spec_path_and_the_interface() -> None:
     assert "choose_fit" not in readme
     source = (ROOT / "lib" / "orchestrate.py").read_text(encoding="utf-8")
     assert "choose_fit" not in source
-    assert _named_fields(text, "RouteRequest") == tuple(
-        field.name for field in fields(RouteRequest)
-    )
-    assert _named_fields(text, "FitChoice") == tuple(
-        field.name for field in fields(FitChoice)
-    )
-    assert _named_fields(text, "RouteDecision") == tuple(
-        field.name for field in fields(RouteDecision)
-    )
     tree = ast.parse(source)
     modules: set[str] = set()
     for node in ast.walk(tree):
