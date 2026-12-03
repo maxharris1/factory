@@ -786,8 +786,9 @@ def test_the_doctor_probes_the_gemini_bot_login_with_agy_models_and_every_overri
         ("gemini-ultra", "lap"): ("unreachable", account_doctor.SSH_DOWN),
     }
     calls = devices.agy.calls()
-    assert [args for _, args in calls] == ["models", "models"]
-    assert [names & set(PLANTED_LOGIN) for names, _ in calls] == [set(), set()]
+    expected_calls = 2 + account_doctor.PROBE_RETRIES
+    assert [args for _, args in calls] == ["models"] * expected_calls
+    assert [names & set(PLANTED_LOGIN) for names, _ in calls] == [set()] * expected_calls
 
 
 @pytest.mark.parametrize("name", ["cache-warning", "warning-word", "no-models", "no-models-text", "sign-in-text"])

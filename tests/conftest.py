@@ -500,6 +500,13 @@ def _login_preflight(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(account_doctor, "check_login", lambda *args, **kwargs: None)
 
 
+@pytest.fixture(autouse=True)
+def _account_doctor_sleep(monkeypatch: pytest.MonkeyPatch):
+    from lib import account_doctor
+
+    monkeypatch.setattr(account_doctor, "_sleep", lambda _seconds: None)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _skills_home(tmp_path_factory: pytest.TempPathFactory):
     from lib.pstack_pin import install_skills
