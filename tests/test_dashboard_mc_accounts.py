@@ -15,6 +15,7 @@ from lib.dashboard_page import render_page
 from lib.dashboard_pages import accounts, system
 from lib.dashboard_pages.shell import LIVE_PAGES
 from lib.dashboard_static import read_asset
+from tests import test_dashboard_routing_editor as live_editor
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
@@ -2187,3 +2188,193 @@ def test_enabled_routing_controls_keep_keyboard_focus_across_seat_kind_redraws(
         ["button", build_aria],
         ["button", build_aria],
     ]
+
+
+MIX_STATUS = {"attr": {"role": "status"}, "within": {"id": "routing"}}
+MORE_CODEX = {"attr": {"aria-label": "5 more in 100 for codex build"}}
+CLAUDE_LEAN = {"attr": {"aria-label": "claude build lean"}}
+SAVE_MIX = ["click", live_editor.SAVE]
+SETTLE = ["settle", None]
+READ_STATUS = ["read", MIX_STATUS]
+QUEUED_REPLY = {"status": 202, "body": {"id": "mix-request"}}
+
+
+def _drive_mix(tmp_path, snapshot, actions, *, replies=(QUEUED_REPLY,), session=SIGNED_IN):
+    return run_harness(
+        tmp_path, live_editor._editor_harness(session, replies), render_static_assets(snapshot)["app.js"],
+        snapshot, "accounts", ["routing"], actions,
+    )
+
+
+@needs_node
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
+    snapshot = (live_editor._saved if saved else live_editor._defaults)(tmp_path / "db")
+    expected = {
+        "claude": {"difficulty": "easy", "build": 45 if saved else 70, "review": 55 if saved else 5},
+        "codex": {"difficulty": "any", "build": 30 if saved else 5, "review": 45 if saved else 95},
+        "cursor": {"difficulty": "any"} if saved else {"difficulty": "any", "build": 0, "review": 0},
+        "gemini": {"difficulty": "easy" if saved else "hard", "build": 25, "review": 0},
+    }
+    edits = [
+        live_editor._set(live_editor._ctl(harness, role), value=str(row[role]))
+        for harness, row in expected.items() for role in ("build", "review") if role in row
+    ]
+    health = live_editor._drive(
+        tmp_path / "health", snapshot, edits + [live_editor._set(live_editor._diff("claude"), value="easy"),
+                                                SAVE_MIX, SETTLE], replies=[QUEUED_REPLY],
+    )
+    accounts_out = _drive_mix(tmp_path / "accounts", snapshot, [
+        ["read", live_editor.SAVE], ["click", MORE_CODEX], live_editor._set(CLAUDE_LEAN, value="easy"),
+        ["click", {"attr": {"data-role": "review"}}],
+        ["click", {"attr": {"aria-label": "5 more in 100 for claude review"}}], SAVE_MIX,
+        READ_STATUS, SAVE_MIX, SETTLE, READ_STATUS, ["read", live_editor.DISCARD],
+    ])
+    assert live_editor._posts(accounts_out) == live_editor._posts(health) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": expected},
+    }]
+    clean, sending, queued, discard = live_editor._reads(accounts_out)
+    assert clean["disabled"] and discard["disabled"]
+    assert sending["text"] == "sending…" and queued["text"] == "queued (applies within ~2 min)"
+
+
+@needs_node
+def test_mix_signed_out_views_saved_shares_and_lean_without_actions(tmp_path):
+    snapshot = live_editor._saved(tmp_path / "db")
+    out = _drive_mix(tmp_path / "accounts", snapshot, [
+        ["grab", "routing"], ["click", {"attr": {"data-role": "review"}}],
+    ], session={"signed_in": False})
+    build = _parse_routing_detail(next(step["grab"] for step in out["steps"] if "grab" in step))
+    claude = next(row for row in build["rows"] if row["harness"] == "claude")
+    assert (claude["value"], claude["lean_span"], claude["lean_select"]) == ("50%", "hard tickets", None)
+    assert _parse_role_buttons(out["html"]["routing"])["review"]["summary"] == "codex 50 · claude 50"
+    assert "data-op=" not in out["html"]["routing"] and not live_editor._posts(out)
+
+
+@needs_node
+def test_mix_stale_version_preserves_draft_and_discard_loads_latest(tmp_path, base):
+    first = _three_way_snapshot(base, (60, 40, 0))
+    second = _three_way_snapshot(base, (20, 50, 30), version=8, build_difficulties=("any", "easy", "any"))
+    second["generated_at_epoch"] += 5
+    out = _drive_mix(tmp_path, first, [
+        ["click", MORE_CODEX], live_editor._set(CLAUDE_LEAN, value="easy"), ["poll", second],
+        SAVE_MIX, SETTLE, READ_STATUS, ["grab", "routing"],
+        ["click", live_editor.DISCARD], ["grab", "routing"], ["read", live_editor.SAVE],
+        ["click", MORE_CODEX], SAVE_MIX, SETTLE,
+    ], replies=[{"status": 409, "body": {"error": "changed"}}, QUEUED_REPLY])
+    posts = live_editor._posts(out)
+    assert [post["body"]["expect"] for post in posts] == [7, 8]
+    assert [post["body"]["value"]["claude"] for post in posts] == [
+        {"build": 55, "review": 60, "difficulty": "easy"}, {"build": 20, "review": 60, "difficulty": "any"},
+    ]
+    status, save = live_editor._reads(out)
+    assert status["text"] == "error: another change was saved first" and save["disabled"]
+    kept, discarded = (step["grab"] for step in out["steps"] if "grab" in step)
+    _assert_balanced_draft(kept, "build", [("claude", 55), ("gemini", 40), ("codex", 5)])
+    _assert_balanced_draft(discarded, "build", [("claude", 20), ("gemini", 50), ("codex", 30)])
+
+
+@needs_node
+@pytest.mark.parametrize(("code", "words"), [
+    ("build-total", "the build shares do not total 100"),
+    ("review-total", "the review shares do not total 100"),
+    ("no-cross-family-reviewer", "a builder would have no reviewer from another model family"),
+    ("empty-pool", "a routing pool would have no harness on"),
+])
+def test_mix_matching_refusal_shows_reason_and_keeps_draft(tmp_path, base, code, words):
+    first = _three_way_snapshot(base, (60, 40, 0))
+    unrelated = live_editor._result_row("another-request", result="refused", new=None, error=code)
+    middle = live_editor._with_results(first, unrelated, live_editor._result_row("mix-request", result="pending"))
+    matched = live_editor._with_results(middle, {**unrelated, "id": "mix-request"})
+    out = _drive_mix(tmp_path, first, [
+        ["click", MORE_CODEX], live_editor._set(CLAUDE_LEAN, value="easy"), SAVE_MIX, SETTLE,
+        ["poll", middle], READ_STATUS, ["read", MORE_CODEX], ["click", MORE_CODEX],
+        ["poll", matched], READ_STATUS, ["read", CLAUDE_LEAN], ["read", live_editor.SAVE],
+        ["read", live_editor.DISCARD], ["grab", "routing"],
+    ])
+    assert len(live_editor._posts(out)) == 1
+    queued, step, refused, lean, save, discard = live_editor._reads(out)
+    assert queued["text"] == "queued (applies within ~2 min)" and step["disabled"]
+    assert refused["text"] == "refused: " + words and lean["value"] == "easy"
+    assert not save["disabled"] and not discard["disabled"]
+    _assert_balanced_draft(out["html"]["routing"], "build", [("claude", 55), ("gemini", 40), ("codex", 5)])
+
+
+@needs_node
+@pytest.mark.parametrize("reset", [False, True], ids=["save", "reset"])
+def test_mix_queued_until_matching_applied_snapshot(tmp_path, base, reset):
+    first = _three_way_snapshot(base, (60, 40, 0))
+    target = "defaults" if reset else "v8"
+    result = live_editor._result_row("mix-request", op="reset" if reset else "save", previous="v7", new=target)
+    lagging = live_editor._with_results(first, result)
+    updated = _three_way_snapshot(base, (None, 25, None) if reset else (55, 40, 5),
+                                  version=None if reset else 8)
+    updated["generated_at_epoch"] = lagging["generated_at_epoch"] + 5
+    actions = [["click", MORE_CODEX]]
+    if reset:
+        actions += [
+            ["click", live_editor.RESET], ["click", live_editor.CANCEL_RESET], ["read", live_editor.SAVE],
+            ["click", live_editor.RESET], ["click", live_editor.CONFIRM_RESET],
+        ]
+    else:
+        actions += [SAVE_MIX]
+    out = _drive_mix(tmp_path, first, actions + [
+        SETTLE, ["poll", lagging], READ_STATUS, ["read", CLAUDE_LEAN],
+        ["poll", updated], READ_STATUS, ["read", live_editor.SAVE], ["read", live_editor.RESET],
+    ])
+    (post,) = live_editor._posts(out)
+    if reset:
+        assert post["body"] == {"target": "routing", "op": "reset", "expect": 7}
+        assert not live_editor._reads(out)[0]["disabled"]
+    else:
+        assert post["body"]["op"] == "save"
+    queued, lean, settled, save, reset_button = live_editor._reads(out)[-5:]
+    assert queued["text"] == "queued (applies within ~2 min)" and lean["disabled"]
+    assert settled["text"] == ("applied: tracked defaults" if reset else "applied: saved version 8")
+    assert save["disabled"] and bool(reset_button["disabled"]) is reset
+    if reset:
+        assert "tracked defaults" in _text(out["html"]["routing"])
+        assert "by list order" in _parse_role_buttons(out["html"]["routing"])["build"]["summary"]
+
+
+@needs_node
+def test_mix_reset_pins_confirmation_and_checks_the_latest_result_on_receipt(tmp_path, base):
+    first = _three_way_snapshot(base, (60, 40, 0))
+    second = _three_way_snapshot(base, (20, 50, 30), version=8)
+    conflict = live_editor._result_row("mix-request", op="reset", result="refused", new=None, error="changed")
+    second = live_editor._with_results(second, conflict)
+    out = _drive_mix(tmp_path, first, [
+        ["click", live_editor.RESET], ["poll", second], READ_STATUS,
+        ["click", live_editor.CONFIRM_RESET], SETTLE, READ_STATUS,
+    ])
+    (post,) = live_editor._posts(out)
+    assert post["body"] == {"target": "routing", "op": "reset", "expect": 7}
+    before, after = live_editor._reads(out)
+    assert before["text"] == "" and after["text"] == "refused: another change was saved first"
+    _assert_balanced_draft(out["html"]["routing"], "build", [("claude", 20), ("gemini", 50), ("codex", 30)])
+
+
+@needs_node
+def test_mix_cannot_submit_without_a_snapshot_version(tmp_path, base):
+    snapshot = _three_way_snapshot(base, (60, 40, 0))
+    del snapshot["routing_editor"]["version"]
+    out = _drive_mix(tmp_path, snapshot, [
+        ["click", MORE_CODEX], SAVE_MIX, SETTLE, ["read", live_editor.SAVE], ["read", live_editor.RESET],
+    ])
+    assert all(control["disabled"] for control in live_editor._reads(out))
+    assert not live_editor._posts(out)
+
+
+@needs_node
+@pytest.mark.parametrize(("reply", "message"), [
+    ({"status": 202, "body": {}}, "missing request id"),
+    ({"status": 200, "body": {"id": "not-queued"}}, "http-200"),
+])
+def test_mix_untrackable_response_keeps_save_available(tmp_path, base, reply, message):
+    snapshot = _three_way_snapshot(base, (60, 40, 0))
+    out = _drive_mix(tmp_path, snapshot, [
+        ["click", MORE_CODEX], SAVE_MIX, SETTLE, READ_STATUS, ["read", live_editor.SAVE],
+    ], replies=[reply])
+    status, save = live_editor._reads(out)
+    assert status["text"] == "error: " + message and not save["disabled"]
