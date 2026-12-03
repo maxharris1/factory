@@ -930,6 +930,7 @@ def test_eval_report_imports_and_does_not_touch_network(
         "datetime",
         "pathlib",
         "typing",
+        "lib.epoch",
         "lib.factory_md",
         "lib.handoff",
         "lib.job_detail",
@@ -1021,7 +1022,7 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
         db.execute("UPDATE jobs SET created_at=201 WHERE id=?", (outside,))
         db.execute("CREATE TABLE account_placements(job_id, account, placed_at)")
         db.executemany("INSERT INTO account_placements VALUES (?, ?, ?)",
-                       [(failed, "current", 100), (failed, "retired", 90)])
+                       [(failed, "current", 100), (failed, "retired", "1970-01-01T00:01:30Z")])
         db.execute("CREATE TABLE device_slots(job_id, account)")
         db.executemany("INSERT INTO device_slots VALUES (?, ?)", [(failed, "stale"), (update, "slot")])
         db.executemany(
@@ -1071,12 +1072,87 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
             dict(runner="b", passed=0, failed=1, blocked=0, cancelled=0),
         ],
         "account_totals": [
-            dict(account="bot", jobs=2, tokens_in=1_000_000, tokens_cached=0, tokens_out=10_000, shadow_usd=3.15),
-            dict(account="claude", jobs=1, tokens_in=0, tokens_cached=0, tokens_out=0, shadow_usd=0.0),
             dict(account="current", jobs=1, tokens_in=0, tokens_cached=1_000_000, tokens_out=0, shadow_usd=0.3),
             dict(account="slot", jobs=1, tokens_in=0, tokens_cached=0, tokens_out=0, shadow_usd=0.5),
+            dict(account="unknown", jobs=3, tokens_in=1_000_000, tokens_cached=0, tokens_out=10_000, shadow_usd=3.15),
         ],
     }
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["telemetry-off", "upgrade-with-telemetry"])
+def test_weekly_digest_keeps_account_after_slot_release_and_placement_pruning(tmp_path: Path, upgrade: bool) -> None:
+    from dataclasses import replace
+
+    from lib import telemetry
+    from lib.device_pool import BALANCE_WINDOW_SECONDS, DevicePool
+    from tests.test_device_pool import device, enqueue, make_pool
+    from tests.test_eval_metrics import _telemetry
+
+    now = [100.0]
+    box = replace(device("box", 1, "claude"), accounts={"claude": "team-plan"})
+    pool, queue = make_pool(tmp_path, box, now=now)
+    enqueue(queue, "claude", "first")
+    job, slot = pool.claim("claude")
+    assert slot.account == "team-plan"
+    queue.finish(job.id, owner="claude", handoff_comment_id="ready")
+    assert pool.release(job.id, owner="claude")
+    if upgrade:
+        with queue.connect() as db:
+            db.execute("ALTER TABLE jobs DROP COLUMN placed_account")
+            db.execute(
+                "INSERT INTO account_placements(job_id, account, harness, device, placed_at) "
+                "VALUES (?, 'previous', 'claude', 'box', '1970-01-01T00:01:30Z')", (job.id,)
+            )
+            telemetry.ensure_table(db)
+            db.execute("ALTER TABLE job_telemetry DROP COLUMN account")
+            _telemetry(db, job.id, {}, tokens=(100, 20, 50), cost_usd=0.75)
+        pool = DevicePool(queue, pool.config)
+
+    now[0] += BALANCE_WINDOW_SECONDS + 1
+    enqueue(queue, "claude", "next")
+    assert pool.claim("claude") is not None
+    with queue.connect() as db:
+        assert not db.execute(
+            "SELECT 1 FROM account_placements WHERE job_id=? AND account='team-plan'", (job.id,)
+        ).fetchall()
+
+    digest = build_metrics(queue.path, until="1970-01-01T00:01:40Z").weekly_digest
+    [total] = digest.account_totals
+    assert (total.account, total.jobs) == ("team-plan", 1)
+    assert (total.tokens_in, total.tokens_cached, total.tokens_out, total.shadow_usd) == (
+        (100, 20, 50, 0.75) if upgrade else (0, 0, 0, 0.0)
+    )
+
+
+def test_weekly_digest_keeps_measured_usage_with_its_account_on_reclaim(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from lib import telemetry
+    from lib.job_state import requeue_link_drop
+    from tests.test_device_pool import device, enqueue, make_pool
+
+    boxes = [replace(device(name, 1, "claude"), accounts={"claude": name}) for name in ("first", "second")]
+    pool, queue = make_pool(tmp_path, *boxes)
+    enqueue(queue, "claude", "retry")
+    job, first = pool.claim("claude")
+    assert first.account == "first"
+    session = telemetry.Session(
+        connect=queue.connect, job_id=job.id, bot=first.os_user, repo=job.request.repo,
+        harness=first.harness, flags=telemetry.stream_flags(["claude"]), raw_log=None,
+        account=first.account, scrub=telemetry.Scrubber({}), log=lambda _: None,
+    )
+    session.summary.feed({"type": "result", "usage": {"input_tokens": 500}, "total_cost_usd": 0.5}, 100.0)
+    session.finish(1)
+    queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    with queue.connect() as db:
+        assert requeue_link_drop(db, job.id, now=100.0, reason="link lost") is not None
+
+    retry, second = pool.claim("claude")
+    assert retry.id == job.id and second.account == "second"
+    digest = build_metrics(queue.path).weekly_digest
+    assert [(row.account, row.jobs, row.tokens_in, row.shadow_usd) for row in digest.account_totals] == [
+        ("first", 1, 500, 0.5)
+    ]
 
 
 def test_weekly_digest_groups_legacy_jobs_without_account_columns(tmp_path: Path) -> None:
@@ -1089,7 +1165,7 @@ def test_weekly_digest_groups_legacy_jobs_without_account_columns(tmp_path: Path
     with sqlite3.connect(queue.path) as db:
         telemetry.ensure_table(db)
         _telemetry(db, old_job, {}, tokens=(1_000_000, 0, 0))
-        db.execute("ALTER TABLE job_telemetry DROP COLUMN bot")
+        db.execute("ALTER TABLE job_telemetry DROP COLUMN account")
         db.execute("ALTER TABLE job_telemetry DROP COLUMN tokens_unknown")
         db.execute("CREATE TABLE device_slots(job_id)")
         db.execute("CREATE TABLE account_placements(job_id)")
@@ -1100,7 +1176,7 @@ def test_weekly_digest_groups_legacy_jobs_without_account_columns(tmp_path: Path
     metrics = build_metrics(queue.path)
     digest = json.loads(render_metrics_json(metrics))["weekly_digest"]
     assert digest["account_totals"] == [
-        dict(account="claude", jobs=1, tokens_in=1_000_000, tokens_cached=0, tokens_out=0, shadow_usd=3.0)
+        dict(account="unknown", jobs=1, tokens_in=1_000_000, tokens_cached=0, tokens_out=0, shadow_usd=3.0)
     ]
     assert digest["failure_causes"] == [{"cause": "run-exited", "count": 1}]
     assert build_metrics(queue.path, until="1970-01-01T00:03:19Z").weekly_digest.failure_causes == ()

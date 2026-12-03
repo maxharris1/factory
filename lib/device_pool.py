@@ -100,14 +100,17 @@ from lib.machines_yml import (
     shared_tailscale_names,
 )
 from lib.queue import (
+    PLACEMENTS_TABLE,
     SLOTS_TABLE,
     Job,
     Proof,
     QueueError,
     SQLiteJobQueue,
+    _columns,
     _job,
     claim_order,
     refuse_cancelled,
+    release_unstarted_claim,
     require_latest_claim,
     require_proof,
     require_proof_while_slot_held,
@@ -121,7 +124,6 @@ BACKOFF_TABLE = "device_backoff"
 MEMORY_HOLDS_TABLE = "device_memory_holds"
 ORPHANS_TABLE = "device_orphans"
 QA_SLOTS_TABLE = "qa_device_slots"
-PLACEMENTS_TABLE = "account_placements"
 BALANCE_WINDOW_SECONDS = 6 * 3600
 SKEW_THRESHOLD = 0.20
 SKEW_MIN_PLACEMENTS = 4
@@ -544,6 +546,17 @@ class DevicePool:
             connection.execute(
                 f"CREATE INDEX IF NOT EXISTS {PLACEMENTS_TABLE}_window ON {PLACEMENTS_TABLE} (placed_at)"
             )
+            if "placed_account" not in _columns(connection, "jobs"):
+                connection.execute("ALTER TABLE jobs ADD COLUMN placed_account TEXT")
+                epoch.register(connection)
+                placed_at = epoch.sql("placed_at")
+                for table in (SLOTS_TABLE, PLACEMENTS_TABLE):
+                    connection.executemany(
+                        "UPDATE jobs SET placed_account = ? WHERE id = ?",
+                        connection.execute(
+                            f"SELECT account, job_id FROM {table} WHERE account != '' ORDER BY {placed_at}, rowid"
+                        ),
+                    )
             connection.commit()
 
     def _needs_schema(self) -> bool:
@@ -553,10 +566,8 @@ class DevicePool:
         writes does not queue behind it just to find nothing to do.
         """
         with self.queue.connect() as connection:
-            columns = {
-                str(row["name"])
-                for row in connection.execute(f"PRAGMA table_info({SLOTS_TABLE})")
-            }
+            columns = _columns(connection, SLOTS_TABLE)
+            jobs = _columns(connection, "jobs")
             tables = {
                 str(row[0])
                 for row in connection.execute(
@@ -567,6 +578,7 @@ class DevicePool:
         return (
             HEALTH_TABLE not in tables
             or PLACEMENTS_TABLE not in tables
+            or "placed_account" not in jobs
             or not {name for name, _ in _SLOT_COLUMNS} <= columns
         )
 
@@ -697,10 +709,10 @@ class DevicePool:
             changed = connection.execute(
                 """
                 UPDATE jobs
-                SET state = 'running', last_activity_at = ?, claim_token_hash = ?
+                SET state = 'running', last_activity_at = ?, claim_token_hash = ?, placed_account = ?
                 WHERE id = ? AND state = 'queued'
                 """,
-                (now, token_hash, candidate.id),
+                (now, token_hash, account, candidate.id),
             ).rowcount
             if changed != 1:
                 raise QueueError(f"job {candidate.id} changed during claim")
@@ -1340,18 +1352,6 @@ def orphan_slot(connection: sqlite3.Connection, job_id: str, now: float) -> None
         """,
         (now, job_id),
     )
-    connection.execute(f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,))
-
-
-def release_unstarted_claim(connection: sqlite3.Connection, job_id: str) -> None:
-    if _has_table(connection, PLACEMENTS_TABLE):
-        connection.execute(
-            f"""
-            DELETE FROM {PLACEMENTS_TABLE}
-            WHERE job_id = ? AND placed_at = (SELECT placed_at FROM {SLOTS_TABLE} WHERE job_id = ?)
-            """,
-            (job_id, job_id),
-        )
     connection.execute(f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,))
 
 

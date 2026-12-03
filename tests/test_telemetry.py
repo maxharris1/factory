@@ -1999,6 +1999,7 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     old = _row(db, "old")
     assert all(old[name] is None for name in LIVE_RUN)  # NULL: an older runner recorded nothing
     assert old["suite_wait_seconds"] is None
+    assert old["account"] is None
     assert (old["cost_usd"], old["cost_estimated"]) == (1.25, None)
 
 
@@ -2033,7 +2034,9 @@ def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
     with sqlite3.connect(db) as connection:
         columns = connection.execute("PRAGMA table_info(job_telemetry)").fetchall()
     assert [row[1] for row in columns] == list(telemetry.COLUMNS)
-    assert columns[-1][1:5] == ("cost_estimated", "INTEGER", 0, None)
+    declarations = {row[1]: row[2:5] for row in columns}
+    assert declarations["cost_estimated"] == ("INTEGER", 0, None)
+    assert declarations["account"] == ("TEXT", 0, None)
 
 
 def test_cli_job_run_writes_the_live_run_and_counters_only_writes_none(tmp_path: Path) -> None:

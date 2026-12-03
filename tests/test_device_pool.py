@@ -797,6 +797,9 @@ def test_requeueing_a_pool_claimed_job_frees_its_slot_and_claim_still_works(
 
     assert requeued.state == "queued"
     assert pool.placement(job.id) is None
+    with queue.connect() as connection:
+        assert connection.execute("SELECT placed_account FROM jobs WHERE id=?", (job.id,)).fetchone()[0] is None
+        assert not connection.execute("SELECT 1 FROM account_placements WHERE job_id=?", (job.id,)).fetchall()
     assert pool.used() == {}
     again = pool.claim("claude")
     assert again is not None

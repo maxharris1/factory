@@ -219,6 +219,7 @@ COLUMNS = (
     "skill_reads",
     "suite_wait_seconds",
     "cost_estimated",
+    "account",
 )
 LIVE_RUN_COLUMNS = ("plan", "current_task", "last_finished", "subagents")
 ADDED_COLUMNS = {
@@ -228,6 +229,7 @@ ADDED_COLUMNS = {
     "skill_reads": "TEXT",
     "suite_wait_seconds": "INTEGER",
     "cost_estimated": "INTEGER",
+    "account": "TEXT",
 }
 
 DDL = f"""
@@ -264,7 +266,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     slot_hours_lost REAL,
     skill_reads TEXT,
     suite_wait_seconds INTEGER,
-    cost_estimated INTEGER
+    cost_estimated INTEGER,
+    account TEXT
 )
 """
 INDEX = f"CREATE INDEX IF NOT EXISTS {TABLE}_updated ON {TABLE} (updated_at)"
@@ -2836,6 +2839,7 @@ class Session:
             {
                 "job_id": self.job_id,
                 "bot": self.bot,
+                "account": self.account,
                 "harness": self.harness,
                 "repo": self.repo,
                 "started_at": self.started_at,

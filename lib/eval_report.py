@@ -168,6 +168,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, NamedTuple, assert_never
 
+from lib.epoch import register as register_epoch, sql as epoch_sql
 from lib.factory_md import FactoryConfig, load_factory_md
 from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
@@ -1247,6 +1248,7 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
         raise EvalError(f"{db} is gzip-compressed; decompress it first: gunzip -k {db}")
     try:
         connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        register_epoch(connection)
         directory = db.resolve().parent
         connection.create_function(
             "job_detail",
@@ -1597,7 +1599,7 @@ def _placed_accounts(db: sqlite3.Connection) -> dict[str, str]:
     for table in ("device_slots", "account_placements"):
         columns = _columns(db, table)
         if {"job_id", "account"} <= columns:
-            order = "placed_at, rowid" if "placed_at" in columns else "rowid"
+            order = f"{epoch_sql('placed_at')}, rowid" if "placed_at" in columns else "rowid"
             accounts.update(db.execute(
                 f"SELECT job_id, account FROM {table} WHERE account != '' ORDER BY {order}"
             ))
@@ -1640,15 +1642,15 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
     join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in columns else ""
     fields = ", ".join(
         f"t.{name}" if join and name in columns else "NULL"
-        for name in ("bot", "harness", "cost_usd", "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
+        for name in ("account", "harness", "cost_usd", "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
     )
-    recipient = "j.recipient" if "recipient" in jobs else "NULL"
+    placement = "j.placed_account" if "placed_account" in jobs else "NULL"
     clause, bounds = window.sql("j.created_at")
-    rows = db.execute(f"SELECT j.id, {recipient}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
+    rows = db.execute(f"SELECT j.id, {placement}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
     placed = _placed_accounts(db)
     totals: dict[str, AccountTotals] = {}
-    for job, recipient, bot, harness, cost, unknown, t_in, cached, t_out in rows:
-        account = placed.get(job) or bot or recipient or "unknown"
+    for job, assigned, measured, harness, cost, unknown, t_in, cached, t_out in rows:
+        account = measured or assigned or placed.get(job) or "unknown"
         old = totals.get(account, AccountTotals(account))
         t_in, cached, t_out = (0 if unknown else max(0, _count(n)) for n in (t_in, cached, t_out))
         usd = resolve_cost(
