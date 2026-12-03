@@ -39,6 +39,7 @@ qa:
   cursor_cloud:
     environment: factory-qa
   profile: none
+  verify: verify-factory
   paths:
     - deploy/factory-dashboard-http.py
     - deploy/qa-dashboard-lane.py
