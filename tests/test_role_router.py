@@ -445,7 +445,6 @@ def test_parse_routing_yml_rejects_bad_configs_and_check_config_validates(tmp_pa
     assert any("budget must be one of" in m for m in msgs)
     assert any("effort must be one of" in m for m in msgs)
 
-    # Contradicting model family on valid effort is refused.
     bad_fam, fam_findings = parse_routing_yml(
         "budget: medium\n"
         "roles:\n"
@@ -457,11 +456,163 @@ def test_parse_routing_yml_rejects_bad_configs_and_check_config_validates(tmp_pa
     assert bad_fam is None
     assert any("contradicts harness 'claude'" in f.message for f in fam_findings)
 
-    # check-config passes on shipped config/routing.yml and fails on a bad --routing file.
     bad_file = tmp_path / "bad-routing.yml"
     bad_file.write_text("budget: bogus\nroles: {}\n", encoding="utf-8")
     assert cli.main(["check-config", "--allow-placeholders", "--routing", str(ROOT / ROUTING_PATH)]) == 0
     assert cli.main(["check-config", "--allow-placeholders", "--routing", str(bad_file)]) == 1
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["grok", "grok-4", "grok-4.7-xhigh", "grok-4.7-xhigh-fast", "GROK-4", "grok_4", "grok:latest"],
+)
+def test_family_for_recognizes_grok_as_xai(model: str) -> None:
+    assert family_for("cursor", model) == ("xai", "xai")
+
+
+@pytest.mark.parametrize("model", ["groks", "grokking", "my-grok"])
+def test_family_for_rejects_non_boundary_grok_names(model: str) -> None:
+    assert family_for("cursor", model) == (None, None)
+
+
+def test_parse_routing_yml_grok_family_validation() -> None:
+    ok_cfg, ok_findings = parse_routing_yml(
+        "budget: medium\n"
+        "roles:\n"
+        "  build:\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+        "  review:\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+    )
+    assert ok_cfg is not None and ok_findings == []
+
+    bad_unknown, unknown_findings = parse_routing_yml(
+        "budget: medium\n"
+        "roles:\n"
+        "  build:\n"
+        "    - harness: cursor\n"
+        "      model: llama-4\n"
+        "      effort: high\n"
+    )
+    assert bad_unknown is None
+    assert any(
+        "cursor candidate requires a model naming a known family (claude*/gpt*/o<n>/gemini*/grok*)"
+        in f.message
+        for f in unknown_findings
+    )
+
+    for harness in ("claude", "codex", "gemini"):
+        bad_contra, contra_findings = parse_routing_yml(
+            "budget: medium\n"
+            "roles:\n"
+            "  build:\n"
+            f"    - harness: {harness}\n"
+            "      model: grok-4.7-xhigh\n"
+            "      effort: high\n"
+        )
+        assert bad_contra is None
+        assert any(f"contradicts harness {harness!r}" in f.message for f in contra_findings)
+
+
+def _grok_routing() -> RoutingConfig:
+    cfg, findings = parse_routing_yml(
+        "budget: medium\n"
+        "roles:\n"
+        "  build:\n"
+        "    - harness: claude\n"
+        "      model: claude-opus-5-5\n"
+        "      effort: medium\n"
+        "    - harness: codex\n"
+        "      model: gpt-6.2-astra\n"
+        "      effort: high\n"
+        "    - harness: gemini\n"
+        "      model: gemini-4-neon\n"
+        "      effort: high\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+        "  review:\n"
+        "    - harness: codex\n"
+        "      model: gpt-6.2-sol\n"
+        "      effort: high\n"
+        "    - harness: claude\n"
+        "      model: claude-opus-5-5\n"
+        "      effort: medium\n"
+        "    - harness: gemini\n"
+        "      model: gemini-4-neon\n"
+        "      effort: high\n"
+        "    - harness: cursor\n"
+        "      model: grok-4.7-xhigh\n"
+        "      effort: high\n"
+    )
+    assert cfg is not None and findings == []
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("other", "other_model", "other_family"),
+    [
+        ("codex", "gpt-6.2-astra", "openai"),
+        ("claude", "claude-opus-5-5", "anthropic"),
+        ("gemini", "gemini-4-neon", "google"),
+    ],
+)
+def test_cursor_grok_pairs_cross_family_in_both_directions(
+    other: str, other_model: str, other_family: str
+) -> None:
+    cfg = _grok_routing()
+    others_except = tuple(h for h in ("claude", "codex", "gemini") if h != other)
+
+    rev_other = resolve_slot(
+        "review",
+        routing=cfg,
+        built_by=("cursor", "grok-4.7-xhigh"),
+        refused_harnesses=others_except,
+    )
+    assert (rev_other.harness, rev_other.family) == (other, other_family)
+
+    rev_cursor = resolve_slot(
+        "review",
+        routing=cfg,
+        built_by=(other, other_model),
+        refused_harnesses=("claude", "codex", "gemini"),
+    )
+    assert (rev_cursor.harness, rev_cursor.model, rev_cursor.family) == ("cursor", "grok-4.7-xhigh", "xai")
+
+    cursor_first = replace(
+        cfg,
+        roles={
+            **cfg.roles,
+            "build": (Candidate("cursor", "grok-4.7-xhigh", "high"), *cfg.roles["build"][:-1]),
+        },
+    )
+    b1, r1 = resolve_pair(routing=cursor_first, refused_harnesses=others_except)
+    assert (b1.harness, b1.model, b1.family) == ("cursor", "grok-4.7-xhigh", "xai")
+    assert (r1.harness, r1.family) == (other, other_family)
+
+    b2, r2 = resolve_pair(routing=cfg, refused_harnesses=others_except)
+    assert (b2.harness, b2.family) == (other, other_family)
+    assert (r2.harness, r2.model, r2.family) == ("cursor", "grok-4.7-xhigh", "xai")
+
+
+def test_cursor_grok_review_refuses_same_family_and_marks_draw() -> None:
+    cfg = _grok_routing()
+    with pytest.raises(RoutingError, match="no eligible candidate for role 'review'"):
+        resolve_slot(
+            "review",
+            routing=cfg,
+            built_by=("cursor", "grok-4.7-xhigh"),
+            refused_harnesses=("claude", "codex", "gemini"),
+        )
+
+    drawn = _as("cursor", "review", True, model="grok-4.7-xhigh")
+    slot = resolve_slot("review", routing=cfg, built_by=("cursor", "grok-4.7-xhigh"), drawn=drawn)
+    assert slot.harness == "codex"
+    assert slot.draw == replace(drawn, picked=False, skipped_reason="same-family")
 
 
 _ROLES_BLOCK = "roles:\n  build:\n    - harness: claude\n"
