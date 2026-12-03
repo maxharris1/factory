@@ -551,7 +551,7 @@ def run(
                 child.send_signal(signum)
         tree = tree_of(scope)
         try:
-            code = _wait(child, budget, argv[0], log, tree, status, cancelled)
+            code = _wait(child, budget, argv[0], log, tree, cancelled, status)
         finally:
             tree.end(log)
             child.wait()
@@ -663,8 +663,8 @@ def _wait(
     name: str,
     log: Log,
     tree: Tree,
+    cancelled: threading.Event,
     status: int | None = None,
-    cancelled: threading.Event | None = None,
 ) -> int:
     exited = _Exit(child, status)
     was_cancelled = False
@@ -675,20 +675,13 @@ def _wait(
             tree.track_if_listable()
             now = time.monotonic()
             next_track = now + TRACK_SECONDS
-        if cancelled is not None and cancelled.is_set():
-            was_cancelled = True
-            break
-        if budget is not None and budget.remaining() <= 0:
-            break
-        timeout = max(0.0, next_track - now)
+        timeout = 0.0 if cancelled.is_set() else min(max(0.0, next_track - now), 0.2)
         if budget is not None:
             timeout = min(timeout, budget.remaining())
-        if cancelled is not None:
-            timeout = min(timeout, 0.2)
         code = exited.wait(timeout)
         if code is not None:
             return code
-        if cancelled is not None and cancelled.is_set():
+        if cancelled.is_set():
             was_cancelled = True
             break
         if budget is not None and budget.remaining() <= 0:

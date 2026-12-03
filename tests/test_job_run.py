@@ -1879,3 +1879,106 @@ def test_run_leaves_a_harness_alone_when_its_job_finished_normally(tmp_path: Pat
     assert heartbeat_stopped.is_set()
     assert not signalled.exists()
     assert any("heartbeat stopped" in line for line in logs)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="waitid WNOWAIT inspects direct worker pid on Linux")
+def test_a_command_that_exited_before_budget_expires_during_a_slow_tree_scan_returns_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_track = process_tree.Tree.track_if_listable
+    stalled: list[bool] = []
+    budget = job_run.Budget(1.0, grace=0.1)
+
+    def slow_track(self: process_tree.Tree) -> None:
+        real_track(self)
+        if not stalled:
+            stalled.append(True)
+            info = os.waitid(os.P_PID, self.root, os.WEXITED | os.WNOWAIT)
+            assert info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
+            assert budget.remaining() > 0
+            time.sleep(budget.remaining() + 0.1)
+
+    monkeypatch.setattr(process_tree.Tree, "track_if_listable", slow_track)
+    logs: list[str] = []
+    code = job_run.run(
+        ["/bin/true"],
+        beat=lambda: None,
+        interval=5,
+        started=lambda _pid: None,
+        budget=budget,
+        log=logs.append,
+    )
+    assert stalled == [True]
+    assert code == 0
+    assert not budget.expired
+    assert budget.signum is None
+
+
+def test_a_running_command_past_budget_after_a_slow_tree_scan_is_timed_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_track = process_tree.Tree.track_if_listable
+    stalled: list[bool] = []
+    budget = job_run.Budget(1.0, grace=0.1)
+
+    def slow_track(self: process_tree.Tree) -> None:
+        real_track(self)
+        if not stalled:
+            stalled.append(True)
+            time.sleep(budget.remaining() + 0.1)
+
+    monkeypatch.setattr(process_tree.Tree, "track_if_listable", slow_track)
+    logs: list[str] = []
+    code = job_run.run(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        beat=lambda: None,
+        interval=5,
+        started=lambda _pid: None,
+        budget=budget,
+        log=logs.append,
+    )
+    assert stalled == [True]
+    assert code != 0
+    assert budget.expired
+    assert budget.signum in (signal.SIGTERM, signal.SIGKILL)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="waitid WNOWAIT inspects direct worker pid on Linux")
+def test_a_command_that_exited_before_cancel_fires_during_a_slow_tree_scan_logs_no_sigterm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_track = process_tree.Tree.track_if_listable
+    stalled: list[bool] = []
+    trigger_cancel = threading.Event()
+    cancel_logged = threading.Event()
+    logs: list[str] = []
+
+    def beat() -> None:
+        if trigger_cancel.is_set():
+            raise JobCancelledError("job was cancelled")
+
+    def log(message: str) -> None:
+        logs.append(message)
+        if "heartbeat stopped" in message:
+            cancel_logged.set()
+
+    def slow_track(self: process_tree.Tree) -> None:
+        real_track(self)
+        if not stalled:
+            stalled.append(True)
+            info = os.waitid(os.P_PID, self.root, os.WEXITED | os.WNOWAIT)
+            assert info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
+            trigger_cancel.set()
+            assert cancel_logged.wait(5), "heartbeat never observed cancellation"
+
+    monkeypatch.setattr(process_tree.Tree, "track_if_listable", slow_track)
+    code = job_run.run(
+        ["/bin/true"],
+        beat=beat,
+        interval=0.02,
+        started=lambda _pid: None,
+        log=log,
+    )
+    assert stalled == [True]
+    assert code == 0
+    assert not any("SIGTERM" in line for line in logs), logs
