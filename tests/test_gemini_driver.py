@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -23,6 +24,7 @@ from lib import (
     harnesses,
     lane_limit,
     orch_yml,
+    pricing,
     pstack_models,
     pstack_pin,
     queue,
@@ -94,7 +96,9 @@ AGY_EVENTS = [json.loads(line) for line in AGY_STREAM.read_text(encoding="utf-8"
 AGY_QUOTA = {"event": "result", "result": {"status": "ERROR", "error": "Individual quota limit reached for this model; try again in 2h"}}
 
 
-def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
+def _gemini_session(
+    tmp_path: Path, *, skills: telemetry.SkillReads | None = None
+) -> tuple[telemetry.Session, io.BytesIO]:
     out = io.BytesIO()
     clock = iter(range(2000, 100000))
     session = telemetry.Session(
@@ -109,6 +113,7 @@ def _gemini_session(tmp_path: Path) -> tuple[telemetry.Session, io.BytesIO]:
         log=lambda message: None,
         stdout=out,
         clock=lambda: float(next(clock)),
+        skills=skills,
     )
     return session, out
 
@@ -171,7 +176,7 @@ def test_an_agy_stream_fills_the_summary_and_relays_the_handoff(tmp_path: Path) 
         ("tool", "write_to_file", "ok"),
         ("tool", "view_file", "error"),
     ]
-    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10418, 8113, 589)
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10418 + 8113, 8113, 589)
     assert summary.usage_seen
     assert summary.cli_reason == "success"
     assert out.getvalue() == b"ORCH-HANDOFF: 4242424242\n"
@@ -184,8 +189,354 @@ def test_an_agy_run_killed_before_its_result_still_reports_step_usage(tmp_path: 
     summary = session.summary
 
     assert summary.usage_seen
-    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10302 + 116, 8113, 582 + 7)
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (10302 + 8113 + 116, 8113, 582 + 7)
     assert summary.cli_reason is None
+
+
+def test_agy_input_tokens_include_cache_reads_and_price_accurately() -> None:
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    summary.feed(
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "usage": {"input_tokens": 2000, "cache_read_tokens": 50000, "output_tokens": 1500},
+            },
+        },
+        NOW,
+    )
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (52000, 50000, 1500)
+    assert summary.tokens_in >= summary.tokens_cached
+    in_rate, cached_rate, _, out_rate = pricing.DEFAULT_PRICING["gemini"]
+    expected_cost = round((2000 * in_rate + 50000 * cached_rate + 1500 * out_rate) / 1_000_000.0, 6)
+    assert (
+        pricing.estimate_cost_usd(
+            "gemini",
+            tokens_in=summary.tokens_in,
+            tokens_cached=summary.tokens_cached,
+            tokens_out=summary.tokens_out,
+        )
+        == expected_cost
+    )
+
+
+def test_agy_step_usage_deduplicates_by_step_index_and_separates_anonymous_steps() -> None:
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    for event in (
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 100, "cache_read_tokens": 200, "output_tokens": 10},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 150, "cache_read_tokens": 250, "output_tokens": 20},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "ERROR",
+                "step_type": "tool",
+                "usage": {"input_tokens": 30, "cache_read_tokens": 40, "output_tokens": 5},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "ERROR",
+                "step_type": "tool",
+                "usage": {"input_tokens": 30, "cache_read_tokens": 40, "output_tokens": 5},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "usage": {"input_tokens": 10, "cache_read_tokens": 5, "output_tokens": 2},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": None,
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "usage": {"input_tokens": 20, "cache_read_tokens": 15, "output_tokens": 3},
+            },
+        },
+    ):
+        summary.feed(event, NOW)
+
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (
+        (150 + 250) + (30 + 40) + (10 + 5) + (20 + 15),
+        250 + 40 + 5 + 15,
+        20 + 5 + 2 + 3,
+    )
+
+
+@pytest.mark.parametrize(
+    "result_usage",
+    [
+        None,
+        {},
+        {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0},
+    ],
+    ids=["missing", "empty", "all-zero"],
+)
+def test_agy_result_without_nonzero_usage_preserves_step_totals_and_blocks_late_steps(
+    result_usage: dict[str, int] | None,
+) -> None:
+    summary = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    summary.feed(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 120, "cache_read_tokens": 300, "output_tokens": 45},
+            },
+        },
+        NOW,
+    )
+    payload: dict[str, object] = {"status": "SUCCESS"}
+    if result_usage is not None:
+        payload["usage"] = result_usage
+    summary.feed({"event": "result", "result": payload}, NOW)
+    summary.feed(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "usage": {"input_tokens": 999, "cache_read_tokens": 999, "output_tokens": 999},
+            },
+        },
+        NOW,
+    )
+    assert summary.usage_seen
+    assert (summary.tokens_in, summary.tokens_cached, summary.tokens_out) == (420, 300, 45)
+
+
+def test_agy_all_zero_result_usage_without_prior_steps_marks_usage_seen() -> None:
+    zero = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    zero.feed(
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "usage": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}},
+        },
+        NOW,
+    )
+    assert zero.usage_seen
+    assert (zero.tokens_in, zero.tokens_cached, zero.tokens_out) == (0, 0, 0)
+
+    empty = telemetry.Summary("gemini", lambda value, limit=40: str(value))
+    empty.feed({"event": "result", "result": {"status": "SUCCESS", "usage": {}}}, NOW)
+    assert not empty.usage_seen
+    assert (empty.tokens_in, empty.tokens_cached, empty.tokens_out) == (0, 0, 0)
+
+
+def test_an_agy_session_persists_pinned_skill_reads_to_job_telemetry(tmp_path: Path) -> None:
+    skills_root = "/home/gemini-bot/factory/skills"
+    skills = telemetry.SkillReads.pinned(skills_root, pstack_pin.load_pin(ROOT))
+    session, _ = _gemini_session(tmp_path, skills=skills)
+    events = [
+        {"event": "init", "init": {"model": "gemini-3.1-pro"}},
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": {
+                    "name": "read_file",
+                    "parameters": {"Path": f"{skills_root}/pstack/skills/poteto-mode/SKILL.md"},
+                    "output": "# Poteto mode\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "view_file",
+                "tool_info": {
+                    "name": "view_file",
+                    "parameters": {"AbsolutePath": f"{skills_root}/pstack/skills/tdd/SKILL.md"},
+                    "output": "# TDD\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": f"cat {skills_root}/factory/factory-builder/SKILL.md"},
+                    "output": "Command exited with code 0.\n\nCommand output:\n# Builder\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 4,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "view_file",
+                "tool_info": {
+                    "name": "view_file",
+                    "parameters": {"AbsolutePath": f"{skills_root}/pstack/skills/unslop/SKILL.md"},
+                    "error": {"type": "NOT_FOUND", "message": "file not found"},
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 5,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "view_file_outline",
+                "tool_info": {
+                    "name": "view_file_outline",
+                    "parameters": {"AbsolutePath": f"{skills_root}/pstack/skills/arena/SKILL.md"},
+                    "output": "outline\n",
+                },
+            },
+        },
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    ]
+    session.consume(_stream(*events))
+    session.finish(0)
+
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        row = connection.execute(
+            f"SELECT skill_reads FROM {telemetry.TABLE} WHERE job_id = ?", ("job-gem",)
+        ).fetchone()
+    assert row is not None
+    assert json.loads(row[0]) == [
+        "factory/factory-builder/SKILL.md",
+        "pstack/skills/poteto-mode/SKILL.md",
+        "pstack/skills/tdd/SKILL.md",
+    ]
+
+
+def test_an_agy_session_excludes_unrun_and_denied_shell_reads_while_keeping_partial_reads(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    builder = skills_root / "factory" / "factory-builder" / "SKILL.md"
+    arena = skills_root / "pstack" / "skills" / "arena" / "SKILL.md"
+    unslop = skills_root / "pstack" / "skills" / "unslop" / "SKILL.md"
+    for path, content in ((builder, "# Builder\n"), (arena, "# Arena\n"), (unslop, "# Unslop\n")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    missing = tmp_path / "missing.md"
+    failed_cd_cmd = f"bash -c {shlex.quote(f'cd /nonexistent-directory && cat {shlex.quote(str(builder))}')}"
+    failed_cd_run = subprocess.run(["bash", "-c", failed_cd_cmd], capture_output=True, text=True, check=False)
+    assert failed_cd_run.returncode == 1 and failed_cd_run.stdout == ""
+
+    partial_cmd = f"cat {shlex.quote(str(unslop))} {shlex.quote(str(missing))}"
+    partial_run = subprocess.run(["bash", "-c", partial_cmd], capture_output=True, text=True, check=False)
+    assert partial_run.returncode == 1 and partial_run.stdout == "# Unslop\n"
+
+    skills = telemetry.SkillReads.pinned(str(skills_root), pstack_pin.load_pin(ROOT))
+    session, _ = _gemini_session(tmp_path, skills=skills)
+    events = [
+        {"event": "init", "init": {"model": "gemini-3.1-pro"}},
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": {
+                    "name": "read_file",
+                    "parameters": {"Path": f"{skills_root}/pstack/skills/poteto-mode/SKILL.md"},
+                    "output": "# Poteto mode\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": failed_cd_cmd},
+                    "output": f"Command exited with code {failed_cd_run.returncode}.\n\nCommand output:\n{failed_cd_run.stderr}",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "state": "DENIED",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": f"cat {shlex.quote(str(arena))}"},
+                    "output": "User denied execution.",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 4,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": partial_cmd},
+                    "output": f"Command exited with code {partial_run.returncode}.\n\nCommand output:\n{partial_run.stdout}{partial_run.stderr}",
+                },
+            },
+        },
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    ]
+    session.consume(_stream(*events))
+    session.finish(0)
+
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        row = connection.execute(
+            f"SELECT skill_reads FROM {telemetry.TABLE} WHERE job_id = ?", ("job-gem",)
+        ).fetchone()
+    assert row is not None
+    assert json.loads(row[0]) == [
+        "pstack/skills/poteto-mode/SKILL.md",
+        "pstack/skills/unslop/SKILL.md",
+    ]
+    assert [step["status"] for step in session.summary.steps] == ["ok", "error", "error", "error"]
 
 
 def test_an_agy_error_result_is_an_error_and_its_quota_message_a_lane_limit() -> None:
