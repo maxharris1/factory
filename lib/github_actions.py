@@ -666,9 +666,16 @@ class GitHubReviewActions:
         title = raw.get("title")
         if not isinstance(title, str):
             raise GitHubAdapterError("issue title is not readable")
-        raw_body = raw.get("body")
+        if "body" not in raw:
+            raise GitHubAdapterError("issue body is missing")
+        raw_body = raw["body"]
         if raw_body is not None and not isinstance(raw_body, str):
             raise GitHubAdapterError("issue body is not readable")
+        if "comments" not in raw:
+            raise GitHubAdapterError("issue comment count is missing")
+        comment_count = raw["comments"]
+        if isinstance(comment_count, bool) or not isinstance(comment_count, int) or comment_count < 0:
+            raise GitHubAdapterError("issue comment count is not readable")
         labels = tuple(_labels([raw.get("labels")]))
         created_at = _created_at(raw.get("created_at"))
         author, author_type = _optional_user(raw.get("user"))
@@ -690,6 +697,7 @@ class GitHubReviewActions:
             created_at=created_at,
             author=author,
             author_type=author_type,
+            comment_count=comment_count,
         )
 
     def list_followup_comments(
@@ -719,13 +727,19 @@ class GitHubReviewActions:
             for item in page:
                 raw = _object(item)
                 issue_num = _issue_number(raw.get("number"))
-                raw_body = raw.get("body")
+                if "body" not in raw:
+                    raise GitHubAdapterError("issue body is missing")
+                raw_body = raw["body"]
                 if raw_body is not None and not isinstance(raw_body, str):
                     raise GitHubAdapterError("issue body is not readable")
-                by_number.setdefault(
-                    issue_num,
-                    OpenTicketRef(github_ref(repo, issue_num), "" if raw_body is None else raw_body),
-                )
+                body = "" if raw_body is None else raw_body
+                if issue_num in by_number:
+                    if by_number[issue_num].body != body:
+                        raise GitHubAdapterError(
+                            f"open issue #{issue_num} changed during pagination"
+                        )
+                    continue
+                by_number[issue_num] = OpenTicketRef(github_ref(repo, issue_num), body)
         return tuple(by_number[num] for num in sorted(by_number))
 
     def _comment_once(self, repo: str, number: str, body: str, marker: str) -> None:

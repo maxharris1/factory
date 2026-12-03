@@ -14,12 +14,12 @@ finds the earlier write instead of repeating it.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines
+from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, unfenced_lines
 from lib.handoff import plan_estimate
 
 ISSUE_BODY_LIMIT = 65536
@@ -281,21 +281,8 @@ def split_issue(
     return (part.title or f"Part {number} of #{issue}")[:256], body
 
 
-def _unfenced_lines(body: str) -> Iterator[str]:
-    text = re.sub(r"\r\n?", "\n", body or "")
-    code = {
-        index
-        for token in _MARKDOWN.parse(text)
-        if token.type in ("fence", "code_block") and token.map
-        for index in range(*token.map)
-    }
-    for index, line in enumerate(text.split("\n")):
-        if index not in code:
-            yield line
-
-
 def split_parent(body: str) -> int | None:
-    for line in _unfenced_lines(body):
+    for line in unfenced_lines(body):
         match = _SPLIT_FROM.match(line)
         if match:
             return int(match.group(1))
@@ -303,7 +290,7 @@ def split_parent(body: str) -> int | None:
 
 
 def split_record(text: str) -> str | None:
-    for line in _unfenced_lines(text):
+    for line in unfenced_lines(text):
         line = line.strip()
         if _SPLIT_LINK.fullmatch(line) or _SPLIT_INTO.match(line):
             return line
@@ -344,6 +331,7 @@ class FollowupIssueSnapshot:
     created_at: float
     author: str | None = None
     author_type: str | None = None
+    comment_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -393,6 +381,12 @@ class FollowupSelection:
 def incoming_dependency_refs(open_tickets: Iterable[OpenTicketRef]) -> frozenset[Ref]:
     refs: set[Ref] = set()
     for ticket in open_tickets:
+        if (
+            not isinstance(ticket, OpenTicketRef)
+            or not isinstance(ticket.ref, Ref)
+            or not isinstance(ticket.body, str)
+        ):
+            raise TypeError("open_tickets entries must be OpenTicketRef with Ref and str body")
         own = Ref(ticket.ref.tracker, ticket.ref.repo.lower(), ticket.ref.key)
         for target in parse_gate_lines(ticket.body, own.repo).blocked_by:
             if target.tracker == "github" and target != own:
@@ -494,6 +488,26 @@ def evaluate_followup_issue_guards(
     return None
 
 
+def comment_history_mismatch(
+    issue: FollowupIssueSnapshot, comments: Sequence[FollowupIssueComment]
+) -> str | None:
+    if len({comment.id for comment in comments}) != len(comments):
+        return "comment history contained duplicate comment ids"
+    if issue.comment_count is None:
+        return None
+    if (
+        isinstance(issue.comment_count, bool)
+        or not isinstance(issue.comment_count, int)
+        or issue.comment_count < 0
+        or len(comments) != issue.comment_count
+    ):
+        return (
+            f"comment count mismatch: expected {issue.comment_count}, "
+            f"fetched {len(comments)}"
+        )
+    return None
+
+
 def evaluate_followup_eligibility(
     group: FollowupFilingGroup,
     issue: FollowupIssueSnapshot,
@@ -513,6 +527,10 @@ def evaluate_followup_eligibility(
     )
     if blocked is not None:
         return blocked
+    if comment_history_mismatch(issue, comments) is not None:
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="comment-count-mismatch", issue=issue
+        )
     if any(
         not is_machine_followup_comment(comment, group, issue, factory_logins=factory_logins)
         for comment in comments

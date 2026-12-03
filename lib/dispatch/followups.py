@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
@@ -30,6 +30,7 @@ from lib.followups import (
     FollowupIssueSnapshot,
     FollowupSelection,
     OpenTicketRef,
+    comment_history_mismatch,
     evaluate_followup_eligibility,
     evaluate_followup_issue_guards,
     followup_addition,
@@ -79,6 +80,49 @@ class FollowupsPort(Protocol):
         head: str | None = None,
         once_key: str | None = None,
     ) -> None: ...
+
+
+def _project_uses_linear(project: Project) -> bool:
+    if (
+        project.linear_project_ids
+        or project.linear_ready_for_review
+        or project.linear_rework_states
+    ):
+        return True
+    intake = project.intake
+    if intake is None:
+        return False
+    return bool(
+        intake.linear_state
+        or intake.natural_linear_state
+        or intake.linear_assignees
+        or intake.base_branches
+    )
+
+
+def _collect_open_tickets(
+    tickets: Iterable[OpenTicketRef],
+    seen: dict[Ref, OpenTicketRef],
+) -> None:
+    for ticket in tickets:
+        if (
+            not isinstance(ticket, OpenTicketRef)
+            or not isinstance(ticket.ref, Ref)
+            or not isinstance(ticket.body, str)
+        ):
+            raise TypeError(
+                "open ticket entries must be OpenTicketRef with Ref and str body"
+            )
+        normalized = Ref(ticket.ref.tracker, ticket.ref.repo.lower(), ticket.ref.key)
+        existing = seen.get(normalized)
+        if existing is not None:
+            if existing.body != ticket.body:
+                raise ValueError(
+                    f"conflicting open ticket body for {normalized.tracker}:"
+                    f"{normalized.repo}#{normalized.key}"
+                )
+            continue
+        seen[normalized] = OpenTicketRef(normalized, ticket.body)
 
 
 class Followups:
@@ -420,6 +464,14 @@ class Followups:
                 reason="read-error",
                 detail=f"comment read failed: {type(exc).__name__}",
             )
+        mismatch = comment_history_mismatch(issue, comments)
+        if mismatch is not None:
+            return FollowupDeferred(
+                repo=group.repo,
+                issue_number=group.issue_number,
+                reason="read-error",
+                detail=mismatch,
+            )
         return evaluate_followup_eligibility(
             group,
             issue,
@@ -452,26 +504,48 @@ class Followups:
         wake_routes = {
             repo.lower(): project for repo, project in self.port.wake_routes.items()
         }
-        configured_repos = (
-            (repo.lower() for repo in scope_repos)
-            if scope_repos is not None
-            else wake_routes.keys()
+        linear_repos = sorted(
+            repo for repo, project in wake_routes.items() if _project_uses_linear(project)
         )
-        repos_in_scope = sorted({*configured_repos, *(group.repo.lower() for group in settled)})
-        open_tickets: list[OpenTicketRef] = []
+        if linear_repos and extra_open_tickets is None:
+            err = f"linear ({', '.join(linear_repos)}): open-ticket inventory not supplied"
+            detail = f"dependency scope incomplete ({err})"
+            return FollowupSelection(
+                eligible=(),
+                preserved=(),
+                deferred=(
+                    *unfinished,
+                    *(
+                        FollowupDeferred(
+                            repo=group.repo,
+                            issue_number=group.issue_number,
+                            reason="incomplete-scope",
+                            detail=detail,
+                        )
+                        for group in settled
+                    ),
+                ),
+                referenced_by_open=frozenset(),
+                dependency_error=err,
+            )
+        extra_repos = () if scope_repos is None else (repo.lower() for repo in scope_repos)
+        repos_in_scope = sorted(
+            {*wake_routes.keys(), *extra_repos, *(group.repo.lower() for group in settled)}
+        )
+        open_tickets: dict[Ref, OpenTicketRef] = {}
         for repo in repos_in_scope:
             try:
-                open_tickets.extend(reader.list_open_tickets(repo))
+                _collect_open_tickets(reader.list_open_tickets(repo), open_tickets)
             except Exception as exc:
                 return self._dependency_read_failure(settled, unfinished, repo, exc)
         if extra_open_tickets is not None:
             try:
-                open_tickets.extend(extra_open_tickets())
+                _collect_open_tickets(extra_open_tickets(), open_tickets)
             except Exception as exc:
                 return self._dependency_read_failure(
                     settled, unfinished, "extra-open-tickets", exc
                 )
-        referenced = incoming_dependency_refs(open_tickets)
+        referenced = incoming_dependency_refs(open_tickets.values())
         label_map = {
             repo.lower(): label for repo, label in (intake_labels or {}).items()
         }

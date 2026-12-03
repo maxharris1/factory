@@ -155,6 +155,22 @@ def test_parse_ignores_prose_backticks_and_fences() -> None:
     assert not parse_gate_lines(body, HOME)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "~~~~markdown\n```\n~~~~\nDepends on: #300",
+        "````markdown\n```\nDepends on: #999\n```\n````\nDepends on: #300",
+        "```\n```python\nDepends on: #999\n```\nDepends on: #300",
+        "```foo``` bar\nDepends on: #300",
+        "```\n~~~~\nDepends on: #999\n```\nDepends on: #300",
+        "~~~~\n~~~\nDepends on: #999\n~~~~\nDepends on: #300",
+        "~~~~markdown\r\n```\r\n~~~~\r\nDepends on: #300\r\n",
+    ],
+)
+def test_parse_gate_lines_respects_commonmark_fence_rules(body: str) -> None:
+    assert parse_gate_lines(body, HOME).blocked_by == frozenset({ref(300)})
+
+
 def test_parse_touches_and_conflicts() -> None:
     body = (
         "Touches: `lib/a.py`, ./lib/b.py and docs/,  .github/workflows/ci.yml.\n"

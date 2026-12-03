@@ -34,10 +34,12 @@ except one labelled factory:main-fix. A begun feed goes on.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Literal
+
+from markdown_it import MarkdownIt
 
 from lib.hold import glob_matches, glob_can_match_under
 
@@ -56,7 +58,7 @@ FILE_PATH = re.compile(
     r"sh|sql|ts|tsx|js|jsx|mjs|css|scss|html|go|rs|rb|java|kt|swift|tla|svg))(?![\w/-])"
 )
 
-_FENCE = re.compile(r"^\s*(```|~~~)")
+_MARKDOWN = MarkdownIt("commonmark")
 _GATE_LINE = re.compile(
     r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
     r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches)\b(?P<rest>.*)$",
@@ -124,17 +126,24 @@ def stacked_lines(lines: GateLines, parent: frozenset[Ref]) -> GateLines | None:
     return replace(lines, blocked_by=lines.blocked_by - named)
 
 
+def unfenced_lines(body: str) -> Iterator[str]:
+    text = re.sub(r"\r\n?", "\n", body or "")
+    code = {
+        index
+        for token in _MARKDOWN.parse(text)
+        if token.type in ("fence", "code_block") and token.map
+        for index in range(*token.map)
+    }
+    for index, line in enumerate(text.split("\n")):
+        if index not in code:
+            yield line
+
+
 def parse_gate_lines(body: str, repo: str) -> GateLines:
     blocked: set[Ref] = set()
     touches: set[str] = set()
     conflicts: set[Ref] = set()
-    fenced = False
-    for line in (body or "").splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
+    for line in unfenced_lines(body):
         match = _GATE_LINE.match(line)
         if match is None:
             continue
