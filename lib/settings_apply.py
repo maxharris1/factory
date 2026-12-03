@@ -415,6 +415,13 @@ def _user(uid: int) -> str:
         return str(uid)
 
 
+def _unreadable(path: Path, exc: OSError) -> SpoolError:
+    message = f"spool unreadable: {path}: {type(exc).__name__}"
+    if isinstance(exc, PermissionError):
+        message += "; need 0750/2750 directory and 0640 files (group read, no group or world write)"
+    return SpoolError(message)
+
+
 class LocalSpool:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -423,11 +430,15 @@ class LocalSpool:
         try:
             info = os.lstat(self.path)
         except OSError as exc:
-            raise SpoolError(f"spool unreadable: {type(exc).__name__}") from None
+            raise _unreadable(self.path, exc) from None
         if not stat.S_ISDIR(info.st_mode):
             return SpoolListing(False, stat.S_IMODE(info.st_mode), ())
+        try:
+            names = sorted(os.listdir(self.path))
+        except OSError as exc:
+            raise _unreadable(self.path, exc) from None
         files = []
-        for name in sorted(os.listdir(self.path)):
+        for name in names:
             if REQUEST_NAME.fullmatch(name) is not None:
                 item = self._file(name)
                 if item is not None:
@@ -438,16 +449,23 @@ class LocalSpool:
         path = self.path / name
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
+        except OSError as exc:
             try:
                 info = os.lstat(path)
-            except OSError:
+            except FileNotFoundError:
                 return None
+            except OSError as stat_exc:
+                raise _unreadable(path, stat_exc) from None
+            if stat.S_ISREG(info.st_mode):
+                raise _unreadable(path, exc) from None
             return SpoolFile(name, _user(info.st_uid), stat.S_IMODE(info.st_mode), False)
         with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            regular = stat.S_ISREG(info.st_mode)
-            body = handle.read(MAX_REQUEST_BYTES + 1) if regular else b""
+            try:
+                info = os.fstat(handle.fileno())
+                regular = stat.S_ISREG(info.st_mode)
+                body = handle.read(MAX_REQUEST_BYTES + 1) if regular else b""
+            except OSError as exc:
+                raise _unreadable(path, exc) from None
         return SpoolFile(name, _user(info.st_uid), stat.S_IMODE(info.st_mode), regular, body)
 
 
@@ -459,11 +477,15 @@ d={path}
 stat -c 'D %a %F' -- "$d" || exit 3
 if [ ! -d "$d" ] || [ -L "$d" ]; then exit 0; fi
 cd -- "$d" || exit 3
+ls >/dev/null || exit 3
 for f in *.json; do
   case "$f" in *[!A-Za-z0-9_.-]*) continue ;; esac
   if [ -f "$f" ] && [ ! -L "$f" ]; then
     s=$(stat -c 'F %U %a %n' -- "$f") || continue
-    b=$(head -c {limit} -- "$f" | base64 | tr -d '\\n') || continue
+    if ! b=$( (head -c {limit} | base64 | tr -d '\\n') < "$f" ); then
+      [ -e "$f" ] && exit 4
+      continue
+    fi
     printf '%s %s\\n' "$s" "$b"
   else
     stat -c 'X %U %a %n' -- "$f" 2>/dev/null

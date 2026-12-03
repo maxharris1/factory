@@ -2033,3 +2033,272 @@ def test_owner_pass_dedupe_dropped_spool_preserves_flag_and_refuses_second_tab(
     assert current is not None
     assert current.owner == "driver"
     assert current.request_id == rid1
+
+
+_SKIP_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod")
+
+
+@_SKIP_ROOT
+@pytest.mark.parametrize("mode", [0o000, 0o100])
+def test_unreadable_spool_directory_raises_spool_error_without_auditing(
+    tmp_path: Path, mode: int
+) -> None:
+    box = Box(tmp_path)
+    box.request()
+    box.spool.chmod(mode)
+    try:
+        with pytest.raises(settings_apply.SpoolError) as caught:
+            box.run()
+        message = str(caught.value)
+        for token in ("spool unreadable", str(box.spool), "0750", "2750", "0640"):
+            assert token in message, message
+        assert not (box.state / settings_apply.AUDIT_NAME).exists()
+        box.unchanged()
+    finally:
+        box.spool.chmod(0o755)
+
+
+@_SKIP_ROOT
+def test_spool_in_unreadable_parent_raises_spool_error_without_auditing(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    parent = tmp_path / "restricted"
+    spool = parent / "spool"
+    spool.mkdir(parents=True)
+    spool.chmod(0o750)
+    parent.chmod(0o000)
+    try:
+        for call in (
+            lambda: LocalSpool(spool).read(),
+            lambda: run_pass(box.applier, LocalSpool(spool), OWNER),
+        ):
+            with pytest.raises(settings_apply.SpoolError) as caught:
+                call()
+            message = str(caught.value)
+            for token in ("spool unreadable", str(spool), "0750", "2750", "0640"):
+                assert token in message, message
+        assert not (box.state / settings_apply.AUDIT_NAME).exists()
+        box.unchanged()
+    finally:
+        parent.chmod(0o755)
+
+
+@_SKIP_ROOT
+def test_unreadable_request_file_raises_spool_error_then_applies_once_readable(
+    tmp_path: Path,
+) -> None:
+    box = Box(tmp_path)
+    rid = box.request()
+    path = box.spool / f"{rid}.json"
+    path.chmod(0o000)
+    try:
+        with pytest.raises(settings_apply.SpoolError) as caught:
+            box.run()
+        message = str(caught.value)
+        for token in ("spool unreadable", str(path), "0750", "2750", "0640"):
+            assert token in message, message
+        assert not (box.state / settings_apply.AUDIT_NAME).exists()
+        box.unchanged()
+
+        path.chmod(0o640)
+        box.spool.chmod(0o750)
+        (entry,) = box.run()
+        assert (entry.id, entry.result) == (rid, "pending")
+    finally:
+        box.spool.chmod(0o755)
+        path.chmod(0o640)
+
+
+@_SKIP_ROOT
+@pytest.mark.parametrize("mode", [0o640, 0o000])
+def test_a_fifo_request_file_is_refused(tmp_path: Path, mode: int) -> None:
+    box = Box(tmp_path)
+    path = box.spool / "fifo-request-000001.json"
+    os.mkfifo(path, mode)
+    path.chmod(mode)
+    try:
+        (entry,) = box.run()
+        assert (entry.result, entry.error) == ("refused", "not-a-regular-file")
+        box.unchanged()
+    finally:
+        path.chmod(0o640)
+
+
+@_SKIP_ROOT
+def test_ssh_spool_unreadable_request_file_raises_spool_error_then_applies(
+    tmp_path: Path,
+) -> None:
+    box = Box(tmp_path)
+    rid = box.request()
+    path = box.spool / f"{rid}.json"
+
+    def runner(argv, **kwargs):
+        return subprocess.run(["sh", "-c", argv[-1]], capture_output=True, text=True, check=False)
+
+    path.chmod(0o000)
+    try:
+        with pytest.raises(settings_apply.SpoolError) as caught:
+            run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
+        assert "exit 4" in str(caught.value)
+        assert not (box.state / settings_apply.AUDIT_NAME).exists()
+        box.unchanged()
+
+        path.chmod(0o640)
+        (entry,) = run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
+        assert (entry.id, entry.result) == (rid, "pending")
+    finally:
+        path.chmod(0o640)
+
+
+@_SKIP_ROOT
+def test_ssh_spool_unreadable_directory_raises_spool_error_without_auditing(
+    tmp_path: Path,
+) -> None:
+    box = Box(tmp_path)
+    box.request()
+
+    def runner(argv, **kwargs):
+        return subprocess.run(["sh", "-c", argv[-1]], capture_output=True, text=True, check=False)
+
+    box.spool.chmod(0o100)
+    try:
+        with pytest.raises(settings_apply.SpoolError) as caught:
+            run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
+        assert "exit 3" in str(caught.value)
+        assert not (box.state / settings_apply.AUDIT_NAME).exists()
+        box.unchanged()
+    finally:
+        box.spool.chmod(0o755)
+
+
+@pytest.mark.parametrize("dir_mode", [0o750, 0o2750])
+def test_group_readable_spool_modes_are_trusted_and_apply(tmp_path: Path, dir_mode: int) -> None:
+    item = settings_apply.SpoolFile("request-0001-abcdefghij.json", OWNER, 0o640, True, b"{}")
+    listing = settings_apply.SpoolListing(True, dir_mode, (item,))
+    assert settings_apply.untrusted(listing, item, OWNER) is None
+
+    box = Box(tmp_path)
+    rid = box.request()
+    path = box.spool / f"{rid}.json"
+    path.chmod(0o640)
+    box.spool.chmod(dir_mode)
+    try:
+        (entry,) = box.run()
+        assert (entry.id, entry.result) == (rid, "pending")
+    finally:
+        box.spool.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("dir_mode", "file_mode", "error"),
+    [
+        (0o770, 0o640, "spool-writable-by-others"),
+        (0o750, 0o660, "untrusted-mode"),
+    ],
+)
+def test_group_writable_spool_and_file_modes_are_refused(
+    tmp_path: Path, dir_mode: int, file_mode: int, error: str
+) -> None:
+    item = settings_apply.SpoolFile("request-0001-abcdefghij.json", OWNER, file_mode, True, b"{}")
+    listing = settings_apply.SpoolListing(True, dir_mode, (item,))
+    assert settings_apply.untrusted(listing, item, OWNER) == error
+
+    box = Box(tmp_path)
+    rid = box.request()
+    path = box.spool / f"{rid}.json"
+    path.chmod(file_mode)
+    box.spool.chmod(dir_mode)
+    try:
+        (entry,) = box.run()
+        assert (entry.id, entry.result, entry.error) == (rid, "refused", error)
+        box.unchanged()
+    finally:
+        box.spool.chmod(0o755)
+
+
+def test_dashboard_http_spool_round_trip_writes_0640_and_applies_routing(
+    tmp_path: Path, capsys
+) -> None:
+    from tests import test_dashboard_http
+
+    site = tmp_path / "site"
+    site.mkdir()
+    snapshot = {**test_dashboard_http.SNAPSHOT, "routing_editor": {"version": None}}
+    (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spool.chmod(0o750)
+    state = tmp_path / "state"
+    state.mkdir()
+    db = Db(state / "orch.db").path
+    orch = _orch_yml(tmp_path, spool)
+
+    fake_github = test_dashboard_http.FakeGitHub()
+    github_thread = threading.Thread(target=fake_github.serve_forever, daemon=True)
+    github_thread.start()
+    server = None
+    server_thread = None
+    try:
+        srv = test_dashboard_http.server_module
+        actions = srv.ActionsConfig(
+            client_id="Ov23liTESTCLIENT",
+            approver="maxharris1",
+            clients=frozenset([srv.ipaddress.IPv4Address("127.0.0.1")]),
+            api_base=fake_github.base,
+            web_base=fake_github.base,
+            settings_spool=spool,
+        )
+        server = srv.make_server("127.0.0.1", 0, site, actions)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        client = test_dashboard_http.Client(server.server_address[1])
+        assert client.sign_in(fake_github, test_dashboard_http.MAX_TOKEN) == "signed-in"
+        status, answer = client.post(
+            "/api/settings",
+            {"target": "routing", "op": "save", "expect": None, "value": ROUTING_SPLIT},
+        )
+        assert status == 202 and set(answer) == {"id"}
+        rid = answer["id"]
+        spooled = spool / f"{rid}.json"
+        assert spooled.stat().st_mode & 0o777 == 0o640
+
+        code = settings_apply.main(
+            ["apply", "--state", str(state), "--orch", str(orch)],
+            environ={"HOME": str(tmp_path)},
+            clock=lambda: NOW,
+        )
+        out = capsys.readouterr()
+        assert code == 0, out.err
+
+        audit = [
+            json.loads(line)
+            for line in (state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(audit) == 1
+        assert (
+            audit[0]["id"],
+            audit[0]["target"],
+            audit[0]["field"],
+            audit[0]["result"],
+            audit[0]["previous"],
+            audit[0]["new"],
+            audit[0]["error"],
+        ) == (rid, "routing", "save", "applied", "defaults", "v1", None)
+        assert _routing_audit(db) == [
+            (1, NOW, "maxharris1", "save", rid, "applied", None, "defaults", CANONICAL_ROUTING_SPLIT)
+        ]
+        config = role_router.central_routing()
+        assert config is not None
+        assert _routing_live(db) == routing_settings.parse_override(ROUTING_SPLIT, config).table(
+            version=1
+        )
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if server_thread is not None:
+            server_thread.join(timeout=5)
+        fake_github.shutdown()
+        fake_github.server_close()
+        github_thread.join(timeout=5)
+        spool.chmod(0o755)
