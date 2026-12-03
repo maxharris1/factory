@@ -2378,3 +2378,44 @@ def test_mix_untrackable_response_keeps_save_available(tmp_path, base, reply, me
     ], replies=[reply])
     status, save = live_editor._reads(out)
     assert status["text"] == "error: " + message and not save["disabled"]
+
+
+@needs_node
+def test_mix_actions_render_inside_detail_between_apply_and_report(tmp_path, base):
+    snapshot = _three_way_snapshot(base, (60, 40, 0))
+    between = re.compile(
+        r'<p class="mc-a-rt-foot">One model for each harness on a role\.[^<]*</p>'
+        r'(<div class="re-form mc-a-rt-actions">.*?</div>)'
+        r'<p class="mc-a-rt-foot mc-a-rt-report">',
+        flags=re.S,
+    )
+
+    signed_in = _drive_mix(tmp_path / "in", snapshot, [
+        ["grab", "routing"],
+        ["click", MORE_CODEX],
+        SAVE_MIX,
+        SETTLE,
+        ["click", {"attr": {"data-role": "plan"}}],
+        ["grab", "routing"],
+    ])
+    build_html, plan_html = (step["grab"] for step in signed_in["steps"] if "grab" in step)
+
+    build_actions = between.search(build_html)
+    assert build_actions is not None, build_html
+    assert build_html.count("re-form") == 1
+    assert 'data-op="save"' in build_actions.group(1)
+    assert 'data-op="discard"' in build_actions.group(1)
+    assert 'data-op="reset"' in build_actions.group(1)
+
+    plan_actions = between.search(plan_html)
+    assert plan_actions is not None, plan_html
+    assert plan_html.count("re-form") == 1
+    assert "queued (applies within ~2 min)" in _text(plan_actions.group(1))
+    assert "data-op=" not in plan_actions.group(1)
+
+    signed_out = _drive_mix(
+        tmp_path / "out", snapshot, [["grab", "routing"]], session={"signed_in": False},
+    )
+    out_html = next(step["grab"] for step in signed_out["steps"] if "grab" in step)
+    assert "mc-a-rt-actions" not in out_html and "re-form" not in out_html
+    assert out_html == _inner(accounts.main(snapshot), "routing")
