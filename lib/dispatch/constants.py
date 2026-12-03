@@ -112,6 +112,14 @@ RETRY_REJECTION_NOTES = {
         " nothing to retry"
     ),
     "rejected-retry-stopped": "the retry comment predates the approver stop",
+    "rejected-retry-over-cap": (
+        "the ticket has reached its review round cap; approve an extra round with go"
+        " instead of retrying"
+    ),
+    "rejected-retry-no-head": "the ticket has no PR head for the replayed job",
+    "rejected-retry-not-approved": (
+        "the ticket no longer has an active merge-queue approval to update"
+    ),
     REJECTED_QA_NO_SCENARIOS: (
         "the ticket has no live QA scenarios to run; add QA scenarios before re-running QA"
     ),

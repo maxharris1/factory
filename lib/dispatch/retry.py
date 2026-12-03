@@ -19,7 +19,7 @@ from lib.dispatch.constants import (
 from lib.dispatch.helpers import (
     _comment_link,
     _detail_field,
-    _detail_round_number,
+    _matching_head,
     _queue_state,
     _scope,
     _stored_plan_mode,
@@ -92,6 +92,37 @@ def _replay_state(target: Job, current_state: str | None) -> str | None:
             return "awaiting-ok"
         return "fixing"
     return current_state
+
+
+def _replay_refusal(
+    ticket: TrackedTicket, row: sqlite3.Row, target: Job, *, cap: int
+) -> str | None:
+    action = target.request.action
+    next_round = int(row["review_round"]) + 1
+    if action == "review":
+        head = ticket.current_head
+        if head is None:
+            return "rejected-retry-no-head"
+        same_head = (
+            target.request.head is not None
+            and _matching_head(target.request.head, head) is not None
+        )
+        is_rebase = same_head and _detail_field(target.request.detail, "source") == "rebase"
+        if next_round > cap and not is_rebase:
+            return "rejected-retry-over-cap"
+        return None
+    if action == "build":
+        return "rejected-retry-over-cap" if next_round > cap else None
+    if action == "fix":
+        is_rebase = _detail_field(target.request.detail, "kind") == "rebase"
+        return "rejected-retry-over-cap" if not is_rebase and next_round > cap else None
+    if action == "update-from-main":
+        if ticket.current_head is None:
+            return "rejected-retry-no-head"
+        if row["approved_head"] is None:
+            return "rejected-retry-not-approved"
+        return None
+    return None
 
 
 def _retry_step(
@@ -320,6 +351,7 @@ class RetryPort(Protocol):
         plan_mode: str | None = None,
         unmapped: str | None = None,
         workflow_state: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> str: ...
 
     def _lose_running_job(
@@ -411,7 +443,7 @@ class RetryCoordinator:
             """
             SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_since,
                    workflow_state, review_round, plan_gap_count,
-                   plan_check_comment_id, generation, update_failures
+                   plan_check_comment_id, generation, update_failures, approved_head
             FROM ticket_state
             WHERE repo = ? AND ticket_id = ?
             """,
@@ -507,6 +539,13 @@ class RetryCoordinator:
         step = _retry_step(
             reason, row["workflow_state"], None if target is None else target.state
         )
+        if step == "replay" and target is not None:
+            cap = self.port._effective_cap(ticket, connection)
+            refusal = _replay_refusal(ticket, row, target, cap=cap)
+            if refusal is not None:
+                return record_retry(
+                    connection, ticket, comment, reason, None, refusal, at=self.queue.now()
+                ), None
         generation = int(row["generation"]) + 1
         state = row["workflow_state"]
         gaps = int(row["plan_gap_count"])
@@ -748,17 +787,55 @@ class RetryCoordinator:
                 "retry_comment": comment.id,
                 "resume": True,
             }
+            head = target.request.head
             if target.request.action == "fix" and state in FIX_REPLAY_STATES:
                 extra["workflow_state"] = state
-            if target.request.action == "review":
+            elif target.request.action == "review":
+                current_head = ticket.current_head
+                assert current_head is not None
                 next_round = int(row["review_round"]) + 1
-                if _detail_round_number(target.request.detail) != next_round:
-                    cap = self.port._effective_cap(ticket, connection)
-                    extra["round"] = f"{next_round}/{cap}"
+                cap = self.port._effective_cap(ticket, connection)
+                matched = (
+                    None
+                    if target.request.head is None
+                    else _matching_head(target.request.head, current_head)
+                )
+                if matched is None:
+                    detail = self.port._job_detail(
+                        ticket,
+                        action="review",
+                        head=current_head,
+                        round_number=next_round,
+                        cap=cap,
+                        resume=True,
+                        connection=connection,
+                    )
+                    return replace(
+                        target.request,
+                        generation=generation,
+                        attempt=attempt,
+                        head=current_head,
+                        detail=_with_fields(
+                            detail, retry_of=target.id, retry_comment=comment.id
+                        ),
+                    )
+                head = matched
+                if _detail_field(target.request.detail, "head") != matched:
+                    extra["head"] = matched
+                round_text = f"{next_round}/{cap}"
+                if _detail_field(target.request.detail, "round") != round_text:
+                    extra["round"] = round_text
+            elif target.request.action == "update-from-main":
+                current_head = ticket.current_head
+                assert current_head is not None
+                head = current_head
+                if _detail_field(target.request.detail, "head") != current_head:
+                    extra["head"] = current_head
             return replace(
                 target.request,
                 generation=generation,
                 attempt=attempt,
+                head=head,
                 detail=_with_fields(target.request.detail, **extra),
             )
         head = None

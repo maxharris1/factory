@@ -460,9 +460,6 @@ class CommentsMixin:
         return None if row is None else str(row["outcome"])
 
     def _predates(self, ticket: TrackedTicket, comment: Comment, queued_at: float) -> bool:
-        """True when comment came before work first queued at queued_at:
-        GitHub dates it to an earlier second, or the dispatcher handled it
-        first. GitHub stamps comments in whole seconds."""
         if comment.predates(queued_at):
             return True
         with self._connect() as connection:
