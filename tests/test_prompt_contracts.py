@@ -429,6 +429,8 @@ ANY_FAILURE_KINDS = ("review-evidence", "review-round-2-evidence")
 USER_IMPACT_MD = FACTORY_MD.replace("review:\n", "review:\n  block_on: user-impact\n")
 ANY_FAILURE_FOLLOWUP_MD = FACTORY_MD.replace("review:\n", "review:\n  followup_from_round: 2\n")
 USER_IMPACT_FOLLOWUP_MD = FACTORY_MD.replace("review:\n", "review:\n  block_on: user-impact\n  followup_from_round: 2\n")
+CONVERGENCE_MD = FACTORY_MD.replace("review:\n", "review:\n  stop_on: convergence\n")
+NEW_FAILURE_BLOCKS = "A real new failure still blocks at any round."
 
 
 def section_text(text: str, heading: str) -> str:
@@ -437,16 +439,38 @@ def section_text(text: str, heading: str) -> str:
 
 def wording_follow_up_variants() -> None:
     phrase = brief_rules.RULE_PHRASES["review-follow-ups"]
-    for text in (
-        rendered(FOLLOW_UP_KINDS, side="box")[0],
-        brief_under(USER_IMPACT_FOLLOWUP_MD, "review-user-impact-round-2"),
-    ):
+    any_failure_followup = rendered(FOLLOW_UP_KINDS, side="box")[0]
+    user_impact_r2 = brief_under(USER_IMPACT_FOLLOWUP_MD, "review-user-impact-round-2")
+    for text in (any_failure_followup, user_impact_r2):
         assert section_text(text, "## Method\n").count(phrase) == 1
         assert section_text(text, "## Review rules").count(phrase) == 0
+    assert section_text(any_failure_followup, "## Method\n").count(NEW_FAILURE_BLOCKS) == 1
+    assert section_text(any_failure_followup, "## Review rules").count(NEW_FAILURE_BLOCKS) == 0
+    assert NEW_FAILURE_BLOCKS not in user_impact_r2
     for text in (
         brief_under(ANY_FAILURE_FOLLOWUP_MD, "review"),
         brief_under(USER_IMPACT_FOLLOWUP_MD, "review-user-impact"),
     ):
+        assert phrase not in text
+        assert NEW_FAILURE_BLOCKS not in text
+
+
+def wording_convergence() -> None:
+    phrase = brief_rules.RULE_PHRASES["review-convergence"]
+    high = brief_under(CONVERGENCE_MD, "review-round-3")
+    low = brief_under(CONVERGENCE_MD, "review", round="2/2")
+    assert "- risk: high" in high
+    assert "- risk: low" in low
+    for text in (high, low):
+        rules = section_text(text, "## Review rules")
+        method = section_text(text, "## Method\n")
+        assert rules.count(phrase) == 1
+        assert method.count(phrase) == 0
+        matching = [line for line in rules.splitlines() if phrase in line]
+        assert len(matching) == 1
+        assert "for both risks" in matching[0]
+        assert "Risk high:" not in matching[0]
+    for text in (brief_under(FACTORY_MD, "review-round-3"), brief_under(FACTORY_MD, "review", round="2/2")):
         assert phrase not in text
 
 
@@ -457,11 +481,11 @@ def wording_user_impact(rule_id: str) -> None:
         assert phrase not in text, f"{rule_id} is in a block_on: any-failure brief"
 
 
-def brief_under(factory_md: str, kind: str) -> str:
+def brief_under(factory_md: str, kind: str, **detail_extra: object) -> str:
     context, findings = parse_factory_context(factory_md)
     assert context is not None, findings
     action, recipient, attempt, head, extra = CASES[kind]
-    job = _job(action, recipient, attempt, head, extra)
+    job = _job(action, recipient, attempt, head, {**extra, **detail_extra})
     return render_brief(job, bot=f"{recipient}-bot", context=context, factory_root=str(ROOT))
 
 
@@ -505,6 +529,7 @@ GUIDANCE: dict[str, Callable[[], None]] = {
     "review-blocking-ran": wording("review-blocking-ran"),
     "review-no-judge": wording("review-no-judge"),
     "review-low-risk-rounds": wording("review-low-risk-rounds"),
+    "review-convergence": wording_convergence,
     "review-gate-retries": wording("review-gate-retries"),
     "review-follow-ups": wording_follow_up_variants,
     "review-user-impact-bar": lambda: wording_user_impact("review-user-impact-bar"),
@@ -535,7 +560,7 @@ def test_every_rule_id_is_enforced_or_guidance() -> None:
 
 def test_every_rule_line_in_a_brief_has_an_id() -> None:
     phrases = brief_rules.RULE_PHRASES.values()
-    for text in [*rendered(), brief_under(USER_IMPACT_MD, "build")]:
+    for text in [*rendered(), brief_under(USER_IMPACT_MD, "build"), brief_under(CONVERGENCE_MD, "review")]:
         for heading in ("## Finish the job", "## Review rules", "## Rules"):
             if heading == "## Review rules" and heading not in text:
                 continue

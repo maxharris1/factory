@@ -56,7 +56,7 @@ CEILINGS: dict[str, int] = {
     "review": 16282,
     "review-before-ci": 18174,
     "review-evidence": 16286,
-    "review-followups": 18369,
+    "review-followups": 18415,
     "review-qa-block": 16748,
     "review-qa-report": 16529,
     "review-rebased": 18558,
@@ -399,6 +399,7 @@ REVIEW_CONTEXT_OMITTED = (
 )
 FOLLOWUP_VARIANT_PHRASE = "a rule an earlier round already raised"
 OLD_FOLLOWUP_VARIANT_PHRASE = "variants of an already-raised rule are follow-ups, not blockers."
+NEW_FAILURE_BLOCKS_PHRASE = "A real new failure still blocks at any round."
 CONVERGENCE_FLAT_ROUND_PHRASES = (
     "one flat round (no new low) may still continue",
     "two flat rounds in a row, or a flat round that carries a blocker from the round before, stop the review",
@@ -409,11 +410,14 @@ USER_IMPACT_FOLLOWUP_MD = FACTORY_MD.replace(
 )
 
 
-def render_review_variant(factory_md: str, round_text: str = "2/3") -> str:
+def render_review_variant(factory_md: str, round_text: str = "2/3", *, risk: str | None = None) -> str:
     context, findings = parse_factory_context(factory_md)
     assert context is not None, findings
     action, recipient, attempt, head, extra = CASES["review"]
-    job = _job(action, recipient, attempt, head, {**extra, "round": round_text})
+    detail = {**extra, "round": round_text}
+    if risk is not None:
+        detail["risk"] = risk
+    job = _job(action, recipient, attempt, head, detail)
     return render_brief(job, bot=f"{recipient}-bot", context=context, context_ref="dev", factory_root=BOX_FACTORY_ROOT)
 
 
@@ -421,28 +425,61 @@ def check_review_dedup(
     brief: str,
     *,
     expect_followup: bool = False,
+    expect_new_failure_blocks: bool = False,
     expect_convergence: bool = False,
 ) -> None:
     context_part = brief.split("## Additional context from factory.md", 1)[1]
     for omitted in REVIEW_CONTEXT_OMITTED:
         assert omitted not in context_part, omitted
+    method_part = brief.split("\n## Method\n", 1)[1].split("\n## ", 1)[0]
+    rules_part = brief.split("\n## Review rules", 1)[1].split("\n## ", 1)[0]
     lowered = brief.lower()
     assert OLD_FOLLOWUP_VARIANT_PHRASE not in lowered
     assert lowered.count(FOLLOWUP_VARIANT_PHRASE) == int(expect_followup)
+    if expect_new_failure_blocks:
+        assert brief.count(NEW_FAILURE_BLOCKS_PHRASE) == 1
+        assert method_part.count(NEW_FAILURE_BLOCKS_PHRASE) == 1
+        assert rules_part.count(NEW_FAILURE_BLOCKS_PHRASE) == 0
+    else:
+        assert brief.count(NEW_FAILURE_BLOCKS_PHRASE) == 0
     for phrase in CONVERGENCE_FLAT_ROUND_PHRASES:
         assert lowered.count(phrase) == int(expect_convergence), phrase
+    if expect_convergence:
+        flat_lines = [line for line in brief.splitlines() if "flat round" in line.lower()]
+        assert flat_lines
+        rules_lines = rules_part.splitlines()
+        for line in flat_lines:
+            assert line in rules_lines, line
+            assert "for both risks" in line, line
+            assert "Risk high:" not in line, line
 
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", REVIEW_KINDS)
 def test_review_briefs_omit_review_context_and_state_deduped_rules_once(kind: str, device: str) -> None:
     brief = render_devices(kind)[device]
-    check_review_dedup(brief, expect_followup=(kind == "review-followups" and device == "box"))
+    active_followup = kind == "review-followups" and device == "box"
+    check_review_dedup(
+        brief,
+        expect_followup=active_followup,
+        expect_new_failure_blocks=active_followup,
+    )
 
 
 def test_review_variant_briefs_omit_review_context_and_state_deduped_rules_once() -> None:
-    check_review_dedup(render_review_variant(CONVERGENCE_MD, "2/3"), expect_convergence=True)
-    check_review_dedup(render_review_variant(USER_IMPACT_FOLLOWUP_MD, "2/3"), expect_followup=True)
+    low = render_review_variant(CONVERGENCE_MD, "2/2")
+    assert "- risk: low" in low
+    check_review_dedup(low, expect_convergence=True)
+
+    high = render_review_variant(CONVERGENCE_MD, "2/3", risk="high")
+    assert "- risk: high" in high
+    check_review_dedup(high, expect_convergence=True)
+
+    check_review_dedup(
+        render_review_variant(USER_IMPACT_FOLLOWUP_MD, "2/3"),
+        expect_followup=True,
+        expect_new_failure_blocks=False,
+    )
 
 
 def test_restoring_review_context_or_duplicate_review_rules_fails_dedup_check() -> None:
@@ -458,7 +495,7 @@ def test_restoring_review_context_or_duplicate_review_rules_fails_dedup_check() 
         1,
     )
     with pytest.raises(AssertionError):
-        check_review_dedup(with_old_followup, expect_followup=True)
+        check_review_dedup(with_old_followup, expect_followup=True, expect_new_failure_blocks=True)
 
     with_dup_followup = followups_box.replace(
         "## Review rules (docs/SPEC.md section 8)\n",
@@ -466,9 +503,14 @@ def test_restoring_review_context_or_duplicate_review_rules_fails_dedup_check() 
         1,
     )
     with pytest.raises(AssertionError):
-        check_review_dedup(with_dup_followup, expect_followup=True)
+        check_review_dedup(with_dup_followup, expect_followup=True, expect_new_failure_blocks=True)
 
-    convergence = render_review_variant(CONVERGENCE_MD, "2/3")
+    without_new_failure_blocks = followups_box.replace(f"{NEW_FAILURE_BLOCKS_PHRASE} ", "", 1)
+    assert without_new_failure_blocks != followups_box
+    with pytest.raises(AssertionError):
+        check_review_dedup(without_new_failure_blocks, expect_followup=True, expect_new_failure_blocks=True)
+
+    convergence = render_review_variant(CONVERGENCE_MD, "2/3", risk="high")
     with_dup_convergence = convergence.replace(
         "## Method\n",
         f"## Method\n{CONVERGENCE_FLAT_ROUND_PHRASES[0]}.\n",
@@ -476,3 +518,12 @@ def test_restoring_review_context_or_duplicate_review_rules_fails_dedup_check() 
     )
     with pytest.raises(AssertionError):
         check_review_dedup(with_dup_convergence, expect_convergence=True)
+
+    high_risk_only_convergence = convergence.replace(
+        "- Under factory.md `review.stop_on: convergence`, for both risks, ",
+        "- Risk high: three rounds, then ",
+        1,
+    )
+    assert high_risk_only_convergence != convergence
+    with pytest.raises(AssertionError):
+        check_review_dedup(high_risk_only_convergence, expect_convergence=True)

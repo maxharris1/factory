@@ -234,6 +234,7 @@ def review_brief(round_text: str, followup: int | None, *, block_on: str | None 
 FOLLOWUP_STEP = "Mark a finding `[follow-up]` instead of `[blocking]`"
 VERDICT_STEP = "Pick `ac` and the verdict"
 VARIANT_PHRASE = "a rule an earlier round already raised"
+NEW_FAILURE_BLOCKS = "A real new failure still blocks at any round."
 FOLLOWUP_RULES = (
     "- A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`; "
     "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.",
@@ -248,8 +249,10 @@ def test_review_brief_without_the_key_is_the_snapshot() -> None:
 
 
 def test_review_brief_before_the_follow_up_round_is_unchanged() -> None:
-    assert review_brief("3/5", 4) == review_brief("3/5", None)
-    assert "[follow-up]" not in review_brief("3/5", 4)
+    before = review_brief("3/5", 4)
+    assert before == review_brief("3/5", None)
+    assert "[follow-up]" not in before
+    assert NEW_FAILURE_BLOCKS not in before
 
 
 def step_number(brief: str, step: str) -> int:
@@ -258,13 +261,17 @@ def step_number(brief: str, step: str) -> int:
     return int(match.group(1))
 
 
-@pytest.mark.parametrize("round_text", ["4/5", "5/5"])
-def test_review_brief_from_the_follow_up_round_defines_the_tag(round_text: str) -> None:
-    brief = review_brief(round_text, 4)
+@pytest.mark.parametrize(("round_text", "followup"), [("2/3", 2), ("4/5", 4), ("5/5", 4)])
+def test_review_brief_from_the_follow_up_round_defines_the_tag(round_text: str, followup: int) -> None:
+    brief = review_brief(round_text, followup)
     assert step_number(brief, VERDICT_STEP) == step_number(brief, FOLLOWUP_STEP) + 1
     assert "`[blocking]`, `[follow-up]` or `[minor]`" in brief
     method = brief.split("\n## Method\n", 1)[1].split("\n## ", 1)[0]
+    rules = brief.split("\n## Review rules", 1)[1].split("\n## ", 1)[0]
     assert method.count(VARIANT_PHRASE) == 1
+    assert rules.count(VARIANT_PHRASE) == 0
+    assert method.count(NEW_FAILURE_BLOCKS) == 1
+    assert rules.count(NEW_FAILURE_BLOCKS) == 0
     assert "variants of an already-raised rule" not in brief
     for rule in FOLLOWUP_RULES:
         assert rule in brief.splitlines()
@@ -273,6 +280,7 @@ def test_review_brief_from_the_follow_up_round_defines_the_tag(round_text: str) 
 def test_user_impact_review_brief_states_the_variant_rule_only_from_followup_round() -> None:
     before = review_brief("3/5", 4, block_on="user-impact")
     assert VARIANT_PHRASE not in before
+    assert NEW_FAILURE_BLOCKS not in before
     assert "variants of an already-raised rule" not in before
 
     at_round = review_brief("4/5", 4, block_on="user-impact")
@@ -280,6 +288,7 @@ def test_user_impact_review_brief_states_the_variant_rule_only_from_followup_rou
     rules = at_round.split("\n## Review rules", 1)[1].split("\n## ", 1)[0]
     assert method.count(VARIANT_PHRASE) == 1
     assert rules.count(VARIANT_PHRASE) == 0
+    assert NEW_FAILURE_BLOCKS not in at_round
     assert "variants of an already-raised rule" not in at_round
 
 

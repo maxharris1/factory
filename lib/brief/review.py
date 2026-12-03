@@ -302,7 +302,8 @@ def lead(facts: dict) -> Lead:
             [
                 "Mark a finding `[follow-up]` instead of `[blocking]` when it breaks a rule an earlier round "
                 "already raised (a variant of it), sits in code this PR did not change in the last round, or is "
-                "an edge case outside the acceptance criteria. Each finding names the rule it breaks."
+                "an edge case outside the acceptance criteria. A real new failure still blocks at any round. "
+                "Each finding names the rule it breaks."
             ]
             if variant and not user_impact
             else []
