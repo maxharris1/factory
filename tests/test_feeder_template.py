@@ -1420,3 +1420,165 @@ def test_feeder_ignores_fenced_example_touches_when_choosing_light_over_full_pla
     assert go["state"] == "planning"
     assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
     assert "\n- Plan mode: light\n" in head
+
+
+def _dispatch_comments(tmp_path: Path, comments, factory_text: str):
+    from lib.factory_md import parse_factory_md
+    from tests.test_dispatcher import comment as make_comment, setup as setup_dispatcher, ticket as make_ticket
+
+    config, _ = parse_factory_md(factory_text)
+    assert config is not None
+    dispatcher, queue = setup_dispatcher(tmp_path / "dispatch")
+    converted = [
+        make_comment(item.id, item.body, author="grok-login", created_at=index + 1)
+        for index, item in enumerate(comments)
+    ]
+    dispatcher.process(make_ticket(*converted, factory_config=config))
+    return queue
+
+
+def test_feeder_retry_after_go_failure_reconciles_state_and_labels_to_posted_brief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory_text = (Path(__file__).resolve().parents[1] / "factory.md").read_text(encoding="utf-8")
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=factory_text)
+    real_post = github.post_comment
+
+    def fail_go(repo: str, number: int, text: str) -> str:
+        if "kind=go " in text:
+            raise RuntimeError("transient go failure")
+        return real_post(repo, number, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(github, "post_comment", fail_go)
+        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
+        first = feeder.feed_once()
+        assert first.errors == 1 and first.fed == ()
+
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    second = feeder.feed_once()
+    assert len(second.fed) == 1 and second.errors == 0
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: building" in head
+    assert "- Plan mode:" not in head
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+
+    queue = _dispatch_comments(tmp_path, github.posted[(HOME, 501)], factory_text)
+    job = queue.claim("claude")
+    assert job is not None and job.request.action == "build"
+
+
+@pytest.mark.parametrize(
+    "updated_touches",
+    ["Touches: lib/a.py", "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py"],
+    ids=["edited-to-one-path", "edited-to-four-paths"],
+)
+def test_feeder_retry_after_go_failure_keeps_light_plan_brief_on_issue_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, updated_touches: str
+) -> None:
+    factory_text = (Path(__file__).resolve().parents[1] / "factory.md").read_text(encoding="utf-8")
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=factory_text)
+    real_post = github.post_comment
+
+    def fail_go(repo: str, number: int, text: str) -> str:
+        if "kind=go " in text:
+            raise RuntimeError("transient go failure")
+        return real_post(repo, number, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(github, "post_comment", fail_go)
+        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+        assert feeder.feed_once().errors == 1
+
+    github.issues[HOME] = [issue(7, body=body(extra=updated_touches), template=False)]
+    assert len(feeder.feed_once().fed) == 1
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: planning" in head
+    assert "\n- Plan mode: light\n" in head
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+
+    queue = _dispatch_comments(tmp_path, github.posted[(HOME, 501)], factory_text)
+    job = queue.claim("claude")
+    assert job is not None and job.request.action == "plan"
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["plan_mode"] == "light"
+    assert detail["routing"]["plan_effort"] == "medium"
+
+
+def test_feeder_retry_after_brief_failure_posts_edited_decision_without_stale_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    real_post = github.post_comment
+
+    def fail_brief(repo: str, number: int, text: str) -> str:
+        if "kind=brief " in text:
+            raise RuntimeError("transient brief failure")
+        return real_post(repo, number, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(github, "post_comment", fail_brief)
+        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
+        assert feeder.feed_once().errors == 1
+
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    assert len(feeder.feed_once().fed) == 1
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: planning" in head
+    assert "\n- Plan mode: light\n" in head
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+
+
+def test_feeder_retry_after_labels_failure_keeps_posted_brief_state(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.fail["labels"] = 1
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
+    assert feeder.feed_once().errors == 1
+
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    assert len(feeder.feed_once().fed) == 1
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: building" in head
+    assert "- Plan mode:" not in head
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+
+
+def test_feeder_linear_retry_after_go_failure_reconciles_state_to_posted_brief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linear = FakeLinear()
+    feeder, _, _, _ = make_feeder(
+        tmp_path, orch=LINEAR_ORCH, linear=linear, factory_text=LINEAR_FACTORY_MD
+    )
+    real_post = linear.post_linear_comment
+
+    def fail_go(linear_id: str, text: str) -> str:
+        if "kind=go " in text:
+            raise RuntimeError("transient linear go failure")
+        return real_post(linear_id, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(linear, "post_linear_comment", fail_go)
+        linear.issues = [replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py"))]
+        assert feeder.feed_once().errors == 1
+
+    linear.issues = [replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py, lib/b.py"))]
+    assert len(feeder.feed_once().fed) == 1
+
+    posted = linear.posted["uuid-AUT-7"]
+    go = headers(posted)[1]
+    brief = parse_comment(posted[0].body).body.split("###", 1)[0]
+    assert "- Start: building" in brief
+    assert go["state"] == "building"

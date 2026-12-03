@@ -3168,11 +3168,6 @@ class Feeder:
                 unblocks=candidate.unblocks, at=now,
             )
         linear = issue.tracker == "linear"
-        if not linear and config.tickets == "github":
-            self.github.add_labels(
-                repo, number,
-                [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
-            )
         if linear:
             if self.linear is None or issue.linear_id is None:
                 raise ValueError("Linear issue has no id to comment on")
@@ -3185,8 +3180,25 @@ class Feeder:
             existing = list(self.github.comments(repo, number))
             post = lambda body: self.github.post_comment(repo, number, body)
         authors = self._orchestrator_authors(issue.tracker)
-        brief_id = row["brief_comment_id"] or _existing(existing, "brief", authors)
+        existing_brief = _existing_comment(
+            existing, "brief", authors, preferred_id=row["brief_comment_id"]
+        )
+        existing_go = _existing_comment(
+            existing, "go", authors, preferred_id=row["go_comment_id"]
+        )
+        brief_id = row["brief_comment_id"] or (
+            None if existing_brief is None else existing_brief.id
+        )
         if brief_id is None:
+            if existing_go is not None:
+                state, risk, main_fix = _existing_decision(
+                    None, existing_go, state=state, risk=risk, main_fix=main_fix
+                )
+                plan_mode = (
+                    "none"
+                    if state == "building"
+                    else ("full" if plan_mode == "none" else plan_mode)
+                )
             qa = None
             verify = config.qa.verify if config.qa else None
             if template.journeys and verify:
@@ -3200,8 +3212,17 @@ class Feeder:
                        risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
                        plan_mode=plan_mode)
             )
+        else:
+            state, risk, main_fix = _existing_decision(
+                existing_brief, existing_go, state=state, risk=risk, main_fix=main_fix
+            )
         self._record(candidate, brief_comment_id=brief_id)
-        go_id = row["go_comment_id"] or _existing(existing, "go", authors)
+        if not linear and config.tickets == "github":
+            self.github.add_labels(
+                repo, number,
+                [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
+            )
+        go_id = row["go_comment_id"] or (None if existing_go is None else existing_go.id)
         if go_id is None:
             self._go_published = True
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
@@ -3571,12 +3592,17 @@ def _bare_author(author: str) -> str:
     return author.removeprefix("linear:")
 
 
-def _existing(comments: Sequence[Comment], kind: str, authors: frozenset[str]) -> str | None:
-    """The id of a brief or go the orchestrator already posted, if any.
+_BRIEF_START_LINE = re.compile(r"^- Start: (?P<state>building|planning)(?: \((?P<why>.*)\))?$")
 
-    Only a comment by a trusted orchestrator author counts: a forged handoff
-    from anyone else is ignored, so it can never stand in for the real one.
-    """
+
+def _existing_comment(
+    comments: Sequence[Comment],
+    kind: str,
+    authors: frozenset[str],
+    *,
+    preferred_id: str | None = None,
+) -> Comment | None:
+    first: Comment | None = None
     for item in comments:
         if _bare_author(item.author) not in authors:
             continue
@@ -3589,8 +3615,50 @@ def _existing(comments: Sequence[Comment], kind: str, authors: frozenset[str]) -
             and fields.get("from") == ORCHESTRATOR
             and fields.get("role") == "orchestrator"
         ):
-            return item.id
-    return None
+            if preferred_id is not None and item.id == preferred_id:
+                return item
+            if first is None:
+                first = item
+    return first
+
+
+def _existing_decision(
+    brief_comment: Comment | None,
+    go_comment: Comment | None,
+    *,
+    state: str,
+    risk: str,
+    main_fix: bool,
+) -> tuple[str, str, bool]:
+    resolved_state: str | None = None
+    resolved_risk: str | None = None
+    resolved_main_fix: bool | None = None
+    if brief_comment is not None:
+        handoff = parse_comment(brief_comment.body)
+        brief_risk = handoff.as_dict().get("risk")
+        if brief_risk in ("low", "high"):
+            resolved_risk = brief_risk
+        for line in handoff.body.splitlines():
+            if line.startswith("#"):
+                break
+            match = _BRIEF_START_LINE.fullmatch(line)
+            if match:
+                resolved_state = match.group("state")
+                resolved_main_fix = (
+                    match.group("why") == "it is a main-fix ticket, so it starts building"
+                )
+                break
+    if go_comment is not None:
+        go_fields = parse_comment(go_comment.body).as_dict()
+        if resolved_state is None and go_fields.get("state") in ("building", "planning"):
+            resolved_state = go_fields["state"]
+        if resolved_risk is None and go_fields.get("risk") in ("low", "high"):
+            resolved_risk = go_fields["risk"]
+    return (
+        resolved_state or state,
+        resolved_risk or risk,
+        resolved_main_fix if resolved_main_fix is not None else main_fix,
+    )
 
 
 def _fence(text: str) -> str:
