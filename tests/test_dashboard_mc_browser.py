@@ -406,13 +406,13 @@ def test_backlog_filter_and_show_all_work_in_chrome(tmp_path: Path, width: int) 
     with _chrome(tmp_path, width=width, pack=True) as (chrome, site):
         _open(chrome, site, "backlog.html")
         initial = chrome.run(state_js)
-        assert initial["ready"] == "17" and initial["gated"] == "14" and initial["gates"] == 10
+        assert initial["ready"] == "18" and initial["gated"] == "14" and initial["gates"] == 10
         assert initial["showAll"] is True and initial["active"] == ""
 
         chrome.run("document.querySelector('#bl-filters [data-project=\"aut0-code/aut0\"]').click(); true")
         filtered = chrome.run(state_js)
         assert filtered == {
-            "ready": "3", "gated": "3", "idle": initial["idle"], "gates": 3, "showAll": False,
+            "ready": "4", "gated": "3", "idle": initial["idle"], "gates": 3, "showAll": False,
             "active": "aut0-code/aut0",
         }
         assert chrome.run(SCROLL) == {"page": 0, "wider": []}

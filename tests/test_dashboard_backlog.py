@@ -107,7 +107,7 @@ def test_a_file_blocker_names_its_path(pack: dict) -> None:
 
 def test_capacity_and_fed_items_hold_no_gate(pack: dict) -> None:
     started = {issue for gate in backlog.gates(pack) for issue in _issues(gate.starts)}
-    assert not started & {"120", "130", "50"}
+    assert not started & {"120", "AUT-23", "130", "50"}
 
 
 def test_then_lists_only_tickets_waiting_on_the_rows_own_starts(pack: dict) -> None:
@@ -737,20 +737,21 @@ def test_project_filter_narrows_counters_gates_then_start_now_and_fed_today(pack
         backlog.ProjectOption("maxharris1/cleffy", "cleffy"),
         backlog.ProjectOption("aut0-code/aut0", "aut0"),
     ]
-    assert full.counters == backlog.Counters(19, 3, 15, 1, 4)
+    assert full.counters == backlog.Counters(20, 3, 15, 2, 4)
 
     aut0 = backlog.backlog_model(snap, project="AUT0-CODE/AUT0")
     assert aut0.project == "aut0-code/aut0"
-    assert aut0.counters == backlog.Counters(5, 1, 4, 0, 4)
+    assert aut0.counters == backlog.Counters(6, 1, 4, 1, 4)
     assert {g.key for g in aut0.gates} == {"AUT-9", "AUT-11", "AUT-20", f"{C}#50"}
     cross = next(g for g in aut0.gates if g.key == f"{C}#50")
     assert cross.who.kind == "you"
     assert _issues(cross.starts) == ["AUT-30"]
     assert cross.then == []
-    assert aut0.start_now == []
+    assert _issues(full.start_now) == ["120", "AUT-23"]
+    assert _issues(aut0.start_now) == ["AUT-23"]
     assert _issues(aut0.fed) == ["AUT-40"]
     assert aut0.line == (
-        "Nothing can start, and capacity is not why. Clearing the decision in your inbox releases 1 ticket."
+        "1 ticket can start now, with 4 slots idle. Clearing the decision in your inbox releases 1 ticket."
     )
     page = backlog.backlog_main(snap, project="aut0-code/aut0")
     assert "labelled ready in aut0" in _text(page)
@@ -1053,7 +1054,7 @@ def test_the_project_filter_narrows_rows_and_counts(pack: dict, tmp_path: Path) 
     restored_parts = _drawn_parts(restored_step["snap"], restored_step["text"])
     assert filtered_parts == _server_parts(backlog.backlog_main(snapshot, project="aut0-code/aut0"))
     assert restored_parts == _server_parts(backlog.backlog_main(snapshot))
-    assert "bl-empty" in filtered_step["cls"]["bl-start"]
+    assert "bl-empty" not in filtered_step["cls"]["bl-start"]
     assert "bl-empty" in filtered_step["cls"]["bl-fed"]
     assert "bl-empty" not in restored_step["cls"]["bl-start"]
     assert "bl-empty" not in restored_step["cls"]["bl-fed"]
