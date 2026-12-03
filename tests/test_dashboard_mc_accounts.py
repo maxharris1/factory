@@ -123,16 +123,26 @@ def test_accounts_alert_poll_matches_server_through_recovery(tmp_path: Path, acc
         for entry in account["signed_in_on"]:
             entry.update(status="ok", held=False)
 
-    ids = ["mc-accounts"]
+    ids = ["mc-accounts", "mc-accounts-n"]
     out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(mixed)["app.js"], mixed, "accounts", ids,
                       [["snap", ids], ["poll", partial], ["snap", ids], ["poll", healthy], ["snap", ids]])
     panels = [step["snap"]["mc-accounts"] for step in out["steps"] if "snap" in step]
     assert panels == [_inner(_page(snapshot), "mc-accounts") for snapshot in (mixed, partial, healthy)]
     assert all("SYNTHETIC_" not in panel for panel in panels)
-    assert re.findall(r'<a\b[^>]* href="([^"]+)"', panels[1]) == ["settings.html#signin=claude-b@pc"]
-    assert panels[1].count("<li") == 1
-    assert _text(panels[2]) == "Accounts2 accounts · each one belongs on every device that runs its harness"
-    assert all(tag not in panels[2] for tag in ("<ul", "<li", "<a "))
+    partial_alerts = re.findall(r'<li class="mc-a-alert">(.*?)</li>', panels[1])
+    assert len(partial_alerts) == 1
+    assert re.findall(r'href="([^"]+)"', partial_alerts[0]) == ["settings.html#signin=claude-b@pc"]
+
+    recovered = panels[2]
+    assert 'class="mc-a-alert"' not in recovered
+    assert 'href="settings.html#signin=' not in recovered
+    assert re.findall(r'<b class="mc-a-id">([^<]+)</b>', recovered) == ["claude-b", "codex-b"]
+    assert _parse_account_squares(recovered, "claude-b") == [("mac", "ok"), ("pc", "ok"), ("healthy", "ok")]
+    assert _parse_account_squares(recovered, "codex-b") == [
+        ("pc", "ok"), ("<box>", "ok"), ("runner", "ok"), ("laptop", "ok"),
+    ]
+    assert out["text"]["mc-accounts-n"] == "0" and out["hidden"]["mc-accounts-n"]
+    assert 'id="mc-accounts-n" hidden aria-hidden="true">0</span>' in _page(healthy)
 
 
 def _cand(harness: str, model: str | None, effort: str | None, configured: str | None = None, rank: int = 1) -> dict:
