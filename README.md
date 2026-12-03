@@ -2722,14 +2722,17 @@ cannot reach the orch host, and the orch host's credentials stay there:
    variable, `/api/settings` is 404; setting it without
    `DASHBOARD_GITHUB_CLIENT_ID` is a configuration error. At most 20
    requests wait at once.
-2. Each `self-heal.sh once` pass on the orch host runs `orch settings apply
-   --state <state dir>` after `orch heal deploy` and before health. It reads
-   the spool over the push's SSH alias when `dashboard.push.host` is set
-   (before #708, the box reading the PC), else as a local directory (after
-   #708, when the PC is the orch host). It trusts a request file only if
-   `dashboard.settings.spool_owner` owns it and neither it nor the spool is
-   group- or world-writable, so a bot that can read the spool cannot forge a
-   request.
+2. On the orch host, `orch poll` polls a local spool every 3 seconds (10
+   seconds over SSH) and spawns detached `orch settings apply --state <state
+   dir>` passes for `<=15s` apply latency. Each `self-heal.sh once` pass also
+   runs `orch settings apply --state <state dir>` after `orch heal deploy` and
+   before health as a 2-minute fallback; both serialize on
+   `settings-apply.lock`. It reads the spool over the push's SSH alias when
+   `dashboard.push.host` is set (before #708, the box reading the PC), else as
+   a local directory (after #708, when the PC is the orch host). It trusts a
+   request file only if `dashboard.settings.spool_owner` owns it and neither it
+   nor the spool is group- or world-writable, so a bot that can read the spool
+   cannot forge a request.
 3. A request applies only if its actor is `dashboard.settings.approver` and
    not a bot, the device and value are valid, the field is not set in
    `machines.local.yml`, `expect` still matches the file, and the edited
