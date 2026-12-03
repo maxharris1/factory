@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.eval_report import (
     CHART_TRANSITIONS,
     NO_RATIO,
@@ -974,6 +975,27 @@ def test_percentile_interpolates_and_is_no_ratio_when_empty() -> None:
     assert percentile([20.0, 10.0], 0.9) == 19.0
 
 
+_REVIEW_STOP_OPTIONS = json.dumps([option.name for option in STOP_OPTIONS["capped"]])
+_UNSAT_STOP_OPTIONS = json.dumps([option.name for option in STOP_OPTIONS["unsat"]])
+
+
+def test_weekly_digest_ignores_builder_answers_when_counting_stops(tmp_path: Path) -> None:
+    path = tmp_path / "answers.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE decisions(question, options, choice, answered_at)")
+        db.executemany("INSERT INTO decisions VALUES (?, ?, ?, 1)", [
+            ("How should we ship this?", '["Split", "Keep together"]', "Split it into two PRs."),
+            ("How should we lint tests?", "[]", "Overrule the lint rule for tests/ only."),
+            ("Should we test again?", '["Another round", "Done"]', "Another round"),
+            ("How should we handle lint?", '["Overrule the finding"]', "Overrule the finding: disable lint"),
+            ("Who should review?", "invalid JSON", "Split"),
+            ("How should we resolve this criterion?", _UNSAT_STOP_OPTIONS, "Overrule the finding"),
+        ])
+    digest = json.loads(render_metrics_json(build_metrics(path)))["weekly_digest"]
+    assert digest["decisions"] == {"another_round": 0, "overrule": 0, "split": 0}
+    assert digest["overruled_reasons"] == []
+
+
 def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
     from lib import telemetry
     from tests.test_dispatcher import setup
@@ -1015,13 +1037,15 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
         )
         db.executemany(
             "INSERT INTO decisions(repo,ticket_id,answer_id,position,question,options,choice,answerer,answered_at) "
-            "VALUES ('owner/repo','1',?,0,?,'[]',?,'max',?)",
-            [(str(n), q, choice, at) for n, (q, choice, at) in enumerate((
-                ("rebase-conflict:7", "Conflict: waiting on Max; files: b.py, a.py", 100),
-                ("q", "Overrule the finding: stale head: retry later", 100),
-                ("q", "OVERRULE the finding stale head: retry later", 200),
-                ("missing fixture", "Overrule the finding", 120), ("q", "Another round", 110),
-                ("q", "Split", 150), ("q", "Split", 201),
+            "VALUES ('owner/repo','1',?,0,?,?,?,'max',?)",
+            [(str(n), q, options, choice, at) for n, (q, options, choice, at) in enumerate((
+                ("rebase-conflict:7", "[]", "Conflict: waiting on Max; files: b.py, a.py", 100),
+                ("q", _REVIEW_STOP_OPTIONS, "Overrule the finding: stale head: retry later", 100),
+                ("q", _REVIEW_STOP_OPTIONS, "OVERRULE the finding stale head: retry later", 200),
+                ("missing fixture", _REVIEW_STOP_OPTIONS, "Overrule the finding", 120),
+                ("q", _REVIEW_STOP_OPTIONS, "Another round", 110),
+                ("q", _UNSAT_STOP_OPTIONS, "Split: file smaller tickets", 150),
+                ("q", _REVIEW_STOP_OPTIONS, "Split", 201),
             ))],
         )
         for n, (runner, state, result, scope, at) in enumerate((
@@ -1090,8 +1114,8 @@ def test_weekly_digest_with_missing_sources_and_legacy_columns(tmp_path: Path) -
     digest = json.loads(render_metrics_json(build_metrics(path)))["weekly_digest"]
     assert digest == {
         "failure_causes": [], "conflict_files": [],
-        "overruled_reasons": [{"cause": "unspecified", "count": 1}],
-        "decisions": {"another_round": 0, "overrule": 1, "split": 0},
+        "overruled_reasons": [],
+        "decisions": {"another_round": 0, "overrule": 0, "split": 0},
         "qa_by_runner": [], "account_totals": [],
     }
 
@@ -1099,10 +1123,11 @@ def test_weekly_digest_with_missing_sources_and_legacy_columns(tmp_path: Path) -
 def test_weekly_digest_ranks_repeated_causes_and_paths(tmp_path: Path) -> None:
     path = tmp_path / "rankings.db"
     with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE decisions(question, choice, answered_at)")
+        db.execute("CREATE TABLE decisions(question, options, choice, answered_at)")
         for name in ("f", "e", "d", "c", "b", "a", "f"):
-            db.execute("INSERT INTO decisions VALUES ('q', ?, 1)", (f"Overrule: reason {name}",))
-            db.execute("INSERT INTO decisions VALUES ('rebase-conflict:1', ?, 1)", (f"files: {name}.py",))
+            db.execute("INSERT INTO decisions VALUES ('q', ?, ?, 1)",
+                       (_REVIEW_STOP_OPTIONS, f"Overrule the finding: reason {name}"))
+            db.execute("INSERT INTO decisions VALUES ('rebase-conflict:1', '[]', ?, 1)", (f"files: {name}.py",))
         db.execute("CREATE TABLE job_events(event, detail, recorded_at)")
         gate_failure = "local_gate failed: exit 1"
         db.executemany(

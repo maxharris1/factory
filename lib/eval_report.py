@@ -1565,6 +1565,22 @@ def _job_conflicts(raw: str | None) -> set[str]:
     }
 
 
+def _digest_stop_option(raw_options: str | None, choice: str) -> str | None:
+    try:
+        options = json.loads(raw_options or "[]")
+    except (TypeError, ValueError):
+        return None
+    if options not in (
+        ["Another round", "Overrule the finding", "Split"],
+        ["Change the criterion", "Fix round", "Split"],
+    ):
+        return None
+    for option in options:
+        if re.match(rf"{option}(?=\W|_|$)", choice, re.I):
+            return option
+    return None
+
+
 def _digest_rows(
     db: sqlite3.Connection, table: str, names: str, stamp: str, window: MetricWindow
 ) -> Iterator[tuple]:
@@ -1664,15 +1680,17 @@ def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest
         ):
             files.update(_job_conflicts(detail))
 
-    for question, choice in _digest_rows(db, "decisions", "question choice", "answered_at", window):
+    answers = _digest_rows(db, "decisions", "question options choice", "answered_at", window)
+    for question, raw_options, choice in answers:
         choice = (choice or "").strip()
         if (question or "").lower().startswith("rebase-conflict:"):
             files.update(_listed_files(choice))
-        option = re.match(r"(another round|overrule|split)\b", choice.lower())
+            continue
+        option = _digest_stop_option(raw_options, choice)
         if option:
-            decisions[option[1]] += 1
-            if option[1] == "overrule":
-                reason = re.sub(r"^overrule(?: the finding)?\b\s*:?\s*", "", choice, flags=re.I)
+            decisions[option] += 1
+            if option == "Overrule the finding":
+                reason = choice[len(option):].lstrip().removeprefix(":")
                 reasons[_digest_label(reason) or _digest_label(question) or "unspecified"] += 1
 
     qa: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1692,7 +1710,9 @@ def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest
         failure_causes=tuple(CauseCount(*row) for row in top(failures)),
         conflict_files=tuple(ConflictFileCount(*row) for row in top(files)),
         overruled_reasons=tuple(CauseCount(*row) for row in top(reasons)),
-        decisions=DecisionBreakdown(decisions["another round"], decisions["overrule"], decisions["split"]),
+        decisions=DecisionBreakdown(
+            decisions["Another round"], decisions["Overrule the finding"], decisions["Split"],
+        ),
         qa_by_runner=tuple(
             QaRunnerDigest(name, counts["PASS"], counts["FAIL"], counts["BLOCKED"], counts["cancelled"])
             for name, counts in sorted(qa.items())
