@@ -103,7 +103,13 @@ from lib.dispatcher import (
     TicketRef,
     TrackedTicket,
 )
-from lib.followups import has_marker
+from lib.feeder_gates import github_ref
+from lib.followups import (
+    FollowupIssueComment,
+    FollowupIssueSnapshot,
+    OpenTicketRef,
+    has_marker,
+)
 from lib.handoff import STATES
 from lib.hold import LabelEvent
 from lib.pr_title import TITLE_LIMIT
@@ -650,6 +656,102 @@ class GitHubReviewActions:
         if raw.get("state") != "open":
             return None
         return tuple(sorted(_labels([raw.get("labels")])))
+
+    def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot:
+        raw = _object(
+            self._json(f"{_repo_path(repo)}/issues/{_issue_number(number)}", use_cache=False)
+        )
+        resolved_number = _issue_number(raw.get("number"))
+        state = raw.get("state")
+        if not isinstance(state, str):
+            raise GitHubAdapterError("issue state is not readable")
+        title = raw.get("title")
+        if not isinstance(title, str):
+            raise GitHubAdapterError("issue title is not readable")
+        if "body" not in raw:
+            raise GitHubAdapterError("issue body is missing")
+        raw_body = raw["body"]
+        if raw_body is not None and not isinstance(raw_body, str):
+            raise GitHubAdapterError("issue body is not readable")
+        if "comments" not in raw:
+            raise GitHubAdapterError("issue comment count is missing")
+        comment_count = raw["comments"]
+        if isinstance(comment_count, bool) or not isinstance(comment_count, int) or comment_count < 0:
+            raise GitHubAdapterError("issue comment count is not readable")
+        labels = tuple(_labels([raw.get("labels")]))
+        created_at = _created_at(raw.get("created_at"))
+        author, author_type = _optional_user(raw.get("user"))
+        resolved_repo = repo
+        repository_url = raw.get("repository_url")
+        prefix = "https://api.github.com/repos/"
+        if isinstance(repository_url, str) and repository_url.startswith(prefix):
+            candidate_repo = repository_url.removeprefix(prefix).strip("/")
+            if candidate_repo:
+                resolved_repo = candidate_repo
+        return FollowupIssueSnapshot(
+            repo=resolved_repo,
+            number=resolved_number,
+            state=state,
+            is_pull_request="pull_request" in raw,
+            title=title,
+            body="" if raw_body is None else raw_body,
+            labels=labels,
+            created_at=created_at,
+            author=author,
+            author_type=author_type,
+            comment_count=comment_count,
+        )
+
+    def list_followup_comments(
+        self, repo: str, number: int
+    ) -> tuple[FollowupIssueComment, ...]:
+        endpoint = f"{_repo_path(repo)}/issues/{_issue_number(number)}/comments?per_page=100"
+        comments: list[FollowupIssueComment] = []
+        seen: set[int] = set()
+        for page in self._pages(endpoint, use_cache=False):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("comment page is not a list")
+            for item in page:
+                comment = _followup_comment(item)
+                comment_id = int(comment.id)
+                if comment_id in seen:
+                    raise GitHubAdapterError(f"comment {comment.id} is listed twice")
+                seen.add(comment_id)
+                comments.append(comment)
+        return tuple(sorted(comments, key=lambda item: (item.created_at, int(item.id))))
+
+    def _list_open_tickets_once(self, repo: str) -> tuple[dict[int, OpenTicketRef], bool]:
+        endpoint = f"{_repo_path(repo)}/issues?state=open&per_page=100"
+        pages = self._pages(endpoint, use_cache=False)
+        by_number: dict[int, OpenTicketRef] = {}
+        for page in pages:
+            if not isinstance(page, list):
+                raise GitHubAdapterError("issue page is not a list")
+            for item in page:
+                raw = _object(item)
+                issue_num = _issue_number(raw.get("number"))
+                state = raw.get("state")
+                if state is not None and (not isinstance(state, str) or state.lower() != "open"):
+                    raise GitHubAdapterError(f"open issue #{issue_num} has non-open state")
+                if "body" not in raw:
+                    raise GitHubAdapterError("issue body is missing")
+                raw_body = raw["body"]
+                if raw_body is not None and not isinstance(raw_body, str):
+                    raise GitHubAdapterError("issue body is not readable")
+                body = "" if raw_body is None else raw_body
+                if issue_num in by_number:
+                    raise GitHubAdapterError(f"open issue #{issue_num} is listed twice")
+                by_number[issue_num] = OpenTicketRef(github_ref(repo, issue_num), body)
+        multi_or_full = len(pages) > 1 or any(len(page) >= 100 for page in pages)
+        return by_number, multi_or_full
+
+    def list_open_tickets(self, repo: str) -> tuple[OpenTicketRef, ...]:
+        first, multi_or_full = self._list_open_tickets_once(repo)
+        if multi_or_full:
+            second, _ = self._list_open_tickets_once(repo)
+            if first != second:
+                raise GitHubAdapterError("open issues changed during pagination")
+        return tuple(first[num] for num in sorted(first))
 
     def _comment_once(self, repo: str, number: str, body: str, marker: str) -> None:
         issue = int(_number(number))
@@ -1215,7 +1317,11 @@ class GitHubReviewActions:
         return run.get("status") == "completed"
 
     def _call(
-        self, *args: str, cache_ttl: str | None = None, partial_graphql: bool = False
+        self,
+        *args: str,
+        cache_ttl: str | None = None,
+        partial_graphql: bool = False,
+        use_cache: bool = True,
     ) -> str:
         """One gh api call. cache_ttl caches this call even when it is a
         GraphQL query (gh caches POSTs to graphql too), so pass it only for
@@ -1224,7 +1330,7 @@ class GitHubReviewActions:
         argv = ["api"]
         if cache_ttl is not None:
             argv.extend(("--cache", cache_ttl))
-        elif self.cache_ttl is not None and _is_read(args):
+        elif use_cache and self.cache_ttl is not None and _is_read(args):
             argv.extend(("--cache", self.cache_ttl))
         argv.extend(args)
         return self._gh(argv, route=f"gh api {_route(args)}", partial_graphql=partial_graphql)
@@ -1270,9 +1376,18 @@ class GitHubReviewActions:
         return body
 
     def _json(
-        self, *args: str, cache_ttl: str | None = None, partial_graphql: bool = False
+        self,
+        *args: str,
+        cache_ttl: str | None = None,
+        partial_graphql: bool = False,
+        use_cache: bool = True,
     ) -> object:
-        text = self._call(*args, cache_ttl=cache_ttl, partial_graphql=partial_graphql)
+        text = self._call(
+            *args,
+            cache_ttl=cache_ttl,
+            partial_graphql=partial_graphql,
+            use_cache=use_cache,
+        )
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:
@@ -1281,9 +1396,9 @@ class GitHubReviewActions:
                 safe_detail=f"gh api {_route(args)} returned malformed JSON",
             ) from exc
 
-    def _pages(self, endpoint: str) -> list[object]:
+    def _pages(self, endpoint: str, *, use_cache: bool = True) -> list[object]:
         """gh api --paginate prints one JSON document per page, back to back."""
-        text = self._call("--paginate", endpoint)
+        text = self._call("--paginate", endpoint, use_cache=use_cache)
         decoder = json.JSONDecoder()
         pages: list[object] = []
         index = 0
@@ -1979,6 +2094,33 @@ def _review(item: object) -> PullReview | None:
         state=state,
         submitted_at=_created_at(submitted),
         url=url if isinstance(url, str) else None,
+    )
+
+
+def _optional_user(value: object) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    user = _object(value)
+    login = user.get("login")
+    user_type = user.get("type")
+    author = login if isinstance(login, str) and login.strip() else None
+    resolved_type = user_type if isinstance(user_type, str) and user_type.strip() else None
+    return author, resolved_type
+
+
+def _followup_comment(item: object) -> FollowupIssueComment:
+    raw = _object(item)
+    comment_id = _comment_id(raw.get("id"))
+    author, author_type = _optional_user(raw.get("user"))
+    body = raw.get("body")
+    if not isinstance(body, str):
+        raise GitHubAdapterError(f"comment {comment_id} has no body")
+    return FollowupIssueComment(
+        id=str(comment_id),
+        author=author,
+        author_type=author_type,
+        body=body,
+        created_at=_created_at(raw.get("created_at")),
     )
 
 
