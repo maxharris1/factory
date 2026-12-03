@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import datetime
+
 import pytest
 
+from lib.handoff import format_header
+from lib.handoff_check import Expected, NotFound, body_problems, problems
 from lib.proof import Required, from_detail, missing, required, to_detail
 
 TICKET = """Goal.
@@ -1126,3 +1132,130 @@ def test_shared_reference_rejects_vacuous_code_flags_and_cued_chatter(entry: str
     ready = f"Done.\n\n## Proof\nShared run: `pytest -q`\n```\n2 passed\n```\n{entry}\n"
     (problem,) = missing(REVIEW_ITEMS[:1], ready)
     assert "ac-1 (review)" in problem and "assertion" in problem
+
+
+BOT = "claude-bot"
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+READY_JOB = Expected(
+    repo="owner/repo", pr=7, branch=None, bot=BOT, role="builder", kind="ready",
+    head=None, round=None, proof=REVIEW_ITEMS[:2],
+)
+PLAN_JOB = replace(READY_JOB, kind="plan", round="1/2", proof=None)
+REVIEW_JOB = replace(READY_JOB, role="reviewer", kind="verdict", head=SHA, round="1", proof=None)
+READY_FIELDS = {"kind": "ready", "from": BOT, "role": "builder", "head": SHA}
+PLAN_FIELDS = {"kind": "plan", "from": BOT, "role": "builder", "round": "1/2", "ac": "met"}
+VERDICT_FIELDS = {
+    "kind": "verdict", "from": BOT, "role": "reviewer", "round": "1",
+    "head": SHA, "verdict": "APPROVE", "ac": "met",
+}
+DIRECT_PROOF = _ready(
+    "- ac-1 (review): `pytest -q tests/test_a.py`\n  ```\n  1 passed\n  ```",
+    "- ac-2 (review): `pytest -q tests/test_b.py`\n  ```\n  1 passed\n  ```",
+)
+SHARED_PROOF = (
+    "Done.\n\n## Proof\n"
+    "Shared run: `pytest -q tests/test_proof.py`\n"
+    "```\n3 passed\n```\n"
+    "- ac-1 (review): Shared run above (`test_accepts_shared`).\n"
+    "- ac-2 (review): Covered by the shared run above; asserts missing IDs are rejected.\n"
+)
+LIVE = "\n## Verify, live\n- qa-1 (ac-1): open the page. Pass: it loads. Saves: none\n"
+BEFORE_CUTOFF = "2026-12-01T00:00:00Z"
+AFTER_CUTOFF = "2026-12-16T00:00:00Z"
+LIVE_REFUSAL = (
+    "has a `## Verify, live` section, refused since 2026-12-15: QA journeys now come from the "
+    "ticket's `Features:` line and `qa:` criteria (docs/decisions/204-intake-template.md)"
+)
+
+
+def _handoff(fields: Mapping[str, str], body: str = "prose\n") -> str:
+    return format_header(fields) + "\n" + body
+
+
+def _checked(expected: Expected, text: str, created_at: str = BEFORE_CUTOFF) -> list[str]:
+    served: dict[str, Mapping[str, object]] = {
+        "repos/owner/repo/issues/comments/101": {
+            "issue_url": "https://api.github.com/repos/owner/repo/issues/7",
+            "user": {"login": "factory-login"},
+            "body": text,
+            "created_at": created_at,
+        },
+        "repos/owner/repo/pulls/7": {"head": {"sha": SHA, "ref": "factory/issue-7"}},
+    }
+
+    def read(path: str) -> Mapping[str, object]:
+        if path not in served:
+            raise NotFound(path)
+        return served[path]
+
+    found = problems(expected, "101", read, {"factory-login": frozenset({BOT})})
+    posted_at = datetime.fromisoformat(created_at).timestamp()
+    assert found == body_problems(expected, text, posted_at=posted_at, subject="comment 101")
+    return found
+
+
+@pytest.mark.parametrize(
+    ("expected", "text", "want"),
+    [
+        (READY_JOB, _handoff(READY_FIELDS, DIRECT_PROOF), []),
+        (READY_JOB, _handoff(READY_FIELDS, SHARED_PROOF), []),
+        (
+            READY_JOB,
+            _handoff(READY_FIELDS, DIRECT_PROOF.split("- ac-2")[0]),
+            ["ready has no Proof entry for ac-2"],
+        ),
+        (PLAN_JOB, _handoff(PLAN_FIELDS, "Estimate: 120\nprose\n"), []),
+        (PLAN_JOB, _handoff(PLAN_FIELDS), ['plan has no "Estimate: <n>" line']),
+        (REVIEW_JOB, _handoff(VERDICT_FIELDS), []),
+        (
+            REVIEW_JOB,
+            _handoff({**VERDICT_FIELDS, "head": OTHER_SHA}),
+            [f"head={OTHER_SHA} is not the reviewed head {SHA}"],
+        ),
+        (
+            REVIEW_JOB,
+            _handoff({k: v for k, v in VERDICT_FIELDS.items() if k != "head"} | {"verdict": "REVISE"}),
+            [f"no head; the reviewed head is {SHA}"],
+        ),
+        (READY_JOB, _handoff({"kind": "questions", "from": BOT, "role": "builder"}), []),
+        (
+            READY_JOB,
+            _handoff({"kind": "questions", "from": BOT, "role": "reviewer"}),
+            ["role=reviewer is not builder"],
+        ),
+        (
+            READY_JOB,
+            _handoff(PLAN_FIELDS, "Estimate: 120\n"),
+            ["kind=plan is not ready (or questions)"],
+        ),
+    ],
+)
+def test_body_problems_matches_the_comment_check(
+    expected: Expected, text: str, want: list[str]
+) -> None:
+    assert _checked(expected, text) == want
+
+
+@pytest.mark.parametrize("text", ["no header here\n", "<!-- orch:v1 kind=nonsense -->\nprose\n"])
+def test_a_malformed_header_is_named_by_its_subject(text: str) -> None:
+    (found,) = _checked(READY_JOB, text)
+    (bare,) = body_problems(READY_JOB, text)
+    reason = found.removeprefix("comment 101 has no valid orch:v1 header ")
+    assert found.startswith("comment 101 has no valid orch:v1 header (") and reason.endswith(")")
+    assert bare == f"handoff has no valid orch:v1 header {reason}"
+
+
+@pytest.mark.parametrize(
+    ("expected", "text", "kind"),
+    [
+        (PLAN_JOB, _handoff(PLAN_FIELDS, "Estimate: 120\n" + LIVE), "plan"),
+        (READY_JOB, _handoff(READY_FIELDS, DIRECT_PROOF + LIVE), "ready"),
+    ],
+)
+def test_a_live_section_is_refused_only_when_posted_after_the_cutoff(
+    expected: Expected, text: str, kind: str
+) -> None:
+    assert _checked(expected, text, BEFORE_CUTOFF) == []
+    assert _checked(expected, text, AFTER_CUTOFF) == [f"{kind} {LIVE_REFUSAL}"]
+    assert body_problems(expected, text) == []
