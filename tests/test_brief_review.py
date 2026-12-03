@@ -504,17 +504,24 @@ def test_review_mode_precedence(overrides: dict[str, object], expected_mode: str
     assert reason
 
 
+_FOLLOWUP_DELTA_RULE = (
+    "A new finding in code the delta did not change is not blocking unless it fails a criterion: "
+    "tag it `[follow-up]` only if it fits the follow-up bar, otherwise omit it."
+)
+_MINOR_DELTA_RULE = "A new finding in code the delta did not change is `[minor]` unless it fails a criterion."
+
+
 @pytest.mark.parametrize(
-    ("block_on", "followup_from", "expected_tag", "absent_tag"),
+    ("block_on", "followup_from", "expected_rule", "absent_tag"),
     [
-        ("user-impact", None, "`[follow-up]`", "`[minor]`"),
-        ("any-failure", 2, "`[follow-up]`", "`[minor]`"),
-        ("any-failure", None, "`[minor]`", "`[follow-up]`"),
+        ("user-impact", None, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
+        ("any-failure", 2, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
+        ("any-failure", None, _MINOR_DELTA_RULE, "`[follow-up]`"),
     ],
     ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
 )
 def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
-    block_on: str, followup_from: int | None, expected_tag: str, absent_tag: str
+    block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str
 ) -> None:
     facts = {
         "base": "dev",
@@ -541,21 +548,21 @@ def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
     method = "\n".join(lines)
     fix_step = next(line for line in lines if "Fix-check:" in line)
     assert "Mode: `fix-check`." in method
-    assert f"A new finding in code the delta did not change is {expected_tag} unless it fails a criterion." in fix_step
+    assert expected_rule in fix_step
     assert absent_tag not in fix_step
 
 
 @pytest.mark.parametrize(
-    ("block_on", "followup_from", "expected_tag", "absent_tag"),
+    ("block_on", "followup_from", "expected_rule", "absent_tag"),
     [
-        ("user-impact", None, "`[follow-up]`", "`[minor]`"),
-        ("any-failure", 2, "`[follow-up]`", "`[minor]`"),
-        ("any-failure", None, "`[minor]`", "`[follow-up]`"),
+        ("user-impact", None, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
+        ("any-failure", 2, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
+        ("any-failure", None, _MINOR_DELTA_RULE, "`[follow-up]`"),
     ],
     ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
 )
 def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
-    block_on: str, followup_from: int | None, expected_tag: str, absent_tag: str
+    block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str
 ) -> None:
     facts = {
         "base": "dev",
@@ -583,7 +590,7 @@ def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
     method = "\n".join(lines)
     close_step = next(line for line in lines if "Close the earlier rounds first:" in line)
     assert "Mode: `full`." in method
-    assert f"A new finding in code the delta did not change is {expected_tag} unless it fails a criterion." in close_step
+    assert expected_rule in close_step
     assert absent_tag not in close_step
 
 
@@ -600,9 +607,13 @@ def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_foll
         factory_root=snapshots.BOX_FACTORY_ROOT,
     )
     assert "Mode: `full`." in rendered
-    assert "A new finding in code the delta did not change is `[follow-up]` unless it fails a criterion." in rendered
+    assert _FOLLOWUP_DELTA_RULE in rendered
     assert "[minor]" not in rendered
-    tag = re.search(r"A new finding in code the delta did not change is `(\[[^\]]+\])`", rendered)
+    tag = re.search(
+        r"A new finding in code the delta did not change is not blocking unless it fails a criterion: "
+        r"tag it `(\[[^\]]+\])`",
+        rendered,
+    )
     assert tag is not None
     assert followup_findings(f"1. {tag.group(1)} f-3. Rule: wrong links. See tests.") == (
         "1. [follow-up] f-3. Rule: wrong links. See tests.",
