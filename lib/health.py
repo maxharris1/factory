@@ -1874,7 +1874,10 @@ def _open_orch_ro(db: Path) -> Iterator[sqlite3.Connection]:
     # read never creates the -shm beside a WAL database.
     query = "?mode=ro" if Path(f"{db}-wal").exists() else "?mode=ro&immutable=1"
     connection = sqlite3.connect(
-        db.resolve().as_uri() + query, uri=True, timeout=DB_BUSY_SECONDS
+        db.resolve().as_uri() + query,
+        uri=True,
+        timeout=DB_BUSY_SECONDS,
+        isolation_level=None,
     )
     try:
         connection.execute("PRAGMA query_only = ON")

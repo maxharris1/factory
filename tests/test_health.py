@@ -3459,3 +3459,73 @@ def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices
     disabled_broken = system.broken_items(health.report_json(disabled_report, NOW))
     assert [c for c in disabled_report.components if c.component == health.ACCOUNT_USAGE] == []
     assert disabled_broken == []
+
+
+def test_load_report_and_broken_items_avoid_torn_usage_refresh_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_usage_refresh import (
+        MACHINES as REFRESH_MACHINES,
+        NOW as REFRESH_NOW,
+        Transport as RefreshTransport,
+    )
+
+    machines_path = tmp_path / "machines.yml"
+    machines_path.write_text(REFRESH_MACHINES, encoding="utf-8")
+    config = health.load_machines(machines_path)
+    assert config is not None
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "orch.db", clock=lambda: REFRESH_NOW)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+
+    unavailable = (
+        Path(__file__).parent / "fixtures" / "usage" / "claude-2.1.322-get_usage-unavailable.jsonl"
+    ).read_bytes()
+    resets_at = int(REFRESH_NOW) + 7200
+
+    with sqlite3.connect(queue.path) as writer:
+        usage_refresh.run(writer, config, RefreshTransport(), REFRESH_NOW - 4000, None)
+        usage_readings.store(
+            writer,
+            harness="claude",
+            bot="claude-bot",
+            device="far",
+            job_id="job-recent",
+            readings=[usage_readings.Reading("five_hour", 0.45, resets_at, REFRESH_NOW - 60)],
+            account="claude-default",
+        )
+        writer.commit()
+
+    target = (f"{health.ACCOUNT_USAGE} · claude-default", "far")
+    broken_before = system.broken_items(
+        health.report_json(health.load_report(queue.path, REFRESH_NOW, machines=config), REFRESH_NOW)
+    )
+    assert target not in {(item["what"], item["device"]) for item in broken_before}
+
+    real_read_statuses = usage_refresh.read_statuses
+    interleaved = False
+
+    def read_statuses_then_commit_failed_refresh(connection: sqlite3.Connection) -> list[usage_refresh.RefreshStatus]:
+        nonlocal interleaved
+        result = real_read_statuses(connection)
+        if not interleaved:
+            interleaved = True
+            failing = RefreshTransport()
+            failing.usage["far-claude-bot", None] = unavailable
+            writer = queue.connect()
+            try:
+                usage_refresh.run(writer, config, failing, REFRESH_NOW, None)
+            finally:
+                writer.close()
+        return result
+
+    monkeypatch.setattr(usage_refresh, "read_statuses", read_statuses_then_commit_failed_refresh)
+    report_during = health.load_report(queue.path, REFRESH_NOW, machines=config)
+    broken_during = system.broken_items(health.report_json(report_during, REFRESH_NOW))
+    assert interleaved is True
+    assert target not in {(item["what"], item["device"]) for item in broken_during}
+
+    monkeypatch.setattr(usage_refresh, "read_statuses", real_read_statuses)
+    report_after = health.load_report(queue.path, REFRESH_NOW, machines=config)
+    broken_after = system.broken_items(health.report_json(report_after, REFRESH_NOW))
+    assert target not in {(item["what"], item["device"]) for item in broken_after}

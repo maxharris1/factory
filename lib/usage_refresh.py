@@ -31,7 +31,7 @@ import math
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, cast, get_args
@@ -252,10 +252,11 @@ def _summarize_readings(readings: Sequence[Reading], now: float, harness: str) -
     refreshed_at = usage_readings.measured_at(readings)
     if refreshed_at is None:
         return _EMPTY_SUMMARY
+    at = max(now, refreshed_at)
     fresh = [
         reading
         for reading in readings
-        if reading.used is not None and usage_readings.window_state(reading, now, harness) == "ok"
+        if reading.used is not None and usage_readings.window_state(reading, at, harness) == "ok"
     ]
     if not fresh:
         return _Summary(refreshed_at, None, None)
@@ -281,49 +282,49 @@ def _readings_by_pair(rows: Iterable[usage_readings.StoredRow]) -> dict[tuple[st
     return by_pair
 
 
-def _prior_pair_readings(
-    prior_by_pair: Mapping[tuple[str, str], Sequence[Reading]], result: Result
-) -> Sequence[Reading]:
-    own = prior_by_pair.get((result.account, result.device), ())
+def _pair_readings(
+    readings_by_pair: Mapping[tuple[str, str], Sequence[Reading]], result: Result
+) -> list[Reading]:
+    own = list(readings_by_pair.get((result.account, result.device), ()))
     if result.harness not in NOT_TRACKED:
         return own
-    external = prior_by_pair.get((result.account, usage_readings.EXTERNAL_DEVICE), ())
-    own_at = usage_readings.measured_at(own)
-    external_at = usage_readings.measured_at(external)
-    if own_at is None:
-        return external if external_at is not None else ()
-    if external_at is not None and external_at > own_at:
-        return external
-    return own
-
-
-def _newer_summary(preferred: _Summary, fallback: _Summary) -> _Summary:
-    if preferred.refreshed_at is None:
-        return fallback
-    if fallback.refreshed_at is not None and fallback.refreshed_at > preferred.refreshed_at:
-        return fallback
-    return preferred
+    by_window: dict[str, Reading] = {}
+    for reading in (*readings_by_pair.get((result.account, usage_readings.EXTERNAL_DEVICE), ()), *own):
+        current = by_window.get(reading.window)
+        if current is None or (reading.used is not None, reading.observed_at) >= (
+            current.used is not None,
+            current.observed_at,
+        ):
+            by_window[reading.window] = reading
+    return list(by_window.values())
 
 
 def _status_values(
     prior_by_pair: Mapping[tuple[str, str], Sequence[Reading]],
+    after_by_pair: Mapping[tuple[str, str], Sequence[Reading]],
     result: Result,
     parsed: Parsed | None,
     now: float,
 ) -> tuple[_Summary, str]:
-    prior_summary = _summarize_readings(_prior_pair_readings(prior_by_pair, result), now, result.harness)
+    after_summary = _summarize_readings(_pair_readings(after_by_pair, result), now, result.harness)
     if result.harness in NOT_TRACKED:
         failure_reason = (
             ""
-            if result.outcome == "not tracked" and prior_summary.refreshed_at is not None
+            if result.outcome == "not tracked" and after_summary.refreshed_at is not None
             else _sanitize_failure_reason(result.detail)
         )
-        return prior_summary, failure_reason
+        return after_summary, failure_reason
     if result.outcome == "read":
+        if after_summary.refreshed_at is not None:
+            return after_summary, ""
         parsed_summary = _summarize_readings(parsed.readings if parsed is not None else (), now, result.harness)
-        if parsed_summary.refreshed_at is None:
-            return prior_summary, _sanitize_failure_reason(result.detail or NO_READING)
-        return _newer_summary(parsed_summary, prior_summary), ""
+        if parsed_summary.refreshed_at is not None:
+            return parsed_summary, ""
+        prior_summary = _summarize_readings(_pair_readings(prior_by_pair, result), now, result.harness)
+        return prior_summary, _sanitize_failure_reason(result.detail or NO_READING)
+    if after_summary.refreshed_at is not None:
+        return after_summary, _sanitize_failure_reason(result.detail)
+    prior_summary = _summarize_readings(_pair_readings(prior_by_pair, result), now, result.harness)
     return prior_summary, _sanitize_failure_reason(result.detail)
 
 
@@ -423,11 +424,14 @@ def run(
                 own_login=pair.own_login,
                 source=parsed.source,
             )
+        after_readings = _readings_by_pair(usage_readings.stored(connection) or ()) if stored else prior_readings
         connection.execute(_STATUS_SCHEMA)
         for row in rows:
             key = (row.account, row.device)
             result = results[key]
-            summary, failure_reason = _status_values(prior_readings, result, parsed_by_pair.get(key), now)
+            summary, failure_reason = _status_values(
+                prior_readings, after_readings, result, parsed_by_pair.get(key), now
+            )
             connection.execute(
                 _STATUS_UPSERT,
                 (
@@ -506,6 +510,19 @@ def read_statuses(connection: sqlite3.Connection) -> list[RefreshStatus]:
     return statuses
 
 
+@contextlib.contextmanager
+def _read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    started = not connection.in_transaction
+    if started:
+        connection.execute("BEGIN DEFERRED")
+    try:
+        connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        yield
+    finally:
+        if started and connection.in_transaction:
+            connection.execute("ROLLBACK")
+
+
 def stale_accounts(
     connection: sqlite3.Connection,
     config: MachinesConfig,
@@ -514,7 +531,10 @@ def stale_accounts(
     *,
     refused_harnesses: Collection[str] = (),
 ) -> list[StaleAccount]:
-    live = live_settings.peek(connection)
+    with _read_snapshot(connection):
+        live = live_settings.peek(connection)
+        status_by_pair = {(status.account, status.device): status for status in read_statuses(connection)}
+        stored_rows = usage_readings.stored(connection) or ()
     effective = live.placement_config(config) if live is not None else config
     refused = frozenset(refused_harnesses)
     candidates: dict[tuple[str, str], str] = {}
@@ -532,9 +552,8 @@ def stale_accounts(
                     continue
                 candidates.setdefault((account_id, device.name), harness)
 
-    status_by_pair = {(status.account, status.device): status for status in read_statuses(connection)}
     live_by_pair: dict[tuple[str, str], float] = {}
-    for srow in usage_readings.stored(connection) or ():
+    for srow in stored_rows:
         reading = srow.reading()
         if reading is None or reading.used is None:
             continue
