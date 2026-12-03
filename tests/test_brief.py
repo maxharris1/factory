@@ -12,6 +12,7 @@ import pytest
 
 from lib.brief import KINDS, BriefError, brief_kind, render_brief
 from lib.brief.rules import CONTRADICTIONS
+from lib.brief.skills import pinned_paths
 from lib.factory_md import CONTEXT_LIMIT, FactoryContext, parse_factory_context
 from lib.handoff import parse_header_line
 from lib.queue import Job, JobRequest
@@ -22,6 +23,7 @@ from tests.regenerate_brief_snapshots import (
     HEAD,
     UPDATE,
     _job,
+    evidence_bundle,
     render_snapshot,
 )
 
@@ -874,3 +876,91 @@ def test_round_one_update_brief_uses_update_check_mode_with_no_full_or_blast_rad
     assert "blast-radius" not in text
     assert "interrogate/SKILL.md" not in text
     assert "blast-radius/SKILL.md" not in text
+
+
+def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
+    pstack = f"{FACTORY_ROOT}/skills/pstack"
+    factory = f"{FACTORY_ROOT}/skills/factory"
+    kit = f"{FACTORY_ROOT}/skills/cursor-team-kit"
+
+    plan_brief = render_brief(job("plan", "claude"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    plan_paths = pinned_paths(plan_brief)
+    assert plan_paths == (
+        f"{factory}/factory-builder/SKILL.md",
+        f"{pstack}/skills/poteto-mode/SKILL.md",
+        f"{pstack}/skills/figure-it-out/SKILL.md",
+        f"{pstack}/skills/poteto-mode/playbooks/feature.md",
+        f"{pstack}/skills/how/SKILL.md",
+        f"{pstack}/skills/architect/SKILL.md",
+        f"{pstack}/docs/harness/claude-code.md",
+    )
+    for excluded in (
+        "deslop",
+        "no-comments",
+        "principle-prove-it-works",
+        "tdd",
+        "opening-a-pr",
+        "comment-sicko",
+        "poteto-agent",
+    ):
+        assert not any(excluded in path for path in plan_paths), (excluded, plan_paths)
+
+    expected_build_fix = (
+        f"{factory}/factory-builder/SKILL.md",
+        f"{pstack}/skills/poteto-mode/SKILL.md",
+        f"{pstack}/skills/figure-it-out/SKILL.md",
+        f"{pstack}/skills/poteto-mode/playbooks/feature.md",
+        f"{pstack}/skills/tdd/SKILL.md",
+        f"{pstack}/skills/poteto-mode/playbooks/opening-a-pr.md",
+        f"{kit}/deslop/SKILL.md",
+        f"{pstack}/skills/principle-prove-it-works/SKILL.md",
+        f"{pstack}/skills/no-comments/SKILL.md",
+        f"{pstack}/agents/comment-sicko.md",
+        f"{pstack}/agents/poteto-agent.md",
+        f"{pstack}/docs/harness/claude-code.md",
+    )
+    for action, extra in (
+        ("build", {}),
+        ("fix", {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7"}),
+    ):
+        rendered = render_brief(job(action, "claude", **extra), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+        assert pinned_paths(rendered) == expected_build_fix
+
+    full_review = render_brief(
+        job("review", "codex", round="1/3"), bot="codex-bot", factory_root=FACTORY_ROOT, context=None
+    )
+    full_paths = pinned_paths(full_review)
+    assert full_paths == (
+        f"{factory}/factory-reviewer/SKILL.md",
+        f"{pstack}/skills/poteto-mode/SKILL.md",
+        f"{pstack}/skills/interrogate/SKILL.md",
+        f"{pstack}/skills/blast-radius/SKILL.md",
+        f"{factory}/harness/codex.md",
+    )
+    for excluded in ("arena", "shipping.md", "in-your-own-words"):
+        assert not any(excluded in path for path in full_paths), (excluded, full_paths)
+
+    expected_scoped_review = (
+        f"{factory}/factory-reviewer/SKILL.md",
+        f"{pstack}/skills/principle-prove-it-works/SKILL.md",
+        f"{factory}/harness/codex.md",
+    )
+    fix_check = render_brief(
+        job("review", "codex", round="2/3", evidence=evidence_bundle(2)),
+        bot="codex-bot",
+        factory_root=FACTORY_ROOT,
+        context=None,
+    )
+    update_check = render_brief(
+        job("review", "codex", round="1/3", **UPDATE),
+        bot="codex-bot",
+        factory_root=FACTORY_ROOT,
+        context=None,
+    )
+    for scoped_brief in (fix_check, update_check):
+        scoped_paths = pinned_paths(scoped_brief)
+        assert scoped_paths == expected_scoped_review
+        for excluded in ("poteto-mode", "interrogate", "blast-radius", "arena", "shipping.md", "in-your-own-words"):
+            assert not any(excluded in path for path in scoped_paths), (excluded, scoped_paths)
+    assert plan_paths != expected_build_fix
+    assert full_paths != expected_scoped_review

@@ -12,8 +12,9 @@ from lib.brief import render_brief
 from lib.brief.skills import (
     ACTION_FILES,
     PLAYBOOKS,
-    REVIEWER_CORE_FILES,
-    REVIEWER_FILES,
+    REVIEWER_FULL_FILES,
+    REVIEWER_SCOPED_FILES,
+    SKILL_SCOPES,
     builder_files,
     resolve,
 )
@@ -80,7 +81,7 @@ def test_the_router_comes_first_and_the_adapter_follows_the_harness() -> None:
     assert f"{FACTORY_ROOT}/skills/factory/harness/codex.md" in codex
     assert f"{FACTORY_ROOT}/skills/factory/harness/codex.md" not in claude
     assert len(claude) == len(builder_files("build", None)) + 1
-    assert len(review) == len(REVIEWER_FILES) + 1
+    assert len(review) == len(REVIEWER_FULL_FILES) + 1
 
 
 def _skills_prose(text: str) -> str:
@@ -390,11 +391,20 @@ def test_build_and_fix_briefs_name_tdd_and_plans_name_how_and_architect(
 
 
 def test_every_playbook_and_action_file_is_pinned() -> None:
-    pinned = load_pin(ROOT).hashes()
-    for item in (*PLAYBOOKS.values(), *(entry for row in ACTION_FILES.values() for entry in row)):
-        assert item.section == "files"
-        assert item.rel in pinned, item.rel
-        assert (ROOT / "skills" / "pstack" / item.rel).is_file()
+    pin = load_pin(ROOT)
+    pinned = {"files": pin.hashes(), "factory": pin.factory_hashes(), "kit": pin.kit_hashes()}
+    dirs = {
+        "files": ROOT / "skills" / "pstack",
+        "factory": ROOT / "skills" / "factory",
+        "kit": ROOT / "skills" / "cursor-team-kit",
+    }
+    for item in (
+        *PLAYBOOKS.values(),
+        *(entry for row in ACTION_FILES.values() for entry in row),
+        *(entry for scope in SKILL_SCOPES.values() for entry in (*scope.before_playbook, *scope.after_playbook)),
+    ):
+        assert item.rel in pinned[item.section], (item.section, item.rel)
+        assert (dirs[item.section] / item.rel).is_file(), item.path
 
 
 @pytest.mark.parametrize(("dropped", "path"), [("skills/how/SKILL.md", HOW), ("skills/architect/SKILL.md", ARCHITECT)])
@@ -428,16 +438,34 @@ def test_the_type_comes_only_from_the_briefs_header_lines(brief_text: str, expec
 
 INTERROGATE = f"{PSTACK}/interrogate/SKILL.md"
 BLAST_RADIUS = f"{PSTACK}/blast-radius/SKILL.md"
+POTETO_MODE = f"{PSTACK}/poteto-mode/SKILL.md"
+PROVE_IT_WORKS = f"{PSTACK}/principle-prove-it-works/SKILL.md"
 
 
 def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_full() -> None:
     full = resolve("reviewer", "codex-bot", FACTORY_ROOT)
-    scoped = resolve("reviewer", "codex-bot", FACTORY_ROOT, full_review=False)
-    assert not isinstance(full, str) and not isinstance(scoped, str)
-    assert len(full.paths) == len(REVIEWER_FILES) + 1
-    assert INTERROGATE in full.paths and BLAST_RADIUS in full.paths
-    assert len(scoped.paths) == len(REVIEWER_CORE_FILES) + 1
-    assert INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
+    assert not isinstance(full, str)
+    assert len(full.paths) == len(REVIEWER_FULL_FILES) + 1
+    assert POTETO_MODE in full.paths and INTERROGATE in full.paths and BLAST_RADIUS in full.paths
+
+    for mode in ("fix-check", "update-check"):
+        scoped = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode=mode)
+        assert not isinstance(scoped, str)
+        assert len(scoped.paths) == len(REVIEWER_SCOPED_FILES) + 1
+        assert PROVE_IT_WORKS in scoped.paths
+        assert POTETO_MODE not in scoped.paths
+        assert INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
+
+    unknown_mode = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="unknown-mode")
+    assert isinstance(unknown_mode, str) and "unknown skill scope" in unknown_mode
+    empty_mode = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="")
+    assert isinstance(empty_mode, str) and "unknown skill scope" in empty_mode
+    unknown_action = resolve("builder", "claude-bot", FACTORY_ROOT, action="unknown-action")
+    assert isinstance(unknown_action, str) and "unknown skill scope" in unknown_action
+    unknown_builder_mode = resolve("builder", "claude-bot", FACTORY_ROOT, action="build", mode="full")
+    assert isinstance(unknown_builder_mode, str) and "unknown skill scope" in unknown_builder_mode
+    unknown_role = resolve("qa", "claude-bot", FACTORY_ROOT)
+    assert isinstance(unknown_role, str)
 
 
 def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() -> None:
@@ -448,11 +476,14 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
 
     update_named = _named(_brief("review", "codex", {"round": "1/3", **UPDATE}))
     assert INTERROGATE not in update_named and BLAST_RADIUS not in update_named
+    assert POTETO_MODE not in update_named
     assert f"{FACTORY_ROOT}/skills/factory/factory-reviewer/SKILL.md" in update_named
-    assert f"{PSTACK}/poteto-mode/SKILL.md" in update_named
+    assert PROVE_IT_WORKS in update_named
 
     fix_evidence_named = _named(_brief("review", "codex", {"round": "2/3", "evidence": evidence_bundle(2)}))
     assert INTERROGATE not in fix_evidence_named and BLAST_RADIUS not in fix_evidence_named
+    assert POTETO_MODE not in fix_evidence_named
+    assert PROVE_IT_WORKS in fix_evidence_named
 
     fix_user_impact_named = _named(
         render_brief(
@@ -463,9 +494,11 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
         )
     )
     assert INTERROGATE not in fix_user_impact_named and BLAST_RADIUS not in fix_user_impact_named
+    assert POTETO_MODE not in fix_user_impact_named
+    assert PROVE_IT_WORKS in fix_user_impact_named
 
     full_round_one = _named(_brief("review", "codex", {"round": "1/3"}))
-    assert INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
+    assert POTETO_MODE in full_round_one and INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
 
     full_rebased = _named(
         _brief(
@@ -478,4 +511,4 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
             },
         )
     )
-    assert INTERROGATE in full_rebased and BLAST_RADIUS in full_rebased
+    assert POTETO_MODE in full_rebased and INTERROGATE in full_rebased and BLAST_RADIUS in full_rebased

@@ -5,9 +5,9 @@ description: Route a factory plan, build or fix job through pstack. The builder 
 
 # Factory builder
 
-Read `<pstack>/skills/poteto-mode/SKILL.md` in full, then the playbook it picks, at the absolute paths the brief gives. `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`, never the job's worktree. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`.
+Read `<pstack>/skills/poteto-mode/SKILL.md` in full, then the playbook it picks, at the absolute paths the brief gives. `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`, never the job's worktree. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
 
-This skill routes to pstack and never replaces it. The brief wins over this skill where the two differ.
+This skill routes to pstack and never replaces it. In headless factory mode, the brief and this router take precedence over interactive IDE triggers in vendored pstack skills: never invoke `arena` bakeoffs, `shipping.md`, `in-your-own-words`, or `AskQuestion` when operating as a factory worker. The brief wins over this skill where the two differ.
 
 ## Role
 
@@ -56,4 +56,5 @@ Each row is a step a headless job cannot take.
 | `<pstack>/skills/poteto-mode/playbooks/opening-a-pr.md`, "Open every PR ready, never as a draft." | Edit the feeder's draft PR and never mark it ready | The feeder opens the PR before any work exists. The poller marks it ready on APPROVE. |
 | `<pstack>/skills/poteto-mode/playbooks/opening-a-pr.md`, "Work from a git worktree off main." | Work in the job's worktree on the ticket branch. A helper that edits files gets its own worktree. | `orch job run` already made the checkout, and the branch has one writer. |
 | `<pstack>/skills/poteto-mode/playbooks/autopilot-full.md`, "babysits to green per `playbooks/babysit.md`, and merges once steps 4 and 5 clear it." | Stop at the handoff. Never babysit, merge or wait on CI. | The poller watches CI, queues fix jobs and merges. |
+| `<pstack>/skills/poteto-mode/SKILL.md`, "Use **arena** for design or code bakeoffs with base selection and grafting." | Never run `arena` bakeoffs; follow the brief's single-branch workflow. | Headless factory jobs work on one PR branch without an interactive IDE operator to pick or graft bakeoff winners. |
 | `<pstack>/skills/figure-it-out/SKILL.md`, "but a multi-hour run earns one checkpoint." | The plan handoff is the checkpoint. A build job goes on without another. | Max reads the plan before `go`, and the brief's wall-clock budget bounds the run. |

@@ -30,6 +30,7 @@ REQUIRED_PATHS = {
         "skills/poteto-mode/SKILL.md",
         "skills/interrogate/SKILL.md",
         "skills/blast-radius/SKILL.md",
+        "skills/principle-prove-it-works/SKILL.md",
         "skills/poteto-mode/playbooks/autopilot-full.md",
         "skills/poteto-mode/playbooks/shipping.md",
         "docs/harness/claude-code.md",
@@ -260,3 +261,33 @@ def test_every_named_kit_file_is_in_the_pin(rel: Path) -> None:
     for ref in sorted({ref.rstrip(".,;:)") for ref in KIT_REF.findall(read(rel))}):
         assert ref in pinned, f"{rel} names <kit>/{ref}, which is not in skills/skills.lock"
         assert (ROOT / "skills" / "cursor-team-kit" / ref).is_file(), f"<kit>/{ref} is not on disk"
+
+
+FACTORY_HARNESS_ADAPTERS = (
+    "harness/codex.md",
+    "harness/cursor.md",
+    "harness/gemini.md",
+)
+
+
+@pytest.mark.parametrize("rel", [BUILDER, REVIEWER], ids=str)
+def test_routers_register_all_factory_harness_adapters_and_pin_them(rel: Path) -> None:
+    text = read(rel)
+    pinned = load_pin(ROOT).factory_hashes()
+    for adapter in FACTORY_HARNESS_ADAPTERS:
+        full_path = f"skills/factory/{adapter}"
+        assert full_path in text, f"{rel} does not register {full_path}"
+        assert (ROOT / full_path).is_file(), f"{full_path} is not on disk"
+        assert adapter in pinned, f"{adapter} is not in skills/skills.lock"
+
+
+@pytest.mark.parametrize("rel", [BUILDER, REVIEWER], ids=str)
+def test_routers_state_headless_mode_precedence_and_forbid_interactive_ide_skills(rel: Path) -> None:
+    text = collapse(read(rel))
+    assert "headless" in text.lower(), f"{rel} does not state headless-mode precedence"
+    for forbidden in ("arena", "shipping.md", "in-your-own-words", "AskQuestion"):
+        assert forbidden in text, f"{rel} does not explicitly forbid {forbidden}"
+    assert any(
+        "Use **arena** for design or code bakeoffs with base selection and grafting." in row[0]
+        for row in mapping_rows(rel)
+    ), f"{rel} mapping table does not override the arena trigger"
