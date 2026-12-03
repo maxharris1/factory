@@ -485,10 +485,12 @@ class RebaseMixin:
         ).fetchone()
         if row is None or row["workflow_state"] not in REBASE_FROM:
             return "rejected-rebase-state", False
-        cleared = {}
+        cleared: dict[str, object] = {}
         if row["workflow_state"] in LEAVES_MERGE_QUEUE:
             cleared = {name: row[name] for name in APPROVAL}
             self._clear_approval(connection, ticket, "rebase")
+        elif row["workflow_state"] == "handed-off":
+            cleared = _snapshot_handoff_approval(connection, ticket.repo, ticket.ticket_id)
         if _harness_job_active(connection, key):
             return "rejected-rebase-job-active", False
         self._queue_rebase_fix(

@@ -314,3 +314,36 @@ def test_linear_first_observed_merge_cancels_stale_head_qa_when_newer_head_merge
     assert board.state("AUT-42")["workflow_state"] == "merged"
     assert board.state("AUT-42")["merged_head"] == sha(2)
     assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(1), "cancelled")]
+
+
+def test_first_merged_observation_without_head_does_not_infer_fallback_and_cancels_qa(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, ship="handoff")
+    board.factory = replace(board.factory, qa=qa_config(gate="report"))
+    pr = board.open("42", sha(2))
+    board.ready(pr, sha(2), body=scenarios("qa-1"))
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status) "
+            "VALUES (?, '42', 'approve-1', ?, 'handoff', 'completed')",
+            (REPO.lower(), sha(1)),
+        )
+        connection.execute(
+            "INSERT INTO approval_carries (repo, ticket_id, from_head, to_head, carried_at) "
+            "VALUES (?, '42', ?, ?, 10.0)",
+            (REPO.lower(), sha(1), sha(2)),
+        )
+        connection.commit()
+    snapshot = board.snapshot(pr)
+    board.dispatcher.qa.enqueue(
+        snapshot, snapshot.comments[-1], head=sha(2), review_round=1, trigger="approve"
+    )
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(2), "queued")]
+
+    board.dispatcher._polled.clear()
+    board.dispatcher.record_terminal(REPO, "42", "merged", None)
+
+    assert board.state("42")["workflow_state"] == "merged"
+    assert board.state("42")["merged_head"] is None
+    assert [(job["head"], job["state"]) for job in board.jobs("qa")] == [(sha(2), "cancelled")]

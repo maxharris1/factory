@@ -212,6 +212,9 @@ def test_rebase_on_handed_off_under_cap_is_not_a_reopen(tmp_path: Path) -> None:
         "from_state": "handed-off",
         "from_head": HEADS[2],
         "round": spent[1],
+        "handoff_approve_comment_id": "approve-2/3",
+        "handoff_approved_head": HEADS[2],
+        "handoff_review_round": 2,
     }
 
 
