@@ -29,7 +29,12 @@ Every long-running part writes one heartbeat row every BEAT_SECONDS (15):
   the held record (#934), so the row is up from the listener's own 405 like
   any reachable tunnel;
 * `signin-broker`: `orch accounts signin-broker`, expected only when
-  orch.yml sets `dashboard.settings.relay`.
+  orch.yml sets `dashboard.settings.relay`;
+* `settings-apply`: `orch settings apply` passes, stored in the one-row
+  `settings_apply` table (the one non-heartbeat table storing sanitized,
+  redacted free text); emitted as a down component after
+  SETTINGS_APPLY_DOWN_FAILURES consecutive failed passes until an ok pass
+  clears it.
 
 A row (`_COLUMNS`) is one per process: the key holds the pid, so one waiter
 exiting never removes another's row. Every value is an allowlisted name, a
@@ -205,9 +210,30 @@ DASHBOARD = "dashboard"
 DASHBOARD_PUSH = "dashboard-push"
 DEVICE_PROBE = "device-probe"
 SIGNIN_BROKER = "signin-broker"
-COMPONENTS = (POLLER, WAITER, LISTENER, TUNNEL, DASHBOARD, DASHBOARD_PUSH, DEVICE_PROBE, SIGNIN_BROKER)
+SETTINGS_APPLY = "settings-apply"
+COMPONENTS = (
+    POLLER, WAITER, LISTENER, TUNNEL, DASHBOARD, DASHBOARD_PUSH, DEVICE_PROBE, SIGNIN_BROKER,
+    SETTINGS_APPLY,
+)
 # Checks of a target, not liveness of a process: the newest check decides.
 CHECKS = (DEVICE_PROBE, TUNNEL, DASHBOARD_PUSH)
+
+SETTINGS_APPLY_TABLE = "settings_apply"
+SETTINGS_APPLY_SECONDS = 120.0
+SETTINGS_APPLY_DOWN_FAILURES = 2
+SETTINGS_APPLY_REASON_MAX = 160
+_SETTINGS_APPLY_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {SETTINGS_APPLY_TABLE} (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    status TEXT NOT NULL CHECK (status IN ('ok', 'error')),
+    at REAL NOT NULL,
+    failures INTEGER NOT NULL CHECK (failures >= 0),
+    failing_since REAL,
+    last_ok_at REAL,
+    reason TEXT NOT NULL DEFAULT ''
+)
+"""
+_SETTINGS_APPLY_REASON_DISALLOWED = re.compile(r"[^A-Za-z0-9 ._:/()=,;-]")
 
 UP = "up"
 STALE = "stale"
@@ -417,6 +443,27 @@ def share_sidecars(path: Path) -> None:
             pass
 
 
+@dataclass(frozen=True)
+class SettingsApplyStatus:
+    status: str
+    at: float
+    failures: int
+    failing_since: float | None
+    last_ok_at: float | None
+    reason: str
+
+
+def _settings_apply_reason(reason: str) -> str:
+    if not reason:
+        return ""
+    from lib.dashboard import redact
+
+    redacted = redact(reason)
+    collapsed = " ".join(redacted.split())
+    cleaned = _SETTINGS_APPLY_REASON_DISALLOWED.sub("", collapsed)
+    return " ".join(cleaned.split())[:SETTINGS_APPLY_REASON_MAX].rstrip()
+
+
 class HealthStore:
     """Writes heartbeat rows to the health file beside `db`, for `devices` only."""
 
@@ -453,6 +500,7 @@ class HealthStore:
         with connection:
             connection.execute(_SCHEMA)
             connection.execute(_DISK_SCHEMA)
+            connection.execute(_SETTINGS_APPLY_SCHEMA)
             have = {row[1] for row in connection.execute(f"PRAGMA table_info({TABLE})")}
             for column, kind in _ADDED.items():
                 if column not in have:
@@ -573,6 +621,46 @@ class HealthStore:
         finally:
             connection.close()
 
+    def record_settings_apply(
+        self,
+        *,
+        ok: bool,
+        reason: str = "",
+        now: float | None = None,
+        busy: float = BUSY_SECONDS,
+    ) -> None:
+        at = float(self.clock() if now is None else now)
+        if not math.isfinite(at):
+            raise HealthError("at must be a finite number")
+        if ok:
+            self._write(
+                f"INSERT INTO {SETTINGS_APPLY_TABLE} "
+                "(id, status, at, failures, failing_since, last_ok_at, reason) "
+                "VALUES (1, 'ok', ?, 0, NULL, ?, '') "
+                "ON CONFLICT (id) DO UPDATE SET "
+                "status = 'ok', at = excluded.at, failures = 0, failing_since = NULL, "
+                "last_ok_at = excluded.last_ok_at, reason = ''",
+                (at, at),
+                busy=busy,
+            )
+            return
+        cleaned = _settings_apply_reason(reason)
+        self._write(
+            f"INSERT INTO {SETTINGS_APPLY_TABLE} "
+            "(id, status, at, failures, failing_since, last_ok_at, reason) "
+            "VALUES (1, 'error', ?, 1, ?, NULL, ?) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            "status = 'error', at = excluded.at, "
+            f"failures = CASE WHEN {SETTINGS_APPLY_TABLE}.status = 'error' "
+            f"THEN {SETTINGS_APPLY_TABLE}.failures + 1 ELSE 1 END, "
+            f"failing_since = CASE WHEN {SETTINGS_APPLY_TABLE}.status = 'error' "
+            f"THEN COALESCE({SETTINGS_APPLY_TABLE}.failing_since, excluded.failing_since) "
+            "ELSE excluded.failing_since END, "
+            "reason = excluded.reason",
+            (at, at, cleaned),
+            busy=busy,
+        )
+
     def stop(self, component: str, device: str, *, bot: str = "", pid: int) -> None:
         """Mark this process's row stopped (a clean exit)."""
         self._write(
@@ -592,6 +680,8 @@ class HealthStore:
         """Remove a retired component's rows (`orch health forget`)."""
         if component not in COMPONENTS:
             raise HealthError(f"unknown component {component!r}")
+        if component == SETTINGS_APPLY:
+            return self._write(f"DELETE FROM {SETTINGS_APPLY_TABLE}", ())
         sql = f"DELETE FROM {TABLE} WHERE component = ?"
         params: list = [component]
         if device is not None:
@@ -799,6 +889,22 @@ def _failure(exc: Exception) -> str:
 def push_result(db: Path, ok: bool, *, interval: float, log: Log = _stderr) -> bool:
     """`orch poll`'s record of one finished dashboard push (#106)."""
     return beat_once(db, DASHBOARD_PUSH, interval=interval, log=log, ok=ok)
+
+
+def record_settings_apply(
+    db: Path,
+    *,
+    ok: bool,
+    reason: str = "",
+    now: float | None = None,
+    log: Log = _stderr,
+) -> bool:
+    try:
+        HealthStore(db, devices=()).record_settings_apply(ok=ok, reason=reason, now=now)
+        return True
+    except Exception as exc:
+        log(f"health: settings-apply status not recorded: {_failure(exc)}")
+        return False
 
 
 # --- the device probe -------------------------------------------------------------------
@@ -1155,6 +1261,52 @@ def read_heartbeats(db: Path) -> tuple[Heartbeat, ...] | None:
     return tuple(result)
 
 
+def _finite_real(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    real = float(value)
+    return real if math.isfinite(real) else None
+
+
+def read_settings_apply(db: Path) -> SettingsApplyStatus | None:
+    path = health_path(db)
+    if not path.is_file():
+        return None
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_SECONDS
+    )
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        try:
+            row = connection.execute(
+                f"SELECT status, at, failures, failing_since, last_ok_at, reason "
+                f"FROM {SETTINGS_APPLY_TABLE} WHERE id = 1"
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    status, at_raw, failures, failing_raw, last_ok_raw, reason = row
+    at = _finite_real(at_raw)
+    failing_since = None if failing_raw is None else _finite_real(failing_raw)
+    last_ok_at = None if last_ok_raw is None else _finite_real(last_ok_raw)
+    if (
+        status not in ("ok", "error")
+        or at is None
+        or type(failures) is not int
+        or failures < 0
+        or (failing_raw is not None and failing_since is None)
+        or (last_ok_raw is not None and last_ok_at is None)
+        or not isinstance(reason, str)
+    ):
+        return None
+    return SettingsApplyStatus(status, at, failures, failing_since, last_ok_at, reason)
+
+
 def classify(row: Heartbeat, now: float, uptime: Uptime | None = None) -> tuple[str, str]:
     """(state, reason): up, stale or down by the age of the last beat (`_age`),
     down when it came from an earlier boot; a poller that beats while one cycle runs past SLOW_CYCLE_SECONDS is stale."""
@@ -1389,6 +1541,8 @@ def expected_components(machines: MachinesConfig | None, orch: OrchConfig | None
             slots.append(Slot(DASHBOARD, (host,)))
         else:
             covers.add(DASHBOARD_PUSH)
+        if orch.dashboard.settings is None:
+            covers.add(SETTINGS_APPLY)
         if orch.dashboard.settings is not None and orch.dashboard.settings.relay is not None:
             slots.append(Slot(SIGNIN_BROKER, (host,)))
     return Expected(tuple(slots), frozenset(covers))
@@ -1453,6 +1607,7 @@ def build_report(
     tunnel_held_since: float | None = None,
     tunnel_alert_seconds: float | None = None,
     uptime: Uptime | None = None,
+    settings_apply: SettingsApplyStatus | None = None,
 ) -> HealthReport:
     """Classify every row and flag queued jobs no live waiter can take.
 
@@ -1470,7 +1625,12 @@ def build_report(
     is the reader's boot and monotonic clock at `now` (`_age`)."""
     checkout = checkout_version
     checkouts = tuple(devices)
-    if rows is None and not tunnel_held:
+    settings_down = (
+        settings_apply is not None
+        and settings_apply.status == "error"
+        and settings_apply.failures >= SETTINGS_APPLY_DOWN_FAILURES
+    )
+    if rows is None and not tunnel_held and not settings_down:
         return HealthReport(known=False, code_version=checkout, devices=checkouts)
     registry = expected if expected is not None else Expected(
         (Slot(POLLER, (DEFAULT_ORCH_HOST,)),), frozenset({POLLER}))
@@ -1512,6 +1672,32 @@ def build_report(
     components = [replace(c, state=DOWN, reason=f"device {unreachable[c.device].reason}")
                   if c.component == WAITER and c.state != DOWN and c.device in unreachable else c
                   for c in components]
+    if settings_down:
+        host = next((s.devices[0] for s in registry.slots if s.component == POLLER and s.devices),
+                    DEFAULT_ORCH_HOST)
+        n = settings_apply.failures
+        reason_text = (
+            f"{n} failed passes in a row: {settings_apply.reason}"
+            if settings_apply.reason
+            else f"{n} failed passes in a row"
+        )
+        components.append(
+            Component(
+                SETTINGS_APPLY,
+                host,
+                "",
+                None,
+                DOWN,
+                reason_text,
+                last_seen=settings_apply.last_ok_at,
+                started_at=None,
+                version="unknown",
+                interval=SETTINGS_APPLY_SECONDS,
+                configured=registry.wants(SETTINGS_APPLY, host, ""),
+                down_since=settings_apply.failing_since,
+                checked_at=settings_apply.at,
+            )
+        )
     components.sort(key=lambda c: (COMPONENTS.index(c.component), c.bot, c.device))
     jobs: dict[str, list[str]] = {}
     for job_id, recipient in queued:
@@ -1574,6 +1760,7 @@ def load_report(
     disk = expected_disk(read_disk(db), machines, now)
     try:
         rows = read_heartbeats(db)
+        settings_apply = read_settings_apply(db)
     except (sqlite3.Error, OSError) as exc:
         return HealthReport(known=False, error=f"cannot read {health_path(db).name}: {type(exc).__name__}",
                             code_version=factory_version(), devices=devices, disk=disk)
@@ -1584,7 +1771,7 @@ def load_report(
                           checkout_version=factory_version(), devices=devices,
                           tunnel_held=held, tunnel_held_since=held_since,
                           tunnel_alert_seconds=None if webhook is None else webhook.tunnel_alert_minutes * 60,
-                          uptime=uptime)
+                          uptime=uptime, settings_apply=settings_apply)
     return replace(report, disk=disk)
 
 

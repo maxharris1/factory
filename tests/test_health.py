@@ -28,6 +28,7 @@ from lib import health
 from lib.cli import main as cli_main
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import NAV_PAGES, render_pages
+from lib.dashboard_pages import system
 from lib.linear_webhook import WebhookApp, make_server
 from lib.machines_yml import load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -2889,3 +2890,70 @@ def test_a_poller_restart_keeps_a_device_outage_clock(tmp_path: Path) -> None:
     clock[0] = NOW + 1500
     writer.beat("device-probe", "pc", pid=102, interval=60.0, started_at=NOW + 961)
     assert attention_at(1500) == []
+
+
+def test_settings_apply_is_not_configured_without_a_settings_block(clean) -> None:
+    db, args = clean
+    assert health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW - 120)
+    assert health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW)
+
+    report = health.load_report(db, NOW, orch=orch(settings=None))
+    item = next(c for c in report.components if c.component == health.SETTINGS_APPLY)
+    assert (item.state, item.configured) == (health.DOWN, False)
+    assert report.down == ()
+    assert system.broken_items(health.report_json(report, NOW)) == []
+
+    code, text = run_health(args)
+    assert code == 0, text
+    assert "settings-apply @ box down" in text
+    assert "(not configured)" in text
+
+
+def test_settings_apply_one_failure_adds_no_row_and_recovers(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    store(db, NOW).beat("poller", "box", pid=101, version="unknown")
+
+    assert health.record_settings_apply(db, ok=False, reason="first error", now=NOW - 600)
+    assert health.read_settings_apply(db) == health.SettingsApplyStatus(
+        "error", NOW - 600, 1, NOW - 600, None, "first error"
+    )
+    report = health.load_report(db, NOW)
+    assert not any(c.component == health.SETTINGS_APPLY for c in report.components)
+    assert report.down == ()
+
+    assert health.record_settings_apply(db, ok=True, now=NOW - 300)
+    assert health.read_settings_apply(db) == health.SettingsApplyStatus(
+        "ok", NOW - 300, 0, None, NOW - 300, ""
+    )
+
+    assert health.record_settings_apply(db, ok=False, reason="err one", now=NOW - 120)
+    assert health.read_settings_apply(db) == health.SettingsApplyStatus(
+        "error", NOW - 120, 1, NOW - 120, NOW - 300, "err one"
+    )
+    assert not any(c.component == health.SETTINGS_APPLY for c in health.load_report(db, NOW).components)
+
+    assert health.record_settings_apply(db, ok=False, reason="err two", now=NOW - 10)
+    assert health.read_settings_apply(db) == health.SettingsApplyStatus(
+        "error", NOW - 10, 2, NOW - 120, NOW - 300, "err two"
+    )
+    down = next(c for c in health.load_report(db, NOW).components if c.component == health.SETTINGS_APPLY)
+    assert (down.state, down.configured, down.last_seen, down.down_since, down.checked_at) == (
+        health.DOWN, True, NOW - 300, NOW - 120, NOW - 10
+    )
+    assert down.reason == "2 failed passes in a row: err two"
+
+    assert health.record_settings_apply(db, ok=True, now=NOW)
+    assert health.read_settings_apply(db) == health.SettingsApplyStatus("ok", NOW, 0, None, NOW, "")
+    recovered = health.load_report(db, NOW)
+    assert not any(c.component == health.SETTINGS_APPLY for c in recovered.components)
+    assert recovered.down == ()
+
+    assert cli_main(["health", "forget", "settings-apply", "--db", str(db)]) == 0
+    assert health.read_settings_apply(db) is None
+
+    old_dir = tmp_path / "older"
+    old_dir.mkdir()
+    old_db = old_dir / "orch.db"
+    with sqlite3.connect(health.health_path(old_db)) as connection:
+        connection.execute(health._SCHEMA)
+    assert health.read_settings_apply(old_db) is None
