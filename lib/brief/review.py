@@ -19,8 +19,23 @@ _MERGEABLE = " A merge conflict with the base is `mergeable: no` in the verdict,
 PSTACK_BAR = (
     "A problem the PR's base already has, whether trunk or the PR below it in a stack, doesn't block unless "
     "the PR copies it or newly reaches it. Only a bug a user would hit, a failed gate, or a wrong shipped doc "
-    "blocks, and everything else goes in a follow-up."
+    "blocks"
 )
+FOLLOWUP_SCOPE = (
+    "Use `[follow-up]` only for a concrete non-blocking bug, a missing edge-case test, "
+    "or architectural debt worth scheduling. Omit cosmetic naming, docstring and style-preference nits."
+)
+_UNCHANGED_CODE: dict[bool, tuple[str, str]] = {
+    False: (
+        "A new finding in code the delta did not change is `[minor]` unless it fails a criterion.",
+        "tag it `[minor]`.",
+    ),
+    True: (
+        "A new finding in code the delta did not change is not blocking unless it fails a criterion: "
+        "tag it `[follow-up]` only if it fits the follow-up bar, otherwise omit it.",
+        "tag it `[follow-up]` only if it fits the follow-up bar, otherwise omit it.",
+    ),
+}
 PSTACK_FIX_ROUND = (
     "Another full swarm runs only for new behavior, a redesign, or a large new diff. A rebase, a "
     "merge-conflict resolution, or a minor fix gets a single verifier at the new head"
@@ -140,7 +155,7 @@ def _url(value: object) -> str | None:
     return value if isinstance(value, str) and _URL.fullmatch(value) else None
 
 
-def _update_steps(facts: dict, base: str, head: str, unchanged_tag: str) -> list[str]:
+def _update_steps(facts: dict, base: str, head: str, unchanged_action: str) -> list[str]:
     update = facts["update"]
     last = update["last_reviewed_head"]
     merge = update["merge"]
@@ -156,8 +171,8 @@ def _update_steps(facts: dict, base: str, head: str, unchanged_tag: str) -> list
         f"The code at `{last}` was already reviewed and approved. This head brings `{base}` in by merge commit "
         f"`{merge}`. Review only how that merge resolved conflicts (`git show --remerge-diff {merge}`) and "
         f"whether the base changes break this PR: {evidence}, and use `git range-diff` "
-        f"where useful. A finding in code unchanged since `{last}` is not blocking: tag it "
-        + unchanged_tag
+        f"where useful. A finding in code unchanged since `{last}` is not blocking: "
+        + unchanged_action
         + (
             " " + _local_checks_required(facts)
             if facts["no_ci_base"]
@@ -226,13 +241,7 @@ def lead(facts: dict) -> Lead:
     mode_spec = REVIEW_MODES[mode]
     gate = mode_spec.gate
     read = mode_spec.read_prompt
-    delta_unchanged = "`[follow-up]`" if filing_active(facts) else "`[minor]`"
-    if user_impact:
-        unchanged_tag = "`[follow-up]`."
-    elif variant:
-        unchanged_tag = "`[minor]`, or `[follow-up]`."
-    else:
-        unchanged_tag = "`[minor]`."
+    delta_unchanged, update_unchanged = _UNCHANGED_CODE[filing_active(facts)]
     steps = [
         "Requirements first. Before the diff, tag each `ac-<n>` in the Ticket section below with one "
         "owner, `review` or `qa`, and mark it `met`, "
@@ -244,7 +253,7 @@ def lead(facts: dict) -> Lead:
         + _qa_owner(facts["qa_criteria"]),
         *([_qa_gate_step(facts["qa_gate"], facts["qa_criteria"] is not None)] if facts["qa_gate"] else []),
         *(
-            _update_steps(facts, base, head, unchanged_tag)
+            _update_steps(facts, base, head, update_unchanged)
             if facts["update"]
             else [
                 (
@@ -270,7 +279,7 @@ def lead(facts: dict) -> Lead:
                         "earlier unmet `ac-<n>`, say whether this head closes it. List each finding it closes as a "
                         "`[closed]` item in the form below. "
                         + _delta_line(facts["rebase"], head)
-                        + f"A new finding in code the delta did not change is {delta_unchanged} unless it fails a criterion."
+                        + delta_unchanged
                     ]
                     if later_round
                     else []
@@ -298,7 +307,8 @@ def lead(facts: dict) -> Lead:
             [
                 "Mark a finding `[follow-up]` instead of `[blocking]` when it breaks a rule an earlier round "
                 "already raised (a variant of it), sits in code this PR did not change in the last round, or is "
-                "an edge case outside the acceptance criteria. A real new failure still blocks at any round. "
+                "an edge case outside the acceptance criteria, provided it meets the follow-up bar (otherwise do not "
+                f"block on it). {FOLLOWUP_SCOPE} A real new failure still blocks at any round. "
                 "Each finding names the rule it breaks."
             ]
             if variant and not user_impact
@@ -360,11 +370,16 @@ def _local_checks_required(facts: dict) -> str:
 def _bar_step(variant: bool) -> str:
     return (
         "Blocking bar (factory.md `review.block_on: user-impact`). pstack's `autopilot-full.md` step 4 says: "
-        f'"{PSTACK_BAR}" So REVISE only for an unmet acceptance criterion, a failed gate (a test, check or build '
+        f'"{PSTACK_BAR}". So REVISE only for an unmet acceptance criterion, a failed gate (a test, check or build '
         "that fails on this head), a bug a user or the factory would hit in normal operation on a path this PR "
-        "changed, or a shipped doc this PR made wrong. Mark every other finding `[follow-up]`, not `[blocking]`. "
+        f"changed, or a shipped doc this PR made wrong. {FOLLOWUP_SCOPE} "
         "A problem the base already has does not block unless the PR copies it or newly reaches it."
-        + (" A variant of a rule an earlier round already raised is also `[follow-up]`." if variant else "")
+        + (
+            " A variant of a rule an earlier round already raised does not block; "
+            "tag it `[follow-up]` only if it fits those categories."
+            if variant
+            else ""
+        )
     )
 
 
@@ -401,7 +416,7 @@ def _retarget_overlap(rebase: dict | None, base: str) -> str:
 def _fix_check_step(
     rebase: dict | None,
     head: str,
-    unchanged_tag: str,
+    unchanged_rule: str,
     *,
     overlap_base: str | None = None,
 ) -> str:
@@ -411,8 +426,7 @@ def _fix_check_step(
         "a `[closed]` item in the form below. (b) Rerun the gates on this head: the tests for the files the fix "
         "touched, in a throwaway copy, and the CI result. (c) Read the fix delta for a bug the fix introduced. "
         + _delta_line(rebase, head)
-        + f"A new finding in code the delta did not change is {unchanged_tag} unless "
-        "it fails a criterion."
+        + unchanged_rule
         + (_retarget_overlap(rebase, overlap_base) if overlap_base is not None else "")
     )
 

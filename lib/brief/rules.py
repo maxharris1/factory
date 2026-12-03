@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from lib.brief.common import GH
-from lib.brief.review import filing_active
+from lib.brief.review import FOLLOWUP_SCOPE, filing_active
 from lib.brief.skills import deployed_path
 from lib.harness_env import TEST_WORKERS
 from lib.queue import Job
@@ -148,7 +148,7 @@ RULE_PHRASES = {
     "review-gate-retries": "Gate retries (CI red, then fix) are not review rounds.",
     "review-follow-ups": "a rule an earlier round already raised",
     "review-follow-ups-approve": "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;",
-    "review-user-impact-bar": "Mark every other finding `[follow-up]`, not `[blocking]`.",
+    "review-user-impact-bar": FOLLOWUP_SCOPE,
     "review-user-impact-approve": "A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`;",
     "review-ship-pinned": "Ship is pinned to the covered head. A reviewer never merges.",
     "review-agent-approval": "Another agent's approval is never treated as Max's.",
