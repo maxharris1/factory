@@ -877,9 +877,10 @@ class QuestionsMixin:
             return
         job, source = owed
         ticket = self._fresh_issue(ticket)
+        request = self._effective_review_request(ticket, replace(job.request, attempt=1))
         try:
             self._require_cross_family_review(
-                ticket, source.id, reviewer_harness=job.request.recipient
+                ticket, source.id, reviewer_harness=request.recipient
             )
         except RouteError as error:
             self._reject_route(ticket, error)
@@ -890,7 +891,7 @@ class QuestionsMixin:
                 connection,
                 ticket,
                 source,
-                replace(job.request, attempt=1),
+                request,
                 dedupe_key=f"{retry_prefix}{job.handoff_comment_id}",
             )
             connection.commit()

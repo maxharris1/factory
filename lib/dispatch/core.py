@@ -554,10 +554,10 @@ class DispatcherBase:
                 return self._stored_route(ticket, connection=owned)
         row = connection.execute(
             """
-            SELECT detail, recipient, source_comment_id FROM jobs
+            SELECT id, rowid, action, detail, recipient, source_comment_id, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('plan', 'build', 'fix') AND attempt = 1
-            ORDER BY created_at DESC, id DESC
+            ORDER BY created_at DESC, rowid DESC
             LIMIT 1
             """,
             (ticket.repo.lower(), ticket.ticket_id),
@@ -566,9 +566,9 @@ class DispatcherBase:
             return row
         reviews = connection.execute(
             """
-            SELECT detail, recipient, source_comment_id FROM jobs
+            SELECT id, rowid, action, detail, recipient, source_comment_id, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
-            ORDER BY created_at DESC, id DESC
+            ORDER BY created_at DESC, rowid DESC
             """,
             (ticket.repo.lower(), ticket.ticket_id),
         ).fetchall()
@@ -580,6 +580,8 @@ class DispatcherBase:
     def _builder_job_provenance(
         self,
         ticket: TrackedTicket,
+        row: sqlite3.Row,
+        harness: str,
         *,
         comment_id: str | None = None,
         connection: sqlite3.Connection | None = None,
@@ -587,26 +589,48 @@ class DispatcherBase:
         if connection is None:
             with self._connect() as owned:
                 return self._builder_job_provenance(
-                    ticket, comment_id=comment_id, connection=owned
+                    ticket, row, harness, comment_id=comment_id, connection=owned
                 )
+        retry_prefix = f"t6-retry:{row['id']}:"
         rows = connection.execute(
             """
             SELECT id, state, handoff_comment_id FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('build', 'fix', 'update-from-main')
+              AND recipient = ?
+              AND (
+                id = ?
+                OR substr(dedupe_key, 1, ?) = ?
+                OR (
+                  (action = 'update-from-main' OR (attempt > 1 AND substr(dedupe_key, 1, 6) = 'retry:'))
+                  AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                )
+              )
             ORDER BY
               CASE WHEN ? IS NOT NULL AND handoff_comment_id = ? THEN 1 ELSE 0 END DESC,
               CASE WHEN state = 'done' THEN 1 ELSE 0 END DESC,
               created_at DESC,
               rowid DESC
             """,
-            (ticket.repo.lower(), ticket.ticket_id, comment_id, comment_id),
+            (
+                ticket.repo.lower(),
+                ticket.ticket_id,
+                harness,
+                row["id"],
+                len(retry_prefix),
+                retry_prefix,
+                row["created_at"],
+                row["created_at"],
+                row["rowid"],
+                comment_id,
+                comment_id,
+            ),
         ).fetchall()
-        for row in rows:
-            found = exposure.read(connection, str(row["id"]))
+        for candidate in rows:
+            found = exposure.read(connection, str(candidate["id"]))
             if (
-                (comment_id is not None and row["handoff_comment_id"] == comment_id)
-                or row["state"] == "done"
+                (comment_id is not None and candidate["handoff_comment_id"] == comment_id)
+                or candidate["state"] == "done"
                 or found is not None
             ):
                 if found is None:
@@ -629,7 +653,7 @@ class DispatcherBase:
         effort = picks.builder.effort if picks is not None else None
         routed_model = picks.builder.model if picks is not None else None
         executed, has_exposure, observed = self._builder_job_provenance(
-            ticket, comment_id=comment_id, connection=connection
+            ticket, row, harness, comment_id=comment_id, connection=connection
         )
         if executed:
             if has_exposure:

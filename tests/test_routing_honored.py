@@ -1590,3 +1590,197 @@ def test_explicit_go_queued_cursor_build_survives_intermediate_poll_before_launc
 
     assert _queued(queue) == [("build", "cursor")]
     assert not _is_stuck(queue)
+
+
+def _legacy_cursor_reviewed_ticket(tmp_path: Path):
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(factory(), reviewer_harness="cursor", reviewer_model="gpt-5.4")
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("claude")
+    assert build is not None
+    queue.finish(build.id, owner="claude", handoff_comment_id="ready-1")
+    ready = comment("ready-1", _ready("claude"), author="claude-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=old)
+    )
+    review = queue.claim("cursor")
+    assert review is not None
+    queue.finish(review.id, owner="cursor", handoff_comment_id="verdict-1")
+    verdict = comment(
+        "verdict-1",
+        "<!-- orch:v1 kind=verdict from=cursor-bot role=reviewer "
+        f"round=1/3 head={HEAD} ac=met verdict=APPROVE risk=high -->\nApproved.\n",
+        author="cursor-login",
+        created_at=3,
+    )
+    return dispatcher, queue, (go, ready, verdict)
+
+
+def _review_jobs(queue: SQLiteJobQueue) -> list[tuple[str, str]]:
+    with queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT recipient, state FROM jobs WHERE action = 'review' ORDER BY rowid"
+        ).fetchall()
+    return [(row["recipient"], row["state"]) for row in rows]
+
+
+def _stuck_status(queue: SQLiteJobQueue) -> tuple[int, str | None]:
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT stuck, stuck_reason FROM ticket_state WHERE ticket_id = '42'"
+        ).fetchone()
+    return (0, None) if row is None else (int(row["stuck"]), row["stuck_reason"])
+
+
+def _harness_jobs(queue: SQLiteJobQueue) -> list[tuple[str, str, str]]:
+    with queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT action, recipient, state FROM jobs WHERE recipient != 'grok' ORDER BY rowid"
+        ).fetchall()
+    return [(row["action"], row["recipient"], row["state"]) for row in rows]
+
+
+def test_refused_legacy_cursor_review_requeues_valid_replacement_reviewer(
+    tmp_path: Path,
+) -> None:
+    dispatcher, queue, comments = _legacy_cursor_reviewed_ticket(tmp_path)
+    dispatcher.refused_harnesses = frozenset({"cursor"})
+    dispatcher.process(
+        ticket(*comments, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=factory())
+    )
+
+    assert _review_jobs(queue) == [("cursor", "done"), ("codex", "queued")]
+    assert not _is_stuck(queue)
+
+
+def test_refused_legacy_cursor_review_still_rejects_same_family_replacement(
+    tmp_path: Path,
+) -> None:
+    dispatcher, queue, comments = _legacy_cursor_reviewed_ticket(tmp_path)
+    dispatcher.refused_harnesses = frozenset({"cursor"})
+    same_family = replace(factory(), reviewer_harness="claude", reviewer_model=None)
+    dispatcher.process(
+        ticket(*comments, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=same_family)
+    )
+
+    assert _review_jobs(queue) == [("cursor", "done")]
+    assert _is_stuck(queue)
+
+
+def test_new_plan_route_survives_poll_with_older_running_build_exposure(
+    tmp_path: Path,
+) -> None:
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    go = comment(
+        "go-1", _go("builder=codex reviewer=claude "), author="grok-login", created_at=100
+    )
+    dispatcher.process(ticket(go))
+    build = queue.claim("codex")
+    assert build is not None
+    _record_launch_exposure(queue, build.id, ["codex", "--model", "gpt-5.4"], "codex")
+
+    now[0] = 110
+    plan = comment(
+        "plan-go",
+        _go("builder=claude reviewer=codex ").replace("state=building", "state=planning"),
+        author="grok-login",
+        created_at=110,
+    )
+    dispatcher.process(ticket(go, plan))
+    assert _harness_jobs(queue) == [("build", "codex", "running"), ("plan", "claude", "queued")]
+
+    dispatcher.process(ticket(go, plan))
+    assert _harness_jobs(queue) == [("build", "codex", "running"), ("plan", "claude", "queued")]
+    assert _stuck_status(queue) == (0, None)
+
+
+def test_new_same_harness_plan_route_ignores_older_build_and_obsolete_retry_exposure(
+    tmp_path: Path,
+) -> None:
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    old_cfg = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="gpt-5.4",
+        reviewer_harness="claude",
+        reviewer_model=None,
+    )
+    go = comment(
+        "go-1", _go("builder=cursor reviewer=claude "), author="grok-login", created_at=100
+    )
+    dispatcher.process(ticket(go, factory_config=old_cfg))
+    old_build = queue.claim("cursor")
+    assert old_build is not None
+    _record_launch_exposure(
+        queue, old_build.id, ["cursor-agent", "-p", "--model", "gpt-5.4", "-"], "cursor"
+    )
+
+    now[0] = 110
+    new_cfg = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="grok-4.7-xhigh",
+        reviewer_harness="codex",
+        reviewer_model=None,
+    )
+    plan = comment(
+        "plan-go",
+        _go("builder=cursor reviewer=codex ").replace("state=building", "state=planning"),
+        author="grok-login",
+        created_at=110,
+    )
+    dispatcher.process(ticket(go, plan, factory_config=new_cfg))
+    with queue.connect() as connection:
+        plan_row = connection.execute(
+            "SELECT id, state FROM jobs WHERE action = 'plan' AND source_comment_id = 'plan-go'"
+        ).fetchone()
+    assert plan_row is not None and plan_row["state"] == "queued"
+
+    now[0] = 120
+    queue.finish(old_build.id, owner="cursor", handoff_comment_id=None)
+    dispatcher.reconcile_jobs()
+    retry = queue.claim("cursor", excluded_job_ids={str(plan_row["id"])})
+    assert retry is not None
+    assert retry.request.attempt == 2
+    assert retry.dedupe_key.startswith(f"t6-retry:{old_build.id}:")
+    _record_launch_exposure(
+        queue, retry.id, ["cursor-agent", "-p", "--model", "gpt-5.4", "-"], "cursor"
+    )
+
+    dispatcher.process(ticket(go, plan, factory_config=new_cfg))
+    with queue.connect() as connection:
+        refreshed_plan = connection.execute(
+            "SELECT state FROM jobs WHERE id = ?", (plan_row["id"],)
+        ).fetchone()
+    assert refreshed_plan is not None and refreshed_plan["state"] == "queued"
+    assert _stuck_status(queue) == (0, None)
+
+
+def test_new_build_route_survives_poll_with_older_build_exposure(
+    tmp_path: Path,
+) -> None:
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    go1 = comment(
+        "go-1", _go("builder=codex reviewer=claude "), author="grok-login", created_at=100
+    )
+    dispatcher.process(ticket(go1))
+    old_build = queue.claim("codex")
+    assert old_build is not None
+    _record_launch_exposure(queue, old_build.id, ["codex", "--model", "gpt-5.4"], "codex")
+    queue.finish(old_build.id, owner="codex", handoff_comment_id="ready-1")
+
+    now[0] = 110
+    go2 = comment(
+        "go-2", _go("builder=claude reviewer=codex "), author="grok-login", created_at=110
+    )
+    dispatcher.process(ticket(go1, go2))
+    assert _harness_jobs(queue) == [("build", "codex", "done"), ("build", "claude", "queued")]
+
+    dispatcher.process(ticket(go1, go2))
+    assert _harness_jobs(queue) == [("build", "codex", "done"), ("build", "claude", "queued")]
+    assert _stuck_status(queue) == (0, None)
