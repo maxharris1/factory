@@ -867,6 +867,11 @@ class DetailMixin:
                 ticket, requested_mode, self.refused_harnesses
             )
             context["plan_mode"] = resolved_mode
+        if (
+            action in ("plan", "build", "fix", "update-from-main")
+            and ticket.factory.builder_model is not None
+        ):
+            context["builder_model"] = ticket.factory.builder_model
         if ticket.factory_md is not None or planner_pick is not None:
             context["routing"] = _routing_payload(ticket, planner=planner_pick)
         if kind is not None:

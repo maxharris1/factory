@@ -31,6 +31,7 @@ from lib.dispatch.helpers import (
     _route_picks,
     _review_pick,
     _router_picks,
+    _stored_builder,
     trusted_bots,
 )
 from lib.dispatch.eval_log import EvalLog
@@ -488,24 +489,12 @@ class DispatcherBase:
             )
 
     def _routed(self, ticket: TrackedTicket) -> TrackedTicket:
-        """The ticket with the builder and reviewer its latest plan, build or
-        fix step was routed to (issue #206). A step that names no routing keeps
-        the harness it was queued for as builder. A T6 retry is not a step: it repeats an older one. Raises RouteError when the restored pair, with today's
-        factory.md model hints, fails the cross-family rule."""
         if ticket.factory_md is not None:
             return ticket
         row = self._stored_route(ticket)
         routing = _detail_routing(None if row is None else row["detail"])
         if routing is None:
-            if row is None:
-                built_by = None
-            else:
-                base = ticket.factory_md or ticket.factory
-                harness = str(row["recipient"])
-                built_by = Candidate(
-                    harness,
-                    base.builder_model if harness == base.builder_harness else None,
-                )
+            built_by = None if row is None else _stored_builder(row)
             return self._fresh_route(ticket, built_by)
         builder, reviewer, picks = routing
         if (
@@ -514,15 +503,8 @@ class DispatcherBase:
             and _is_planner_only_picks(picks)
         ):
             picks = None
+        built_by = _stored_builder(row, builder, picks)
         if reviewer in self.refused_harnesses:
-            base = ticket.factory_md or ticket.factory
-            built_by = (
-                picks.builder
-                if picks is not None
-                else Candidate(
-                    builder, base.builder_model if builder == base.builder_harness else None
-                )
-            )
             fresh = _review_pick(
                 ticket,
                 self.refused_harnesses,
@@ -534,13 +516,15 @@ class DispatcherBase:
                 picks = (
                     RouterPicks(built_by, fresh, None)
                     if picks is None
-                    else replace(picks, reviewer=fresh)
+                    else replace(picks, builder=built_by, reviewer=fresh)
                 )
-        routed = (
-            _route(ticket, builder, reviewer)
-            if picks is None
-            else _route_picks(ticket, picks)
-        )
+        if picks is None:
+            routed = _route(ticket, builder, reviewer)
+            routed = replace(
+                routed, factory=replace(routed.factory, builder_model=built_by.model)
+            )
+        else:
+            routed = _route_picks(ticket, replace(picks, builder=built_by))
         errors = _family_errors(routed.factory)
         if errors:
             raise RouteError(

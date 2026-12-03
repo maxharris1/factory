@@ -836,8 +836,27 @@ def test_build_queued_before_routing_keeps_its_actual_builder(tmp_path: Path) ->
     assert (restored.builder_harness, restored.reviewer_harness) == ("claude", "codex")
 
 
+def _strip_builder_model(queue: SQLiteJobQueue, job_id: str) -> None:
+    with queue.connect() as connection:
+        raw = connection.execute(
+            "SELECT detail FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()[0]
+        detail = json.loads(raw)
+        detail.pop("builder_model", None)
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps(detail, separators=(",", ":"), sort_keys=True), job_id),
+        )
+
+
+@pytest.mark.parametrize(
+    "new_builder_model",
+    ["claude-opus-4-6", "gpt-5.4", "grok-4.7-xhigh"],
+    ids=["unchanged", "drifted-to-openai", "drifted-to-xai"],
+)
 def test_legacy_cursor_build_keeps_actual_builder_model_when_routing_turns_on(
     tmp_path: Path,
+    new_builder_model: str,
 ) -> None:
     from lib.factory_md import FactoryRouting
     from lib.role_router import routing_argv_for_detail
@@ -864,7 +883,9 @@ def test_legacy_cursor_build_keeps_actual_builder_model_when_routing_turns_on(
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     dispatcher.refused_harnesses = frozenset({"codex"})
-    routed = replace(old, routing=FactoryRouting(budget="medium"))
+    routed = replace(
+        old, builder_model=new_builder_model, routing=FactoryRouting(budget="medium")
+    )
     ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
     dispatcher.process(
         ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=routed)
@@ -891,8 +912,25 @@ def test_legacy_cursor_build_keeps_actual_builder_model_when_routing_turns_on(
     )
 
 
+@pytest.mark.parametrize(
+    ("builder_harness", "builder_model"),
+    [
+        ("cursor", "gpt-5.4"),
+        ("cursor", "grok-4.7-xhigh"),
+        ("cursor", "claude-opus-4-6"),
+        ("claude", None),
+    ],
+    ids=[
+        "same-harness-openai",
+        "same-harness-xai",
+        "same-harness-anthropic",
+        "changed-harness",
+    ],
+)
 def test_legacy_cursor_build_with_unknown_historical_model_fails_closed(
     tmp_path: Path,
+    builder_harness: str,
+    builder_model: str | None,
 ) -> None:
     from lib.factory_md import FactoryRouting
 
@@ -909,18 +947,207 @@ def test_legacy_cursor_build_with_unknown_historical_model_fails_closed(
     dispatcher.process(ticket(go, factory_config=old))
     build = queue.claim("cursor")
     assert build is not None and "routing" not in json.loads(build.request.detail)
+    _strip_builder_model(queue, build.id)
     queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
 
     drifted = replace(
         factory(),
-        builder_harness="claude",
-        builder_model=None,
+        builder_harness=builder_harness,
+        builder_model=builder_model,
         reviewer_harness="codex",
         routing=FactoryRouting(budget="medium"),
     )
     ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
     dispatcher.process(
         ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=drifted)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+def test_explicit_go_cursor_build_keeps_actual_builder_model_on_reviewer_refusal(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="codex",
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go("builder=cursor reviewer=codex "), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None
+    assert json.loads(build.request.detail)["routing"] == {
+        "builder": "cursor",
+        "reviewer": "codex",
+    }
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    drifted = replace(
+        old, builder_model="gpt-5.4", routing=FactoryRouting(budget="medium")
+    )
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=drifted)
+    )
+
+    assert _outcome(queue, "ready-1") == "queued-review"
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT recipient, detail FROM jobs WHERE action = 'review'"
+        ).fetchone()
+    assert row is not None
+    route = json.loads(row["detail"])["routing"]
+    assert row["recipient"] == "gemini"
+    assert (route["builder"], route["builder_model"], route["reviewer"]) == (
+        "cursor",
+        "claude-opus-4-6",
+        "gemini",
+    )
+    restored = dispatcher._routed(ticket(go, factory_config=drifted)).factory
+    assert (restored.builder_harness, restored.builder_model, restored.reviewer_harness) == (
+        "cursor",
+        "claude-opus-4-6",
+        "gemini",
+    )
+
+
+def test_legacy_explicit_go_cursor_without_builder_model_fails_closed_on_refusal(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="codex",
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go("builder=cursor reviewer=codex "), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None
+    _strip_builder_model(queue, build.id)
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    drifted = replace(
+        old, builder_model="gpt-5.4", routing=FactoryRouting(budget="medium")
+    )
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=drifted)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+def test_explicit_go_cursor_pair_fails_closed_when_factory_md_swaps_families(
+    tmp_path: Path,
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="cursor",
+        reviewer_model="gpt-5",
+    )
+    new = replace(old, builder_model="gpt-5.4", reviewer_model="claude-sonnet-4")
+    go = comment("go-1", _go("builder=cursor reviewer=cursor "), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=new)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+def test_unrouted_cursor_build_fails_closed_when_factory_md_drifts_to_same_family_reviewer(
+    tmp_path: Path,
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="gemini",
+        reviewer_model=None,
+    )
+    new = replace(old, builder_model="gpt-5.4", reviewer_harness="claude", reviewer_model=None)
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None and "routing" not in json.loads(build.request.detail)
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=new)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+@pytest.mark.parametrize(
+    ("new_builder_model", "new_reviewer_harness"),
+    [
+        ("claude-opus-4-6", "gemini"),
+        ("gpt-5.4", "claude"),
+    ],
+    ids=["unchanged-config", "drifted-config"],
+)
+def test_legacy_unrouted_cursor_build_without_builder_model_fails_closed(
+    tmp_path: Path,
+    new_builder_model: str,
+    new_reviewer_harness: str,
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="gemini",
+        reviewer_model=None,
+    )
+    new = replace(
+        old,
+        builder_model=new_builder_model,
+        reviewer_harness=new_reviewer_harness,
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None and "routing" not in json.loads(build.request.detail)
+    _strip_builder_model(queue, build.id)
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=new)
     )
 
     assert not [action for action, _ in _queued(queue) if action == "review"]

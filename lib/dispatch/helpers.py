@@ -359,6 +359,18 @@ def _detail_routing(
     return builder, reviewer, picks
 
 
+def _stored_builder(
+    row: sqlite3.Row,
+    builder: str | None = None,
+    picks: RouterPicks | None = None,
+) -> Candidate:
+    recorded = _detail_field(row["detail"], "builder_model")
+    if picks is not None:
+        model = picks.builder.model if picks.builder.model is not None else recorded
+        return Candidate(picks.builder.harness, model, picks.builder.effort)
+    return Candidate(builder or str(row["recipient"]), recorded)
+
+
 def _route(ticket: TrackedTicket, builder: str, reviewer: str) -> TrackedTicket:
     """ticket with factory.md's harnesses swapped for builder and reviewer.
     A model hint is kept only for a side whose harness stays factory.md's."""
