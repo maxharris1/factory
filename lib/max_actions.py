@@ -13,6 +13,7 @@ checks that its table matches this one.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Literal
@@ -122,6 +123,10 @@ def applicable(wait: Wait | None, *, hand_off: bool, running: bool = False) -> l
         and (hand_off or name != "hand-off")
         and not (running and spec.idle)
     ]
+
+
+def public_comment_id(value: object) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) else None
 
 
 def wait_of(

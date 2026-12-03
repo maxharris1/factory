@@ -1763,13 +1763,6 @@ def _acting(row: dict) -> dict:
     return {key: row[key] for key in ("state", "wait", "actions") if key in row}
 
 
-_COMMENT_ID = re.compile(r"[0-9]{1,20}")
-
-
-def _comment_id(value: str | None) -> str | None:
-    return value if value is not None and _COMMENT_ID.fullmatch(value) else None
-
-
 def _same_ref(row: dict) -> dict:
     return {key: row[key] for key in ("repo", "ticket_id", "source", "pr") if key in row}
 
@@ -2492,12 +2485,12 @@ def _read_db(
             wait = max_actions.wait_of(
                 str(row["workflow_state"]), stuck,
                 stuck_reason=reason,
-                stuck_comment_id=_comment_id(facts.get("stuck_comment_id")),
-                question_id=_comment_id(facts.get("question_id")),
+                stuck_comment_id=max_actions.public_comment_id(facts.get("stuck_comment_id")),
+                question_id=max_actions.public_comment_id(facts.get("question_id")),
                 parked_outcome=facts.get("parked"),
-                approve_comment_id=_comment_id(facts.get("approve_comment_id")),
+                approve_comment_id=max_actions.public_comment_id(facts.get("approve_comment_id")),
                 hold_reasons=facts.get("hold_reasons"),
-                stop_comment_id=_comment_id(facts.get("stop_comment_id")),
+                stop_comment_id=max_actions.public_comment_id(facts.get("stop_comment_id")),
                 queue_hold_head=facts.get("queue_hold_head"),
             )
             job_running = facts.get("running") is not None

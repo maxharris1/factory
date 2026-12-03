@@ -505,7 +505,7 @@ def _resolve_wait(
     stuck = bool(row["stuck"])
     if row["workflow_state"] is None and not stuck:
         return PassOutcome("refused", "not-waiting", None, None, approver)
-    workflow_state = "" if row["workflow_state"] is None else str(row["workflow_state"])
+    workflow_state = "intake" if row["workflow_state"] is None else str(row["workflow_state"])
     stuck_reason = None if row["stuck_reason"] is None else str(row["stuck_reason"])
     facts = max_actions.wait_facts(connection).get((canonical_repo.casefold(), request.ticket_id), {})
     wait = max_actions.wait_of(
@@ -524,10 +524,13 @@ def _resolve_wait(
         return PassOutcome("refused", "not-waiting", None, None, approver)
     expect = request.expect
     assert isinstance(expect, dict)
-    if (expect["state"], expect["why"], expect["comment_id"]) != (
-        workflow_state,
-        wait.why,
-        wait.comment_id,
+    public_id = max_actions.public_comment_id(wait.comment_id)
+    if public_id is None and wait.why in ("capped", "blocked"):
+        public_id = max_actions.public_comment_id(facts.get("question_id"))
+    if (
+        expect["state"] != workflow_state
+        or expect["why"] != wait.why
+        or expect["comment_id"] not in (public_id, wait.comment_id)
     ):
         return PassOutcome("refused", "changed", None, None, approver)
     existing = current_owner(connection, canonical_repo, request.ticket_id, WAIT_SUBJECT)
