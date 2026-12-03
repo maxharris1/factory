@@ -162,12 +162,13 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, NamedTuple, assert_never
+from typing import Iterator, Literal, NamedTuple, assert_never
 
+import lib.epoch as epoch
 from lib.factory_md import FactoryConfig, load_factory_md
 from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
@@ -376,11 +377,60 @@ class Qa:
 
 
 @dataclass(frozen=True)
+class CauseCount:
+    cause: str
+    count: int
+
+
+@dataclass(frozen=True)
+class ConflictFileCount:
+    path: str
+    count: int
+
+
+@dataclass(frozen=True)
+class DecisionBreakdown:
+    another_round: int = 0
+    overrule: int = 0
+    split: int = 0
+
+
+@dataclass(frozen=True)
+class QaRunnerDigest:
+    runner: str
+    passed: int
+    failed: int
+    blocked: int
+    cancelled: int
+
+
+@dataclass(frozen=True)
+class AccountTotals:
+    account: str
+    jobs: int = 0
+    tokens_in: int = 0
+    tokens_cached: int = 0
+    tokens_out: int = 0
+    shadow_usd: float = 0.0
+
+
+@dataclass(frozen=True)
+class WeeklyDigest:
+    failure_causes: tuple[CauseCount, ...] = ()
+    conflict_files: tuple[ConflictFileCount, ...] = ()
+    overruled_reasons: tuple[CauseCount, ...] = ()
+    decisions: DecisionBreakdown = DecisionBreakdown()
+    qa_by_runner: tuple[QaRunnerDigest, ...] = ()
+    account_totals: tuple[AccountTotals, ...] = ()
+
+
+@dataclass(frozen=True)
 class Metrics:
     values: tuple[tuple[str, MetricValue], ...]
     followups: tuple[FollowUp, ...] | Unrecorded = ()
     window: MetricWindow = MetricWindow()
     qa: Qa | Unrecorded = Qa((), 0, ())
+    weekly_digest: WeeklyDigest = WeeklyDigest()
 
 
 @dataclass(frozen=True)
@@ -1217,6 +1267,7 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
             followups=_followups(connection, tables, window),
             window=window,
             qa=_qa(connection, tables, window),
+            weekly_digest=_weekly_digest(connection, window),
         )
     except sqlite3.DatabaseError as exc:
         raise EvalError(f"{db} is not a readable SQLite database: {exc}") from exc
@@ -1298,6 +1349,7 @@ def _metrics_payload(metrics: Metrics) -> dict[str, object]:
             ]
         ),
         "qa": qa_payload,
+        "weekly_digest": asdict(metrics.weekly_digest),
     }
 
 
@@ -1470,6 +1522,292 @@ def _scalar(
 
 def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
+_HANDOFF_FAILURES = {"submitted-invalid", "pre-ready-failed", "local-gate-failed"}
+_RUN_CAUSE_PRIORITY = (
+    "timed-out", "wall-clock", "usage-limit", "signed-out", "link-drop", "device-lost",
+    "device-unreachable", "failed-unstarted", "requeued-unstarted", "requeued-early-exit",
+    "released-unstarted", "preflight-lagging", "lag-blocked",
+    "qa-no-plan", "run-died", "dead", "link-drop-budget-spent", "qa-no-retry",
+)
+_REQUEUE_CAUSES = {
+    "requeued-signed-out": "signed-out",
+    "requeued-usage-limit": "usage-limit",
+    "requeued-unreachable": "device-unreachable",
+    "requeued-link-drop": "link-drop",
+    "requeued-lagging": "preflight-lagging",
+}
+
+
+def _digest_label(raw: str | None) -> str:
+    text = re.sub(
+        r"^handoff\s+\S+:\s*(?:at [0-9a-f]{7,40}:\s*)?", "", (raw or "").strip(), flags=re.I,
+    )
+    text = re.sub(r"(?i)\bcomment(?:_id)?[ =:#]+\d+\b", "comment", text)
+    text = re.sub(r"#\d+\b", "#<n>", text)
+    text = re.sub(r"(?i)\b(PR\s+)\d+\b", r"\1#<n>", text)
+    text = re.sub(r"(?i)\b[0-9a-f]{7,40}\b", "<sha>", text)
+    text = re.sub(
+        r"(?i)\b\d+(?:\.\d+)?\s*(?:ms|s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:ours?)?)\b",
+        "<duration>", text,
+    )
+    return " ".join(text.split())
+
+
+def _listed_files(detail: str | None) -> set[str]:
+    match = re.search(r"\bfiles:\s*([^\n]*)", detail or "", re.I)
+    return {part.strip() for part in match[1].split(",") if part.strip()} if match else set()
+
+
+def _job_conflicts(raw: str | None) -> set[str]:
+    try:
+        detail = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(detail, dict):
+        return set()
+    rebase = detail.get("rebase")
+    groups = [detail.get("conflict_files"), rebase.get("overlap") if isinstance(rebase, dict) else None]
+    return {
+        path for group in groups if isinstance(group, list)
+        for path in group if isinstance(path, str) and path
+    }
+
+
+def _digest_stop_option(raw_options: str | None, choice: str) -> str | None:
+    try:
+        options = json.loads(raw_options or "[]")
+    except (TypeError, ValueError):
+        return None
+    if options not in (
+        ["Another round", "Overrule the finding", "Split"],
+        ["Change the criterion", "Fix round", "Split"],
+    ):
+        return None
+    for option in options:
+        if re.match(rf"{option}(?=\W|_|$)", choice, re.I):
+            return option
+    return None
+
+
+def _digest_rows(
+    db: sqlite3.Connection, table: str, names: str, stamp: str, window: MetricWindow
+) -> Iterator[tuple]:
+    epoch.register(db)
+    columns = _columns(db, table)
+    if stamp not in columns:
+        return
+    fields = ", ".join(name if name in columns else "NULL" for name in names.split())
+    clause, bounds = window.sql(epoch.sql(stamp))
+    yield from db.execute(f"SELECT {fields} FROM {table} WHERE {clause}", bounds)
+
+
+def _placed_accounts(db: sqlite3.Connection) -> dict[str, str]:
+    epoch.register(db)
+    accounts = {}
+    for table in ("device_slots", "account_placements"):
+        columns = _columns(db, table)
+        if {"job_id", "account"} <= columns:
+            order = f"{epoch.sql('placed_at')}, rowid" if "placed_at" in columns else "rowid"
+            accounts.update(db.execute(
+                f"SELECT job_id, account FROM {table} WHERE account != '' ORDER BY {order}"
+            ))
+    return accounts
+
+
+class _FailureEvent(NamedTuple):
+    kind: str
+    detail: str | None
+    at: float | None
+
+
+class _FailedJob(NamedTuple):
+    finished: float | None
+    created: float | None
+    reason: str | None
+
+
+def _failed_jobs(db: sqlite3.Connection) -> dict[str, _FailedJob]:
+    epoch.register(db)
+    jobs = _columns(db, "jobs")
+    if not {"id", "state"} <= jobs:
+        return {}
+    finished = epoch.sql("j.finished_at") if "finished_at" in jobs else "NULL"
+    created = epoch.sql("j.created_at") if "created_at" in jobs else "NULL"
+    columns = _columns(db, "job_telemetry")
+    join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if {"job_id", "exit_reason"} <= columns else ""
+    reason = "t.exit_reason" if join else "NULL"
+    return {
+        job: _FailedJob(done, start, why)
+        for job, done, start, why in db.execute(
+            f"SELECT j.id, {finished}, {created}, {reason} FROM jobs j {join} WHERE j.state = 'failed'"
+        )
+    }
+
+
+def _run_failures(
+    events: list[_FailureEvent], failed: _FailedJob | None,
+) -> Iterator[tuple[str, float | None]]:
+    by_kind: dict[str, _FailureEvent] = {}
+    for event in events:
+        by_kind.setdefault(event.kind, event)
+        if event.kind in _HANDOFF_FAILURES:
+            detail = _digest_label(event.detail)
+            detail = re.sub(r"\bround=\S+ is not \d+(?:/\d+)?\b", "round mismatch", detail)
+            yield (f"{event.kind}: {detail}" if detail else event.kind), event.at
+
+    has_handoff_failure = not _HANDOFF_FAILURES.isdisjoint(by_kind)
+    for kind in _RUN_CAUSE_PRIORITY:
+        if kind not in by_kind or (kind == "qa-no-retry" and has_handoff_failure):
+            continue
+        event = by_kind[kind]
+        label = kind
+        if kind == "run-died" and event.detail:
+            reason = re.sub(r"^orch job run's command on [^:]+: ", "", event.detail)
+            reason = re.sub(r"^worker gone on \S+ without", "worker gone without", reason)
+            label = f"{kind}: {_digest_label(reason)}"
+        yield label, event.at
+        return
+
+    if failed is None or has_handoff_failure:
+        return
+    exit_event = by_kind.get("run-exited")
+    at = failed.finished
+    if at is None:
+        at = exit_event.at if exit_event is not None else failed.created
+    reason = _digest_label(failed.reason)
+    if reason.startswith("wall-clock ("):
+        reason = "wall-clock"
+    yield reason or ("run-exited" if exit_event else "failed-unknown"), at
+
+
+def _failure_causes(db: sqlite3.Connection, window: MetricWindow) -> Counter[str]:
+    failed = _failed_jobs(db)
+    counts = Counter()
+
+    def count(run: list[_FailureEvent], fallback: _FailedJob | None = None) -> None:
+        counts.update(label for label, at in _run_failures(run, fallback) if window.contains(at))
+
+    columns = _columns(db, "job_events")
+    if {"event", "recorded_at"} <= columns:
+        job_column = "job_id" if "job_id" in columns else "NULL"
+        detail = "detail" if "detail" in columns else "NULL"
+        kinds = (*_RUN_CAUSE_PRIORITY, *_HANDOFF_FAILURES, "run-exited")
+        marks = ", ".join("?" for _ in kinds)
+        rows = db.execute(
+            f"""SELECT {job_column} AS job, event, {detail}, recorded_at FROM job_events
+                WHERE event IN ({marks}) OR event GLOB 'requeued*' OR event GLOB 'released-*'
+                ORDER BY job, rowid""", kinds,
+        )
+        previous_job = None
+        run: list[_FailureEvent] = []
+        for job, kind, reason, at in rows:
+            if previous_job != job or job is None:
+                count(run, failed.pop(previous_job, None))
+                run = []
+                previous_job = job
+            if kind in ("run-died", "run-exited") and any(e.kind in ("run-died", "run-exited") for e in run):
+                count(run)
+                run = []
+            cause = _REQUEUE_CAUSES.get(kind, kind)
+            if cause in kinds:
+                run.append(_FailureEvent(cause, reason, epoch.cell(at)))
+            if kind.startswith(("requeued", "released-")):
+                count(run)
+                run = []
+        count(run, failed.pop(previous_job, None))
+    for fallback in failed.values():
+        count([], fallback)
+    return counts
+
+
+def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[AccountTotals, ...]:
+    epoch.register(db)
+    jobs = _columns(db, "jobs")
+    if not {"created_at", "id"} <= jobs:
+        return ()
+    columns = _columns(db, "job_telemetry")
+    join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in columns else ""
+    fields = ", ".join(
+        f"t.{name}" if join and name in columns else "NULL"
+        for name in ("account", "harness", "cost_usd", "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
+    )
+    placement = "j.placed_account" if "placed_account" in jobs else "NULL"
+    clause, bounds = window.sql(epoch.sql("j.created_at"))
+    placed = _placed_accounts(db)
+    rows = db.execute(f"SELECT j.id, {placement}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
+    totals: dict[str, AccountTotals] = {}
+    for job, assigned, measured, harness, cost, unknown, t_in, cached, t_out in rows:
+        account = measured or assigned or placed.get(job) or "unknown"
+        old = totals.get(account, AccountTotals(account))
+        t_in, cached, t_out = (0 if unknown else max(0, _count(n)) for n in (t_in, cached, t_out))
+        usd = resolve_cost(
+            harness or "", cost, tokens_unknown=unknown,
+            tokens_in=t_in, tokens_cached=cached, tokens_out=t_out,
+        ).cost_usd
+        totals[account] = AccountTotals(
+            account, old.jobs + 1, old.tokens_in + t_in, old.tokens_cached + cached,
+            old.tokens_out + t_out, old.shadow_usd + (usd or 0.0),
+        )
+    return tuple(totals[name] for name in sorted(totals))
+
+
+def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest:
+    epoch.register(db)
+    failures = _failure_causes(db, window)
+    files, reasons, decisions = Counter(), Counter(), Counter()
+    events = _digest_rows(db, "job_events", "detail action", "recorded_at", window)
+    for detail, action in events:
+        if action == "update-from-main":
+            files.update(_listed_files(detail))
+
+    if {"id", "detail", "action", "created_at"} <= _columns(db, "jobs"):
+        clause, bounds = window.sql(epoch.sql("created_at"))
+        for (detail,) in db.execute(
+            f"SELECT job_detail(id, detail) FROM jobs WHERE action = 'update-from-main' AND {clause}", bounds
+        ):
+            files.update(_job_conflicts(detail))
+
+    answers = _digest_rows(db, "decisions", "question options choice", "answered_at", window)
+    for question, raw_options, choice in answers:
+        choice = (choice or "").strip()
+        if (question or "").lower().startswith("rebase-conflict:"):
+            files.update(_listed_files(choice))
+            continue
+        option = _digest_stop_option(raw_options, choice)
+        if option:
+            decisions[option] += 1
+            if option == "Overrule the finding":
+                reason = choice[len(option):].lstrip().removeprefix(":")
+                reasons[_digest_label(reason) or _digest_label(question) or "unspecified"] += 1
+
+    qa: dict[str, Counter[str]] = defaultdict(Counter)
+    runs = _digest_rows(db, "qa_runs", "runner scope state result", "started_at", window)
+    for runner, scope, state, result in runs:
+        if scope in QA_SCOPES and runner:
+            outcomes = qa[runner]
+            if state == "cancelled":
+                outcomes["cancelled"] += 1
+            elif state == "reported" and result in QA_RESULTS:
+                outcomes[result] += 1
+
+    def top(counts: Counter[str]) -> list[tuple[str, int]]:
+        return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:5]
+
+    return WeeklyDigest(
+        failure_causes=tuple(CauseCount(*row) for row in top(failures)),
+        conflict_files=tuple(ConflictFileCount(*row) for row in top(files)),
+        overruled_reasons=tuple(CauseCount(*row) for row in top(reasons)),
+        decisions=DecisionBreakdown(
+            decisions["Another round"], decisions["Overrule the finding"], decisions["Split"],
+        ),
+        qa_by_runner=tuple(
+            QaRunnerDigest(name, counts["PASS"], counts["FAIL"], counts["BLOCKED"], counts["cancelled"])
+            for name, counts in sorted(qa.items())
+        ),
+        account_totals=_account_totals(db, window),
+    )
 
 
 def _review_metrics(

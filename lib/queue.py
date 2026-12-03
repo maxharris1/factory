@@ -93,6 +93,7 @@ BUSY_TIMEOUT_SECONDS = 30
 # Device-pool placements (lib/device_pool.py). The table exists once a
 # DevicePool has opened this database; a queued job never holds a row.
 SLOTS_TABLE = "device_slots"
+PLACEMENTS_TABLE = "account_placements"
 # Urgent and bug marks (issue #85), tier and unblocks (#258) per ticket for
 # the claim order.
 PRIORITY_TABLE = "ticket_priority"
@@ -476,10 +477,7 @@ class SQLiteJobQueue:
                 (job_id, owner),
             ).rowcount
             if changed == 1 and _has_table(connection, SLOTS_TABLE):
-                connection.execute(
-                    f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?",
-                    (job_id,),
-                )
+                release_unstarted_claim(connection, job_id)
             if changed == 1:
                 retire_requeued(connection, job_id, "released", now=self.now())
             updated = connection.execute(
@@ -926,6 +924,14 @@ class SQLiteJobQueue:
                 """,
                 (now, now, job.id, expected),
             ).rowcount
+            if changed:
+                _ensure_job_events(connection)
+                connection.execute(
+                    """INSERT INTO job_events(job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)
+                       SELECT id, lower(repo), ticket_id, action, recipient, 'timed-out', '', ? FROM jobs
+                       WHERE id = ?""",
+                    (now, job.id),
+                )
         return changed == 1
 
     def unhandled_failures(self) -> tuple[Job, ...]:
@@ -1181,6 +1187,20 @@ def claim_order(
         )
 
     return sorted(candidates, key=key)
+
+
+def release_unstarted_claim(connection: sqlite3.Connection, job_id: str) -> None:
+    if "placed_account" in _columns(connection, "jobs"):
+        connection.execute("UPDATE jobs SET placed_account = NULL WHERE id = ?", (job_id,))
+    if _has_table(connection, PLACEMENTS_TABLE):
+        connection.execute(
+            f"""
+            DELETE FROM {PLACEMENTS_TABLE}
+            WHERE job_id = ? AND placed_at = (SELECT placed_at FROM {SLOTS_TABLE} WHERE job_id = ?)
+            """,
+            (job_id, job_id),
+        )
+    connection.execute(f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,))
 
 
 def _slot_columns(connection: sqlite3.Connection) -> set[str]:
