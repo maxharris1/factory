@@ -102,6 +102,8 @@ intake.paused in status.json. A body with target "restart" ({target, device,
 component}) asks the orch host to restart one service on a device shown in
 status.json, and one with target "update-code" ({target, device}) to bring
 that device's checkout up to date; the orch host judges reach and ownership.
+An owner request passes a wait or flag to the driver or takes a batch back
+after checking each item's owner and expectation in status.json.
 Setting the spool without actions is a configuration error, and without it
 /api/settings is 404.
 
@@ -744,6 +746,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 REFUSED_FIRST_LINE = re.compile(r"\s*(?:<!--\s*orch:v1\b|`orch:v1\b|/ok\b)")
 OAUTH_APP_TOKEN = re.compile(r"gho_[A-Za-z0-9]+")
 MAX_PENDING = 20
+MAX_REQUEST_BYTES = 4096
 REQUEST_FILE = re.compile(r"([A-Za-z0-9_-]{16,64})\.json")
 DEVICE_ERRORS = {
     "authorization_pending": "pending",
@@ -1725,6 +1728,13 @@ ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
     "signout": lambda p: [p["device"]],
 }
 
+OWNER_OPS = ("pass", "take")
+WAIT_SUBJECT = "wait"
+FLAG_PREFIX = "flag:"
+OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
+OWNER_WAIT_EXPECT_KEYS = frozenset({"state", "why", "comment_id"})
+OWNER_NOTE_LIMIT = 500
+
 ROUTING_OPS = ("save", "reset")
 ROUTING_ROLES = ("build", "review")
 ROUTING_DIFFICULTIES = ("hard", "any", "easy")
@@ -1932,6 +1942,63 @@ def ticket_row(status: dict, repo: object, ticket_id: object) -> dict:
             ):
                 return row
     raise ApiError(404, "not-in-snapshot")
+
+
+def _flag_expect_reason(expect: object) -> str | None:
+    if expect is None or expect == {}:
+        return None
+    if isinstance(expect, dict):
+        if expect.keys() == {"reason"} and isinstance(expect["reason"], str):
+            return expect["reason"]
+        if (expect.keys() == OWNER_WAIT_EXPECT_KEYS and expect["state"] is None
+                and expect["comment_id"] is None and isinstance(expect["why"], str)):
+            return expect["why"]
+    raise ApiError(400, "bad-value")
+
+
+def owner_item(status: dict, item: object, required_owner: str) -> dict:
+    if not isinstance(item, dict) or item.keys() != OWNER_ITEM_KEYS:
+        raise ApiError(400, "bad-keys")
+    repo, ticket_id = item["repo"], item["ticket_id"]
+    subject, expect = item["subject"], item["expect"]
+    if not (isinstance(repo, str) and REPO.fullmatch(repo)
+            and isinstance(ticket_id, str) and 1 <= len(ticket_id) <= 64
+            and isinstance(subject, str)):
+        raise ApiError(400, "bad-value")
+    if subject == WAIT_SUBJECT:
+        if not (isinstance(expect, dict) and expect.keys() == OWNER_WAIT_EXPECT_KEYS
+                and isinstance(expect["state"], str) and isinstance(expect["why"], str)
+                and (expect["comment_id"] is None or isinstance(expect["comment_id"], str))):
+            raise ApiError(400, "bad-value")
+        row = ticket_row(status, repo, ticket_id)
+        wait = row.get("wait")
+        if not isinstance(wait, dict) or expect != {
+            "state": row.get("state"), "why": wait.get("why"), "comment_id": wait.get("comment_id"),
+        }:
+            raise ApiError(409, "changed")
+        current_owner = "approver"
+    else:
+        reason = subject.removeprefix(FLAG_PREFIX)
+        if not subject.startswith(FLAG_PREFIX) or not 1 <= len(reason) <= 64:
+            raise ApiError(400, "bad-value")
+        expected_reason = _flag_expect_reason(expect)
+        inbox = status.get("driver_inbox")
+        for row in inbox if isinstance(inbox, list) else []:
+            if (isinstance(row, dict) and isinstance(row.get("repo"), str)
+                    and row["repo"].casefold() == repo.casefold() and row.get("ticket_id") == ticket_id
+                    and row.get("reason") == reason):
+                break
+        else:
+            raise ApiError(404, "not-in-snapshot")
+        if expected_reason is not None and expected_reason != reason:
+            raise ApiError(409, "changed")
+        current_owner = "driver"
+    owner = row.get("owner")
+    if owner is not None:
+        current_owner = owner.get("who") if isinstance(owner, dict) else None
+    if current_owner != required_owner:
+        raise ApiError(409, "changed")
+    return {**item, "repo": row["repo"]}
 
 
 LABEL_REF = re.compile(rf"({REPO.pattern})#({ISSUE_NUMBER.pattern})")
@@ -2675,7 +2742,10 @@ class Spool:
         self.fd = open_root(path)
         self.lock = threading.Lock()
 
-    def submit(self, request: dict, applied: set[str]) -> None:
+    def submit(self, request: dict, applied: set[str], *, max_bytes: int | None = None) -> None:
+        data = (json.dumps(request, sort_keys=True) + "\n").encode()
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ApiError(400, "too-large")
         with self.lock:
             pending = 0
             for name in os.listdir(self.fd):
@@ -2689,11 +2759,10 @@ class Spool:
                     pending += 1
             if pending >= MAX_PENDING:
                 raise ApiError(429, "busy")
-            self._write(request)
+            self._write(request["id"], data)
 
-    def _write(self, request: dict) -> None:
-        temp, final = f".{request['id']}.tmp", f"{request['id']}.json"
-        data = (json.dumps(request, sort_keys=True) + "\n").encode()
+    def _write(self, request_id: str, data: bytes) -> None:
+        temp, final = f".{request_id}.tmp", f"{request_id}.json"
         try:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW
             with os.fdopen(os.open(temp, flags, 0o640, dir_fd=self.fd), "wb") as handle:
@@ -3220,6 +3289,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         require_approver(actions, session)
         if payload.get("target") == "account":
             return self._account_settings(session, payload)
+        if payload.get("target") == "owner":
+            return self._owner_settings(session, payload)
         if payload.get("target") == "routing":
             return self._routing_settings(session, payload)
         if payload.get("target") == "intake":
@@ -3288,6 +3359,45 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
+        return 202, {"id": request["id"]}, []
+
+    def _owner_settings(self, session: Session, payload: dict):
+        if "op" not in payload:
+            raise ApiError(400, "bad-keys")
+        op = payload["op"]
+        if op not in OWNER_OPS:
+            raise ApiError(400, "bad-op")
+        required = {"target", "op"} | (OWNER_ITEM_KEYS if op == "pass" else {"items"})
+        if not required <= payload.keys() <= required | {"note"}:
+            raise ApiError(400, "bad-keys")
+        note = payload.get("note", "")
+        if not isinstance(note, str) or len(note) > OWNER_NOTE_LIMIT:
+            raise ApiError(400, "bad-note")
+        assert isinstance(self.server, SnapshotServer)
+        status = read_status(self.server.source)
+        if op == "pass":
+            item = {key: payload[key] for key in OWNER_ITEM_KEYS}
+            fields = owner_item(status, item, "approver")
+        else:
+            items = payload["items"]
+            if not isinstance(items, list) or not items:
+                raise ApiError(400, "bad-items")
+            checked = [owner_item(status, item, "driver") for item in items]
+            identities = {
+                (item["repo"].casefold(), item["ticket_id"], item["subject"]) for item in checked
+            }
+            if len(identities) != len(checked):
+                raise ApiError(400, "bad-items")
+            fields = {"items": checked}
+        request = {
+            "target": "owner", "op": op, **fields,
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        if "note" in payload:
+            request["note"] = note
+        self.server.spool.submit(request, applied_ids(status), max_bytes=MAX_REQUEST_BYTES)
         return 202, {"id": request["id"]}, []
 
     def _routing_settings(self, session: Session, payload: dict):
