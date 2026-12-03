@@ -3024,10 +3024,10 @@ def test_health_matrix_is_readonly_across_empty_legacy_and_dual_track_databases(
         account_doctor.GH_NOT_LOGGED_IN, NOW,
     )
     assert legacy_matrix["cursor"] == account_doctor.PairHealth(
-        "cursor-default", "pc", "cursor", "ok", "ok", account_doctor.GH_OK, False, None, NOW,
+        "cursor-default", "pc", "cursor", "ok", "ok", account_doctor.GH_UNPROBED, False, None, NOW,
     )
     assert legacy_matrix["gemini"] == account_doctor.PairHealth(
-        "gemini-default", "pc", "gemini", "ok", "ok", account_doctor.GH_OK, False, None, NOW,
+        "gemini-default", "pc", "gemini", "ok", "ok", account_doctor.GH_UNPROBED, False, None, NOW,
     )
 
     dual_path = tmp_path / "dual.db"
@@ -3058,11 +3058,11 @@ def test_health_matrix_is_readonly_across_empty_legacy_and_dual_track_databases(
         account_doctor.GH_CLI_NOT_FOUND, NOW + 60,
     )
     assert dual_matrix["cursor"] == account_doctor.PairHealth(
-        "cursor-default", "pc", "cursor", "signed-out", "signed-out", account_doctor.GH_OK, True,
+        "cursor-default", "pc", "cursor", "signed-out", "signed-out", account_doctor.GH_INCONCLUSIVE, True,
         account_doctor.AUTHENTICATION_FAILED, NOW + 60,
     )
     assert dual_matrix["gemini"] == account_doctor.PairHealth(
-        "gemini-default", "pc", "gemini", "ok", "ok", account_doctor.GH_OK, False, None, NOW + 60,
+        "gemini-default", "pc", "gemini", "ok", "ok", account_doctor.GH_INCONCLUSIVE, False, None, NOW + 60,
     )
 
     with contextlib.closing(connect(dual_path)) as rw:
@@ -3105,6 +3105,14 @@ def test_health_matrix_allowlists_adversarial_database_cells(tmp_path: Path) -> 
             "('codex-default', 'pc', ?, ?, 'doctor', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
             (NOW, NOW, CANARY_TOKEN, NOW, CANARY_EMAIL, NOW, CANARY_EXTRA, NOW, NOW, CANARY_ORG),
         )
+        rw.execute(
+            f"CREATE TABLE {account_doctor.GH_TABLE} (account TEXT, device TEXT, status TEXT)"
+        )
+        rw.execute(
+            f"INSERT INTO {account_doctor.GH_TABLE} VALUES "
+            "('codex-default', 'pc', ?), ('cursor-default', 'pc', ?)",
+            (CANARY_TOKEN, CANARY_EXTRA),
+        )
     with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as ro:
         ro.execute("PRAGMA query_only = ON")
         matrix = account_doctor.health_matrix(ro, config)
@@ -3121,6 +3129,7 @@ def test_health_matrix_allowlists_adversarial_database_cells(tmp_path: Path) -> 
         "codex-default", "pc", "codex", "signed-out", "signed-out", account_doctor.GH_UNPROBED, True,
         "signed-out", NOW,
     )
+    assert by_harness["cursor"].gh_status == account_doctor.GH_UNPROBED
 
 
 def test_persistent_signout_fences_placement_dedupes_alert_and_recovers(tmp_path: Path) -> None:
@@ -3256,3 +3265,287 @@ def test_retries_never_expose_canaries_in_logs_matrix_or_database(
         ("cursor", "ok", False),
         ("gemini", "ok", False),
     }
+
+
+def test_health_matrix_reports_actual_independent_gh_verdicts(tmp_path: Path) -> None:
+    config = all_harness_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+
+    no_gh_transport = SequencedTransport({
+        f"pc-{harness}-bot": [reply.replace(b"ORCH-GH 0 success\n", b"")]
+        for harness, reply in HEALTHY_HARNESS_REPLIES.items()
+    })
+    sleeps: list[float] = []
+    account_doctor.run(connection, config, no_gh_transport, NOW, None, sleep=sleeps.append)
+    assert sleeps == []
+    unprobed = {item.harness: item for item in account_doctor.health_matrix(connection, config)}
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        assert (unprobed[harness].status, unprobed[harness].harness_status, unprobed[harness].gh_status) == (
+            "ok", "ok", account_doctor.GH_UNPROBED,
+        )
+
+    inconclusive_transport = SequencedTransport({
+        f"pc-{harness}-bot": [reply.replace(b"ORCH-GH 0 success\n", b"ORCH-GH 0 timeout\n")]
+        for harness, reply in HEALTHY_HARNESS_REPLIES.items()
+    })
+    account_doctor.run(connection, config, inconclusive_transport, NOW + 60, "Owner/Factory", sleep=lambda _: None)
+    inconclusive = {item.harness: item for item in account_doctor.health_matrix(connection, config)}
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        assert (
+            inconclusive[harness].status,
+            inconclusive[harness].harness_status,
+            inconclusive[harness].gh_status,
+            inconclusive[harness].held,
+        ) == ("ok", "ok", account_doctor.GH_INCONCLUSIVE, False)
+
+    signed_out_transport = SequencedTransport({
+        f"pc-{harness}-bot": [reply] for harness, reply in SIGNED_OUT_HARNESS_REPLIES.items()
+    })
+    account_doctor.run(connection, config, signed_out_transport, NOW + 120, "Owner/Factory", sleep=lambda _: None)
+    signed_out = {item.harness: item for item in account_doctor.health_matrix(connection, config)}
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        assert (signed_out[harness].status, signed_out[harness].harness_status, signed_out[harness].gh_status) == (
+            "signed-out", "signed-out", account_doctor.GH_OK,
+        )
+
+
+def test_health_matrix_reports_independent_gh_for_non_ok_harness_states(tmp_path: Path) -> None:
+    config = all_harness_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    transport = SequencedTransport({
+        "pc-claude-bot": [framed((0, 0, claude_reply(method="oauth_token")), gh=(0, "success"))],
+        "pc-codex-bot": [framed((0, 127, b""), gh=(0, "success"))],
+        "pc-cursor-bot": [framed((0, 0, CURSOR_SIGNED_OUT), gh=(0, "timeout"))],
+        "pc-gemini-bot": [framed((0, 127, b""), gh=(0, "success"))],
+    })
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory", sleep=lambda _: None)
+    by_harness = {item.harness: item for item in account_doctor.health_matrix(connection, config)}
+    assert (by_harness["claude"].harness_status, by_harness["claude"].gh_status) == ("signed-out", account_doctor.GH_OK)
+    assert (by_harness["codex"].harness_status, by_harness["codex"].gh_status) == ("signed-out", account_doctor.GH_OK)
+    assert (by_harness["cursor"].harness_status, by_harness["cursor"].gh_status) == (
+        "signed-out", account_doctor.GH_INCONCLUSIVE,
+    )
+    assert (by_harness["gemini"].harness_status, by_harness["gemini"].gh_status) == ("signed-out", account_doctor.GH_OK)
+
+    mismatch_db = connect(tmp_path / "mismatch.db")
+    mismatch_config = poller_config(tmp_path)
+    mismatch_transport = SequencedTransport({
+        "pc-claude-bot": [framed((0, 0, claude_reply()), (1, 0, claude_reply()), gh=(0, "success"))],
+        "pc-codex-bot": [framed((0, 1, b"Not logged in\n"), gh=(0, "timeout"))],
+    })
+    account_doctor.run(mismatch_db, mismatch_config, mismatch_transport, NOW, "Owner/Factory", sleep=lambda _: None)
+    by_account = {item.account: item for item in account_doctor.health_matrix(mismatch_db, mismatch_config)}
+    for account in ("claude-default", "claude-b"):
+        assert (by_account[account].status, by_account[account].harness_status, by_account[account].gh_status) == (
+            "mismatch", "mismatch", account_doctor.GH_OK,
+        )
+    assert (by_account["codex-default"].harness_status, by_account["codex-default"].gh_status) == (
+        "signed-out", account_doctor.GH_INCONCLUSIVE,
+    )
+
+
+def test_retry_merges_settled_sibling_account_instead_of_overwriting_with_late_blip(tmp_path: Path) -> None:
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    a_ok = (0, 0, claude_reply())
+    a_out = (0, 1, SIGNED_OUT_CLAUDE)
+    b_ok = (1, 0, claude_reply(org=ORG_B, email=EMAIL_B))
+    b_out = (1, 1, SIGNED_OUT_CLAUDE)
+    transport = SequencedTransport({
+        "pc-claude-bot": [
+            framed(a_ok, b_out, gh=(0, "success")),
+            framed(a_ok, b_out, gh=(0, "success")),
+            framed(a_out, b_ok, gh=(0, "success")),
+        ],
+        "pc-codex-bot": [framed((0, 0, b"Logged in using ChatGPT\n"), gh=(0, "success"))],
+    })
+    sleeps: list[float] = []
+
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 3
+    assert len(transport.calls["pc-codex-bot"]) == 1
+    assert sleeps == [1.0, 2.0]
+    assert {(row.account, row.device): row.status for row in rows} == {
+        ("claude-default", "pc"): "ok",
+        ("claude-b", "pc"): "ok",
+        ("codex-default", "pc"): "ok",
+    }
+    assert holds(connection) == []
+    assert drops(connection) == []
+    assert attention_rows(connection) == []
+
+
+def test_retry_stops_early_when_staggered_components_all_settle(tmp_path: Path) -> None:
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    transport = SequencedTransport({
+        "pc-claude-bot": [
+            framed((0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "timeout")),
+            framed((0, 1, SIGNED_OUT_CLAUDE), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "success")),
+        ],
+        "pc-codex-bot": [framed((0, 0, b"Logged in using ChatGPT\n"), gh=(0, "success"))],
+    })
+    sleeps: list[float] = []
+
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 2
+    assert sleeps == [1.0]
+    assert {(row.account, row.device): row.status for row in rows} == {
+        ("claude-default", "pc"): "ok",
+        ("claude-b", "pc"): "ok",
+        ("codex-default", "pc"): "ok",
+    }
+    assert holds(connection) == []
+    assert drops(connection) == []
+    assert attention_rows(connection) == []
+    by_account = {item.account: item for item in account_doctor.health_matrix(connection, config)}
+    assert by_account["claude-default"].gh_status == account_doctor.GH_OK
+    assert by_account["claude-b"].gh_status == account_doctor.GH_OK
+
+
+@pytest.mark.parametrize(
+    "claude_replies",
+    [
+        [
+            framed((0, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")),
+            framed((0, 0, claude_reply()), gh=(0, "timeout")),
+        ],
+        [
+            framed((0, 0, claude_reply()), gh=(0, "error")),
+            framed((0, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")),
+        ],
+    ],
+    ids=["harness-recovers-while-gh-blips", "gh-recovers-while-harness-blips"],
+)
+def test_retry_preserves_settled_harness_and_gh_independently_on_single_account(
+    tmp_path: Path, claude_replies: list[bytes]
+) -> None:
+    config = all_harness_config(tmp_path)
+    sequences = healthy_sequences()
+    sequences["pc-claude-bot"] = claude_replies
+    transport = SequencedTransport(sequences)
+    sleeps: list[float] = []
+    connection = connect(tmp_path / "orch.db")
+
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 2
+    assert sleeps == [1.0]
+    assert {(row.account, row.device): row.status for row in rows} == {
+        (f"{h}-default", "pc"): "ok" for h in ("claude", "codex", "cursor", "gemini")
+    }
+    assert holds(connection) == []
+    assert drops(connection) == []
+    assert attention_rows(connection) == []
+    by_harness = {item.harness: item for item in account_doctor.health_matrix(connection, config)}
+    assert by_harness["claude"].gh_status == account_doctor.GH_OK
+
+
+def test_retry_holds_only_persistently_failing_sibling_when_healthy_sibling_blips_late(tmp_path: Path) -> None:
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    a_ok = (0, 0, claude_reply())
+    a_out = (0, 1, SIGNED_OUT_CLAUDE)
+    b_out = (1, 1, SIGNED_OUT_CLAUDE)
+    transport = SequencedTransport({
+        "pc-claude-bot": [
+            framed(a_ok, b_out, gh=(0, "success")),
+            framed(a_ok, b_out, gh=(0, "success")),
+            framed(a_out, b_out, gh=(0, "success")),
+        ],
+        "pc-codex-bot": [framed((0, 0, b"Logged in using ChatGPT\n"), gh=(0, "success"))],
+    })
+    sleeps: list[float] = []
+
+    rows = account_doctor.run(connection, config, transport, NOW, "Owner/Factory", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 3
+    assert sleeps == [1.0, 2.0]
+    assert {(row.account, row.device): row.status for row in rows} == {
+        ("claude-default", "pc"): "ok",
+        ("claude-b", "pc"): "signed-out",
+        ("codex-default", "pc"): "ok",
+    }
+    assert holds(connection) == [("claude-b", "pc", NOW, "doctor", account_doctor.NOT_LOGGED_IN)]
+    assert [row[1] for row in attention_rows(connection)] == ["claude-b@pc"]
+
+
+def test_missing_extra_gh_owner_frame_after_ssh_timeout_retries_and_clears_hold(tmp_path: Path) -> None:
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/app"
+    )
+    ok_claude = framed((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+    transport = SequencedTransport({
+        "pc-claude-bot": [
+            Exchanged(0, ok_claude, "", timed_out=True),
+            ok_claude + b"ORCH-GH-OWNER client 0 success\n",
+        ],
+        "pc-codex-bot": [framed((0, 0, b"Logged in using ChatGPT\n"))],
+    })
+    sleeps: list[float] = []
+
+    account_doctor.run(connection, config, transport, NOW + 120, "factory/app", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 2
+    assert sleeps == [1.0]
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+    by_account = {item.account: item for item in account_doctor.health_matrix(connection, config)}
+    assert by_account["claude-default"].gh_status == account_doctor.GH_OK
+
+
+def test_truncated_reply_missing_extra_gh_owner_frame_retries_and_clears_hold(tmp_path: Path) -> None:
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/app"
+    )
+    ok_claude = framed((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+    transport = SequencedTransport({
+        "pc-claude-bot": [
+            ok_claude,
+            ok_claude + b"ORCH-GH-OWNER client 0 success\n",
+        ],
+        "pc-codex-bot": [framed((0, 0, b"Logged in using ChatGPT\n"))],
+    })
+    sleeps: list[float] = []
+
+    account_doctor.run(connection, config, transport, NOW + 120, "factory/app", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 2
+    assert sleeps == [1.0]
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+
+
+def test_staggered_extra_gh_owner_recovery_merges_and_clears_both_holds(tmp_path: Path) -> None:
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/app"
+    )
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW + 1, repo="other/app"
+    )
+    ok_claude = framed((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+    transport = SequencedTransport({
+        "pc-claude-bot": [
+            ok_claude + b"ORCH-GH-OWNER client 0 success\n",
+            ok_claude + b"ORCH-GH-OWNER client 0 timeout\nORCH-GH-OWNER other 0 success\n",
+        ],
+        "pc-codex-bot": [framed((0, 0, b"Logged in using ChatGPT\n"))],
+    })
+    sleeps: list[float] = []
+
+    account_doctor.run(connection, config, transport, NOW + 120, "factory/app", sleep=sleeps.append)
+
+    assert len(transport.calls["pc-claude-bot"]) == 2
+    assert sleeps == [1.0]
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+    by_account = {item.account: item for item in account_doctor.health_matrix(connection, config)}
+    assert by_account["claude-default"].gh_status == account_doctor.GH_OK
