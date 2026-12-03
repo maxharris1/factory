@@ -717,3 +717,63 @@ def test_signin_verdict_still_detects_real_disturbance_while_gh_is_broken(tmp_pa
         held = connection.execute(f"SELECT account, device, reason FROM {account_doctor.HOLDS}").fetchall()
     assert ("claude-default", "pc", account_doctor.GH_NOT_LOGGED_IN) in held
     assert ("claude-b", "pc", account_doctor.GH_NOT_LOGGED_IN) in held
+
+
+def test_signin_verdict_preserves_gh_hold_when_harness_recovers_and_gh_times_out(tmp_path: Path) -> None:
+    import contextlib
+    from lib.account_settings import PairRequest
+    from lib.device_pool import account_loads
+    from tests.test_account_doctor import (
+        EMAIL_B,
+        ORG_B,
+        SIGNED_OUT_CLAUDE,
+        DoctorTransport,
+        framed,
+        poller_config,
+    )
+
+    config = poller_config(tmp_path)
+    machines = tmp_path / "machines.yml"
+    db = tmp_path / "orch.db"
+    transport = DoctorTransport()
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "error"))
+        account_doctor.run(connection, config, transport, NOW, "owner/factory")
+
+        transport.replies["pc-claude-bot"] = framed(
+            (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "timeout"))
+        account_doctor.run(connection, config, transport, NOW + 120, "owner/factory")
+
+    runner = signin_attempt.Runner(
+        relay=signin_relay.LocalRelay(tmp_path / "spool", tmp_path / "relay"),
+        machines=machines,
+        db=db,
+        transport=transport,
+        repo="owner/factory",
+        clock=lambda: NOW + 240,
+    )
+    device = config.device("pc")
+    assert device is not None
+    attempt = signin_broker.Attempt(
+        request=PairRequest(id="req-3", op="signin", account="claude-b", device="pc", actor="max", requested_at=NOW + 180),
+        harness="claude",
+        device=device,
+        home=config.account_home("pc", "claude", "claude-b") or "",
+        previous="signed-out",
+        config=config,
+    )
+    before = runner._others(config, attempt, account_doctor.observe(config, transport, NOW + 180, repo="owner/factory"))
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    runner._verdict(config, attempt, before, "exit")
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        held = connection.execute(
+            f"SELECT account, device, reason FROM {account_doctor.HOLDS} ORDER BY account, device"
+        ).fetchall()
+        assert held == [
+            ("claude-b", "pc", account_doctor.GH_NOT_LOGGED_IN),
+            ("claude-default", "pc", account_doctor.GH_NOT_LOGGED_IN),
+        ]
+        assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == []

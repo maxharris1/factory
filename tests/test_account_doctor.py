@@ -2232,3 +2232,189 @@ def test_definite_gh_failure_holds_default_account_even_when_another_diagnostic_
     )
     pool = DevicePool(queue, config)
     assert pool.claim("claude") is None
+
+
+@pytest.mark.parametrize("gh_frame, detail, expected_command, expected_step", [
+    ((0, "error"), account_doctor.GH_NOT_LOGGED_IN, account_doctor.gh_login_command(), "gh auth login"),
+    ((127, "unclear"), account_doctor.GH_CLI_NOT_FOUND, None, "install gh for claude-bot on pc"),
+], ids=["gh-auth-error", "gh-cli-not-found"])
+def test_gh_hold_survives_transient_harness_signout_and_inconclusive_gh_probe(
+    tmp_path: Path,
+    gh_frame: tuple[int, str],
+    detail: str,
+    expected_command: str | None,
+    expected_step: str,
+) -> None:
+    from lib import dashboard_accounts
+    from lib.device_pool import account_loads
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=gh_frame)
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 1, SIGNED_OUT_CLAUDE), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+
+    assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == []
+    assert holds(connection) == [
+        ("claude-b", "pc", NOW, "doctor", detail),
+        ("claude-default", "pc", NOW, "doctor", detail),
+    ]
+    flagged = {row[1]: str(row[3]) for row in attention_rows(connection)}
+    assert set(flagged) == {"claude-default@pc", "claude-b@pc"}
+    for pair in ("claude-default@pc", "claude-b@pc"):
+        assert expected_step in flagged[pair]
+        assert flagged[pair].endswith(f"; {detail}")
+    cards = {card["id"]: card for card in dashboard_accounts.read_accounts(connection, NOW + 240, config)}
+    for account in ("claude-default", "claude-b"):
+        (pc,) = [entry for entry in cards[account]["signed_in_on"] if entry["device"] == "pc"]
+        assert (pc["status"], pc["command"]) == ("signed-out", expected_command)
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "success"))
+    account_doctor.run(connection, config, transport, NOW + 360, "Owner/Factory")
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+    assert account_loads(connection, config, NOW + 360).signed_in_on(config, "pc", "claude") == [
+        "claude-default", "claude-b"]
+
+
+@pytest.mark.parametrize("gh_frame, detail", [
+    ((0, "error"), account_doctor.GH_NOT_LOGGED_IN),
+    ((127, "unclear"), account_doctor.GH_CLI_NOT_FOUND),
+], ids=["gh-auth-error", "gh-cli-not-found"])
+def test_simultaneous_harness_and_gh_failure_keeps_gh_hold_after_harness_recovers(
+    tmp_path: Path, gh_frame: tuple[int, str], detail: str
+) -> None:
+    from lib.device_pool import account_loads
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 1, SIGNED_OUT_CLAUDE), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=gh_frame)
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    assert holds(connection) == [
+        ("claude-b", "pc", NOW, "doctor", detail),
+        ("claude-default", "pc", NOW, "doctor", detail),
+    ]
+    assert account_loads(connection, config, NOW + 120).signed_in_on(config, "pc", "claude") == []
+
+    account_doctor.run(connection, config, DoctorTransport(), NOW + 180, None)
+    assert holds(connection) == [
+        ("claude-b", "pc", NOW, "doctor", detail),
+        ("claude-default", "pc", NOW, "doctor", detail),
+    ]
+    assert account_loads(connection, config, NOW + 180).signed_in_on(config, "pc", "claude") == []
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "success"))
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+    assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == [
+        "claude-default", "claude-b"]
+
+
+def test_simultaneous_harness_and_gh_failure_clears_completely_after_gh_then_harness_recover(
+    tmp_path: Path,
+) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = DoctorTransport()
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 1, SIGNED_OUT_CLAUDE), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "error"))
+    account_doctor.run(connection, config, transport, NOW, "Owner/Factory")
+
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 1, SIGNED_OUT_CLAUDE), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "success"))
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    assert holds(connection) == [("claude-default", "pc", NOW, "doctor", account_doctor.NOT_LOGGED_IN)]
+
+    transport.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+
+
+def test_runtime_hold_interleaved_with_gh_hold_keeps_both_tracks_independent(tmp_path: Path) -> None:
+    from lib.device_pool import account_loads
+
+    config = poller_config(tmp_path)
+    signed_in = ((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)))
+
+    conn_a = connect(tmp_path / "a.db")
+    transport_a = DoctorTransport()
+    transport_a.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "error"))
+    account_doctor.run(conn_a, config, transport_a, NOW, "Owner/Factory")
+    account_doctor.hold(conn_a, "claude-default", "pc", "runtime", account_doctor.AUTHENTICATION_FAILED, NOW + 60)
+    transport_a.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "timeout"))
+    account_doctor.run(conn_a, config, transport_a, NOW + 120, "Owner/Factory")
+    assert holds(conn_a) == [
+        ("claude-b", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN),
+        ("claude-default", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN),
+    ]
+    assert account_loads(conn_a, config, NOW + 120).signed_in_on(config, "pc", "claude") == []
+
+    conn_b = connect(tmp_path / "b.db")
+    transport_b = DoctorTransport()
+    transport_b.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "error"))
+    account_doctor.run(conn_b, config, transport_b, NOW, "Owner/Factory")
+    account_doctor.hold(conn_b, "claude-default", "pc", "runtime", account_doctor.AUTHENTICATION_FAILED, NOW + 60)
+    transport_b.replies["pc-claude-bot"] = framed(
+        (0, 0, b"not json"), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "success"))
+    account_doctor.run(conn_b, config, transport_b, NOW + 120, "Owner/Factory")
+    assert holds(conn_b) == [("claude-default", "pc", NOW, "runtime", account_doctor.AUTHENTICATION_FAILED)]
+
+    db_c = tmp_path / "c.db"
+    conn_c = connect(db_c)
+    transport_c = DoctorTransport()
+    transport_c.replies["pc-claude-bot"] = framed(*signed_in, gh=(0, "error"))
+    account_doctor.run(conn_c, config, transport_c, NOW, "Owner/Factory")
+    account_doctor.run(conn_c, config, HoldDuringProbe(db_c, NOW + 120), NOW + 120, "Owner/Factory")
+    assert holds(conn_c) == [("claude-b", "pc", NOW, "runtime", account_doctor.AUTHENTICATION_FAILED)]
+    account_doctor.run(conn_c, config, DoctorTransport(), NOW + 240, "Owner/Factory")
+    assert holds(conn_c) == []
+
+
+@pytest.mark.parametrize("opened", [connect, sqlite3.connect], ids=["autocommit", "default-isolation"])
+def test_pre_migration_six_column_signin_holds_migrates_and_preserves_tracks(
+    tmp_path: Path, opened: Callable[[Path], sqlite3.Connection]
+) -> None:
+    db = tmp_path / "legacy.db"
+    config = poller_config(tmp_path)
+    with contextlib.closing(opened(db)) as connection:
+        connection.execute(
+            f"CREATE TABLE {account_doctor.HOLDS} ("
+            "account TEXT NOT NULL, device TEXT NOT NULL, since REAL NOT NULL, seen REAL NOT NULL, "
+            "source TEXT NOT NULL CHECK (source IN ('preflight','runtime','doctor')), "
+            "reason TEXT NOT NULL, PRIMARY KEY (account, device))"
+        )
+        connection.execute(
+            f"INSERT INTO {account_doctor.HOLDS} (account, device, since, seen, source, reason) VALUES "
+            "('claude-default', 'pc', ?, ?, 'doctor', ?), ('claude-b', 'pc', ?, ?, 'preflight', ?)",
+            (NOW, NOW, account_doctor.GH_NOT_LOGGED_IN, NOW, NOW, account_doctor.NOT_LOGGED_IN),
+        )
+        if connection.in_transaction:
+            connection.commit()
+
+        transport = DoctorTransport()
+        transport.replies["pc-claude-bot"] = framed(
+            (0, 1, SIGNED_OUT_CLAUDE), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
+        account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+
+        transport.replies["pc-claude-bot"] = framed(
+            (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "timeout"))
+        account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+        assert holds(connection) == [("claude-default", "pc", NOW, "doctor", account_doctor.GH_NOT_LOGGED_IN)]

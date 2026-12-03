@@ -63,9 +63,21 @@ CREATE TABLE IF NOT EXISTS {HOLDS} (
     seen REAL NOT NULL,
     source TEXT NOT NULL CHECK (source IN ('preflight','runtime','doctor')),
     reason TEXT NOT NULL,
+    harness_seen REAL,
+    harness_source TEXT CHECK (harness_source IS NULL OR harness_source IN ('preflight','runtime','doctor')),
+    harness_reason TEXT,
+    gh_seen REAL,
+    gh_reason TEXT,
     PRIMARY KEY (account, device)
 )
 """
+_HOLDS_TRACK_COLUMNS = (
+    ("harness_seen", "REAL"),
+    ("harness_source", "TEXT CHECK (harness_source IS NULL OR harness_source IN ('preflight','runtime','doctor'))"),
+    ("harness_reason", "TEXT"),
+    ("gh_seen", "REAL"),
+    ("gh_reason", "TEXT"),
+)
 _DROPS_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {DROPS} (
     account TEXT NOT NULL,
@@ -90,14 +102,26 @@ CREATE TABLE IF NOT EXISTS {FENCES} (
     since REAL NOT NULL
 )
 """
-_HOLD = (f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason) VALUES (?1, ?2, ?3, ?3, ?4, ?5) "
-         "ON CONFLICT(account, device) DO UPDATE SET seen = MAX(seen, excluded.seen)")
-
-_DOCTOR_HOLD = (
-    f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason) VALUES (?1, ?2, ?3, ?3, 'doctor', ?4) "
+_HOLD_HARNESS = (
+    f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, "
+    "harness_seen, harness_source, harness_reason) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?3, ?4, ?5) "
     "ON CONFLICT(account, device) DO UPDATE SET "
     "seen = MAX(seen, excluded.seen), "
-    "reason = CASE WHEN seen < excluded.seen THEN excluded.reason ELSE reason END"
+    "source = COALESCE(harness_source, excluded.harness_source), "
+    "reason = COALESCE(harness_reason, excluded.harness_reason), "
+    "harness_seen = COALESCE(MAX(harness_seen, excluded.harness_seen), excluded.harness_seen), "
+    "harness_source = COALESCE(harness_source, excluded.harness_source), "
+    "harness_reason = COALESCE(harness_reason, excluded.harness_reason)"
+)
+_HOLD_GH = (
+    f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, gh_seen, gh_reason) "
+    "VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?3, ?5) "
+    "ON CONFLICT(account, device) DO UPDATE SET "
+    "seen = MAX(seen, excluded.seen), "
+    "source = COALESCE(harness_source, source), "
+    "reason = COALESCE(harness_reason, gh_reason, excluded.gh_reason), "
+    "gh_seen = COALESCE(MAX(gh_seen, excluded.gh_seen), excluded.gh_seen), "
+    "gh_reason = COALESCE(gh_reason, excluded.gh_reason)"
 )
 
 NOT_LOGGED_IN = "not logged in"
@@ -197,6 +221,33 @@ class Hold:
     seen: float
     source: Source
     reason: str
+
+
+@dataclass(frozen=True)
+class _HarnessHold:
+    seen: float
+    source: Source
+    reason: str
+
+
+@dataclass(frozen=True)
+class _GhHold:
+    seen: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class _HoldState:
+    since: float
+    harness: _HarnessHold | None = None
+    gh: _GhHold | None = None
+
+    def visible(self, account: str, device: str) -> Hold:
+        if self.harness is not None:
+            seen = max(self.harness.seen, self.gh.seen) if self.gh is not None else self.harness.seen
+            return Hold(account, device, self.since, seen, self.harness.source, self.harness.reason)
+        assert self.gh is not None
+        return Hold(account, device, self.since, self.gh.seen, "doctor", self.gh.reason)
 
 
 @dataclass(frozen=True)
@@ -750,9 +801,31 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(_SCHEMA)
 
 
-def hold(connection: sqlite3.Connection, account: str, device: str, source: Source, reason: str, now: float) -> None:
+def _ensure_holds(connection: sqlite3.Connection) -> None:
     connection.execute(_HOLDS_SCHEMA)
-    connection.execute(_HOLD, (account, device, now, source, reason))
+    existing = {row[1] for row in connection.execute(f"PRAGMA table_info({HOLDS})")}
+    for name, definition in _HOLDS_TRACK_COLUMNS:
+        if name not in existing:
+            connection.execute(f"ALTER TABLE {HOLDS} ADD COLUMN {name} {definition}")
+    if connection.execute(
+        f"SELECT 1 FROM {HOLDS} WHERE harness_reason IS NULL AND gh_reason IS NULL LIMIT 1"
+    ).fetchone() is not None:
+        gh_placeholders = ", ".join("?" for _ in _GH_HOLD_REASONS)
+        connection.execute(
+            f"UPDATE {HOLDS} SET gh_seen = seen, gh_reason = reason "
+            f"WHERE harness_reason IS NULL AND gh_reason IS NULL AND reason IN ({gh_placeholders})",
+            _GH_HOLD_REASONS,
+        )
+        connection.execute(
+            f"UPDATE {HOLDS} SET harness_seen = seen, harness_source = source, harness_reason = reason "
+            f"WHERE harness_reason IS NULL AND gh_reason IS NULL AND reason NOT IN ({gh_placeholders})",
+            _GH_HOLD_REASONS,
+        )
+
+
+def hold(connection: sqlite3.Connection, account: str, device: str, source: Source, reason: str, now: float) -> None:
+    _ensure_holds(connection)
+    connection.execute(_HOLD_GH if reason in GH_FAILURES else _HOLD_HARNESS, (account, device, now, source, reason))
 
 
 def detect_signout(harness: str, event: dict) -> bool:
@@ -890,14 +963,6 @@ def due(last: float | None, newest: float | None, now: float) -> bool:
     return now - last >= (INTERVAL_SECONDS if newest is None else HELD_INTERVAL_SECONDS)
 
 
-def _drop_unlisted_holds(connection: sqlite3.Connection, rows: Sequence[SignIn]) -> None:
-    listed = {(row.account, row.device) for row in rows}
-    connection.executemany(
-        f"DELETE FROM {HOLDS} WHERE account = ? AND device = ?",
-        [pair for pair in _holds(connection) if pair not in listed],
-    )
-
-
 def _gh_state(row: SignIn, repo: str | None, gh: Mapping[tuple[str, str], str] | None) -> str:
     if gh is not None:
         return gh.get((row.account, row.device), GH_UNPROBED)
@@ -908,12 +973,96 @@ def _gh_state(row: SignIn, repo: str | None, gh: Mapping[tuple[str, str], str] |
     return GH_UNPROBED
 
 
-def _doctor_hold_reason(row: SignIn, gh_verdict: str) -> str | None:
+def _hold_states(connection: sqlite3.Connection) -> dict[tuple[str, str], _HoldState]:
+    states: dict[tuple[str, str], _HoldState] = {}
+    for (
+        account, device, since, harness_seen, harness_source, harness_reason, gh_seen, gh_reason,
+    ) in connection.execute(
+        f"SELECT account, device, since, harness_seen, harness_source, harness_reason, gh_seen, gh_reason FROM {HOLDS}"
+    ):
+        harness = (
+            _HarnessHold(harness_seen, harness_source, harness_reason)
+            if harness_reason is not None and harness_source is not None and harness_seen is not None
+            else None
+        )
+        gh = _GhHold(gh_seen, gh_reason) if gh_reason is not None and gh_seen is not None else None
+        if harness is not None or gh is not None:
+            states[(account, device)] = _HoldState(since=since, harness=harness, gh=gh)
+    return states
+
+
+def _advance_hold(existing: _HoldState | None, row: SignIn, gh_verdict: str, probed_at: float) -> _HoldState | None:
+    harness = None if existing is None else existing.harness
+    gh = None if existing is None else existing.gh
+
     if row.status == "signed-out" and row.detail == NOT_LOGGED_IN:
-        return NOT_LOGGED_IN
+        if harness is None:
+            harness = _HarnessHold(probed_at, "doctor", NOT_LOGGED_IN)
+        elif harness.seen < probed_at:
+            harness = _HarnessHold(probed_at, harness.source, NOT_LOGGED_IN)
+    elif harness_status(row) == "ok" and harness is not None and harness.seen < probed_at:
+        harness = None
+
     if gh_verdict in GH_FAILURES:
-        return gh_verdict
-    return None
+        if gh is None or gh.seen < probed_at:
+            gh = _GhHold(probed_at, gh_verdict)
+    elif gh_verdict == GH_OK and gh is not None and gh.seen < probed_at:
+        gh = None
+
+    if harness is None and gh is None:
+        return None
+    return _HoldState(since=probed_at if existing is None else existing.since, harness=harness, gh=gh)
+
+
+def _sync_holds(
+    connection: sqlite3.Connection,
+    verdicts: Sequence[tuple[SignIn, str]],
+    probed_at: float,
+) -> dict[tuple[str, str], Hold]:
+    _ensure_holds(connection)
+    existing = _hold_states(connection)
+    listed = {(row.account, row.device) for row, _ in verdicts}
+    upserts: list[tuple[object, ...]] = []
+    deletes = [(account, device) for account, device in existing if (account, device) not in listed]
+    active: dict[tuple[str, str], Hold] = {}
+    for row, verdict in verdicts:
+        pair = (row.account, row.device)
+        before = existing.get(pair)
+        after = _advance_hold(before, row, verdict, probed_at)
+        if after is None:
+            if before is not None:
+                deletes.append(pair)
+            continue
+        visible = after.visible(row.account, row.device)
+        active[pair] = visible
+        if after != before:
+            upserts.append((
+                row.account,
+                row.device,
+                visible.since,
+                visible.seen,
+                visible.source,
+                visible.reason,
+                None if after.harness is None else after.harness.seen,
+                None if after.harness is None else after.harness.source,
+                None if after.harness is None else after.harness.reason,
+                None if after.gh is None else after.gh.seen,
+                None if after.gh is None else after.gh.reason,
+            ))
+    if upserts:
+        connection.executemany(
+            f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, "
+            "harness_seen, harness_source, harness_reason, gh_seen, gh_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(account, device) DO UPDATE SET "
+            "since = excluded.since, seen = excluded.seen, source = excluded.source, reason = excluded.reason, "
+            "harness_seen = excluded.harness_seen, harness_source = excluded.harness_source, "
+            "harness_reason = excluded.harness_reason, gh_seen = excluded.gh_seen, gh_reason = excluded.gh_reason",
+            upserts,
+        )
+    if deletes:
+        connection.executemany(f"DELETE FROM {HOLDS} WHERE account = ? AND device = ?", deletes)
+    return active
 
 
 def _record_drops(
@@ -958,7 +1107,6 @@ def write(
     gh: Mapping[tuple[str, str], str] | None = None,
 ) -> None:
     ensure_table(connection)
-    connection.execute(_HOLDS_SCHEMA)
     connection.execute(_DROPS_SCHEMA)
     attention.ensure_table(connection)
     connection.execute("BEGIN IMMEDIATE")
@@ -971,39 +1119,7 @@ def write(
               row.fingerprint, row.checked_at, row.detail) for row in rows],
         )
         verdicts = [(row, _gh_state(row, repo, gh)) for row in rows]
-        connection.executemany(_DOCTOR_HOLD, [
-            (row.account, row.device, probed_at, reason)
-            for row, verdict in verdicts
-            if (reason := _doctor_hold_reason(row, verdict)) is not None
-        ])
-        clear_all: list[tuple[str, str, float]] = []
-        clear_harness: list[tuple[str, str, float]] = []
-        clear_gh: list[tuple[str, str, float]] = []
-        for row, verdict in verdicts:
-            h_ok = harness_status(row) == "ok"
-            if h_ok and verdict == GH_OK:
-                clear_all.append((row.account, row.device, probed_at))
-            elif h_ok and verdict not in GH_FAILURES:
-                clear_harness.append((row.account, row.device, probed_at))
-            elif verdict == GH_OK:
-                clear_gh.append((row.account, row.device, probed_at))
-        gh_placeholders = ", ".join("?" for _ in _GH_HOLD_REASONS)
-        connection.executemany(
-            f"DELETE FROM {HOLDS} WHERE account = ? AND device = ? AND seen < ?",
-            clear_all,
-        )
-        connection.executemany(
-            f"DELETE FROM {HOLDS} WHERE account = ? AND device = ? AND seen < ? "
-            f"AND reason NOT IN ({gh_placeholders})",
-            [(account, device, seen, *_GH_HOLD_REASONS) for account, device, seen in clear_harness],
-        )
-        connection.executemany(
-            f"DELETE FROM {HOLDS} WHERE account = ? AND device = ? AND seen < ? "
-            f"AND reason IN ({gh_placeholders})",
-            [(account, device, seen, *_GH_HOLD_REASONS) for account, device, seen in clear_gh],
-        )
-        _drop_unlisted_holds(connection, rows)
-        holds = _holds(connection)
+        holds = _sync_holds(connection, verdicts, probed_at)
         _record_drops(connection, rows, holds, probed_at, deliberate)
         if repo is not None:
             attention.sync(connection, (REASON,), (repo,), flags(rows, holds, config, repo), probed_at)
