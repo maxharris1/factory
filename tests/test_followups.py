@@ -11,20 +11,34 @@ import pytest
 from lib.brief import render_brief
 from lib.dispatch.followups import FollowupReadClient, Followups
 from lib.dispatch.schema import StateSchema
+from lib.eval_report import build_metrics
 from lib.factory_md import parse_factory_context
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
     DEFAULT_FOLLOWUP_INTAKE_LABEL,
+    FOLLOWUP_AUTO_CLOSE_NOTICE,
     FOLLOWUP_STALE_SECONDS,
+    FOLLOWUP_SWEEP_RETRY_BASE_SECONDS,
+    FOLLOWUP_SWEEP_RETRY_MAX_SECONDS,
+    FOLLOWUP_SWEEP_SECONDS,
+    FollowupCloseOutcome,
     FollowupFilingGroup,
     FollowupIssueComment,
     FollowupIssueSnapshot,
+    FollowupSweepResult,
+    FollowupSweepSchedule,
     OpenTicketRef,
+    auto_close_comment,
+    auto_close_marker,
     evaluate_followup_eligibility,
     followup_addition,
     followup_issue,
+    has_followup_provenance,
+    is_auto_close_comment,
     is_followup_title,
+    is_machine_followup_comment,
     split_record,
+    sweep_retry_backoff_seconds,
 )
 from lib.github_actions import GH, GhResult, GitHubAdapterError, GitHubReviewActions
 from lib.orch_yml import Intake, Project
@@ -1812,3 +1826,235 @@ def test_configured_natural_intake_label_and_multiple_intake_labels_preserve_fol
         assert checked.eligible is False
         assert checked.reason == "promotion-label"
         assert direct_reader.comment_reads == []
+
+
+def test_auto_close_policy_schedule_and_comment_attribution() -> None:
+    marker = auto_close_marker("Owner/Repo", 300)
+    assert marker == "<!-- orch-followup-autoclose repo=owner/repo issue=300 -->"
+    body = auto_close_comment("Owner/Repo", 300)
+    assert FOLLOWUP_AUTO_CLOSE_NOTICE in body
+    assert "14-day" in body
+    assert "`factory:ready`" in body
+    assert body.endswith(marker)
+
+    assert sweep_retry_backoff_seconds(0) == FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+    assert sweep_retry_backoff_seconds(1) == FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+    assert sweep_retry_backoff_seconds(2) == FOLLOWUP_SWEEP_RETRY_BASE_SECONDS * 2
+    assert sweep_retry_backoff_seconds(3) == FOLLOWUP_SWEEP_RETRY_BASE_SECONDS * 4
+    assert sweep_retry_backoff_seconds(20) == FOLLOWUP_SWEEP_RETRY_MAX_SECONDS
+
+    initial = FollowupSweepSchedule()
+    assert initial.is_due(NOW) is True
+
+    done = initial.on_complete(NOW)
+    assert done == FollowupSweepSchedule(last_completed_at=NOW, retry_at=None, failures=0)
+    assert done.is_due(NOW + FOLLOWUP_SWEEP_SECONDS - 1) is False
+    assert done.is_due(NOW + FOLLOWUP_SWEEP_SECONDS) is True
+
+    first_fail = done.on_incomplete(NOW + FOLLOWUP_SWEEP_SECONDS)
+    assert first_fail.last_completed_at == NOW
+    assert first_fail.failures == 1
+    assert first_fail.retry_at == NOW + FOLLOWUP_SWEEP_SECONDS + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS
+    assert first_fail.is_due(first_fail.retry_at - 1) is False
+    assert first_fail.is_due(first_fail.retry_at) is True
+
+    second_fail = first_fail.on_incomplete(first_fail.retry_at)
+    assert second_fail.failures == 2
+    assert second_fail.retry_at == first_fail.retry_at + FOLLOWUP_SWEEP_RETRY_BASE_SECONDS * 2
+
+    recovered = second_fail.on_complete(second_fail.retry_at)
+    assert recovered == FollowupSweepSchedule(
+        last_completed_at=second_fail.retry_at, retry_at=None, failures=0
+    )
+
+    title, issue_body, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
+    group = FollowupFilingGroup(
+        repo=REPO,
+        issue_number=300,
+        ticket_ids=("42",),
+        comment_ids=("1001",),
+        titles=(title,),
+        additions=(("1001", None),),
+    )
+    issue = _snapshot(
+        number=300,
+        title=title,
+        body=issue_body,
+        author="shared-ops",
+        author_type="User",
+    )
+    assert has_followup_provenance(group, issue) is True
+    assert has_followup_provenance(group, _snapshot(number=300, title=title, body=issue_body, is_pull_request=True)) is False
+    assert has_followup_provenance(group, _snapshot(number=300, title="Other", body=issue_body)) is False
+    assert has_followup_provenance(group, _snapshot(number=300, title=title, body="no marker")) is False
+    assert has_followup_provenance(group, _snapshot(repo=OTHER_REPO, number=300, title=title, body=issue_body)) is False
+
+    own_auto_close = FollowupIssueComment(
+        "10", "shared-ops", "User", body.replace("\n", "\r\n"), NOW
+    )
+    factory_login_auto_close = FollowupIssueComment("11", "factory-ops", "User", body, NOW)
+    bot_auto_close = FollowupIssueComment("12", "factory[bot]", "Bot", body, NOW)
+    spoofed_auto_close = FollowupIssueComment("13", "alice", "User", body, NOW)
+    shared_human_note = FollowupIssueComment("14", "shared-ops", "User", "Please keep open.", NOW)
+    edited_auto_close = FollowupIssueComment("15", "shared-ops", "User", body + "\nextra", NOW)
+
+    assert is_auto_close_comment(own_auto_close, group, issue) is True
+    assert is_auto_close_comment(factory_login_auto_close, group, issue, factory_logins=("factory-ops",)) is True
+    assert is_auto_close_comment(bot_auto_close, group, issue) is True
+    assert is_auto_close_comment(spoofed_auto_close, group, issue) is False
+    assert is_auto_close_comment(shared_human_note, group, issue) is False
+    assert is_auto_close_comment(edited_auto_close, group, issue) is False
+
+    assert is_machine_followup_comment(own_auto_close, group, issue) is True
+    assert is_machine_followup_comment(factory_login_auto_close, group, issue, factory_logins=("factory-ops",)) is True
+    assert is_machine_followup_comment(shared_human_note, group, issue) is False
+    assert is_machine_followup_comment(spoofed_auto_close, group, issue) is False
+
+    outcome = FollowupCloseOutcome(REPO, 300, "closed", 2)
+    result = FollowupSweepResult(ran=True, closed=(outcome,))
+    assert result.ran is True
+    assert result.complete is True
+    assert result.closed == (outcome,)
+
+
+def test_schema_migrates_followup_filings_check_preserving_rows_and_eval_counts(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy.db"
+    title_1, body_1, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
+    title_2, body_2, addition_2 = _followup_payload(pr=42, round_number=5, comment_id="1002")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE followup_filings (
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                comment_id TEXT NOT NULL,
+                round INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                labels TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('pending', 'filed', 'commented')),
+                issue_number INTEGER,
+                created_at REAL NOT NULL,
+                addition TEXT,
+                PRIMARY KEY (repo, ticket_id, comment_id)
+            )
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO followup_filings (
+                repo, ticket_id, comment_id, round, title, body, labels,
+                status, issue_number, created_at, addition
+            ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)
+            """,
+            [
+                (REPO, "42", "1001", 4, title_1, body_1, "commented", 300, STALE_AT, None),
+                (REPO, "42", "1002", 5, title_2, body_2, "commented", 300, STALE_AT + 10, addition_2),
+                (REPO, "43", "1003", 4, title_1, body_1, "filed", 301, STALE_AT + 20, None),
+                (REPO, "44", "1004", 4, title_1, body_1, "pending", None, STALE_AT + 30, None),
+            ],
+        )
+        conn.commit()
+
+    def connect() -> sqlite3.Connection:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    SQLiteJobQueue(db_path, clock=lambda: NOW)
+    StateSchema(state_path=db_path, connect=connect).initialize()
+
+    with connect() as conn:
+        rows = [
+            tuple(row)
+            for row in conn.execute(
+                """
+                SELECT repo, ticket_id, comment_id, round, title, body, labels,
+                       status, issue_number, created_at, addition
+                FROM followup_filings
+                ORDER BY ticket_id, comment_id
+                """
+            ).fetchall()
+        ]
+        assert rows == [
+            (REPO, "42", "1001", 4, title_1, body_1, "[]", "commented", 300, STALE_AT, None),
+            (REPO, "42", "1002", 5, title_2, body_2, "[]", "commented", 300, STALE_AT + 10, addition_2),
+            (REPO, "43", "1003", 4, title_1, body_1, "[]", "filed", 301, STALE_AT + 20, None),
+            (REPO, "44", "1004", 4, title_1, body_1, "[]", "pending", None, STALE_AT + 30, None),
+        ]
+        conn.execute(
+            "UPDATE followup_filings SET status = 'auto_closed' WHERE repo = ? AND issue_number = 300",
+            (REPO,),
+        )
+        conn.execute(
+            """
+            INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source)
+            VALUES (?, '42', 'approved', 'merged', ?, 'ship')
+            """,
+            (REPO, NOW - 100),
+        )
+        conn.execute(
+            """
+            INSERT INTO followup_sweep_state (id, last_completed_at, retry_at, failures)
+            VALUES (1, ?, NULL, 0)
+            """,
+            (NOW,),
+        )
+        conn.commit()
+
+    metrics = build_metrics(db_path)
+    assert metrics.followups == (
+        (REPO, "42", f"https://github.com/{REPO}/issues/300"),
+    )
+
+    pre_addition_db = tmp_path / "pre_addition.db"
+    with sqlite3.connect(pre_addition_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE followup_filings (
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                comment_id TEXT NOT NULL,
+                round INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                labels TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('pending', 'filed', 'commented')),
+                issue_number INTEGER,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (repo, ticket_id, comment_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO followup_filings (
+                repo, ticket_id, comment_id, round, title, body, labels,
+                status, issue_number, created_at
+            ) VALUES (?, '42', '1001', 4, ?, ?, '[]', 'commented', 300, ?)
+            """,
+            (REPO, title_1, body_1, STALE_AT),
+        )
+        conn.commit()
+
+    def connect_pre() -> sqlite3.Connection:
+        conn = sqlite3.connect(pre_addition_db)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    SQLiteJobQueue(pre_addition_db, clock=lambda: NOW)
+    StateSchema(state_path=pre_addition_db, connect=connect_pre).initialize()
+    with connect_pre() as conn:
+        conn.execute(
+            "UPDATE followup_filings SET status = 'auto_closed' WHERE repo = ? AND issue_number = 300",
+            (REPO,),
+        )
+        row = conn.execute(
+            "SELECT status, addition FROM followup_filings WHERE repo = ? AND comment_id = '1001'",
+            (REPO,),
+        ).fetchone()
+        assert (row["status"], row["addition"]) == ("auto_closed", None)

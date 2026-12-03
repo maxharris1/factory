@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from markdown_it import MarkdownIt
 
@@ -24,6 +25,13 @@ from lib.handoff import plan_estimate
 
 ISSUE_BODY_LIMIT = 65536
 FOLLOWUP_STALE_SECONDS = 14 * 24 * 60 * 60
+FOLLOWUP_SWEEP_SECONDS = 7 * 24 * 60 * 60
+FOLLOWUP_SWEEP_RETRY_BASE_SECONDS = 15 * 60
+FOLLOWUP_SWEEP_RETRY_MAX_SECONDS = 6 * 60 * 60
+FOLLOWUP_AUTO_CLOSE_NOTICE = (
+    "Closed under the 14-day untouched follow-up policy. "
+    "Reopen this issue and add `factory:ready` to put it back in the queue."
+)
 FOLLOWUP_TITLE_PATTERN = re.compile(r"^Follow-ups from #([1-9][0-9]*) r[1-9][0-9]*$")
 FOLLOWUP_URGENT_LABELS = frozenset({"urgent", "priority:urgent"})
 DEFAULT_FOLLOWUP_INTAKE_LABEL = "factory:ready"
@@ -72,6 +80,24 @@ def followup_marker(comment_id: str) -> str:
 
 def link_marker(comment_id: str) -> str:
     return f"<!-- orch-followup-link verdict={comment_id} -->"
+
+
+def auto_close_marker(repo: str, issue_number: int) -> str:
+    return f"<!-- orch-followup-autoclose repo={repo.lower()} issue={issue_number} -->"
+
+
+def auto_close_comment(repo: str, issue_number: int) -> str:
+    return f"{FOLLOWUP_AUTO_CLOSE_NOTICE}\n\n{auto_close_marker(repo, issue_number)}"
+
+
+def sweep_retry_backoff_seconds(failures: int) -> float:
+    exponent = max(failures - 1, 0)
+    return float(
+        min(
+            FOLLOWUP_SWEEP_RETRY_BASE_SECONDS * (2**exponent),
+            FOLLOWUP_SWEEP_RETRY_MAX_SECONDS,
+        )
+    )
 
 
 def followup_issue(
@@ -378,6 +404,50 @@ class FollowupSelection:
         return self.dependency_error is None and not self.deferred
 
 
+@dataclass(frozen=True)
+class FollowupSweepSchedule:
+    last_completed_at: float | None = None
+    retry_at: float | None = None
+    failures: int = 0
+
+    def is_due(self, now: float) -> bool:
+        if self.retry_at is not None:
+            return now >= self.retry_at
+        if self.last_completed_at is None:
+            return True
+        return now >= self.last_completed_at + FOLLOWUP_SWEEP_SECONDS
+
+    def on_complete(self, now: float) -> FollowupSweepSchedule:
+        return FollowupSweepSchedule(last_completed_at=now, retry_at=None, failures=0)
+
+    def on_incomplete(self, now: float) -> FollowupSweepSchedule:
+        failures = self.failures + 1
+        return FollowupSweepSchedule(
+            last_completed_at=self.last_completed_at,
+            retry_at=now + sweep_retry_backoff_seconds(failures),
+            failures=failures,
+        )
+
+
+@dataclass(frozen=True)
+class FollowupCloseOutcome:
+    repo: str
+    issue_number: int
+    action: Literal["closed", "reconciled"]
+    rows_updated: int
+
+
+@dataclass(frozen=True)
+class FollowupSweepResult:
+    ran: bool
+    closed: tuple[FollowupCloseOutcome, ...] = ()
+    reconciled: tuple[FollowupCloseOutcome, ...] = ()
+    preserved: tuple[FollowupCandidateDecision, ...] = ()
+    deferred: tuple[FollowupDeferred, ...] = ()
+    dependency_error: str | None = None
+    complete: bool = True
+
+
 def incoming_dependency_refs(open_tickets: Iterable[OpenTicketRef]) -> frozenset[Ref]:
     refs: set[Ref] = set()
     for ticket in open_tickets:
@@ -402,6 +472,53 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\r\n?", "\n", text).strip()
 
 
+def _is_github_bot(author: str, author_type: str | None) -> bool:
+    return author_type == "Bot" or (author_type is None and author.lower().endswith("[bot]"))
+
+
+def _attributable_logins(
+    issue: FollowupIssueSnapshot, factory_logins: Collection[str]
+) -> set[str]:
+    attributable = {login.casefold() for login in factory_logins if login and login.strip()}
+    if issue.author and issue.author.strip():
+        attributable.add(issue.author.casefold())
+    return attributable
+
+
+def has_followup_provenance(
+    group: FollowupFilingGroup, issue: FollowupIssueSnapshot
+) -> bool:
+    return (
+        issue.repo.lower() == group.repo.lower()
+        and issue.number == group.issue_number
+        and not issue.is_pull_request
+        and is_followup_title(issue.title)
+        and issue.title in group.titles
+        and any(has_marker(issue.body, followup_marker(cid)) for cid in group.comment_ids)
+    )
+
+
+def is_auto_close_comment(
+    comment: FollowupIssueComment,
+    group: FollowupFilingGroup,
+    issue: FollowupIssueSnapshot,
+    *,
+    factory_logins: Collection[str] = (),
+) -> bool:
+    if not comment.author or not comment.author.strip():
+        return False
+    marker = auto_close_marker(group.repo, group.issue_number)
+    if not has_marker(comment.body, marker):
+        return False
+    if _normalize_text(comment.body) != _normalize_text(
+        auto_close_comment(group.repo, group.issue_number)
+    ):
+        return False
+    if _is_github_bot(comment.author, comment.author_type):
+        return True
+    return comment.author.casefold() in _attributable_logins(issue, factory_logins)
+
+
 def is_machine_followup_comment(
     comment: FollowupIssueComment,
     group: FollowupFilingGroup,
@@ -411,14 +528,11 @@ def is_machine_followup_comment(
 ) -> bool:
     if not comment.author or not comment.author.strip():
         return False
-    if comment.author_type == "Bot" or (
-        comment.author_type is None and comment.author.lower().endswith("[bot]")
-    ):
+    if _is_github_bot(comment.author, comment.author_type):
         return True
-    attributable = {login.casefold() for login in factory_logins if login and login.strip()}
-    if issue.author and issue.author.strip():
-        attributable.add(issue.author.casefold())
-    if comment.author.casefold() not in attributable:
+    if is_auto_close_comment(comment, group, issue, factory_logins=factory_logins):
+        return True
+    if comment.author.casefold() not in _attributable_logins(issue, factory_logins):
         return False
     normalized = _normalize_text(comment.body)
     for comment_id, addition_text in group.additions:
