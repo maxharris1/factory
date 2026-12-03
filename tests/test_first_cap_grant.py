@@ -524,3 +524,157 @@ def test_blocked_and_unsat_verdicts_record_no_engine_decisions(tmp_path: Path) -
     assert revise(unsat_flow, "1/3", "revise-1", " unsat=ac-1", body=UNSAT) == "waiting-max-unsat"
     assert rows(unsat_flow) == []
 
+
+def revise_at_head(flow: AppFlow, round_text: str, comment_id: str, head: str, body: str) -> str:
+    header = VERDICT.format(round=round_text, head=head, verdict="REVISE", risk="high")
+    return flow.post(comment_id, header + body, "codex-login")
+
+
+def replace_comment_body(flow: AppFlow, comment_id: str, body: str) -> None:
+    for index, item in enumerate(flow.comments):
+        if item.id == comment_id:
+            flow.comments[index] = replace(item, body=body)
+            return
+    raise AssertionError(f"comment {comment_id} not found")
+
+
+@pytest.mark.parametrize("drop_fix_job", [False, True])
+@pytest.mark.parametrize("short_current", [False, True])
+def test_short_head_in_accepted_revise_still_detects_identical_patch_stall_at_cap(
+    tmp_path: Path, drop_fix_job: bool, short_current: bool
+) -> None:
+    flow = engine_flow(tmp_path, cap=2)
+    flow.dispatcher.review_actions.patch_ids = dict.fromkeys((HEADS[1], HEADS[2]), "a" * 40)
+    assert revise_at_head(flow, "1/2", "revise-1", flow.head[:7], F1) == "queued-review-fix"
+    respond(flow, 1)
+    if drop_fix_job:
+        with flow.queue.connect() as connection:
+            connection.execute("DELETE FROM jobs WHERE action = 'fix' AND source_comment_id = 'revise-1'")
+            connection.commit()
+
+    current_head = flow.head[:7] if short_current else flow.head
+    assert revise_at_head(flow, "2/2", "revise-2", current_head, F2) == "capped-review"
+
+    assert_woke_grok(flow, "patch-changed", "revise-2")
+    assert flow.dispatcher.review_actions.patch_id_calls == [HEADS[2], HEADS[1]]
+    [row] = rows(flow)
+    assert (row["head"], row["prior_blocking_count"], row["current_blocking_count"]) == (HEADS[2], 1, 1)
+
+
+def test_short_head_in_accepted_revise_still_detects_identical_patch_stall_on_repeat(tmp_path: Path) -> None:
+    flow = engine_flow(tmp_path, cap=3)
+    flow.dispatcher.review_actions.patch_ids = dict.fromkeys((HEADS[1], HEADS[2]), "b" * 40)
+    assert revise_at_head(flow, "1/3", "revise-1", flow.head[:7], F1) == "queued-review-fix"
+    respond(flow, 1)
+
+    assert revise_at_head(flow, "2/3", "revise-2", flow.head[:7], F1_AGAIN) == "waiting-max-repeat"
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert flow.dispatcher.review_actions.patch_id_calls == [HEADS[2], HEADS[1]]
+    [row] = rows(flow)
+    assert (row["site"], row["subject"], row["outcome"], row["reason"]) == (
+        "repeat",
+        "revise-2",
+        "escalated",
+        "patch-changed",
+    )
+    assert (row["head"], row["prior_blocking_count"], row["current_blocking_count"]) == (HEADS[2], 1, 1)
+
+
+def test_unsat_lifted_with_go_fix_then_same_head_escalates_patch_changed_at_cap(tmp_path: Path) -> None:
+    flow = engine_flow(tmp_path, cap=2)
+    assert revise(flow, "1/2", "revise-1", " unsat=ac-1", body=F1) == "waiting-max-unsat"
+    assert flow.go("go-fix", author=MAX) == "queued-fix"
+    respond_same_head(flow, 1)
+    flow.dispatcher.review_actions.patch_id_calls.clear()
+
+    assert revise(flow, "2/2", "revise-2", body=F2) == "capped-review"
+
+    assert_woke_grok(flow, "patch-changed", "revise-2")
+    assert flow.dispatcher.review_actions.patch_id_calls == []
+    [row] = rows(flow)
+    assert (row["head"], row["prior_blocking_count"], row["current_blocking_count"]) == (HEADS[1], 1, 1)
+
+
+def test_unsat_lifted_with_go_fix_then_identical_patch_escalates_patch_changed_at_cap(tmp_path: Path) -> None:
+    flow = engine_flow(tmp_path, cap=2)
+    flow.dispatcher.review_actions.patch_ids = dict.fromkeys((HEADS[1], HEADS[2]), "c" * 40)
+    assert revise(flow, "1/2", "revise-1", " unsat=ac-1", body=F1) == "waiting-max-unsat"
+    assert flow.go("go-fix", author=MAX) == "queued-fix"
+    respond(flow, 1)
+
+    assert revise(flow, "2/2", "revise-2", body=F2) == "capped-review"
+
+    assert_woke_grok(flow, "patch-changed", "revise-2")
+    assert flow.dispatcher.review_actions.patch_id_calls == [HEADS[2], HEADS[1]]
+    [row] = rows(flow)
+    assert (row["head"], row["prior_blocking_count"], row["current_blocking_count"]) == (HEADS[2], 1, 1)
+
+
+def test_unsat_lifted_with_go_fix_then_changed_patch_grants_with_prior_count(tmp_path: Path) -> None:
+    flow = engine_flow(tmp_path, cap=2)
+    flow.dispatcher.review_actions.patch_ids = {HEADS[1]: "c" * 40, HEADS[2]: "d" * 40}
+    assert revise(flow, "1/2", "revise-1", " unsat=ac-1", body=F1) == "waiting-max-unsat"
+    assert flow.go("go-fix", author=MAX) == "queued-fix"
+    respond(flow, 1)
+
+    assert revise(flow, "2/2", "revise-2", body=F2) == "capped-review"
+
+    assert (flow.state()["workflow_state"], flow.state()["cap_extra"]) == ("fixing", 1)
+    assert capped_wakes(flow) == []
+    [row] = rows(flow)
+    assert (row["outcome"], row["head"], row["prior_blocking_count"], row["current_blocking_count"]) == (
+        "granted",
+        HEADS[2],
+        1,
+        1,
+    )
+
+
+def test_later_cap_grant_keeps_accepted_prior_blocking_count_after_earlier_verdict_edit(tmp_path: Path) -> None:
+    flow = engine_flow(tmp_path, cap=1)
+    assert revise(flow, "1/1", "revise-1", body=F1 + F3) == "capped-review"
+    respond(flow, 1)
+    edited = VERDICT.format(round="1/1", head=HEADS[1], verdict="REVISE", risk="high") + F1
+    replace_comment_body(flow, "revise-1", edited)
+
+    assert revise(flow, "2/2", "revise-2", body=F2) == "capped-review"
+
+    first, second = rows(flow)
+    assert (first["subject"], first["outcome"], first["current_blocking_count"]) == ("revise-1", "granted", 2)
+    assert (second["subject"], second["outcome"], second["prior_blocking_count"], second["current_blocking_count"]) == (
+        "revise-2",
+        "granted",
+        2,
+        1,
+    )
+
+
+@pytest.mark.parametrize("same_head", [True, False])
+def test_editing_queued_revise_finding_and_head_preserves_accepted_count_and_head(
+    tmp_path: Path, same_head: bool
+) -> None:
+    flow = engine_flow(tmp_path, cap=2)
+    if not same_head:
+        flow.dispatcher.review_actions.patch_ids = dict.fromkeys((HEADS[1], HEADS[2]), "e" * 40)
+    assert revise(flow, "1/2", "revise-1", body=F1 + F3) == "queued-review-fix"
+    if same_head:
+        respond_same_head(flow, 1)
+    else:
+        respond(flow, 1)
+    spoofed = VERDICT.format(round="1/2", head=HEADS[4], verdict="REVISE", risk="high") + F1
+    replace_comment_body(flow, "revise-1", spoofed)
+    flow.dispatcher.review_actions.patch_id_calls.clear()
+
+    assert revise(flow, "2/2", "revise-2", body=F2) == "capped-review"
+
+    assert_woke_grok(flow, "patch-changed", "revise-2")
+    expected_calls = [] if same_head else [HEADS[2], HEADS[1]]
+    assert flow.dispatcher.review_actions.patch_id_calls == expected_calls
+    [row] = rows(flow)
+    assert (row["head"], row["prior_blocking_count"], row["current_blocking_count"]) == (
+        HEADS[1] if same_head else HEADS[2],
+        2,
+        1,
+    )
+

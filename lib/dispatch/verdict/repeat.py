@@ -74,7 +74,7 @@ _STOP_OPENINGS: dict[Stop, str] = {
 }
 _QUOTE_LIMIT = 800
 
-_ACCEPTED_REVISE = (
+ACCEPTED_REVISE_OUTCOMES = (
     "queued-review-fix",
     "answered-fix",
     "capped-review",
@@ -300,9 +300,9 @@ class RepeatBlockMixin:
                     f"""
                     SELECT comment_id, qa_failed FROM review_events
                     WHERE repo = ? AND ticket_id = ?
-                      AND outcome IN ({",".join("?" * len(_ACCEPTED_REVISE))})
+                      AND outcome IN ({",".join("?" * len(ACCEPTED_REVISE_OUTCOMES))})
                     """,
-                    (ticket.repo.lower(), ticket.ticket_id, *_ACCEPTED_REVISE),
+                    (ticket.repo.lower(), ticket.ticket_id, *ACCEPTED_REVISE_OUTCOMES),
                 )
             }
         found = []

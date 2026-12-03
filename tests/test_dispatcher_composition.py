@@ -151,6 +151,29 @@ def test_a_new_low_at_the_cap_spends_a_round(tmp_path: Path, auto_extra_rounds: 
     assert rows(flow) == [row]
 
 
+@pytest.mark.parametrize("legacy_null_finding_ids", [False, True])
+def test_a_later_convergence_cap_grant_keeps_prior_blocking_count_when_earlier_verdict_is_removed(
+    tmp_path: Path, legacy_null_finding_ids: bool
+) -> None:
+    flow, result = new_low(tmp_path, 0)
+    assert result == "queued-review-fix"
+    flow.finish("claude")
+    flow.review(4, cap=4)
+    if legacy_null_finding_ids:
+        with flow.queue.connect() as connection:
+            connection.execute("UPDATE review_events SET finding_ids = NULL WHERE comment_id = 'revise-3'")
+            connection.commit()
+    flow.comments = [item for item in flow.comments if item.id != "revise-3"]
+
+    assert flow.revise_with("4/4", flow.fresh(1)) == "queued-review-fix"
+
+    recorded = [
+        (row["subject"], row["prior_blocking_count"], row["current_blocking_count"])
+        for row in rows(flow)
+    ]
+    assert recorded == [("revise-3", 2, 1), ("revise-4", 1, 1)]
+
+
 @ROUNDS
 def test_a_carried_blocker_repeats_and_the_engine_grants_the_first_repeat(
     tmp_path: Path, auto_extra_rounds: int

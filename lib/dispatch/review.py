@@ -25,7 +25,7 @@ from lib.dispatch.verdict.convergence import (
     policy_name,
     stop_policy,
 )
-from lib.dispatch.verdict.repeat import Stop, StopRecord, verdict_blocking
+from lib.dispatch.verdict.repeat import ACCEPTED_REVISE_OUTCOMES, Stop, StopRecord, verdict_blocking
 from lib.handoff import HandoffError, parse_comment
 from lib.queue import SQLiteJobQueue
 from lib.rule_engine import (
@@ -46,12 +46,6 @@ from lib.rule_engine import (
 
 OUTCOME_COLUMN = {Grant: "granted", Land: "landed", Wait: "waiting", Escalate: "escalated"}
 _CAPPED_DETAIL = {"capped": "review round cap reached", "stalled": "review not converging"}
-_PRIOR_REVISE_OUTCOMES = (
-    "queued-review-fix",
-    "answered-fix",
-    "capped-review",
-    "waiting-max-repeat",
-)
 
 
 @dataclass(frozen=True)
@@ -76,18 +70,139 @@ class _EarlierVerdict:
     blocking_count: int | None
 
 
-def _verdict_head(fields: Mapping[str, str], fallback: str | None) -> str | None:
-    header_head = fields.get("head")
-    if header_head is not None and _is_full_sha(header_head):
-        return header_head
-    if (
-        header_head is not None
-        and fallback is not None
-        and _is_full_sha(fallback)
-        and _matching_head(header_head, fallback) is not None
-    ):
-        return fallback
-    return header_head or fallback
+@dataclass(frozen=True)
+class _RecordedDecision:
+    head: str | None
+    outcome: str
+    finding_ids: tuple[str, ...]
+    current_blocking_count: int | None
+
+
+@dataclass(frozen=True)
+class _TicketHeadIndex:
+    by_handoff: Mapping[str, tuple[str, ...]]
+    by_source: Mapping[str, tuple[str, ...]]
+    decisions: Mapping[str, _RecordedDecision]
+    review_heads: tuple[str, ...]
+
+
+def _append_unique(items: dict[str, list[str]], key: str, value: str) -> None:
+    bucket = items.setdefault(key, [])
+    if value not in bucket:
+        bucket.append(value)
+
+
+def _load_ticket_index(connection: sqlite3.Connection, ticket: TrackedTicket) -> _TicketHeadIndex:
+    by_handoff: dict[str, list[str]] = {}
+    by_source: dict[str, list[str]] = {}
+    review_heads: list[str] = []
+    for row in connection.execute(
+        """
+        SELECT action, head, source_comment_id, handoff_comment_id
+        FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND head IS NOT NULL
+        ORDER BY created_at DESC, rowid DESC
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchall():
+        head = str(row["head"])
+        if not _is_full_sha(head):
+            continue
+        action = str(row["action"])
+        if action == "review":
+            if head not in review_heads:
+                review_heads.append(head)
+            if row["handoff_comment_id"]:
+                _append_unique(by_handoff, str(row["handoff_comment_id"]), head)
+        elif action in ("fix", "clarify", "capped") and row["source_comment_id"]:
+            _append_unique(by_source, str(row["source_comment_id"]), head)
+    decisions: dict[str, _RecordedDecision] = {}
+    for row in connection.execute(
+        """
+        SELECT subject, head, outcome, finding_ids, current_blocking_count
+        FROM engine_decisions
+        WHERE lower(repo) = ? AND ticket_id = ? AND site IN ('cap', 'repeat')
+        ORDER BY decided_at DESC, rowid DESC
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchall():
+        subject = str(row["subject"])
+        if subject in decisions:
+            continue
+        decisions[subject] = _RecordedDecision(
+            head=str(row["head"]) if row["head"] else None,
+            outcome=str(row["outcome"]),
+            finding_ids=tuple(json.loads(row["finding_ids"] or "[]")),
+            current_blocking_count=(
+                int(row["current_blocking_count"])
+                if row["current_blocking_count"] is not None
+                else None
+            ),
+        )
+    return _TicketHeadIndex(
+        by_handoff={key: tuple(values) for key, values in by_handoff.items()},
+        by_source={key: tuple(values) for key, values in by_source.items()},
+        decisions=decisions,
+        review_heads=tuple(review_heads),
+    )
+
+
+def _resolve_accepted_head(
+    cid: str,
+    recorded_head: str | None,
+    header_head: str | None,
+    index: _TicketHeadIndex,
+    *,
+    fallback: str | None = None,
+) -> str | None:
+    recorded = recorded_head or None
+    header = header_head or None
+    fallback_head = fallback or None
+    reported = recorded or header
+    if reported is not None and _is_full_sha(reported):
+        return reported
+    direct: list[str] = [
+        *index.by_handoff.get(cid, ()),
+        *index.by_source.get(cid, ()),
+    ]
+    decision = index.decisions.get(cid)
+    if decision is not None and decision.head is not None and _is_full_sha(decision.head):
+        direct.append(decision.head)
+    if fallback_head is not None and _is_full_sha(fallback_head):
+        direct.append(fallback_head)
+    if reported is not None:
+        for candidate in direct:
+            if _matching_head(reported, candidate) is not None:
+                return candidate
+        if header is not None and _is_full_sha(header) and _matching_head(reported, header) is not None:
+            return header
+        matches = [candidate for candidate in index.review_heads if _matching_head(reported, candidate) is not None]
+        if len(matches) == 1:
+            return matches[0]
+        return reported
+    return direct[0] if direct else fallback_head
+
+
+def _accepted_blocking_count(
+    persisted_ids: frozenset[str] | None,
+    qa_failed: frozenset[str],
+    decision: _RecordedDecision | None,
+    item: Comment | None,
+    parsed: object | None,
+) -> int | None:
+    if persisted_ids is not None:
+        return len(persisted_ids | qa_failed)
+    if decision is not None and decision.current_blocking_count is not None:
+        return decision.current_blocking_count
+    if decision is not None and decision.outcome == "granted" and decision.finding_ids:
+        return len(frozenset(decision.finding_ids) | qa_failed)
+    if item is not None and parsed is not None:
+        return len(verdict_blocking(item, qa_failed))
+    if decision is not None and decision.finding_ids:
+        return len(frozenset(decision.finding_ids) | qa_failed)
+    if qa_failed:
+        return len(qa_failed)
+    return None
 
 
 def _synthetic_order(cid: str, posted_at: float | None) -> tuple[float, int, int | str]:
@@ -296,11 +411,27 @@ class ReviewCoordinator:
         round_number: int | None = None,
         current_blocking: Iterable[str] | None = None,
     ) -> tuple[VerdictSnapshot, str | None]:
+        index = _load_ticket_index(connection, ticket)
         try:
             verdict_fields = parse_comment(verdict.body).as_dict()
         except HandoffError:
             verdict_fields = {}
-        head = _verdict_head(verdict_fields, ticket.current_head)
+        current_head_row = connection.execute(
+            "SELECT head FROM verdict_heads WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (ticket.repo.lower(), ticket.ticket_id, verdict.id),
+        ).fetchone()
+        current_recorded_head = (
+            str(current_head_row["head"])
+            if current_head_row is not None and current_head_row["head"] is not None
+            else None
+        )
+        head = _resolve_accepted_head(
+            verdict.id,
+            current_recorded_head,
+            verdict_fields.get("head"),
+            index,
+            fallback=ticket.current_head,
+        )
         current_round = round_number if round_number is not None else _round_number(verdict_fields.get("round"))
         if current_round is None:
             state_row = connection.execute(
@@ -309,18 +440,25 @@ class ReviewCoordinator:
             ).fetchone()
             current_round = int(state_row["review_round"]) if state_row is not None else 0
         if current_blocking is None:
-            qa_row = connection.execute(
+            event_row = connection.execute(
                 """
-                SELECT qa_failed FROM review_events
+                SELECT qa_failed, finding_ids FROM review_events
                 WHERE repo = ? AND ticket_id = ? AND comment_id = ?
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, verdict.id),
             ).fetchone()
-            current_qa = frozenset(json.loads(qa_row["qa_failed"] or "[]")) if qa_row is not None else frozenset()
-            blocking = verdict_blocking(verdict, current_qa)
+            current_qa = (
+                frozenset(json.loads(event_row["qa_failed"] or "[]"))
+                if event_row is not None
+                else frozenset()
+            )
+            if event_row is not None and event_row["finding_ids"] is not None:
+                blocking = frozenset(json.loads(event_row["finding_ids"])) | current_qa
+            else:
+                blocking = verdict_blocking(verdict, current_qa)
         else:
             blocking = frozenset(current_blocking)
-        marks = ",".join("?" * len(_PRIOR_REVISE_OUTCOMES))
+        marks = ",".join("?" * len(ACCEPTED_REVISE_OUTCOMES))
         rows = connection.execute(
             f"""
             SELECT re.comment_id, re.qa_failed, re.finding_ids,
@@ -334,13 +472,18 @@ class ReviewCoordinator:
             WHERE re.repo = ? AND re.ticket_id = ? AND re.comment_id != ?
               AND re.outcome IN ({marks})
             """,
-            (ticket.repo.lower(), ticket.ticket_id, verdict.id, *_PRIOR_REVISE_OUTCOMES),
+            (ticket.repo.lower(), ticket.ticket_id, verdict.id, *ACCEPTED_REVISE_OUTCOMES),
         ).fetchall()
         comments_by_id = {item.id: item for item in ticket.comments}
         earlier: list[_EarlierVerdict] = []
         for row in rows:
             cid = str(row["comment_id"])
             qa_failed = frozenset(json.loads(row["qa_failed"] or "[]"))
+            persisted_ids = (
+                frozenset(json.loads(row["finding_ids"]))
+                if row["finding_ids"] is not None
+                else None
+            )
             recorded_head = str(row["recorded_head"]) if row["recorded_head"] is not None else None
             recorded_round = int(row["recorded_round"]) if row["recorded_round"] is not None else None
             item = comments_by_id.get(cid)
@@ -350,24 +493,22 @@ class ReviewCoordinator:
                     parsed = parse_comment(item.body)
                 except HandoffError:
                     parsed = None
-            if item is not None and parsed is not None:
-                item_fields = parsed.as_dict()
-                entry_round = _round_number(item_fields.get("round"))
-                if entry_round is None:
-                    entry_round = recorded_round
-                entry_head = _verdict_head(item_fields, recorded_head)
-                blocking_count: int | None = len(verdict_blocking(item, qa_failed))
-                order = _comment_order(item)
-            else:
-                entry_round = recorded_round
-                entry_head = recorded_head
-                if row["finding_ids"] is not None:
-                    blocking_count = len(frozenset(json.loads(row["finding_ids"])) | qa_failed)
-                elif qa_failed:
-                    blocking_count = len(qa_failed)
-                else:
-                    blocking_count = None
-                order = _synthetic_order(cid, row["recorded_posted_at"])
+            item_fields = parsed.as_dict() if parsed is not None else {}
+            entry_round = recorded_round if recorded_round is not None else _round_number(item_fields.get("round"))
+            entry_head = _resolve_accepted_head(
+                cid,
+                recorded_head,
+                item_fields.get("head") if parsed is not None else None,
+                index,
+            )
+            blocking_count = _accepted_blocking_count(
+                persisted_ids,
+                qa_failed,
+                index.decisions.get(cid),
+                item,
+                parsed,
+            )
+            order = _comment_order(item) if item is not None else _synthetic_order(cid, row["recorded_posted_at"])
             if entry_round is not None and entry_round < current_round:
                 earlier.append(_EarlierVerdict(entry_round, order, entry_head, blocking_count))
         earlier.sort(key=lambda entry: (entry.round, entry.order), reverse=True)
@@ -421,14 +562,12 @@ class ReviewCoordinator:
         try:
             actions = self.port._review_actions(ticket)
             current_patch = actions.stable_patch_id(ticket, head)
+            if not _is_patch_id(current_patch):
+                return False
             previous_patch = actions.stable_patch_id(ticket, previous_head)
         except Exception:
             return False
-        return (
-            _is_patch_id(current_patch)
-            and _is_patch_id(previous_patch)
-            and current_patch.lower() == previous_patch.lower()
-        )
+        return _is_patch_id(previous_patch) and current_patch.lower() == previous_patch.lower()
 
     def verdict_snapshot(
         self,
@@ -531,8 +670,13 @@ class ReviewCoordinator:
     ) -> frozenset[FindingId] | None:
         rows = connection.execute(
             """
-            SELECT comment_id FROM auto_extra_comments
-            WHERE repo = ? AND ticket_id = ? AND comment_id != ?
+            SELECT aec.comment_id, re.finding_ids
+            FROM auto_extra_comments aec
+            LEFT JOIN review_events re
+              ON re.repo = aec.repo
+             AND re.ticket_id = aec.ticket_id
+             AND re.comment_id = aec.comment_id
+            WHERE aec.repo = ? AND aec.ticket_id = ? AND aec.comment_id != ?
             """,
             (ticket.repo.lower(), ticket.ticket_id, verdict_id),
         ).fetchall()
@@ -543,7 +687,22 @@ class ReviewCoordinator:
         bodies = {item.id: item.body for item in ticket.comments}
         found: list[str] = []
         for row in rows:
-            body = bodies.get(str(row["comment_id"]))
+            cid = str(row["comment_id"])
+            if row["finding_ids"] is not None:
+                found.extend(json.loads(row["finding_ids"]))
+                continue
+            decision_row = connection.execute(
+                """
+                SELECT finding_ids FROM engine_decisions
+                WHERE lower(repo) = ? AND ticket_id = ? AND site = 'cap'
+                  AND outcome = 'granted' AND subject = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, cid),
+            ).fetchone()
+            if decision_row is not None and decision_row["finding_ids"] is not None:
+                found.extend(json.loads(decision_row["finding_ids"]))
+                continue
+            body = bodies.get(cid)
             if body is None:
                 return None
             try:
