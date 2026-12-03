@@ -30,7 +30,6 @@ class ReviewMode:
     name: str
     gate: str
     read_prompt: str | None
-    full_skills: bool
 
 
 REVIEW_MODES: dict[str, ReviewMode] = {
@@ -38,21 +37,18 @@ REVIEW_MODES: dict[str, ReviewMode] = {
         "full",
         "Run interrogate and blast-radius, and say which checks did not run.",
         "Read the whole diff",
-        True,
     ),
     "fix-check": ReviewMode(
         "fix-check",
         "Do not run interrogate or blast-radius: the dispatcher picked `fix-check`. "
         "In the verdict, say which checks did not run.",
         "Read the fix delta",
-        False,
     ),
     "update-check": ReviewMode(
         "update-check",
         "Verify only how the merge resolved conflicts and whether previously met `ac-<n>` still hold. "
         "In the verdict, say which checks did not run.",
         None,
-        False,
     ),
 }
 _QA_GATE_COVERAGE = {

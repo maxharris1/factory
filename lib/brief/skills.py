@@ -52,6 +52,8 @@ def _kit(rel: str) -> Pinned:
     return Pinned("kit", rel)
 
 
+BUILDER_ROUTER = _factory("factory-builder/SKILL.md")
+REVIEWER_ROUTER = _factory("factory-reviewer/SKILL.md")
 AGENT_FILES = (_pstack("agents/comment-sicko.md"), _pstack("agents/poteto-agent.md"))
 PLAYBOOKS = {name: _pstack(f"skills/poteto-mode/playbooks/{name}.md") for name in TICKET_TYPES}
 ACTION_FILES = {
@@ -59,15 +61,53 @@ ACTION_FILES = {
     "build": (_pstack("skills/tdd/SKILL.md"),),
     "fix": (_pstack("skills/tdd/SKILL.md"),),
 }
-REVIEWER_CORE_FILES = (
-    _factory("factory-reviewer/SKILL.md"),
+BUILDER_CORE_FILES = (
+    BUILDER_ROUTER,
     _pstack("skills/poteto-mode/SKILL.md"),
+    _pstack("skills/figure-it-out/SKILL.md"),
+)
+BUILD_ONLY_FILES = (
+    _pstack("skills/poteto-mode/playbooks/opening-a-pr.md"),
+    _kit("deslop/SKILL.md"),
+    _pstack("skills/principle-prove-it-works/SKILL.md"),
+    _pstack("skills/no-comments/SKILL.md"),
+    *AGENT_FILES,
 )
 REVIEWER_FULL_FILES = (
+    REVIEWER_ROUTER,
+    _pstack("skills/poteto-mode/SKILL.md"),
     _pstack("skills/interrogate/SKILL.md"),
     _pstack("skills/blast-radius/SKILL.md"),
 )
-REVIEWER_FILES = (*REVIEWER_CORE_FILES, *REVIEWER_FULL_FILES)
+REVIEWER_SCOPED_FILES = (
+    REVIEWER_ROUTER,
+    _pstack("skills/principle-prove-it-works/SKILL.md"),
+)
+
+
+@dataclass(frozen=True)
+class SkillScope:
+    before_playbook: tuple[Pinned, ...]
+    with_playbook: bool
+    after_playbook: tuple[Pinned, ...]
+
+    def files(self, ticket_type: str | None) -> tuple[Pinned, ...]:
+        playbook = (PLAYBOOKS[ticket_type or "feature"],) if self.with_playbook else ()
+        return (*self.before_playbook, *playbook, *self.after_playbook)
+
+
+SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
+    ("plan", None): SkillScope(BUILDER_CORE_FILES, with_playbook=True, after_playbook=ACTION_FILES["plan"]),
+    ("build", None): SkillScope(
+        BUILDER_CORE_FILES, with_playbook=True, after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES)
+    ),
+    ("fix", None): SkillScope(
+        BUILDER_CORE_FILES, with_playbook=True, after_playbook=(*ACTION_FILES["fix"], *BUILD_ONLY_FILES)
+    ),
+    ("review", "full"): SkillScope(REVIEWER_FULL_FILES, with_playbook=False, after_playbook=()),
+    ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
+    ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
+}
 ADAPTERS = {
     "claude-bot": _pstack("docs/harness/claude-code.md"),
     "codex-bot": _factory("harness/codex.md"),
@@ -80,9 +120,6 @@ _READ_WITH = {
     "cursor-bot": "Read each file with the file-read tool or shell (`{adapter}`, Tools).",
     "gemini-bot": "Read each file with `read_file` or the shell (`{adapter}`, Tools).",
 }
-
-
-BUILDER_ROUTER = _factory("factory-builder/SKILL.md")
 
 
 def deployed_path(rel: str, factory_root: str | None) -> str | None:
@@ -107,23 +144,16 @@ class Router:
     models: str
 
 
+def files_for(action: str, mode: str | None = None, ticket_type: str | None = None) -> tuple[Pinned, ...]:
+    return SKILL_SCOPES[(action, mode)].files(ticket_type)
+
+
 def builder_files(action: str, ticket_type: str | None) -> tuple[Pinned, ...]:
-    return (
-        BUILDER_ROUTER,
-        _pstack("skills/poteto-mode/SKILL.md"),
-        _pstack("skills/figure-it-out/SKILL.md"),
-        PLAYBOOKS[ticket_type or "feature"],
-        *ACTION_FILES.get(action, ()),
-        _pstack("skills/poteto-mode/playbooks/opening-a-pr.md"),
-        _kit("deslop/SKILL.md"),
-        _pstack("skills/principle-prove-it-works/SKILL.md"),
-        _pstack("skills/no-comments/SKILL.md"),
-        *AGENT_FILES,
-    )
+    return files_for(action, None, ticket_type)
 
 
-def reviewer_files(*, full: bool = True) -> tuple[Pinned, ...]:
-    return REVIEWER_FILES if full else REVIEWER_CORE_FILES
+def reviewer_files(mode: str = "full") -> tuple[Pinned, ...]:
+    return files_for("review", mode, None)
 
 
 def skill_paths(value: object) -> list[str]:
@@ -140,7 +170,7 @@ def resolve(
     *,
     action: str = "build",
     ticket_type: str | None = None,
-    full_review: bool = True,
+    mode: str | None = None,
 ) -> Router | str:
     """The router for role as bot runs it under factory_root, or why there is none."""
     if factory_root is None:
@@ -151,15 +181,21 @@ def resolve(
     adapter = ADAPTERS.get(bot)
     if adapter is None:
         return f"{bot} has no pstack harness adapter"
+    if role == "reviewer":
+        scope_key = ("review", "full" if mode is None else mode)
+    elif role == "builder":
+        scope_key = (action, mode)
+    else:
+        return f"unknown skill role {role!r}"
+    scope = SKILL_SCOPES.get(scope_key)
+    if scope is None:
+        return f"unknown skill scope ({scope_key[0]!r}, {scope_key[1]!r})"
     try:
         pin = load_pin(pin_root)
     except _UNREADABLE as exc:
         return f"skills/skills.lock cannot be read ({exc})"
     pinned = {"files": pin.hashes(), "factory": pin.factory_hashes(), "kit": pin.kit_hashes()}
-    files = (
-        *(builder_files(action, ticket_type) if role == "builder" else reviewer_files(full=full_review)),
-        adapter,
-    )
+    files = (*scope.files(ticket_type), adapter)
     missing = [item.under(factory_root) for item in files if item.rel not in pinned[item.section]]
     if missing:
         return "not in skills/skills.lock: " + ", ".join(f"`{path}`" for path in missing)
