@@ -1971,6 +1971,26 @@ def test_failed_run_logs_reads_the_run_once_and_splits_it_by_job() -> None:
         actions.failed_run_logs("owner/repo", "../secrets")
 
 
+def test_failed_run_logs_keeps_interleaved_shards_apart_in_order() -> None:
+    actions, gh = adapter()
+    gh.route(
+        RUN_LOG,
+        GhResult(
+            0,
+            "test (1/3)\tRun tests\t2026-12-02T10:00:00Z a1\n"
+            "test (3/3)\tRun tests\t2026-12-02T10:00:00Z c1\n"
+            "test (1/3)\tRun tests\t2026-12-02T10:00:01Z FAILED tests/test_a.py::test_one\n"
+            "test (3/3)\tRun tests\t2026-12-02T10:00:01Z FAILED tests/test_c.py::test_three\n",
+            "",
+        ),
+    )
+
+    assert actions.failed_run_logs("owner/repo", "123456") == {
+        "test (1/3)": "2026-12-02T10:00:00Z a1\n2026-12-02T10:00:01Z FAILED tests/test_a.py::test_one",
+        "test (3/3)": "2026-12-02T10:00:00Z c1\n2026-12-02T10:00:01Z FAILED tests/test_c.py::test_three",
+    }
+
+
 def test_failed_run_logs_keeps_a_job_whose_name_starts_like_a_status_line() -> None:
     actions, gh = adapter()
     gh.route(RUN_LOG, GhResult(0, "HTTP/2 compatibility\tRun tests\tFAILED x\n", ""))

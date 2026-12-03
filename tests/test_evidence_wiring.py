@@ -10,7 +10,8 @@ from lib import job_detail
 from lib.dispatcher import CIResult, FailedCheck, TrackedTicket
 from lib.queue import Job
 from tests.test_dispatcher import ANSWERS, GO, PLAN, QUESTIONS, comment, handled_outcome, setup, ticket
-from lib.github_actions import GhResult
+from lib.evidence.ci import failing_tests
+from lib.github_actions import GhResult, GitHubAdapterError
 from lib.orch_yml import OrchConfig
 from lib.poll_source import LivePollSource
 from tests.test_github_actions import (
@@ -210,6 +211,100 @@ def test_a_log_reader_that_raises_anything_still_queues_the_ci_fix(tmp_path: Pat
 
     job = evidence(claim(flow, "claude"))["ci"]["jobs"][0]
     assert (job["run_url"], job["log_tail"]) == (RUN_URL, None)
+
+
+SHARD_LOG = "2026-12-02T10:00:00Z collected 400 items\n2026-12-02T10:00:01Z FAILED tests/test_c.py::test_three"
+
+
+def sharded(tmp_path: Path, name: str) -> CIFlow:
+    flow = built(tmp_path)
+    flow.ci_result = CIResult(
+        "failure",
+        "failed: test (3/3)",
+        failed=(FailedCheck(name, "42", "103", RUN_URL),),
+    )
+    return flow
+
+
+def test_a_shard_failing_while_its_run_still_runs_reads_the_jobs_own_log(tmp_path: Path) -> None:
+    flow = sharded(tmp_path, "test (3/3)")
+    job_reads: list[str] = []
+
+    def in_progress(repo: str, run_id: str) -> dict[str, str]:
+        raise GitHubAdapterError(f"run {run_id} is still in progress; logs will be available when it is complete")
+
+    def job_log(repo: str, job_id: str) -> str:
+        job_reads.append(job_id)
+        return SHARD_LOG
+
+    flow.dispatcher.ci_logs = in_progress
+    flow.dispatcher.ci_job_log = job_log
+
+    assert flow.ready(HEADS[1]) == "queued-ci-fix"
+    flow.dispatcher.process(flow.snapshot())
+
+    job = evidence(claim(flow, "claude"))["ci"]["jobs"][0]
+    assert job["check"] == "test (3/3)"
+    assert failing_tests(job["log_tail"]) == ["tests/test_c.py::test_three"]
+    assert job_reads == ["103"]
+
+
+def test_a_workflow_prefixed_shard_finds_its_job_in_the_run_log(tmp_path: Path) -> None:
+    flow = sharded(tmp_path, "CI / test (3/3)")
+
+    def job_log(repo: str, job_id: str) -> str:
+        raise AssertionError("the run log already holds the shard")
+
+    flow.dispatcher.ci_logs = lambda repo, run_id: {"test (3/3)": SHARD_LOG}
+    flow.dispatcher.ci_job_log = job_log
+
+    assert flow.ready(HEADS[1]) == "queued-ci-fix"
+
+    job = evidence(claim(flow, "claude"))["ci"]["jobs"][0]
+    assert job["check"] == "CI / test (3/3)"
+    assert failing_tests(job["log_tail"]) == ["tests/test_c.py::test_three"]
+
+
+def test_a_shard_whose_sibling_owns_its_job_name_reads_its_own_job_log(tmp_path: Path) -> None:
+    flow = built(tmp_path)
+    flow.ci_result = CIResult(
+        "failure",
+        "failed: test (3/3), CI / test (3/3)",
+        failed=(FailedCheck("test (3/3)", "42", "101", RUN_URL), FailedCheck("CI / test (3/3)", "42", "103", RUN_URL)),
+    )
+    job_reads: list[str] = []
+
+    def job_log(repo: str, job_id: str) -> str:
+        job_reads.append(job_id)
+        return "2026-12-02T10:00:01Z FAILED tests/test_nested.py::test_check"
+
+    flow.dispatcher.ci_logs = lambda repo, run_id: {
+        "test (3/3)": "2026-12-02T10:00:01Z FAILED tests/test_bare.py::test_check"
+    }
+    flow.dispatcher.ci_job_log = job_log
+
+    assert flow.ready(HEADS[1]) == "queued-ci-fix"
+
+    jobs = evidence(claim(flow, "claude"))["ci"]["jobs"]
+    assert {job["check"]: failing_tests(job["log_tail"]) for job in jobs} == {
+        "test (3/3)": ["tests/test_bare.py::test_check"],
+        "CI / test (3/3)": ["tests/test_nested.py::test_check"],
+    }
+    assert job_reads == ["103"]
+
+
+def test_a_job_log_that_cannot_be_read_still_queues_the_ci_fix(tmp_path: Path) -> None:
+    flow = sharded(tmp_path, "test (3/3)")
+
+    def broken(repo: str, job_id: str) -> str:
+        raise GitHubAdapterError("gh: Not Found (HTTP 404)")
+
+    flow.dispatcher.ci_logs = lambda repo, run_id: {}
+    flow.dispatcher.ci_job_log = broken
+
+    assert flow.ready(HEADS[1]) == "queued-ci-fix"
+
+    assert evidence(claim(flow, "claude"))["ci"]["jobs"][0]["log_tail"] is None
 
 
 def test_review_fix_carries_the_blocking_finding(tmp_path: Path) -> None:
