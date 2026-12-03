@@ -251,6 +251,17 @@ def test_parse_questions_leaves_a_question_in_the_written_restatement_out(restat
     assert server.parse_questions(body) == [asked("Should the export include headers?", tag="product")]
 
 
+@pytest.mark.parametrize("body", [
+    "**Restatement**\nKeep the export flow.\n\n## Context\nThe export needs decisions.\n\n"
+    "**Questions**\n- [product] Which format?\n\n**Questions**\n- [product] Which color?\n",
+    "**Restatement**\nKeep the export flow.\n\n**Questions**\n- [product] Which format?\n\n"
+    "**Questions**\n- [product] Which color?\n",
+])
+def test_parse_questions_keeps_every_bold_questions_heading_of_a_hand_written_handoff(body: str) -> None:
+    assert server.parse_questions(HEADER + body) == [
+        asked("Which format?", tag="product"), asked("Which color?", tag="product")]
+
+
 @pytest.mark.parametrize(("questions", "expected"), [
     ([], []),
     ([ClassifiedQuestion("Which cache size?", "default-able", "Small"),

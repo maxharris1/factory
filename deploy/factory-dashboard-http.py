@@ -2086,9 +2086,11 @@ def is_questions_heading(heading: re.Match, in_restatement: bool) -> bool:
     return not in_restatement and bool(heading.group("mark") or ASKS.search(line))
 
 
-def writer_questions(lines: list[str]) -> list[AskedQuestion] | None:
+def writer_questions(first: str, lines: list[str]) -> list[AskedQuestion] | None:
     marks = [i for i, line in enumerate(lines) if line.strip() == "**Questions**"]
     if not marks or lines[0].strip() != "**Restatement**":
+        return None
+    if len(marks) > 1 and "from=grok-bot" not in (header_fields(first) or []):
         return None
     tail = lines[marks[-1] + 1:]
     return section_questions(tail) if all(WRITER_TAIL.fullmatch(line) for line in tail) else None
@@ -2098,7 +2100,7 @@ def parse_questions(body: str) -> list[AskedQuestion] | None:
     first, *rest = body.splitlines() or [""]
     if not is_question_handoff(first):
         return None
-    writer = writer_questions(rest)
+    writer = writer_questions(first, rest)
     if writer is not None:
         return writer
     lines = collapse_fences(rest)
