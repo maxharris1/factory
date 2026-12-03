@@ -6,9 +6,14 @@ import functools
 import io
 import json
 import os
+import re
+import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
+import sysconfig
+import venv
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -304,8 +309,219 @@ def test_the_build_brief_example_passes_as_written_and_with_raw_pasted_output(ra
         .replace("<verify-skill command for journey upload-file>", "verify run upload-file")
         .replace("<doctor command>", "verify doctor")
     )
-    items = (Required("ac-1", "review"), Required("ac-2", "qa", ("upload-file",)), Required("ac-3", "qa", None))
-    assert missing(items, f"What changed.\n\n{example}\n") == []
+    items = (
+        Required("ac-1", "review"),
+        Required("ac-2", "review"),
+        Required("ac-3", "qa", ("upload-file",)),
+        Required("ac-4", "qa", None),
+    )
+    body = f"What changed.\n\n{example}\n"
+    assert missing(items, body) == []
+    assert body_problems(replace(READY_JOB, proof=items), _handoff(READY_FIELDS, body)) == []
+
+
+@pytest.mark.parametrize("action", ["build", "fix"])
+def test_builder_brief_proof_section_shows_shared_run_example_and_check_handoff_command(action: str) -> None:
+    job = _job(action, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2])})
+    rendered = render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
+    proof_section = rendered.split("\n## Proof\n", 1)[1].split("\n## Job\n", 1)[0]
+    example_block = proof_section.split("````\n", 2)[1]
+    assert "- ac-2 (review): Same run as ac-1." in example_block
+    assert 'orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md' in proof_section
+
+
+def test_proof_lines_returns_empty_when_detail_has_no_proof() -> None:
+    from lib.brief.build import proof_lines
+
+    assert proof_lines({}) == []
+    rendered = render_brief(
+        _job("build", detail={"pr_number": 7}),
+        bot="claude-bot",
+        context=None,
+        factory_root="/srv/orch/factory",
+    )
+    assert 'orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md' not in rendered
+
+
+@pytest.mark.parametrize(
+    ("action", "extra"),
+    [
+        ("build", {}),
+        ("fix", {}),
+        ("fix", {"kind": "merge-only"}),
+        ("update-from-main", {}),
+        ("fix", {"kind": "rebase"}),
+    ],
+    ids=["build", "fix", "merge-only", "update-from-main", "rebase"],
+)
+@pytest.mark.parametrize(
+    ("remote_device", "factory_root"),
+    [
+        (None, "/srv/orch/factory"),
+        ("pc", "/home/claude-bot/factory"),
+        ("pc", "/home/claude-bot/factory checkout"),
+    ],
+    ids=["box", "remote", "remote-with-spaces"],
+)
+def test_builder_brief_proof_section_includes_deployed_orch_fallback(
+    action: str, extra: dict[str, object], remote_device: str | None, factory_root: str
+) -> None:
+    job = _job(action, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2]), **extra})
+    rendered = render_brief(
+        job, bot="claude-bot", context=None, remote_device=remote_device, factory_root=factory_root
+    )
+    proof_section = rendered.split("\n## Proof\n", 1)[1].split("\n## Job\n", 1)[0]
+    args = 'check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md'
+    quoted_orch = shlex.quote(f"{factory_root}/bin/orch")
+    assert (
+        f"Run `orch {args}` before you post; "
+        f"if `orch` is not on PATH, run `python3 {quoted_orch} {args}`."
+    ) in proof_section
+
+
+@pytest.mark.parametrize(
+    "factory_root",
+    [None, "/srv/REPLACE_WITH_ROOT", "/home/{bot}/factory"],
+    ids=["none", "placeholder", "unresolved-bot"],
+)
+def test_proof_lines_and_no_router_briefs_fall_back_when_factory_root_is_unusable(
+    factory_root: str | None,
+) -> None:
+    from lib.brief.build import proof_lines
+
+    expected_line = (
+        'Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post; '
+        'if `orch` is not on PATH, run `python3 bin/orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` '
+        "in the deployed factory checkout."
+    )
+    assert expected_line in proof_lines({"proof": to_detail(REVIEW_ITEMS[:2])}, factory_root)
+    for kind in ("merge-only", "rebase"):
+        job = _job("fix", detail={"pr_number": 7, "kind": kind, "proof": to_detail(REVIEW_ITEMS[:2])})
+        rendered = render_brief(job, bot="claude-bot", context=None, factory_root=factory_root)
+        proof_section = rendered.split("\n## Proof\n", 1)[1].split("\n## Job\n", 1)[0]
+        assert expected_line in proof_section
+
+
+def _isolated_python3_bin(directory: Path, executable: str = sys.executable) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    wrapper = directory / "python3"
+    wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(executable)} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return directory
+
+
+def test_isolated_python3_bin_preserves_venv_prefix_and_packages(tmp_path: Path) -> None:
+    venv_dir = (tmp_path / "venv").resolve()
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(venv_dir)
+    venv_python = venv_dir / "bin" / "python3"
+    purelib = Path(
+        sysconfig.get_path(
+            "purelib",
+            scheme="venv",
+            vars={"base": str(venv_dir), "platbase": str(venv_dir)},
+        )
+    )
+    assert purelib.is_dir()
+    sentinel = "factory-venv-only-probe-ok"
+    (purelib / "_factory_venv_only_probe.py").write_text(f"SENTINEL = {sentinel!r}\n", encoding="utf-8")
+
+    minimal_bin = _isolated_python3_bin(tmp_path / "minimal-bin", str(venv_python))
+    bash = shutil.which("bash") or "/bin/bash"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("ORCH_DB", "PYTHONPATH", "VIRTUAL_ENV")
+    }
+    env["PATH"] = str(minimal_bin)
+
+    probe = subprocess.run(
+        [
+            bash,
+            "-c",
+            'python3 -c "import sys, _factory_venv_only_probe; print(sys.prefix); print(_factory_venv_only_probe.SENTINEL)"',
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.splitlines() == [str(venv_dir), sentinel]
+    assert not (minimal_bin / "python3").is_symlink()
+
+
+def test_remote_brief_fallback_command_executes_without_orch_on_path(tmp_path: Path) -> None:
+    from lib.brief.build import PROOF_EXAMPLE
+
+    root = Path(__file__).resolve().parent.parent
+    items = (
+        Required("ac-1", "review"),
+        Required("ac-2", "review"),
+        Required("ac-3", "qa", ("upload-file",)),
+        Required("ac-4", "qa", None),
+    )
+    job = _job("build", detail={"pr_number": 7, "proof": to_detail(items)})
+    rendered = render_brief(job, bot="claude-bot", context=None, remote_device="pc", factory_root=str(root))
+    brief_path = tmp_path / "brief.md"
+    brief_path.write_text(rendered, encoding="utf-8")
+
+    proof_section = rendered.split("\n## Proof\n", 1)[1].split("\n## Job\n", 1)[0]
+    match = re.search(r"if `orch` is not on PATH, run `([^`]+)`", proof_section)
+    assert match is not None, proof_section
+    fallback_cmd = match.group(1)
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    assert not (project_dir / "bin" / "orch").exists()
+
+    minimal_bin = _isolated_python3_bin(tmp_path / "minimal-bin")
+
+    bash = shutil.which("bash") or "/bin/bash"
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCH_DB", "ORCH_JOB_ID", "ORCH_JOB_BRIEF")}
+    env["PATH"] = str(minimal_bin)
+    env["ORCH_JOB_ID"] = job.id
+    env["ORCH_JOB_BRIEF"] = str(brief_path)
+
+    prefix_proc = subprocess.run(
+        [bash, "-c", "python3 -c 'import sys; print(sys.prefix)'"],
+        cwd=project_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prefix_proc.returncode == 0, prefix_proc.stderr
+    assert prefix_proc.stdout.strip() == sys.prefix
+
+    no_orch = subprocess.run(
+        [bash, "-c", "command -v orch"], cwd=project_dir, env=env, capture_output=True, text=True, check=False
+    )
+    assert no_orch.returncode != 0
+
+    example = (
+        PROOF_EXAMPLE.replace("  <its output>", "  3 passed")
+        .replace("  <doctor output>", "  chrome not found")
+        .replace("<command>", "pytest -q")
+        .replace("<verify-skill command for journey upload-file>", "verify run upload-file")
+        .replace("<doctor command>", "verify doctor")
+    )
+    handoff_file = project_dir / "handoff.md"
+    handoff_file.write_text(_handoff(READY_FIELDS, f"What changed.\n\n{example}\n"), encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [bash, "-c", fallback_cmd], cwd=project_dir, env=env, capture_output=True, text=True, check=False
+    )
+    assert ok_proc.returncode == 0 and ok_proc.stdout == "ok\n" and ok_proc.stderr == ""
+
+    handoff_file.write_text(
+        _handoff(READY_FIELDS, f"What changed.\n\n{example.split('- ac-4', 1)[0]}\n"),
+        encoding="utf-8",
+    )
+    fail_proc = subprocess.run(
+        [bash, "-c", fallback_cmd], cwd=project_dir, env=env, capture_output=True, text=True, check=False
+    )
+    assert fail_proc.returncode == 1 and fail_proc.stdout == "" and "ac-4" in fail_proc.stderr
 
 
 def test_a_dropped_entry_is_still_named_when_the_others_paste_raw_output() -> None:

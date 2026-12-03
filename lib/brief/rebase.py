@@ -7,7 +7,7 @@ from lib.brief.common import NO_CI_WAIT, TEST_SCOPE, Lead, detail_of, pr_ref, st
 from lib.queue import Job
 
 
-def lead(job: Job, facts: dict) -> Lead:
+def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     head = facts["head"] or "<pr-head>"
     branch = facts["branch"] or "<pr-branch>"
@@ -38,6 +38,6 @@ def lead(job: Job, facts: dict) -> Lead:
         ),
         (
             f"The ready names the pushed head: `origin/{base}` plus the PR's commits, with no merge commit.",
-            *proof_lines(detail_of(job)),
+            *proof_lines(detail_of(job), factory_root),
         ),
     )

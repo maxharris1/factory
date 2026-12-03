@@ -21,7 +21,7 @@ from lib.queue import Job
 _REVIEW_ID = re.compile(r"#pullrequestreview-(\d+)$")
 
 
-def lead(job: Job, facts: dict) -> Lead:
+def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     detail = detail_of(job)
     qa = detail.get("qa_findings")
     verdict = _revise_verdict_url(detail, facts)
@@ -35,7 +35,11 @@ def lead(job: Job, facts: dict) -> Lead:
         goal, lines, proof = _review_fix(detail, facts, verdict)
     else:
         goal, lines, proof = _ci_fix(detail, facts)
-    return Lead(goal, (*stack_lines(facts), *lines, *builder_notes(job, facts)), (proof, *proof_lines(detail)))
+    return Lead(
+        goal,
+        (*stack_lines(facts), *lines, *builder_notes(job, facts)),
+        (proof, *proof_lines(detail, factory_root)),
+    )
 
 
 def quoted_findings(detail: dict[str, object], facts: dict) -> list[dict[str, object]]:
