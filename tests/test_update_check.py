@@ -547,6 +547,12 @@ def test_763_a_head_with_no_change_from_base_has_no_patch_id(repo: Repo) -> None
     assert diff(repo, None, repo.base) == HeadDiff(patch_id=None, files=())
 
 
+def test_763_head_diff_records_pre_merge_base_commit(repo: Repo) -> None:
+    head = qa_branch(repo)
+    assert diff(repo, None, head).base_commit == repo.base
+    assert diff(repo, None, repo.base).base_commit is None
+
+
 def test_763_an_unknown_head_raises(repo: Repo) -> None:
     with pytest.raises(ValueError):
         diff(repo, None, "f" * 40)

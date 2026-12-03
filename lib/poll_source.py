@@ -4448,6 +4448,7 @@ def _pull_facts(pull: Mapping[str, Any], *, fresh: bool) -> dict[str, Any]:
         "draft": pull["draft"] if isinstance(pull.get("draft"), bool) else None,
         "changed_lines": sum(sizes) if all(type(size) is int for size in sizes) else None,
         "pr_base": _pr_base(pull),
+        "pr_base_sha": _pr_base_sha(pull),
         "pr_commits": pull["commits"] if type(pull.get("commits")) is int else None,
     }
 
@@ -4463,6 +4464,11 @@ def _required_checks_for(
 def _pr_base(pull: Mapping[str, Any]) -> str | None:
     base = pull.get("base")
     return _optional_string(base.get("ref")) if isinstance(base, Mapping) else None
+
+
+def _pr_base_sha(pull: Mapping[str, Any]) -> str | None:
+    base = pull.get("base")
+    return _optional_string(base.get("sha")) if isinstance(base, Mapping) else None
 
 
 def _optional_string(value: object) -> str | None:

@@ -86,6 +86,7 @@ class _RerunPlan:
     review_round: int
     attempt: int
     live: LiveScenarios | None
+    base_commit: str | None = None
 
     def __post_init__(self) -> None:
         if not self.run.scenario_ids:
@@ -246,6 +247,23 @@ def _under_paths(qa: QaConfig, diff: HeadDiff | None) -> tuple[bool, int | None]
     return bool(changed), sum(changed)
 
 
+def _base_commit(diff: HeadDiff | None, ticket: TrackedTicket, head: str) -> str | None:
+    if diff is not None and diff.base_commit is not None and diff.base_commit != head:
+        return diff.base_commit
+    if ticket.pr_base_sha is not None and ticket.pr_base_sha != head:
+        return ticket.pr_base_sha
+    return None
+
+
+def _preserved_base_commit(
+    detail: Mapping[str, object], ticket: TrackedTicket, head: str
+) -> str | None:
+    recorded = detail.get("base_commit")
+    if isinstance(recorded, str) and recorded and recorded != head:
+        return recorded
+    return _base_commit(None, ticket, head)
+
+
 @runtime_checkable
 class QaPort(Protocol):
     def _app_may_post(self, comment: Comment, fields: Mapping[str, str]) -> bool: ...
@@ -400,6 +418,7 @@ class QaCoordinator:
                 unpassed=self._unpassed(ticket, live_ids or ()),
             )
         )
+        base_commit = _base_commit(diff, ticket, head)
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         now = self.queue.now()
         with self.connect() as connection:
@@ -421,7 +440,7 @@ class QaCoordinator:
                 for runner, arm in _arms(qa):
                     self._queue_run(
                         connection, ticket, qa, comment, head, patch_id, review_round,
-                        generation, decision, runner, arm, live,
+                        generation, decision, runner, arm, live, base_commit=base_commit,
                     )
             connection.commit()
 
@@ -451,10 +470,36 @@ class QaCoordinator:
         *,
         attempt: int = 1,
         dedupe_key: str | None = None,
+        base_commit: str | None = None,
     ) -> Job:
         run_id = uuid.uuid4().hex
         retry = "" if attempt == 1 else f":attempt-{attempt}"
         chosen = [scenario for scenario in (live.scenarios if live else ()) if scenario.id in run.scenario_ids]
+        payload: dict[str, object] = {
+            "action": "qa",
+            "head": head,
+            "scope": run.scope,
+            "runner": runner,
+            "arm": arm,
+            "scenarios": list(run.scenario_ids),
+            "live": [
+                {
+                    "id": scenario.id,
+                    "criterion": scenario.criterion,
+                    "steps": scenario.steps,
+                    "passes": scenario.passes,
+                    "pack": scenario.pack,
+                    "saves": list(scenario.saves),
+                }
+                for scenario in chosen
+            ],
+            "regression": [qa_id for qa_id in (live.regression if live else ()) if qa_id in run.scenario_ids],
+            "new": [qa_id for qa_id in (live.new if live else ()) if qa_id in run.scenario_ids],
+            "run_id": run_id,
+            "pr_number": ticket.pr_number,
+        }
+        if base_commit is not None:
+            payload["base_commit"] = base_commit
         job = self.queue.enqueue_in_transaction(
             connection,
             JobRequest(
@@ -468,29 +513,7 @@ class QaCoordinator:
                 attempt=attempt,
                 head=head,
                 detail=json.dumps(
-                    {
-                        "action": "qa",
-                        "head": head,
-                        "scope": run.scope,
-                        "runner": runner,
-                        "arm": arm,
-                        "scenarios": list(run.scenario_ids),
-                        "live": [
-                            {
-                                "id": scenario.id,
-                                "criterion": scenario.criterion,
-                                "steps": scenario.steps,
-                                "passes": scenario.passes,
-                                "pack": scenario.pack,
-                                "saves": list(scenario.saves),
-                            }
-                            for scenario in chosen
-                        ],
-                        "regression": [qa_id for qa_id in (live.regression if live else ()) if qa_id in run.scenario_ids],
-                        "new": [qa_id for qa_id in (live.new if live else ()) if qa_id in run.scenario_ids],
-                        "run_id": run_id,
-                        "pr_number": ticket.pr_number,
-                    },
+                    payload,
                     separators=(",", ":"),
                     sort_keys=True,
                 ),
@@ -771,6 +794,7 @@ class QaCoordinator:
                 generation, Run(last["scope"], scenarios), last["runner"], "primary",
                 live, attempt=int(last["attempt"]) + 1,
                 dedupe_key=f"qa-retry:{last['run_id']}" if resumed_before is not None else None,
+                base_commit=_preserved_base_commit(detail, ticket, head),
             )
             connection.commit()
 
@@ -842,6 +866,7 @@ class QaCoordinator:
             live,
             attempt=1,
             dedupe_key=dedupe_key,
+            base_commit=_preserved_base_commit(detail, ticket, head),
         )
 
     def _resolve_rerun_plan(
@@ -899,6 +924,11 @@ class QaCoordinator:
                     review_round=head_round if head_round is not None else int(last["round"]),
                     attempt=int(last["attempt"]) + 1 if last["head"] == head else 1,
                     live=live,
+                    base_commit=(
+                        _preserved_base_commit(detail, ticket, head)
+                        if last["head"] == head
+                        else _base_commit(None, ticket, head)
+                    ),
                 )
         live = self._live(ticket)
         live_ids = () if live is None else tuple(scenario.id for scenario in live.scenarios)
@@ -911,6 +941,7 @@ class QaCoordinator:
             review_round=head_round if head_round is not None else int(row["review_round"]),
             attempt=int(last["attempt"]) + 1 if last is not None and last["head"] == head else 1,
             live=live,
+            base_commit=_base_commit(None, ticket, head),
         )
 
     def rerun_hold_in_transaction(
@@ -985,6 +1016,7 @@ class QaCoordinator:
             plan.live,
             attempt=plan.attempt,
             dedupe_key=f"qa-rerun:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
+            base_commit=plan.base_commit,
         )
         return "queued-rerun-qa", job, "awaiting-ok"
 
