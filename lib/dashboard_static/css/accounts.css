@@ -46,6 +46,8 @@
 .mc-a-rt-model{flex:1 1 170px;color:var(--text)}
 .mc-a-rt-effort{flex:0 0 84px}
 .mc-a-rt-lean{flex:0 0 128px;white-space:nowrap}
+.mc-a-rt-lean-ctl{flex:0 0 128px;display:inline-flex}
+.mc-a-rt-lean-ctl .mc-a-rt-lean{flex:1 1 auto;width:100%}
 .mc-a-rt-select{background:var(--field);color:var(--text);cursor:pointer;transition:border-color .15s var(--ease),background-color .15s var(--ease)}
 .mc-a-rt-select:hover:not(:disabled){border-color:var(--line-hi);background:var(--panel-hi)}
 .mc-a-rt-select:focus-visible{outline:2px solid var(--brand);outline-offset:-1px}

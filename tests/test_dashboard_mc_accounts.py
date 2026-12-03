@@ -1889,3 +1889,301 @@ def test_draft_preserved_across_role_switching_and_polls_and_clean_updates(
     _assert_balanced_draft(
         drop_out["steps"][-1]["snap"]["routing"], "build", [("gemini", 100), ("codex", 0)],
     )
+
+
+@needs_node
+def test_drifted_saved_mix_rebalances_visible_draft_before_transfer_and_keeps_unlisted_rows(
+    tmp_path: Path, base: dict,
+) -> None:
+    tracked_text = (ROOT / "config/routing.yml").read_text(encoding="utf-8")
+    medium_yml = tmp_path / "medium.yml"
+    medium_yml.write_text(tracked_text, encoding="utf-8")
+    small_yml = tmp_path / "small.yml"
+    small_yml.write_text(re.sub(r"^budget:\s*\S+", "budget: small", tracked_text, count=1, flags=re.M), encoding="utf-8")
+
+    medium_cfg, _ = role_router.parse_routing_yml(tracked_text)
+    assert medium_cfg is not None
+    db_path = tmp_path / "drift.db"
+    res = routing_settings.change(
+        db_path,
+        medium_cfg,
+        request_id="req-drift-medium",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={
+            "claude": {"difficulty": "hard", "build": 40, "review": 40},
+            "codex": {"difficulty": "any", "build": 20, "review": 40},
+            "cursor": {"difficulty": "any", "build": 20, "review": 20},
+            "gemini": {"difficulty": "easy", "build": 20, "review": 0},
+        },
+        now=1765000200.0,
+    )
+    assert res.result == "applied"
+    conn = sqlite3.connect(db_path)
+    try:
+        drifted = _with(
+            base,
+            routing=role_router.role_matrix(small_yml),
+            routing_editor=routing_settings.editor(conn, small_yml, now=1765000200.0),
+            mix=routing_settings.mix(conn),
+        )
+    finally:
+        conn.close()
+
+    signed_out = _run_routing(tmp_path / "drift-out", drifted, session={"signed_in": False})
+    assert signed_out["html"]["routing"] == _inner(accounts.main(drifted), "routing")
+    out_rows = {r["harness"]: r for r in _routing_rows(signed_out["html"]["routing"])}
+    assert out_rows["claude"]["value"] == "40%" and out_rows["cursor"]["seat"] == "unlisted"
+
+    drift_out = _run_routing(
+        tmp_path / "drift-in",
+        drifted,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": -5}],
+            ["snap", ["routing"]],
+            ["lean", {"harness": "claude", "value": "easy"}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["snap", ["routing"]],
+            ["bump", {"role": "review", "harness": "codex", "step": -5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    assert not [s for s in drift_out["steps"] if "post" in s]
+    snaps = [step["snap"]["routing"] for step in drift_out["steps"] if "snap" in step]
+
+    b0 = _assert_balanced_draft(
+        snaps[0], "build", [("claude", 60), ("gemini", 20), ("codex", 20)],
+        other_role="review", other_summary="codex 60 · claude 40",
+    )
+    b0_cursor = next(r for r in b0["rows"] if r["harness"] == "cursor")
+    assert b0_cursor["seat"] == "unlisted" and b0_cursor["value"] == "20%"
+    assert b0_cursor["note"] == "no longer in routing.yml"
+    assert b0_cursor["less"]["disabled"] is True and b0_cursor["more"]["disabled"] is True
+    assert b0_cursor["lean_select"]["disabled"] is True
+
+    b1 = _assert_balanced_draft(
+        snaps[1], "build", [("claude", 55), ("gemini", 25), ("codex", 20)],
+        other_role="review", other_summary="codex 60 · claude 40",
+    )
+    assert next(r for r in b1["rows"] if r["harness"] == "cursor")["seat"] == "unlisted"
+
+    b2 = _assert_balanced_draft(
+        snaps[2], "build", [("claude", 55), ("gemini", 25), ("codex", 20)],
+        other_role="review", other_summary="codex 60 · claude 40",
+    )
+    assert {r["harness"]: r["lean_select"]["value"] for r in b2["rows"]}["claude"] == "easy"
+
+    r0 = _assert_balanced_draft(
+        snaps[3], "review", [("codex", 60), ("claude", 40), ("gemini", 0)],
+        other_role="build", other_summary="claude 55 · gemini 25 · codex 20",
+    )
+    r0_cursor = next(r for r in r0["rows"] if r["harness"] == "cursor")
+    assert r0_cursor["seat"] == "unlisted" and r0_cursor["value"] == "20%"
+    assert r0_cursor["less"]["disabled"] is True and r0_cursor["more"]["disabled"] is True
+
+    _assert_balanced_draft(
+        snaps[4], "review", [("codex", 55), ("claude", 45), ("gemini", 0)],
+        other_role="build", other_summary="claude 55 · gemini 25 · codex 20",
+    )
+
+    zero_before_yml = tmp_path / "zero-before.yml"
+    zero_before_yml.write_text(
+        "\n".join([
+            "budget: medium",
+            "roles:",
+            "  build:",
+            "    - harness: claude",
+            "      model: claude-opus-5-5",
+            "      effort: medium",
+            "    - harness: codex",
+            "      model: gpt-6.2-astra",
+            "      effort: high",
+            "    - harness: gemini",
+            "      model: gemini-4-neon",
+            "      effort: high",
+            "  review:",
+            "    - harness: codex",
+            "      model: gpt-6.2-sol",
+            "      effort: high",
+            "    - harness: claude",
+            "      model: claude-opus-5-5",
+            "      effort: medium",
+            "  plan:",
+            "    - harness: claude",
+            "      model: claude-opus-5-5",
+            "      effort: high",
+            "  orchestrate:",
+            "    - harness: claude",
+            "      model: claude-opus-5-5",
+            "      effort: medium",
+            "  qa:",
+            "    - harness: claude",
+            "      model: claude-opus-5-5",
+            "      effort: medium",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    zero_after_yml = tmp_path / "zero-after.yml"
+    zero_after_yml.write_text(
+        zero_before_yml.read_text(encoding="utf-8").replace(
+            "    - harness: gemini\n      model: gemini-4-neon\n      effort: high\n", "",
+        ),
+        encoding="utf-8",
+    )
+    zero_cfg, _ = role_router.parse_routing_yml(zero_before_yml.read_text(encoding="utf-8"))
+    assert zero_cfg is not None
+    db_path2 = tmp_path / "drift-zero.db"
+    res2 = routing_settings.change(
+        db_path2,
+        zero_cfg,
+        request_id="req-drift-zero",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={
+            "claude": {"difficulty": "any", "build": 0, "review": 50},
+            "codex": {"difficulty": "any", "build": 30, "review": 50},
+            "gemini": {"difficulty": "any", "build": 70},
+        },
+        now=1765000200.0,
+    )
+    assert res2.result == "applied"
+    conn2 = sqlite3.connect(db_path2)
+    try:
+        zero_drifted = _with(
+            base,
+            routing=role_router.role_matrix(zero_after_yml),
+            routing_editor=routing_settings.editor(conn2, zero_after_yml, now=1765000200.0),
+            mix=routing_settings.mix(conn2),
+        )
+    finally:
+        conn2.close()
+
+    zero_out = _run_routing(
+        tmp_path / "drift-zero",
+        zero_drifted,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": -5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    z_snaps = [step["snap"]["routing"] for step in zero_out["steps"] if "snap" in step]
+    z0 = _assert_balanced_draft(
+        z_snaps[0], "build", [("claude", 70), ("codex", 30)],
+        other_role="review", other_summary="codex 50 · claude 50",
+    )
+    z0_rows = {r["harness"]: r for r in z0["rows"]}
+    assert z0_rows["claude"]["less"]["disabled"] is False
+    assert z0_rows["gemini"]["seat"] == "unlisted" and z0_rows["gemini"]["value"] == "70%"
+    _assert_balanced_draft(
+        z_snaps[1], "build", [("claude", 65), ("codex", 35)],
+        other_role="review", other_summary="codex 50 · claude 50",
+    )
+
+    recovered = _three_way_snapshot(base, (50, 30, 20), (50, 50, 0), version=9)
+    recovered["generated_at_epoch"] += 15
+    clean_poll = _run_routing(
+        tmp_path / "drift-clean-poll",
+        drifted,
+        actions=[["poll", recovered], ["snap", ["routing"]]],
+    )
+    _assert_balanced_draft(
+        clean_poll["steps"][-1]["snap"]["routing"], "build", [("claude", 50), ("gemini", 30), ("codex", 20)],
+        other_role="review", other_summary="claude 50 · codex 50",
+    )
+
+
+@needs_node
+def test_enabled_routing_controls_keep_keyboard_focus_across_seat_kind_redraws(
+    tmp_path: Path, base: dict,
+) -> None:
+    snap = _three_way_snapshot(base, (60, 40, 0), (70, 30, 0), version=7)
+    build_aria = "5 more in 100 for codex build"
+    review_aria = "5 more in 100 for gemini review"
+    out = _run_routing(
+        tmp_path / "focus-fallback",
+        snap,
+        actions=[
+            ["focus", ["aria-label", build_aria]],
+            ["focused", "aria-label"],
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["focused", "aria-label"],
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["focused", "aria-label"],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["focus", ["aria-label", review_aria]],
+            ["focused", "aria-label"],
+            ["bump", {"role": "review", "harness": "gemini", "step": 5}],
+            ["focused", "aria-label"],
+            ["snap", ["routing"]],
+        ],
+    )
+    focused = [step["focused"] for step in out["steps"] if "focused" in step]
+    assert focused == [
+        ["button", build_aria],
+        ["button", build_aria],
+        ["button", build_aria],
+        ["button", review_aria],
+        ["button", review_aria],
+    ]
+    snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
+    _assert_balanced_draft(snaps[0], "build", [("claude", 50), ("gemini", 40), ("codex", 10)])
+    _assert_balanced_draft(snaps[1], "review", [("claude", 65), ("codex", 30), ("gemini", 5)])
+
+    all_null = _three_way_snapshot(base, (None, None, None), (None, None, None), version=None)
+    null_out = _run_routing(
+        tmp_path / "focus-list-order-btn",
+        all_null,
+        actions=[
+            ["focus", ["aria-label", build_aria]],
+            ["focused", "aria-label"],
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["focused", "aria-label"],
+        ],
+    )
+    assert [step["focused"] for step in null_out["steps"] if "focused" in step] == [
+        ["button", build_aria],
+        ["button", build_aria],
+    ]
+
+    partial = _three_way_snapshot(base, (None, 25, None), (None, 30, None), version=None)
+    lean_aria = "claude build lean"
+    lean_out = _run_routing(
+        tmp_path / "focus-list-order-lean",
+        partial,
+        actions=[
+            ["focus", ["aria-label", lean_aria]],
+            ["focused", "aria-label"],
+            ["lean", {"harness": "claude", "value": "easy"}],
+            ["focused", "aria-label"],
+        ],
+    )
+    assert [step["focused"] for step in lean_out["steps"] if "focused" in step] == [
+        ["select", lean_aria],
+        ["select", lean_aria],
+    ]
+
+    polled = _three_way_snapshot(base, (50, 40, 10), (70, 30, 0), version=8)
+    polled["generated_at_epoch"] += 10
+    poll_out = _run_routing(
+        tmp_path / "focus-poll",
+        snap,
+        actions=[
+            ["focus", ["aria-label", build_aria]],
+            ["focused", "aria-label"],
+            ["poll", polled],
+            ["focused", "aria-label"],
+        ],
+    )
+    assert [step["focused"] for step in poll_out["steps"] if "focused" in step] == [
+        ["button", build_aria],
+        ["button", build_aria],
+    ]
