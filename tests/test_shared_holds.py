@@ -58,12 +58,18 @@ def test_required_checks_parse_and_default_to_none() -> None:
     assert default is not None and default.required_checks == ()
 
 
-def test_this_repos_factory_md_sets_four_holders_and_its_exclusive_paths() -> None:
+def test_this_repos_factory_md_sets_two_holders_and_its_exclusive_paths() -> None:
     config, findings = load_factory_md(ROOT / "factory.md")
     assert config is not None, findings
     assert (config.max_holders_per_path, config.exclusive_paths) == (
-        4,
-        ("model/", "lib/dispatch/qa.py", "lib/brief/review.py"),
+        2,
+        (
+            "model/",
+            "lib/dispatch/qa.py",
+            "lib/brief/review.py",
+            "lib/dashboard_pages/shell.py",
+            "lib/dashboard_page.py",
+        ),
     )
     assert config.required_checks == ("test (*)",)
 
