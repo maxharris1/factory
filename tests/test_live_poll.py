@@ -3672,7 +3672,7 @@ def test_the_end_line_counts_adapter_reads_gh_call_reads_and_writes() -> None:
     assert line.endswith(
         "; github core 5 [GET contents/factory.md 1, GET git/ref/heads/<value> 1, "
         "GET issues/<value>/comments 1, GET pulls 1, POST issues/<value>/comments 1], "
-        "free 0 (304 0, cached 0), graphql 1; core 4321/5000 resets 5m"
+        "free 0 (304 0, cached 0), graphql 1; core 4318/5000 resets 5m"
     )
     for value in ("acme", "factory/issue-7", "feature", "login"):
         assert value not in line

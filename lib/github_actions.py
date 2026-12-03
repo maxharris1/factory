@@ -212,6 +212,7 @@ class GhResult:
     stdout: str
     stderr: str
     replayed: bool | None = None
+    rate_headers: Mapping[str, str] | None = None
 
 
 Runner = Callable[[Sequence[str], float], GhResult]
