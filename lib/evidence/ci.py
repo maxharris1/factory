@@ -128,7 +128,7 @@ def _infra_signal(texts: Iterable[str]) -> str | None:
 def run_log(run_logs: Mapping[str, str], name: str) -> str | None:
     if name in run_logs:
         return run_logs[name]
-    # A check name carries a "Workflow / " prefix that gh run view --log-failed's job column lacks.
+    # A check named "CI / test (3/3)", as gh pr checks shows it, is "test (3/3)" in the job column.
     return run_logs.get(name.rpartition(" / ")[2])
 
 
