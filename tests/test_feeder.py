@@ -2193,3 +2193,148 @@ def test_main_fix_pr_names_the_fed_main_fix_and_no_ordinary_pr(tmp_path: Path) -
     assert feeder.main_fix_pr("Owner/App", pulls["factory/issue-900"])
     assert not feeder.main_fix_pr("owner/app", pulls["factory/issue-1"])
     assert not feeder.main_fix_pr("owner/app", "999")
+
+
+ROUTED_MD = FACTORY_MD.replace("ship: merge", "routing:\n  budget: medium\nship: merge")
+
+
+def _multi_harness_machines(
+    tmp_path: Path,
+    *,
+    slot_max: int = 2,
+    paused_harnesses: tuple[str, ...] = (),
+) -> object:
+    paused_set = set(paused_harnesses)
+    lines = ["accounts:"]
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        flag = ", paused: true" if harness in paused_set else ""
+        lines.append(f"  - {{id: {harness}-a, harness: {harness}{flag}}}")
+    lines += [
+        "devices:",
+        "  - name: box",
+        "    local: true",
+        f"    slot_max: {slot_max}",
+        "    harnesses:",
+    ]
+    for harness in ("claude", "codex", "cursor", "gemini"):
+        lines.append(f"      {harness}: {{bot: {harness}-bot, account: {harness}-a}}")
+    path = tmp_path / "multi-machines.yml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    config, findings = load_machines_yml(path)
+    assert config is not None, findings
+    return config
+
+
+def _save_codex_cursor_mix(db: Path, now: float = 10_000.0) -> None:
+    from lib import routing_settings
+    from lib.role_router import central_routing
+
+    central = central_routing()
+    assert central is not None
+    outcome = routing_settings.change(
+        db,
+        central,
+        request_id="req-2927",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={
+            "codex": {"build": 50, "review": 55, "difficulty": "any"},
+            "cursor": {"build": 45, "review": 45, "difficulty": "any"},
+            "gemini": {"build": 5, "review": 0, "difficulty": "hard"},
+        },
+        now=now,
+    )
+    assert outcome.result == "applied", outcome
+
+
+def test_routed_project_feeds_on_live_build_pool_when_static_claude_is_paused(
+    tmp_path: Path,
+) -> None:
+    now = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=ROUTED_MD, now=now)
+    feeder.machines = _multi_harness_machines(tmp_path, slot_max=2, paused_harnesses=("claude",))
+    _save_codex_cursor_mix(tmp_path / "orch.db", now=now[0])
+    github.issues["owner/app"] = [issue(1)]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    assert len(report.fed) == 1
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "fed"
+
+
+def test_routed_project_waits_for_capacity_only_when_all_active_build_harnesses_lack_room(
+    tmp_path: Path,
+) -> None:
+    now = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=ROUTED_MD, now=now)
+    feeder.machines = _multi_harness_machines(
+        tmp_path, slot_max=2, paused_harnesses=("codex", "cursor", "gemini")
+    )
+    _save_codex_cursor_mix(tmp_path / "orch.db", now=now[0])
+    github.issues["owner/app"] = [issue(1)]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    assert report.fed == ()
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "waiting-capacity"
+
+
+def test_unrouted_project_still_gates_on_static_builder_harness(tmp_path: Path) -> None:
+    now = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=FACTORY_MD, now=now)
+    feeder.machines = _multi_harness_machines(tmp_path, slot_max=2, paused_harnesses=("claude",))
+    github.issues["owner/app"] = [issue(1)]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    assert report.fed == ()
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "waiting-capacity"
+
+
+def test_shared_device_room_decrement_prevents_overfeeding_across_routed_harnesses(
+    tmp_path: Path,
+) -> None:
+    now = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=ROUTED_MD, now=now)
+    feeder.machines = _multi_harness_machines(tmp_path, slot_max=1, paused_harnesses=("claude",))
+    _save_codex_cursor_mix(tmp_path / "orch.db", now=now[0])
+    github.issues["owner/app"] = [issue(1), issue(2)]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    assert len(report.fed) == 1
+    db_rows = rows(tmp_path / "orch.db")
+    assert db_rows["1"]["state"] == "fed"
+    assert db_rows["2"]["state"] == "waiting-capacity"
+
+
+def test_queued_jobs_on_paused_harness_do_not_starve_healthy_harness_sharing_device(
+    tmp_path: Path,
+) -> None:
+    now = [10_000.0]
+    feeder, queue, _, _ = make_feeder(tmp_path, factory_text=ROUTED_MD, now=now)
+    feeder.machines = _multi_harness_machines(tmp_path, slot_max=2, paused_harnesses=("claude",))
+    for idx in (1, 2):
+        queue.enqueue(
+            JobRequest(
+                repo="owner/app",
+                ticket_id=str(idx),
+                action="review",
+                recipient="claude",
+                source_comment_id=str(idx),
+                timeout_seconds=600,
+            ),
+            dedupe_key=f"stale-claude-{idx}",
+        )
+
+    assert feeder._room({"claude", "codex", "cursor"}, now[0]) == {
+        "claude": 0,
+        "codex": 2,
+        "cursor": 2,
+    }
