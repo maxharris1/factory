@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.helpers import verdict_blocking
 from lib.dispatch.schema import StateSchema
-from lib.dispatch.types import TrackedTicket
+from lib.dispatch.types import Comment, TrackedTicket
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.queue import SQLiteJobQueue
 from tests.test_approver_credential import MAX, AppFlow, grok_wakes
@@ -678,3 +679,20 @@ def test_editing_queued_revise_finding_and_head_preserves_accepted_count_and_hea
         1,
     )
 
+
+def test_verdict_blocking_in_shared_helpers_extracts_blocking_repeat_and_qa_ids() -> None:
+    verdict = Comment(
+        id="revise-2",
+        author="codex-login",
+        body=(
+            f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer "
+            f"round=2/3 head={HEADS[1]} verdict=REVISE risk=high repeat=f-2 -->\n"
+            f"{F1}"
+        ),
+        created_at=10.0,
+    )
+    assert verdict_blocking(verdict, ("qa-1",)) == frozenset({"f-1", "f-2", "qa-1"})
+
+    plain = Comment(id="plain-1", author="codex-login", body="Not a handoff comment.\n", created_at=11.0)
+    assert verdict_blocking(plain, ("qa-1", "qa-2")) == frozenset({"qa-1", "qa-2"})
+    assert verdict_blocking(plain) == frozenset()

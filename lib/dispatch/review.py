@@ -13,6 +13,7 @@ from lib.dispatch.helpers import (
     _is_patch_id,
     _matching_head,
     _round_number,
+    verdict_blocking,
 )
 from lib.dispatch.rebase import answers_rebase_review
 from lib.dispatch.types import Comment, ReviewActions, RoundGrant, TrackedTicket
@@ -25,7 +26,7 @@ from lib.dispatch.verdict.convergence import (
     policy_name,
     stop_policy,
 )
-from lib.dispatch.verdict.repeat import ACCEPTED_REVISE_OUTCOMES, Stop, StopRecord, verdict_blocking
+from lib.dispatch.verdict.repeat import ACCEPTED_REVISE_OUTCOMES, Stop, StopRecord
 from lib.handoff import HandoffError, parse_comment
 from lib.queue import SQLiteJobQueue
 from lib.rule_engine import (

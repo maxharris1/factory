@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
@@ -12,7 +12,14 @@ from lib import job_detail
 from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
 from lib.dispatch.qa import QaFix, failed_column
-from lib.dispatch.helpers import _comment_link, _comment_order, _matching_head, _round_number, _scope
+from lib.dispatch.helpers import (
+    _comment_link,
+    _comment_order,
+    _matching_head,
+    _round_number,
+    _scope,
+    verdict_blocking,
+)
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, RoundGrant, TrackedTicket
 from lib.dispatch.verdict.convergence import Convergence, Repeated, RoundFindings, review_step, stop_policy
@@ -113,17 +120,6 @@ def _handoff(body: str) -> tuple[dict[str, str], str]:
     except HandoffError:
         return {}, body
     return handoff.as_dict(), handoff.body
-
-
-def verdict_blocking(comment: Comment, qa_failed: Iterable[str] = ()) -> frozenset[str]:
-    from lib.evidence.findings import blocking_ids
-
-    try:
-        handoff = parse_comment(comment.body)
-    except HandoffError:
-        return frozenset(qa_failed)
-    named = repeat_id(handoff)
-    return frozenset(blocking_ids(handoff.body) | frozenset(qa_failed) | ({named} if named else set()))
 
 
 _ACCEPTED_READY = ("queued-review", "answered-review")

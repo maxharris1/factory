@@ -7,13 +7,19 @@ from dataclasses import dataclass
 
 from lib import job_detail
 from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
-from lib.dispatch.helpers import _comment_link, _matching_head, _round_number, _scope, red_checks
+from lib.dispatch.helpers import (
+    _comment_link,
+    _matching_head,
+    _round_number,
+    _scope,
+    red_checks,
+    verdict_blocking,
+)
 from lib.dispatch.qa import QaFix, ReviewFix, Wait, failed_column
 from lib.dispatch.rebase import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, Registration, TrackedTicket
 from lib.dispatch.verdict.convergence import Continue, Repeated, Stalled
-from lib.dispatch.verdict.repeat import verdict_blocking
 from lib.queue import JobRequest
 
 
