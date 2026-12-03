@@ -1221,7 +1221,7 @@ class Waiter:
                 result = requeue_signed_out(
                     connection, job.id, account=exc.account, device=exc.device, now=self.queue.now(),
                     reason=reason, detail=exc.detail, slot_guard=UNSTARTED_CLAIM,
-                    slot_params=(self.recipient, claimer), repo=exc.repo,
+                    slot_params=(self.recipient, claimer), repo=exc.repo, gh_detail=exc.gh_detail,
                 )
                 connection.commit()
                 return result

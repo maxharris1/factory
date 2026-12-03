@@ -2674,3 +2674,114 @@ def test_doctor_probes_held_cross_owner_repo_and_clears_once_fixed(tmp_path: Pat
     account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
     assert holds(connection) == []
     assert attention_rows(connection) == []
+
+
+def test_combined_hold_stores_both_tracks_and_survives_single_track_recovery(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    ok_rows = [
+        sign_in("claude-default", "ok", ""),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    gh_ok = {(row.account, row.device): account_doctor.GH_OK for row in ok_rows}
+    gh_timeout = {(row.account, row.device): account_doctor.GH_INCONCLUSIVE for row in ok_rows}
+
+    account_doctor.hold(
+        connection,
+        "claude-default",
+        "pc",
+        "preflight",
+        account_doctor.NOT_LOGGED_IN,
+        NOW,
+        repo="client/work",
+        gh_reason=account_doctor.GH_NOT_LOGGED_IN,
+    )
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.NOT_LOGGED_IN)]
+    stored_state = account_doctor._hold_state(connection, "claude-default", "pc")
+    assert stored_state is not None
+    assert stored_state.harness == account_doctor._HarnessHold(NOW, "preflight", account_doctor.NOT_LOGGED_IN)
+    assert stored_state.gh == account_doctor._GhHold(
+        NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN, (("client", account_doctor._GhOwnerHold(NOW, "client/work")),)
+    )
+
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 120, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "client/work", NOW + 180, gh=gh_timeout)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "client/work", NOW + 240, gh=gh_ok)
+    assert holds(connection) == []
+
+
+def test_combined_hold_with_gh_cli_not_found_and_reverse_recovery_order(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    ok_rows = [
+        sign_in("claude-default", "ok", ""),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    signed_out_rows = [
+        sign_in("claude-default", "signed-out", account_doctor.NOT_LOGGED_IN),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    gh_ok = {(row.account, row.device): account_doctor.GH_OK for row in ok_rows}
+    gh_timeout = {(row.account, row.device): account_doctor.GH_INCONCLUSIVE for row in ok_rows}
+
+    account_doctor.hold(
+        connection,
+        "claude-default",
+        "pc",
+        "preflight",
+        account_doctor.NOT_LOGGED_IN,
+        NOW,
+        repo="client/work",
+        gh_reason=account_doctor.GH_CLI_NOT_FOUND,
+    )
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.NOT_LOGGED_IN)]
+    cli_state = account_doctor._hold_state(connection, "claude-default", "pc")
+    assert cli_state is not None
+    assert cli_state.gh == account_doctor._GhHold(NOW, "preflight", account_doctor.GH_CLI_NOT_FOUND, ())
+
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 120, gh=gh_timeout)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_CLI_NOT_FOUND)]
+
+    account_doctor.write(connection, ok_rows, config, None, NOW + 180)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_CLI_NOT_FOUND)]
+
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 240, gh=gh_ok)
+    assert holds(connection) == []
+
+    account_doctor.hold(
+        connection,
+        "claude-default",
+        "pc",
+        "preflight",
+        account_doctor.NOT_LOGGED_IN,
+        NOW + 300,
+        repo="client/work",
+        gh_reason=account_doctor.GH_NOT_LOGGED_IN,
+    )
+    account_doctor.write(connection, signed_out_rows, config, "client/work", NOW + 360, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW + 300, "preflight", account_doctor.NOT_LOGGED_IN)]
+    after_gh_recovery = account_doctor._hold_state(connection, "claude-default", "pc")
+    assert after_gh_recovery is not None
+    assert after_gh_recovery.harness is not None
+    assert after_gh_recovery.gh is None
+
+    account_doctor.write(connection, ok_rows, config, "client/work", NOW + 420, gh=gh_timeout)
+    assert holds(connection) == []
+
+    with pytest.raises(ValueError):
+        account_doctor.hold(
+            connection,
+            "claude-default",
+            "pc",
+            "preflight",
+            account_doctor.NOT_LOGGED_IN,
+            NOW + 500,
+            gh_reason=account_doctor.NOT_LOGGED_IN,
+        )

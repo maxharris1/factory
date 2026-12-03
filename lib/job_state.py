@@ -506,12 +506,15 @@ def requeue_signed_out(
     slot_guard: str,
     slot_params: tuple[object, ...],
     repo: str | None = None,
+    gh_detail: str | None = None,
 ) -> tuple[str, str] | None:
     """Hold account@device for the doctor with the preflight failure detail
     and requeue a running job whose login preflight failed (#1334, #2737), in
     the caller's write transaction. Guarded as requeue_unstarted, but charges
     no free requeue, round or attempt."""
-    account_doctor.hold(connection, account, device, "preflight", detail, now, repo=repo)
+    account_doctor.hold(
+        connection, account, device, "preflight", detail, now, repo=repo, gh_reason=gh_detail
+    )
     if not _free_unstarted_slot(connection, job_id, slot_guard, slot_params):
         return None
     connection.execute(

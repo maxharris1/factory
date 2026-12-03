@@ -106,17 +106,6 @@ CREATE TABLE IF NOT EXISTS {FENCES} (
     since REAL NOT NULL
 )
 """
-_HOLD_HARNESS = (
-    f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, "
-    "harness_seen, harness_source, harness_reason) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?3, ?4, ?5) "
-    "ON CONFLICT(account, device) DO UPDATE SET "
-    "seen = MAX(seen, excluded.seen), "
-    "source = COALESCE(harness_source, excluded.harness_source), "
-    "reason = COALESCE(harness_reason, excluded.harness_reason), "
-    "harness_seen = COALESCE(MAX(harness_seen, excluded.harness_seen), excluded.harness_seen), "
-    "harness_source = COALESCE(harness_source, excluded.harness_source), "
-    "harness_reason = COALESCE(harness_reason, excluded.harness_reason)"
-)
 _UPSERT_HOLD = (
     f"INSERT INTO {HOLDS} (account, device, since, seen, source, reason, "
     "harness_seen, harness_source, harness_reason, gh_seen, gh_source, gh_reason, gh_owners) "
@@ -720,14 +709,25 @@ def _probe_accounts(
 
 class SignedOut(Exception):
     def __init__(
-        self, account: str, device: str, harness: Harness, detail: str, *, repo: str | None = None
+        self,
+        account: str,
+        device: str,
+        harness: Harness,
+        detail: str,
+        *,
+        repo: str | None = None,
+        gh_detail: str | None = None,
     ) -> None:
-        super().__init__(f"preflight-signed-out: {account}@{device} ({harness}): {detail}")
+        if gh_detail is None and detail in GH_FAILURES:
+            gh_detail = detail
+        summary = f"{detail}; {gh_detail}" if gh_detail is not None and gh_detail != detail else detail
+        super().__init__(f"preflight-signed-out: {account}@{device} ({harness}): {summary}")
         self.account = account
         self.device = device
         self.harness = harness
         self.detail = detail
         self.repo = repo
+        self.gh_detail = gh_detail
 
 
 def _read(harness: Harness, account: str, device: str, code: int, stdout: bytes, stderr: bytes) -> Probe:
@@ -831,10 +831,18 @@ def check_login(
         [reading] = _probe_accounts(
             transport, config, device, harness, (account,), drop_profile_login=home is not None, repo=repo
         )
+    gh_detail = reading.gh if reading.gh in GH_FAILURES else None
     if reading.detail == NOT_LOGGED_IN:
-        raise SignedOut(account, device.name, harness, reading.detail)
-    if reading.gh in GH_FAILURES:
-        raise SignedOut(account, device.name, harness, reading.gh, repo=repo)
+        raise SignedOut(
+            account,
+            device.name,
+            harness,
+            reading.detail,
+            repo=repo if gh_detail is not None else None,
+            gh_detail=gh_detail,
+        )
+    if gh_detail is not None:
+        raise SignedOut(account, device.name, harness, gh_detail, repo=repo, gh_detail=gh_detail)
 
 
 def _rule(probe: Probe) -> _Rule:
@@ -1057,30 +1065,32 @@ def hold(
     now: float,
     *,
     repo: str | None = None,
+    gh_reason: str | None = None,
 ) -> None:
-    if reason not in GH_FAILURES:
-        _ensure_holds(connection)
-        connection.execute(_HOLD_HARNESS, (account, device, now, source, reason))
-        return
+    if gh_reason is not None and gh_reason not in GH_FAILURES:
+        raise ValueError(f"invalid gh hold reason: {gh_reason!r}")
+    harness_reason = None if reason in GH_FAILURES else reason
+    gh_verdict = reason if reason in GH_FAILURES else gh_reason
     own_tx = connection.isolation_level is None and not connection.in_transaction
     if own_tx:
         connection.execute("BEGIN IMMEDIATE")
     try:
         _ensure_holds(connection)
         existing = _hold_state(connection, account, device)
-        owner = _gh_owner(repo) if reason == GH_NOT_LOGGED_IN else None
-        repo_text = repo.strip() if repo is not None and owner is not None else None
-        gh = _merge_gh_failure(
-            None if existing is None else existing.gh,
-            source,
-            reason,
-            now,
-            owner,
-            repo_text,
-        )
+        harness = None if existing is None else existing.harness
+        if harness_reason is not None:
+            if harness is None:
+                harness = _HarnessHold(now, source, harness_reason)
+            else:
+                harness = _HarnessHold(max(harness.seen, now), harness.source, harness.reason)
+        gh = None if existing is None else existing.gh
+        if gh_verdict is not None:
+            owner = _gh_owner(repo) if gh_verdict == GH_NOT_LOGGED_IN else None
+            repo_text = repo.strip() if repo is not None and owner is not None else None
+            gh = _merge_gh_failure(gh, source, gh_verdict, now, owner, repo_text)
         state = _HoldState(
             since=now if existing is None else existing.since,
-            harness=None if existing is None else existing.harness,
+            harness=harness,
             gh=gh,
         )
         connection.execute(_UPSERT_HOLD, _hold_row(account, device, state))
