@@ -214,6 +214,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "onto_from": _onto_from(detail) if job.request.action == "fix" else None,
         "size_flag": _size_flag(detail) if job.request.action == "review" else None,
         "qa": context is not None and context.config.qa is not None,
+        "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
 

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import importlib
+import json
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -9,14 +12,26 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
+    activity, backlog, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
     routing_editor, settings, shell, story, system, ticket_detail, tickets, usage_chip,
 )
 from tests.golden.pages import (
-    PAGE_FILES, record, render, sha, snapshots, split, substitutions,
+    PAGE_FILES, render, sha, snapshots, split, substitutions,
 )
 
 FACADE = Path(__file__).resolve().parents[2] / "lib" / "dashboard_page.py"
+SHELL_DIR = Path(__file__).parent / "shell"
+
+MC_PAGE_ORDER = (
+    "floor.html",
+    "inbox.html",
+    "backlog.html",
+    "tickets.html",
+    "story.html",
+    "report.html",
+    "machine.html",
+    "accounts.html",
+)
 
 CSS_ORDER = (
     (common, "CSS_BASE"), (shell, "CSS"), (common, "CSS_PANEL"), (lanes, "CSS"),
@@ -37,39 +52,6 @@ SCRIPT_ORDER = (
     (common, "SCRIPT_TAIL"),
 )
 SHELL_SUBSTITUTIONS = ("__PIXELSTRIP__", "__SHELL__", "__POLL_MS__", "__FONTS__")
-
-GOLDEN = {
-    "common.CSS_BASE": "5e6d3ad7f1bc8adea16e76e27445f851e3a0250229682a04b3d6297e0d322d10",
-    "shell.CSS": "755cd4fe75f63c4ee3702c36171cb6ce90a9488e117f631f73bb70c62a55722b",
-    "common.CSS_PANEL": "c42e624a5bd69d57eea2a4a6e49479408ab450a0dd979193f0e73108e970a9d6",
-    "common.CSS_PARTS": "9d35db7fe3d3aa48a5c998d48ae3feccf78825131c3793336ffc7968710dbfdf",
-    "shell.CSS_NAV": "6efc6d8b65ddcb1524575eb0573e6f6271259f2a5ffdba228639e9b75712cc5b",
-    "common.CSS_MISC": "3ef1afa5b09c2e89dcdd3faca4dd5a2fdbe9a5de738f40e9b3966bff640849d5",
-    "shell.CSS_PX": "66e50adc3d7ac0f6d3d17fe47305b9b533ebb810d1b8e535fd8c89ff9cd095e0",
-    "common.CSS_TAIL": "2294685d9fc46b3e2f656db366bfe1d3e26684e291ceb97d6d04e31a58c42609",
-    "usage_chip.CSS": "a2f6910d7943d3e793ed472eb224b59e51237e9a5dc5eb0370fe04557cabf7c9",
-    "inbox.CSS": "31ed181baeed1f65135333cd72c40f9ad31e00ad6f4320f4eddb8590452bbdfc",
-    "mc_shell.CSS": "c75152773056622858f40a70bab9bf0a9c7a6b9cd332712a0bc599b595980100",
-    "machine.CSS": "5751048bf0a51d906dbccc1cddb6ce6e083372d032f597629d088551ac8aa2b0",
-    "story.CSS": "7a99d2e4996e1446eaadb91ac5cf94e87bf3de3580e1f9c89a684a1fa1fed216",
-    "floor.CSS": "c52f50eb597e8874a610d71baed577a0773a79d1d1f9005e48295ef7afb8301d",
-    "common.SCRIPT_HEAD": "0d5f06b8a9377b0a8969b5f61b51b085a11b201f3ac381fceb7e9b328f5f91a1",
-    "shell.SCRIPT": "57b1ba0452e63699465364da98284e7359acfe37e5845988e67092918bc410f5",
-    "usage_chip.SCRIPT": "df931713c1df576a4f065e65488c25bfb98fa2b3e7a43b7ef5030f6cbc1d9aa6",
-    "inbox.SCRIPT": "a2cdd624faf21e498071e6ddf7ccd1b8789886bbb8c235d9d74a6a706a1f6eec",
-    "mc_shell.SCRIPT": "deab29642a413db34ed2f8856afd8bdebea1f45190893ca861b4b8e27ec8ab77",
-    "machine.SCRIPT": "5f72df2d3be606c153cfb9d6be3381768fccb2cee29dd0f93f0a92d908688b4f",
-    "story.SCRIPT": "ce436ca009f07817c8b4bf8bc4efc5d61b5d4bb62a50711dacb858500741fe66",
-    "floor.SCRIPT": "b726a95262a6760d727858b3665e0621f53cfbac0db41670dd8b64872088c29b",
-    "common.SCRIPT_GITHUB": "dfc9fb211b90b6e256d052293dd5a209f382fe70212d56e0031d676b3700bc63",
-    "common.SCRIPT_TELEMETRY": "7d2a9166e208474d94a535dbbd9fbe8f2d78ad33591f287685a38bb0814bd34f",
-    "common.SCRIPT_TAIL": "4398be278d1ce11d804c5aec0dca7ae51d45a85192dbe2a1243024fe80fb53f0",
-    "PX_SCRIPT": "777ae1a8b65aa0d735a696c3e6ba885f3e5e086f61c26784d9e5efcb5bc5bef5",
-    "__PIXELSTRIP__": "5eec0f40428daccb97fb1763e5316bd900c435f1f6535d3f7cf0b814847cd065",
-    "__SHELL__": "c7afcd2bb9b13281221e4788582e90bc3447a057669a44fc7ae27b64d1289e84",
-    "__POLL_MS__": "9f69998560dcfd8016442e0a32e959191df095817a164ce844c64ec5a8b0cc1b",
-    "__FONTS__": "c0fa48bc2983db78f449c669c8b225684b4b09de6cfcab610d8eb98a9463cfd6",
-}
 
 NAMES = (
     "POLL_MS", "FONT_DIR", "FONTS", "CSS", "SCRIPT", "PX_SCRIPT", "font_faces", "px_script",
@@ -93,16 +75,93 @@ def key(module: ModuleType, attr: str) -> str:
     return f"{module.__name__.rsplit('.', 1)[1]}.{attr}"
 
 
-def digests(root: Path) -> dict[str, str]:
-    found = {
-        key(module, attr): sha(getattr(module, attr))
-        for module, attr in CSS_ORDER + SCRIPT_ORDER
-        if module in (common, shell, usage_chip, inbox, mc_shell, machine, story, floor)
-    }
-    found["PX_SCRIPT"] = sha(page.PX_SCRIPT)
+def mc_page_key(mc_page: mc_shell.McPage, kind: str) -> str:
+    return f"mc_page:{mc_page.name}:{kind}"
+
+
+def _put(
+    parts: dict[str, dict[str, str]],
+    owner: str,
+    part_key: str,
+    digest: str,
+    seen: set[str],
+) -> None:
+    assert part_key not in seen, f"duplicate shell golden key {part_key}"
+    seen.add(part_key)
+    parts.setdefault(owner, {})[part_key] = digest
+
+
+def _mc_page_owner(mc_page: mc_shell.McPage) -> str:
+    if mc_page.main is not None:
+        return mc_page.main.__module__.rsplit(".", 1)[1]
+    return mc_page.key
+
+
+def _mc_shell_split() -> dict[str, dict[str, str]]:
+    names = [p.name for p in mc_shell.MC_PAGES]
+    assert len(set(names)) == len(names), f"duplicate MC_PAGES names: {names}"
+    css_tail = "".join(p.css for p in mc_shell.MC_PAGES)
+    script_tail = "".join(p.script for p in mc_shell.MC_PAGES)
+    assert mc_shell.CSS.endswith(css_tail)
+    assert mc_shell.SCRIPT.endswith(script_tail)
+    parts: dict[str, dict[str, str]] = {}
+    seen: set[str] = set()
+    _put(parts, "mc_shell", "mc_shell.CSS", sha(mc_shell.CSS.removesuffix(css_tail)), seen)
+    _put(parts, "mc_shell", "mc_shell.SCRIPT", sha(mc_shell.SCRIPT.removesuffix(script_tail)), seen)
+    for mc_page in mc_shell.MC_PAGES:
+        owner = _mc_page_owner(mc_page)
+        if mc_page.css:
+            _put(parts, owner, mc_page_key(mc_page, "css"), sha(mc_page.css), seen)
+        if mc_page.script:
+            _put(parts, owner, mc_page_key(mc_page, "script"), sha(mc_page.script), seen)
+    return parts
+
+
+def _page_golden_keys() -> set[str]:
+    keys: set[str] = set()
+    for stem in PAGE_FILES.values():
+        keys |= set(importlib.import_module(f"tests.golden.{stem}").GOLDEN)
+    return keys
+
+
+def shell_parts() -> dict[str, dict[str, str]]:
+    page_keys = _page_golden_keys()
+    parts: dict[str, dict[str, str]] = {}
+    seen: set[str] = set()
+    order_keys = [key(module, attr) for module, attr in CSS_ORDER + SCRIPT_ORDER]
+    assert len(set(order_keys)) == len(order_keys), "duplicate entry in CSS_ORDER / SCRIPT_ORDER"
+    for module, attr in CSS_ORDER + SCRIPT_ORDER:
+        part_key = key(module, attr)
+        if module is mc_shell or part_key in page_keys:
+            continue
+        owner = module.__name__.rsplit(".", 1)[1]
+        _put(parts, owner, part_key, sha(getattr(module, attr)), seen)
+    for owner, digests in _mc_shell_split().items():
+        for part_key, digest in digests.items():
+            _put(parts, owner, part_key, digest, seen)
+    _put(parts, "shell", "PX_SCRIPT", sha(page.PX_SCRIPT), seen)
     values = substitutions(None)
-    found.update({name: sha(values[name]) for name in SHELL_SUBSTITUTIONS})
-    return found
+    for name in SHELL_SUBSTITUTIONS:
+        _put(parts, "shell", name, sha(values[name]), seen)
+    return parts
+
+
+def load_fixtures() -> dict[str, dict[str, str]]:
+    if not SHELL_DIR.is_dir():
+        return {}
+    return {
+        path.stem: json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(SHELL_DIR.glob("*.json"))
+    }
+
+
+def all_shell_golden() -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for owner, digests in load_fixtures().items():
+        overlap = set(merged) & set(digests)
+        assert not overlap, f"duplicate shell golden keys in {owner}: {sorted(overlap)}"
+        merged.update(digests)
+    return merged
 
 
 @pytest.fixture(scope="module")
@@ -111,26 +170,57 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[dict, dict
     return {case: (snapshot, render(snapshot)) for case, snapshot in found.items()}
 
 
-def test_the_shell_and_chrome_are_byte_identical(tmp_path: Path) -> None:
-    assert digests(tmp_path) == GOLDEN
+def test_every_shell_owner_has_one_fixture_file() -> None:
+    assert set(load_fixtures()) == set(shell_parts()), (
+        "shell golden fixture owners out of sync; "
+        "run: python -m tests.golden.test_shell_golden --write --all"
+    )
+
+
+@pytest.mark.parametrize("owner", sorted(load_fixtures()))
+def test_shell_part_is_byte_identical(owner: str) -> None:
+    fixtures = load_fixtures()
+    assert owner in fixtures, (
+        f"missing shell golden fixture {SHELL_DIR / f'{owner}.json'}; "
+        f"run: python -m tests.golden.test_shell_golden --write {owner}"
+    )
+    parts = shell_parts()
+    assert owner in parts, (
+        f"stale shell golden fixture {SHELL_DIR / f'{owner}.json'}; "
+        "run: python -m tests.golden.test_shell_golden --write --all"
+    )
+    assert parts[owner] == fixtures[owner], (
+        f"shell golden mismatch for {owner}; "
+        f"run: python -m tests.golden.test_shell_golden --write {owner}"
+    )
 
 
 def test_css_and_script_join_the_parts_in_served_order() -> None:
+    assert tuple(p.name for p in mc_shell.MC_PAGES) == MC_PAGE_ORDER
     assert page.CSS == "".join(getattr(module, attr) for module, attr in CSS_ORDER)
     assert page.SCRIPT == "".join(getattr(module, attr) for module, attr in SCRIPT_ORDER)
 
 
 def test_every_part_and_substitution_is_pinned_by_a_golden_file() -> None:
-    pinned = set(GOLDEN)
-    for stem in PAGE_FILES.values():
-        pinned |= set(importlib.import_module(f"tests.golden.{stem}").GOLDEN)
+    shell_keys = set(all_shell_golden())
+    page_keys = _page_golden_keys()
+    assert not (shell_keys & page_keys), (
+        f"overlapping shell and page golden keys: {sorted(shell_keys & page_keys)}"
+    )
+    pinned = shell_keys | page_keys
     owned = {key(module, attr) for module, attr in CSS_ORDER + SCRIPT_ORDER}
+    for mc_page in mc_shell.MC_PAGES:
+        if mc_page.css:
+            owned.add(mc_page_key(mc_page, "css"))
+        if mc_page.script:
+            owned.add(mc_page_key(mc_page, "script"))
     owned |= set(substitutions(None)) | {"TELEMETRY_CSS", "PX_SCRIPT"}
     assert owned <= pinned
 
 
 def test_each_page_pins_its_rendered_digests_in_its_own_file(site) -> None:
-    assert not [key for key in GOLDEN for case in site if key.startswith(f"{case}/")]
+    shell_golden = all_shell_golden()
+    assert not [k for k in shell_golden for case in site if k.startswith(f"{case}/")]
     for stem in PAGE_FILES.values():
         golden = importlib.import_module(f"tests.golden.{stem}").GOLDEN
         for case in site:
@@ -179,5 +269,108 @@ def test_the_facade_is_under_150_lines() -> None:
     assert len(FACADE.read_text().splitlines()) < 150
 
 
+def _patch_mc_pages(monkeypatch: pytest.MonkeyPatch, pages: tuple[mc_shell.McPage, ...]) -> None:
+    base_css = mc_shell.CSS.removesuffix("".join(p.css for p in mc_shell.MC_PAGES))
+    base_script = mc_shell.SCRIPT.removesuffix("".join(p.script for p in mc_shell.MC_PAGES))
+    monkeypatch.setattr(mc_shell, "MC_PAGES", pages)
+    monkeypatch.setattr(mc_shell, "CSS", base_css + "".join(p.css for p in pages))
+    monkeypatch.setattr(mc_shell, "SCRIPT", base_script + "".join(p.script for p in pages))
+
+
+def test_mc_page_script_colliding_with_direct_slot_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = tuple(
+        p._replace(script=machine.SCRIPT) if p.name == "machine.html" else p
+        for p in mc_shell.MC_PAGES
+    )
+    _patch_mc_pages(monkeypatch, pages)
+    with pytest.raises(AssertionError):
+        test_shell_part_is_byte_identical("machine")
+    with pytest.raises(AssertionError):
+        test_every_part_and_substitution_is_pinned_by_a_golden_file()
+
+
+def test_mc_page_css_colliding_with_direct_slot_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = tuple(
+        p._replace(css=floor.CSS) if p.name == "floor.html" else p
+        for p in mc_shell.MC_PAGES
+    )
+    _patch_mc_pages(monkeypatch, pages)
+    with pytest.raises(AssertionError):
+        test_shell_part_is_byte_identical("floor")
+
+
+def test_two_mc_pages_with_same_owner_do_not_overwrite_each_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    extra = mc_shell.McPage("backlog-extra.html", "backlog", "Backlog Extra", "tickets", css=backlog.CSS)
+    _patch_mc_pages(monkeypatch, mc_shell.MC_PAGES + (extra,))
+    with pytest.raises(AssertionError):
+        test_shell_part_is_byte_identical("backlog")
+
+
+def test_duplicate_mc_page_name_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    dup = mc_shell.McPage("backlog.html", "backlog", "Backlog Dup", "tickets", css=backlog.CSS)
+    _patch_mc_pages(monkeypatch, mc_shell.MC_PAGES + (dup,))
+    with pytest.raises(AssertionError):
+        shell_parts()
+
+
+def test_mc_page_targeting_mc_shell_owner_does_not_overwrite_base_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    base_css = mc_shell.CSS.removesuffix("".join(p.css for p in mc_shell.MC_PAGES))
+    extra = mc_shell.McPage("mc_shell.html", "mc_shell", "Shell", "floor", css=base_css)
+    _patch_mc_pages(monkeypatch, mc_shell.MC_PAGES + (extra,))
+    with pytest.raises(AssertionError):
+        test_shell_part_is_byte_identical("mc_shell")
+
+
+def test_duplicate_entry_in_script_order_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "SCRIPT_ORDER", SCRIPT_ORDER + ((machine, "SCRIPT"),))
+    with pytest.raises(AssertionError):
+        shell_parts()
+
+
+def test_shell_and_page_golden_keys_must_be_disjoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    overlap_key = sorted(_page_golden_keys())[0]
+    fixtures = load_fixtures()
+    fixtures["shell"] = {**fixtures["shell"], overlap_key: "0" * 64}
+    monkeypatch.setattr(sys.modules[__name__], "load_fixtures", lambda: fixtures)
+    with pytest.raises(AssertionError):
+        test_every_part_and_substitution_is_pinned_by_a_golden_file()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m tests.golden.test_shell_golden",
+        description="Print or write owner-scoped shell golden fixture files.",
+    )
+    parser.add_argument("--write", action="store_true", help="Write fixture JSON files under tests/golden/shell/.")
+    parser.add_argument("--all", action="store_true", help="Select all shell golden owners.")
+    parser.add_argument("owners", nargs="*", help="Owner names to select.")
+    args = parser.parse_args(argv)
+
+    parts = shell_parts()
+    if args.all and args.owners:
+        sys.stderr.write("error: --all cannot be combined with explicit owner names\n")
+        return 2
+    if args.all or not args.owners:
+        selected = sorted(parts)
+    else:
+        selected = list(dict.fromkeys(args.owners))
+        unknown = [owner for owner in selected if owner not in parts]
+        if unknown:
+            valid = ", ".join(sorted(parts))
+            sys.stderr.write(f"error: unknown shell golden owner(s): {', '.join(unknown)} (valid: {valid})\n")
+            return 2
+
+    if args.write:
+        SHELL_DIR.mkdir(parents=True, exist_ok=True)
+        for owner in selected:
+            target = SHELL_DIR / f"{owner}.json"
+            target.write_text(json.dumps(parts[owner], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return 0
+
+    payload = parts[selected[0]] if len(selected) == 1 else {owner: parts[owner] for owner in selected}
+    sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
 if __name__ == "__main__":
-    record(digests)
+    raise SystemExit(main())

@@ -40,7 +40,12 @@ def test_shared_paths_parse_and_default_to_empty() -> None:
 def test_this_repos_factory_md_shares_the_spec_guides_and_archive() -> None:
     config, findings = load_factory_md(Path(__file__).resolve().parents[1] / "factory.md")
     assert config is not None, findings
-    assert {"docs/SPEC.md", "docs/architecture/", "docs/archive/"} <= set(config.shared_paths)
+    assert {
+        "docs/SPEC.md",
+        "docs/architecture/",
+        "docs/archive/",
+        "lib/dashboard_pages/README.md",
+    } <= set(config.shared_paths)
 
 
 @pytest.mark.parametrize(
