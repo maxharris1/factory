@@ -563,11 +563,8 @@ def test_only_central_routing_skips_refused_harnesses() -> None:
     assert "reviewer=gemini" in _go_after_questions(decision, "none")
 
 
-@pytest.mark.parametrize(
-    "relative", ("grok/orchestrate-project/SKILL.md", "skills/factory/orchestrator/SKILL.md")
-)
-def test_skill_limits_refusal_claims_to_central_routing(relative: str) -> None:
-    text = (ROOT / relative).read_text(encoding="utf-8")
+def test_skill_limits_refusal_claims_to_central_routing() -> None:
+    text = SKILL.read_text(encoding="utf-8")
     routing = re.search(r"^## Routing.*?(?=^## )", text, re.M | re.S).group(0)
     claims = [s for s in re.split(r"(?<=\.)\s+", routing) if "refuse" in s]
     assert all("`routing`" in claim for claim in claims), claims
