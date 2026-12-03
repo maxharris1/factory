@@ -48,6 +48,30 @@ _CITED_FILE = re.compile(
 )
 
 
+def maintenance_brief(pass_id: str, repo: str, base: str, revision: str, skill_dir: str) -> str:
+    marker = f"<!-- orch-upkeep pass={pass_id} -->"
+    complete = f"orch qa upkeep-complete {pass_id}"
+    return (
+        f"Verification maintenance pass {pass_id} for {repo}, base {base} at {revision}.\n"
+        f"First run `orch qa upkeep-show {pass_id}`. If it has a saved result, stop. "
+        f"Search open and closed PRs in {repo} for the exact body marker `{marker}`. "
+        "If found, submit that PR's report and number, then stop.\n"
+        f"Run `maintain-verification-skill` in `{skill_dir}` for source review and live verification. "
+        f"Edit only files inside `{skill_dir}`. Leave product code untouched. "
+        "For a product regression, preserve the documented expectation and report the journey, "
+        "reproduction steps, expected and observed behavior, and concrete evidence.\n"
+        f"For skill corrections, open one PR in {repo} from `verify-upkeep/{pass_id}` "
+        f"against {base} with `{marker}` in its body. "
+        "Use clean when verification passes without edits. Use blocked if you cannot verify "
+        "or if a product regression prevents a journey from passing without a skill correction. "
+        "Replace the sample report and PR number below with your evidence and correction PR number. "
+        "Submit the command for your result.\n"
+        f"{complete} --result clean --report '...'\n"
+        f"{complete} --result blocked --report '...'\n"
+        f"{complete} --result changed --report '...' --correction-pr NUMBER"
+    )
+
+
 def followups_active(followup_from: int | None, round_number: int | None) -> bool:
     if followup_from is None or round_number is None:
         return False

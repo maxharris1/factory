@@ -70,6 +70,7 @@ ACTIONS = (
     "qa-failed",
     "qa-env-failed",
     "qa-skill-drift",
+    "verify-upkeep",
     "qa-head-moved",
     "ci-rerun-refused",
     "ci-stale",
@@ -1009,8 +1010,31 @@ class SQLiteJobQueue:
                 )
                 ensure_priority_table(connection)
                 exposure.ensure_table(connection)
+                ensure_verify_upkeep_tables(connection)
         except sqlite3.DatabaseError as exc:
             raise QueueError("database file is not valid SQLite") from exc
+
+
+def ensure_verify_upkeep_tables(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS verify_upkeep (
+            id TEXT PRIMARY KEY, repo TEXT NOT NULL, base TEXT NOT NULL,
+            revision TEXT NOT NULL, skill_dir TEXT NOT NULL, brief TEXT NOT NULL,
+            result TEXT, report TEXT, correction_pr INTEGER,
+            closed INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_verify_upkeep_open "
+        "ON verify_upkeep(repo) WHERE closed = 0"
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS verify_upkeep_occurrences (
+            repo TEXT NOT NULL, occurrence TEXT NOT NULL,
+            pass_id TEXT NOT NULL REFERENCES verify_upkeep(id),
+            PRIMARY KEY (repo, occurrence)
+        )"""
+    )
 
 
 def ensure_priority_table(connection: sqlite3.Connection) -> None:

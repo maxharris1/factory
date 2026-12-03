@@ -114,10 +114,15 @@ class InboxCoordinator:
             detail = "(left out: wake from another repo)"
         else:
             detail = _detail_text(parsed)
+        reference = (
+            f"Brief: orch qa upkeep-show {request.ticket_id}"
+            if request.action == "verify-upkeep"
+            else f"PR: {self._pr_link(request.repo, request.ticket_id)}"
+        )
         return "\n".join(
             (
                 f"**Wake: {request.action}** on {request.repo} {request.ticket_id}",
-                f"PR: {self._pr_link(request.repo, request.ticket_id)}",
+                reference,
                 f"Cause: {cause}",
                 f"Detail: {detail}",
                 inbox_marker(job.id),
