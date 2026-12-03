@@ -98,14 +98,18 @@ its module owns: `test_lanes_golden.py` (`index.html`), `test_tickets_golden.py`
 `test_evals_golden.py` (`evals.html`),
 `test_system_golden.py` (`health.html`), `test_settings_golden.py` (`settings.html`) and `test_ticket_golden.py`
 (`ticket.html`, its `<main>` and chrome only). `test_shell_golden.py` pins the
-`common.py` and `shell.py` parts, the served order of the parts and how
-`page_script` fills its placeholders, and no page's rendered bytes. A change
-that alters a page's bytes on purpose records that page's file again, for
-example `python -m tests.golden.test_lanes_golden`. The chrome is the shell's
-`_topbar`, `_band`, `_attention_strip` and `_statusline`: a change to any of
-them records every page file, and a ticket that makes one names them all on
-its Touches line (`tests/golden/test_chrome_golden.py`). A change to a shared
-part or the served order records `python -m tests.golden.test_shell_golden`.
+served order of the parts and how `page_script` fills its placeholders, and no
+page's rendered bytes. Shared and new-shell asset digests live in one JSON
+fixture per owner under `tests/golden/shell/<owner>.json`, so tickets editing
+different screens do not edit the same golden file. A change that alters a
+page's bytes on purpose records that page's file again, for example
+`python -m tests.golden.test_lanes_golden`. The chrome is the shell's `_topbar`,
+`_band`, `_attention_strip` and `_statusline`: a change to any of them records
+every page file, and a ticket that makes one names them all on its Touches line
+(`tests/golden/test_chrome_golden.py`). When you change a shared or new-shell
+part on purpose, update only its owner fixture with
+`python -m tests.golden.test_shell_golden --write <owner>`, or regenerate every
+owner fixture with `python -m tests.golden.test_shell_golden --write --all`.
 
 ## Shared files
 
@@ -113,7 +117,8 @@ part or the served order records `python -m tests.golden.test_shell_golden`.
 `tests/golden/test_shell_golden.py` are shared by every page: a ticket that
 touches one of them conflicts with every other Mission Control ticket. A new
 part in the facade's join lists also goes into `CSS_ORDER` or `SCRIPT_ORDER`
-in `test_shell_golden.py`.
+in `test_shell_golden.py`, and its owner gets a fixture at
+`tests/golden/shell/<owner>.json`.
 
 Imports run one way: `common` ← the page modules ← `shell` ← `mc_shell` ← `floor` ← the
 facade; `inbox` imports only `common`, so `mc_shell` can import it. A page
