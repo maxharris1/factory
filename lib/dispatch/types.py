@@ -64,6 +64,7 @@ class PausedStep:
     round_number: int | None
     plan_text: str | None = None
     plan_round: int | None = None
+    plan_mode: str | None = None
     unmapped: str | None = None
     prior: dict[str, object] | None = None
 

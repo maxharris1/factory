@@ -228,6 +228,7 @@ from lib.feeder_gates import (
     path_matches,
     paths_collide,
     stacked_lines,
+    unfenced_lines,
 )
 from lib.followups import has_marker, split_parent
 from lib.github_actions import TIMEOUT_SECONDS
@@ -962,13 +963,33 @@ def gate_lines(issue: IntakeIssue) -> GateLines:
     return GateLines(lines.blocked_by | linear, lines.touches, lines.conflicts_with)
 
 
-def go_state_for(body: str, plan_first: bool | None = None) -> str:
-    """planning when the ticket says Plan first: yes or names more than 3
-    distinct files, else building."""
-    if plan_first:
-        return "planning"
-    files = {match.group(1) for match in FILE_PATH.finditer(body or "")}
-    return "planning" if len(files) > PLANNING_FILE_COUNT else "building"
+PlanMode = Literal["none", "light", "full"]
+
+
+def plan_mode_for(body: str, plan_first: bool | None = None, *, risk: str = "low") -> PlanMode:
+    """full when Plan first: yes, high risk, or more than 3 touched/named files;
+    light when 2-3 Touches: paths; none otherwise."""
+    touches = parse_gate_lines(body or "", "").touches
+    files = {
+        match.group(1)
+        for line in unfenced_lines(body or "")
+        for match in FILE_PATH.finditer(line)
+    }
+    if (
+        plan_first
+        or risk == "high"
+        or len(touches) > PLANNING_FILE_COUNT
+        or len(files) > PLANNING_FILE_COUNT
+    ):
+        return "full"
+    if 2 <= len(touches) <= PLANNING_FILE_COUNT:
+        return "light"
+    return "none"
+
+
+def go_state_for(body: str, plan_first: bool | None = None, *, risk: str = "low") -> str:
+    """building when plan_mode_for is none, else planning."""
+    return "building" if plan_mode_for(body, plan_first, risk=risk) == "none" else "planning"
 
 
 def intake_trusted(config: OrchConfig, project: Project) -> frozenset[str]:
@@ -3109,7 +3130,10 @@ class Feeder:
             raise ValueError(f"ticket risk {risk!r} is not low or high")
         template = candidate.template
         main_fix = is_main_fix(issue.labels)
-        state = "building" if main_fix else go_state_for(issue.body, template.plan_first)
+        plan_mode: PlanMode = (
+            "none" if main_fix else plan_mode_for(issue.body, template.plan_first, risk=risk)
+        )
+        state = "building" if plan_mode == "none" else "planning"
         self._record(
             candidate, branch=branch, base_branch=base,
             stack_parent_pr=parent and parent.pr,
@@ -3144,11 +3168,6 @@ class Feeder:
                 unblocks=candidate.unblocks, at=now,
             )
         linear = issue.tracker == "linear"
-        if not linear and config.tickets == "github":
-            self.github.add_labels(
-                repo, number,
-                [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
-            )
         if linear:
             if self.linear is None or issue.linear_id is None:
                 raise ValueError("Linear issue has no id to comment on")
@@ -3161,8 +3180,25 @@ class Feeder:
             existing = list(self.github.comments(repo, number))
             post = lambda body: self.github.post_comment(repo, number, body)
         authors = self._orchestrator_authors(issue.tracker)
-        brief_id = row["brief_comment_id"] or _existing(existing, "brief", authors)
+        existing_brief = _existing_comment(
+            existing, "brief", authors, preferred_id=row["brief_comment_id"]
+        )
+        existing_go = _existing_comment(
+            existing, "go", authors, preferred_id=row["go_comment_id"]
+        )
+        brief_id = row["brief_comment_id"] or (
+            None if existing_brief is None else existing_brief.id
+        )
         if brief_id is None:
+            if existing_go is not None:
+                state, risk, main_fix = _existing_decision(
+                    None, existing_go, state=state, risk=risk, main_fix=main_fix
+                )
+                plan_mode = (
+                    "none"
+                    if state == "building"
+                    else ("full" if plan_mode == "none" else plan_mode)
+                )
             qa = None
             verify = config.qa.verify if config.qa else None
             if template.journeys and verify:
@@ -3173,10 +3209,20 @@ class Feeder:
                 qa = qa_plan(verify, sha, template.journeys, criteria)
             brief_id = post(
                 _brief(issue, candidate.context, number=number, branch=branch, base=base,
-                       risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent)
+                       risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
+                       plan_mode=plan_mode)
+            )
+        else:
+            state, risk, main_fix = _existing_decision(
+                existing_brief, existing_go, state=state, risk=risk, main_fix=main_fix
             )
         self._record(candidate, brief_comment_id=brief_id)
-        go_id = row["go_comment_id"] or _existing(existing, "go", authors)
+        if not linear and config.tickets == "github":
+            self.github.add_labels(
+                repo, number,
+                [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
+            )
+        go_id = row["go_comment_id"] or (None if existing_go is None else existing_go.id)
         if go_id is None:
             self._go_published = True
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
@@ -3546,12 +3592,17 @@ def _bare_author(author: str) -> str:
     return author.removeprefix("linear:")
 
 
-def _existing(comments: Sequence[Comment], kind: str, authors: frozenset[str]) -> str | None:
-    """The id of a brief or go the orchestrator already posted, if any.
+_BRIEF_START_LINE = re.compile(r"^- Start: (?P<state>building|planning)(?: \((?P<why>.*)\))?$")
 
-    Only a comment by a trusted orchestrator author counts: a forged handoff
-    from anyone else is ignored, so it can never stand in for the real one.
-    """
+
+def _existing_comment(
+    comments: Sequence[Comment],
+    kind: str,
+    authors: frozenset[str],
+    *,
+    preferred_id: str | None = None,
+) -> Comment | None:
+    first: Comment | None = None
     for item in comments:
         if _bare_author(item.author) not in authors:
             continue
@@ -3564,8 +3615,50 @@ def _existing(comments: Sequence[Comment], kind: str, authors: frozenset[str]) -
             and fields.get("from") == ORCHESTRATOR
             and fields.get("role") == "orchestrator"
         ):
-            return item.id
-    return None
+            if preferred_id is not None and item.id == preferred_id:
+                return item
+            if first is None:
+                first = item
+    return first
+
+
+def _existing_decision(
+    brief_comment: Comment | None,
+    go_comment: Comment | None,
+    *,
+    state: str,
+    risk: str,
+    main_fix: bool,
+) -> tuple[str, str, bool]:
+    resolved_state: str | None = None
+    resolved_risk: str | None = None
+    resolved_main_fix: bool | None = None
+    if brief_comment is not None:
+        handoff = parse_comment(brief_comment.body)
+        brief_risk = handoff.as_dict().get("risk")
+        if brief_risk in ("low", "high"):
+            resolved_risk = brief_risk
+        for line in handoff.body.splitlines():
+            if line.startswith("#"):
+                break
+            match = _BRIEF_START_LINE.fullmatch(line)
+            if match:
+                resolved_state = match.group("state")
+                resolved_main_fix = (
+                    match.group("why") == "it is a main-fix ticket, so it starts building"
+                )
+                break
+    if go_comment is not None:
+        go_fields = parse_comment(go_comment.body).as_dict()
+        if resolved_state is None and go_fields.get("state") in ("building", "planning"):
+            resolved_state = go_fields["state"]
+        if resolved_risk is None and go_fields.get("risk") in ("low", "high"):
+            resolved_risk = go_fields["risk"]
+    return (
+        resolved_state or state,
+        resolved_risk or risk,
+        resolved_main_fix if resolved_main_fix is not None else main_fix,
+    )
 
 
 def _fence(text: str) -> str:
@@ -3586,6 +3679,7 @@ def _brief(
     template: IntakeTemplate = IntakeTemplate(),
     qa: QaPlan | None = None,
     parent: StackParent | None = None,
+    plan_mode: PlanMode | None = None,
 ) -> str:
     config = context.config
     stacked = f" (stacked on #{parent.pr} at `{parent.sha}`)" if parent is not None else ""
@@ -3595,8 +3689,12 @@ def _brief(
     fence = _fence(body)
     if is_main_fix(issue.labels):
         why = "it is a main-fix ticket, so it starts building"
+    elif state == "planning" and plan_mode == "light":
+        why = "the ticket touches 2-3 files, so it starts with a light plan"
     elif state == "planning" and template.plan_first:
         why = "the ticket says Plan first: yes"
+    elif state == "planning" and risk == "high":
+        why = "the ticket is high risk, so it starts with a full plan"
     elif state == "planning":
         why = "the ticket names more than 3 files, so it starts with a plan"
     else:
@@ -3625,6 +3723,7 @@ def _brief(
             f"- Risk: {risk} (from the ticket's {source or 'intake record'})",
             *([f"- Type: {template.ticket_type}"] if template.ticket_type else []),
             f"- Start: {state} ({why})",
+            *([f"- Plan mode: {plan_mode}"] if plan_mode in ("light", "full") else []),
             f"- Builder: {config.builder_harness}; reviewer: {config.reviewer_harness}",
             "- Questions: the chat that filed this ticket was its questions step. "
             "Post a questions handoff if a product call is still open.",

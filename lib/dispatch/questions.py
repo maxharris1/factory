@@ -30,6 +30,7 @@ from lib.dispatch.helpers import (
     _round_number,
     _scope,
     _state_for_action,
+    _stored_plan_mode,
     grant_open,
     red_checks,
 )
@@ -387,6 +388,7 @@ class QuestionsMixin:
             plan_text = (prior or {}).get("plan_text")
         else:
             plan_text = None
+        plan_mode = _stored_plan_mode(prior) if action == "plan" else None
         unmapped = (prior or {}).get("unmapped") if action == "plan" else None
         fresh = self._fresh_issue(ticket)
         head = str(paused["paused_head"]) if paused["paused_head"] is not None else None
@@ -401,6 +403,7 @@ class QuestionsMixin:
             round_number=None if action == "plan" else self._review_context(ticket)[1] + 1,
             plan_text=plan_text if isinstance(plan_text, str) and plan_text else None,
             plan_round=int(paused["plan_gap_count"]) + 1 if action == "plan" else None,
+            plan_mode=plan_mode,
             unmapped=unmapped if isinstance(unmapped, str) and unmapped else None,
             prior=prior,
         )
@@ -491,6 +494,7 @@ class QuestionsMixin:
                         rebase=review_rebase,
                         source=source,
                         plan_round=step.plan_round,
+                        plan_mode=step.plan_mode,
                         ci_failure=(
                             red_checks(ticket, step.head)
                             if step.action == "fix" and rebase_step is None

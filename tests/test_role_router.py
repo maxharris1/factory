@@ -48,6 +48,7 @@ from lib.role_router import (
     resolve_slot,
     review_chances,
     role_matrix,
+    routed_slot,
     routing_argv_for_detail,
     sample_json,
     slot_pool,
@@ -830,6 +831,29 @@ def test_a_plan_job_with_no_plan_pick_runs_on_the_build_pick() -> None:
     assert routing_argv_for_detail(["claude", "-p"], harness="claude", detail=detail) == [
         "claude", "-p", "--model", "claude-opus-5-5", "--effort", "medium",
     ]
+
+
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"builder": "claude", "builder_model": "claude-opus-5-5", "builder_effort": "high"},
+        {
+            "builder": "claude",
+            "builder_model": "claude-opus-5-5",
+            "builder_effort": "high",
+            "planner": "codex",
+            "plan_model": "gpt-6.2-astra",
+            "plan_effort": "medium",
+        },
+    ],
+    ids=["missing-planner", "mismatched-planner"],
+)
+def test_light_plan_never_falls_back_to_build_pick_or_mismatched_planner(routing: dict) -> None:
+    detail = json.dumps({"action": "plan", "plan_mode": "light", "routing": routing})
+    assert routed_slot(routing, action="plan", harness="claude", plan_mode="light") == (None, None)
+    assert routing_argv_for_detail(
+        ["claude", "-p", "--effort", "high"], harness="claude", detail=detail
+    ) == ["claude", "-p", "--effort", "high"]
 
 
 @pytest.mark.parametrize(

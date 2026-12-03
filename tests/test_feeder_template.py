@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.feeder import parse_intake
+from lib.feeder import parse_intake, plan_mode_for
 from lib.handoff import parse_comment
 from lib.journeys import Journey, QaCheck, QaCriterion, QaPlan, skill_dir
 from tests.test_feeder import (
@@ -1198,3 +1198,387 @@ def test_a_target_branch_inside_any_fence_is_an_example(example: str) -> None:
 def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
     template = parse_intake(body(extra="````\n```\n````\nTarget branch: release"), ())
     assert (template.target_branch, template.defects) == ("release", ())
+
+
+@pytest.mark.parametrize(
+    ("text", "plan_first", "risk", "expected"),
+    [
+        ("Touches: lib/a.py", False, "low", "none"),
+        ("Touches: lib/a.py\nAlso see docs/a.md and docs/b.md.", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py", False, "low", "full"),
+        ("Touches: lib/a.py\nAlso see docs/a.md, docs/b.md, docs/c.md.", False, "low", "full"),
+        ("Touches: lib/a.py", False, "high", "full"),
+        ("Touches: lib/a.py, lib/b.py", False, "high", "full"),
+        ("Touches: lib/a.py", True, "low", "full"),
+        ("Touches: lib/a.py, lib/b.py", True, "low", "full"),
+        ("Mentions lib/a.py and lib/b.py in prose only.", False, "low", "none"),
+        ("````markdown\n```\n````\n\nTouches: lib/a.py, lib/b.py", False, "low", "light"),
+        ("Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py", False, "low", "none"),
+    ],
+    ids=[
+        "one-touch-low",
+        "one-touch-plus-two-prose-files",
+        "two-touches-low",
+        "three-touches-low",
+        "four-touches-low",
+        "one-touch-plus-three-prose-files",
+        "one-touch-high-risk",
+        "two-touches-high-risk",
+        "one-touch-plan-first-yes",
+        "two-touches-plan-first-yes",
+        "prose-only-two-files",
+        "two-touches-after-nested-four-backtick-fence",
+        "one-touch-with-indented-code-example",
+    ],
+)
+def test_plan_mode_for_classifies_touches_risk_and_plan_first(
+    text: str, plan_first: bool, risk: str, expected: str
+) -> None:
+    assert plan_mode_for(text, plan_first, risk=risk) == expected
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Touches: lib/a.py",
+        "Touches: lib/a.py\nNotes mention docs/one.md and docs/two.md.",
+    ],
+    ids=["single-touch", "single-touch-with-prose-files"],
+)
+def test_feeder_starts_one_touch_low_risk_ticket_building_without_plan_mode(
+    tmp_path: Path, extra: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+    assert "- Plan mode:" not in head
+    assert "- Start: building (the ticket names 3 files or fewer, so it starts building)" in head
+
+
+@pytest.mark.parametrize(
+    "touches",
+    ["Touches: lib/a.py, lib/b.py", "Touches: lib/a.py, lib/b.py, lib/c.py"],
+    ids=["two-touches", "three-touches"],
+)
+def test_feeder_routes_two_or_three_touches_low_risk_ticket_to_light_plan(
+    tmp_path: Path, touches: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=touches), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: light\n" in head
+    assert "- Start: planning (the ticket touches 2-3 files, so it starts with a light plan)" in head
+
+
+def test_feeder_routes_four_touches_low_risk_ticket_to_full_plan(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    text = body(extra="Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py")
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: full\n" in head
+    assert "- Start: planning (the ticket names more than 3 files, so it starts with a plan)" in head
+
+
+@pytest.mark.parametrize(
+    ("risk_line", "issue_labels"),
+    [
+        ("Risk: high", ("factory:ready",)),
+        ("Risk: low", ("factory:ready", "risk:high")),
+    ],
+    ids=["risk-high-line", "risk-high-label"],
+)
+@pytest.mark.parametrize(
+    "touches",
+    ["Touches: lib/a.py", "Touches: lib/a.py, lib/b.py"],
+    ids=["one-touch", "two-touches"],
+)
+def test_feeder_routes_high_risk_tickets_to_full_plan(
+    tmp_path: Path, risk_line: str, issue_labels: tuple[str, ...], touches: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [
+        issue(7, body=body(risk=risk_line, extra=touches), labels=issue_labels, template=False)
+    ]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: full\n" in head
+    assert "- Start: planning (the ticket is high risk, so it starts with a full plan)" in head
+
+
+def test_feeder_routes_plan_first_yes_to_full_plan(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    text = body(plan="Plan first: yes", extra="Touches: lib/a.py")
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: full\n" in head
+    assert "- Start: planning (the ticket says Plan first: yes)" in head
+
+
+def test_feeder_keeps_main_fix_with_two_or_three_touches_in_building(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    text = body(extra="Touches: lib/a.py, lib/b.py, lib/c.py")
+    github.issues[HOME] = [
+        issue(7, body=text, labels=("factory:ready", "factory:main-fix"), template=False)
+    ]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "building"
+    assert "orch:state/building" in github.labels[(HOME, 501)]
+    assert "- Plan mode:" not in head
+    assert "- Start: building (it is a main-fix ticket, so it starts building)" in head
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Example of a Markdown code fence:\n\n"
+        + "`" * 4
+        + "markdown\n"
+        + "`" * 3
+        + "\n"
+        + "`" * 4
+        + "\n\nTouches: lib/a.py, lib/b.py",
+        "Example:\n\n~~~~\n~~~\n~~~~\n\nTouches: lib/a.py, lib/b.py",
+    ],
+    ids=["four-backtick-nested-fence", "four-tilde-nested-fence"],
+)
+def test_feeder_counts_real_touches_after_nested_markdown_fences_for_light_plan(
+    tmp_path: Path, extra: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: light\n" in head
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py",
+        "Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py, lib/d.py",
+        "> ```\n> Touches: lib/b.py, lib/c.py\n> ```\n\nTouches: lib/a.py",
+    ],
+    ids=[
+        "indented-code-example-two-paths",
+        "indented-code-example-three-paths",
+        "blockquote-fence-example",
+    ],
+)
+def test_feeder_ignores_touches_inside_markdown_code_examples(
+    tmp_path: Path, extra: str
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+    assert "- Plan mode:" not in head
+
+
+def test_feeder_ignores_fenced_example_touches_when_choosing_light_over_full_plan(
+    tmp_path: Path,
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    extra = (
+        "Touches: lib/a.py, lib/b.py\n\nOld ticket example:\n\n"
+        + "`" * 4
+        + "markdown\nTouches: lib/c.py, lib/d.py\n"
+        + "`" * 4
+    )
+    github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+    assert "\n- Plan mode: light\n" in head
+
+
+def _dispatch_comments(tmp_path: Path, comments, factory_text: str):
+    from lib.factory_md import parse_factory_md
+    from tests.test_dispatcher import comment as make_comment, setup as setup_dispatcher, ticket as make_ticket
+
+    config, _ = parse_factory_md(factory_text)
+    assert config is not None
+    dispatcher, queue = setup_dispatcher(tmp_path / "dispatch")
+    converted = [
+        make_comment(item.id, item.body, author="grok-login", created_at=index + 1)
+        for index, item in enumerate(comments)
+    ]
+    dispatcher.process(make_ticket(*converted, factory_config=config))
+    return queue
+
+
+def test_feeder_retry_after_go_failure_reconciles_state_and_labels_to_posted_brief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory_text = (Path(__file__).resolve().parents[1] / "factory.md").read_text(encoding="utf-8")
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=factory_text)
+    real_post = github.post_comment
+
+    def fail_go(repo: str, number: int, text: str) -> str:
+        if "kind=go " in text:
+            raise RuntimeError("transient go failure")
+        return real_post(repo, number, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(github, "post_comment", fail_go)
+        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
+        first = feeder.feed_once()
+        assert first.errors == 1 and first.fed == ()
+
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    second = feeder.feed_once()
+    assert len(second.fed) == 1 and second.errors == 0
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: building" in head
+    assert "- Plan mode:" not in head
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+
+    queue = _dispatch_comments(tmp_path, github.posted[(HOME, 501)], factory_text)
+    job = queue.claim("claude")
+    assert job is not None and job.request.action == "build"
+
+
+@pytest.mark.parametrize(
+    "updated_touches",
+    ["Touches: lib/a.py", "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py"],
+    ids=["edited-to-one-path", "edited-to-four-paths"],
+)
+def test_feeder_retry_after_go_failure_keeps_light_plan_brief_on_issue_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, updated_touches: str
+) -> None:
+    factory_text = (Path(__file__).resolve().parents[1] / "factory.md").read_text(encoding="utf-8")
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=factory_text)
+    real_post = github.post_comment
+
+    def fail_go(repo: str, number: int, text: str) -> str:
+        if "kind=go " in text:
+            raise RuntimeError("transient go failure")
+        return real_post(repo, number, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(github, "post_comment", fail_go)
+        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+        assert feeder.feed_once().errors == 1
+
+    github.issues[HOME] = [issue(7, body=body(extra=updated_touches), template=False)]
+    assert len(feeder.feed_once().fed) == 1
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: planning" in head
+    assert "\n- Plan mode: light\n" in head
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+
+    queue = _dispatch_comments(tmp_path, github.posted[(HOME, 501)], factory_text)
+    job = queue.claim("claude")
+    assert job is not None and job.request.action == "plan"
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["plan_mode"] == "light"
+    assert detail["routing"]["plan_effort"] == "medium"
+
+
+def test_feeder_retry_after_brief_failure_posts_edited_decision_without_stale_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    real_post = github.post_comment
+
+    def fail_brief(repo: str, number: int, text: str) -> str:
+        if "kind=brief " in text:
+            raise RuntimeError("transient brief failure")
+        return real_post(repo, number, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(github, "post_comment", fail_brief)
+        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
+        assert feeder.feed_once().errors == 1
+
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    assert len(feeder.feed_once().fed) == 1
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: planning" in head
+    assert "\n- Plan mode: light\n" in head
+    assert go["state"] == "planning"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
+
+
+def test_feeder_retry_after_labels_failure_keeps_posted_brief_state(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.fail["labels"] = 1
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
+    assert feeder.feed_once().errors == 1
+
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    assert len(feeder.feed_once().fed) == 1
+
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert "- Start: building" in head
+    assert "- Plan mode:" not in head
+    assert go["state"] == "building"
+    assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
+
+
+def test_feeder_linear_retry_after_go_failure_reconciles_state_to_posted_brief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linear = FakeLinear()
+    feeder, _, _, _ = make_feeder(
+        tmp_path, orch=LINEAR_ORCH, linear=linear, factory_text=LINEAR_FACTORY_MD
+    )
+    real_post = linear.post_linear_comment
+
+    def fail_go(linear_id: str, text: str) -> str:
+        if "kind=go " in text:
+            raise RuntimeError("transient linear go failure")
+        return real_post(linear_id, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(linear, "post_linear_comment", fail_go)
+        linear.issues = [replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py"))]
+        assert feeder.feed_once().errors == 1
+
+    linear.issues = [replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py, lib/b.py"))]
+    assert len(feeder.feed_once().fed) == 1
+
+    posted = linear.posted["uuid-AUT-7"]
+    go = headers(posted)[1]
+    brief = parse_comment(posted[0].body).body.split("###", 1)[0]
+    assert "- Start: building" in brief
+    assert go["state"] == "building"

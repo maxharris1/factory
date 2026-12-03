@@ -8,7 +8,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from lib.dispatch.helpers import _comment_link, _round_number, _scope
+from lib.dispatch.helpers import (
+    _comment_link,
+    _round_number,
+    _scope,
+    _stored_plan_mode,
+    plan_mode_of as plan_mode_of,
+    plan_slot_for as plan_slot_for,
+)
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
 from lib.factory_md import padded_estimate
@@ -92,6 +99,7 @@ class PlanPort(Protocol):
         plan_text: str | None = None,
         cap: int | None = None,
         plan_round: int | None = None,
+        plan_mode: str | None = None,
         unmapped: str | None = None,
     ) -> str: ...
 
@@ -304,6 +312,19 @@ class PlanCoordinator:
                 next_state = "planning"
                 outcome = "queued-plan-gap"
                 gap_count = 1
+                prior_plan = connection.execute(
+                    """
+                    SELECT detail FROM jobs
+                    WHERE lower(repo) = ? AND ticket_id = ? AND action = 'plan'
+                      AND attempt = 1
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id),
+                ).fetchone()
+                prior_mode = _stored_plan_mode(
+                    None if prior_plan is None else prior_plan["detail"]
+                )
                 self.port._enqueue_step(
                     connection,
                     ticket,
@@ -324,6 +345,7 @@ class PlanCoordinator:
                                 f"{_comment_link(comment)}"
                             ),
                             plan_round=2,
+                            plan_mode=prior_mode,
                             plan_text=plan_text,
                             unmapped=_unmapped(fields, plan_text),
                         ),

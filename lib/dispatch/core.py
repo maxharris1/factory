@@ -23,6 +23,7 @@ from lib.dispatch.helpers import (
     _detail_round,
     _detail_routing,
     _family_errors,
+    _is_planner_only_picks,
     _matching_head,
     _normalize_trusted_logins,
     _route,
@@ -491,6 +492,12 @@ class DispatcherBase:
         if routing is None:
             return self._fresh_route(ticket, None if row is None else str(row["recipient"]))
         builder, reviewer, picks = routing
+        if (
+            (ticket.factory_md or ticket.factory).routing is None
+            and picks is not None
+            and _is_planner_only_picks(picks)
+        ):
+            picks = None
         if reviewer in self.refused_harnesses:
             base = ticket.factory_md or ticket.factory
             built_by = (

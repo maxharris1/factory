@@ -166,7 +166,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Literal, NamedTuple, assert_never
+from typing import Iterator, Literal, Mapping, NamedTuple, Sequence, assert_never
 
 import lib.epoch as epoch
 from lib.factory_md import FactoryConfig, load_factory_md
@@ -1190,6 +1190,7 @@ LINE_BANDS: tuple[tuple[str, int, int | None], ...] = (
     ("400-799", 400, 800),
     ("800-plus", 800, None),
 )
+PLAN_MODES: tuple[str, ...] = ("none", "light", "full")
 _STOP_NAMES = (
     "hand-written-gos",
     "submitted-invalid",
@@ -1223,6 +1224,7 @@ WINDOWED_METRICS = (
     "first-round-approve-rate-high-risk",
     *(f"first-round-approve-rate-lines-{band}" for band, _low, _high in LINE_BANDS),
     "first-round-approve-rate-lines-unknown",
+    *(f"first-round-approve-rate-plan-{mode}" for mode in PLAN_MODES),
     "ci-fix-without-log",
     "verdicts-on-accepted-head",
     *_OPERATIONAL_METRICS,
@@ -2017,6 +2019,7 @@ def _verdict_measures(
     verdicts = _head_verdicts(connection)
     cohort = {key: rows for key, rows in verdicts.items() if window.contains(rows[0].posted_at)}
     risks = _risks(connection, {key: rows[0].comment_id for key, rows in cohort.items()})
+    plan_modes = _plan_modes(connection, cohort)
     by_round_2 = sum(
         any(row.comment_id in approvals and row.round <= 2 for row in rows)
         for rows in cohort.values()
@@ -2049,6 +2052,11 @@ def _verdict_measures(
             key for key, rows in cohort.items() if _in_band(rows[0].changed_lines, low, high_edge)
         ]
         measures[f"first-round-approve-rate-lines-{band}"] = _ratio(
+            sum(first_approved[key] for key in members), len(members)
+        )
+    for mode in PLAN_MODES:
+        members = [key for key in cohort if plan_modes[key] == mode]
+        measures[f"first-round-approve-rate-plan-{mode}"] = _ratio(
             sum(first_approved[key] for key in members), len(members)
         )
     measures["verdicts-on-accepted-head"] = (
@@ -2131,6 +2139,32 @@ def _head_verdicts(
             )
         )
     return verdicts
+
+
+def _plan_modes(
+    connection: sqlite3.Connection,
+    cohort: Mapping[tuple[str, str], Sequence[_HeadVerdict]],
+) -> dict[tuple[str, str], str]:
+    modes = dict.fromkeys(cohort, "none")
+    if not cohort:
+        return modes
+    for repo, ticket_id, created_at, plan_mode in connection.execute(
+        """
+        SELECT lower(repo), ticket_id, created_at,
+               CASE WHEN json_valid(detail) THEN json_extract(detail, '$.plan_mode') END
+        FROM jobs
+        WHERE action = 'plan' AND state = 'done'
+        ORDER BY created_at, rowid
+        """
+    ):
+        key = (str(repo), str(ticket_id))
+        if key not in cohort:
+            continue
+        first_posted_at = cohort[key][0].posted_at
+        if created_at is not None and first_posted_at is not None and created_at > first_posted_at:
+            continue
+        modes[key] = "light" if plan_mode == "light" else "full"
+    return modes
 
 
 def _risks(

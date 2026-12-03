@@ -24,8 +24,10 @@ from lib.dispatch.helpers import (
     _detail_round_number,
     _grok_logical_key,
     _post_to,
+    _resolve_plan_routing,
     _scope,
     failed_checks,
+    plan_mode_of,
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import CIResult, Comment, TrackedTicket
@@ -44,7 +46,7 @@ from lib.queue import (
     stuck_wake_suppressed,
 )
 from lib.queue import plan_round as _plan_round
-from lib.role_router import sample_json
+from lib.role_router import Candidate, sample_json
 from lib.ticket_type import ticket_type_of
 from lib.update_check import RebaseScope, UpdateScope
 
@@ -792,6 +794,7 @@ class DetailMixin:
         rebase: RebaseScope | None = None,
         rebase_step: RebaseStep | None = None,
         plan_round: int | None = None,
+        plan_mode: str | None = None,
         ci_failure: tuple[str, ...] = (),
         unmapped: str | None = None,
         qa_findings: QaFix | None = None,
@@ -843,8 +846,23 @@ class DetailMixin:
             context["answers"] = answers
         if action in ("plan", "build", "fix", "review") and (decisions := self._decisions(ticket, connection)):
             context["decisions"] = decisions
-        if ticket.factory_md is not None:
-            context["routing"] = _routing_payload(ticket)
+        planner_pick: Candidate | None = None
+        if action == "plan":
+            requested_mode: Literal["light", "full"] = (
+                "light"
+                if plan_mode == "light"
+                else "full"
+                if plan_mode == "full"
+                else plan_mode_of(
+                    None if ticket.brief_comment is None else ticket.brief_comment.body
+                )
+            )
+            resolved_mode, ticket, planner_pick = _resolve_plan_routing(
+                ticket, requested_mode, self.refused_harnesses
+            )
+            context["plan_mode"] = resolved_mode
+        if ticket.factory_md is not None or planner_pick is not None:
+            context["routing"] = _routing_payload(ticket, planner=planner_pick)
         if kind is not None:
             context["kind"] = kind
         if plan_round is not None:
@@ -1038,23 +1056,28 @@ def _verdict_sources(
     return [item for item in ticket.comments if item.id == comment.id or item.id in accepted]
 
 
-def _routing_payload(ticket: TrackedTicket) -> dict[str, object]:
+def _routing_payload(
+    ticket: TrackedTicket, *, planner: Candidate | None = None
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "builder": ticket.factory.builder_harness,
         "reviewer": ticket.factory.reviewer_harness,
     }
-    if (picks := ticket.router_picks) is not None:
-        sides = [("builder", picks.builder), ("reviewer", picks.reviewer)]
-        if picks.planner is not None:
-            payload["planner"] = picks.planner.harness
-            sides.append(("plan", picks.planner))
-        for side, pick in sides:
-            if pick.model is not None:
-                payload[f"{side}_model"] = pick.model
-            if pick.effort is not None:
-                payload[f"{side}_effort"] = pick.effort
-        if picks.sample is not None:
-            payload["sample"] = sample_json(picks.sample)
+    picks = ticket.router_picks
+    sides: list[tuple[str, Candidate]] = []
+    if picks is not None:
+        sides.extend([("builder", picks.builder), ("reviewer", picks.reviewer)])
+    resolved_planner = planner if planner is not None else (None if picks is None else picks.planner)
+    if resolved_planner is not None:
+        payload["planner"] = resolved_planner.harness
+        sides.append(("plan", resolved_planner))
+    for side, pick in sides:
+        if pick.model is not None:
+            payload[f"{side}_model"] = pick.model
+        if pick.effort is not None:
+            payload[f"{side}_effort"] = pick.effort
+    if picks is not None and picks.sample is not None:
+        payload["sample"] = sample_json(picks.sample)
     return payload
 
 

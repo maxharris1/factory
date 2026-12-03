@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
 from lib.dispatch.constants import HARNESS_WORK, UPDATE_FAILURES_TO_STOP
-from lib.dispatch.helpers import _comment_link, _queue_state, _scope
+from lib.dispatch.helpers import _comment_link, _queue_state, _scope, _stored_plan_mode
 from lib.dispatch.plan import gap_of
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
@@ -170,6 +170,7 @@ class RetryPort(Protocol):
         resume: bool = False,
         cap: int | None = None,
         plan_round: int | None = None,
+        plan_mode: str | None = None,
         unmapped: str | None = None,
     ) -> str: ...
 
@@ -308,7 +309,9 @@ class RetryCoordinator:
             ), state
         if row is None or not row["stuck"]:
             if self.unlanded_plan(connection, ticket) is not None:
-                job = self.replan_in_transaction(connection, ticket, comment)
+                job = self.replan_in_transaction(
+                    connection, ticket, comment, preserve_plan_mode=True
+                )
                 return record_retry(
                     connection, ticket, comment, None, job, "queued-retry-plan",
                     at=self.queue.now(),
@@ -497,6 +500,8 @@ class RetryCoordinator:
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
         comment: Comment,
+        *,
+        preserve_plan_mode: bool = False,
     ) -> Job:
         key = (ticket.repo.lower(), ticket.ticket_id)
         generation = int(
@@ -514,6 +519,13 @@ class RetryCoordinator:
             (generation, *key),
         )
         superseded = _newest_harness_job(connection, key)
+        plan_mode = (
+            _stored_plan_mode(superseded.request.detail)
+            if preserve_plan_mode
+            and superseded is not None
+            and superseded.request.action == "plan"
+            else None
+        )
         job, _ = self.port._enqueue_step(
             connection,
             ticket,
@@ -526,7 +538,7 @@ class RetryCoordinator:
                 source_comment_id=comment.id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
                 generation=generation,
-                detail=self.port._job_detail(ticket, action="plan"),
+                detail=self.port._job_detail(ticket, action="plan", plan_mode=plan_mode),
             ),
             dedupe_key=f"t1:{_scope(ticket.repo, ticket.ticket_id)}:plan:g{generation}",
         )
@@ -598,6 +610,7 @@ class RetryCoordinator:
             )
         elif step == "plan":
             action = "plan"
+            prior = self.port._resumed_step_detail(connection, ticket, comment, action, None)
             gap = self._previous_plan_gap(ticket, row) if gaps else None
             detail = self.port._job_detail(
                 ticket,
@@ -609,6 +622,7 @@ class RetryCoordinator:
                 ),
                 resume=True,
                 plan_round=2 if gaps else None,
+                plan_mode=_stored_plan_mode(prior),
                 plan_text=gap[0] if gap else None,
                 unmapped=gap[1] if gap else None,
             )
