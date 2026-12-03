@@ -182,7 +182,15 @@ class ReadyMixin:
             return True, "rejected-ready-without-builder-job"
         expected = f"{builder_harness}-bot"
         if not self._trusted(ticket, comment, fields, expected, role="builder"):
-            return True, "rejected-ready-author"
+            job_builder = self._job_builder_harness(ticket)
+            if (
+                job_builder is not None
+                and job_builder != builder_harness
+                and self._trusted(ticket, comment, fields, f"{job_builder}-bot", role="builder")
+            ):
+                builder_harness = job_builder
+            else:
+                return True, "rejected-ready-author"
         if (
             builder_harness in self.refused_harnesses
             or ticket.factory.reviewer_harness in self.refused_harnesses

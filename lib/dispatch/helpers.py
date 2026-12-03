@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import zlib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import replace
 from typing import Literal
 
@@ -36,12 +36,14 @@ from lib.role_router import (
     Draw,
     DrawRole,
     GuardFacts,
+    HarnessShares,
     KNOWN_HARNESSES,
     RoutingConfig,
     RoutingError,
     Sample,
     ShareTable,
     TicketFacts,
+    _skip_reason,
     build_role_for_ticket_type,
     central_routing,
     defaults_table,
@@ -487,11 +489,51 @@ def _resolve_plan_routing(
                 )
             return "light", ticket, planner
         mode = "full"
-    if base.routing is None or ticket.router_picks is None:
+    if ticket.router_picks is None:
         return "full", ticket, None
     planner = _plan_pick(central, base, refused, on=on, slot="plan")
     ticket = replace(ticket, router_picks=replace(ticket.router_picks, planner=planner))
     return "full", ticket, planner
+
+
+def _zero_shares(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
+    if table is None or table.version is None:
+        return frozenset()
+    entries = table.build if role == "build" else table.review
+    return frozenset(entry.harness for entry in entries if entry.share <= 0)
+
+
+def _fallback_deprioritized(
+    role: DrawRole,
+    pool: Collection[Candidate],
+    guards: Callable[[str], GuardFacts] | None,
+    shares: Mapping[str, HarnessShares],
+    *,
+    skip_already: Collection[str] = (),
+    excluded_family: str | None = None,
+) -> frozenset[str]:
+    if guards is None:
+        return frozenset()
+    skipped: set[str] = set()
+    checked = set(skip_already)
+    for candidate in pool:
+        if candidate.harness in checked:
+            continue
+        if excluded_family is not None and family_for(candidate.harness, candidate.model)[0] == excluded_family:
+            continue
+        checked.add(candidate.harness)
+        if _skip_reason(role, guards(candidate.harness), shares.get(candidate.harness)) is not None:
+            skipped.add(candidate.harness)
+    return frozenset(skipped)
+
+
+def _sample_is_versioned(sample: Sample | None) -> bool:
+    if sample is None:
+        return False
+    return any(
+        d is not None and isinstance(d.shares_version, int)
+        for d in (sample.build, sample.review)
+    )
 
 
 def _router_picks(
@@ -503,15 +545,25 @@ def _router_picks(
     sample: Sample | None = None,
     guards: Callable[[str], GuardFacts] | None = None,
     share_table: Callable[[RoutingConfig], ShareTable] = defaults_table,
+    routing_override: Callable[[RoutingConfig], RoutingConfig] | None = None,
     built_by: Candidate | None = None,
 ) -> RouterPicks | None:
     base = ticket.factory_md or ticket.factory
-    if base.routing is None:
-        return None
+    named_override = builder_only is not None or reviewer_only is not None
     central = central_routing()
+    if central is not None and routing_override is not None and not named_override:
+        central = routing_override(central)
+    table = functools.cache(lambda: share_table(central))
+    if base.routing is None:
+        if named_override or central is None:
+            return None
+        if sample is not None:
+            if not _sample_is_versioned(sample):
+                return None
+        elif table().version is None:
+            return None
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
-    table = functools.cache(lambda: share_table(central))
     facts = functools.cache(lambda: _ticket_facts(ticket))
     looked_up = None if guards is None else functools.cache(guards)
 
@@ -544,6 +596,44 @@ def _router_picks(
         blocked = set(_UNQUEUEABLE)
         if only is not None:
             blocked |= set(KNOWN_HARNESSES) - {only}
+        zero_share: frozenset[str] = frozenset()
+        deprioritized: frozenset[str] = frozenset()
+        if only is None and central is not None and sample is None and looked_up is not None:
+            pool, source = slot_pool(role, routing=central, factory=base)
+            draw_role: DrawRole = "review" if role == "review" else "build"
+            if source == "routing.yml":
+                live = table()
+                if live.version is not None:
+                    zero_share = _zero_shares(live, draw_role)
+                    excluded_family = (
+                        family_for(built_by[0], built_by[1])[0]
+                        if role == "review" and built_by is not None
+                        else None
+                    )
+                    pool_harnesses = {c.harness for c in pool} - (drawn.off if drawn is not None else frozenset())
+                    draw_will_win = (
+                        drawn is not None
+                        and drawn.picked
+                        and drawn.harness in pool_harnesses
+                        and drawn.harness not in blocked
+                        and drawn.harness not in refused
+                        and (
+                            excluded_family is None
+                            or family_for(drawn.harness, drawn.model)[0] != excluded_family
+                        )
+                    )
+                    if not draw_will_win:
+                        skip_already = blocked | refused | (drawn.off if drawn is not None else frozenset())
+                        if drawn is not None:
+                            skip_already = skip_already | {drawn.harness}
+                        deprioritized = _fallback_deprioritized(
+                            draw_role,
+                            pool,
+                            looked_up,
+                            central.shares,
+                            skip_already=skip_already,
+                            excluded_family=excluded_family,
+                        )
         try:
             slot = resolve_slot(
                 role,
@@ -553,6 +643,8 @@ def _router_picks(
                 refused_harnesses=refused,
                 unavailable_harnesses=blocked,
                 drawn=drawn,
+                zero_share_harnesses=zero_share,
+                deprioritized_harnesses=deprioritized,
             )
         except RoutingError:
             if only is None:
@@ -610,21 +702,89 @@ def _router_picks(
     )
 
 
-def _review_pick(
-    ticket: TrackedTicket, refused: frozenset[str], built_by: Candidate, drawn: Draw | None = None
+def _neutral_off_draw(role: DrawRole, off: frozenset[str], *, versioned: bool) -> Draw:
+    return Draw(
+        role=role,
+        harness="",
+        seed="",
+        draw=1.0,
+        share=0.0,
+        chance=0.0,
+        picked=False,
+        skipped_reason=None,
+        shares_version=1 if versioned else "defaults",
+        off=off,
+    )
+
+
+def _builder_pick(
+    ticket: TrackedTicket,
+    refused: frozenset[str],
+    *,
+    routing: RoutingConfig | None = None,
+    off: frozenset[str] = frozenset(),
+    unavailable: Collection[str] = (),
+    zero_share: Collection[str] = (),
+    deprioritized: Collection[str] = (),
+    override_active: bool = False,
 ) -> Candidate | None:
     base = ticket.factory_md or ticket.factory
-    if base.routing is None:
+    if base.routing is None and not override_active:
         return None
+    central = central_routing() if routing is None else routing
+    brief = ticket.brief_comment
+    build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
+    drawn = _neutral_off_draw("build", off, versioned=override_active) if off else None
+    try:
+        slot = resolve_slot(
+            build_role,
+            routing=central,
+            factory=base,
+            refused_harnesses=refused,
+            unavailable_harnesses=set(_UNQUEUEABLE) | set(unavailable),
+            drawn=drawn,
+            zero_share_harnesses=zero_share,
+            deprioritized_harnesses=deprioritized,
+        )
+    except RoutingError:
+        return None
+    return Candidate(slot.harness, slot.model, slot.effort)
+
+
+def _review_pick(
+    ticket: TrackedTicket,
+    refused: frozenset[str],
+    built_by: Candidate,
+    drawn: Draw | None = None,
+    *,
+    routing: RoutingConfig | None = None,
+    off: frozenset[str] = frozenset(),
+    zero_share: Collection[str] = (),
+    deprioritized: Collection[str] = (),
+    override_active: bool = False,
+) -> Candidate | None:
+    base = ticket.factory_md or ticket.factory
+    if base.routing is None and not override_active:
+        return None
+    effective_drawn = drawn
+    if off:
+        if effective_drawn is not None:
+            effective_drawn = replace(effective_drawn, off=effective_drawn.off | off)
+            if effective_drawn.harness in effective_drawn.off:
+                effective_drawn = replace(effective_drawn, picked=False)
+        else:
+            effective_drawn = _neutral_off_draw("review", off, versioned=override_active)
     try:
         slot = resolve_slot(
             "review",
-            routing=central_routing(),
+            routing=central_routing() if routing is None else routing,
             factory=base,
             built_by=(built_by.harness, built_by.model),
             refused_harnesses=refused,
             unavailable_harnesses=_UNQUEUEABLE,
-            drawn=drawn,
+            drawn=effective_drawn,
+            zero_share_harnesses=zero_share,
+            deprioritized_harnesses=deprioritized,
         )
     except RoutingError:
         return None
@@ -663,6 +823,15 @@ def _route_go(
     routes back to factory.md's."""
     base = ticket.factory_md or ticket.factory
     named = "builder" in fields or "reviewer" in fields
+    if (
+        not named
+        and ticket.router_picks is not None
+        and ticket.router_picks.sample is not None
+        and ticket.factory.builder_harness not in refused
+        and ticket.factory.reviewer_harness not in refused
+        and not _family_errors(ticket.factory)
+    ):
+        return ticket
     picks = _router_picks(
         ticket,
         refused,

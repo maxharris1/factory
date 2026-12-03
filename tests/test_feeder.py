@@ -1323,6 +1323,69 @@ def test_a_queued_review_on_a_device_the_builder_shares_takes_its_room(tmp_path:
     assert feeder._room({"claude"}, 10_000.0) == {"claude": 1}
 
 
+def test_unclaimable_queued_jobs_on_a_held_harness_do_not_starve_other_harnesses(tmp_path: Path) -> None:
+    from lib import lane_limit
+
+    feeder, queue, _, _ = make_feeder(tmp_path, box=2)
+    for idx in range(5):
+        queue.enqueue(
+            JobRequest(
+                repo="owner/app",
+                ticket_id=str(idx + 10),
+                action="fix",
+                recipient="claude",
+                source_comment_id=f"c-{idx}",
+                timeout_seconds=600,
+            ),
+            dedupe_key=f"fix-claude-{idx}",
+        )
+    with queue.connect() as connection:
+        connection.execute(lane_limit.DDL)
+        connection.execute(
+            f"INSERT INTO {lane_limit.TABLE} (recipient, harness, bot, limited_at, until, source, job_id)"
+            " VALUES ('claude', 'claude', 'claude-bot', 9900.0, 20000.0, 'event', 'job-limited')"
+        )
+        connection.commit()
+    assert feeder._room({"claude", "codex"}, 10_000.0) == {"claude": 0, "codex": 2}
+
+
+def test_feeder_uses_saved_routing_settings_instead_of_factory_md_builder(tmp_path: Path) -> None:
+    from lib import lane_limit, routing_settings
+    from lib.role_router import central_routing
+
+    feeder, queue, github, _ = make_feeder(tmp_path, box=2)
+    # FACTORY_MD puts builder: claude and NO routing: block.
+    # Pause claude AND turn claude OFF in saved routing settings (codex 100% build, gemini 100% review).
+    outcome = routing_settings.change(
+        tmp_path / "orch.db",
+        central_routing(),
+        request_id="save-codex",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={
+            "claude": {"difficulty": "any"},
+            "codex": {"build": 100, "difficulty": "any"},
+            "gemini": {"review": 100, "difficulty": "any"},
+        },
+        now=10_000.0,
+    )
+    assert outcome.result == "applied"
+    with queue.connect() as connection:
+        connection.execute(lane_limit.DDL)
+        connection.execute(
+            f"INSERT INTO {lane_limit.TABLE} (recipient, harness, bot, limited_at, until, source, job_id)"
+            " VALUES ('claude', 'claude', 'claude-bot', 9900.0, 20000.0, 'event', 'job-limited')"
+        )
+        connection.commit()
+    github.issues["owner/app"] = [issue(1)]
+    report = feeder.feed_once()
+    assert len(report.fed) == 1
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "fed"
+    assert rows(tmp_path / "orch.db")["1"]["harness"] == "codex"
+
+
 def test_a_queued_review_only_another_device_can_run_leaves_the_builder_room(tmp_path: Path) -> None:
     feeder, queue, _, _ = make_feeder(tmp_path)
     path = tmp_path / "split.yml"
