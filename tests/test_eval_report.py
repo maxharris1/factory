@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -14,9 +15,11 @@ from lib.eval_report import (
     CHART_TRANSITIONS,
     NO_RATIO,
     EvalError,
+    build_metrics,
     build_report,
     percentile,
     render,
+    render_metrics_json,
     shipped,
 )
 from lib.schema import AUT0_REPO
@@ -969,3 +972,150 @@ def test_percentile_interpolates_and_is_no_ratio_when_empty() -> None:
     assert percentile([], 0.5) is NO_RATIO
     assert percentile([10.0, 20.0], 0.5) == 15.0
     assert percentile([20.0, 10.0], 0.9) == 19.0
+
+
+def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
+    from lib import telemetry
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job, _telemetry
+    from tests.test_eval_qa import _run
+
+    _, queue = setup(tmp_path, now=[100.0])
+    failed = _job(queue, "1", "build", "failed", state="failed")
+    update = _job(queue, "2", "update-from-main", "update")
+    fallback = _job(queue, "3", "review", "fallback", state="failed")
+    _job(queue, "4", "plan", "unpriced", state="failed")
+    later_failure = _job(queue, "6", "fix", "later", state="failed")
+    outside = _job(queue, "5", "update-from-main", "outside", state="failed")
+    with sqlite3.connect(queue.path) as db:
+        telemetry.ensure_table(db)
+        _telemetry(db, failed, {}, tokens=(-80, 1_000_000, -20), tokens_unknown=0)
+        _telemetry(db, update, {}, tokens=(2, 2, 2), tokens_unknown=1, cost_usd=0.5)
+        _telemetry(db, fallback, {}, tokens=(1_000_000, 0, 0))
+        _telemetry(db, later_failure, {}, tokens=(0, 0, 10_000))
+        db.execute("UPDATE job_telemetry SET exit_reason='timed out' WHERE job_id=?", (fallback,))
+        detail = '{"conflict_files":["a.py"],"rebase":{"overlap":["b.py","a.py"]}}'
+        db.execute("UPDATE jobs SET detail=? WHERE action='update-from-main'", (detail,))
+        db.execute("UPDATE jobs SET created_at=201 WHERE id=?", (outside,))
+        db.execute("CREATE TABLE account_placements(job_id, account, placed_at)")
+        db.executemany("INSERT INTO account_placements VALUES (?, ?, ?)",
+                       [(failed, "current", 100), (failed, "retired", 90)])
+        db.execute("CREATE TABLE device_slots(job_id, account)")
+        db.executemany("INSERT INTO device_slots VALUES (?, ?)", [(failed, "stale"), (update, "slot")])
+        db.executemany(
+            "INSERT INTO job_events(job_id,repo,ticket_id,action,recipient,event,detail,recorded_at) "
+            "VALUES (?, 'owner/repo','1',?,'claude',?,?,?)",
+            [(failed, "build", "submitted-invalid", f"handoff {n}: head {n:040x} on PR #{n} after {n}s", at)
+             for n, at in [(101, 100), (102, 200), (103, 99)]]
+            + [(update, "update-from-main", "conflict", "files: c.py, a.py", 110),
+               (update, "update-from-main", "run-exited", "exit 0", 105),
+               (failed, "build", "run-exited", "exit 0", 105),
+               (later_failure, "fix", "run-died", "exit 1", 201)]
+            + [(failed, "build", event, "", 110) for event in ("dead", "device-lost", "wall-clock")],
+        )
+        db.executemany(
+            "INSERT INTO decisions(repo,ticket_id,answer_id,position,question,options,choice,answerer,answered_at) "
+            "VALUES ('owner/repo','1',?,0,?,'[]',?,'max',?)",
+            [(str(n), q, choice, at) for n, (q, choice, at) in enumerate((
+                ("rebase-conflict:7", "Conflict: waiting on Max; files: b.py, a.py", 100),
+                ("q", "Overrule the finding: stale head: retry later", 100),
+                ("q", "OVERRULE the finding stale head: retry later", 200),
+                ("missing fixture", "Overrule the finding", 120), ("q", "Another round", 110),
+                ("q", "Split", 150), ("q", "Split", 201),
+            ))],
+        )
+        for n, (runner, state, result, scope, at) in enumerate((
+            ("a", "reported", "PASS", "smoke", 100), ("a", "reported", "BLOCKED", "full", 100),
+            ("a", "cancelled", None, "full", 200), ("b", "reported", "FAIL", "targeted", 110),
+            ("b", "reported", "PASS", "none", 110), ("b", "reported", "PASS", "full", 99),
+        )):
+            _run(db, str(n), ticket=str(n), runner=runner, state=state, result=result, scope=scope, started_at=at)
+
+    metrics = build_metrics(queue.path, since="1970-01-01T00:01:40Z", until="1970-01-01T00:03:20Z")
+    assert metrics.weekly_digest.decisions.overrule == 3
+    assert json.loads(render_metrics_json(metrics))["weekly_digest"] == {
+        "failure_causes": [{"cause": label, "count": count} for label, count in (
+            ("submitted-invalid: head <sha> on PR #<n> after <duration>", 2), ("dead", 1), ("device-lost", 1),
+            ("failed-unknown", 1), ("timed out", 1),
+        )],
+        "conflict_files": [{"path": "a.py", "count": 3}, {"path": "b.py", "count": 2},
+                           {"path": "c.py", "count": 1}],
+        "overruled_reasons": [{"cause": "stale head: retry later", "count": 2}, {"cause": "missing fixture", "count": 1}],
+        "decisions": {"another_round": 1, "overrule": 3, "split": 1},
+        "qa_by_runner": [
+            dict(runner="a", passed=1, failed=0, blocked=1, cancelled=1),
+            dict(runner="b", passed=0, failed=1, blocked=0, cancelled=0),
+        ],
+        "account_totals": [
+            dict(account="bot", jobs=2, tokens_in=1_000_000, tokens_cached=0, tokens_out=10_000, shadow_usd=3.15),
+            dict(account="claude", jobs=1, tokens_in=0, tokens_cached=0, tokens_out=0, shadow_usd=0.0),
+            dict(account="current", jobs=1, tokens_in=0, tokens_cached=1_000_000, tokens_out=0, shadow_usd=0.3),
+            dict(account="slot", jobs=1, tokens_in=0, tokens_cached=0, tokens_out=0, shadow_usd=0.5),
+        ],
+    }
+
+
+def test_weekly_digest_groups_legacy_jobs_without_account_columns(tmp_path: Path) -> None:
+    from lib import telemetry
+    from tests.test_dispatcher import setup
+    from tests.test_eval_metrics import _job, _telemetry
+
+    _, queue = setup(tmp_path)
+    old_job = _job(queue, "1", "build", "old", state="failed")
+    with sqlite3.connect(queue.path) as db:
+        telemetry.ensure_table(db)
+        _telemetry(db, old_job, {}, tokens=(1_000_000, 0, 0))
+        db.execute("ALTER TABLE job_telemetry DROP COLUMN bot")
+        db.execute("ALTER TABLE job_telemetry DROP COLUMN tokens_unknown")
+        db.execute("CREATE TABLE device_slots(job_id)")
+        db.execute("CREATE TABLE account_placements(job_id)")
+        db.execute(
+            "INSERT INTO job_events(job_id,repo,ticket_id,action,recipient,event,detail,recorded_at) "
+            "VALUES (?, 'owner/repo','1','build','claude','run-exited','exit 0',200)", (old_job,)
+        )
+    metrics = build_metrics(queue.path)
+    digest = json.loads(render_metrics_json(metrics))["weekly_digest"]
+    assert digest["account_totals"] == [
+        dict(account="claude", jobs=1, tokens_in=1_000_000, tokens_cached=0, tokens_out=0, shadow_usd=3.0)
+    ]
+    assert digest["failure_causes"] == [{"cause": "run-exited", "count": 1}]
+    assert build_metrics(queue.path, until="1970-01-01T00:03:19Z").weekly_digest.failure_causes == ()
+
+
+def test_weekly_digest_with_missing_sources_and_legacy_columns(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE decisions(choice, answered_at)")
+        db.execute("INSERT INTO decisions VALUES ('Overrule', 1)")
+    digest = json.loads(render_metrics_json(build_metrics(path)))["weekly_digest"]
+    assert digest == {
+        "failure_causes": [], "conflict_files": [],
+        "overruled_reasons": [{"cause": "unspecified", "count": 1}],
+        "decisions": {"another_round": 0, "overrule": 1, "split": 0},
+        "qa_by_runner": [], "account_totals": [],
+    }
+
+
+def test_weekly_digest_ranks_repeated_causes_and_paths(tmp_path: Path) -> None:
+    path = tmp_path / "rankings.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE decisions(question, choice, answered_at)")
+        for name in ("f", "e", "d", "c", "b", "a", "f"):
+            db.execute("INSERT INTO decisions VALUES ('q', ?, 1)", (f"Overrule: reason {name}",))
+            db.execute("INSERT INTO decisions VALUES ('rebase-conflict:1', ?, 1)", (f"files: {name}.py",))
+        db.execute("CREATE TABLE job_events(event, detail, recorded_at)")
+        gate_failure = "local_gate failed: exit 1"
+        db.executemany(
+            "INSERT INTO job_events VALUES ('local-gate-failed', ?, 1)",
+            [(f"handoff 111: {gate_failure}",), (f"handoff 222: at {'b' * 40}: {gate_failure}",)],
+        )
+    digest = build_metrics(path).weekly_digest
+    assert [(r.path, r.count) for r in digest.conflict_files] == [
+        ("f.py", 2), ("a.py", 1), ("b.py", 1), ("c.py", 1), ("d.py", 1),
+    ]
+    assert [(r.cause, r.count) for r in digest.overruled_reasons] == [
+        ("reason f", 2), ("reason a", 1), ("reason b", 1), ("reason c", 1), ("reason d", 1),
+    ]
+    assert [(r.cause, r.count) for r in digest.failure_causes] == [
+        ("local-gate-failed: local_gate failed: exit 1", 2),
+    ]
