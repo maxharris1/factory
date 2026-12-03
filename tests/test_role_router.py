@@ -104,6 +104,10 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
         "gemini": HarnessShares(build=0.25, review=0, min_headroom=0.15, max_builds_in_flight=0)
     }
     assert [c.harness for c in cfg.roles["review"]] == ["codex", "claude", "gemini", "cursor"]
+    for slot in ("build", "review"):
+        cursor = next(c for c in cfg.roles[slot] if c.harness == "cursor")
+        assert (cursor.model, cursor.effort) == ("grok-4.7-xhigh", "high")
+        assert family_for(cursor.harness, cursor.model) == ("xai", "xai")
 
 
 @pytest.mark.parametrize(("slot", "effort"), [("plan", "high"), ("plan:light", "medium")])
@@ -230,7 +234,6 @@ def test_mechanical_cross_family_review_across_all_four_harnesses(
 def test_cross_family_review_falls_through_to_google_and_fails_closed_when_exhausted() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     assert cfg is not None
-    # Builder is anthropic; openai harnesses (codex + cursor gpt-5.4) are refused -> picks gemini (google)!
     rev = resolve_slot(
         "review",
         routing=cfg,
@@ -239,7 +242,6 @@ def test_cross_family_review_falls_through_to_google_and_fails_closed_when_exhau
     )
     assert (rev.harness, rev.family) == ("gemini", "google")
 
-    # Refuse gemini too -> no cross-family reviewer remains -> fails closed!
     with pytest.raises(RoutingError, match="no eligible candidate for role 'review'"):
         resolve_slot(
             "review",
@@ -1561,6 +1563,22 @@ def test_a_reviewer_in_the_builders_family_gets_no_review_chance() -> None:
     assert review_chances(table, {}, "google", *_POOLS) == {"gemini": 0.0}
 
 
+_MIXED_CURSOR_POOLS = (
+    (
+        Candidate("claude", "claude-opus-5-5"),
+        Candidate("codex", "gpt-6.2-astra"),
+        Candidate("gemini", "gemini-4-neon"),
+        Candidate("cursor", "claude-opus-4-6"),
+    ),
+    (
+        Candidate("codex", "gpt-6.2-sol"),
+        Candidate("claude", "claude-opus-5-5"),
+        Candidate("gemini", "gemini-4-neon"),
+        Candidate("cursor", "gpt-5.4"),
+    ),
+)
+
+
 def test_a_cursor_reviewer_takes_its_family_from_the_review_pool_model() -> None:
     table = ShareTable(
         review=(
@@ -1572,8 +1590,15 @@ def test_a_cursor_reviewer_takes_its_family_from_the_review_pool_model() -> None
         version=1,
     )
     built = {"codex": 0.5, "claude": 0.25, "gemini": 0.25}
-    chances = review_chances(table, built, "openai", *_POOLS)
-    assert chances["cursor"] == 0.0 == chances["codex"]
+    mixed = review_chances(table, built, "openai", *_MIXED_CURSOR_POOLS)
+    assert mixed["cursor"] == 0.0 == mixed["codex"]
+
+    shipped_xai = review_chances(table, built, "xai", *_POOLS)
+    assert shipped_xai["cursor"] == 0.0
+    assert shipped_xai["codex"] > 0.0
+    shipped_openai = review_chances(table, built, "openai", *_POOLS)
+    assert shipped_openai["codex"] == 0.0
+    assert shipped_openai["cursor"] > 0.0
 
 
 def test_a_cursor_builder_counts_toward_its_build_pool_models_family() -> None:
@@ -1581,10 +1606,16 @@ def test_a_cursor_builder_counts_toward_its_build_pool_models_family() -> None:
         review=(ReviewShare("claude", 0.25), ReviewShare("codex", 0.25), ReviewShare("gemini", 0.5)), version=1
     )
     built = {"claude": 0.25, "cursor": 0.25, "gemini": 0.5}
-    chances = review_chances(table, built, "google", *_POOLS)
-    assert chances["claude"] == 0.5
-    assert chances["codex"] == 0.25
-    assert chances["gemini"] == 0.0
+    mixed = review_chances(table, built, "google", *_MIXED_CURSOR_POOLS)
+    assert mixed["claude"] == 0.5
+    assert mixed["codex"] == 0.25
+    assert mixed["gemini"] == 0.0
+
+    shipped_table = ShareTable(
+        review=(ReviewShare("cursor", 0.25), ReviewShare("claude", 0.25), ReviewShare("codex", 0.25)), version=1
+    )
+    shipped = review_chances(shipped_table, {"cursor": 0.5, "gemini": 0.5}, "google", *_POOLS)
+    assert shipped == {"cursor": 0.5, "claude": 0.25, "codex": 0.25}
 
 
 def test_review_chances_over_one_are_scaled_to_total_one() -> None:

@@ -62,7 +62,7 @@ def test_shipped_table_lists_every_harness_with_its_models():
     assert editable_harnesses(SHIPPED) == (
         HarnessRow("claude", Seat("claude-opus-5-5", "anthropic"), Seat("claude-opus-5-5", "anthropic")),
         HarnessRow("codex", Seat("gpt-6.2-astra", "openai"), Seat("gpt-6.2-sol", "openai")),
-        HarnessRow("cursor", Seat("claude-opus-4-6", "anthropic"), Seat("gpt-5.4", "openai")),
+        HarnessRow("cursor", Seat("grok-4.7-xhigh", "xai"), Seat("grok-4.7-xhigh", "xai")),
         HarnessRow("gemini", Seat("gemini-4-neon", "google"), Seat("gemini-4-neon", "google")),
     )
 
@@ -77,7 +77,7 @@ def test_small_tier_drops_cursor_and_uses_the_tier_models():
 
 def test_unlimited_tier_keeps_cursor_as_a_builder_only():
     cursor = _rows(replace(SHIPPED, budget="unlimited"))["cursor"]
-    assert cursor == HarnessRow("cursor", Seat("claude-opus-4-6", "anthropic"), None)
+    assert cursor == HarnessRow("cursor", Seat("grok-4.7-xhigh", "xai"), None)
 
 
 def test_inherited_review_gives_no_review_seat():
@@ -370,7 +370,7 @@ def test_a_pool_the_table_does_not_fill_is_not_checked():
 
 CROSS_FAMILY_REFUSED = [
     ("claude-reviews-claude", {"claude": _block(build=100, review=100)}),
-    ("claude-reviews-cursor", {"cursor": _block(build=100), "claude": _block(build=0, review=100)}),
+    ("cursor-reviews-cursor", {"cursor": _block(build=100, review=100), "claude": _block(build=0)}),
 ]
 
 
@@ -382,7 +382,7 @@ def test_a_builder_with_no_reviewer_outside_its_family_is_refused(value):
 
 
 CROSS_FAMILY_ACCEPTED = [
-    ("cursor-reviews-cursor", {"cursor": _block(build=100, review=100), "claude": _block(build=0)}),
+    ("claude-reviews-cursor", {"cursor": _block(build=100), "claude": _block(build=0, review=100)}),
     ("gemini-on-at-zero", {"claude": _block(build=100), "gemini": _block(build=0, review=100)}),
 ]
 
