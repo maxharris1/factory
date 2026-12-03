@@ -457,8 +457,49 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     )
     assert shared_match.matched is True
     assert shared_match.qa_paths == ("deploy/qa-dashboard-lane.py",)
-    assert shared_match.source_path_journeys == ("dashboard-backlog-gates", "dashboard-mission-control")
-    assert shared_match.journeys == ("dashboard-backlog-gates", "dashboard-mission-control")
+    assert shared_match.source_path_journeys == (
+        "cli-scratch-db",
+        "dashboard-backlog-gates",
+        "dashboard-mission-control",
+    )
+    assert shared_match.journeys == (
+        "cli-scratch-db",
+        "dashboard-backlog-gates",
+        "dashboard-mission-control",
+    )
+
+
+def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runtime() -> None:
+    qa_paths, feature_map = _real_factory_surface()
+
+    for path in ("lib/status.py", "lib/commands/db.py", "lib/commands/common.py"):
+        hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map, qa_plan=None)
+        assert hit.matched is True, path
+        assert hit.qa_paths == (), path
+        assert hit.source_path_journeys == ("cli-scratch-db",), path
+        assert hit.journeys == ("cli-scratch-db",), path
+        assert hit.matched_paths == (path,), path
+
+    pr_2525_files = [
+        "lib/dispatch/tracking.py",
+        "lib/dispatch/types.py",
+        "lib/feeder.py",
+        "lib/poll_source.py",
+        "lib/status.py",
+        "tests/test_feeder_untracked.py",
+    ]
+    pr_2525_match = match_pr_surface(pr_2525_files, qa_paths=qa_paths, feature_map=feature_map, qa_plan=None)
+    assert pr_2525_match.matched is True
+    assert pr_2525_match.qa_paths == ()
+    assert pr_2525_match.source_path_journeys == ("cli-scratch-db",)
+    assert pr_2525_match.journeys == ("cli-scratch-db",)
+    assert pr_2525_match.matched_paths == ("lib/status.py",)
+
+    for path in ("deploy/factory-dashboard-http.py", "lib/dashboard_static/js/common_tail.js"):
+        hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map)
+        assert hit.matched is True, path
+        assert hit.source_path_journeys == ("dashboard-backlog-gates", "dashboard-mission-control"), path
+        assert hit.journeys == ("dashboard-backlog-gates", "dashboard-mission-control"), path
 
 
 def test_match_pr_surface_path_only_match_and_empty_qa_paths() -> None:

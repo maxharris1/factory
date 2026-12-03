@@ -587,9 +587,9 @@ factory:
   orchestrator/SKILL.md: 5d617d267db035aef5d502a4337367ed37485615defce543e7a3a2bd3d368e18
   verify-factory/SKILL.md: 28c552ec7475257930a33207dce6ce79f9841256cf7801c3b1aca3e6ce4d9ff1
   verify-factory/features/README.md: a132c125813401934f92faca755a3db68533fb6f2ca6c76c4468ded40785347b
-  verify-factory/features/cli-scratch-db.md: 6a724038212c918159e62c5b7e2b45a68fab05a2e1d197878623bab94bfe48e3
-  verify-factory/features/dashboard-backlog-gates.md: c73d6acd3bb84c8043c283ae4348243101a57a268d4272257ca550aa300998a6
-  verify-factory/features/dashboard-mission-control.md: ee0dfc946243a5fa04be033cbc11ea930b0fada493d4a2d81afee2c05cc19d3b
+  verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
+  verify-factory/features/dashboard-backlog-gates.md: 60c41ff967b6c55992b2249af7626fc14e083dc5f0585d2677180db71c95166d
+  verify-factory/features/dashboard-mission-control.md: 9f6c1155baab3b8aad3f309e2779d54e1424e50089a2726b087e3f26c5d631ca
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810

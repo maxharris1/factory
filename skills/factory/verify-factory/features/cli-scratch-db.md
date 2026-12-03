@@ -39,7 +39,13 @@ Preconditions:
 
 - `bin/orch`
 - `lib/cli.py`
+- `lib/commands/common.py`
 - `lib/commands/config.py`
+- `lib/commands/db.py`
+- `lib/status.py`
 - `lib/trace.py`
 - `lib/harness_report.py`
 - `lib/dashboard_cli.py`
+- `lib/dashboard.py`
+- `lib/dashboard_evals.py`
+- `deploy/qa-dashboard-lane.py`

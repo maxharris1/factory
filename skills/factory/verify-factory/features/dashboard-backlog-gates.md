@@ -39,8 +39,16 @@ Preconditions:
 
 ## Source paths
 
-- `lib/dashboard_pages/backlog.py`
-- `lib/dashboard_static/js/backlog.js`
-- `lib/dashboard_static/css/backlog.css`
+- `deploy/factory-dashboard-http.py`
 - `deploy/qa-dashboard-lane.py`
+- `lib/dashboard.py`
+- `lib/dashboard_page.py`
+- `lib/dashboard_pages/backlog.py`
+- `lib/dashboard_pages/mc_shell.py`
+- `lib/dashboard_pages/shell.py`
+- `lib/dashboard_static/js/backlog.js`
+- `lib/dashboard_static/js/mc_shell.js`
+- `lib/dashboard_static/js/common_tail.js`
+- `lib/dashboard_static/css/backlog.css`
+- `lib/dashboard_static/css/mc_shell.css`
 - `tests/fixtures/dashboard_backlog/status.json`

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -13,9 +14,11 @@ from pathlib import Path
 
 import yaml
 
+from lib import cli, dashboard, dashboard_evals
 from lib.brief import render_qa_brief
+from lib.commands import common as commands_common
 from lib.dashboard_pages.backlog import backlog_model
-from lib.journeys import map_ids, parse_source_paths, skill_dir
+from lib.journeys import load_feature_map, map_ids, match_pr_surface, parse_source_paths, skill_dir
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -393,3 +396,94 @@ def test_verify_factory_backlog_fed_today_matches_local_day_window() -> None:
     assert "Nothing fed today." in doc
     assert "3600" in doc and "7200" in doc
     assert "and `#bl-fed` (`Fed today`) renders fixture tickets `cleffy#130` and `cleffy#50`." not in doc
+
+
+def _source_rel(obj: object) -> str:
+    source = inspect.getsourcefile(obj)
+    assert source is not None, f"could not resolve source file for {obj!r}"
+    return Path(source).resolve().relative_to(ROOT).as_posix()
+
+
+def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_points() -> None:
+    files = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted(FEATURES_DIR.iterdir())
+        if path.is_file()
+    }
+    feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", files)
+
+    cli_text = files["cli-scratch-db.md"]
+    documented_subcommands = set(
+        re.findall(r"\bbin/orch\s+([a-z][a-z0-9-]*)\b", _section(cli_text, "Driving it with verify-factory"))
+    )
+    subcommand_handlers = {
+        "check-config": cli._check_config,
+        "init-db": cli._init_db,
+        "status": cli.status_main,
+        "trace": cli.trace,
+        "harness-report": cli.harness_report,
+        "dashboard": cli.dashboard_main,
+    }
+    assert documented_subcommands == set(subcommand_handlers)
+
+    expected_cli_paths = {
+        "bin/orch",
+        "lib/cli.py",
+        "deploy/qa-dashboard-lane.py",
+        _source_rel(commands_common),
+        _source_rel(dashboard),
+        _source_rel(dashboard_evals),
+        *(_source_rel(handler) for handler in subcommand_handlers.values()),
+    }
+    cli_source_paths = set(parse_source_paths(cli_text))
+    assert expected_cli_paths <= cli_source_paths
+    for path in sorted(expected_cli_paths):
+        hit = match_pr_surface([path], feature_map=feature_map)
+        assert "cli-scratch-db" in hit.source_path_journeys, path
+
+    expected_backlog_paths = {
+        "deploy/factory-dashboard-http.py",
+        "deploy/qa-dashboard-lane.py",
+        "lib/dashboard.py",
+        "lib/dashboard_page.py",
+        "lib/dashboard_pages/backlog.py",
+        "lib/dashboard_pages/mc_shell.py",
+        "lib/dashboard_pages/shell.py",
+        "lib/dashboard_static/js/backlog.js",
+        "lib/dashboard_static/js/mc_shell.js",
+        "lib/dashboard_static/js/common_tail.js",
+        "lib/dashboard_static/css/backlog.css",
+        "lib/dashboard_static/css/mc_shell.css",
+        "tests/fixtures/dashboard_backlog/status.json",
+    }
+    backlog_source_paths = set(parse_source_paths(files["dashboard-backlog-gates.md"]))
+    assert expected_backlog_paths <= backlog_source_paths
+    for path in sorted(expected_backlog_paths):
+        hit = match_pr_surface([path], feature_map=feature_map)
+        assert "dashboard-backlog-gates" in hit.source_path_journeys, path
+
+    expected_mc_shared_paths = {
+        "deploy/factory-dashboard-http.py",
+        "deploy/qa-dashboard-lane.py",
+        "lib/dashboard.py",
+        "lib/dashboard_evals.py",
+        "lib/dashboard_page.py",
+        "lib/dashboard_pages/mc_shell.py",
+        "lib/dashboard_pages/shell.py",
+        "lib/dashboard_static/js/mc_shell.js",
+        "lib/dashboard_static/js/common_tail.js",
+        "lib/dashboard_static/css/mc_shell.css",
+    }
+    mc_source_paths = set(parse_source_paths(files["dashboard-mission-control.md"]))
+    assert expected_mc_shared_paths <= mc_source_paths
+    for path in sorted(expected_mc_shared_paths):
+        hit = match_pr_surface([path], feature_map=feature_map)
+        assert "dashboard-mission-control" in hit.source_path_journeys, path
+
+    all_seeded = cli_source_paths | backlog_source_paths | mc_source_paths
+    for qa_only in (
+        "lib/dashboard_static/js/accounts.js",
+        "lib/dashboard_pages/accounts.py",
+        "lib/dashboard_static/css/accounts.css",
+    ):
+        assert qa_only not in all_seeded, qa_only

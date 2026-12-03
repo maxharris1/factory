@@ -42,6 +42,7 @@ Preconditions:
 - `deploy/factory-dashboard-http.py`
 - `deploy/qa-dashboard-lane.py`
 - `lib/dashboard.py`
+- `lib/dashboard_evals.py`
 - `lib/dashboard_page.py`
 - `lib/dashboard_pages/floor.py`
 - `lib/dashboard_pages/inbox.py`
@@ -50,6 +51,7 @@ Preconditions:
 - `lib/dashboard_pages/report.py`
 - `lib/dashboard_pages/machine.py`
 - `lib/dashboard_pages/mc_shell.py`
+- `lib/dashboard_pages/shell.py`
 - `lib/dashboard_static/js/floor.js`
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/tickets.js`
@@ -57,6 +59,7 @@ Preconditions:
 - `lib/dashboard_static/js/report.js`
 - `lib/dashboard_static/js/machine.js`
 - `lib/dashboard_static/js/mc_shell.js`
+- `lib/dashboard_static/js/common_tail.js`
 - `lib/dashboard_static/css/floor.css`
 - `lib/dashboard_static/css/inbox.css`
 - `lib/dashboard_static/css/tickets.css`
