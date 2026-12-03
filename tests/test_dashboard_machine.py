@@ -10,13 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from lib import health
+from lib import dashboard, health, settings_apply
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_layout import _no_script, _snapshot, needs_node, run_harness
+from tests.test_device_requests import Restarts
 from tests import test_dashboard_settings as settings_test
 
 
@@ -1238,14 +1239,14 @@ def test_a_device_out_of_reach_cannot_restart_or_update_code(tmp_path: Path, bas
 
 DEVICE_OUTCOMES = {
     "restart": [
-        ({"result": "applied", "restarted": ["waiter-claude-bot"]}, "ok", "applied"),
+        ({"result": "applied", "restarted": ["waiter-claude-bot"]}, "ok", "applied · restarted waiter-claude-bot"),
         ({"result": "pending", "pending": ["waiter-codex-bot owned by codex-1"]}, "warn",
          "pending: waiter-codex-bot owned by codex-1"),
         ({"result": "refused", "error": "waiter-claude-bot held stopped"}, "bad",
          "refused: waiter-claude-bot held stopped"),
     ],
     "update-code": [
-        ({"result": "applied", "previous": "abc1234", "new": "def5678"}, "ok", "applied"),
+        ({"result": "applied", "previous": "abc1234", "new": "def5678"}, "ok", "applied · at def5678"),
         ({"result": "pending", "error": "a device deploy pass is running"}, "warn",
          "pending: a device deploy pass is running"),
         ({"result": "refused", "error": "conflict: local changes in lib/heal.py"}, "bad",
@@ -1318,15 +1319,73 @@ def test_a_restart_or_update_code_error_shows_inline(
     assert f'<div class="mc-m-out bad" role="status">error: {error}</div>' in _card(out["html"]["mc-devices"], "pc")
 
 
+RESTART_PENDING = '<div class="mc-m-out warn" role="status">pending: waiter-codex-bot owned by codex-1</div>'
+
+
 @needs_node
-def test_a_restart_row_reads_as_a_restart_on_the_card(tmp_path: Path, base: dict) -> None:
+@pytest.mark.parametrize(("later", "note"), [
+    ([], "last change applied: slot_max 2 → 3 · 2026-11-17T10:01:00Z"),
+    ([{"id": "d" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T12:05:00Z",
+       "applied_at": "2026-11-17T12:05:30Z", "device": "pc", "field": "drain", "previous": False, "new": True,
+       "result": "applied", "error": None, "target": None, "account": None}],
+     "last change applied: drain false → true · 2026-11-17T12:05:30Z"),
+])
+def test_a_reload_shows_the_latest_restart_answer_beside_the_lever_note(
+    tmp_path: Path, base: dict, later: list[dict], note: str,
+) -> None:
     snapshot = _rich_snapshot(base)
     snapshot["settings"]["results"].append(_device_result(
         "r" * 16, "restart", "pending", field="waiter-codex-bot", pending=["waiter-codex-bot owned by codex-1"]))
+    snapshot["settings"]["results"] += later
     server = _page_devices(snapshot)
-    assert "last change pending: restart waiter-codex-bot · 2026-11-17T12:00:30Z" in _card(server, "pc")
-    out = _run_machine(tmp_path, snapshot)
-    assert out["html"]["mc-devices"] == server
+    signed_in = _run_machine(tmp_path / "in", snapshot, session=SIGNED_IN)["html"]["mc-devices"]
+    for pc in (_card(server, "pc"), _card(signed_in, "pc")):
+        assert f'<p class="mc-m-card-note">1 of 2 up · {note}</p>' in pc
+        assert RESTART_PENDING in pc
+    assert _run_machine(tmp_path / "out", snapshot)["html"]["mc-devices"] == server
+
+
+def _applier_row(tmp_path: Path, **host: object) -> dict:
+    r = Restarts(tmp_path, **host)
+    r.request("waiters")
+    r.only()
+    (row,) = dashboard._settings_results(r.box.state / settings_apply.AUDIT_NAME, None)
+    return row
+
+
+@needs_node
+@pytest.mark.parametrize(("host", "tone", "text"), [
+    ({"held": frozenset({"waiter:claude-bot"})}, "ok",
+     "applied · restarted waiter-codex-bot · waiter-claude-bot held stopped"),
+    ({"owned": frozenset({"waiter:claude-bot"}), "held": frozenset({"waiter:claude-bot"})}, "warn",
+     "pending: waiter-codex-bot owned by another account (no self-heal pass names it)"
+     " · waiter-claude-bot held stopped"),
+])
+def test_a_mixed_all_waiters_restart_names_what_ran_and_why_the_rest_did_not(
+    tmp_path: Path, base: dict, host: dict, tone: str, text: str,
+) -> None:
+    row = _applier_row(tmp_path / "applier", **host)
+    snapshot = _rich_snapshot(base)
+    box = snapshot["slots"]["devices"][1]
+    box["probe"] = snapshot["slots"]["devices"][0]["probe"]
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    later["settings"]["results"] += [row, {
+        **_device_result("u" * 16, "update-code", "applied", previous="abc1234", new="def5678"), "device": "box"}]
+    out = _run_machine(
+        tmp_path / "page", snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": row["id"]}},
+        actions=[
+            ["choose", {"device": "box", "value": "waiters"}],
+            ["click_in", {"panel": "mc-devices", "device": "box", "field": "restart"}],
+            ["poll", later],
+        ],
+    )
+    assert [step["body"] for step in out["steps"] if "post" in step] == [
+        {"target": "restart", "device": "box", "component": "waiters"}]
+    assert f'<div class="mc-m-out {tone}" role="status">{text}</div>' in _card(out["html"]["mc-devices"], "box")
+    reload = copy.deepcopy(snapshot)
+    reload["settings"]["results"].append(row)
+    assert f'<div class="mc-m-out {tone}" role="status">{text}</div>' in _card(_page_devices(reload), "box")
 
 
 def _faulty_machine(base: dict) -> dict:

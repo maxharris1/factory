@@ -65,6 +65,7 @@ class Card(NamedTuple):
     levers: tuple[Lever, ...]
     restart: tuple[tuple[str, str], ...]
     away: str | None
+    action: dict | None
 
 
 class Pipe(NamedTuple):
@@ -206,12 +207,45 @@ def _value(value: object) -> str:
     return json.dumps(value) if isinstance(value, bool) else str(value)
 
 
-def _device_result(snapshot: dict, name: str) -> dict | None:
+_ACTIONS = ("restart", "update-code")
+
+
+def _latest(snapshot: dict, name: str, targets: tuple[str | None, ...]) -> dict | None:
     rows = (snapshot.get("settings") or {}).get("results") or []
-    for row in reversed(rows):
-        if row.get("device") == name and row.get("target") not in ("account", "routing"):
-            return row
-    return None
+    return next((row for row in reversed(rows) if row.get("device") == name and row.get("target") in targets), None)
+
+
+def _device_result(snapshot: dict, name: str) -> dict | None:
+    return _latest(snapshot, name, (None,))
+
+
+def _device_action(snapshot: dict, name: str) -> dict | None:
+    return _latest(snapshot, name, _ACTIONS)
+
+
+def _row_text(row: dict) -> tuple[str, str]:
+    result, error, restart = row.get("result"), row.get("error"), row.get("target") == "restart"
+    if result == "applied":
+        parts = ["applied"]
+        if restart and row.get("restarted"):
+            parts.append("restarted " + ", ".join(row["restarted"]))
+        if row.get("target") == "update-code" and row.get("new"):
+            parts.append(f"at {row['new']}")
+        if error:
+            parts.append(str(error))
+        return "ok", " · ".join(parts)
+    if result == "pending":
+        pending = row.get("pending") or []
+        notes = "; ".join(pending) if restart else "restart pending: " + ", ".join(pending)
+        details = [WAITING] if row.get("waiting") else [notes] if pending else []
+        if error:
+            details.append(str(error))
+        return "warn", "pending: " + " · ".join(details) if details else "pending"
+    if result in ("refused", "failed"):
+        return "bad", f"{result}: {error}" if error else result
+    if result == "superseded":
+        return "muted", f"superseded by {row['superseded_by']}" if row.get("superseded_by") else "superseded"
+    return "muted", f"{result}: {error}" if error else str(result or "")
 
 
 def _result_suffix(row: dict) -> str | None:
@@ -229,9 +263,7 @@ def _result_summary(row: dict | None) -> str:
     if row is None:
         return NO_CHANGES
     field = row.get("field") or "—"
-    change = (f"restart {field}" if row.get("target") == "restart"
-              else f"{field} {_value(row.get('previous'))} → {_value(row.get('new'))}")
-    parts = [f"last change {row['result']}: {change}"]
+    parts = [f"last change {row['result']}: {field} {_value(row.get('previous'))} → {_value(row.get('new'))}"]
     when = row.get("applied_at") or row.get("requested_at")
     if when:
         parts.append(str(when))
@@ -281,7 +313,8 @@ def devices_model(snapshot: dict) -> Devices:
         note = f"{comp_summary} · {_result_summary(_device_result(snapshot, name))}"
         cards.append(Card(name, role, reach, reach_tone, held, enabled, drain, drain_chip,
                           slot_max, comps, note, _levers(device), _restart_options(rows),
-                          f"Not possible while {name} is out of reach." if reach == "out of reach" else None))
+                          f"Not possible while {name} is out of reach." if reach == "out of reach" else None,
+                          _device_action(snapshot, name)))
     total_slots = sum(c.slot_max for c in cards if isinstance(c.slot_max, int) and not isinstance(c.slot_max, bool))
     total_comps = sum(len(c.comps) for c in cards)
     return Devices(tuple(cards), total_slots, total_comps, slots.get("machines_yml") or "absent")
@@ -363,11 +396,13 @@ def _card(card: Card) -> str:
         + "</div>"
         if locked else ""
     )
+    tone, text = _row_text(card.action) if card.action else ("", "")
+    out_cls = f"mc-m-out {tone}" if tone else "mc-m-out"
     cls = "mc-m-card bad" if card.reach == "out of reach" else "mc-m-card"
     return (
         f'<article class="{cls}" data-device="{_e(card.name)}">'
         f'{head}{comps}<p class="mc-m-card-note">{_e(card.note)}</p>'
-        f'<div class="mc-m-ctl">{levers}{locks}<div class="mc-m-out" role="status"></div></div>'
+        f'<div class="mc-m-ctl">{levers}{locks}<div class="{out_cls}" role="status">{_e(text)}</div></div>'
         "</article>"
     )
 
