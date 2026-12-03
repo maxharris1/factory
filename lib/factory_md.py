@@ -1051,7 +1051,7 @@ def _hold(data: dict, findings: list[Finding], unknown: str) -> HoldConfig | Non
         findings.append(Finding("error", "hold.paths must be a list"))
     else:
         for index, item in enumerate(raw_paths):
-            if not _is_glob(item):
+            if not is_repo_glob(item):
                 findings.append(
                     Finding(
                         "error",
@@ -1393,7 +1393,7 @@ def _path_list(value: object, name: str, findings: list[Finding]) -> tuple[str, 
         return ()
     paths: list[str] = []
     for index, item in enumerate(value):
-        if isinstance(item, str) and _is_glob(item.removesuffix("/")):
+        if isinstance(item, str) and is_repo_glob(item.removesuffix("/")):
             paths.append(item)
         else:
             findings.append(
@@ -1424,7 +1424,7 @@ def _human_reviewers(value: object, findings: list[Finding]) -> tuple[str, ...]:
     return tuple(logins)
 
 
-def _is_glob(value: object) -> bool:
+def is_repo_glob(value: object) -> bool:
     return (
         isinstance(value, str)
         and _GLOB.fullmatch(value) is not None

@@ -15,6 +15,7 @@ from lib.factory_md import (
     QaEvidence,
     QaLane,
     QaRunner,
+    is_repo_glob,
     load_factory_md,
     parse_factory_context,
     parse_factory_md,
@@ -1611,3 +1612,35 @@ def test_check_config_refuses_a_bad_ci_local_gate(tmp_path: Path, value: object,
 
     assert result.returncode != 0
     assert message in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "bin/orch",
+        "lib/dashboard*.py",
+        "lib/dashboard_pages/**",
+        "tests/fixtures/dashboard_backlog/status.json",
+        ".github/workflows/*.yml",
+    ],
+)
+def test_is_repo_glob_accepts_repo_relative_paths_and_globs(value: str) -> None:
+    assert is_repo_glob(value) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "/etc/passwd",
+        "../secret.py",
+        "lib/../secret.py",
+        "lib//cli.py",
+        "lib/cli.py/",
+        "lib/with space.py",
+        None,
+        123,
+    ],
+)
+def test_is_repo_glob_rejects_unsafe_and_invalid_values(value: object) -> None:
+    assert is_repo_glob(value) is False

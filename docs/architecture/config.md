@@ -58,7 +58,7 @@ Optional:
   | `qa.shootout` | boolean | false | True sends every run to every listed runner, for comparison. It needs two runners and `gate: report`. |
   | `qa.profile` | `full-stack` \| `supabase` \| `none` | required when enabled | The `env=` label on the QA result comment. The factory starts no service for any profile: `qa.lane.boot` starts whatever the app needs. |
   | `qa.lanes` | integer, 1 to 3 | 1 | The number of QA lanes. |
-  | `qa.paths` | list of repo-relative globs | none | Matched like `hold.paths`. |
+  | `qa.paths` | list of repo-relative paths or globs | none | Checked and matched like `shared_paths` (a trailing `/` names a directory and everything under it). |
   | `qa.full_rerun_lines` | positive integer | 400 | The changed-line size at which a run covers the whole app. |
   | `qa.setup` | command | none | The cloud environment's setup script. |
   | `qa.lane.boot` | command | required when enabled | Starts the lane. |

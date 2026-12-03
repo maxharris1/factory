@@ -19,7 +19,7 @@ import lib.qa_runners.fake
 import lib.qa_smoke
 from lib import cli, github_actions, qa_evidence, qa_runners, qa_storage
 from lib.factory_md import EXAMPLE_PATHS, QaRunner, parse_factory_md
-from lib.journeys import map_ids
+from lib.journeys import map_ids, parse_source_paths
 from lib.load import split_front_matter
 from tests.qa_support import FakeStorage, bundle
 from tests.spec_docs import spec_text
@@ -403,12 +403,47 @@ def test_onboarding_verify_skill_has_front_matter_and_sections(heading: str, pro
 
 
 @pytest.mark.parametrize(("heading", "project"), _per_project("Web journey", "CLI or service journey"))
-def test_onboarding_journey_has_the_four_sections(heading: str, project: str) -> None:
+def test_onboarding_journey_has_required_and_optional_source_paths_sections(heading: str, project: str) -> None:
     text = _template(heading).replace("<project>", project).replace("<journey>", "sign-in")
     assert len(_headings(text, 1)) == 1
     assert _headings(text, 2) == [
-        "Sub-features", "How to get to it (user POV)", f"Driving it with verify-{project}", "Gotchas",
+        "Sub-features",
+        "How to get to it (user POV)",
+        f"Driving it with verify-{project}",
+        "Gotchas",
+        "Source paths",
     ]
+    source_paths = parse_source_paths(text)
+    assert len(source_paths) >= 2
+
+
+def test_onboarding_and_intake_decision_permit_optional_source_paths_section() -> None:
+    onboarding = ONBOARDING.read_text(encoding="utf-8")
+    how_parts = onboarding.split("\n## How the parts connect\n", 1)[1].split("\n## 1. ", 1)[0]
+    feature_map_section = onboarding.split("\n## 3. The feature map\n", 1)[1].split("\n## 4. ", 1)[0]
+    assert "Source paths" in how_parts
+    assert "exactly four H2" not in feature_map_section
+    assert "Source paths" in feature_map_section
+    assert "repository-relative" in feature_map_section
+    assert "**" in feature_map_section
+    assert "remain valid" in feature_map_section
+
+    decision = (ROOT / "docs/decisions/204-intake-template.md").read_text(encoding="utf-8")
+    assert "(the four H2s)" not in decision
+    assert "Source paths" in decision
+
+    required_h2s = [
+        "Sub-features",
+        "How to get to it (user POV)",
+        "Driving it with verify-factory",
+        "Gotchas",
+    ]
+    features_dir = ROOT / "skills/factory/verify-factory/features"
+    journeys = sorted(path for path in features_dir.glob("*.md") if path.name != "README.md")
+    assert journeys
+    for journey in journeys:
+        headings = _headings(journey.read_text(encoding="utf-8"), 2)
+        assert headings in (required_h2s, [*required_h2s, "Source paths"]), journey.name
 
 
 def test_onboarding_feature_map_links_a_journey_the_map_accepts() -> None:
@@ -494,3 +529,61 @@ def test_onboarding_scopes_the_env_file_override_to_the_shell_service() -> None:
     [override] = _sentences(_worker_section(), "ORCH_QA_CLOUD_ENV_FILE")
     assert "qa-worker-service.sh" in override
     assert "orch-qa-worker.service" in override
+
+
+_PATH_LIST_KEYS = frozenset(
+    {"qa.paths", "hold.paths", "shared_paths", "feeder.exclusive_paths", "ci.force_rerun_paths"}
+)
+
+
+def _path_list_findings(key: str, paths: list[str]) -> list[object]:
+    assert key in _PATH_LIST_KEYS, key
+    raw, body = split_front_matter((ROOT / "examples/aut0/factory.md").read_text(encoding="utf-8"))
+    front = yaml.safe_load(raw)
+    if key == "shared_paths":
+        front["shared_paths"] = paths
+    else:
+        section, field = key.split(".", 1)
+        front[section] = {**front.get(section, {}), field: paths}
+    _, findings = parse_factory_md(f"---\n{yaml.safe_dump(front, sort_keys=False)}---\n{body}", strict=True)
+    return findings
+
+
+def test_onboarding_and_config_docs_match_accepted_path_grammars() -> None:
+    mismatches: list[str] = []
+
+    onboarding = ONBOARDING.read_text(encoding="utf-8")
+    feature_map_section = onboarding.split("\n## 3. The feature map\n", 1)[1].split("\n## 4. ", 1)[0]
+    [grammar_sentence] = _sentences(feature_map_section, "grammar")
+    template_paths: list[str] = []
+    for heading in ("Web journey", "CLI or service journey"):
+        text = _template(heading).replace("<project>", "cleffy").replace("<journey>", "sign-in")
+        template_paths.extend(parse_source_paths(text))
+    assert any(path.endswith("/") for path in template_paths)
+
+    onboarding_keys = [span for span in re.findall(r"`([^`]+)`", grammar_sentence) if span in _PATH_LIST_KEYS]
+    assert "qa.paths" in onboarding_keys
+    assert _path_list_findings("hold.paths", ["src/components/sign-in/"])
+    for key in onboarding_keys:
+        findings = _path_list_findings(key, template_paths)
+        if findings:
+            mismatches.append(f"docs/qa-onboarding.md: {key} rejected template paths: {findings}")
+
+    config_doc = (ROOT / "docs/architecture/config.md").read_text(encoding="utf-8")
+    qa_paths_row = next(line for line in config_doc.splitlines() if line.startswith("  | `qa.paths` |"))
+    row_after_key = qa_paths_row.split("  | `qa.paths` |", 1)[1]
+    compared_keys = [span for span in re.findall(r"`([^`]+)`", row_after_key) if span in _PATH_LIST_KEYS]
+    assert compared_keys
+
+    dir_prefix = ["src/components/search/"]
+    qa_accepts_dir = _path_list_findings("qa.paths", dir_prefix) == []
+    assert qa_accepts_dir
+    for key in compared_keys:
+        key_accepts_dir = _path_list_findings(key, dir_prefix) == []
+        if key_accepts_dir is not qa_accepts_dir:
+            mismatches.append(
+                f"docs/architecture/config.md: qa.paths accepts {dir_prefix!r} ({qa_accepts_dir}) "
+                f"but compared key {key} disagrees ({key_accepts_dir})"
+            )
+
+    assert mismatches == []
