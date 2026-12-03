@@ -69,10 +69,32 @@ TEXT = {
     "days_ago": " days ago",
     "measures": "Worth measuring next",
     "not_measured": "not measured yet",
+    "digest": "Weekly failure & overrule digest",
+    "scorecard": "RSI model scorecard",
+    "latest_report": "latest weekly report",
+    "no_digest": "No weekly digest yet.",
+    "no_scorecard": "No model scorecard yet.",
+    "empty_scorecard": "No scored jobs in the latest weekly report.",
+    "none_recorded": "none recorded",
+    "failure_causes": "Failure causes",
+    "conflict_files": "Conflict files",
+    "decisions_overrules": "Decisions & overrules",
+    "another_round": "Another round",
+    "overrule": "Overrule",
+    "split": "Split",
+    "overruled_reasons": "Overruled reasons",
+    "qa_by_runner": "QA by runner",
+    "qa_legend": "passed / failed / blocked / cancelled",
+    "account_totals": "Account tokens & shadow spend",
 }
 HARNESS_TINTS = frozenset({"claude", "codex", "cursor", "gemini", "grok"})
 TOKEN_COLS = ("harness", "jobs", "tokens in", "cached", "tokens out", "cost")
 MODEL_COLS = ("role", "harness", "model", "risk band", "share", "jobs", "rounds to approve", "fix rounds", "cost per job")
+ACCOUNT_COLS = ("account", "jobs", "tokens in", "cached", "tokens out", "shadow USD")
+SCORECARD_COLS = (
+    "role", "harness", "model", "effort", "jobs", "tickets",
+    "r1 approve", "avg rounds", "fail rate", "median time", "shadow $/ticket",
+)
 _ROWS = {row.metric: row for row in EVAL_ROWS}
 
 
@@ -257,6 +279,46 @@ class Models(NamedTuple):
     empty: str
 
 
+class AccountRow(NamedTuple):
+    account: str
+    jobs: str
+    tokens_in: str
+    tokens_cached: str
+    tokens_out: str
+    shadow_usd: str
+
+
+class Digest(NamedTuple):
+    sub: str
+    present: bool
+    failure_causes: list[Fact]
+    conflict_files: list[Fact]
+    decisions: list[Fact]
+    overruled_reasons: list[Fact]
+    qa_by_runner: list[Fact]
+    account_totals: list[AccountRow]
+
+
+class ScorecardRow(NamedTuple):
+    role: str
+    harness: str
+    model: str | None
+    effort: str | None
+    jobs: str
+    tickets: str
+    r1_approve: str | None
+    avg_rounds: str | None
+    fail_rate: str | None
+    median_time: str | None
+    shadow_usd: str | None
+
+
+class Scorecard(NamedTuple):
+    sub: str
+    present: bool
+    rows: list[ScorecardRow]
+
+
 class Day(NamedTuple):
     n: int
     height: str
@@ -316,6 +378,78 @@ class Measure(NamedTuple):
 
 def _known(value: object) -> float | None:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _pct100(value: float) -> str:
+    return f"{_tenths(math.floor(value * 10 + 0.5))}%"
+
+
+def _rollup_sub(snapshot: dict) -> str:
+    weeks = _weeks(snapshot, WINDOWS[0])
+    return TEXT["week_of"] + weeks[0]["week"] if weeks else TEXT["latest_report"]
+
+
+def digest_view(snapshot: dict) -> Digest:
+    sub = _rollup_sub(snapshot)
+    raw = (snapshot.get("evals") or {}).get("weekly_digest")
+    if not isinstance(raw, dict):
+        return Digest(sub, False, [], [], [], [], [], [])
+    failure_causes = [Fact(str(r["cause"]), _num(r["count"])) for r in raw.get("failure_causes") or []]
+    conflict_files = [Fact(str(r["path"]), _num(r["count"])) for r in raw.get("conflict_files") or []]
+    dec = raw.get("decisions") or {}
+    decisions = [
+        Fact(TEXT["another_round"], _num(dec.get("another_round", 0))),
+        Fact(TEXT["overrule"], _num(dec.get("overrule", 0))),
+        Fact(TEXT["split"], _num(dec.get("split", 0))),
+    ]
+    overruled_reasons = [Fact(str(r["cause"]), _num(r["count"])) for r in raw.get("overruled_reasons") or []]
+    qa_by_runner = [
+        Fact(
+            str(r["runner"]),
+            f'{_num(r["passed"])} / {_num(r["failed"])} / {_num(r["blocked"])} / {_num(r["cancelled"])}',
+        )
+        for r in raw.get("qa_by_runner") or []
+    ]
+    account_totals = [
+        AccountRow(
+            str(r["account"]),
+            _num(r["jobs"]),
+            _num(r["tokens_in"]),
+            _num(r["tokens_cached"]),
+            _num(r["tokens_out"]),
+            _usd(r["shadow_usd"]),
+        )
+        for r in raw.get("account_totals") or []
+    ]
+    return Digest(sub, True, failure_causes, conflict_files, decisions, overruled_reasons, qa_by_runner, account_totals)
+
+
+def scorecard_view(snapshot: dict) -> Scorecard:
+    sub = _rollup_sub(snapshot)
+    raw = (snapshot.get("evals") or {}).get("model_scorecard")
+    if not isinstance(raw, list):
+        return Scorecard(sub, False, [])
+    rows: list[ScorecardRow] = []
+    for row in raw:
+        r1 = _known(row.get("r1_approve_pct"))
+        rounds = _known(row.get("avg_review_rounds"))
+        fail = _known(row.get("fail_pct"))
+        elapsed = _known(row.get("median_elapsed_seconds"))
+        shadow = _known(row.get("shadow_usd_per_ticket"))
+        rows.append(ScorecardRow(
+            str(row["role"]),
+            str(row["harness"]),
+            row.get("model") or None,
+            row.get("effort") or None,
+            _num(row["jobs"]),
+            _num(row["tickets"]),
+            None if r1 is None else _pct100(r1),
+            None if rounds is None else _tenths(math.floor(rounds * 10 + 0.5)),
+            None if fail is None else _pct100(fail),
+            None if elapsed is None else duration(elapsed),
+            None if shadow is None else _usd(shadow),
+        ))
+    return Scorecard(sub, True, rows)
 
 
 def shipped_view(snapshot: dict) -> Shipped:
@@ -640,6 +774,92 @@ def _models_inner_html(view: Models) -> str:
     return f'{_h2(TEXT["models"], view.sub)}{body}<p class="mc-rp-note">{_e(TEXT["models_note"])}</p>'
 
 
+def _digest_rows_html(rows: list[Fact]) -> str:
+    if not rows:
+        return f'<span class="mc-rp-cap">{_e(TEXT["none_recorded"])}</span>'
+    return "".join(
+        f'<div class="mc-rp-mf"><span>{_e(fact.label)}</span>'
+        f'<b>{_e(TEXT["unknown"] if fact.value is None else fact.value)}</b></div>'
+        for fact in rows
+    )
+
+
+def _digest_card(title: str, rows: list[Fact], *, note: str | None = None, extra: str = "") -> str:
+    head = f'<span class="mc-rp-lab">{_e(title)}</span>'
+    if note is not None:
+        head += f'<span class="mc-rp-cap">{_e(note)}</span>'
+    return f'<div class="mc-rp-mcard">{head}{_digest_rows_html(rows)}{extra}</div>'
+
+
+def _account_row_html(row: AccountRow) -> str:
+    return (
+        '<div class="mc-rp-g6 mc-rp-tr">'
+        f'{_cell(ACCOUNT_COLS[0], row.account, left=True)}'
+        f'{_cell(ACCOUNT_COLS[1], row.jobs)}'
+        f'{_cell(ACCOUNT_COLS[2], row.tokens_in)}'
+        f'{_cell(ACCOUNT_COLS[3], row.tokens_cached)}'
+        f'{_cell(ACCOUNT_COLS[4], row.tokens_out)}'
+        f'{_cell(ACCOUNT_COLS[5], row.shadow_usd, bold=True)}'
+        "</div>"
+    )
+
+
+def _digest_inner_html(view: Digest) -> str:
+    if not view.present:
+        return f'{_h2(TEXT["digest"], view.sub)}<p class="mc-rp-empty">{_e(TEXT["no_digest"])}</p>'
+    overruled = f'<span class="mc-rp-lab">{_e(TEXT["overruled_reasons"])}</span>{_digest_rows_html(view.overruled_reasons)}'
+    cards = (
+        _digest_card(TEXT["failure_causes"], view.failure_causes)
+        + _digest_card(TEXT["conflict_files"], view.conflict_files)
+        + _digest_card(TEXT["decisions_overrules"], view.decisions, extra=overruled)
+        + _digest_card(TEXT["qa_by_runner"], view.qa_by_runner, note=TEXT["qa_legend"])
+    )
+    if view.account_totals:
+        head = '<div class="mc-rp-g6 mc-rp-th">' + "".join(
+            f'<span class="mc-rp-td{" mc-rp-l" if i == 0 else ""}">{_e(col)}</span>'
+            for i, col in enumerate(ACCOUNT_COLS)
+        ) + "</div>"
+        accounts = head + "".join(_account_row_html(r) for r in view.account_totals)
+    else:
+        accounts = f'<p class="mc-rp-empty">{_e(TEXT["none_recorded"])}</p>'
+    return (
+        f'{_h2(TEXT["digest"], view.sub)}<div class="mc-rp-mgrid">{cards}</div>'
+        f'<h3 class="mc-rp-dsub">{_e(TEXT["account_totals"])}</h3>{accounts}'
+    )
+
+
+def _scorecard_row_html(row: ScorecardRow) -> str:
+    return (
+        '<div class="mc-rp-g11 mc-rp-tr">'
+        f'{_cell(SCORECARD_COLS[0], row.role, left=True, bold=True)}'
+        f'{_cell(SCORECARD_COLS[1], row.harness, left=True, cls=_harness_tint(row.harness))}'
+        f'{_cell(SCORECARD_COLS[2], row.model, left=True)}'
+        f'{_cell(SCORECARD_COLS[3], row.effort, left=True)}'
+        f'{_cell(SCORECARD_COLS[4], row.jobs)}'
+        f'{_cell(SCORECARD_COLS[5], row.tickets)}'
+        f'{_cell(SCORECARD_COLS[6], row.r1_approve)}'
+        f'{_cell(SCORECARD_COLS[7], row.avg_rounds)}'
+        f'{_cell(SCORECARD_COLS[8], row.fail_rate)}'
+        f'{_cell(SCORECARD_COLS[9], row.median_time)}'
+        f'{_cell(SCORECARD_COLS[10], row.shadow_usd, bold=True)}'
+        "</div>"
+    )
+
+
+def _scorecard_inner_html(view: Scorecard) -> str:
+    if not view.present:
+        body = f'<p class="mc-rp-empty">{_e(TEXT["no_scorecard"])}</p>'
+    elif view.rows:
+        head = '<div class="mc-rp-g11 mc-rp-th">' + "".join(
+            f'<span class="mc-rp-td{" mc-rp-l" if i < 4 else ""}">{_e(col)}</span>'
+            for i, col in enumerate(SCORECARD_COLS)
+        ) + "</div>"
+        body = head + "".join(_scorecard_row_html(r) for r in view.rows)
+    else:
+        body = f'<p class="mc-rp-empty">{_e(TEXT["empty_scorecard"])}</p>'
+    return f'{_h2(TEXT["scorecard"], view.sub)}{body}'
+
+
 def _shipped_html(view: Shipped) -> str:
     days = "".join(
         f'<li class="mc-rp-day" aria-label="{_e(day.label)}"><span class="mc-rp-dn">{_num(day.n)}</span>'
@@ -697,22 +917,26 @@ def render_main(snapshot: dict, window: Window = WINDOWS[0]) -> str:
         f'{_shipped_html(shipped_view(snapshot))}</div>'
         f'<section class="mc-rp-pan mc-rp-models" id="mc-rp-models">'
         f'{_models_inner_html(models_view(snapshot))}</section>'
+        f'<section class="mc-rp-pan mc-rp-digest" id="mc-rp-digest">'
+        f'{_digest_inner_html(digest_view(snapshot))}</section>'
+        f'<section class="mc-rp-pan mc-rp-scorecard" id="mc-rp-scorecard">'
+        f'{_scorecard_inner_html(scorecard_view(snapshot))}</section>'
         f'<section class="mc-rp-pan mc-rp-measures" id="mc-rp-measures">'
         f'{_measures_html(measures_view(snapshot, window), window)}</section></div>'
     )
 
 
+_REPORT_CONFIG = {
+    "questions": [question for question, _ in TILES],
+    "text": TEXT,
+    "windows": [w._asdict() for w in WINDOWS],
+    "token_cols": list(TOKEN_COLS),
+    "model_cols": list(MODEL_COLS),
+    "account_cols": list(ACCOUNT_COLS),
+    "scorecard_cols": list(SCORECARD_COLS),
+    "harnesses": sorted(HARNESS_TINTS),
+    "measures": MEASURES,
+    "days": DAYS,
+}
 CSS = read_asset("css/report.css")
-SCRIPT = read_asset("js/report.js").replace("__REPORT__", json.dumps(
-    {
-        "questions": [question for question, _ in TILES],
-        "text": TEXT,
-        "windows": [w._asdict() for w in WINDOWS],
-        "token_cols": list(TOKEN_COLS),
-        "model_cols": list(MODEL_COLS),
-        "harnesses": sorted(HARNESS_TINTS),
-        "measures": MEASURES,
-        "days": DAYS,
-    },
-    separators=(",", ":"),
-))
+SCRIPT = read_asset("js/report.js").replace("__REPORT__", json.dumps(_REPORT_CONFIG, separators=(",", ":")))
