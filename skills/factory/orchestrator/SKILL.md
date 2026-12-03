@@ -57,7 +57,7 @@ RouteDecision fields: `builder_harness`, `builder_model`, `reviewer_harness`, `r
 
 F1-07 entry points: `choose_route(request) -> RouteDecision`, `route_from_fit(request, fit) -> RouteDecision`, `assert_cross_family(builder_harness, builder_model, reviewer_harness, reviewer_model)`
 
-`choose_route(request)` checks the factory.md pair with `assert_cross_family`, so a pair `orch check-config` would refuse raises `RouteError`. When `request.built_by` is set and matches the reviewer's family, it selects the first cross-family harness in schema order.
+`choose_route(request)` checks the factory.md pair with `assert_cross_family`, so a pair `orch check-config` would refuse raises `RouteError`. On the central `routing` path (`factory.md` `routing` block or explicit `RoutingConfig`), `choose_route` picks the first eligible cross-family candidate from the configured pool (`factory.md` `routing.slots`, else `config/routing.yml`, else the legacy pair), filtering out refused harnesses and any reviewer sharing `built_by`'s family. On the legacy path (no `routing` block or `RoutingConfig`), when `request.built_by` is set and matches the configured reviewer's family, it selects the first cross-family harness in schema order.
 
 `built_by` is optional. On a later round, set it to the `(harness, model)` that built, so the reviewer is outside its family.
 
@@ -116,7 +116,7 @@ Build a `RouteRequest` from `project.config`, the brief's risk, the likely files
 
 `urgent` is true only for a resumed paused step, past-ship work, or a ticket Max marked urgent.
 
-Call `choose_route(request)`. Only when `factory.md` has a `routing` block does it skip the harnesses `orch.yml` and `orch.local.yml` refuse. If the route cannot satisfy cross-family review, `choose_route` raises `RouteError`. Do not post `orch:go`. Report stop `blocked` once, with the error as the evidence.
+Call `choose_route(request)`. On the central `routing` path (`factory.md` `routing` block or explicit `RoutingConfig`), it resolves from the configured pool (`factory.md` `routing.slots`, else `config/routing.yml`, else the legacy pair), filtering out harnesses `orch.yml` and `orch.local.yml` refuse and any reviewer sharing `built_by`'s family. On the legacy `factory.md` pair path without a `routing` block or `RoutingConfig`, it ignores refused harnesses and falls back in schema order to the first cross-family harness when `built_by` matches the configured reviewer's family. If the route cannot satisfy cross-family review, `choose_route` raises `RouteError`. Do not post `orch:go`. Report stop `blocked` once, with the error as the evidence.
 
 Call `TicketFlow.post_go(decision, project.config.verify)` only after the questions step has run and every product question has an answer. `post_go` raises `GoBlocked` otherwise. `TicketFlow` keeps its record in memory, so first read the ticket's comments: if a trusted `grok-bot` `kind=go` with the same `state` is there, do not post another. The verify value is the skill name from `factory.md`, or `none`.
 
@@ -140,11 +140,11 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and the s
 | `unparsed` | A trusted bot posted a header the dispatcher cannot parse. `detail` has the error. | Report stop `blocked` once with that text. Never repost the comment for the bot. |
 | `rejected` | The dispatcher refused a trusted comment (wrong author, edited, superseded, an unactionable retry). `detail.outcome` names why, and `detail.note` explains a refused retry. | Read the outcome and fix your own comment. |
 | `stale` | A verdict for a head or round no longer current, named in `detail.outcome`. | Nothing to post. The current head gets its own review. |
-| `go-not-from-approver` | With the GitHub App on (#122), a `go` on a capped, blocked or waiting ticket, or answers on a `repeat-block`, came from a login not in `approver_logins`. Nothing resumed. | Repost through the approver profile per Commands, or run Stalled ticket. |
+| `go-not-from-approver` | `/go` always checks `approver_logins`; with the GitHub App on (#122), `kind=go` on a capped, blocked or waiting ticket also checks `approver_logins`; ordinary `answers` on a `repeat-block` always emit this wake. Nothing resumed. | For Max's go quoting his exact words, repost through Max's approver profile per Stops. For a Factory-owned stop with no authorized non-Max sender, never post as Max; run Stalled ticket to replan. |
 | `clarify` | A `kind=questions` comment from a builder or reviewer. The dispatcher paused that step on the question. | Run Mid-work questions above. |
 | `intake-clarify` | A rough ticket (`intake.natural_label` or `natural_linear_state`) needs D31 questions. `ticket_id` is its draft PR or Linear ticket. | Run Natural intake. |
 | `kind=go must set state=planning or state=building` | A `clarify` wake whose `detail.instruction` is this text. A trusted `go` had no valid `state`, so nothing was queued and no question is paused. | Call `choose_route` again and post `go_comment(decision, verify)` once. Do not post `answers_comment`. |
-| `repeat-block` | A `clarify` wake whose `detail` starts `repeat-block:` and carries `stops=` and `for=`. A reviewer blocked the same rule twice. Only an approver `go` or `/go` releases it, adding a round at the cap. | `for=factory`: run Stalled ticket. `for=max`: ask Max `detail.question` once, with `stops=`. |
+| `repeat-block` | A `clarify` wake whose `detail` starts `repeat-block:` and carries `stops=` and `for=`. A reviewer blocked the same rule twice. Only a `/go` from `approver_logins` or an authorized `kind=go` releases it, adding a round at the cap. | `for=factory`: run Stalled ticket. `for=max`: ask Max `detail.question` once, with `stops=`. |
 | `criterion-unsatisfiable` | A `clarify` wake whose `detail` starts `criterion-unsatisfiable:`. A reviewer says an acceptance criterion cannot be met. | Challenge the criterion as in Stalled ticket. A changed criterion is a product call: ask Max `detail.question` once and post his words with `answers_comment`. |
 | `ship-failed` | The merge or merged-state write failed (`detail`). | Tell Max once. Do not merge by hand. |
 | `awaiting-ok` | `factory.md`'s `hold:` or `qa.visual_hold` (`visual-qa-review`) holds a `ship: merge` or `ship: handoff` PR. `detail` has `pr`, `head`, `approver`, `reasons`, `held_paths`, and (when QA ran) `qa`. | Tell Max once that it waits on his `/ok <sha>` or Mission Control approval. |
@@ -165,12 +165,12 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and the s
 
 ## Stalled ticket
 
-A `capped`, `stuck` or `blocked` wake, or a `repeat-block` marked `for=factory`, is Factory's to clear. pstack: "Retry by cause: a smaller scope after a context or memory limit, the same kickoff after a dropped connection, and a different model after a tool error. After two retries, drop the unit and replan around it." Never ask Max whether to keep going.
+A `capped`, `stuck` or `blocked` wake, or a `repeat-block` marked `for=factory`, is Factory's to clear. pstack: "Retry by cause: a smaller scope after a context or memory limit, the same kickoff after a dropped connection, and a different model after a tool error. After two retries, drop the unit and replan around it." Never ask Max whether to keep going, and never ask for his words merely to continue.
 
 1. Read the evidence and choose one retry by cause: a narrower instruction when it names one fixable gap; a challenge to the premise when the same finding returns or a criterion looks wrong (write the premise down and test it); a split into smaller tickets when the PR is large (`changed_lines`) or mixes units.
-2. Send it. `stuck`: fix the cause first (a skills deploy, a device, a checkout), then `orch retry`. `blocked`, or `for=factory` under the cap: `/go` with one line that starts `Factory:` and names the cause and the instruction. `capped`, or any stop where a go would add a round: never post a go; split.
-3. Record the reason on the PR: one plain comment naming the stop, the cause, the retry and that unit's retry count. A `/go` line or `orch retry` reason that says all four is that record.
-4. After two retries of the same unit (the PR, or the criterion or finding that stalls), replan: drop the unit and file smaller intake tickets. Never post a plan go on a stopped ticket: it resumes the stop, not a plan.
+2. Send it. `stuck`: fix the cause first (a skills deploy, a device, a checkout), then `orch retry` when Factory's sender is authorized (trusted `grok-bot` with `github_app.enabled` off or on Linear, or a dedicated non-Max login in both `trusted_logins` and `approver_logins` when on). `blocked`, or `for=factory` under the cap: post `/go` with one line starting `Factory:` naming the cause and instruction only from a non-Max `approver_logins` login; when `github_app.enabled` is off (or on Linear from a `trusted_linear_users` author) and Factory's trusted `grok-bot` login is not in `approver_logins`, post `kind=go` (`state=building`, via `lib.handoff.format_comment`) with that `Factory:` line instead. When no authorized non-Max sender exists (such as `github_app.enabled` on with Max as the sole approver), never post `/go`, `kind=go` or `orch retry` as Max without his exact words: record the stop and missing autonomous sender on the PR (step 3) and replan into smaller intake tickets (step 4). `capped`, or any stop where a go would add a round: never post a go; split.
+3. Record the reason on the PR: one plain comment naming the stop, the cause, the retry (or replan) and that unit's retry count. A `/go` line, `Factory:` `kind=go` body, or `orch retry` reason that says all four is that record.
+4. After two retries of the same unit (the PR, or the criterion or finding that stalls), or when no authorized non-Max sender can resume in place, replan: drop the unit and file smaller intake tickets. Never post a plan go on a stopped ticket: it resumes the stop, not a plan.
 
 ## When Max decides
 
@@ -182,7 +182,7 @@ pstack: "Ask the user only for a real decision or a blocker". These are the only
 - A hold `ok` (`awaiting-ok`, including `visual-qa-review`).
 - A repeat stop marked `for=max`.
 
-The orchestrator posts Max's `go` or `ok` only when it quotes his own words for that PR and head.
+The orchestrator posts Max's `go` or `ok` only when it quotes his own words for that PR and head. Never use Max's login for a Factory-authored stop retry, and never ask Max for words merely to continue.
 
 ## Follow-up triage
 
@@ -196,9 +196,9 @@ That intake label is the one other label this skill applies. With `tickets: line
 
 ## Commands
 
-- `/go` from an approver login, with an optional instruction line, is a go.
+- `/go` requires a login in `orch.yml` `approver_logins` (never a `[bot]` login, whether `github_app.enabled` is on or off), with an optional instruction line; from a non-approver trusted bot it returns `go-not-from-approver` and resumes nothing.
 - `/ok <sha>` from the hold approver is a hold `ok` for that 40-hex head.
-- `orch retry <owner/repo>#<n> --reason "..."` posts `kind=retry`; the dispatcher acts on it only for a stuck ticket.
+- `orch retry <owner/repo>#<n> --reason "..."` posts `kind=retry`; the dispatcher acts on it only for a stuck ticket from a trusted `grok-bot` login (which must also be in `approver_logins` when `github_app.enabled` is on).
 - "Auto extra round k of n" is the poller granting its own `review.auto_extra_rounds`. It needs no action.
 - An `orch-engine` notice is the engine granting a first extra round at a cap or repeat stop. It needs no action.
 
@@ -206,7 +206,7 @@ That intake label is the one other label this skill applies. With `tickets: line
 
 Each stop wakes this skill once. Tell Max once only for a reason in When Max decides. Call `StopLedger.report` for that ticket; a second report of the same stop raises. The chat message is `format_stop_report`: the stop, the evidence, and the recommended next step from `RECOMMENDED_NEXT`. The stops are `lib.orchestrate.STOPS`.
 
-Never post `kind=ok` as Max. `lib.orchestrate` has no `ok` writer. The short-term go path: post a `go` as `maxharris1` only through `extra_round_go` (or `approver_go_post`), or as `/go`, quoting Max's exact words for that ticket, given `lib.orch_yml.approvals(config)`'s `app_trust` and `gh_config_dir`. With the switch on it uses only Max's approver profile. Never post that `go` as the app bot. `/go` (T02f, #173) is live, and `approver_gh_config_dir` stays while `lib.orch_yml` reads it.
+Never post `kind=ok` as Max. `lib.orchestrate` has no `ok` writer. The short-term go path: post a `go` as `maxharris1` only through `extra_round_go` (or `approver_go_post`), or as `/go`, quoting Max's exact words for that ticket, given `lib.orch_yml.approvals(config)`'s `app_trust` and `gh_config_dir`. With the switch on it uses only Max's approver profile. Never post that `go` as the app bot, and never use Max's approver profile for a Factory-authored stop retry without Max's exact words (follow Stalled ticket to replan when no authorized non-Max sender exists). `/go` (T02f, #173) is live, and `approver_gh_config_dir` stays while `lib.orch_yml` reads it.
 
 `abandoned` means Max dropped the ticket. Also post an answers comment with `state=abandoned`, quoting Max's words, so the dispatcher stops reading the ticket. Build it with `lib.handoff.format_comment`, from a `Handoff` whose fields are `kind=answers`, `from=grok-bot`, `role=orchestrator` and `state=abandoned`.
 
