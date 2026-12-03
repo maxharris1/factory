@@ -154,12 +154,18 @@ def _live_status(ticket: dict, live: dict) -> tuple[str, str]:
     return (f"{live['recipient']} · {label}", "muted")
 
 
+def _waiting_owner(ticket: dict) -> str | None:
+    if ticket["state"] == "waiting-max":
+        return None
+    return ticket.get("waiting_on") or None
+
+
 def _strip(card: dict) -> str:
     ticket, live = card["ticket"], card["live"]
     key = f"mc-tk-{_key(ticket)}"
     if card["phase"] == "Stop":
         return px_strip(key, state="stuck", height=STRIP_HEIGHT)
-    if ticket["state"] in WAITING or (ticket.get("ci_wait") and not (live or card["queued"])):
+    if ticket["state"] in WAITING or _waiting_owner(ticket) or (ticket.get("ci_wait") and not (live or card["queued"])):
         return px_strip(key, effect="static", tint=_WAIT_TINT, height=STRIP_HEIGHT)
     if card["kind"] == "queued":
         return px_strip(
@@ -183,8 +189,11 @@ def _card_model(card: dict) -> TicketsCard:
         status, tone, age_prefix, age_seconds = (
             f"queued · {queued['recipient']}", "muted", "waiting ", queued.get("age_seconds"),
         )
-    elif ticket["state"] in WAITING:
-        status, tone, age_prefix, age_seconds = ("on you", "warn", "", ticket.get("state_age_seconds"))
+    elif ticket["state"] in WAITING or _waiting_owner(ticket):
+        owner = _waiting_owner(ticket)
+        status, tone, age_prefix, age_seconds = (
+            f"on {owner}" if owner else "on you", "warn", "", ticket.get("state_age_seconds"),
+        )
     elif ticket.get("ci_wait"):
         status, tone, age_prefix, age_seconds = ("waiting on CI", "warn", "", ticket["ci_wait"].get("waiting_seconds"))
     else:
@@ -254,14 +263,15 @@ def _row_model(card: dict, card_model: TicketsCard) -> TicketsRow:
     elif kind == "queued":
         wait_tone = "muted"
         wait_text = f"queued · {queued['recipient']}"
-    elif ticket["state"] in WAITING or why:
+    elif ticket["state"] in WAITING or why or _waiting_owner(ticket):
         wait_tone = "warn"
+        wait_owner = _waiting_owner(ticket) or "you"
         if why == "waiting-external":
             wait_text = "someone else"
         elif why_text:
-            wait_text = f"you · {why_text}"
+            wait_text = f"{wait_owner} · {why_text}"
         else:
-            wait_text = "you"
+            wait_text = wait_owner
     elif ticket.get("ci_wait"):
         wait_tone = "warn"
         sec = ticket["ci_wait"].get("waiting_seconds")
@@ -327,7 +337,7 @@ def _fold_key(thread: dict, kind: str | None) -> str | None:
     if kind == "running":
         return None
     step_keys = [
-        ["h", step["row"]["action"], "failed" if step["row"]["kind"] == "failed" else ""]
+        ["h", step["row"]["action"], step["row"].get("kind") or ""]
         if step["type"] == "handoff"
         else ["v", step["row"]["chip"] or step["row"]["kind"], step["row"]["words"] or step["row"]["outcome"]]
         for step in thread["steps"]
@@ -339,13 +349,13 @@ def _fold_key(thread: dict, kind: str | None) -> str | None:
     elif kind == "shipped":
         end_key = ["shipped", "shipped", "handed off" if now.get("how") == "handed-off" else "merged"]
     elif kind == "waiting":
-        end_key = ["waiting", "waiting", "on you"]
+        end_key = ["waiting", now.get("state") or "", now.get("waiting_on") or ""]
     elif kind == "idle":
         end_key = ["idle", "", now["state"]]
     elif kind == "queued":
         end_key = ["queued", "queued", at["queued"]["action"]]
     elif kind == "stale":
-        end_key = ["stale", _stale_cause(at["running"]), at["running"]["action"]]
+        end_key = ["stale", at["running"].get("job_state") or "", _stale_cause(at["running"]), at["running"]["action"]]
     else:
         end_key = ["none", "", ""]
     return json.dumps([step_keys, end_key], separators=(",", ":"), ensure_ascii=False)
@@ -693,7 +703,8 @@ def _log_ending_html(at: dict, kind: str | None) -> str:
         return f'<span class="mc-tk-log-end">{_chip("shipped", "ok")}{_span("mc-tk-log-out", how)}{when}</span>'
     if kind == "waiting":
         now = at["now"]
-        return f'<span class="mc-tk-log-end">{_chip("waiting", "warn")}{_lasting_span("mc-tk-log-out", "on you", now.get("age_seconds"))}</span>'
+        lead = f"on {now['waiting_on']}"
+        return f'<span class="mc-tk-log-end">{_chip("waiting", "warn")}{_lasting_span("mc-tk-log-out", lead, now.get("age_seconds"))}</span>'
     if kind == "idle":
         now = at["now"]
         lead = f"in {now['state']}"
@@ -756,7 +767,7 @@ def _log_fold_html(fold: LogFold) -> str:
         lead = "handed off" if now.get("how") == "handed-off" else "merged"
     elif kind == "waiting":
         chip_html = _chip("waiting", "warn")
-        lead = "on you"
+        lead = f"on {now['waiting_on']}"
     elif kind == "idle":
         lead = f"in {now['state']}"
     elif kind == "queued":
