@@ -1025,12 +1025,59 @@ _PROGRAM_OPTIONS = {
 }
 _NUMBER_OPTIONS = {"sed": frozenset({"-l"})}
 _SHELL_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "{", "}", "!"})
+_ALWAYS_OK_VERBS = frozenset({"true", ":", "echo", "printf", "pwd", "set", "export", "unset"})
+_SILENT_VERBS = frozenset({"test", "[", "[[", "cd", "true", "false", "set", "export", "unset", "exit", "return", ":"})
 _OPERATORS = ";&|()<>\n"
 _NOT_A_PATH = re.compile(r"[$*?\[`~]")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 _SYNTAX_ERROR = re.compile(r"(?:^|:)\s*(?:syntax error|parse error)\b", re.IGNORECASE)
 _CD_ERROR = re.compile(r"(?:^|:)\s*cd:")
 _SHELL_EXEC_ERRORS = ("not found", "permission denied", "cannot execute", "no such file", "is a directory")
+_OPTION_ERROR = re.compile(
+    r"\b(?:(?:illegal|invalid|unknown|unrecognized|bad|ambiguous)\s+option"
+    r"|unexpected\s+argument"
+    r"|(?:option\s+)?requires\s+an?\s+argument"
+    r"|(?:doesn't|does\s+not)\s+allow\s+an?\s+argument"
+    r"|(?:invalid|illegal)\s+(?:argument|number|line|byte|count|context)"
+    r"|missing\s+(?:argument|operand)"
+    r"|extra\s+operand"
+    r"|too\s+many\s+arguments)\b",
+    re.IGNORECASE,
+)
+_CLI_ERROR_PHRASE = re.compile(
+    r"\b(?:no\s+such\s+file"
+    r"|permission\s+denied"
+    r"|is\s+a\s+directory"
+    r"|not\s+a\s+directory"
+    r"|(?:cannot|can't|failed\s+to|could\s+not)\s+(?:open|read|access|stat|execute)"
+    r"|read\s+error"
+    r"|input/output\s+error"
+    r"|file\s+name\s+too\s+long"
+    r"|too\s+many\s+levels\s+of\s+symbolic\s+links"
+    r"|operation\s+not\s+permitted"
+    r"|bad\s+file\s+descriptor"
+    r"|broken\s+pipe"
+    r"|not\s+found"
+    r"|syntax\s+error"
+    r"|parse\s+error"
+    r"|unterminated"
+    r"|(?:unknown|invalid)\s+command"
+    r"|bad\s+flag"
+    r"|extra\s+characters"
+    r"|expression\s+#\d+"
+    r"|fatal:)\b",
+    re.IGNORECASE,
+)
+_BSD_LONG_OPT_ERROR = re.compile(r"\b(?:illegal|invalid|unknown)\s+option\s+--\s+-(?:\s|$)", re.IGNORECASE)
+_EXIT_CODE_LINE = re.compile(r"Exit code -?\d+")
+_HELP_HINT = re.compile(
+    r"(?:Try ['`\"].*--help['\"] for more information\.?|For more information, try ['`\"]--help['\"]\.?)"
+)
+_CLAP_TIP = re.compile(r"tip:\s+(?:to pass|a similar argument)", re.IGNORECASE)
+
+
+def _is_cli_error_message(message: str) -> bool:
+    return bool(_OPTION_ERROR.search(message) or _CLI_ERROR_PHRASE.search(message))
 
 
 def _simple_commands(script: str) -> list[tuple[str, list[str], list[str]]]:
@@ -1106,6 +1153,7 @@ class _Step(NamedTuple):
     reads: tuple[tuple[str, str], ...]
     found: dict[str, str | None]
     inner: tuple[_Step, ...]
+    inner_errexit: bool = False
 
 
 class _ChainContext(NamedTuple):
@@ -1114,6 +1162,45 @@ class _ChainContext(NamedTuple):
     all_reads: dict[str, set[str]]
     verb_counts: Counter[str]
     cd_targets: frozenset[str]
+    has_content: bool
+    verbs: frozenset[str]
+    usage_verbs: frozenset[str]
+
+
+class _RunLedger:
+    def __init__(self) -> None:
+        self.certain_reads: set[str] = set()
+        self.certain_stdout: bool = False
+        self.uncertain_branches: list[set[str]] = []
+        self._active_branch: set[str] | None = None
+
+    def new_branch(self) -> None:
+        self._active_branch = None
+
+    def record_read(self, rels: set[str], *, uncertain: bool) -> None:
+        if not rels:
+            return
+        if not uncertain:
+            self.certain_reads |= rels
+            return
+        if self._active_branch is None:
+            self._active_branch = set()
+            self.uncertain_branches.append(self._active_branch)
+        self._active_branch |= rels
+
+    def record_stdout(self, *, uncertain: bool) -> None:
+        if not uncertain:
+            self.certain_stdout = True
+            return
+        if self._active_branch is None:
+            self._active_branch = set()
+            self.uncertain_branches.append(self._active_branch)
+
+    def resolved(self, *, has_content: bool) -> set[str]:
+        reads = set(self.certain_reads)
+        if has_content and not self.certain_stdout and len(self.uncertain_branches) == 1:
+            reads |= self.uncertain_branches[0]
+        return reads
 
 
 def _found(steps: Sequence[_Step]) -> set[str]:
@@ -1130,6 +1217,107 @@ def _cd_target(args: Sequence[str]) -> str | None:
     return None
 
 
+def _shell_c_script(args: Sequence[str]) -> tuple[str, bool] | None:
+    has_c = False
+    errexit = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg in ("-", "+") or not arg.startswith(("-", "+")):
+            break
+        if arg.startswith("--"):
+            index += 2 if arg in ("--rcfile", "--init-file") else 1
+            continue
+        sign = arg[0]
+        flags = arg[1:]
+        index += 1
+        pos = 0
+        while pos < len(flags):
+            flag = flags[pos]
+            pos += 1
+            if flag == "e":
+                errexit = sign == "-"
+            elif flag == "c" and sign == "-":
+                has_c = True
+            elif flag in ("o", "O"):
+                opt = flags[pos:]
+                if not opt:
+                    if index < len(args):
+                        opt = args[index]
+                        index += 1
+                else:
+                    pos = len(flags)
+                if flag == "o" and opt == "errexit":
+                    errexit = sign == "-"
+    if not has_c or index >= len(args):
+        return None
+    return args[index], errexit
+
+
+def _set_errexit(args: Sequence[str], current: bool) -> bool:
+    errexit = current
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ("--", "-", "+") or not arg.startswith(("-", "+")):
+            break
+        sign = arg[0]
+        flags = arg[1:]
+        index += 1
+        pos = 0
+        while pos < len(flags):
+            flag = flags[pos]
+            pos += 1
+            if flag == "e":
+                errexit = sign == "-"
+            elif flag == "o":
+                opt = flags[pos:]
+                if not opt:
+                    if index < len(args):
+                        opt = args[index]
+                        index += 1
+                else:
+                    pos = len(flags)
+                if opt == "errexit":
+                    errexit = sign == "-"
+    return errexit
+
+
+def _exit_ok(args: Sequence[str]) -> bool | None:
+    if not args:
+        return None
+    arg = args[1] if args[0] == "--" and len(args) > 1 else args[0]
+    try:
+        return int(arg) == 0
+    except ValueError:
+        return None
+
+
+def _is_silent_step(step: _Step) -> bool:
+    if step.verb is None or step.verb in _SILENT_VERBS:
+        return True
+    if step.verb in ("grep", "egrep", "fgrep", "rg"):
+        for arg in step.args:
+            if arg == "--":
+                break
+            if arg in ("-q", "--quiet", "--silent") or (
+                arg.startswith("-") and not arg.startswith("--") and "q" in arg[1:]
+            ):
+                return True
+    if step.verb == "cmp":
+        for arg in step.args:
+            if arg == "--":
+                break
+            if arg in ("-s", "--quiet", "--silent") or (
+                arg.startswith("-") and not arg.startswith("--") and "s" in arg[1:]
+            ):
+                return True
+    return False
+
+
 def _has_syntax_error(errors: Sequence[tuple[str, str]]) -> bool:
     return any(program in _SHELLS and _SYNTAX_ERROR.search(message) for program, message in errors)
 
@@ -1141,11 +1329,21 @@ def _arg_matches_error(arg: str, message: str) -> bool:
         if arg in message:
             return True
         name, eq, value = arg.partition("=")
-        return bool(eq and (name in message or (value and value in message)))
+        if eq and (name in message or (value and value in message)):
+            return True
+        bare = name[2:]
+        if bare and _OPTION_ERROR.search(message) and re.search(rf"(?<![\w-]){re.escape(bare)}(?![\w-])", message):
+            return True
+        return bool(_BSD_LONG_OPT_ERROR.search(message))
     if arg.startswith("-") and len(arg) > 1:
-        return any(f"'{flag}'" in message or f"`{flag}'" in message for flag in arg[1:]) or bool(
-            re.search(rf"(?:^|\s){re.escape(arg)}(?:$|\s|:)", message)
-        )
+        for flag in arg[1:]:
+            if f"'{flag}'" in message or f"`{flag}'" in message:
+                return True
+            if re.search(rf"\boption\s+--\s+{re.escape(flag)}(?:\s|$)", message, re.IGNORECASE):
+                return True
+            if re.search(rf"(?:^|[\s'\"`])-{re.escape(flag)}(?:$|[\s'\"`:,])", message):
+                return True
+        return bool(re.search(rf"(?:^|[\s'\"`]){re.escape(arg)}(?:$|[\s'\"`:,])", message))
     return arg in message
 
 
@@ -1161,13 +1359,54 @@ def _non_operand_args(step: _Step) -> tuple[str, ...]:
     return tuple(kept)
 
 
+def _is_diagnostic_line(
+    raw_line: str,
+    verbs: frozenset[str],
+    all_reads: dict[str, set[str]],
+    all_redirects: frozenset[str],
+) -> bool:
+    stripped = raw_line.strip()
+    if not stripped:
+        return True
+    if _EXIT_CODE_LINE.fullmatch(stripped) or _HELP_HINT.fullmatch(stripped) or _CLAP_TIP.match(stripped):
+        return True
+    name, colon, message = raw_line.partition(":")
+    if not colon:
+        return False
+    program = posixpath.basename(name.strip().strip("[]").removesuffix(" error"))
+    lower_prog = program.lower()
+    if lower_prog == "usage":
+        words = message.strip().split()
+        return bool(words) and posixpath.basename(words[0]) in (verbs | _SHELLS)
+    if lower_prog == "error":
+        return bool(_OPTION_ERROR.search(message))
+    if program in _SHELLS:
+        return bool(
+            _SYNTAX_ERROR.search(message)
+            or _CD_ERROR.search(message)
+            or _is_cli_error_message(message)
+            or any(phrase in message.lower() for phrase in _SHELL_EXEC_ERRORS)
+            or any(target in message for target in all_redirects)
+            or any(re.search(rf"(?:^|:)\s*{re.escape(verb)}:", message) for verb in verbs)
+        )
+    if program in verbs:
+        known = all_reads.get(program, frozenset())
+        if any(operand in message for operand in known):
+            return True
+        if _is_cli_error_message(message):
+            return True
+    return False
+
+
 def _chain_context(steps: Sequence[_Step], errors: list[tuple[str, str]], output: str) -> _ChainContext:
     all_reads: dict[str, set[str]] = {}
+    all_redirects: set[str] = set()
     verb_counts: Counter[str] = Counter()
     cd_targets: set[str] = set()
 
     def walk(items: Sequence[_Step]) -> None:
         for step in items:
+            all_redirects.update(step.redirects)
             if step.verb:
                 verb_counts[step.verb] += 1
                 if step.verb == "cd":
@@ -1180,7 +1419,27 @@ def _chain_context(steps: Sequence[_Step], errors: list[tuple[str, str]], output
                 walk(step.inner)
 
     walk(steps)
-    return _ChainContext(tuple(errors), output, all_reads, verb_counts, frozenset(cd_targets))
+    verbs = frozenset(verb_counts)
+    usage_verbs = frozenset(
+        posixpath.basename(words[0])
+        for program, message in errors
+        if program.lower() == "usage" and (words := message.strip().split())
+    )
+    redirects = frozenset(all_redirects)
+    has_content = any(
+        not _is_diagnostic_line(line, verbs, all_reads, redirects)
+        for line in output.splitlines()
+    )
+    return _ChainContext(
+        tuple(errors),
+        output,
+        all_reads,
+        verb_counts,
+        frozenset(cd_targets),
+        has_content,
+        verbs,
+        usage_verbs,
+    )
 
 
 def _failed_operands(step: _Step, ctx: _ChainContext) -> set[str]:
@@ -1209,12 +1468,18 @@ def _step_failed_before_read(step: _Step, ctx: _ChainContext) -> bool:
                 and any(phrase in message.lower() for phrase in _SHELL_EXEC_ERRORS)
             ):
                 return True
+    flag_args = tuple(arg for arg in step.args if arg.startswith("-") and arg != "--")
+    if step.verb and flag_args and (not ctx.usage_verbs or step.verb in ctx.usage_verbs):
+        for program, message in ctx.errors:
+            if program.lower() == "error" and _OPTION_ERROR.search(message):
+                if any(_arg_matches_error(arg, message) for arg in flag_args):
+                    return True
     if step.reads and step.verb:
         known = ctx.all_reads.get(step.verb, frozenset())
         shared = ctx.verb_counts[step.verb] > 1
-        non_operands = _non_operand_args(step) if shared else ()
+        non_operands = _non_operand_args(step)
         for program, message in ctx.errors:
-            if program == step.verb and not any(operand in message for operand in known):
+            if program == step.verb and not any(operand in message for operand in known) and _is_cli_error_message(message):
                 if not shared or any(_arg_matches_error(arg, message) for arg in non_operands):
                     return True
     return False
@@ -1225,8 +1490,8 @@ def _non_read_ok(step: _Step, ctx: _ChainContext) -> bool | None:
         return False
     if step.verb == "false":
         return False
-    if step.verb == "true":
-        return True
+    if step.verb == "exit":
+        return _exit_ok(step.args)
     if step.verb == "cd":
         target = _cd_target(step.args)
         for program, message in ctx.errors:
@@ -1240,10 +1505,39 @@ def _non_read_ok(step: _Step, ctx: _ChainContext) -> bool | None:
     if step.verb is None:
         return None
     shared = ctx.verb_counts[step.verb] > 1
+    builtin_err = (
+        re.compile(rf"(?:^|:)\s*{re.escape(step.verb)}:")
+        if step.verb in _ALWAYS_OK_VERBS
+        else None
+    )
     for program, message in ctx.errors:
-        if program == step.verb and (not shared or any(_arg_matches_error(arg, message) for arg in step.args)):
+        if program == step.verb:
+            if shared:
+                if any(_arg_matches_error(arg, message) for arg in step.args):
+                    return False
+            elif any(_arg_matches_error(arg, message) for arg in step.args) or _is_cli_error_message(message):
+                return False
+        elif builtin_err is not None and program in _SHELLS and builtin_err.search(message):
             return False
+    if step.verb in _ALWAYS_OK_VERBS:
+        return True
     return None
+
+
+def _step_has_observed_error(step: _Step, ctx: _ChainContext) -> bool:
+    if _step_failed_before_read(step, ctx):
+        return True
+    if step.inner:
+        return any(_step_has_observed_error(child, ctx) for child in step.inner)
+    if step.reads:
+        return bool(_failed_operands(step, ctx))
+    if step.verb in (None, "false", "exit"):
+        return False
+    return _non_read_ok(step, ctx) is False
+
+
+def _group_has_observed_error(group: tuple[_Step, ...], ctx: _ChainContext) -> bool:
+    return any(_step_has_observed_error(step, ctx) for step in group)
 
 
 def _groups(steps: Sequence[_Step]) -> list[tuple[_Step, ...]]:
@@ -1256,18 +1550,116 @@ def _groups(steps: Sequence[_Step]) -> list[tuple[_Step, ...]]:
     return [tuple(group) for group in groups]
 
 
+class _ShellState(NamedTuple):
+    ok: bool
+    errexit: bool
+
+
+class _GroupAdvance(NamedTuple):
+    early_fail: bool
+    early_succeed: bool
+    states: set[_ShellState]
+
+
+def _advance_group(group: tuple[_Step, ...], states: set[_ShellState], ctx: _ChainContext) -> _GroupAdvance:
+    early_fail = False
+    early_succeed = False
+    cur: set[_ShellState] = set()
+    for index, step in enumerate(group):
+        is_last = index == len(group) - 1
+        failed_before = _step_failed_before_read(step, ctx)
+        if index == 0:
+            incoming = states
+        else:
+            incoming = cur
+            cur = set()
+        for state in incoming:
+            if index > 0:
+                should_run = (step.joined == "&&" and state.ok) or (step.joined == "||" and not state.ok)
+                if not should_run:
+                    cur.add(state)
+                    continue
+            if step.verb == "exit" and not failed_before:
+                ex = _exit_ok(step.args)
+                if ex is None:
+                    ex = state.ok
+                if ex:
+                    early_succeed = True
+                else:
+                    early_fail = True
+                continue
+            can_fail, can_succeed = _step_outcomes(step, ctx)
+            next_errexit = (
+                _set_errexit(step.args, state.errexit)
+                if step.verb == "set" and not failed_before and can_succeed
+                else state.errexit
+            )
+            if can_fail:
+                if is_last and state.errexit:
+                    early_fail = True
+                else:
+                    cur.add(_ShellState(False, state.errexit))
+            if can_succeed:
+                cur.add(_ShellState(True, next_errexit))
+        if not cur:
+            break
+    return _GroupAdvance(early_fail, early_succeed, cur)
+
+
+def _groups_outcomes(
+    groups: Sequence[tuple[_Step, ...]], start: int, initial_states: set[_ShellState], ctx: _ChainContext
+) -> tuple[bool, bool]:
+    states = set(initial_states)
+    early_fail = False
+    early_succeed = False
+    for group in groups[start:]:
+        if not states:
+            break
+        adv = _advance_group(group, states, ctx)
+        early_fail |= adv.early_fail
+        early_succeed |= adv.early_succeed
+        states = adv.states
+    can_fail = early_fail or any(not state.ok for state in states)
+    can_succeed = early_succeed or any(state.ok for state in states)
+    return can_fail, can_succeed
+
+
 def _group_dp(
-    group: tuple[_Step, ...], ctx: _ChainContext, *, target_fail: bool
+    group: tuple[_Step, ...],
+    ctx: _ChainContext,
+    *,
+    errexit: bool,
+    prev_ok: bool | None,
+    target_early: bool,
 ) -> tuple[bool, list[bool]]:
-    if_true, if_false = (False, True) if target_fail else (True, False)
+    errexit_at: list[bool] = []
+    cur_e = errexit
+    for step in group:
+        if step.verb == "set" and not _step_failed_before_read(step, ctx):
+            cur_e = _set_errexit(step.args, cur_e)
+        errexit_at.append(cur_e)
+    if_true, if_false = (False, False) if target_early else (False, True)
     cannot_succeed = [False] * len(group)
     ran_can = False
     for index in range(len(group) - 1, -1, -1):
         step = group[index]
-        if target_fail:
-            cannot_succeed[index] = not if_true
-        can_fail, can_succeed = _step_outcomes(step, ctx)
-        ran_can = (can_succeed and if_true) or (can_fail and if_false)
+        is_last = index == len(group) - 1
+        failed_before = _step_failed_before_read(step, ctx)
+        if step.verb == "exit" and not failed_before:
+            ex = _exit_ok(step.args)
+            if ex is None:
+                if index == 0:
+                    ran_can = prev_ok is not True
+                else:
+                    ran_can = step.joined == "||"
+            else:
+                ran_can = not ex
+        else:
+            step_if_true = if_true
+            step_if_false = True if (is_last and errexit_at[index]) else if_false
+            cannot_succeed[index] = not step_if_true
+            can_fail, can_succeed = _step_outcomes(step, ctx)
+            ran_can = (can_succeed and step_if_true) or (can_fail and step_if_false)
         if index > 0:
             if step.joined == "&&":
                 if_true = ran_can
@@ -1276,21 +1668,18 @@ def _group_dp(
     return ran_can, cannot_succeed
 
 
-def _chain_outcomes(steps: Sequence[_Step], ctx: _ChainContext) -> tuple[bool, bool]:
+def _chain_outcomes(steps: Sequence[_Step], ctx: _ChainContext, *, errexit: bool = False) -> tuple[bool, bool]:
     if not steps:
         return False, True
     if _has_syntax_error(ctx.errors) and not any(step.inner for step in steps):
         return True, False
-    last_group = _groups(steps)[-1]
-    can_fail, _ = _group_dp(last_group, ctx, target_fail=True)
-    can_succeed, _ = _group_dp(last_group, ctx, target_fail=False)
-    return can_fail, can_succeed
+    return _groups_outcomes(_groups(steps), 0, {_ShellState(True, errexit)}, ctx)
 
 
 def _step_outcomes(step: _Step, ctx: _ChainContext) -> tuple[bool, bool]:
     failed_before = _step_failed_before_read(step, ctx)
     if step.inner:
-        return (True, False) if failed_before else _chain_outcomes(step.inner, ctx)
+        return (True, False) if failed_before else _chain_outcomes(step.inner, ctx, errexit=step.inner_errexit)
     if step.reads:
         has_err = failed_before or bool(_failed_operands(step, ctx))
         return has_err, not has_err
@@ -1360,59 +1749,178 @@ class SkillReads:
         if not error:
             self.read |= _found(steps)
         elif output.strip():
-            self._chain(steps, _chain_context(steps, _error_lines(output), output), must_fail=True)
+            ctx = _chain_context(steps, _error_lines(output), output)
+            if not ctx.has_content:
+                return
+            ledger = _RunLedger()
+            self._chain(steps, ctx, must_fail=True, ledger=ledger)
+            self.read |= ledger.resolved(has_content=ctx.has_content)
 
     def row(self) -> str:
         return json.dumps(sorted(self.read))
 
-    def _chain(self, steps: Sequence[_Step], ctx: _ChainContext, *, must_fail: bool) -> bool | None:
+    def _chain(
+        self,
+        steps: Sequence[_Step],
+        ctx: _ChainContext,
+        *,
+        must_fail: bool,
+        errexit: bool = False,
+        ledger: _RunLedger,
+        inherited_uncertain: bool = False,
+    ) -> bool | None:
         if not steps:
             return None
         if _has_syntax_error(ctx.errors) and not any(step.inner for step in steps):
             return False
         groups = _groups(steps)
-        last_cannot_succeed: list[bool] | None = None
         if must_fail:
-            can_end_fail, last_cannot_succeed = _group_dp(groups[-1], ctx, target_fail=True)
-            if not can_end_fail:
+            can_fail, _ = _chain_outcomes(steps, ctx, errexit=errexit)
+            if not can_fail:
                 return False
+        states: set[_ShellState] = {_ShellState(True, errexit)}
+        group_uncertain = inherited_uncertain
+        prev_ok: bool | None = True
+        cur_errexit = errexit
         ok: bool | None = None
         for group_index, group in enumerate(groups):
-            cannot_succeed = (
-                last_cannot_succeed
-                if last_cannot_succeed is not None and group_index == len(groups) - 1
-                else [False] * len(group)
+            adv = _advance_group(group, states, ctx)
+            is_last_group = group_index == len(groups) - 1
+            suffix_can_fail = (
+                False
+                if is_last_group
+                else _groups_outcomes(groups, group_index + 1, adv.states, ctx)[0]
             )
+            group_must_fail = must_fail and not suffix_can_fail
+            if group_must_fail:
+                _, cannot_succeed = _group_dp(
+                    group,
+                    ctx,
+                    errexit=cur_errexit,
+                    prev_ok=prev_ok,
+                    target_early=not is_last_group,
+                )
+            else:
+                cannot_succeed = [False] * len(group)
+            if group_uncertain:
+                ledger.new_branch()
             ok = None
+            branch_join: str | None = None
+            exited = False
+            exit_status: bool | None = None
             for index, step in enumerate(group):
-                if (step.joined == "&&" and ok is False) or (step.joined == "||" and ok is True):
-                    continue
+                if index == 0:
+                    step_uncertain = group_uncertain
+                elif step.joined == "&&":
+                    if ok is False:
+                        continue
+                    if ok is True:
+                        step_uncertain = group_uncertain
+                    else:
+                        step_uncertain = True
+                        if branch_join != "&&":
+                            ledger.new_branch()
+                        branch_join = "&&"
+                elif step.joined == "||":
+                    if ok is True:
+                        continue
+                    if ok is False:
+                        step_uncertain = group_uncertain
+                    else:
+                        step_uncertain = True
+                        ledger.new_branch()
+                        branch_join = "||"
+                else:
+                    step_uncertain = group_uncertain
+
                 failed_before = _step_failed_before_read(step, ctx)
+                if step.verb == "exit" and not failed_before:
+                    step_ok = _exit_ok(step.args)
+                    if step_ok is None:
+                        step_ok = prev_ok if index == 0 else (True if step.joined == "&&" else False)
+                    if index == 0 or ok is not None:
+                        exited = True
+                        exit_status = step_ok
+                        break
+                    group_uncertain = True
+                    ok = False if step.joined == "&&" else True
+                    continue
+
                 if step.inner:
-                    ok = False if failed_before else self._chain(step.inner, ctx, must_fail=cannot_succeed[index])
+                    step_ok = (
+                        False
+                        if failed_before
+                        else self._chain(
+                            step.inner,
+                            ctx,
+                            must_fail=cannot_succeed[index],
+                            errexit=step.inner_errexit,
+                            ledger=ledger,
+                            inherited_uncertain=step_uncertain,
+                        )
+                    )
                 elif step.reads:
                     if failed_before:
-                        ok = False
-                    elif _failed_operands(step, ctx):
-                        ok = False
-                        self.read |= {
-                            rel
-                            for rel, operand in step.found.items()
-                            if operand is not None and operand not in ctx.output
-                        }
-                    elif cannot_succeed[index]:
-                        ok = False
+                        step_ok = False
                     else:
-                        ok = True
-                        self.read |= {
-                            rel
-                            for rel, operand in step.found.items()
-                            if operand is not None and operand not in ctx.output
-                        }
+                        failed_ops = _failed_operands(step, ctx)
+                        if failed_ops:
+                            step_ok = False
+                            kept = {
+                                rel
+                                for rel, operand in step.found.items()
+                                if operand is not None and operand not in ctx.output
+                            }
+                            ledger.record_read(kept, uncertain=step_uncertain)
+                            if any(operand not in failed_ops for _, operand in step.reads):
+                                ledger.record_stdout(uncertain=step_uncertain)
+                        elif cannot_succeed[index]:
+                            step_ok = False
+                        else:
+                            step_ok = True
+                            kept = {
+                                rel
+                                for rel, operand in step.found.items()
+                                if operand is not None and operand not in ctx.output
+                            }
+                            ledger.record_read(kept, uncertain=step_uncertain)
+                            ledger.record_stdout(uncertain=step_uncertain)
                 else:
-                    ok = _non_read_ok(step, ctx)
-                    if ok is None and cannot_succeed[index]:
-                        ok = False
+                    step_ok = _non_read_ok(step, ctx)
+                    if step_ok is None and cannot_succeed[index]:
+                        step_ok = False
+                    if step.verb == "set" and step_ok is True and not step_uncertain:
+                        cur_errexit = _set_errexit(step.args, cur_errexit)
+                    if not failed_before and step_ok is not False and not _is_silent_step(step):
+                        ledger.record_stdout(uncertain=step_uncertain)
+
+                if index == 0:
+                    ok = step_ok
+                elif step.joined == "&&":
+                    ok = step_ok if ok is True else (False if step_ok is False else None)
+                elif step.joined == "||":
+                    ok = step_ok if ok is False else (True if step_ok is True else None)
+                else:
+                    ok = step_ok
+
+            if exited:
+                return exit_status
+            if not adv.states:
+                if adv.early_fail and not adv.early_succeed:
+                    return False
+                if adv.early_succeed and not adv.early_fail:
+                    return True
+                return None
+            if group_must_fail and not is_last_group:
+                return False
+            if adv.early_fail or adv.early_succeed:
+                if not any(_group_has_observed_error(later, ctx) for later in groups[group_index + 1 :]):
+                    group_uncertain = True
+            states = adv.states
+            prev_ok = ok
+            next_errexits = {state.errexit for state in adv.states}
+            if len(next_errexits) == 1:
+                cur_errexit = next(iter(next_errexits))
         return ok
 
     def _started(self, call_id: str, steps: tuple[_Step, ...]) -> None:
@@ -1450,9 +1958,12 @@ class SkillReads:
             else:
                 next_base = posixpath.normpath(posixpath.join(base or "", target))
             return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, ()), next_base
-        if verb in _SHELLS and len(args) > 1 and args[0].startswith("-") and "c" in args[0]:
-            inner = self._script(args[1], base)
-            return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, inner), base
+        if verb in _SHELLS:
+            parsed = _shell_c_script(args)
+            if parsed is not None:
+                inner_script, inner_errexit = parsed
+                inner = self._script(inner_script, base)
+                return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, inner, inner_errexit), base
         if verb in _VALUED_OPTIONS:
             reads: list[tuple[str, str]] = []
             found: dict[str, str | None] = {}

@@ -2329,8 +2329,9 @@ BSD_SED = """sed() {
     local args=()
     while (($#)); do
         case $1 in
-            -l) [[ ${2:-} =~ ^[0-9]+$ ]] && shift ;;
-            -nl) args+=(-n) ;;
+            -l|--line-length) [[ ${2:-} =~ ^[0-9]+$ ]] && shift ;;
+            --line-length=*) ;;
+            -nl|-nl[0-9]*) args+=(-n) ;;
             *) args+=("$1") ;;
         esac
         shift
@@ -2368,7 +2369,7 @@ BSD_SED = """sed() {
         ("cd /nonexistent-directory && cat {skill}", 1, []),
         ("cd -P /nonexistent-directory && cat {skill}", 1, []),
         ('bash -c "cd /nonexistent-directory && cat {skill}"', 1, []),
-        ('sh -c "cd /nonexistent-directory && cat {skill}"', 2, []),
+        ('sh -c "cd /nonexistent-directory && cat {skill}"', (1, 2), []),
         ("cd /nonexistent-directory && cat {skill}; cat {missing}", 1, []),
         ("ls /nonexistent-dir && cat {skill}; cat {missing}", 1, []),
         ("nonexistent_cmd_xyz && cat {skill}", 127, []),
@@ -2384,6 +2385,24 @@ BSD_SED = """sed() {
         ("cat {skill} && (", 2, []),
         ("cat {skill}; cat --bogus-flag {missing}", 1, ["factory/factory-builder/SKILL.md"]),
         ("cat {skill} && cd /nonexistent-directory", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {missing} && cat {skill}; cat {missing}", 1, []),
+        ("test -f {guide} && cat {skill}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {guide} || cat {skill}; cat {missing}", 1, []),
+        ("echo hi; test -f {missing} && cat {skill}; cat {missing}", 1, []),
+        ("cat {guide}; test -f {missing} && cat {skill}; cat {missing}", 1, []),
+        ("bash -ec 'cat {skill}; cat {missing}; cat {guide}'", 1, ["factory/factory-builder/SKILL.md"]),
+        ("bash -e -c 'cat {skill}; cat {missing}; cat {guide}'", 1, ["factory/factory-builder/SKILL.md"]),
+        ("bash -ec 'cat {missing}; cat {skill}; cat {guide}'", 1, []),
+        ("bash -ec 'cat {skill}; cat {missing}; cat {other}'", 1, ["factory/factory-builder/SKILL.md"]),
+        ("set -e; cat {skill}; cat {missing}; cat {other}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("set -e; cat {missing}; cat {skill}", 1, []),
+        ("cat {skill}; exit 1; cat {other}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("exit 1; cat {skill}", 1, []),
+        ("bash -ec 'cat {missing} && cat {skill}; cat {other}; cat {missing}'", 1, ["pstack/skills/arena/SKILL.md"]),
+        ("bash -ec 'cat {missing} || true; cat {skill}; cat {missing}'", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {missing} && cat {skill}; cat {other}; cat {missing}", 1, ["pstack/skills/arena/SKILL.md"]),
+        ("echo hi && cat {skill}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("bash -ec 'echo hi; test -f {missing}; cat {skill}'", 1, []),
     ],
     ids=[
         "and-after-failure", "and-before-failure", "semicolon", "or-after-failure", "option-value-in-output",
@@ -2400,10 +2419,20 @@ BSD_SED = """sed() {
         "cat-bogus-flag", "cat-bogus-flag-then-missing",
         "cat-failed-stdin-redirect", "cat-failed-stdin-redirect-then-missing",
         "syntax-error-before-execution", "good-cat-then-bogus-flag-cat", "good-cat-then-failed-cd",
+        "failed-test-and-cat-then-missing", "passed-test-and-cat-then-missing", "passed-test-or-cat-then-missing",
+        "echo-then-failed-test-and-cat-then-missing", "guide-then-failed-test-and-cat-then-missing",
+        "bash-ec-skill-then-missing-then-guide", "bash-e-c-skill-then-missing-then-guide",
+        "bash-ec-missing-then-skill-then-guide", "bash-ec-skill-then-missing-then-other",
+        "set-e-skill-then-missing-then-other", "set-e-missing-then-skill",
+        "skill-then-exit-1-then-other", "exit-1-then-skill",
+        "bash-ec-short-circuit-and-continues", "bash-ec-or-true-continues",
+        "failed-test-and-skill-then-certain-other-then-missing",
+        "echo-and-skill-then-missing",
+        "bash-ec-echo-then-failed-test-then-skill",
     ],
 )
 def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
-    tmp_path: Path, harness: str, script: str, returncode: int, expected: list[str]
+    tmp_path: Path, harness: str, script: str, returncode: int | tuple[int, ...], expected: list[str]
 ) -> None:
     root = tmp_path / "skills"
     router = root / "factory" / "factory-builder" / "SKILL.md"
@@ -2421,9 +2450,10 @@ def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
         guide=shlex.quote(str(guide)),
     )
     run = subprocess.run(["bash", "-c", BSD_SED + command], capture_output=True, text=True, check=False)
-    assert run.returncode == returncode
+    allowed = (returncode,) if isinstance(returncode, int) else returncode
+    assert run.returncode in allowed
     if harness == "claude":
-        events = [_use("t1", "Bash", {"command": command}), _result("t1", run.stdout + run.stderr, error=returncode != 0)]
+        events = [_use("t1", "Bash", {"command": command}), _result("t1", run.stdout + run.stderr, error=run.returncode != 0)]
     elif harness == "gemini":
         combined = run.stdout + run.stderr
         body = f"Command output:\n{combined}" if combined else "No output from the command.\n"
@@ -2436,6 +2466,136 @@ def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
         events = [_exec(command), _exec_done(run.returncode, run.stdout + run.stderr)]
     summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(str(root), LOCKED)), *events)
     assert json.loads(summary.row()["skill_reads"]) == expected
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "gemini"])
+@pytest.mark.parametrize(
+    "command, output, expected",
+    [
+        (
+            f"cat --bogus-flag {ARENA}; cat /tmp/gone.md",
+            "cat: illegal option -- -\nusage: cat [-belnstuv] [file ...]\ncat: /tmp/gone.md: No such file or directory\n",
+            [],
+        ),
+        (
+            f"cat {ARENA}; cat --bogus-flag /tmp/gone.md",
+            "# Arena\ncat: illegal option -- -\nusage: cat [-belnstuv] [file ...]\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            f"cat --bogus-flag {ARENA}; cat /tmp/gone.md",
+            "error: unexpected argument '--bogus-flag' found\n\nUsage: cat [OPTION]... [FILE]...\n\nFor more information, try '--help'.\ncat: /tmp/gone.md: No such file or directory\n",
+            [],
+        ),
+        (
+            f"cat {ARENA}; cat --bogus-flag /tmp/gone.md",
+            "# Arena\nerror: unexpected argument '--bogus-flag' found\n\nUsage: cat [OPTION]... [FILE]...\n\nFor more information, try '--help'.\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            f"cat -Z {ARENA}; cat /tmp/gone.md",
+            "cat: illegal option -- Z\nusage: cat [-belnstuv] [file ...]\ncat: /tmp/gone.md: No such file or directory\n",
+            [],
+        ),
+        (
+            f"cat {ARENA}; cat -Z /tmp/gone.md",
+            "# Arena\ncat: illegal option -- Z\nusage: cat [-belnstuv] [file ...]\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            f"cat --bogus-flag {ARENA}",
+            "error: unexpected argument '--bogus-flag' found\n\nUsage: cat [OPTION]... [FILE]...\n\nFor more information, try '--help'.\n",
+            [],
+        ),
+        (
+            f'sh -c "cd /nonexistent-directory && cat {ARENA}"',
+            "sh: line 0: cd: /nonexistent-directory: No such file or directory\n",
+            [],
+        ),
+        (
+            f'sh -c "cd /nonexistent-directory && cat {ARENA}"',
+            "sh: 1: cd: can't cd to /nonexistent-directory\n",
+            [],
+        ),
+        (
+            f"test -f /tmp/gone.md || cat {ARENA}; cat /tmp/gone.md",
+            "name: factory-builder\ncat: /tmp/gone.md: No such file or directory\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            f"cat {ARENA} /tmp/gone.md",
+            "cat: note about reading skills\ncat: /tmp/gone.md: No such file or directory\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            f"sed -n '1,3p' {ARENA}; cat /tmp/gone.md",
+            "sed: use -n to suppress output\ncat: /tmp/gone.md: No such file or directory\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+    ],
+    ids=[
+        "bsd-bogus-flag-then-missing",
+        "bsd-good-cat-then-bogus-flag",
+        "uutils-bogus-flag-then-missing",
+        "uutils-good-cat-then-bogus-flag",
+        "bsd-short-flag-then-missing",
+        "bsd-good-cat-then-short-flag",
+        "uutils-bogus-flag-only",
+        "macos-sh-exit-1-cd-stderr",
+        "dash-sh-exit-2-cd-stderr",
+        "yaml-frontmatter-is-content-not-diagnostic",
+        "prose-with-verb-colon-is-not-option-error",
+        "prose-with-verb-colon-and-flag-is-not-option-error",
+    ],
+)
+def test_shell_option_error_attribution_across_bsd_gnu_and_uutils(
+    harness: str, command: str, output: str, expected: list[str]
+) -> None:
+    if harness == "claude":
+        events = [_use("t1", "Bash", {"command": command}), _result("t1", output, error=True)]
+    elif harness == "gemini":
+        wrapped = f"Command exited with code 1.\n\nCommand output:\n{output}"
+        events = [
+            _agy_tool_step("run_command", {"CommandLine": command}),
+            _agy_tool_done("run_command", {"CommandLine": command}, output=wrapped),
+        ]
+    else:
+        events = [_exec(command), _exec_done(1, output)]
+    summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(SKILLS, LOCKED)), *events)
+    assert json.loads(summary.row()["skill_reads"]) == expected
+
+
+def test_bsd_sed_fixture_strips_gnu_line_length_options(tmp_path: Path) -> None:
+    real_sed = shutil.which("sed")
+    assert real_sed is not None
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_sed = fake_bin / "sed"
+    fake_sed.write_text(
+        "#!/bin/sh\n"
+        "for arg in \"$@\"; do\n"
+        "  case \"$arg\" in\n"
+        "    -nl80|--line-length|--line-length=*) echo \"sed: illegal option $arg\" >&2; exit 1 ;;\n"
+        "  esac\n"
+        "done\n"
+        f"exec {shlex.quote(real_sed)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_sed.chmod(0o755)
+    sample = tmp_path / "sample.md"
+    sample.write_text("# Sample\n", encoding="utf-8")
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+    for invocation in (
+        f"sed -nl '1,3p' {shlex.quote(str(sample))}",
+        f"sed -n -l '1,3p' {shlex.quote(str(sample))}",
+        f"sed -n -l 80 '1,3p' {shlex.quote(str(sample))}",
+        f"sed -nl80 '1,3p' {shlex.quote(str(sample))}",
+        f"sed -n --line-length 80 '1,3p' {shlex.quote(str(sample))}",
+        f"sed -n --line-length=80 '1,3p' {shlex.quote(str(sample))}",
+    ):
+        run = subprocess.run(["bash", "-c", BSD_SED + invocation], capture_output=True, text=True, env=env, check=False)
+        assert run.returncode == 0, f"{invocation}: {run.stderr}"
+        assert run.stdout == "# Sample\n"
 
 
 def test_a_refused_skill_tool_call_records_no_read(tmp_path: Path) -> None:
