@@ -38,7 +38,7 @@ Its shape, with placeholders:
   <doctor output>
   ```
 ````
-Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post.
+Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post; if `orch` is not on PATH, run `python3 /srv/orch/factory/bin/orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md`.
 
 ## Job
 - action: fix
@@ -230,7 +230,7 @@ Its shape, with placeholders:
   <doctor output>
   ```
 ````
-Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post.
+Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post; if `orch` is not on PATH, run `python3 /home/claude-bot/factory/bin/orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md`.
 
 ## Job
 - action: fix

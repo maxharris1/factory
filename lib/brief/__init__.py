@@ -166,7 +166,7 @@ def render_brief(
         lead = blocked_lead(router)
         middle = [questions_handoff_section(bot, role, facts)]
     else:
-        lead = _lead(job, kind, facts, mode)
+        lead = _lead(job, kind, facts, mode, factory_root)
         if kind in _NO_ROUTER:
             lead = replace(lead, method=(*lead.method, skills.method_only_note(factory_root)))
         middle = [
@@ -214,18 +214,18 @@ def _is_plan(job: Job, kind: str) -> bool:
     return kind == "implement" and job.request.action == "plan"
 
 
-def _lead(job: Job, kind: str, facts: dict, mode: str | None) -> Lead:
+def _lead(job: Job, kind: str, facts: dict, mode: str | None, factory_root: str | None = None) -> Lead:
     if _is_plan(job, kind):
         return plan.lead(job, facts, mode)
     if kind == "implement":
-        return build.lead(job, facts)
+        return build.lead(job, facts, factory_root)
     if kind == "fix":
-        return fix.lead(job, facts)
+        return fix.lead(job, facts, factory_root)
     if kind == "review":
         return review.lead(facts)
     if kind == "rebase":
-        return rebase.lead(job, facts)
-    return merge_only.lead(job, facts)
+        return rebase.lead(job, facts, factory_root)
+    return merge_only.lead(job, facts, factory_root)
 
 
 def _handoff(job: Job, bot: str, kind: str, facts: dict) -> str:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shlex
+
 from lib.brief.common import (
     QUESTIONS_LINES,
     Lead,
@@ -18,8 +20,12 @@ from lib.brief.common import (
     ticket_ref,
     title_line,
 )
+from lib.brief.skills import deployed_path
 from lib.proof import from_detail
 from lib.queue import Job
+
+CHECK_HANDOFF_ARGS = 'check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md'
+ORCH_BIN = "bin/orch"
 
 PROOF_EXAMPLE = """## Proof
 - ac-1 (review): `<command>`
@@ -38,7 +44,7 @@ PROOF_EXAMPLE = """## Proof
 _PRINT_MODE = {"claude-bot": " Print mode stops background tasks after your last turn, and unpushed work is lost."}
 
 
-def lead(job: Job, facts: dict) -> Lead:
+def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     if facts["plan_text"]:
         plan_line = f"The plan handoff is quoted in the Plan section below ({facts['plan'] or 'see the PR'}): it is the plan."
@@ -66,7 +72,7 @@ def lead(job: Job, facts: dict) -> Lead:
         ),
         (
             "The ready names the pushed head and each criterion's test or command with its output.",
-            *proof_lines(detail_of(job)),
+            *proof_lines(detail_of(job), factory_root),
         ),
     )
 
@@ -111,7 +117,17 @@ def builder_notes(job: Job, facts: dict) -> list[str]:
     return notes
 
 
-def proof_lines(detail: dict[str, object]) -> list[str]:
+def check_handoff_line(factory_root: str | None = None) -> str:
+    path = deployed_path(ORCH_BIN, factory_root)
+    fallback = (
+        f"`python3 {shlex.quote(path)} {CHECK_HANDOFF_ARGS}`"
+        if path is not None
+        else f"`python3 {ORCH_BIN} {CHECK_HANDOFF_ARGS}` in the deployed factory checkout"
+    )
+    return f"Run `orch {CHECK_HANDOFF_ARGS}` before you post; if `orch` is not on PATH, run {fallback}."
+
+
+def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> list[str]:
     items = from_detail(detail.get("proof"))
     if not items:
         return []
@@ -128,7 +144,7 @@ def proof_lines(detail: dict[str, object]) -> list[str]:
         ),
         "Its shape, with placeholders:",
         fenced(PROOF_EXAMPLE),
-        'Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you post.',
+        check_handoff_line(factory_root),
     ]
 
 
