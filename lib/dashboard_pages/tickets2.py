@@ -696,7 +696,8 @@ def _log_ending_html(at: dict, kind: str | None) -> str:
         return f'<span class="mc-tk-log-end">{_chip("waiting", "warn")}{_lasting_span("mc-tk-log-out", "on you", now.get("age_seconds"))}</span>'
     if kind == "idle":
         now = at["now"]
-        return f'<span class="mc-tk-log-end">{_lasting_span("mc-tk-when", f"in {now["state"]}", now.get("age_seconds"))}</span>'
+        lead = f"in {now['state']}"
+        return f'<span class="mc-tk-log-end">{_lasting_span("mc-tk-when", lead, now.get("age_seconds"))}</span>'
     return ""
 
 

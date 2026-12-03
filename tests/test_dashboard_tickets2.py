@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -1247,3 +1250,26 @@ def test_ac7_no_artboard_sample_placeholder_or_new_tag_is_rendered(
     assert not re.search(r"\bNEW\b", script_text), case
     for sample in ARTBOARD_SAMPLES:
         assert sample not in script_text, (case, sample)
+
+
+def test_dashboard_pages_compile_on_python_311() -> None:
+    python = shutil.which("python3.11")
+    if python is None:
+        assert not os.environ.get("GITHUB_ACTIONS"), "the CI test job installs Python 3.11"
+        pytest.skip("no Python 3.11 here")
+    pages_dir = Path(__file__).resolve().parents[1] / "lib" / "dashboard_pages"
+    assert any(pages_dir.glob("*.py"))
+    script = (
+        "import pathlib, sys\n"
+        "errors = []\n"
+        "for path in sorted(pathlib.Path(sys.argv[1]).glob('*.py')):\n"
+        "    try:\n"
+        "        compile(path.read_text(encoding='utf-8'), str(path), 'exec')\n"
+        "    except SyntaxError as exc:\n"
+        "        errors.append(f'{path.name}:{exc.lineno}: {exc.msg}')\n"
+        "if errors:\n"
+        "    print('\\n'.join(errors))\n"
+        "    raise SystemExit(1)\n"
+    )
+    result = subprocess.run([python, "-c", script, str(pages_dir)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
