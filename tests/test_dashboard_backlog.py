@@ -107,7 +107,7 @@ def test_a_file_blocker_names_its_path(pack: dict) -> None:
 
 def test_capacity_and_fed_items_hold_no_gate(pack: dict) -> None:
     started = {issue for gate in backlog.gates(pack) for issue in _issues(gate.starts)}
-    assert not started & {"120", "130", "50"}
+    assert not started & {"120", "AUT-23", "130", "50"}
 
 
 def test_then_lists_only_tickets_waiting_on_the_rows_own_starts(pack: dict) -> None:
@@ -323,8 +323,8 @@ def test_every_gate_renders(pack: dict) -> None:
         assert re.findall(r'href="([^"]+)"', way) == ([href] if href else []), key
 
 
-def test_the_backlog_page_writes_nothing(pack: dict) -> None:
-    page = backlog.backlog_main(pack)
+def test_the_server_rendered_backlog_is_read_only(pack: dict) -> None:
+    page = backlog.backlog_main(pack, show_all=True)
     for tag in ("<form", "<input", "<select", "<textarea"):
         assert tag not in page, tag
     buttons = re.findall(r"<button\b([^>]*)>(.*?)</button>", page, flags=re.S)
@@ -339,6 +339,7 @@ def test_the_backlog_page_writes_nothing(pack: dict) -> None:
     for href in hrefs:
         assert href in ("tickets.html", "inbox.html") or href.startswith("ticket.html#t="), href
     for token in ("fetch(", "XMLHttpRequest", "method=", "sendBeacon", "WebSocket"):
+        assert token not in page, token
         assert token not in backlog.SCRIPT, token
 
 
@@ -346,7 +347,7 @@ SAMPLES = (
     "cleffy#285", "cleffy#310", "cleffy#347", "AUT-2298", "AUT-800", "AUT-2237", "AUT-2300", "factory#796",
     "factory#782", "factory#2112", "factory#2045", "factory#2125", "factory#2092", "PR #2131", "PR #2129",
     "1h 01m ago", "1h 10m ago", "second wave", "197", "110 already fed", "73", "2d 4h", "QA worker super",
-    "both are in your inbox", "Decide them", "Label it ready", "Label them ready", "Run this next",
+    "both are in your inbox", "Decide them", "Label it ready", "Label them ready",
     "Open in Linear", "57 more tickets", "59 other blockers", "6 more today",
 )
 
@@ -522,6 +523,43 @@ BL_HARNESS = POLL_HARNESS.replace(
     "        cls: Object.fromEntries(arg.map(id => [id, ids[id].className])),\n"
     "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});",
 )
+BL_HARNESS = BL_HARNESS.replace(
+    "global.fetch = (url, opts) => {",
+    """let sessionReads = 0, replyToLabel;
+const posts = [];
+function response(status, body) {
+  return {status, ok: status >= 200 && status < 300, json: () => Promise.resolve(body)};
+}
+global.fetch = (url, opts) => {
+  if (url === '/api/session') {
+    sessionReads++;
+    const session = JSON.parse(actionsText).find(([kind]) => kind === 'session');
+    return Promise.resolve(session ? response(200, session[1]) : response(404, {}));
+  }
+  if (url === '/api/label') {
+    posts.push({path: url, method: opts.method, body: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});
+    return new Promise((resolve, reject) => { replyToLabel = ([status, body]) =>
+      status ? resolve(response(status, body)) : reject(new Error('offline')); });
+  }""",
+).replace(
+    "    } else if (kind === 'press') {",
+    """    } else if (kind === 'label-buttons' || kind === 'click-label') {
+      const buttons = [];
+      function visit(node) {
+        if (node.tagName === 'button' && ['Label it ready', 'Run this next…'].includes(node.textContent)) {
+          const row = node.closest('li');
+          const ref = row.attrs['data-gate'] || row.children[0].textContent;
+          buttons.push({ref, label: node.textContent, disabled: !!node.disabled, row: row.textContent});
+          if (kind === 'click-label' && ref === arg) fire(node, 'click');
+        } else node.children.forEach(visit);
+      }
+      visit(body);
+      if (kind === 'label-buttons') steps.push(buttons);
+    } else if (kind === 'reply') {
+      if (replyToLabel) replyToLabel(arg);
+      await new Promise(resolve => setImmediate(resolve));
+    } else if (kind === 'press') {""",
+).replace("JSON.stringify({fetches, steps,", "JSON.stringify({sessionReads, posts, fetches, steps,")
 
 
 def _inner(markup: str, ident: str) -> str:
@@ -544,9 +582,13 @@ def _server_parts(markup: str) -> dict[str, str]:
     }
 
 
+def _without_label_actions(markup: str) -> str:
+    return re.sub(r'<div class="bl-label-action">.*?</div>', "", markup, flags=re.S)
+
+
 def _drawn_parts(snap_html: dict[str, str], snap_text: dict[str, str]) -> dict[str, str]:
     return {
-        **{ident: snap_html[ident] for ident in BL_HTML_IDS},
+        **{ident: _without_label_actions(snap_html[ident]) for ident in BL_HTML_IDS},
         **{ident: snap_text[ident] for ident in BL_TEXT_IDS},
     }
 
@@ -737,20 +779,21 @@ def test_project_filter_narrows_counters_gates_then_start_now_and_fed_today(pack
         backlog.ProjectOption("maxharris1/cleffy", "cleffy"),
         backlog.ProjectOption("aut0-code/aut0", "aut0"),
     ]
-    assert full.counters == backlog.Counters(19, 3, 15, 1, 4)
+    assert full.counters == backlog.Counters(20, 3, 15, 2, 4)
 
     aut0 = backlog.backlog_model(snap, project="AUT0-CODE/AUT0")
     assert aut0.project == "aut0-code/aut0"
-    assert aut0.counters == backlog.Counters(5, 1, 4, 0, 4)
+    assert aut0.counters == backlog.Counters(6, 1, 4, 1, 4)
     assert {g.key for g in aut0.gates} == {"AUT-9", "AUT-11", "AUT-20", f"{C}#50"}
     cross = next(g for g in aut0.gates if g.key == f"{C}#50")
     assert cross.who.kind == "you"
     assert _issues(cross.starts) == ["AUT-30"]
     assert cross.then == []
-    assert aut0.start_now == []
+    assert _issues(full.start_now) == ["120", "AUT-23"]
+    assert _issues(aut0.start_now) == ["AUT-23"]
     assert _issues(aut0.fed) == ["AUT-40"]
     assert aut0.line == (
-        "Nothing can start, and capacity is not why. Clearing the decision in your inbox releases 1 ticket."
+        "1 ticket can start now, with 4 slots idle. Clearing the decision in your inbox releases 1 ticket."
     )
     page = backlog.backlog_main(snap, project="aut0-code/aut0")
     assert "labelled ready in aut0" in _text(page)
@@ -812,6 +855,7 @@ def test_can_start_now_panel_renders_order_tier_reason_and_empty_state() -> None
     page = backlog.backlog_main(snap)
     assert 'id="bl-start-count">3 · in the order the feeder will take them</span>' in page
     assert 'class="panel" id="bl-start"' in page
+    assert "It reorders tickets that can start and does not lift a gate." in _inner(page, "bl-start")
     body = _inner(page, "bl-start-body")
     rows = re.findall(r'<li class="bl-row">(.*?)</li>', body, flags=re.S)
     assert [_text(r) for r in rows] == [
@@ -1025,6 +1069,108 @@ PARITY = (
 )
 
 
+READY_BUTTON = (f"{C}#70", "Label it ready")
+URGENT_BUTTON = ("cleffy#120", "Run this next…")
+SIGN_IN = "Sign in as the approver to use this."
+
+
+def _label_harness(tmp_path, snapshot, actions):
+    return run_harness(tmp_path / "run", BL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot,
+                       "backlog", BL_HARNESS_IDS, actions)
+
+
+@needs_node
+@pytest.mark.parametrize("session", [None, {"signed_in": False}, {"signed_in": True, "login": "max", "csrf": "test"}])
+def test_backlog_label_buttons_only_on_eligible_github_rows(pack: dict, tmp_path: Path, session) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    linear = "aut0-code/aut0"
+    snapshot["feeder"]["items"] += [
+        _item("301", f"waiting on {linear}#7, #130, #131, #330, #331, #70 (closed as not planned)", repo=C),
+        _item("7", state="waiting-capacity", repo=linear),
+    ]
+    snapshot["tickets"] = [row for row in snapshot["tickets"] if row["source"] != "#130"]
+    snapshot["queued"] = [{"repo": C, "ticket_id": "333", "pr": "330", "source": "#331"}]
+    actions = [["session", session]] if session is not None else []
+    out = _label_harness(tmp_path, snapshot, actions + [
+        ["press", ["data-action", "show-all"]], ["label-buttons", None], ["click-label", "cleffy#120"],
+    ])
+    (buttons,) = out["steps"]
+    assert [(b["ref"], b["label"]) for b in buttons] == [URGENT_BUTTON]
+    assert out["sessionReads"] == 1
+    signed_in = bool(session and session["signed_in"])
+    assert buttons[0]["disabled"] == (not signed_in)
+    assert (SIGN_IN in buttons[0]["row"]) == (not signed_in)
+    assert len(out["posts"]) == int(signed_in)
+
+
+@needs_node
+@pytest.mark.parametrize("session", [None, {"signed_in": False}])
+def test_signed_out_backlog_label_buttons(pack: dict, tmp_path: Path, session) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    actions = [["session", session]] if session is not None else []
+    out = _label_harness(tmp_path, snapshot, actions + [
+        ["press", ["data-action", "show-all"]], ["label-buttons", None],
+        ["click-label", READY_BUTTON[0]], ["click-label", URGENT_BUTTON[0]],
+    ])
+    (buttons,) = out["steps"]
+    assert [(b["ref"], b["label"]) for b in buttons] == [READY_BUTTON, URGENT_BUTTON]
+    assert all(b["disabled"] and SIGN_IN in b["row"] for b in buttons)
+    assert out["posts"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("op,button", [("ready", READY_BUTTON), ("urgent", URGENT_BUTTON)])
+@pytest.mark.parametrize("status,data,feedback", [
+    (201, {"result": "labelled"}, "Labelled. The factory acts on its next poll, usually within 4 minutes."),
+    (200, {"result": "already"}, "Already labelled."),
+    (403, {"error": "not-approver"}, "Only the factory's approver can apply this label."),
+    (409, {"error": "closed"}, "This issue is closed."),
+    (404, {"error": "not-in-snapshot"}, "This issue is no longer eligible in the latest snapshot."),
+    (409, {"error": "no-such-label"}, "This label does not exist in the GitHub repository."),
+    (502, {"error": "github", "github_status": 403}, "GitHub returned HTTP 403 for this label request."),
+    (502, {"error": "github", "github_status": 429}, "GitHub is limiting label requests. Try again later."),
+    (0, {}, "The dashboard could not confirm whether the label was applied."),
+])
+def test_backlog_label_click_survives_poll(pack: dict, tmp_path: Path, op, button, status, data, feedback) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    snapshot["feeder"]["items"].insert(0, _item("119", state="waiting-capacity"))
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 5
+    later["feeder"]["items"][0]["title"] = "Updated by the next poll"
+    login = "someone-else" if data.get("error") == "not-approver" else "max"
+    out = _label_harness(tmp_path, snapshot, [
+        ["session", {"signed_in": True, "login": login, "csrf": "label-test"}],
+        ["press", ["data-action", "show-all"]], ["label-buttons", None],
+        ["click-label", button[0]], ["poll", later], ["label-buttons", None], ["click-label", button[0]],
+        ["reply", [status, data]], ["label-buttons", None],
+    ])
+    before, pending, after = out["steps"]
+    for buttons in (before, pending, after):
+        assert [(b["ref"], b["label"]) for b in buttons] == [
+            READY_BUTTON, ("cleffy#119", "Run this next…"), URGENT_BUTTON,
+        ]
+    assert not any(b["disabled"] or SIGN_IN in b["row"] for b in before)
+    assert "Updated by the next poll" in pending[1]["row"]
+    assert [b["ref"] for b in pending if b["disabled"]] == [button[0]]
+    assert [b["ref"] for b in pending if "Applying label…" in b["row"]] == [button[0]]
+    assert [b["ref"] for b in after if feedback in b["row"]] == [button[0]]
+    assert out["posts"] == [{"path": "/api/label", "method": "POST", "body": {
+        "op": op, "ref": f"{C}#{'70' if op == 'ready' else '120'}"}, "csrf": "label-test"}]
+    assert out["sessionReads"] == 1
+
+
+@needs_node
+def test_ready_uses_blocker_project_across_filters(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    snapshot["feeder"]["items"].append(_item("AUT-44", f"waiting on {C}#70, {C}#130, {C}#131", repo="aut0-code/aut0"))
+    snapshot["tickets"] = []
+    out = _label_harness(tmp_path, snapshot, [
+        ["press", ["data-project", "aut0-code/aut0"]], ["label-buttons", None],
+    ])
+    (buttons,) = out["steps"]
+    assert [(b["ref"], b["label"]) for b in buttons] == [READY_BUTTON]
+
+
 @needs_node
 @pytest.mark.parametrize("case", PARITY)
 def test_the_script_draws_the_backlog_the_server_draws(pack: dict, tmp_path: Path, case: str) -> None:
@@ -1053,7 +1199,7 @@ def test_the_project_filter_narrows_rows_and_counts(pack: dict, tmp_path: Path) 
     restored_parts = _drawn_parts(restored_step["snap"], restored_step["text"])
     assert filtered_parts == _server_parts(backlog.backlog_main(snapshot, project="aut0-code/aut0"))
     assert restored_parts == _server_parts(backlog.backlog_main(snapshot))
-    assert "bl-empty" in filtered_step["cls"]["bl-start"]
+    assert "bl-empty" not in filtered_step["cls"]["bl-start"]
     assert "bl-empty" in filtered_step["cls"]["bl-fed"]
     assert "bl-empty" not in restored_step["cls"]["bl-start"]
     assert "bl-empty" not in restored_step["cls"]["bl-fed"]
@@ -1079,7 +1225,7 @@ def test_show_all_gates_reveals_hidden_gates_and_survives_poll(pack: dict, tmp_p
             ["snap", ["bl-gates-body"]],
         ],
     )
-    expanded, polled, reset = (step["snap"]["bl-gates-body"] for step in out["steps"])
+    expanded, polled, reset = (_without_label_actions(step["snap"]["bl-gates-body"]) for step in out["steps"])
     assert expanded == _inner(backlog.backlog_main(first, show_all=True), "bl-gates-body")
     assert polled == _inner(backlog.backlog_main(later, show_all=True), "bl-gates-body")
     assert reset == _inner(backlog.backlog_main(later), "bl-gates-body")

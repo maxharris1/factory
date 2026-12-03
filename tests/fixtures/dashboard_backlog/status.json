@@ -2,17 +2,25 @@
  "projects": [
   {
    "repo": "maxharris1/cleffy",
-   "tracker": "github"
+   "tracker": "github",
+   "ready": {
+    "label": "factory:ready",
+    "label_hash": "48355519642cfca8",
+    "trusted": [
+     "maxharris1"
+    ]
+   }
   },
   {
    "repo": "aut0-code/aut0",
-   "tracker": "linear"
+   "tracker": "linear",
+   "ready": null
   }
  ],
  "feeder": {
-  "eligible": 17,
+  "eligible": 18,
   "fed": 2,
-  "waiting_capacity": 1,
+  "waiting_capacity": 2,
   "waiting_blocked": 14,
   "items": [
    {
@@ -284,6 +292,18 @@
     "repo": "maxharris1/cleffy",
     "issue": "120",
     "title": "Ticket 120",
+    "state": "waiting-capacity",
+    "pr": null,
+    "reason": "waiting on a free lane",
+    "blocked_by": [],
+    "fed_age_seconds": null,
+    "tier": null,
+    "own_tier": null
+   },
+   {
+    "repo": "aut0-code/aut0",
+    "issue": "AUT-23",
+    "title": "Ticket AUT-23",
     "state": "waiting-capacity",
     "pr": null,
     "reason": "waiting on a free lane",

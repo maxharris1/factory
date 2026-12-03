@@ -590,7 +590,10 @@ def backlog_main(snapshot: dict, *, project: str = "", show_all: bool = False) -
     )
     gates_panel = _panel("bl-gates", "Gates", gates_inner, count="most tickets released first")
     start_panel = _panel(
-        "bl-start", "Can start now", f'<div id="bl-start-body">{_start_now(model.start_now)}</div>',
+        "bl-start", "Can start now",
+        '<p class="bl-explain">Run this next… applies the urgent label. '
+        'It reorders tickets that can start and does not lift a gate.</p>'
+        f'<div id="bl-start-body">{_start_now(model.start_now)}</div>',
         count=f"{_num(len(model.start_now))} · in the order the feeder will take them",
         count_id="bl-start-count", extra="" if model.start_now else "bl-empty",
     )

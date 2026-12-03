@@ -380,7 +380,7 @@ def test_verify_factory_backlog_fed_today_matches_local_day_window() -> None:
             model.counters.fed,
             model.counters.gated,
             model.counters.can_start,
-        ) == (17, 2, 14, 1)
+        ) == (18, 2, 14, 2)
 
     doc = (FEATURES_DIR / "dashboard-backlog-gates.md").read_text(encoding="utf-8")
     assert "generated_at_epoch" in doc
