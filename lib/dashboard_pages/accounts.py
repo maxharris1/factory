@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime, timezone
 from typing import NamedTuple
 
 from lib import heal
@@ -11,16 +13,108 @@ from lib.dashboard_static import read_asset
 
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
-ROUTING_EDITOR = "health.html#routing-editor"
 ACCOUNTS_NOTE = "each one belongs on every device that runs its harness"
 RULES_COUNT = "read-only · set in code and in each project's factory.md"
 
+ROLES = ("build", "review", "plan", "orchestrate", "qa")
+DRAWN_ROLES = ("build", "review")
+ORDERED_ROLES = ("plan", "orchestrate", "qa")
+ROLE_SLOTS = {
+    "build": ("build", "build:feature", "build:bug", "build:refactor", "build:perf"),
+    "review": ("review",),
+    "plan": ("plan",),
+    "orchestrate": ("orchestrate",),
+    "qa": ("qa",),
+}
+_HARNESS_CLASSES = ("claude", "codex", "cursor", "gemini", "grok")
+_MAX_EPOCH = 253402300799
+
+ROUTING_CONFIG = {
+    "title": "Routing: which model does which job",
+    "roles": ROLES,
+    "drawnRoles": DRAWN_ROLES,
+    "orderedRoles": ORDERED_ROLES,
+    "roleSlots": ROLE_SLOTS,
+    "harnessClasses": _HARNESS_CLASSES,
+    "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
+    "rules": {
+        "build": (
+            "Lean sends a harness the hard tickets, the easy ones, or any. A share of 0 is a fallback. "
+            "Each ticket\u2019s draw is fixed by its repo and number, so the same ticket always lands "
+            "the same way under a given mix."
+        ),
+        "review": (
+            "A reviewer never comes from the builder\u2019s model family, so a share here is of the reviews "
+            "that harness may take. A mix that leaves a builder with no reviewer is refused."
+        ),
+        "ordered": (
+            "No ratio is drawn for this role: the first harness in the configured preference order "
+            "with headroom takes the job."
+        ),
+    },
+    "text": {
+        "rolesLabel": "Routing roles",
+        "mixUnavailable": "mix unavailable",
+        "mixPrefix": "mix version ",
+        "mixSaved": " · saved ",
+        "mixSaveTimeUnavailable": " · save time unavailable",
+        "trackedDefaults": "tracked defaults",
+        "notSavedYet": " · not saved yet",
+        "routingMissing": "config/routing.yml not found",
+        "routingInvalid": "config/routing.yml is invalid",
+        "routingUnavailable": "routing unavailable",
+        "sharesUnavailable": "routing shares unavailable",
+        "orderUnavailable": "routing order unavailable",
+        "unavailable": "unavailable",
+        "harnessDefault": "harness default",
+        "listOrder": "list order",
+        "byListOrder": "by list order",
+        "fallbackOnly": "fallback only",
+        "off": "off",
+        "omittedUnmentioned": "off · not in the saved override",
+        "omittedSaved": "off · omitted from saved mix",
+        "unlisted": "no longer in routing.yml",
+        "allOff": "all off",
+        "noHarnesses": "no harnesses",
+        "noCandidates": "no candidates",
+        "takesJob": "takes the job",
+        "afterHeadroom": "only when those above have no headroom",
+        "first": " · first",
+        "budgetSep": " budget · effort up to ",
+        "shareOfPrefix": " of every 100 jobs",
+        "drawnLeadPrefix": "Out of every 100 ",
+        "drawnLeadSuffix": " jobs, this is who gets them.",
+        "orderedLeadPrefix": "Configured preference order. The first one with headroom takes every ",
+        "orderedLeadSuffix": " job.",
+        "emptyDrawnPrefix": "No harnesses configured for ",
+        "emptyOrderedPrefix": "No candidates configured for ",
+        "emptyMissingRolePrefix": "No routing entry for ",
+        "footApply": (
+            "One model for each harness on a role. Saved changes apply within about 2 minutes, "
+            "to tickets routed after that."
+        ),
+        "footReportBefore": "From the moment you save, the ",
+        "footReportLink": "Report",
+        "footReportHref": "report.html",
+        "footReportAfter": (
+            " compares these models on build and review: first-review approvals, rounds, "
+            "cycle time and cost for each, within each risk band."
+        ),
+    },
+}
+
 CSS = read_asset("css/accounts.css")
-SCRIPT = read_asset("js/accounts.js").replace("__MC_ACCOUNTS__", json.dumps({
-    "selfHeal": SELF_HEAL,
-    "note": ACCOUNTS_NOTE,
-    "rules": RULES_COUNT,
-}, separators=(",", ":")).replace("<", "\\u003c"))
+SCRIPT = (
+    read_asset("js/accounts.js").replace("__MC_ACCOUNTS__", json.dumps({
+        "selfHeal": SELF_HEAL,
+        "note": ACCOUNTS_NOTE,
+        "rules": RULES_COUNT,
+    }, separators=(",", ":")).replace("<", "\\u003c"))
+    + read_asset("js/routing_mix.js").replace(
+        "__MC_ROUTING__",
+        json.dumps(ROUTING_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
+    )
+)
 
 
 class Rule(NamedTuple):
@@ -32,6 +126,461 @@ class Rules(NamedTuple):
     known: bool
     rows: tuple[Rule, ...]
     projects: tuple[tuple[str, str, str], ...]
+
+
+class BarSegment(NamedTuple):
+    harness: str
+    pct: int
+    label: str
+    kind: str
+
+
+class RoutingRow(NamedTuple):
+    harness: str
+    harness_cls: str
+    model: str
+    effort: str
+    lean: str | None
+    value: str
+    note: str
+    live: bool
+    seat_kind: str
+
+
+class RoleView(NamedTuple):
+    role: str
+    drawn: bool
+    summary: str
+    lead: str
+    rule: str
+    segments: tuple[BarSegment, ...]
+    rows: tuple[RoutingRow, ...]
+    empty: str | None
+    errors: tuple[str, ...]
+
+
+class RoutingView(NamedTuple):
+    subtitle: str
+    mix_text: str
+    roles: tuple[RoleView, ...]
+
+
+def _utc(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0 or value > _MAX_EPOCH:
+        return None
+    try:
+        return datetime.fromtimestamp(math.floor(value), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _non_empty(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _valid_share(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
+        return value
+    return None
+
+
+def _harness_cls(harness: str) -> str:
+    return harness if harness in _HARNESS_CLASSES else "other"
+
+
+def _ordinal(rank: int) -> str:
+    mod100 = rank % 100
+    if 11 <= mod100 <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(rank % 10, "th")
+    return f"{rank}{suffix}"
+
+
+def _mix_text(mix: object) -> str:
+    t = ROUTING_CONFIG["text"]
+    if not isinstance(mix, dict):
+        return t["mixUnavailable"]
+    version = mix.get("version")
+    if isinstance(version, bool):
+        version = None
+    saved = _utc(mix.get("saved_at"))
+    if version is not None:
+        if saved is not None:
+            return f"{t['mixPrefix']}{version}{t['mixSaved']}{saved}"
+        return f"{t['mixPrefix']}{version}{t['mixSaveTimeUnavailable']}"
+    if saved is not None:
+        return f"{t['trackedDefaults']}{t['mixSaved']}{saved}"
+    return f"{t['trackedDefaults']}{t['notSavedYet']}"
+
+
+def _routing_subtitle(routing: object) -> str:
+    t = ROUTING_CONFIG["text"]
+    if not isinstance(routing, dict):
+        return t["routingUnavailable"]
+    state = routing.get("state")
+    if state == "ok":
+        budget = _non_empty(routing.get("budget"))
+        ceiling = _non_empty(routing.get("ceiling"))
+        if budget and ceiling:
+            return f"{budget}{t['budgetSep']}{ceiling}"
+        return t["routingUnavailable"]
+    if state == "missing":
+        return t["routingMissing"]
+    if state == "invalid":
+        return t["routingInvalid"]
+    return t["routingUnavailable"]
+
+
+def _roles_by_name(routing: object) -> dict[str, dict]:
+    if not isinstance(routing, dict) or routing.get("state") != "ok":
+        return {}
+    raw = routing.get("roles")
+    if not isinstance(raw, list):
+        return {}
+    found: dict[str, dict] = {}
+    for entry in raw:
+        if isinstance(entry, dict) and isinstance(entry.get("role"), str):
+            found[entry["role"]] = entry
+    return found
+
+
+def _routing_errors(routing: object) -> tuple[str, ...]:
+    if not isinstance(routing, dict) or routing.get("state") != "invalid":
+        return ()
+    raw = routing.get("errors")
+    if not isinstance(raw, list):
+        return ()
+    return tuple(err for err in raw if isinstance(err, str) and err)
+
+
+def _slot_candidates(roles_map: dict[str, dict], role: str) -> list[dict]:
+    cands: list[dict] = []
+    for slot in ROLE_SLOTS[role]:
+        entry = roles_map.get(slot)
+        if not entry:
+            continue
+        raw = entry.get("candidates")
+        if not isinstance(raw, list):
+            continue
+        for cand in raw:
+            if isinstance(cand, dict) and isinstance(cand.get("harness"), str):
+                cands.append(cand)
+    return cands
+
+
+def _find_candidate(cands: list[dict], harness: str, seat_model: object) -> dict | None:
+    for cand in cands:
+        if cand["harness"] == harness and cand.get("model") == seat_model:
+            return cand
+    for cand in cands:
+        if cand["harness"] == harness:
+            return cand
+    return None
+
+
+def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tuple[str, ...], editor: object) -> RoleView:
+    t = ROUTING_CONFIG["text"]
+    lead = f"{t['drawnLeadPrefix']}{role}{t['drawnLeadSuffix']}"
+    rule = ROUTING_CONFIG["rules"][role]
+    editor_state = editor.get("state") if isinstance(editor, dict) else None
+    if editor_state != "ok":
+        if editor_state == "missing":
+            empty = t["routingMissing"]
+        elif editor_state == "invalid":
+            empty = t["routingInvalid"]
+        else:
+            empty = t["sharesUnavailable"]
+        return RoleView(role, True, t["unavailable"], lead, rule, (), (), empty, routing_errors)
+
+    raw_rows = editor.get("rows") if isinstance(editor.get("rows"), list) else []
+    editor_entries: list[tuple[str, dict, dict]] = []
+    by_harness: dict[str, tuple[dict, dict]] = {}
+    for row in raw_rows:
+        if not isinstance(row, dict) or not isinstance(row.get("harness"), str):
+            continue
+        seat = row.get(role)
+        if not isinstance(seat, dict):
+            continue
+        listed = bool(seat.get("listed"))
+        flag = seat.get("flag")
+        if not listed and flag != "unlisted":
+            continue
+        harness = row["harness"]
+        if harness not in by_harness:
+            by_harness[harness] = (row, seat)
+            editor_entries.append((harness, row, seat))
+
+    cands = _slot_candidates(roles_map, role)
+    ordered_harnesses: list[str] = []
+    seen: set[str] = set()
+    for cand in cands:
+        h = cand["harness"]
+        if h in by_harness and h not in seen:
+            seen.add(h)
+            ordered_harnesses.append(h)
+    for harness, _, _ in editor_entries:
+        if harness not in seen:
+            seen.add(harness)
+            ordered_harnesses.append(harness)
+
+    if not ordered_harnesses:
+        return RoleView(
+            role, True, t["noHarnesses"], lead, rule, (), (), f"{t['emptyDrawnPrefix']}{role}.", routing_errors,
+        )
+
+    staged: list[dict] = []
+    segments: list[BarSegment] = []
+    remaining = 100
+    for harness in ordered_harnesses:
+        row, seat = by_harness[harness]
+        listed = bool(seat.get("listed"))
+        on = bool(seat.get("on"))
+        share = _valid_share(seat.get("share"))
+        flag = seat.get("flag")
+        cand = _find_candidate(cands, harness, seat.get("model")) if listed else None
+
+        if listed:
+            model = _non_empty(seat.get("model")) or (_non_empty(cand.get("model")) if cand else None) or t["harnessDefault"]
+        else:
+            model = _non_empty(seat.get("model")) or t["unavailable"]
+
+        if cand is not None:
+            effort = _non_empty(cand.get("effort")) or t["harnessDefault"]
+        else:
+            effort = t["unavailable"]
+
+        lean = ROUTING_CONFIG["lean"].get(row.get("difficulty"), t["unavailable"]) if role == "build" else None
+
+        if listed and on and share is not None and share > 0:
+            seat_kind = "share"
+            value = f"{share}%"
+            note = f"{share}{t['shareOfPrefix']}"
+            live = True
+            if remaining > 0:
+                pct = min(share, remaining)
+                remaining -= pct
+                label = f"{model} · {share}" if pct >= 20 else str(share)
+                segments.append(BarSegment(harness, pct, label, "harness"))
+        elif listed and on and share == 0:
+            seat_kind = "fallback"
+            value = "0%"
+            note = t["fallbackOnly"]
+            live = False
+        elif listed and on:
+            seat_kind = "list_order"
+            value = t["listOrder"]
+            note = t["byListOrder"]
+            live = False
+        elif listed:
+            seat_kind = "omitted"
+            value = t["off"]
+            note = t["omittedUnmentioned"] if flag == "unmentioned" else t["omittedSaved"]
+            live = False
+        else:
+            seat_kind = "unlisted"
+            value = f"{share}%" if share is not None else t["off"]
+            note = t["unlisted"]
+            live = False
+
+        staged.append({
+            "harness": harness,
+            "model": model,
+            "effort": effort,
+            "lean": lean,
+            "value": value,
+            "note": note,
+            "live": live,
+            "seat_kind": seat_kind,
+            "share": share,
+        })
+
+    assigned = 100 - remaining
+    has_list_order = any(item["seat_kind"] == "list_order" for item in staged)
+    if has_list_order and remaining > 0:
+        if assigned == 0:
+            rest_label = t["byListOrder"]
+        elif remaining >= 20:
+            rest_label = f"{t['byListOrder']} · {remaining}"
+        else:
+            rest_label = str(remaining)
+        segments.append(BarSegment("rest", remaining, rest_label, "rest"))
+
+    rows: list[RoutingRow] = []
+    for item in staged:
+        live = (remaining > 0) if item["seat_kind"] == "list_order" else item["live"]
+        rows.append(RoutingRow(
+            harness=item["harness"],
+            harness_cls=_harness_cls(item["harness"]),
+            model=item["model"],
+            effort=item["effort"],
+            lean=item["lean"],
+            value=item["value"],
+            note=item["note"],
+            live=live,
+            seat_kind=item["seat_kind"],
+        ))
+
+    summary_parts = [f"{item['harness']} {item['share']}" for item in staged if item["seat_kind"] == "share"]
+    if has_list_order and remaining > 0:
+        summary_parts.append(f"{remaining} {t['byListOrder']}" if summary_parts else t["byListOrder"])
+    if summary_parts:
+        summary = " · ".join(summary_parts)
+    elif any(item["seat_kind"] == "fallback" for item in staged):
+        summary = t["fallbackOnly"]
+    else:
+        summary = t["allOff"]
+
+    return RoleView(role, True, summary, lead, rule, tuple(segments), tuple(rows), None, routing_errors)
+
+
+def _ordered_role_view(
+    role: str, routing_state: str | None, roles_map: dict[str, dict], routing_errors: tuple[str, ...],
+) -> RoleView:
+    t = ROUTING_CONFIG["text"]
+    lead = f"{t['orderedLeadPrefix']}{role}{t['orderedLeadSuffix']}"
+    rule = ROUTING_CONFIG["rules"]["ordered"]
+    if routing_state != "ok":
+        if routing_state == "missing":
+            empty = t["routingMissing"]
+        elif routing_state == "invalid":
+            empty = t["routingInvalid"]
+        else:
+            empty = t["orderUnavailable"]
+        return RoleView(role, False, t["unavailable"], lead, rule, (), (), empty, routing_errors)
+
+    entry = roles_map.get(role)
+    if entry is None:
+        return RoleView(
+            role, False, t["unavailable"], lead, rule, (), (), f"{t['emptyMissingRolePrefix']}{role}.", (),
+        )
+    raw_cands = entry.get("candidates")
+    cands = [c for c in raw_cands if isinstance(c, dict) and isinstance(c.get("harness"), str)] if isinstance(raw_cands, list) else []
+    if not cands:
+        return RoleView(
+            role, False, t["noCandidates"], lead, rule, (), (), f"{t['emptyOrderedPrefix']}{role}.", (),
+        )
+
+    rows: list[RoutingRow] = []
+    for idx, cand in enumerate(cands, 1):
+        harness = cand["harness"]
+        model = _non_empty(cand.get("model")) or t["harnessDefault"]
+        effort = _non_empty(cand.get("effort")) or t["harnessDefault"]
+        rows.append(RoutingRow(
+            harness=harness,
+            harness_cls=_harness_cls(harness),
+            model=model,
+            effort=effort,
+            lean=None,
+            value=_ordinal(idx),
+            note=t["takesJob"] if idx == 1 else t["afterHeadroom"],
+            live=idx == 1,
+            seat_kind="ordered",
+        ))
+    first = rows[0]
+    segments = (BarSegment(first.harness, 100, f"{first.model}{t['first']}", "harness"),)
+    summary = " › ".join(r.harness for r in rows)
+    return RoleView(role, False, summary, lead, rule, segments, tuple(rows), None, ())
+
+
+def routing_model(snapshot: dict) -> RoutingView:
+    routing = snapshot.get("routing")
+    editor = snapshot.get("routing_editor")
+    routing_state = routing.get("state") if isinstance(routing, dict) else None
+    roles_map = _roles_by_name(routing)
+    errors = _routing_errors(routing)
+    roles = tuple(
+        _drawn_role_view(role, roles_map, errors, editor)
+        if role in DRAWN_ROLES
+        else _ordered_role_view(role, routing_state, roles_map, errors)
+        for role in ROLES
+    )
+    return RoutingView(
+        subtitle=_routing_subtitle(routing),
+        mix_text=_mix_text(snapshot.get("mix")),
+        roles=roles,
+    )
+
+
+def _seg_html(seg: BarSegment, show_label: bool) -> str:
+    pct = max(0, min(100, int(seg.pct)))
+    cls = "mc-a-rt-seg-rest" if seg.kind == "rest" else f"mc-a-rt-h-{_harness_cls(seg.harness)}"
+    text = _e(seg.label) if show_label else ""
+    return f'<span class="mc-a-rt-seg {cls}" data-t="{pct // 10}" data-o="{pct % 10}">{text}</span>'
+
+
+def _role_button(rv: RoleView, selected: bool) -> str:
+    cls = "mc-a-rt-role is-selected" if selected else "mc-a-rt-role"
+    pressed = "true" if selected else "false"
+    segs = "".join(_seg_html(seg, False) for seg in rv.segments)
+    return (
+        f'<button class="{cls}" type="button" data-role="{_e(rv.role)}" aria-pressed="{pressed}">'
+        f'<span class="mc-a-rt-rh"><b class="mc-a-rt-rn">{_e(rv.role)}</b>'
+        f'<span class="mc-a-rt-rs">{_e(rv.summary)}</span></span>'
+        f'<span class="mc-a-rt-bar mc-a-rt-bar-sm" aria-hidden="true">{segs}</span>'
+        "</button>"
+    )
+
+
+def _routing_row_html(row: RoutingRow) -> str:
+    lean = f'<span class="mc-a-rt-field mc-a-rt-lean">{_e(row.lean)}</span>' if row.lean is not None else ""
+    val_cls = "mc-a-rt-val mc-a-rt-live" if row.live else "mc-a-rt-val mc-a-rt-dim"
+    return (
+        f'<div class="mc-a-rt-row mc-a-rt-seat-{row.seat_kind}" '
+        f'data-harness="{_e(row.harness)}" data-seat="{row.seat_kind}">'
+        f'<span class="mc-a-rt-chip mc-a-rt-h-{row.harness_cls}">{_e(row.harness)}</span>'
+        f'<span class="mc-a-rt-field mc-a-rt-model">{_e(row.model)}</span>'
+        f'<span class="mc-a-rt-field mc-a-rt-effort">{_e(row.effort)}</span>'
+        f"{lean}"
+        f'<b class="{val_cls}">{_e(row.value)}</b>'
+        f'<span class="mc-a-rt-note">{_e(row.note)}</span>'
+        "</div>"
+    )
+
+
+def _role_detail(rv: RoleView) -> str:
+    t = ROUTING_CONFIG["text"]
+    bar = (
+        f'<div class="mc-a-rt-bar mc-a-rt-bar-lg" aria-hidden="true">'
+        f'{"".join(_seg_html(seg, True) for seg in rv.segments)}</div>'
+        if rv.segments else ""
+    )
+    if rv.rows:
+        body = '<div class="mc-a-rt-rows">' + "".join(_routing_row_html(row) for row in rv.rows) + "</div>"
+    else:
+        body = f'<p class="empty mc-a-rt-empty">{_e(rv.empty or "")}</p>'
+    errors = (
+        '<ul class="mc-a-rt-errors">' + "".join(f"<li>{_e(err)}</li>" for err in rv.errors) + "</ul>"
+        if rv.errors else ""
+    )
+    return (
+        f'<div class="mc-a-rt-detail" data-detail-role="{_e(rv.role)}">'
+        f'<div class="mc-a-rt-head"><b class="mc-a-rt-title">{_e(rv.role)}</b>'
+        f'<span class="mc-a-rt-lead">{_e(rv.lead)}</span></div>'
+        f"{bar}{body}{errors}"
+        f'<p class="mc-a-rt-rule">{_e(rv.rule)}</p>'
+        f'<p class="mc-a-rt-foot">{_e(t["footApply"])}</p>'
+        f'<p class="mc-a-rt-foot mc-a-rt-report">{_e(t["footReportBefore"])}'
+        f'<a href="{_e(t["footReportHref"])}">{_e(t["footReportLink"])}</a>'
+        f'{_e(t["footReportAfter"])}</p>'
+        "</div>"
+    )
+
+
+def routing_panel(view: RoutingView, selected: str = "build") -> str:
+    t = ROUTING_CONFIG["text"]
+    cur = next((rv for rv in view.roles if rv.role == selected), view.roles[0])
+    buttons = "".join(_role_button(rv, rv.role == cur.role) for rv in view.roles)
+    inner = (
+        f'<p class="mc-a-rt-mix">{_e(view.mix_text)}</p>'
+        '<div class="mc-a-rt-wrap">'
+        f'<div class="mc-a-rt-roles" role="group" aria-label="{_e(t["rolesLabel"])}">{buttons}</div>'
+        f"{_role_detail(cur)}"
+        "</div>"
+    )
+    return _panel("routing", ROUTING_CONFIG["title"], inner, count=view.subtitle)
 
 
 def rules_model(snapshot: dict) -> Rules:
@@ -60,10 +609,9 @@ def rules_panel(rules: Rules) -> str:
 
 def main(snapshot: dict) -> str:
     count = f"{_plural(len(snapshot.get('accounts') or []), 'account')} · {ACCOUNTS_NOTE}"
-    link = f'<a class="mc-a-link" href="{_e(ROUTING_EDITOR)}">Open the routing editor →</a>'
     return (
         head("accounts.html")
         + _panel("mc-accounts", "Accounts", "", count=count)
-        + _panel("routing", "Routing: which model does which job", link)
+        + routing_panel(routing_model(snapshot))
         + rules_panel(rules_model(snapshot))
     )
