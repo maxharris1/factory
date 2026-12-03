@@ -640,20 +640,35 @@ def test_changed_lines_takes_the_first_head_by_post_time_that_has_a_count(db: Db
     assert _only(harness_report.rows(db.path), "build").changed_lines == Measure(30.0, 1)
 
 
-def test_a_reported_cost_is_not_estimated(db: Db) -> None:
+@pytest.mark.parametrize("reported", [0.0, 0.25])
+def test_a_reported_cost_is_not_estimated(db: Db, reported: float) -> None:
     db.job("build", "1", "build", "claude")
-    db.telemetry("build", "claude", tokens_in=1_000_000, cost_usd=0.25)
+    db.telemetry("build", "claude", tokens_in=1_000_000, cost_usd=reported)
 
     row = _only(harness_report.rows(db.path), "build")
 
-    assert row.cost_usd == Measure(0.25, 1)
+    assert row.cost_usd == Measure(reported, 1)
     assert row.cost_estimated is False
+    assert row.cost_unknown_jobs == 0
+
+
+def test_persisted_estimate_keeps_its_amount_and_provenance(db: Db) -> None:
+    db.job("build", "1", "build", "codex", state="failed")
+    db.telemetry("build", "codex", tokens_in=1_000_000, cost_usd=4.50)
+    with sqlite3.connect(db.path) as connection:
+        connection.execute("UPDATE job_telemetry SET cost_estimated = 1 WHERE job_id = 'build'")
+
+    row = _only(harness_report.rows(db.path), "build")
+    assert row.cost_usd == Measure(4.50, 1)
+    assert row.cost_estimated is True
     assert row.cost_unknown_jobs == 0
 
 
 def test_a_harness_with_no_reported_cost_is_estimated(db: Db) -> None:
     db.job("build", "1", "build", "codex")
     db.telemetry("build", "codex", tokens_in=1_000_000, tokens_out=1_000)
+    with sqlite3.connect(db.path) as connection:
+        connection.execute("ALTER TABLE job_telemetry DROP COLUMN cost_estimated")
     estimate = estimate_cost_usd("codex", tokens_in=1_000_000, tokens_cached=0, tokens_out=1_000)
 
     row = _only(harness_report.rows(db.path), "build")

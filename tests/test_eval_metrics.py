@@ -84,16 +84,20 @@ def _telemetry(
     skill_reads: str | None = None,
     tokens: tuple[int, int, int] = (0, 0, 0),
     tokens_unknown: int | None = None,
+    cost_usd: float | None = None,
+    cost_estimated: int | None = None,
 ) -> None:
     connection.execute(
         f"""
         INSERT INTO {telemetry.TABLE} (
             job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds,
             events, turns, tool_calls, files_touched, commands, test_runs,
-            tokens_in, tokens_cached, tokens_out, steps, skill_reads, tokens_unknown
-        ) VALUES (?, 'bot', ?, 'owner/repo', 0, 0, ?, 0, 0, ?, 0, 0, 0, ?, ?, ?, '[]', ?, ?)
+            tokens_in, tokens_cached, tokens_out, steps, skill_reads, tokens_unknown,
+            cost_usd, cost_estimated
+        ) VALUES (?, 'bot', ?, 'owner/repo', 0, 0, ?, 0, 0, ?, 0, 0, 0, ?, ?, ?, '[]', ?, ?, ?, ?)
         """,
-        (job_id, harness, elapsed, json.dumps(tools), *tokens, skill_reads, tokens_unknown),
+        (job_id, harness, elapsed, json.dumps(tools), *tokens, skill_reads, tokens_unknown,
+         cost_usd, cost_estimated),
     )
 
 
@@ -474,12 +478,14 @@ def test_a_migrated_zero_row_alone_prints_no_token_readings(tmp_path: Path) -> N
     }
 
 
-def test_tokens_without_a_telemetry_table_print_unrecorded(tmp_path: Path) -> None:
+def test_tokens_and_spend_without_a_telemetry_table_print_unrecorded(tmp_path: Path) -> None:
     _dispatcher, queue = setup(tmp_path)
     _job(queue, "r1", "review", "r1")
 
     metrics = build_metrics(queue.path)
     rows = _token_rows(render_metrics(metrics, metrics).splitlines())
+    for name in ("productive-cost-usd", "wasted-cost-usd", "estimated-cost-usd"):
+        assert _values(metrics)[name] == Unrecorded("no-job_telemetry-table")
 
     assert len(rows) == 16
     assert set(map(tuple, rows.values())) == {("unrecorded(no-job_telemetry-table)",) * 2}
@@ -864,6 +870,44 @@ def test_ci_fixes_and_hand_written_gos_read_detail_moved_out_of_the_database(
     assert _values(build_metrics(queue.path))["hand-written-gos"] == 1
 
 
+@pytest.mark.parametrize(("legacy", "estimated"), [(False, 4.50), (True, 2.50)])
+def test_spend_distinguishes_estimates_from_reported_costs(
+    tmp_path: Path, legacy: bool, estimated: float,
+) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    claude = _job(queue, "1", "build", "claude")
+    codex = _job(queue, "2", "build", "codex", state="failed")
+    with sqlite3.connect(queue.path) as connection:
+        telemetry.ensure_table(connection)
+        _telemetry(connection, claude, {}, tokens_unknown=0, cost_usd=1.25, cost_estimated=0)
+        _telemetry(connection, codex, {}, harness="codex", tokens=(1_000_000, 0, 0),
+                   tokens_unknown=0, cost_usd=None if legacy else 4.50, cost_estimated=1)
+        if legacy:
+            connection.execute("ALTER TABLE job_telemetry DROP COLUMN cost_estimated")
+            connection.execute("ALTER TABLE job_telemetry DROP COLUMN tokens_unknown")
+
+    values = _values(build_metrics(queue.path))
+    assert values["productive-cost-usd"] == 1.25
+    assert values["wasted-cost-usd"] == estimated
+    assert values["estimated-cost-usd"] == estimated
+    empty = _values(build_metrics(queue.path, since=EMPTY[0], until=EMPTY[1]))
+    assert empty["estimated-cost-usd"] == 0.0
+
+
+@pytest.mark.parametrize(("unknown", "estimated"), [(0, 3.0), (1, 0.0)])
+def test_productive_spend_only_estimates_known_usage(
+    tmp_path: Path, unknown: int, estimated: float,
+) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    job = _job(queue, "1", "build", "build")
+    with sqlite3.connect(queue.path) as connection:
+        telemetry.ensure_table(connection)
+        _telemetry(connection, job, {}, tokens=(1_000_000, 0, 0), tokens_unknown=unknown)
+
+    values = _values(build_metrics(queue.path))
+    assert values["productive-cost-usd"] == values["estimated-cost-usd"] == estimated
+
+
 @pytest.mark.parametrize("seed", [_seeded, _loop_db, lambda path: setup(path)[1].path])
 def test_an_empty_window_prints_zero_counts_and_no_ratio(seed, tmp_path: Path) -> None:
     metrics = build_metrics(seed(tmp_path), since=EMPTY[0], until=EMPTY[1])
@@ -874,6 +918,7 @@ def test_an_empty_window_prints_zero_counts_and_no_ratio(seed, tmp_path: Path) -
     counts |= {
         "poll-errors", "stuck-jobs", "failed-jobs", "ci-reruns",
         "max-interventions", "wasted-wakes", "productive-cost-usd", "wasted-cost-usd",
+        "estimated-cost-usd",
         "engine-grants-total",
         "engine-escalations-total",
         "engine-grants-first-cap-grant",

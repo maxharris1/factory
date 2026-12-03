@@ -7,8 +7,9 @@ dependencies.
 
 from __future__ import annotations
 
-import math
+import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 # Per-1M-token fallback pricing (input, cached_read, cache_write, output) in USD
 # when a harness CLI reports token counts without a reported total_cost_usd.
@@ -46,24 +47,82 @@ def estimate_cost_usd(
     cache_write = max(0, tokens_cache_write)
     uncached = max(0, tokens_in - cached - cache_write)
     out = max(0, tokens_out)
-    cost = (
-        uncached * in_rate
-        + cached * cached_rate
-        + cache_write * write_rate
-        + out * out_rate
-    ) / 1_000_000.0
-    return round(cost, 6)
+    try:
+        cost = (
+            uncached * in_rate
+            + cached * cached_rate
+            + cache_write * write_rate
+            + out * out_rate
+        ) / 1_000_000.0
+    except OverflowError:
+        return None
+    return reported_cost(round(cost, 6))
 
 
-def reported_cost(cost_usd: float | None) -> float | None:
+def reported_cost(cost_usd: object) -> float | None:
     if (
         isinstance(cost_usd, (int, float))
         and not isinstance(cost_usd, bool)
-        and math.isfinite(cost_usd)
-        and cost_usd >= 0
+        and 0 <= cost_usd <= sys.float_info.max
     ):
         return float(cost_usd)
     return None
+
+
+@dataclass(frozen=True)
+class CostResolution:
+    cost_usd: float | None
+    estimated: bool
+
+    @property
+    def reported_usd(self) -> float | None:
+        return None if self.estimated else self.cost_usd
+
+    @property
+    def flag(self) -> int | None:
+        return None if self.cost_usd is None else int(self.estimated)
+
+
+def tokens_known(
+    tokens_unknown: int | None,
+    *,
+    tokens_in: int,
+    tokens_cached: int,
+    tokens_out: int,
+    tokens_cache_write: int = 0,
+) -> bool:
+    """Legacy rows without a usage flag need a positive count to establish usage."""
+    if tokens_unknown is not None:
+        return tokens_unknown == 0
+    return max(tokens_in, tokens_cached, tokens_out, tokens_cache_write) > 0
+
+
+def resolve_cost(
+    harness: str,
+    cost_usd: float | None,
+    *,
+    cost_estimated: int | None = None,
+    tokens_unknown: int | None = None,
+    tokens_in: int,
+    tokens_cached: int,
+    tokens_out: int,
+    tokens_cache_write: int = 0,
+    pricing: Mapping[str, tuple[float, float, float, float]] | None = None,
+) -> CostResolution:
+    """Preserve a stored amount's provenance, using current rates only as a fallback."""
+    stored = reported_cost(cost_usd)
+    if stored is not None:
+        return CostResolution(stored, cost_estimated == 1)
+    counts = dict(
+        tokens_in=tokens_in,
+        tokens_cached=tokens_cached,
+        tokens_out=tokens_out,
+        tokens_cache_write=tokens_cache_write,
+    )
+    if not tokens_known(tokens_unknown, **counts):
+        return CostResolution(None, False)
+    estimate = estimate_cost_usd(harness, pricing=pricing, **counts)
+    return CostResolution(estimate, estimate is not None)
 
 
 def effective_cost_usd(
@@ -77,14 +136,12 @@ def effective_cost_usd(
     pricing: Mapping[str, tuple[float, float, float, float]] | None = None,
 ) -> float | None:
     """Reported CLI cost when present and valid, else estimated cost from token pricing."""
-    reported = reported_cost(cost_usd)
-    if reported is not None:
-        return reported
-    return estimate_cost_usd(
+    return resolve_cost(
         harness,
+        cost_usd,
         tokens_in=tokens_in,
         tokens_cached=tokens_cached,
         tokens_out=tokens_out,
         tokens_cache_write=tokens_cache_write,
         pricing=pricing,
-    )
+    ).cost_usd

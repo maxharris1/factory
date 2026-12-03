@@ -170,16 +170,16 @@ def windowed(
     if "job_telemetry" in tables:
         names = _columns(
             connection, "job_telemetry", "job_id", "harness", "elapsed_seconds",
-            "tokens_in", "tokens_cached", "tokens_out", "cost_usd", "tokens_unknown",
+            "tokens_in", "tokens_cached", "tokens_out", "cost_usd", "tokens_unknown", "cost_estimated",
         )
         recipients = {job.id: job.recipient for job in jobs}
-        for job_id, harness, elapsed, *tokens, cost, unknown in connection.execute(
+        for job_id, harness, elapsed, *tokens, cost, unknown, estimated in connection.execute(
             f"SELECT {', '.join(names)} FROM job_telemetry "
             f"WHERE {names[0]} IN (SELECT id FROM jobs {ran})",
             params,
         ):
             telemetry[job_id] = _telemetry(
-                harness or recipients[job_id], elapsed, tokens, cost, unknown
+                harness or recipients[job_id], elapsed, tokens, cost, unknown, estimated
             )
 
     jobs = [job for job in jobs if job.detail.get("kind") != "merge-only"]
@@ -325,21 +325,19 @@ def _telemetry(
     tokens: list[int | None],
     cost_usd: float | None,
     unknown: int | None,
+    estimated: int | None,
 ) -> _Telemetry:
     tokens_in, tokens_cached, tokens_out = (count or 0 for count in tokens)
-    known = any((tokens_in, tokens_cached, tokens_out)) if unknown is None else unknown == 0
     minutes = None if elapsed_seconds is None else elapsed_seconds / 60
-    if not known:
+    if not pricing.tokens_known(
+        unknown, tokens_in=tokens_in, tokens_cached=tokens_cached, tokens_out=tokens_out
+    ):
         return _Telemetry(minutes, None, None, False)
-    reported = pricing.reported_cost(cost_usd)
-    if reported is not None:
-        return _Telemetry(minutes, (tokens_in, tokens_cached, tokens_out), reported, False)
-    estimate = pricing.estimate_cost_usd(
-        harness, tokens_in=tokens_in, tokens_cached=tokens_cached, tokens_out=tokens_out
+    cost = pricing.resolve_cost(
+        harness, cost_usd, cost_estimated=estimated,
+        tokens_in=tokens_in, tokens_cached=tokens_cached, tokens_out=tokens_out,
     )
-    return _Telemetry(
-        minutes, (tokens_in, tokens_cached, tokens_out), estimate, estimate is not None
-    )
+    return _Telemetry(minutes, (tokens_in, tokens_cached, tokens_out), cost.cost_usd, cost.estimated)
 
 
 def _mean(values: list[float]) -> Measure:
