@@ -230,7 +230,7 @@ def lead(facts: dict) -> Lead:
     mode_spec = REVIEW_MODES[mode]
     gate = mode_spec.gate
     read = mode_spec.read_prompt
-    fix_unchanged = "`[follow-up]`" if filing_active(facts) else "`[minor]`"
+    delta_unchanged = "`[follow-up]`" if filing_active(facts) else "`[minor]`"
     if user_impact:
         unchanged_tag = "`[follow-up]`."
     elif variant:
@@ -260,14 +260,14 @@ def lead(facts: dict) -> Lead:
                 )
                 + _MERGEABLE,
                 *(
-                    [_fix_check_step(facts["rebase"], head, fix_unchanged)]
+                    [_fix_check_step(facts["rebase"], head, delta_unchanged)]
                     if mode == "fix-check"
                     else [
                         "Close the earlier rounds first: for each `f-<n>` in **Earlier rounds** below, and each "
                         "earlier unmet `ac-<n>`, say whether this head closes it. List each finding it closes as a "
                         "`[closed]` item in the form below. "
                         + _delta_line(facts["rebase"], head)
-                        + "A new finding in code the delta did not change is `[minor]` unless it fails a criterion."
+                        + f"A new finding in code the delta did not change is {delta_unchanged} unless it fails a criterion."
                     ]
                     if later_round
                     else []

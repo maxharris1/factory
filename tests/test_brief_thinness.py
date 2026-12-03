@@ -52,7 +52,7 @@ CEILINGS: dict[str, int] = {
     "review": 16282,
     "review-before-ci": 18174,
     "review-evidence": 16286,
-    "review-followups": 18523,
+    "review-followups": 18527,
     "review-qa-block": 16748,
     "review-qa-report": 16529,
     "review-rebased": 18558,
