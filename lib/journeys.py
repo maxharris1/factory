@@ -11,9 +11,12 @@ the map.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
+
+from lib.factory_md import is_repo_glob
+from lib.feeder_gates import path_matches
 
 JourneyCode = Literal[
     "features-unknown", "features-unbound", "features-exists", "features-no-verify", "qa-no-features"
@@ -29,6 +32,44 @@ _BASE_LINE = re.compile(r"^- Base: `(?P<sha>[0-9a-f]{40,64})`$")
 _JOURNEY_LINE = re.compile(rf"^- `(?P<new>new:)?(?P<id>{ID.pattern})`(?: \(.*\))?$")
 _CHECK_LINE = re.compile(r"^- (?P<ac>ac-[1-9][0-9]*) \[(?P<ids>[^\]]+)\]:(?: (?P<text>.*))?$")
 _QA_TAG = re.compile(r"^(?:qa\s*(?:\((?P<ids>[^)]*)\))?\s*:|\(qa\)|\[qa\])\s*", re.IGNORECASE)
+_SOURCE_PATH_BULLET = re.compile(r"^\s*[-*+]\s+(?:`([^`]+)`|(\S+))\s*$")
+
+
+@dataclass(frozen=True)
+class DiffFile:
+    path: str
+    previous_path: str | None = None
+
+
+@dataclass(frozen=True)
+class FeatureJourney:
+    id: str
+    path: str
+    source_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FeatureMap:
+    verify: str
+    skill_dir: str
+    journeys: tuple[FeatureJourney, ...]
+
+
+@dataclass(frozen=True)
+class SurfaceMatch:
+    qa_paths: tuple[str, ...] = ()
+    journeys: tuple[str, ...] = ()
+    journey_files: tuple[str, ...] = ()
+    source_path_journeys: tuple[str, ...] = ()
+    associated_journeys: tuple[str, ...] = ()
+    matched_paths: tuple[str, ...] = ()
+
+    @property
+    def matched(self) -> bool:
+        return bool(self.qa_paths or self.journeys)
+
+    def __bool__(self) -> bool:
+        return self.matched
 
 
 @dataclass(frozen=True)
@@ -140,14 +181,162 @@ def _unfenced(text: str) -> list[str]:
     return lines
 
 
-def _sections(lines: list[str]) -> list[tuple[str | None, list[str]]]:
+def _sections(lines: list[str], prefix: str = "### ") -> list[tuple[str | None, list[str]]]:
     sections: list[tuple[str | None, list[str]]] = []
     for line in lines:
         if line.startswith("#"):
-            sections.append((line[4:].strip() if line.startswith("### ") else None, []))
+            sections.append((line[len(prefix):].strip() if line.startswith(prefix) else None, []))
         elif sections and line.strip():
             sections[-1][1].append(line)
     return sections
+
+
+def _normalize_path(path: str) -> str:
+    normalized = path.strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def diff_paths(files: Iterable[str | DiffFile]) -> tuple[str, ...]:
+    found: list[str] = []
+    for item in files:
+        raw_paths = (item,) if isinstance(item, str) else (item.path, item.previous_path)
+        for raw in raw_paths:
+            if not raw:
+                continue
+            normalized = _normalize_path(raw)
+            if normalized:
+                found.append(normalized)
+    return tuple(dict.fromkeys(found))
+
+
+def parse_source_paths(text: str) -> tuple[str, ...]:
+    found: list[str] = []
+    for title, body in _sections(_unfenced(text), "## "):
+        if title is None or title.casefold() != "source paths":
+            continue
+        for line in body:
+            match = _SOURCE_PATH_BULLET.match(line)
+            if match is None:
+                continue
+            raw = match.group(1) if match.group(1) is not None else match.group(2)
+            item = _normalize_path(raw)
+            if item and is_repo_glob(item.removesuffix("/")):
+                found.append(item)
+    return tuple(dict.fromkeys(found))
+
+
+def read_feature_map(
+    verify: str,
+    skill_dir: str,
+    dir_names: Iterable[str],
+    read_text: Callable[[str], str],
+) -> FeatureMap:
+    base_dir = _normalize_path(skill_dir).rstrip("/")
+    prefix = f"{base_dir}/features" if base_dir else "features"
+    journeys: list[FeatureJourney] = []
+    for journey_id in sorted(map_ids(dir_names)):
+        path = f"{prefix}/{journey_id}.md"
+        journeys.append(FeatureJourney(journey_id, path, parse_source_paths(read_text(path))))
+    return FeatureMap(verify=verify, skill_dir=base_dir, journeys=tuple(journeys))
+
+
+def load_feature_map(verify: str, skill_dir: str, files: Mapping[str, str]) -> FeatureMap:
+    base_dir = _normalize_path(skill_dir).rstrip("/")
+    features_prefix = f"{base_dir}/features/" if base_dir else "features/"
+    by_path: dict[str, str] = {}
+    dir_names: list[str] = []
+    for key, text in files.items():
+        norm = _normalize_path(key)
+        if "/" not in norm:
+            name = norm
+        elif norm.startswith(features_prefix) and "/" not in norm[len(features_prefix):]:
+            name = norm[len(features_prefix):]
+        else:
+            continue
+        by_path[f"{features_prefix}{name}"] = text
+        dir_names.append(name)
+    return read_feature_map(verify, base_dir, dir_names, by_path.__getitem__)
+
+
+def _associated_journeys(
+    qa_plan: QaPlan | None,
+    feature_map: FeatureMap | None,
+    base_dir: str,
+    paths: tuple[str, ...],
+) -> set[str]:
+    if qa_plan is None:
+        return set()
+    if feature_map is None:
+        return {journey.id for journey in qa_plan.journeys if ID.fullmatch(journey.id)}
+    if qa_plan.verify != feature_map.verify:
+        return set()
+    has_product_diff = not base_dir or any(
+        path != base_dir and not path.startswith(f"{base_dir}/") for path in paths
+    )
+    if not has_product_diff:
+        return set()
+    known_ids = {journey.id for journey in feature_map.journeys}
+    return {
+        journey.id
+        for journey in qa_plan.journeys
+        if ID.fullmatch(journey.id) and (journey.new or journey.id in known_ids)
+    }
+
+
+def match_pr_surface(
+    diff_files: Iterable[str | DiffFile],
+    *,
+    qa_paths: Iterable[str] = (),
+    feature_map: FeatureMap | None = None,
+    qa_plan: QaPlan | None = None,
+) -> SurfaceMatch:
+    paths = diff_paths(diff_files)
+    if not paths:
+        return SurfaceMatch()
+
+    qa_patterns = tuple(qa_paths)
+    matched_qa_paths: set[str] = set()
+    journey_files: set[str] = set()
+    source_path_journeys: set[str] = set()
+    matched_paths: set[str] = set()
+
+    if qa_patterns:
+        for path in paths:
+            if path_matches(qa_patterns, path):
+                matched_qa_paths.add(path)
+                matched_paths.add(path)
+
+    base_dir = ""
+    if feature_map is not None:
+        base_dir = _normalize_path(feature_map.skill_dir).rstrip("/")
+        features_prefix = f"{base_dir}/features/" if base_dir else "features/"
+        for path in paths:
+            if not path.startswith(features_prefix):
+                continue
+            rel = path[len(features_prefix):]
+            if rel.endswith(".md") and "/" not in rel and ID.fullmatch(rel[:-3]):
+                journey_files.add(rel[:-3])
+                matched_paths.add(path)
+        for journey in feature_map.journeys:
+            if not journey.source_paths:
+                continue
+            for path in paths:
+                if path_matches(journey.source_paths, path):
+                    source_path_journeys.add(journey.id)
+                    matched_paths.add(path)
+
+    associated_journeys = _associated_journeys(qa_plan, feature_map, base_dir, paths)
+    journeys = tuple(sorted(journey_files | source_path_journeys | associated_journeys))
+    return SurfaceMatch(
+        qa_paths=tuple(sorted(matched_qa_paths)),
+        journeys=journeys,
+        journey_files=tuple(sorted(journey_files)),
+        source_path_journeys=tuple(sorted(source_path_journeys)),
+        associated_journeys=tuple(sorted(associated_journeys)),
+        matched_paths=tuple(sorted(matched_paths)),
+    )
 
 
 def parse_features(value: str | None) -> tuple[tuple[Journey, ...], tuple[str, ...]]:
