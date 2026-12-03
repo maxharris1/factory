@@ -287,7 +287,7 @@ def collect(
         waiters=waiter_argv(),
     )
     state = _env_path("ORCH_STATE_DIR") or Path.home() / ".local/state/factory"
-    snapshot[EVALS] = collect_weekly(evals_dir if evals_dir is not None else state / "evals")
+    snapshot[EVALS] = collect_weekly(evals_dir if evals_dir is not None else state / "evals", now)
     return snapshot
 
 

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import dashboard, dashboard_evals
+from lib import dashboard, dashboard_cli, dashboard_evals
 from lib.dashboard import EVALS, write_snapshot_pages
 from lib.dashboard_evals import KEEP, METRIC_KEYS, collect_weekly, evals_json
 from lib.dashboard_page import render_pages, render_static_assets
@@ -31,6 +31,22 @@ GOOD = "weekly-2026-11-23.json"
 BAD = "weekly-2026-11-16.json"
 SINCE = "2026-11-16T13:00:00Z"
 UNTIL = "2026-11-23T13:00:00Z"
+
+
+DIGEST = {
+    "failure_causes": [{"cause": "timeout", "count": 2}],
+    "conflict_files": [{"path": "lib/report.py", "count": 1}],
+    "overruled_reasons": [{"cause": "retry", "count": 1}],
+    "decisions": {"another_round": 0, "overrule": 1, "split": 0},
+    "qa_by_runner": [{"runner": "local", "passed": 2, "failed": 0, "blocked": 1, "cancelled": 0}],
+    "account_totals": [{"account": "primary", "jobs": 1, "tokens_in": 45, "tokens_cached": 0,
+                        "tokens_out": 70, "shadow_usd": 0.125}],
+}
+SCORE_ROW = {
+    "role": "review", "harness": "codex", "model": "sample", "effort": "high", "jobs": 1, "tickets": 0,
+    "r1_approve_pct": None, "avg_review_rounds": 1.5, "fail_pct": 0, "median_elapsed_seconds": 23.5,
+    "shadow_usd_per_ticket": None,
+}
 
 
 def report(metrics: dict | None = None) -> dict:
@@ -120,6 +136,30 @@ def test_the_bundle_cap_drops_the_oldest_weeks_and_counts_them(
     assert collect_weekly(tmp_path) == two
 
 
+@pytest.mark.parametrize("cap_delta,keep", [(0, 2), (-1, 1)])
+def test_published_rollups_fit_the_cap_at_the_snapshot_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap_delta: int, keep: int
+) -> None:
+    db, log = seeded(tmp_path)
+    dates = ["2026-11-23", "2026-11-16", "2026-11-09", "2026-11-02"]
+    digest = dict(DIGEST, conflict_files=[{"path": "<src>&", "count": 2}])
+    for day in dates:
+        write_week(tmp_path, f"weekly-{day}.json")
+    write_week(tmp_path, GOOD, dict(report(), weekly_digest=digest, model_scorecard=[SCORE_ROW] * 300))
+    expected_weeks = [week(day, {"tickets-succeeded": 3}, SINCE, UNTIL) for day in dates]
+    two = {"schema": 1, "state": "ok", "weeks": expected_weeks[:2], "skipped": 2, "weekly_digest": digest}
+    cap = len(evals_json(two, PRECISE).encode()) + cap_delta
+    monkeypatch.setattr(dashboard_evals, "MAX_BUNDLE_BYTES", cap)
+
+    snapshot = dashboard_cli.collect(db, now=PRECISE, log=log, evals_dir=tmp_path, refresh_seconds=30)
+    out = tmp_path / "out"
+    write_snapshot_pages(out, snapshot)
+    data = (out / "evals.json").read_bytes()
+    assert len(data) <= cap
+    assert json.loads(data) == dict(two, weeks=expected_weeks[:keep], skipped=4 - keep, generated_at_epoch=PRECISE)
+    assert data.endswith(b"\n") and b"<src>" not in data
+
+
 def test_values_are_normalized_without_skipping_the_week(tmp_path: Path) -> None:
     write_week(
         tmp_path,
@@ -171,18 +211,52 @@ def test_no_dir_and_no_snapshots(tmp_path: Path) -> None:
     assert collect_weekly(evals) == dict(empty, state="no snapshots", skipped=1)
 
 
-def test_status_json_excludes_evals(tmp_path: Path) -> None:
+def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) -> None:
     evals = tmp_path / "evals"
     evals.mkdir()
-    write_week(evals, GOOD)
+    write_week(evals, "weekly-2026-11-30.json", {"metrics": []})
+    write_week(evals, BAD, dict(report(), weekly_digest=DIGEST, model_scorecard=[]))
+    digest = dict(DIGEST, conflict_files=[], failure_causes=[{"cause": "contact a@example.com", "count": 0,
+                                                             "detail": "private"}], extra="private")
+    score = dict(SCORE_ROW, role="a@example.com", model="new", extra="private")
+    write_week(evals, GOOD, dict(report(), weekly_digest=digest, model_scorecard=[score]))
     bundle = collect_weekly(evals)
     out = tmp_path / "out"
     snapshot = snapshot_for(tmp_path)
     paths = write_snapshot_pages(out, {**snapshot, EVALS: bundle})
     assert [path.name for path in paths[-2:]] == ["tickets.json", "evals.json"]
-    assert EVALS not in json.loads((out / "status.json").read_text(encoding="utf-8"))
+    status = json.loads((out / "status.json").read_text(encoding="utf-8"))
+    assert {EVALS, "weekly_digest", "model_scorecard"}.isdisjoint(status)
+    assert bundle == {
+        "schema": 1, "state": "ok", "skipped": 1,
+        "weeks": [week(day, {"tickets-succeeded": 3}, SINCE, UNTIL) for day in ("2026-11-23", "2026-11-16")],
+        "weekly_digest": dict(DIGEST, conflict_files=[], failure_causes=[{"cause": "contact [redacted-email]", "count": 0}]),
+        "model_scorecard": [dict(SCORE_ROW, role="[redacted-email]", model="new")],
+    }
     written = json.loads((out / "evals.json").read_text(encoding="utf-8"))
     assert written == {**bundle, "generated_at_epoch": snapshot["generated_at_epoch"]}
+
+
+@pytest.mark.parametrize("sections,expected", [
+    ({}, {}),
+    ({"model_scorecard": []}, {"model_scorecard": []}),
+    ({"weekly_digest": DIGEST}, {"weekly_digest": DIGEST}),
+    ({"weekly_digest": dict(DIGEST, decisions={}), "model_scorecard": []}, {"model_scorecard": []}),
+    ({"weekly_digest": dict(DIGEST, qa_by_runner=False), "model_scorecard": []}, {"model_scorecard": []}),
+    ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, jobs=True)]}, {"weekly_digest": DIGEST}),
+    ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, tickets=2**53)]}, {"weekly_digest": DIGEST}),
+    ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, fail_pct=10**400)]}, {"weekly_digest": DIGEST}),
+], ids=["legacy", "empty scorecard", "digest alone", "missing counts", "wrong container",
+        "boolean jobs", "unsafe tickets", "unrepresentable measurement"])
+def test_newest_sections_are_independent(tmp_path: Path, sections: dict, expected: dict) -> None:
+    write_week(tmp_path, BAD, dict(report(), weekly_digest=DIGEST, model_scorecard=[SCORE_ROW]))
+    write_week(tmp_path, GOOD, dict(report(), **sections))
+    bundle = collect_weekly(tmp_path)
+    assert bundle == {
+        "schema": 1, "state": "ok", "skipped": 0,
+        "weeks": [week(day, {"tickets-succeeded": 3}, SINCE, UNTIL) for day in ("2026-11-23", "2026-11-16")],
+        **expected,
+    }
 
 
 def test_the_written_evals_page_shows_the_bundle_weeks(tmp_path: Path) -> None:
@@ -740,6 +814,19 @@ def test_the_script_fetches_evals_json_once_per_new_snapshot(tmp_path: Path) -> 
 
 
 @needs_node
+@pytest.mark.parametrize("sections", [
+    {}, {"weekly_digest": DIGEST}, {"model_scorecard": [SCORE_ROW]},
+    {"weekly_digest": DIGEST, "model_scorecard": [SCORE_ROW]},
+], ids=["legacy", "digest", "scorecard", "both"])
+def test_the_script_draws_a_newer_week_with_optional_sections(tmp_path: Path, sections: dict) -> None:
+    newer = {**BOTH_WEEKS, **sections}
+    out, _ = polled(tmp_path, lambda epoch: [
+        ["serve", served(newer, epoch + 30)], ["poll", {"generated_at_epoch": epoch + 30}],
+    ], lambda epoch: served(NOV_16, epoch))
+    assert out["html"]["evals"] == section_inner(newer)
+
+
+@needs_node
 def test_a_bundle_older_than_the_snapshot_is_fetched_again_until_the_publish_lands(tmp_path: Path) -> None:
     out, _ = polled(tmp_path, lambda epoch: [
         ["poll", {"generated_at_epoch": epoch + 30}],
@@ -793,7 +880,7 @@ def published(tmp_path: Path, epoch: float) -> tuple[Path, dict]:
     root = tmp_path / repr(epoch)
     (root / "evals").mkdir(parents=True)
     write_week(root / "evals", BAD, report(MIDDLE))
-    write_week(root / "evals", GOOD, report(NEWEST))
+    write_week(root / "evals", GOOD, dict(report(NEWEST), weekly_digest=DIGEST, model_scorecard=[SCORE_ROW]))
     bundle = collect_weekly(root / "evals")
     snapshot = {**snapshot_for(root / "db"), "generated_at_epoch": epoch, EVALS: bundle}
     write_snapshot_pages(root / "site", snapshot)
@@ -877,6 +964,17 @@ MALFORMED = {
     "week without until": {"weeks": [without(BOTH_WEEKS["weeks"][0], "until"), BOTH_WEEKS["weeks"][1]]},
     "week with an unknown key": {"weeks": [{**BOTH_WEEKS["weeks"][0], "note": "x"}, BOTH_WEEKS["weeks"][1]]},
     "bundle with an unknown key": {"note": "x"},
+    "bundle with a prototype key": {"constructor": []},
+    "digest without decisions": {"weekly_digest": without(DIGEST, "decisions")},
+    "digest unknown key": {"weekly_digest": dict(DIGEST, extra=[])},
+    "digest false count": {"weekly_digest": dict(DIGEST, decisions=dict(DIGEST["decisions"], overrule=False))},
+    "digest wrong row list": {"weekly_digest": dict(DIGEST, conflict_files={})},
+    "digest missing row key": {"weekly_digest": dict(DIGEST, account_totals=[without(DIGEST["account_totals"][0], "jobs")])},
+    "scorecard wrong container": {"model_scorecard": {}},
+    "scorecard unknown row key": {"model_scorecard": [dict(SCORE_ROW, extra=0)]},
+    "scorecard unsafe count": {"model_scorecard": [dict(SCORE_ROW, tickets=2**53)]},
+    "scorecard wrong label": {"model_scorecard": [dict(SCORE_ROW, model=None)]},
+    "scorecard false measurement": {"model_scorecard": [dict(SCORE_ROW, fail_pct=False)]},
     "bundle without skipped": {"skipped": DROP},
     "no dir with weeks": {"state": "no dir"},
     "no snapshots with weeks": {"state": "no snapshots"},
