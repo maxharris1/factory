@@ -31,7 +31,7 @@ import math
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, cast, get_args
@@ -239,19 +239,26 @@ def _sanitize_failure_reason(reason: str) -> str:
     return text[:FAILURE_REASON_MAX].rstrip()
 
 
-def _summarize_readings(
-    readings: Sequence[Reading], now: float, harness: str
-) -> tuple[float | None, float | None, int | None]:
+class _Summary(NamedTuple):
+    refreshed_at: float | None
+    headroom_pct: float | None
+    resets_at: int | None
+
+
+_EMPTY_SUMMARY = _Summary(None, None, None)
+
+
+def _summarize_readings(readings: Sequence[Reading], now: float, harness: str) -> _Summary:
     refreshed_at = usage_readings.measured_at(readings)
     if refreshed_at is None:
-        return None, None, None
+        return _EMPTY_SUMMARY
     fresh = [
         reading
         for reading in readings
         if reading.used is not None and usage_readings.window_state(reading, now, harness) == "ok"
     ]
     if not fresh:
-        return refreshed_at, None, None
+        return _Summary(refreshed_at, None, None)
     tightest = min(
         fresh,
         key=lambda reading: (
@@ -262,45 +269,62 @@ def _summarize_readings(
         ),
     )
     headroom_pct = round(max(0.0, min(100.0, (1.0 - tightest.used) * 100.0)), 2)
-    return refreshed_at, headroom_pct, tightest.resets_at
+    return _Summary(refreshed_at, headroom_pct, tightest.resets_at)
 
 
-def _stored_pair_readings(connection: sqlite3.Connection, account: str, device: str) -> list[Reading]:
-    stored_rows = usage_readings.stored(connection, account=account) or []
-    for target_device in (device, usage_readings.EXTERNAL_DEVICE):
-        readings = [
-            reading
-            for srow in stored_rows
-            if (str(srow.account), str(srow.device)) == (account, target_device)
-            and (reading := srow.reading()) is not None
-        ]
-        if usage_readings.measured_at(readings) is not None:
-            return readings
-    return []
+def _readings_by_pair(rows: Iterable[usage_readings.StoredRow]) -> dict[tuple[str, str], list[Reading]]:
+    by_pair: dict[tuple[str, str], list[Reading]] = {}
+    for srow in rows:
+        reading = srow.reading()
+        if reading is not None and isinstance(srow.account, str) and isinstance(srow.device, str):
+            by_pair.setdefault((srow.account, srow.device), []).append(reading)
+    return by_pair
+
+
+def _prior_pair_readings(
+    prior_by_pair: Mapping[tuple[str, str], Sequence[Reading]], result: Result
+) -> Sequence[Reading]:
+    own = prior_by_pair.get((result.account, result.device), ())
+    if result.harness not in NOT_TRACKED:
+        return own
+    external = prior_by_pair.get((result.account, usage_readings.EXTERNAL_DEVICE), ())
+    own_at = usage_readings.measured_at(own)
+    external_at = usage_readings.measured_at(external)
+    if own_at is None:
+        return external if external_at is not None else ()
+    if external_at is not None and external_at > own_at:
+        return external
+    return own
+
+
+def _newer_summary(preferred: _Summary, fallback: _Summary) -> _Summary:
+    if preferred.refreshed_at is None:
+        return fallback
+    if fallback.refreshed_at is not None and fallback.refreshed_at > preferred.refreshed_at:
+        return fallback
+    return preferred
 
 
 def _status_values(
-    connection: sqlite3.Connection,
+    prior_by_pair: Mapping[tuple[str, str], Sequence[Reading]],
     result: Result,
     parsed: Parsed | None,
     now: float,
-) -> tuple[float | None, float | None, int | None, str]:
+) -> tuple[_Summary, str]:
+    prior_summary = _summarize_readings(_prior_pair_readings(prior_by_pair, result), now, result.harness)
     if result.harness in NOT_TRACKED:
-        readings = _stored_pair_readings(connection, result.account, result.device)
-        refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
         failure_reason = (
             ""
-            if result.outcome == "not tracked" and refreshed_at is not None
+            if result.outcome == "not tracked" and prior_summary.refreshed_at is not None
             else _sanitize_failure_reason(result.detail)
         )
-        return refreshed_at, headroom_pct, resets_at, failure_reason
+        return prior_summary, failure_reason
     if result.outcome == "read":
-        readings = parsed.readings if parsed is not None else ()
-        refreshed_at, headroom_pct, resets_at = _summarize_readings(readings, now, result.harness)
-        if refreshed_at is None:
-            return None, None, None, _sanitize_failure_reason(result.detail or NO_READING)
-        return refreshed_at, headroom_pct, resets_at, ""
-    return None, None, None, _sanitize_failure_reason(result.detail)
+        parsed_summary = _summarize_readings(parsed.readings if parsed is not None else (), now, result.harness)
+        if parsed_summary.refreshed_at is None:
+            return prior_summary, _sanitize_failure_reason(result.detail or NO_READING)
+        return _newer_summary(parsed_summary, prior_summary), ""
+    return prior_summary, _sanitize_failure_reason(result.detail)
 
 
 def _timed_out() -> str:
@@ -386,6 +410,7 @@ def run(
     parsed_by_pair = {(pair.account, pair.device): parsed for pair, parsed in stored}
     connection.execute("BEGIN IMMEDIATE")
     try:
+        prior_readings = _readings_by_pair(usage_readings.stored(connection) or ())
         for pair, parsed in stored:
             usage_readings.store(
                 connection,
@@ -402,19 +427,17 @@ def run(
         for row in rows:
             key = (row.account, row.device)
             result = results[key]
-            refreshed_at, headroom_pct, resets_at, failure_reason = _status_values(
-                connection, result, parsed_by_pair.get(key), now
-            )
+            summary, failure_reason = _status_values(prior_readings, result, parsed_by_pair.get(key), now)
             connection.execute(
                 _STATUS_UPSERT,
                 (
                     result.account,
                     result.device,
                     result.harness,
-                    refreshed_at,
+                    summary.refreshed_at,
                     result.outcome,
-                    headroom_pct,
-                    resets_at,
+                    summary.headroom_pct,
+                    summary.resets_at,
                     failure_reason,
                 ),
             )
