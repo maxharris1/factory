@@ -2229,9 +2229,10 @@ REPORT = r"""
   const one = s => box(document.querySelector(s));
   return {
     tiles: [...document.querySelectorAll('#mc-rp-tiles .mc-rp-tile')].map(box),
-    rows: ['#mc-rp-tiles', '#mc-rp-ship', '#mc-rp-usage', '#mc-rp-models', '#mc-rp-measures'].map(one),
+    rows: ['#mc-rp-tiles', '#mc-rp-ship', '#mc-rp-usage', '#mc-rp-models', '#mc-rp-digest', '#mc-rp-scorecard',
+           '#mc-rp-measures'].map(one),
     panels: ['#mc-rp-tiles', '.mc-rp-rounds', '.mc-rp-hands', '.mc-rp-tokens', '.mc-rp-shipped', '#mc-rp-models',
-             '#mc-rp-measures'].map(one),
+             '#mc-rp-digest', '#mc-rp-scorecard', '#mc-rp-measures'].map(one),
     table: [...document.querySelectorAll('.mc-rp-tr')].map(row => {
       const cells = [...row.children].filter(c => c.checkVisibility()).map(c => c.getBoundingClientRect());
       return {box: box(row), stacked: cells.every((c, i) => !i || c.top >= cells[i - 1].bottom - 0.5)};
@@ -2268,9 +2269,9 @@ def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     page = _report_at(tmp_path, 1440)
     scroll = page["scroll"]
     tiles, rows, panels = page["tiles"], page["rows"], page["panels"]
-    tile_strip, rounds, hands, tokens, shipped, models, measures = panels
+    tile_strip, rounds, hands, tokens, shipped, models, digest, scorecard, measures = panels
     assert scroll == {"page": 0, "wider": []}
-    assert page["model"] and len(page["table"]) == 3 + 2, page["table"]
+    assert page["model"] and len(page["table"]) == 3 + 2 + 1 + 1, page["table"]
     assert len(tiles) == 5 and len({tile[1] for tile in tiles}) == 1, tiles
     assert tiles[0][0] == 24 and tiles[-1][2] == 1440 - 24, tiles
     assert all(abs(left[2] + 12 - right[0]) <= 1 for left, right in zip(tiles, tiles[1:])), tiles
@@ -2283,7 +2284,8 @@ def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
         assert left[0] == 24 and left[1] == right[1] and abs(left[2] + 16 - right[0]) <= 1, (left, right)
         assert right[2] == 1440 - 24, right
         assert abs(left[0] + want[0] - left[2]) <= 1 and abs(right[2] - want[1] - right[0]) <= 1, (left, right, want)
-    assert models[0] == measures[0] == tile_strip[0] == 24 and models[2] == measures[2] == 1440 - 24
+    for full in (tile_strip, models, digest, scorecard, measures):
+        assert full[0] == 24 and full[2] == 1440 - 24, full
 
 
 def test_report_wraps_its_tiles_where_the_artboard_does_at_1280(tmp_path: Path) -> None:
@@ -2302,7 +2304,7 @@ def test_report_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_pat
     assert scroll == {"page": 0, "wider": []}
     assert all(panel[0] == 12 and panel[2] == 390 - 12 for panel in panels), panels
     assert all(above[3] <= below[1] for above, below in zip(panels, panels[1:])), panels
-    assert page["model"] and len(table) == 3 + 2, table
+    assert page["model"] and len(table) == 3 + 2 + 1 + 1, table
     assert all(row["stacked"] and row["box"][2] <= 390 - 12 for row in table), table
 
 
