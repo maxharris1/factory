@@ -60,8 +60,12 @@ _WORD_PART = re.compile(r"[a-z0-9]+")
 _CAMEL_SPLIT = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_CASE = re.compile(r"[a-z][A-Z]")
 _IDENT_SEP = re.compile(r"[_.:/#-]")
-_CODE_CUE_PREFIX = re.compile(
-    r"\b(?:tests?|assertions?|cases?|specs?|checks?|asserts|verifies|confirms)\s*[:=\-(]?\s*$",
+_CUE_PREFIX = re.compile(
+    r"\b(?:"
+    r"test\s+(?:case|name)|tests?|assertions?|cases?|specs?|checks?|it|describe"
+    r"|(?:asserts?|verif(?:y|ies)|confirms?|validates?|proves?|ensures?)(?:\s+that)?"
+    r"|covers?|exercises?"
+    r")\s*(?:[:=\-—–(]|\bis\b)?\s*$",
     re.IGNORECASE,
 )
 _BARE_TEST_OR_FILE = re.compile(
@@ -74,11 +78,26 @@ _BARE_TEST_OR_FILE = re.compile(
     r"|test[A-Z][A-Za-z0-9_]*"
     r")(?![A-Za-z0-9_])"
 )
-_PROSE_CLAUSE = re.compile(r"[.;!?\n—–]+|:\s+")
-_EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]")
+_PROSE_CLAUSE = re.compile(r"\.(?=\s|$|[)\]\"'“”])|[;!?\n—–]+")
+_COLON_SPLIT = re.compile(r"(?<!:):\s+")
+_EMPTY_BRACKETS = re.compile(r"\(\s+\)|\[\s+\]")
 _QUOTED_TITLE = re.compile(r'(?<!\w)"([^"\n]{2,})"|(?<!\w)\'([^\'\n]{2,})\'(?!\w)|“([^”\n]{2,})”')
-_QUOTED_CUE_PREFIX = re.compile(
-    r"\b(?:tests?|assertions?|cases?|specs?|checks?|it|describe)\s*[:=\-(]?\s*$",
+_CLI_FLAG = r"--?[A-Za-z][A-Za-z0-9_-]*(?:=(?:[^\s\"']+|\"[^\"]*\"|'[^']*'))?"
+_CLI_ARG = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"
+_FLAG_ONLY = re.compile(rf"^(?:{_CLI_FLAG})(?:\s+(?:{_CLI_FLAG}|{_CLI_ARG}))*$")
+_SPACED_CMP_OP = re.compile(r"\s(?:===|!==|==|!=|<=|>=|=~|~=|(?<!-)<(?!=|-)|(?<![-=])>(?!=))\s")
+_ASSERT_PREFIX = re.compile(r"^(?:assert\s+)?(?:not\s+|!\s*)?", re.IGNORECASE)
+_NUMERIC_LITERAL = re.compile(r"^(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)$")
+_QUOTED_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+_CODE_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CALL_SEGMENT_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*!?")
+_INLINE_COMPARISON = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<lhs>[A-Za-z_][A-Za-z0-9_.\[\]()]*(?:\([^()\n]*\))?)"
+    r"\s*(?:===|!==|==|!=|<=|>=|=~|~=)\s*"
+    r"(?P<rhs>[A-Za-z0-9_.\[\](){}\"'+-]+)"
+)
+_LABEL_LEAD = re.compile(
+    r"^(?:test\s+(?:case|name)|tests?|assertions?|cases?|specs?|checks?)\s*:\s*",
     re.IGNORECASE,
 )
 _HEADING = "proof"
@@ -201,6 +220,12 @@ _STATUS_COPULA_ADJS = (
     r"free\s+of\s+(?:errors?|failures?|issues?|regressions?)|"
     r"here|above|locally|in\s+ci|on\s+(?:my|the|a|local)\s+\w+)"
 )
+_STATUS_VERB_END = (
+    r"(?=\s*(?:$|[.,;:!?)\]]|"
+    r"(?:cleanly|properly|correctly|completely|fully|successfully|well|fine|ok|okay|"
+    r"locally|here|above|below|now|already|again|too|"
+    r"with|without|on|in|for|from|at|under|during|after|before|and|or|but|so|because|since)\b))"
+)
 _GENERIC_STATUS_CLAUSE = re.compile(
     r"^" + _GENERIC_SUBJECT +
     r"(?:\s+(?:on|in|for|from|of|with|during|under|at)\s+(?:[A-Za-z0-9_./'-]+\s+){0,4}[A-Za-z0-9_./'-]+)?"
@@ -213,7 +238,7 @@ _GENERIC_STATUS_CLAUSE = re.compile(
     r"|(?:\s+(?:have|has|had|can|could|will|would|should|all|also|already|just|still|now)){0,2}"
     r"\s+(?:is|are|was|were|be|been|stay(?:s|ed)?|remain(?:s|ed)?|look(?:s|ed)?|seem(?:s|ed)?|appear(?:s|ed)?)"
     r"\s+(?:all\s+)?(?:not\s+)?" + _STATUS_COPULA_ADJS +
-    r")\b",
+    r")" + _STATUS_VERB_END,
     re.IGNORECASE,
 )
 _SUBJECTLESS_STATUS_CLAUSE = re.compile(
@@ -226,7 +251,7 @@ _SUBJECTLESS_STATUS_CLAUSE = re.compile(
     r"without\s+(?:errors?|failures?|issues?|warnings?)|"
     r"in\s+(?:ci|local|prod|staging|dev|docker|github|actions)|"
     r"on\s+(?:my|the|a|our|local|ci)\s+\w+|at\s+all)\b))"
-    r"|looks?\s+(?:good|fine|great|ok|okay|clean|solid)|lgtm|sounds?\s+good|all\s+good|good\s+to\s+go|"
+    r"|looks?\s+(?:good|fine|great|ok|okay|clean|solid)|lgtm|sounds?\s+good|all\s+(?:good|set)|good\s+to\s+go|"
     r"ready\s+(?:to\s+(?:merge|ship|land|go)|for\s+review)\b|"
     r"(?:totally|very|pretty|super)\s+(?:good|fine|great|nice|awesome|clean|ok|okay|solid)|"
     r"(?:awesome|great|nice|perfect|sweet)(?:\s*$|\s+(?:on|in|locally|here)\b)"
@@ -249,7 +274,7 @@ _META_LEAD = re.compile(
 )
 _NON_ASSERTION_OBJECT_START = re.compile(
     r"^(?:on|in|at|locally|here|above|is|are|was|were|be|been|have|has|had|do|does|did|"
-    r"can|could|will|would|should|passed|failed|completed|finished|succeeded|ran|worked|looked)\b",
+    r"can|could|will|would|should|ran|worked|looked)\b",
     re.IGNORECASE,
 )
 _IRREGULAR_PARTICIPLES = (
@@ -287,6 +312,20 @@ _MODAL_PREDICATE = re.compile(
     r"(?:(?:be|have|still|also|only|always)\s+){0,2}([a-z]{2,})\b",
     re.IGNORECASE,
 )
+_COPULA_VALUE_PREDICATE = re.compile(
+    r"\b(?:is|are|was|were|remains?|stays?)\s+"
+    r"(?:(?:not|never|still|always|strictly|exactly|now|at\s+least|at\s+most)\s+){0,2}"
+    r"(?:"
+    r"\d+(?:\.\d+)?(?:%|ms|s|sec|secs|min|mins|h|hr|hrs|b|kb|mb|gb)?(?=\s|$|[.,;)\]])"
+    r"|(?:empty|non-empty|nonempty|blank|null|nil|none|undefined|nan|zero|true|false|"
+    r"valid|invalid|present|absent|missing|unique|distinct|identical|equal|"
+    r"readonly|read-only|disabled|enabled|active|inactive|expired|open|closed|"
+    r"locked|unlocked|public|private|unchanged|sorted|ordered|ascending|descending)\b"
+    r"|\"[^\"]+\"|'[^']+'"
+    r"|[A-Za-z0-9._-]+/[A-Za-z0-9._+-]+"
+    r")",
+    re.IGNORECASE,
+)
 _BEHAVIORAL_VERB = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|accept(?:s|ed|ing)?|block(?:s|ed|ing)?|"
@@ -301,10 +340,66 @@ _BEHAVIORAL_VERB = re.compile(
     r"sanitiz(?:e|es|ed|ing)|escap(?:e|es|ed|ing)|truncat(?:e|es|ed|ing)|normaliz(?:e|es|ed|ing)|"
     r"dedup(?:e|es|ed|ing|licat(?:e|es|ed|ing))|invalidat(?:e|es|ed|ing)|throttl(?:e|es|ed|ing)|"
     r"emit(?:s|ted|ting)?|revok(?:e|es|ed|ing)|rotat(?:e|es|ed|ing)|merg(?:e|es|ed|ing)|"
-    r"encod(?:e|es|ed|ing)|decod(?:e|es|ed|ing)|serializ(?:e|es|ed|ing)|deserializ(?:e|es|ed|ing)"
+    r"encod(?:e|es|ed|ing)|decod(?:e|es|ed|ing)|serializ(?:e|es|ed|ing)|deserializ(?:e|es|ed|ing)|"
+    r"grant(?:s|ed|ing)?|start(?:s|ed|ing)?|end(?:s|ed|ing)?|avoid(?:s|ed|ing)?|cap(?:s|ped|ping)?|"
+    r"creat(?:e|es|ed|ing)|add(?:s|ed|ing)?|remov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|"
+    r"updat(?:e|es|ed|ing)|set(?:s|ting)?|clear(?:s|ed|ing)?|reset(?:s|ting)?|"
+    r"writ(?:e|es|ing|ten)|wrote|read(?:s|ing)?|load(?:s|ed|ing)?|sav(?:e|es|ed|ing)|"
+    r"stor(?:e|es|ed|ing)|fetch(?:es|ed|ing)?|send(?:s|ing)?|sent|receiv(?:e|es|ed|ing)|"
+    r"contain(?:s|ed|ing)?|respond(?:s|ed|ing)?|default(?:s|ed|ing)?|trigger(?:s|ed|ing)?|"
+    r"yield(?:s|ed|ing)?|produc(?:e|es|ed|ing)|overwrit(?:e|es|ing|ten)|overwrote|"
+    r"overrid(?:e|es|ing|den)|overrode|replac(?:e|es|ed|ing)|equal(?:s|ed|ing)?|"
+    r"match(?:es|ed|ing)?|append(?:s|ed|ing)?|insert(?:s|ed|ing)?|extract(?:s|ed|ing)?|"
+    r"split(?:s|ting)?|join(?:s|ed|ing)?|wrap(?:s|ped|ping)?|cach(?:e|es|ed|ing)|"
+    r"evict(?:s|ed|ing)?|flush(?:es|ed|ing)?|log(?:s|ged|ging)?|record(?:s|ed|ing)?|"
+    r"count(?:s|ed|ing)?|format(?:s|ted|ting)?|render(?:s|ed|ing)?|open(?:s|ed|ing)?|"
+    r"clos(?:e|es|ed|ing)|map(?:s|ped|ping)?|rout(?:e|es|ed|ing)|dispatch(?:es|ed|ing)?|"
+    r"queu(?:e|es|ed|ing)|schedul(?:e|es|ed|ing)|cancel(?:s|ed|led|ing|ling)?|abort(?:s|ed|ing)?|"
+    r"sign(?:s|ed|ing)?|authenticat(?:e|es|ed|ing)|authoriz(?:e|es|ed|ing)|"
+    r"lock(?:s|ed|ing)?|unlock(?:s|ed|ing)?|commit(?:s|ted|ting)?|revert(?:s|ed|ing)?|"
+    r"migrat(?:e|es|ed|ing)|prun(?:e|es|ed|ing)|clean(?:s|ed|ing)|"
+    r"enabl(?:e|es|ed|ing)|disabl(?:e|es|ed|ing)|register(?:s|ed|ing)?|"
+    r"publish(?:es|ed|ing)?|propagat(?:e|es|ed|ing)|forward(?:s|ed|ing)?"
     r")(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
+_ENV_NOUNS = frozenset({
+    "machine", "machines", "laptop", "laptops", "mac", "macos", "osx", "macbook",
+    "linux", "ubuntu", "debian", "fedora", "alpine", "windows", "wsl", "pc",
+    "computer", "desktop", "workstation", "box", "host", "env", "environment",
+    "setup", "build", "builds", "pipeline", "pipelines", "workflow", "workflows",
+    "runner", "runners", "ci", "github", "actions", "docker", "container", "vm",
+    "staging", "prod", "dev", "remote",
+})
+_RUNNER_BINARIES = frozenset({
+    "pytest", "vitest", "jest", "mocha", "unittest", "rspec", "phpunit", "tox", "nox", "ctest",
+    "python", "python3", "uv", "pip", "npm", "npx", "yarn", "pnpm", "node", "cargo", "go",
+    "make", "bundle", "dotnet", "mvn", "gradle", "bazel", "sh", "bash",
+})
+_TEST_WRAPPER_CALLEES = frozenset({
+    "it", "test", "describe", "context", "specify", "case", "spec", "suite",
+})
+_ASSERTION_CALLEES = frozenset({
+    "assert", "check", "verify", "expect", "ensure", "confirm",
+})
+_IDENTITY_SENTINELS = frozenset({
+    "none", "true", "false", "null", "undefined", "empty",
+})
+_CODE_LITERAL_OR_GENERIC = frozenset({
+    "true", "false", "none", "null", "undefined", "nil", "nan",
+    "all", "everything", "nothing", "something", "anything",
+    "it", "this", "that", "they", "them", "both", "each", "every",
+    "ok", "okay", "green", "good", "fine", "great", "nice", "awesome",
+    "clean", "done", "ready", "pass", "passed", "passing",
+    "fail", "failed", "failing", "success", "succeeded", "working", "works",
+    "verified", "checked", "tested", "covered", "local", "locally", "ci",
+})
+_MEMBERSHIP_NON_CODE_LHS = _CODE_LITERAL_OR_GENERIC | frozenset({
+    "ran", "run", "running", "executed", "completed", "finished",
+})
+_MEMBERSHIP_NON_CODE_RHS = _CODE_LITERAL_OR_GENERIC | _ENV_NOUNS | frozenset({
+    "here", "above", "below",
+})
 _SHARED_FILLER = frozenset({
     "assert", "asserts", "asserting", "assertion", "assertions",
     "check", "checks", "checking", "verify", "verifies", "verifying",
@@ -334,7 +429,7 @@ _SHARED_FILLER = frozenset({
     "from", "by", "in", "for", "with", "without", "per", "as", "of", "on", "to", "at",
     "into", "out", "up", "over", "under", "about", "through",
     "the", "this", "that", "these", "those", "it", "its", "they", "them", "their",
-    "we", "our", "us", "my", "me", "you", "your",
+    "i", "we", "our", "us", "my", "me", "you", "your",
     "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
     "has", "have", "had", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
     "and", "or", "but", "nor", "not", "no", "if", "when", "while", "where",
@@ -628,11 +723,13 @@ def _parse_section(body: str) -> _ProofSection:
                 for child in token.children or ():
                     if _is_command_span(child, entry_id_span):
                         codes += 1
-                        non_id_codes.append(_CodeSpan(child.content, bool(_CODE_CUE_PREFIX.search(prev_text))))
+                        non_id_codes.append(_CodeSpan(child.content, bool(_CUE_PREFIX.search(prev_text))))
                         prev_text = ""
                     elif child.type == "text":
                         prev_text += child.content
-                    elif child.type in ("softbreak", "hardbreak", "code_inline"):
+                    elif child.type == "softbreak":
+                        prev_text += " "
+                    elif child.type in ("hardbreak", "code_inline"):
                         prev_text = ""
                 inline_str = _inline_text(token)
                 text.append(inline_str)
@@ -753,7 +850,7 @@ def _extract_shared_assertion(
         return bare.group(0)
     for quoted in _QUOTED_TITLE.finditer(prose):
         title = next(group for group in quoted.groups() if group is not None).strip()
-        preceded = bool(_QUOTED_CUE_PREFIX.search(prose[:quoted.start()]))
+        preceded = bool(_CUE_PREFIX.search(prose[:quoted.start()]))
         if _quoted_title_assertion(title, preceded):
             return title
     for clause in _PROSE_CLAUSE.split(prose):
@@ -769,46 +866,72 @@ def _code_span_assertion(code: str, preceded_by_cue: bool) -> str:
         return ""
     if _BARE_TEST_OR_FILE.search(stripped):
         return stripped
-    words = _substantive_words(stripped)
+    if _is_flag_only(stripped) or _is_runner_command(stripped):
+        return ""
+    if _is_code_assertion_expr(stripped):
+        return stripped
+    if _is_run_status_clause(stripped):
+        return ""
     if not any(char.isspace() for char in stripped):
-        if stripped.startswith("-"):
-            return ""
-        if (_IDENT_SEP.search(stripped) or _CAMEL_CASE.search(stripped) or stripped.endswith("()")) and words:
+        if (_IDENT_SEP.search(stripped) or _CAMEL_CASE.search(stripped) or stripped.endswith("()")) and _substantive_words(stripped):
             return stripped
-        if preceded_by_cue and words:
-            return stripped
+    if _is_env_or_generic_phrase(stripped):
         return ""
-    if _is_runner_command(stripped):
-        return ""
-    return stripped if _prose_assertion(stripped) else ""
+    if _prose_assertion(stripped):
+        return stripped
+    if preceded_by_cue and _domain_words(stripped):
+        return stripped
+    return ""
 
 
 def _quoted_title_assertion(title: str, preceded_by_cue: bool = False) -> bool:
-    if not title or _is_runner_command(title) or _is_run_status_clause(title) or _ENV_ONLY_PHRASE.match(title):
+    if not title or _is_flag_only(title) or _is_runner_command(title):
         return False
-    if _BARE_TEST_OR_FILE.search(title) or _prose_assertion(title):
+    if _BARE_TEST_OR_FILE.search(title) or _is_code_assertion_expr(title):
         return True
-    return preceded_by_cue and bool(_substantive_words(title))
+    if _is_run_status_clause(title) or _is_env_or_generic_phrase(title):
+        return False
+    if _prose_assertion(title):
+        return True
+    return preceded_by_cue and bool(_domain_words(title))
 
 
 def _prose_assertion(clause: str) -> str:
-    cleaned = clause.strip(" \t\r\n:,-—–()[]\"'“”")
-    if not cleaned or _is_runner_command(cleaned) or _is_run_status_clause(cleaned) or _ENV_ONLY_PHRASE.match(cleaned):
+    cleaned = _trim_clause(clause)
+    if not cleaned:
+        return ""
+    label = _LABEL_LEAD.match(cleaned)
+    if label is not None:
+        obj = _trim_clause(cleaned[label.end():])
+        if not obj or _is_flag_only(obj) or _is_runner_command(obj):
+            return ""
+        if _BARE_TEST_OR_FILE.search(obj) or _is_code_assertion_expr(obj):
+            return obj
+        if _is_run_status_clause(obj) or _is_env_or_generic_phrase(obj):
+            return ""
+        return obj
+    if _is_flag_only(cleaned) or _is_runner_command(cleaned):
+        return ""
+    if _is_code_assertion_expr(cleaned):
+        return cleaned
+    if _COLON_SPLIT.search(cleaned):
+        for part in _COLON_SPLIT.split(cleaned):
+            found = _prose_assertion(part)
+            if found:
+                return found
+        return ""
+    if _is_run_status_clause(cleaned) or _is_env_or_generic_phrase(cleaned):
         return ""
     meta = _META_LEAD.match(cleaned)
     if meta is not None:
-        obj = cleaned[meta.end():].strip(" \t\r\n:,-—–()[]\"'“”")
-        if (
-            not obj
-            or _NON_ASSERTION_OBJECT_START.match(obj)
-            or _is_runner_command(obj)
-            or _is_run_status_clause(obj)
-            or _ENV_ONLY_PHRASE.match(obj)
-        ):
+        obj = _trim_clause(cleaned[meta.end():])
+        if not obj or _NON_ASSERTION_OBJECT_START.match(obj) or _is_flag_only(obj) or _is_runner_command(obj):
             return ""
-        if _substantive_words(obj):
+        if _is_code_assertion_expr(obj):
             return obj
-        return ""
+        if _is_run_status_clause(obj) or _is_env_or_generic_phrase(obj):
+            return ""
+        return obj
     for passive in _PASSIVE_PREDICATE.finditer(cleaned):
         participle = passive.group(1).lower()
         if participle not in _STATUS_PARTICIPLES and participle not in _SHARED_FILLER:
@@ -819,10 +942,16 @@ def _prose_assertion(clause: str) -> str:
         if verb not in _OUTCOME_VERBS and verb not in _SHARED_FILLER:
             if _has_domain_subject(cleaned[:modal.start()]):
                 return cleaned
+    for copula in _COPULA_VALUE_PREDICATE.finditer(cleaned):
+        if _has_domain_subject(cleaned[:copula.start()]):
+            return cleaned
+    for comp in _INLINE_COMPARISON.finditer(cleaned):
+        if _has_code_identifier(comp.group("lhs")) or _has_code_identifier(comp.group("rhs")):
+            return cleaned
     behavioral = _BEHAVIORAL_VERB.search(cleaned)
     if behavioral is not None:
         verb_word = behavioral.group(0).lower()
-        if any(word != verb_word for word in _substantive_words(cleaned)):
+        if any(word != verb_word for word in _domain_words(cleaned)):
             return cleaned
     fail_match = _DOMAIN_FAIL_VERB.search(cleaned)
     if fail_match is not None and _has_domain_subject(cleaned[:fail_match.start()]):
@@ -830,8 +959,296 @@ def _prose_assertion(clause: str) -> str:
     return ""
 
 
+def _matching_quote(text: str, start: int) -> int:
+    quote = text[start]
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index
+        index += 1
+    return -1
+
+
+def _matching_close(text: str, start: int) -> int:
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    closer = pairs[text[start]]
+    depth = 0
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char in ("\"", "'"):
+            end_quote = _matching_quote(text, index)
+            if end_quote == -1:
+                return -1
+            index = end_quote + 1
+            continue
+        if char == text[start]:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def _unmatched_closer(text: str, opener: str, closer: str) -> bool:
+    depth = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in ("\"", "'"):
+            end_quote = _matching_quote(text, index)
+            if end_quote == -1:
+                return False
+            index = end_quote + 1
+            continue
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+        index += 1
+    return depth < 0
+
+
+def _trim_clause(clause: str) -> str:
+    text = clause.strip(" \t\r\n:,-—–")
+    while text:
+        if len(text) >= 2 and (
+            (text[0] == "(" and _matching_close(text, 0) == len(text) - 1)
+            or (text[0] == "[" and _matching_close(text, 0) == len(text) - 1)
+            or (text[0] in ("\"", "'") and _matching_quote(text, 0) == len(text) - 1)
+            or (text[0] == "“" and text[-1] == "”" and "”" not in text[1:-1])
+        ):
+            text = text[1:-1].strip(" \t\r\n:,-—–")
+            continue
+        if text[0] in ("(", "[") and _matching_close(text, 0) == -1:
+            text = text[1:].strip(" \t\r\n:,-—–")
+            continue
+        if text[-1] == ")" and _unmatched_closer(text, "(", ")"):
+            text = text[:-1].strip(" \t\r\n:,-—–")
+            continue
+        if text[-1] == "]" and _unmatched_closer(text, "[", "]"):
+            text = text[:-1].strip(" \t\r\n:,-—–")
+            continue
+        break
+    return text
+
+
+def _split_top_level(
+    text: str,
+    operators: tuple[str, ...],
+    *,
+    case_insensitive: bool = False,
+    skip_tokens: tuple[str, ...] = (),
+) -> list[str] | None:
+    haystack = text.lower() if case_insensitive else text
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char in ("\"", "'"):
+            end_quote = _matching_quote(text, index)
+            if end_quote == -1:
+                return None
+            index = end_quote + 1
+            continue
+        if char in "([{":
+            depth += 1
+            index += 1
+            continue
+        if char in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+            index += 1
+            continue
+        if depth == 0:
+            skipped = next((tok for tok in skip_tokens if haystack.startswith(tok, index)), None)
+            if skipped is not None:
+                index += len(skipped)
+                continue
+            matched = next((op for op in operators if haystack.startswith(op, index)), None)
+            if matched is not None:
+                parts.append(text[start:index])
+                index += len(matched)
+                start = index
+                continue
+        index += 1
+    if depth != 0:
+        return None
+    parts.append(text[start:])
+    return parts
+
+
+def _has_code_identifier(operand: str) -> bool:
+    unquoted = _QUOTED_LITERAL.sub(" ", operand)
+    return any(tok.lower() not in _CODE_LITERAL_OR_GENERIC for tok in _CODE_IDENT.findall(unquoted))
+
+
+def _is_simple_operand(expr: str) -> bool:
+    text = expr.strip()
+    if text.startswith(("not ", "!", "-", "+", "~")):
+        text = text[4:].strip() if text.startswith("not ") else text[1:].strip()
+    if not text:
+        return False
+    if text[0] in ("\"", "'"):
+        return _matching_quote(text, 0) == len(text) - 1
+    if _NUMERIC_LITERAL.fullmatch(text):
+        return True
+    if text[0] in "([{":
+        return _matching_close(text, 0) == len(text) - 1
+    first = _CODE_IDENT.match(text)
+    if first is None:
+        return False
+    index = first.end()
+    if index < len(text) and text[index] == "!":
+        index += 1
+    while index < len(text):
+        char = text[index]
+        if char in "([":
+            end = _matching_close(text, index)
+            if end == -1:
+                return False
+            index = end + 1
+        elif char == "." or text.startswith("?.", index):
+            index += 2 if text.startswith("?.", index) else 1
+            nxt = _CODE_IDENT.match(text, index)
+            if nxt is None:
+                return False
+            index = nxt.end()
+            if index < len(text) and text[index] == "!":
+                index += 1
+        else:
+            return False
+    return True
+
+
+def _is_code_operand(expr: str) -> bool:
+    text = expr.strip()
+    if not text:
+        return False
+    if _is_simple_operand(text):
+        return True
+    parts = _split_top_level(text, (" // ", " + ", " - ", " * ", " / ", " % ", " | ", " & "))
+    return parts is not None and len(parts) > 1 and all(_is_simple_operand(part) for part in parts)
+
+
+def _split_call_chain(text: str) -> list[tuple[str, str]] | None:
+    segments: list[tuple[str, str]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        ident = _CALL_SEGMENT_IDENT.match(text, index)
+        if ident is None:
+            return None
+        callee = ident.group(0)
+        index = ident.end()
+        if index >= length or text[index] != "(":
+            return None
+        close = _matching_close(text, index)
+        if close == -1:
+            return None
+        segments.append((callee, text[index + 1:close]))
+        index = close + 1
+        if index < length:
+            if text[index] != ".":
+                return None
+            index += 1
+            if index >= length:
+                return None
+    return segments if segments else None
+
+
+def _is_call_expr(text: str) -> bool:
+    segments = _split_call_chain(text)
+    if not segments:
+        return False
+    if len(segments) == 1:
+        callee, args = segments[0]
+        base = callee.rstrip("!").lower()
+        if base in _RUNNER_BINARIES:
+            return False
+        if base in _TEST_WRAPPER_CALLEES:
+            stripped_args = args.strip()
+            quoted = _QUOTED_TITLE.match(stripped_args)
+            if quoted is not None:
+                title = next(group for group in quoted.groups() if group is not None).strip()
+                return _quoted_title_assertion(title, preceded_by_cue=True)
+            return bool(stripped_args) and not _is_run_status_clause(stripped_args) and bool(_domain_words(stripped_args))
+        if base in _CODE_LITERAL_OR_GENERIC or base in _SHARED_FILLER:
+            stripped_args = args.strip()
+            if not stripped_args:
+                return False
+            if _is_code_assertion_expr(stripped_args):
+                return True
+            return base in _ASSERTION_CALLEES and _is_code_operand(stripped_args) and _has_code_identifier(stripped_args)
+        if base in _ENV_NOUNS and not args.strip():
+            return False
+        return True
+    first_base = segments[0][0].rstrip("!").lower()
+    return first_base not in _RUNNER_BINARIES and any(
+        _has_code_identifier(callee) or _has_code_identifier(args)
+        for callee, args in segments
+    )
+
+
+def _is_code_assertion_expr(text: str) -> bool:
+    expr = text.strip()
+    if not expr:
+        return False
+    while len(expr) >= 2 and expr[0] == "(" and _matching_close(expr, 0) == len(expr) - 1:
+        expr = expr[1:-1].strip()
+    stripped = _ASSERT_PREFIX.sub("", expr, count=1).strip()
+    if stripped != expr:
+        return _is_code_assertion_expr(stripped)
+    logical = _split_top_level(expr, (" and ", " or ", " && ", " || "), case_insensitive=True)
+    if logical is not None and len(logical) > 1:
+        return any(_is_code_assertion_expr(part) for part in logical) and all(
+            _is_code_assertion_expr(part) or (_is_code_operand(part) and _has_code_identifier(part))
+            for part in logical
+        )
+    comparison = _split_top_level(
+        expr,
+        ("===", "!==", "==", "!=", "<=", ">=", "=~", "~=", "<", ">"),
+        skip_tokens=("->", "=>", "<-"),
+    )
+    if comparison is not None and len(comparison) > 1:
+        return all(_is_code_operand(part) for part in comparison) and any(_has_code_identifier(part) for part in comparison)
+    identity = _split_top_level(expr, (" is not ", " is "), case_insensitive=True)
+    if identity is not None and len(identity) == 2:
+        lhs, rhs = identity[0].strip(), identity[1].strip()
+        return _is_code_operand(lhs) and _has_code_identifier(lhs) and rhs.lower() in _IDENTITY_SENTINELS
+    membership = _split_top_level(expr, (" not in ", " in "), case_insensitive=True)
+    if membership is not None and len(membership) == 2:
+        lhs, rhs = membership[0].strip(), membership[1].strip()
+        return (
+            _is_code_operand(lhs)
+            and _is_code_operand(rhs)
+            and lhs.lower() not in _MEMBERSHIP_NON_CODE_LHS
+            and rhs.lower() not in _MEMBERSHIP_NON_CODE_RHS
+            and (_has_code_identifier(lhs) or _has_code_identifier(rhs))
+        )
+    return _is_call_expr(expr)
+
+
+def _is_flag_only(text: str) -> bool:
+    return _FLAG_ONLY.match(text) is not None and _SPACED_CMP_OP.search(text) is None
+
+
+def _is_env_or_generic_phrase(text: str) -> bool:
+    return _ENV_ONLY_PHRASE.match(text) is not None or not _domain_words(text)
+
+
 def _has_domain_subject(subject: str) -> bool:
-    if _substantive_words(subject):
+    if _domain_words(subject):
         return True
     return any(word in _DOMAIN_OVERLAP_NOUNS for word in _WORD_PART.findall(subject.lower()))
 
@@ -861,6 +1278,10 @@ def _substantive_words(text: str) -> list[str]:
         word for word in _WORD_PART.findall(split)
         if len(word) >= 2 and any(char.isalpha() for char in word) and word not in _SHARED_FILLER
     ]
+
+
+def _domain_words(text: str) -> list[str]:
+    return [word for word in _substantive_words(text) if word not in _ENV_NOUNS]
 
 
 def _parse_with_raw_output(body: str) -> list[Token]:
