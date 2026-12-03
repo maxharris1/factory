@@ -39,12 +39,14 @@ FACTORY_BODY = json.dumps(
 
 
 def response(status: int, body: str = "{}", **headers: object) -> GhResult:
-    reason = {200: "OK", 403: "Forbidden", 429: "Too Many Requests"}[status]
+    reason = {200: "OK", 304: "Not Modified", 403: "Forbidden", 429: "Too Many Requests"}[status]
     lines = [f"HTTP/2.0 {status} {reason}"]
     lines += [f"{name.replace('_', '-')}: {value}" for name, value in headers.items()]
     stdout = "\r\n".join(lines) + "\r\n\r\n" + body
     if status == 200:
         return GhResult(0, stdout, "")
+    if status == 304:
+        return GhResult(1, stdout, "gh: HTTP 304")
     return GhResult(1, stdout, f"gh: API rate limit exceeded (HTTP {status})")
 
 
@@ -88,6 +90,12 @@ class Quota:
             return self.factory.pop(0)
         if any("/check-runs" in part for part in call):
             return self.checks.pop(0)
+        if "graphql" in call:
+            return GhResult(
+                0,
+                json.dumps({"data": {"repository": {"p7": {"state": "OPEN"}}}}),
+                "",
+            )
         return GhResult(0, "[]", "")
 
     def read_factory(self) -> None:
@@ -525,16 +533,15 @@ def test_pace(window: RateWindow | None, billed: int, expected: Pacing) -> None:
     assert 30.0 <= got.interval_seconds <= MAX_POLL_INTERVAL_SECONDS
 
 
-def seen(quota: Quota, remaining: int, reset_in: float = 900) -> None:
-    quota.factory.append(
-        response(
-            200,
-            FACTORY_BODY,
-            X_RateLimit_Limit=5000,
-            X_RateLimit_Remaining=remaining,
-            X_RateLimit_Reset=int(WALL + reset_in),
-        )
-    )
+def seen(quota: Quota, remaining: int, reset_in: float = 900, etag: str | None = None) -> None:
+    headers: dict[str, object] = {
+        "X_RateLimit_Limit": 5000,
+        "X_RateLimit_Remaining": remaining,
+        "X_RateLimit_Reset": int(WALL + reset_in),
+    }
+    if etag is not None:
+        headers["ETag"] = etag
+    quota.factory.append(response(200, FACTORY_BODY, **headers))
     quota.read_factory()
 
 
@@ -647,3 +654,264 @@ def test_fresh_ticket_reads_stop_at_the_floor_when_only_some_responses_carry_hea
 
     assert left[0] >= RATE_PAUSE_REMAINING
     assert source.pacing(30.0, 1, 0.0) == pace(window(left[0], 900), WALL, 30.0, 1, 0.0)
+
+
+def test_fresh_200_report_supersedes_earlier_unbilled_connection_failure() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.pull_head("acme/widgets", "7")
+
+    quota.source.gh_runner = quota.run
+    quota.wall += 61
+    seen(quota, RATE_PAUSE_REMAINING + 1)
+
+    assert quota.source.pacing(30.0, 1, 0.0) == pace(
+        window(RATE_PAUSE_REMAINING + 1, 900), quota.wall, 30.0, 1, 0.0
+    )
+    quota.comments()
+
+
+def test_fresh_304_report_supersedes_earlier_unbilled_connection_failure() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2, etag='"v1"')
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.pull_head("acme/widgets", "7")
+
+    quota.source.gh_runner = quota.run
+    quota.wall += 61
+    quota.factory.append(
+        response(
+            304,
+            "",
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=RATE_PAUSE_REMAINING + 2,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    quota.read_factory()
+
+    quota.comments()
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def test_fresh_report_after_failed_write_supersedes_unbilled_write_estimate() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.post_issue_comment("acme/widgets", 7, "hello")
+
+    quota.source.gh_runner = quota.run
+    quota.wall += 61
+    seen(quota, RATE_PAUSE_REMAINING + 1)
+
+    quota.comments()
+
+
+def test_fresh_rate_limit_probe_after_failed_write_supersedes_unbilled_write_estimate() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 2)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.post_issue_comment("acme/widgets", 7, "hello")
+
+    quota.source.gh_runner = quota.run
+    quota.probe = GhResult(
+        0,
+        json.dumps(
+            {
+                "resources": {
+                    "core": {
+                        "limit": 5000,
+                        "remaining": RATE_PAUSE_REMAINING + 2,
+                        "reset": int(WALL + 900),
+                    }
+                }
+            }
+        ),
+        "",
+    )
+    quota.source._probe_rate_window(None)
+
+    quota.comments()
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def test_fresh_report_supersedes_prior_failure_while_charging_concurrent_headerless_read() -> None:
+    quota = Quota()
+    seen(quota, RATE_PAUSE_REMAINING + 3)
+    quota.source.begin_cycle()
+    quota.source.gh_runner = lambda argv, timeout: GhResult(
+        1, "", "error connecting to api.github.com", replayed=False
+    )
+    with pytest.raises(GitHubAdapterError):
+        quota.source.github.pull_head("acme/widgets", "7")
+
+    quota.wall += 61
+    quota.factory.append(
+        response(
+            200,
+            FACTORY_BODY,
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=RATE_PAUSE_REMAINING + 2,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+
+    report_sent = threading.Event()
+    plain_sent = threading.Event()
+    report_charged = threading.Event()
+    report_observed = threading.Event()
+    pull_json = json.dumps({"head": {"sha": SHA}})
+
+    def racing_runner(argv, timeout):
+        if any("/contents/factory.md" in part for part in argv):
+            report_sent.set()
+            assert plain_sent.wait(5), "headerless read was never sent"
+            result = quota.run(argv, timeout)
+            report_charged.set()
+            return result
+        if any("/pulls/8" in part for part in argv):
+            plain_sent.set()
+            assert report_charged.wait(5), "reporting read never reached the server"
+            assert report_observed.wait(5), "reporting read never finished"
+            return GhResult(0, pull_json, "")
+        return quota.run(argv, timeout)
+
+    quota.source.gh_runner = racing_runner
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            report_sent.set()
+            plain_sent.set()
+            report_charged.set()
+            report_observed.set()
+
+    report_thread = threading.Thread(target=run_worker, args=(quota.read_factory,))
+    plain_thread = threading.Thread(
+        target=run_worker, args=(lambda: quota.source.github.pull_head("acme/widgets", "8"),)
+    )
+    report_thread.start()
+    assert report_sent.wait(5), "reporting read never started"
+    plain_thread.start()
+    report_thread.join(5)
+    assert not report_thread.is_alive(), "reporting read hung"
+    report_observed.set()
+    plain_thread.join(5)
+    assert not plain_thread.is_alive(), "headerless read hung"
+    assert not errors, errors
+
+    quota.source.gh_runner = quota.run
+    quota.comments()
+    with pytest.raises(QuotaDeferred):
+        quota.comments()
+
+
+def test_cycle_end_reports_core_after_304_matches_headerless_estimate() -> None:
+    quota = Quota()
+    clock = CycleClock(wall=lambda: quota.wall, monotonic=lambda: quota.mono)
+    quota.source.cycle_clock = clock
+
+    clock.start()
+    quota.source.begin_cycle()
+    seen(quota, 1200, reset_in=900, etag='"v1"')
+    quota.comments()
+    first_line = clock.end()
+    assert first_line.endswith("; core 1199/5000 resets 15m"), first_line
+
+    quota.wall += 61
+    quota.mono += 61
+    clock.start()
+    quota.source.begin_cycle()
+    quota.factory.append(
+        response(
+            304,
+            "",
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=1199,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    quota.read_factory()
+    second_line = clock.end()
+    assert second_line.endswith("; core 1199/5000 resets 14m"), second_line
+
+
+def test_cycle_end_reports_core_after_unchanged_304_in_next_cycle() -> None:
+    quota = Quota()
+    clock = CycleClock(wall=lambda: quota.wall, monotonic=lambda: quota.mono)
+    quota.source.cycle_clock = clock
+
+    clock.start()
+    quota.source.begin_cycle()
+    seen(quota, 1200, reset_in=900, etag='"v1"')
+    first_line = clock.end()
+    assert first_line.endswith("; core 1200/5000 resets 15m"), first_line
+
+    quota.wall += 61
+    quota.mono += 61
+    clock.start()
+    quota.source.begin_cycle()
+    quota.factory.append(
+        response(
+            304,
+            "",
+            X_RateLimit_Limit=5000,
+            X_RateLimit_Remaining=1200,
+            X_RateLimit_Reset=int(WALL + 900),
+        )
+    )
+    quota.read_factory()
+    second_line = clock.end()
+    assert second_line.endswith("; core 1200/5000 resets 14m"), second_line
+
+
+def test_cycle_end_reports_core_after_unchanged_rate_limit_probe_in_next_cycle() -> None:
+    quota = Quota()
+    clock = CycleClock(wall=lambda: quota.wall, monotonic=lambda: quota.mono)
+    quota.source.cycle_clock = clock
+
+    clock.start()
+    quota.source.begin_cycle()
+    seen(quota, 1200, reset_in=900)
+    first_line = clock.end()
+    assert first_line.endswith("; core 1200/5000 resets 15m"), first_line
+
+    quota.wall += 61
+    quota.mono += 61
+    clock.start()
+    quota.source.begin_cycle()
+    quota.probe = GhResult(
+        0,
+        json.dumps(
+            {"resources": {"core": {"limit": 5000, "remaining": 1200, "reset": int(WALL + 900)}}}
+        ),
+        "",
+    )
+    quota.source._probe_rate_window(None)
+    quota.source.github.pull_states("acme/widgets", ["7"])
+    second_line = clock.end()
+    assert second_line.endswith("; core 1200/5000 resets 14m"), second_line

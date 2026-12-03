@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -14,7 +15,7 @@ import pytest
 
 from lib.dispatch.cycle_clock import CycleClock
 from lib.github_actions import GhResult
-from lib.poll_source import LivePollSource, PollCycleError
+from lib.poll_source import LivePollSource, PollCycleError, QuotaDeferred, RATE_PAUSE_REMAINING
 from tests.test_live_poll import FACTORY, FakeGh, config, open_pull, ready_comment
 
 WALL = 1_800_000_000.0
@@ -394,16 +395,131 @@ def _quota_race(
     return clock.end(), remaining
 
 
-@pytest.mark.parametrize("seed_window", [False, True])
-def test_a_headerless_read_sent_after_a_reporting_read_but_charged_first_is_not_double_charged(
-    seed_window: bool,
-) -> None:
+def test_a_headerless_read_sent_after_a_reporting_read_but_charged_first_is_not_double_charged() -> None:
     line, remaining = _quota_race(
-        seed_window=seed_window,
+        seed_window=True,
         report_not_modified=False,
         headerless_charged_first=True,
     )
     assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+
+
+def test_unseeded_headerless_read_charged_first_is_conservative_and_reconciles_on_next_report() -> None:
+    repos = ("acme/report", "acme/plain")
+    cfg = multi_project_config(repos)
+    projects = {project.repo: project for project in cfg.projects}
+    now = [WALL]
+    reset = int(WALL) + 600
+    body = FACTORY.format(tickets="github", ship="merge")
+    factory_json = json.dumps(
+        {"encoding": "base64", "content": base64.b64encode(body.encode()).decode()}
+    )
+    factory_etag = f'"{hashlib.sha1(factory_json.encode()).hexdigest()}"'
+    pull_json = json.dumps({"head": {"sha": "a" * 40}})
+
+    lock = threading.Lock()
+    remaining = 5000
+    report_sent = threading.Event()
+    plain_sent = threading.Event()
+    plain_charged = threading.Event()
+    report_observed = threading.Event()
+    racing = True
+
+    def rate_lines(left: int) -> str:
+        return (
+            f"x-ratelimit-limit: 5000\n"
+            f"x-ratelimit-remaining: {left}\n"
+            f"x-ratelimit-reset: {reset}\n"
+        )
+
+    def runner(argv: list[str], timeout: float) -> GhResult:
+        nonlocal remaining
+        endpoint = next(part for part in argv if part.startswith("repos/"))
+        if endpoint == "repos/acme/report/contents/factory.md":
+            if not racing:
+                with lock:
+                    left = remaining
+                if f"If-None-Match: {factory_etag}" in argv:
+                    return GhResult(
+                        1,
+                        f"HTTP/2.0 304 Not Modified\n{rate_lines(left)}\n",
+                        "gh: HTTP 304\n",
+                    )
+                return GhResult(
+                    0,
+                    f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                    "",
+                )
+            report_sent.set()
+            assert plain_sent.wait(5), "headerless read was never sent"
+            assert plain_charged.wait(5), "headerless read never reached the server"
+            with lock:
+                remaining -= 1
+                left = remaining
+            return GhResult(
+                0,
+                f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                "",
+            )
+        if endpoint == "repos/acme/plain/pulls/1":
+            plain_sent.set()
+            with lock:
+                remaining -= 1
+            plain_charged.set()
+            assert report_observed.wait(5), "reporting read never finished"
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected endpoint {endpoint}")
+
+    poller = LivePollSource(
+        cfg, gh_runner=runner, read_workers=2, wall=lambda: now[0], sleep=lambda _: None
+    )
+    clock = CycleClock(wall=lambda: now[0], monotonic=lambda: 0.0)
+    poller.cycle_clock = clock
+    clock.start()
+    poller.begin_cycle()
+
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            report_sent.set()
+            plain_sent.set()
+            plain_charged.set()
+            report_observed.set()
+
+    report_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.factory_context(projects["acme/report"]),)
+    )
+    plain_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.github.pull_head("acme/plain", "1"),)
+    )
+    with clock.phase("github-candidates"):
+        report_thread.start()
+        assert report_sent.wait(5), "reporting read never started"
+        plain_thread.start()
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting read hung"
+        report_observed.set()
+        plain_thread.join(5)
+        assert not plain_thread.is_alive(), "headerless read hung"
+    assert not errors, errors
+
+    line = clock.end()
+    match = re.search(r"; core (\d+)/5000 resets 10m$", line)
+    assert match is not None, line
+    assert int(match.group(1)) <= remaining
+
+    racing = False
+    now[0] += 61
+    clock.start()
+    poller.begin_cycle()
+    with clock.phase("github-candidates"):
+        poller.factory_context(projects["acme/report"])
+    reconciled = clock.end()
+    assert reconciled.endswith(f"; core {remaining}/5000 resets 9m"), reconciled
 
 
 def test_a_headerless_read_sent_after_a_304_read_but_charged_first_is_not_double_charged() -> None:
@@ -415,17 +531,177 @@ def test_a_headerless_read_sent_after_a_304_read_but_charged_first_is_not_double
     assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
 
 
+@pytest.mark.parametrize("seed_window", [False, True])
 @pytest.mark.parametrize("headerless_sent_first", [True, False])
 def test_a_concurrent_headerless_read_charged_after_a_reporting_read_is_still_charged(
-    headerless_sent_first: bool,
+    seed_window: bool, headerless_sent_first: bool
 ) -> None:
     line, remaining = _quota_race(
-        seed_window=True,
+        seed_window=seed_window,
         report_not_modified=False,
         headerless_charged_first=False,
         headerless_sent_first=headerless_sent_first,
     )
     assert line.endswith(f"; core {remaining}/5000 resets 10m"), line
+
+
+def _floor_overlap_race(
+    *,
+    headerless_sent_first: bool = False,
+    headerless_finishes_first: bool = False,
+    prior_expired_window: bool = False,
+    concurrent_write: bool = False,
+) -> None:
+    repos = ("acme/seed", "acme/report", "acme/plain")
+    cfg = multi_project_config(repos)
+    projects = {project.repo: project for project in cfg.projects}
+    now = [WALL]
+    reset = [int(WALL) + 600]
+    body = FACTORY.format(tickets="github", ship="merge")
+    factory_json = json.dumps(
+        {"encoding": "base64", "content": base64.b64encode(body.encode()).decode()}
+    )
+    factory_etag = f'"{hashlib.sha1(factory_json.encode()).hexdigest()}"'
+    pull_json = json.dumps({"head": {"sha": "a" * 40}})
+
+    lock = threading.Lock()
+    remaining = 100 if prior_expired_window else RATE_PAUSE_REMAINING + 2
+    first_sent = threading.Event()
+    second_sent = threading.Event()
+    other_may_charge = threading.Event()
+    report_observed = threading.Event()
+    other_finished = threading.Event()
+
+    def rate_lines(left: int) -> str:
+        return (
+            f"x-ratelimit-limit: 5000\n"
+            f"x-ratelimit-remaining: {left}\n"
+            f"x-ratelimit-reset: {reset[0]}\n"
+        )
+
+    def runner(argv: list[str], timeout: float) -> GhResult:
+        nonlocal remaining
+        endpoint = next(part for part in argv if part.startswith("repos/"))
+        if endpoint == "repos/acme/seed/contents/factory.md":
+            with lock:
+                remaining -= 1
+                left = remaining
+            return GhResult(
+                0,
+                f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                "",
+            )
+        if endpoint == "repos/acme/report/contents/factory.md":
+            if headerless_sent_first:
+                second_sent.set()
+            else:
+                first_sent.set()
+                assert second_sent.wait(5), "overlapping call was never sent"
+            with lock:
+                remaining -= 1
+                left = remaining
+            other_may_charge.set()
+            if headerless_finishes_first:
+                assert other_finished.wait(5), "headerless read never finished"
+            return GhResult(
+                0,
+                f"HTTP/2.0 200 OK\nETag: {factory_etag}\n{rate_lines(left)}\n{factory_json}",
+                "",
+            )
+        if endpoint in ("repos/acme/plain/pulls/1", "repos/acme/plain/issues/1/comments"):
+            if headerless_sent_first:
+                first_sent.set()
+                assert second_sent.wait(5), "reporting read was never sent"
+            else:
+                second_sent.set()
+            assert other_may_charge.wait(5), "reporting read never reached the server"
+            with lock:
+                remaining -= 1
+            if not headerless_finishes_first:
+                assert report_observed.wait(5), "reporting read never finished"
+            return GhResult(0, "{}" if concurrent_write else pull_json, "")
+        if endpoint == "repos/acme/plain/pulls/2":
+            with lock:
+                remaining -= 1
+            return GhResult(0, pull_json, "")
+        raise AssertionError(f"unexpected endpoint {endpoint}")
+
+    poller = LivePollSource(
+        cfg, gh_runner=runner, read_workers=2, wall=lambda: now[0], sleep=lambda _: None
+    )
+    if prior_expired_window:
+        poller.begin_cycle()
+        poller.factory_context(projects["acme/seed"])
+        now[0] = WALL + 700
+        reset[0] = int(now[0]) + 600
+        remaining = RATE_PAUSE_REMAINING + 2
+
+    poller.begin_cycle()
+    errors: list[BaseException] = []
+
+    def run_worker(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+            first_sent.set()
+            second_sent.set()
+            other_may_charge.set()
+            report_observed.set()
+            other_finished.set()
+
+    report_thread = threading.Thread(
+        target=run_worker, args=(lambda: poller.factory_context(projects["acme/report"]),)
+    )
+    other_action = (
+        (lambda: poller.github.post_issue_comment("acme/plain", 1, "hello"))
+        if concurrent_write
+        else (lambda: poller.github.pull_head("acme/plain", "1"))
+    )
+    other_thread = threading.Thread(target=run_worker, args=(other_action,))
+    first_thread, second_thread = (
+        (other_thread, report_thread) if headerless_sent_first else (report_thread, other_thread)
+    )
+    first_thread.start()
+    assert first_sent.wait(5), "first concurrent call never started"
+    second_thread.start()
+    if headerless_finishes_first:
+        other_thread.join(5)
+        assert not other_thread.is_alive(), "headerless read hung"
+        other_finished.set()
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting read hung"
+    else:
+        report_thread.join(5)
+        assert not report_thread.is_alive(), "reporting read hung"
+        report_observed.set()
+        other_thread.join(5)
+        assert not other_thread.is_alive(), "overlapping call hung"
+    assert not errors, errors
+    assert remaining == RATE_PAUSE_REMAINING
+
+    with pytest.raises(QuotaDeferred):
+        poller.github.pull_head("acme/plain", "2")
+    assert remaining == RATE_PAUSE_REMAINING
+
+
+@pytest.mark.parametrize("headerless_sent_first", [False, True])
+def test_unseeded_headerless_read_overlapping_first_anchor_defers_at_floor(
+    headerless_sent_first: bool,
+) -> None:
+    _floor_overlap_race(headerless_sent_first=headerless_sent_first)
+
+
+def test_unseeded_headerless_read_finishing_before_first_anchor_defers_at_floor() -> None:
+    _floor_overlap_race(headerless_finishes_first=True)
+
+
+def test_new_reset_window_headerless_read_overlapping_first_anchor_defers_at_floor() -> None:
+    _floor_overlap_race(prior_expired_window=True)
+
+
+def test_unseeded_concurrent_write_overlapping_first_anchor_defers_at_floor() -> None:
+    _floor_overlap_race(concurrent_write=True)
 
 
 def test_a_reporting_read_sent_before_the_first_window_does_not_mask_a_later_headerless_read() -> None:
