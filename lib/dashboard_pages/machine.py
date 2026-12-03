@@ -233,12 +233,12 @@ def _row_text(row: dict) -> tuple[str, str]:
         notes = ["; ".join(pending) if restart else "restart pending: " + ", ".join(pending)]
     else:
         notes = []
-    tail = [*notes, str(error)] if error else notes
+    why = [str(error)] if error else []
     if result == "applied":
         moved = [f"at {row['new']}"] if row.get("target") == "update-code" and row.get("new") else []
-        return "ok", " · ".join(["applied", *ran, *moved, *tail])
+        return "ok", " · ".join(["applied", *ran, *moved, *why])
     if result in ("pending", "refused", "failed"):
-        details = [*ran, *tail]
+        details = [*ran, *notes, *why]
         tone = "warn" if result == "pending" else "bad"
         return tone, f"{result}: " + " · ".join(details) if details else result
     if result == "superseded":

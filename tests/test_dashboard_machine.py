@@ -843,6 +843,42 @@ def test_the_result_replaces_queued_when_its_id_lands(tmp_path: Path, base: dict
     assert "Queued." not in final_pc
 
 
+@needs_node
+def test_an_adopted_slot_change_reads_plain_applied_once_its_waiter_restarts(tmp_path: Path, base: dict) -> None:
+    entry = {**settings_test.PENDING, "version": 1, "previous": 3}
+    (waiting,) = settings_test._snapshot(tmp_path / "waiting", [entry], "adopted")["settings"]["results"]
+    (adopted,) = settings_test._snapshot(
+        tmp_path / "adopted", [entry], "adopted", seen={"codex": 1})["settings"]["results"]
+    assert [(row["result"], row["pending"]) for row in (waiting, adopted)] == [
+        ("pending", ["waiter-codex-bot"]), ("applied", ["waiter-codex-bot"])]
+    snapshot = _rich_snapshot(base)
+    snapshot["settings"]["results"] = []
+    pending_poll = copy.deepcopy(snapshot)
+    pending_poll["generated_at_epoch"] += 2
+    pending_poll["settings"]["results"] = [waiting]
+    applied_poll = copy.deepcopy(pending_poll)
+    applied_poll["generated_at_epoch"] += 2
+    applied_poll["slots"]["devices"][0]["slot_max"] = 2
+    applied_poll["settings"]["results"] = [adopted]
+
+    out = _run_machine(
+        tmp_path / "page", snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": entry["id"]}},
+        actions=[
+            ["type", {"device": "pc", "value": "2"}],
+            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "apply"}],
+            ["poll", pending_poll],
+            ["read", "pending"],
+            ["poll", applied_poll],
+        ],
+    )
+    pending = next(step for step in out["steps"] if step.get("read") == "pending")
+    assert ('<div class="mc-m-out warn" role="status">pending: restart pending: waiter-codex-bot</div>'
+            in _card(pending["dev_html"], "pc"))
+    final_pc = _card(out["html"]["mc-devices"], "pc")
+    assert '<div class="mc-m-out ok" role="status">applied</div>' in final_pc
+    assert "restart pending" not in final_pc
+
+
 def _override_snapshot(tmp_path: Path, monkeypatch) -> dict:
     monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
     db = tmp_path / "orch.db"
@@ -1247,6 +1283,8 @@ DEVICE_OUTCOMES = {
     ],
     "update-code": [
         ({"result": "applied", "previous": "abc1234", "new": "def5678"}, "ok", "applied · at def5678"),
+        ({"result": "applied", "previous": "abc1234", "new": "def5678", "pending": ["waiter-codex-bot"]}, "ok",
+         "applied · at def5678"),
         ({"result": "pending", "error": "a device deploy pass is running"}, "warn",
          "pending: a device deploy pass is running"),
         ({"result": "refused", "error": "conflict: local changes in lib/heal.py"}, "bad",
