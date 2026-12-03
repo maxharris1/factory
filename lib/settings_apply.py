@@ -56,6 +56,8 @@ each request it has not seen:
   the `feeder_pause` flag in an existing `orch.db`, checked and written in one
   BEGIN IMMEDIATE, with the same exemptions as routing. A replayed request id
   returns the outcome recorded with it.
+* A body with `target: "job", op: "stop"` asks the queue to cancel a job
+  on behalf of the approver and records the queue's outcome.
 * A body with `target: "restart"` asks to restart one service on one device
   (lib/device_requests.py): its service script runs once, if this account
   owns it and heal, judging the host as it is just then, would not hold it,
@@ -125,7 +127,7 @@ from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import load_orch_yml
-from lib.queue import QueueError
+from lib.queue import QueueError, SQLiteJobQueue
 from lib.remote import _UNTRACE, PROBE_TIMEOUT_SECONDS, SSH_UNREACHABLE, ByteTransport, SshTransport, _login
 from lib.role_router import ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.wait import OWNING_BOTS
@@ -165,6 +167,7 @@ ROUTING_OP_KEYS: Mapping[routing_settings.Action, frozenset[str]] = MappingProxy
     {op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS}
 )
 INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
+JOB_STOP_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "job_id"})
 PREPARE_PROG = "orch accounts prepare"
 
 
@@ -213,13 +216,19 @@ class IntakeRequest:
     value: bool
 
 
+@dataclass(frozen=True)
+class JobStopRequest:
+    id: str
+    actor: str
+    requested_at: str
+    job_id: str
+
+
 class BadRequest(ValueError):
     pass
 
 
-def _parse_intake(data: dict, stem: str) -> IntakeRequest:
-    if frozenset(data) != INTAKE_KEYS:
-        raise BadRequest("bad-keys")
+def _validate_envelope(data: dict, stem: str) -> None:
     for key in ("id", "actor", "requested_at"):
         if not isinstance(data[key], str):
             raise BadRequest(f"bad-{key}")
@@ -227,6 +236,23 @@ def _parse_intake(data: dict, stem: str) -> IntakeRequest:
         raise BadRequest("id-not-file-name")
     if REQUESTED_AT.fullmatch(data["requested_at"]) is None:
         raise BadRequest("bad-requested_at")
+
+
+def _parse_job_stop(data: dict, stem: str) -> JobStopRequest:
+    if frozenset(data) != JOB_STOP_KEYS:
+        raise BadRequest("bad-keys")
+    if data["op"] != "stop":
+        raise BadRequest("bad-op")
+    _validate_envelope(data, stem)
+    if not isinstance(data["job_id"], str) or not data["job_id"].strip():
+        raise BadRequest("bad-job_id")
+    return JobStopRequest(data["id"], data["actor"], data["requested_at"], data["job_id"])
+
+
+def _parse_intake(data: dict, stem: str) -> IntakeRequest:
+    if frozenset(data) != INTAKE_KEYS:
+        raise BadRequest("bad-keys")
+    _validate_envelope(data, stem)
     if type(data["expect"]) is not bool or type(data["value"]) is not bool:
         raise BadRequest("bad-value")
     return IntakeRequest(id=data["id"], actor=data["actor"], requested_at=data["requested_at"],
@@ -243,13 +269,7 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
         raise BadRequest("bad-keys")
     else:
         raise BadRequest("bad-op")
-    for key in ("id", "actor", "requested_at"):
-        if not isinstance(data[key], str):
-            raise BadRequest(f"bad-{key}")
-    if data["id"] != stem:
-        raise BadRequest("id-not-file-name")
-    if REQUESTED_AT.fullmatch(data["requested_at"]) is None:
-        raise BadRequest("bad-requested_at")
+    _validate_envelope(data, stem)
     return RoutingRequest(
         id=data["id"],
         actor=data["actor"],
@@ -268,6 +288,7 @@ def parse_request(
     | PairRequest
     | RoutingRequest
     | IntakeRequest
+    | JobStopRequest
     | RestartRequest
     | UpdateCodeRequest
     | item_owner.OwnerPassRequest
@@ -287,6 +308,8 @@ def parse_request(
             return account_settings.parse(data, stem)
         if data["target"] == "routing":
             return _parse_routing(data, stem)
+        if data["target"] == "job":
+            return _parse_job_stop(data, stem)
         if data["target"] == "intake":
             return _parse_intake(data, stem)
         if data["target"] in ("restart", "update-code"):
@@ -921,6 +944,7 @@ class Applier:
             | PairRequest
             | RoutingRequest
             | IntakeRequest
+            | JobStopRequest
             | RestartRequest
             | UpdateCodeRequest
             | item_owner.OwnerPassRequest
@@ -928,6 +952,8 @@ class Applier:
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
             return self._apply_routing(request)
+        if isinstance(request, JobStopRequest):
+            return self._apply_job_stop(request)
         if isinstance(request, IntakeRequest):
             return self._apply_intake(request)
         if isinstance(request, item_owner.OwnerPassRequest):
@@ -999,6 +1025,31 @@ class Applier:
             new=routing_settings.label(outcome.new),
             error=outcome.error,
         )
+
+    def _apply_job_stop(self, request: JobStopRequest) -> AuditEntry:
+        authorized = is_approver(request.actor, self.approver)
+
+        def entry(result: str, *, previous: str | None = None, new: str | None = None,
+                  error: str | None = None) -> AuditEntry:
+            return AuditEntry(
+                id=request.id, actor=self.approver if authorized else "(other)",
+                requested_at=request.requested_at, applied_at=heal.stamp(self.clock()),
+                device=None, field="stop", previous=previous, new=new,
+                result=result, error=error, target="job",
+            )
+
+        if not authorized:
+            return entry(REFUSED, error="not-approver")
+        if self.db is None or not _has_file(self.db):
+            return entry(REFUSED, error="no-orch-db")
+        try:
+            queue = SQLiteJobQueue(self.db, clock=self.clock)
+            stop = queue.stop(request.job_id, actor=self.approver)
+        except (sqlite3.Error, QueueError):
+            return entry(FAILED, error="job-db")
+        if stop.outcome == "stopped":
+            return entry(APPLIED, previous=stop.previous, new="cancelled")
+        return entry(REFUSED, previous=stop.previous, error=stop.outcome)
 
     def _apply_intake(self, request: IntakeRequest) -> AuditEntry:
         now = self.clock()
@@ -1386,12 +1437,8 @@ def describe(entry: AuditEntry) -> str:
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
-    elif entry.target == "routing":
-        subject = "routing"
-    elif entry.target == "intake":
-        subject = "intake"
-    elif entry.target == "owner":
-        subject = "owner"
+    elif entry.target in ("routing", "intake", "owner", "job"):
+        subject = entry.target
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")
     return text + _describe_tail(entry)

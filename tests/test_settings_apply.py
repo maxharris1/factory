@@ -50,7 +50,7 @@ from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import load_machines_yml
 from lib.orch_yml import load_orch_yml
-from lib.queue import SQLiteJobQueue
+from lib.queue import JobRequest, SQLiteJobQueue
 from lib.settings_apply import Applier, LocalSpool, SshSpool, run_pass
 from lib.worktrees import pid_alive, process_start
 from tests import test_remote_start as remote
@@ -1775,6 +1775,148 @@ def test_a_spool_error_still_refreshes(tmp_path: Path, capsys) -> None:
     assert code == 1
     assert "spool unreadable" in capsys.readouterr().err
     assert _routing_live_row(db) == (NOW - 7 * 86400, NOW)
+
+
+JOB_STOP_ID = "job-stop-request-0001"
+JOB_STOP_TIME = "2026-11-17T10:00:00Z"
+
+
+def _job_stop_body(job_id: str = "job-42", actor: str = "maxharris1") -> dict[str, object]:
+    return {"id": JOB_STOP_ID, "actor": actor, "requested_at": JOB_STOP_TIME,
+            "target": "job", "op": "stop", "job_id": job_id}
+
+
+def _job_stop_box(tmp_path: Path, db: Path | None = None) -> Box:
+    box = Box(tmp_path, db=db)
+
+    def forbid_claims():
+        pytest.fail("job stop took the machine claim lock")
+
+    box.applier = dataclasses.replace(box.applier, claims=forbid_claims)
+    return box
+
+
+def test_job_stop_parse() -> None:
+    request = settings_apply.parse_request(json.dumps(_job_stop_body()).encode(), JOB_STOP_ID)
+    assert request == settings_apply.JobStopRequest(JOB_STOP_ID, "maxharris1", JOB_STOP_TIME, "job-42")
+
+
+@pytest.mark.parametrize(("key", "value", "error"), [
+    ("job_id", _OMIT, "bad-keys"),
+    ("extra", 1, "bad-keys"),
+    ("op", "cancel", "bad-op"),
+    ("job_id", 123, "bad-job_id"),
+    ("job_id", "  ", "bad-job_id"),
+    ("id", "other-file-name-123", "id-not-file-name"),
+    ("actor", None, "bad-actor"),
+    ("requested_at", "yesterday", "bad-requested_at"),
+])
+def test_job_stop_parse_refusals(tmp_path: Path, key: str, value: object, error: str) -> None:
+    box = _job_stop_box(tmp_path)
+    body = _job_stop_body()
+    if value is _OMIT:
+        del body[key]
+    else:
+        body[key] = value
+    _write_spool_request(box.spool, JOB_STOP_ID, body)
+
+    box.run()
+
+    box.unchanged()
+    audit, = box.audit()
+    assert (audit["id"], audit["result"], audit["error"]) == (JOB_STOP_ID, "refused", error)
+
+
+def _run_job_stop(box: Box, job_id: str, *, actor: str = "maxharris1",
+                  result: str, previous: str | None = None, new: str | None = None,
+                  error: str | None = None) -> None:
+    _write_spool_request(box.spool, JOB_STOP_ID, _job_stop_body(job_id, actor))
+    entry, = box.run()
+    box.unchanged()
+    audit, = box.audit()
+    assert (audit["id"], audit["requested_at"], audit["target"], audit["field"],
+            audit["device"], audit["account"]) == (JOB_STOP_ID, JOB_STOP_TIME, "job", "stop", None, None)
+    assert (audit["result"], audit["previous"], audit["new"], audit["error"]) == (result, previous, new, error)
+    if error == "not-approver":
+        assert audit["actor"] == "(other)"
+        assert actor not in json.dumps(audit)
+    else:
+        assert audit["actor"].casefold() == actor.casefold()
+    description = f"settings: {JOB_STOP_ID} {result} job.stop {json.dumps(previous)} -> {json.dumps(new)}"
+    assert settings_apply.describe(entry) == (f"{description} ({error})" if error else description)
+
+
+@pytest.mark.parametrize(("state", "action", "actor", "error"), [
+    ("queued", "build", "MaxHarris1", None),
+    ("running", "build", "maxharris1", None),
+    ("done", "build", "maxharris1", "too-late"),
+    ("queued", "qa", "maxharris1", "not-stoppable"),
+    ("queued", "build", "other-user", "not-approver"),
+])
+def test_job_stop_queue_outcomes(tmp_path: Path, state: str, action: str, actor: str, error: str | None) -> None:
+    db = tmp_path / "orch.db"
+    box = _job_stop_box(tmp_path, db)
+    queue = SQLiteJobQueue(db, clock=lambda: NOW - 60)
+    recipient = "qa" if action == "qa" else "claude"
+    job = queue.enqueue(JobRequest("owner/repo", "42", action, recipient, "c-1", 3600), dedupe_key="job")
+    if state in ("running", "done"):
+        assert queue.claim(recipient) is not None
+    if state == "done":
+        queue.finish(job.id, owner=recipient, handoff_comment_id="c-done")
+
+    if error is None:
+        _run_job_stop(box, job.id, actor=actor, result="applied", previous=state, new="cancelled")
+    else:
+        previous = None if error == "not-approver" else state
+        _run_job_stop(box, job.id, actor=actor, result="refused", previous=previous, error=error)
+
+    with queue.connect() as connection:
+        row = connection.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()
+        assert row["state"] == ("cancelled" if error is None else state)
+        if error is None:
+            event, = connection.execute("SELECT event, detail, recorded_at FROM job_events WHERE job_id = ?", (job.id,))
+            assert tuple(event) == ("cancelled", "stopped-by-approver: maxharris1", NOW)
+
+
+def test_job_stop_unknown_job(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: NOW)
+    _run_job_stop(_job_stop_box(tmp_path, db), "unknown", result="refused", error="unknown-job")
+
+
+@pytest.mark.parametrize(("database", "result", "error"), [
+    ("unset", "refused", "no-orch-db"),
+    ("missing", "refused", "no-orch-db"),
+    ("corrupt", "failed", "job-db"),
+    ("empty", "failed", "job-db"),
+])
+def test_job_stop_database_errors(tmp_path: Path, database: str, result: str, error: str) -> None:
+    db = tmp_path / "orch.db"
+    if database == "empty":
+        db.touch()
+    elif database == "corrupt":
+        db.write_bytes(b"invalid database")
+    box = _job_stop_box(tmp_path, None if database == "unset" else db)
+    _run_job_stop(box, "job-42", result=result, error=error)
+    if database == "missing":
+        assert not db.exists()
+
+
+def test_job_stop_database_write_failure_keeps_job_queued(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: NOW)
+    job = queue.enqueue(JobRequest("owner/repo", "42", "build", "claude", "c-1", 3600), dedupe_key="job")
+    with queue.connect() as connection:
+        connection.execute("""
+            CREATE TRIGGER refuse_stop BEFORE UPDATE OF state ON jobs
+            BEGIN SELECT RAISE(ABORT, 'write failed'); END
+        """)
+
+    _run_job_stop(_job_stop_box(tmp_path, db), job.id, result="failed", error="job-db")
+
+    with queue.connect() as connection:
+        row = connection.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()
+        assert row["state"] == "queued"
 
 
 def _owner_db(tmp_path: Path, *, ticket_id: str = "42") -> Path:
