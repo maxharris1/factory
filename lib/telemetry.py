@@ -1145,6 +1145,89 @@ def _error_lines(output: str) -> list[tuple[str, str]]:
     return lines
 
 
+_MAX_CONTENT_PROBE_BYTES = 65536
+
+
+def _resolved_path(operand: str, base: str | None) -> str | None:
+    if _NOT_A_PATH.search(operand) or not (base or posixpath.isabs(operand)):
+        return None
+    return posixpath.normpath(posixpath.join(base or "", operand))
+
+
+def _nonempty_lines(text: str) -> tuple[str, ...]:
+    return tuple(line for line in text.splitlines() if line.strip())
+
+
+def _file_content_lines(path: str, *, allow_truncated: bool = False) -> tuple[str, ...] | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read(_MAX_CONTENT_PROBE_BYTES + 1)
+    except OSError:
+        return None
+    if len(text) > _MAX_CONTENT_PROBE_BYTES:
+        if not allow_truncated:
+            return None
+        text = text[:_MAX_CONTENT_PROBE_BYTES]
+    return _nonempty_lines(text)
+
+
+def _echo_lines(step: _Step) -> tuple[str, ...] | None:
+    if step.verb != "echo" or step.redirects:
+        return None
+    if step.args and step.args[0].startswith("-") and len(step.args[0]) > 1:
+        return None
+    if any(_NOT_A_PATH.search(arg) for arg in step.args):
+        return None
+    return _nonempty_lines(" ".join(step.args))
+
+
+def _is_plain_read(step: _Step) -> bool:
+    if step.redirects:
+        return False
+    extra = _non_operand_args(step)
+    if step.verb == "cat":
+        return all(arg in ("--", "-u") for arg in extra)
+    if step.verb in ("head", "tail"):
+        return len(step.reads) == 1 and not any(
+            arg.startswith(("--bytes", "--verbose"))
+            or (arg.startswith("-") and not arg.startswith("--") and any(flag in arg[1:] for flag in "cv"))
+            for arg in extra
+        )
+    if step.verb in ("more", "less"):
+        return not extra
+    return False
+
+
+def _plain_read_paths(step: _Step, operands: Sequence[str]) -> list[str] | None:
+    if not _is_plain_read(step):
+        return None
+    paths: list[str] = []
+    for operand in operands:
+        path = _resolved_path(operand, step.base)
+        if path is None:
+            return None
+        paths.append(path)
+    return paths
+
+
+def _consume_lines(residual: Counter[str], lines: Sequence[str]) -> None:
+    for line in lines:
+        count = residual.get(line)
+        if count is None:
+            continue
+        if count <= 1:
+            del residual[line]
+        else:
+            residual[line] = count - 1
+
+
+def _file_in_residual(file_lines: tuple[str, ...], residual: Counter[str]) -> bool:
+    if not file_lines:
+        return False
+    candidates = tuple(line for line in file_lines if any(ch.isalnum() for ch in line)) or file_lines
+    return any(line in residual for line in candidates)
+
+
 class _Step(NamedTuple):
     joined: str
     verb: str | None
@@ -1154,6 +1237,7 @@ class _Step(NamedTuple):
     found: dict[str, str | None]
     inner: tuple[_Step, ...]
     inner_errexit: bool = False
+    base: str | None = None
 
 
 class _ChainContext(NamedTuple):
@@ -1162,7 +1246,7 @@ class _ChainContext(NamedTuple):
     all_reads: dict[str, set[str]]
     verb_counts: Counter[str]
     cd_targets: frozenset[str]
-    has_content: bool
+    content_lines: tuple[str, ...]
     verbs: frozenset[str]
     usage_verbs: frozenset[str]
 
@@ -1170,7 +1254,9 @@ class _ChainContext(NamedTuple):
 class _RunLedger:
     def __init__(self) -> None:
         self.certain_reads: set[str] = set()
-        self.certain_stdout: bool = False
+        self.certain_lines: list[str] = []
+        self.certain_read_paths: list[str] = []
+        self.unknown_certain_stdout: bool = False
         self.uncertain_branches: list[set[str]] = []
         self._active_branch: set[str] | None = None
 
@@ -1188,17 +1274,51 @@ class _RunLedger:
             self.uncertain_branches.append(self._active_branch)
         self._active_branch |= rels
 
-    def record_stdout(self, *, uncertain: bool) -> None:
-        if not uncertain:
-            self.certain_stdout = True
+    def record_stdout(
+        self,
+        *,
+        uncertain: bool,
+        lines: Sequence[str] | None = None,
+        read_paths: Sequence[str] | None = None,
+    ) -> None:
+        if uncertain:
+            if self._active_branch is None:
+                self._active_branch = set()
+                self.uncertain_branches.append(self._active_branch)
             return
-        if self._active_branch is None:
-            self._active_branch = set()
-            self.uncertain_branches.append(self._active_branch)
+        if lines is not None:
+            self.certain_lines.extend(lines)
+        elif read_paths is not None:
+            self.certain_read_paths.extend(read_paths)
+        else:
+            self.unknown_certain_stdout = True
 
-    def resolved(self, *, has_content: bool) -> set[str]:
+    def resolved(self, *, content_lines: Sequence[str], root: str) -> set[str]:
         reads = set(self.certain_reads)
-        if has_content and not self.certain_stdout and len(self.uncertain_branches) == 1:
+        if not content_lines or not self.uncertain_branches:
+            return reads
+        residual = Counter(content_lines)
+        _consume_lines(residual, self.certain_lines)
+        unknown_certain = self.unknown_certain_stdout
+        for path in self.certain_read_paths:
+            lines = _file_content_lines(path)
+            if lines is None:
+                unknown_certain = True
+            else:
+                _consume_lines(residual, lines)
+        if not residual:
+            return reads
+        matched: set[str] = set()
+        for branch in self.uncertain_branches:
+            for rel in branch:
+                if rel in reads or rel in matched:
+                    continue
+                lines = _file_content_lines(posixpath.join(root, rel), allow_truncated=True)
+                if lines is not None and _file_in_residual(lines, residual):
+                    matched.add(rel)
+        if matched:
+            return reads | matched
+        if not unknown_certain and len(self.uncertain_branches) == 1:
             reads |= self.uncertain_branches[0]
         return reads
 
@@ -1426,9 +1546,10 @@ def _chain_context(steps: Sequence[_Step], errors: list[tuple[str, str]], output
         if program.lower() == "usage" and (words := message.strip().split())
     )
     redirects = frozenset(all_redirects)
-    has_content = any(
-        not _is_diagnostic_line(line, verbs, all_reads, redirects)
+    content_lines = tuple(
+        line
         for line in output.splitlines()
+        if not _is_diagnostic_line(line, verbs, all_reads, redirects)
     )
     return _ChainContext(
         tuple(errors),
@@ -1436,7 +1557,7 @@ def _chain_context(steps: Sequence[_Step], errors: list[tuple[str, str]], output
         all_reads,
         verb_counts,
         frozenset(cd_targets),
-        has_content,
+        content_lines,
         verbs,
         usage_verbs,
     )
@@ -1750,11 +1871,11 @@ class SkillReads:
             self.read |= _found(steps)
         elif output.strip():
             ctx = _chain_context(steps, _error_lines(output), output)
-            if not ctx.has_content:
+            if not ctx.content_lines:
                 return
             ledger = _RunLedger()
             self._chain(steps, ctx, must_fail=True, ledger=ledger)
-            self.read |= ledger.resolved(has_content=ctx.has_content)
+            self.read |= ledger.resolved(content_lines=ctx.content_lines, root=self.root)
 
     def row(self) -> str:
         return json.dumps(sorted(self.read))
@@ -1872,8 +1993,10 @@ class SkillReads:
                                 if operand is not None and operand not in ctx.output
                             }
                             ledger.record_read(kept, uncertain=step_uncertain)
-                            if any(operand not in failed_ops for _, operand in step.reads):
-                                ledger.record_stdout(uncertain=step_uncertain)
+                            succeeded_ops = [operand for _, operand in step.reads if operand not in failed_ops]
+                            if succeeded_ops:
+                                read_paths = None if step_uncertain else _plain_read_paths(step, succeeded_ops)
+                                ledger.record_stdout(uncertain=step_uncertain, read_paths=read_paths)
                         elif cannot_succeed[index]:
                             step_ok = False
                         else:
@@ -1884,7 +2007,12 @@ class SkillReads:
                                 if operand is not None and operand not in ctx.output
                             }
                             ledger.record_read(kept, uncertain=step_uncertain)
-                            ledger.record_stdout(uncertain=step_uncertain)
+                            read_paths = (
+                                None
+                                if step_uncertain
+                                else _plain_read_paths(step, [operand for _, operand in step.reads])
+                            )
+                            ledger.record_stdout(uncertain=step_uncertain, read_paths=read_paths)
                 else:
                     step_ok = _non_read_ok(step, ctx)
                     if step_ok is None and cannot_succeed[index]:
@@ -1892,7 +2020,8 @@ class SkillReads:
                     if step.verb == "set" and step_ok is True and not step_uncertain:
                         cur_errexit = _set_errexit(step.args, cur_errexit)
                     if not failed_before and step_ok is not False and not _is_silent_step(step):
-                        ledger.record_stdout(uncertain=step_uncertain)
+                        lines = None if step_uncertain else _echo_lines(step)
+                        ledger.record_stdout(uncertain=step_uncertain, lines=lines)
 
                 if index == 0:
                     ok = step_ok
@@ -1928,9 +2057,9 @@ class SkillReads:
             self.pending[call_id] = steps
 
     def _path(self, found: dict[str, str | None], operand: str, base: str | None) -> None:
-        if _NOT_A_PATH.search(operand) or not (base or posixpath.isabs(operand)):
+        path = _resolved_path(operand, base)
+        if path is None:
             return
-        path = posixpath.normpath(posixpath.join(base or "", operand))
         rel = path[len(self.root) + 1 :]
         if path.startswith(self.root + "/") and rel in self.locked:
             found[rel] = operand
@@ -1953,10 +2082,7 @@ class SkillReads:
         verb, args = posixpath.basename(words[0]), words[1:]
         if verb == "cd":
             target = _cd_target(args)
-            if target is None or _NOT_A_PATH.search(target) or not (base or posixpath.isabs(target)):
-                next_base = None
-            else:
-                next_base = posixpath.normpath(posixpath.join(base or "", target))
+            next_base = None if target is None else _resolved_path(target, base)
             return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, ()), next_base
         if verb in _SHELLS:
             parsed = _shell_c_script(args)
@@ -1970,7 +2096,7 @@ class SkillReads:
             for operand in _read_operands(verb, args):
                 reads.append((verb, operand))
                 self._path(found, operand, base)
-            return _Step(joined, verb, tuple(args), tuple(redirects), tuple(reads), found, ()), base
+            return _Step(joined, verb, tuple(args), tuple(redirects), tuple(reads), found, (), base=base), base
         return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, ()), base
 
 

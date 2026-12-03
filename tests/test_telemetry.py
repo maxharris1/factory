@@ -2403,6 +2403,17 @@ BSD_SED = """sed() {
         ("test -f {missing} && cat {skill}; cat {other}; cat {missing}", 1, ["pstack/skills/arena/SKILL.md"]),
         ("echo hi && cat {skill}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
         ("bash -ec 'echo hi; test -f {missing}; cat {skill}'", 1, []),
+        ("test -f {skill} && cat {skill}; echo hi; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("echo hi; test -f {skill} && cat {skill}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {missing} && cat {skill}; echo hi; cat {missing}", 1, []),
+        ("test -f {missing} || cat {skill}; echo hi; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {guide} || cat {skill}; echo hi; cat {missing}", 1, []),
+        ("cat {guide}; test -f {skill} && cat {skill}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {skill} && cat {skill}; cat {other}; cat {missing}", 1, ["factory/factory-builder/SKILL.md", "pstack/skills/arena/SKILL.md"]),
+        ("test -f {skill} && cat {skill}; test -f {missing} && cat {other}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("test -f {skill} && cat {skill}; test -f {other} && cat {other}; cat {missing}", 1, ["factory/factory-builder/SKILL.md", "pstack/skills/arena/SKILL.md"]),
+        ("pwd; test -f {skill} && cat {skill}; cat {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("pwd; test -f {missing} && cat {skill}; cat {missing}", 1, []),
     ],
     ids=[
         "and-after-failure", "and-before-failure", "semicolon", "or-after-failure", "option-value-in-output",
@@ -2429,6 +2440,17 @@ BSD_SED = """sed() {
         "failed-test-and-skill-then-certain-other-then-missing",
         "echo-and-skill-then-missing",
         "bash-ec-echo-then-failed-test-then-skill",
+        "passed-test-and-cat-then-echo-then-missing",
+        "echo-then-passed-test-and-cat-then-missing",
+        "failed-test-and-cat-then-echo-then-missing",
+        "failed-test-or-cat-then-echo-then-missing",
+        "passed-test-or-cat-then-echo-then-missing",
+        "guide-then-passed-test-and-cat-then-missing",
+        "passed-test-and-skill-then-certain-other-then-missing",
+        "passed-test-and-skill-then-failed-test-and-other-then-missing",
+        "passed-test-and-skill-then-passed-test-and-other-then-missing",
+        "pwd-then-passed-test-and-cat-then-missing",
+        "pwd-then-failed-test-and-cat-then-missing",
     ],
 )
 def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
@@ -2532,6 +2554,16 @@ def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
             "sed: use -n to suppress output\ncat: /tmp/gone.md: No such file or directory\n",
             ["pstack/skills/arena/SKILL.md"],
         ),
+        (
+            f"test -f {ARENA} && cat {ARENA}; echo hi; cat /tmp/gone.md",
+            "unique skill contents\nhi\ncat: /tmp/gone.md: No such file or directory\n",
+            ["pstack/skills/arena/SKILL.md"],
+        ),
+        (
+            f"test -f /tmp/gone.md && cat {ARENA}; echo hi; cat /tmp/gone.md",
+            "hi\ncat: /tmp/gone.md: No such file or directory\n",
+            [],
+        ),
     ],
     ids=[
         "bsd-bogus-flag-then-missing",
@@ -2546,6 +2578,8 @@ def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
         "yaml-frontmatter-is-content-not-diagnostic",
         "prose-with-verb-colon-is-not-option-error",
         "prose-with-verb-colon-and-flag-is-not-option-error",
+        "synthetic-conditional-read-with-echo-residual",
+        "synthetic-skipped-conditional-read-with-echo-only",
     ],
 )
 def test_shell_option_error_attribution_across_bsd_gnu_and_uutils(
@@ -2563,6 +2597,45 @@ def test_shell_option_error_attribution_across_bsd_gnu_and_uutils(
         events = [_exec(command), _exec_done(1, output)]
     summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(SKILLS, LOCKED)), *events)
     assert json.loads(summary.row()["skill_reads"]) == expected
+
+
+def test_gemini_conditional_read_with_echo_and_later_failure_counts_actual_read(tmp_path: Path) -> None:
+    root = tmp_path / "skills"
+    skill = root / "factory" / "factory-builder" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("unique skill contents\n", encoding="utf-8")
+    missing = tmp_path / "missing.md"
+    q_skill, q_missing = shlex.quote(str(skill)), shlex.quote(str(missing))
+    command = f"test -f {q_skill} && cat {q_skill}; echo hi; cat {q_missing}"
+    run = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert run.returncode == 1
+    assert run.stdout == "unique skill contents\nhi\n"
+    assert str(missing) in run.stderr
+    wrapped = f"Command exited with code {run.returncode}.\n\nCommand output:\n{run.stdout}{run.stderr}"
+    summary = _feed(
+        Summary("gemini", Scrubber({}), skills=SkillReads(str(root), LOCKED)),
+        _agy_tool_step("run_command", {"CommandLine": command}),
+        _agy_tool_done("run_command", {"CommandLine": command}, output=wrapped),
+    )
+    assert json.loads(summary.row()["skill_reads"]) == ["factory/factory-builder/SKILL.md"]
+
+    skill.write_text("hi\n", encoding="utf-8")
+    for sibling, expected in (
+        (f"echo hi; test -f {q_missing} && cat {q_skill}; cat {q_missing}", []),
+        (f"echo hi; test -f {q_skill} && cat {q_skill}; cat {q_missing}", ["factory/factory-builder/SKILL.md"]),
+    ):
+        sibling_run = subprocess.run(["bash", "-c", sibling], capture_output=True, text=True, check=False)
+        assert sibling_run.returncode == 1
+        sibling_wrapped = (
+            f"Command exited with code {sibling_run.returncode}.\n\n"
+            f"Command output:\n{sibling_run.stdout}{sibling_run.stderr}"
+        )
+        sibling_summary = _feed(
+            Summary("gemini", Scrubber({}), skills=SkillReads(str(root), LOCKED)),
+            _agy_tool_step("run_command", {"CommandLine": sibling}),
+            _agy_tool_done("run_command", {"CommandLine": sibling}, output=sibling_wrapped),
+        )
+        assert json.loads(sibling_summary.row()["skill_reads"]) == expected
 
 
 def test_bsd_sed_fixture_strips_gnu_line_length_options(tmp_path: Path) -> None:
