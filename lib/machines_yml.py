@@ -86,7 +86,8 @@ DEVICE_LOGIN_ONLY = frozenset({"cursor", "gemini"})
 BOT_TOKEN = "{bot}"
 DEFAULT_ORCH_HOST = "box"
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+DEVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_NAME = DEVICE_NAME
 _LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _TOP_KEYS = {"devices", "orch_host", "accounts"}
 EXTERNAL = "external"
