@@ -116,6 +116,7 @@ def hold(label: str, approver: str) -> dict:
         "label": label,
         "label_hash": hashlib.sha256(label.casefold().encode()).hexdigest()[:16],
         "approver": approver,
+        "approver_hash": hashlib.sha256(approver.casefold().encode()).hexdigest()[:16],
     }
 
 
@@ -585,3 +586,7 @@ def test_every_ready_and_hold_string_is_redacted(tmp_path: Path) -> None:
     assert entry["ready"]["trusted"][0].startswith("login-")
     assert entry["hold"]["label"].startswith("hold-")
     assert entry["hold"]["approver"].startswith("approver-")
+    assert (
+        entry["hold"]["approver_hash"]
+        == hashlib.sha256(f"approver-{SECRET}".casefold().encode()).hexdigest()[:16]
+    )

@@ -57,10 +57,11 @@ logins the feeder trusts, None when the feeder reads no GitHub intake for the pr
 (Linear in orch.yml or factory.md, or no label). `label_hash` is the first 16
 hex of the exact label's sha256 (32 hex would be redacted), so the label
 endpoint names the label `label` may show redacted. An unread factory.md does
-not clear it. `hold` is {label, label_hash, approver} when the factory.md hold is
-honoured at ship, else None; `label_hash` is the first 16 hex of
-`label.casefold()`'s sha256 (matching `lib.hold.decide`), so a label
-shown redacted still resolves.
+not clear it. `hold` is {label, label_hash, approver, approver_hash} when the
+factory.md hold is honoured at ship, else None; `label_hash` is the first 16
+hex of `label.casefold()`'s sha256 and `approver_hash` is the first 16 hex of
+`approver.casefold()`'s sha256 (matching `lib.hold.decide`), so a label or
+approver login shown redacted still resolves.
 
 Relay (#535): `relay` is {tracked, threads} for the Activity page. Threads
 are the RELAY_TICKETS tickets that moved most recently, newest first, with
@@ -1825,6 +1826,9 @@ def _projects(
                     "label": _clean(hold.label),
                     "label_hash": hashlib.sha256(hold.label.casefold().encode()).hexdigest()[:16],
                     "approver": _clean(hold.approver),
+                    "approver_hash": hashlib.sha256(
+                        hold.approver.casefold().encode()
+                    ).hexdigest()[:16],
                 }
                 if (hold := holds.get(project.repo.lower()))
                 else None

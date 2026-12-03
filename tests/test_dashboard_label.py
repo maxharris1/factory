@@ -1,25 +1,29 @@
 import hashlib
 import json
+import sqlite3
 import urllib.request
 from pathlib import Path
 
 import pytest
 
 from lib import feeder as feeder_module
-from lib.dashboard import _blocked_by, _projects, _scrub
-from lib.factory_md import HoldConfig
+from lib import project_rules
+from lib.dashboard import _blocked_by, _projects, _scrub, collect_snapshot, snapshot_text
+from lib.factory_md import HoldConfig, parse_factory_md
 from lib.feeder_gates import Progress, RefStatus, blocker_waits, github_ref, parse_gate_lines
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.hold import decide as decide_hold
 from lib.intake_live import GitHubIntakeClient
 from lib.orch_yml import OrchConfig, Project
-from lib.project_rules import Hold
-from lib.queue import rank
+from lib.pr_title import SOURCES_TABLE
+from lib.project_rules import FactoryRead, Hold
+from lib.queue import SQLiteJobQueue, ensure_ticket_state_table, rank
 from tests import test_feeder
 from tests.test_dashboard_http import (  # noqa: F401
     CANARY,
     GITHUB_CREDENTIAL,
     GROK_TOKEN,
+    IDENTITIES,
     LOG_LINE,
     MAX_TOKEN,
     REPO,
@@ -62,6 +66,7 @@ def hold_spec(label: str = HOLD, approver: str = "maxharris1") -> dict:
         "label": label,
         "label_hash": hashlib.sha256(label.casefold().encode()).hexdigest()[:16],
         "approver": approver,
+        "approver_hash": hashlib.sha256(approver.casefold().encode()).hexdigest()[:16],
     }
 
 
@@ -697,3 +702,220 @@ def test_label_routes_keep_audit_permissions_compact_and_leak_no_credentials(
     assert not GITHUB_CREDENTIAL.search(log)
     lines = log.splitlines()
     assert lines and all(LOG_LINE.fullmatch(line) for line in lines), lines
+
+
+REDACTED_APPROVER = "alex-platform-engineering-team-2019"
+REDACTED_APPROVER_TOKEN = "gho_LEAKCANARYalexPlatformEngTok3n0000000"
+
+
+def _factory_md_with_hold(approver: str, label_name: str = HOLD) -> str:
+    return (
+        "---\n"
+        "base_branch: main\n"
+        "tickets: github\n"
+        "builder:\n"
+        "  harness: claude\n"
+        "reviewer:\n"
+        "  harness: codex\n"
+        "review:\n"
+        "  rounds:\n"
+        "    low: 1\n"
+        "    high: 3\n"
+        "  verify: none\n"
+        "ship: merge\n"
+        "skills: []\n"
+        "hold:\n"
+        f"  label: {label_name}\n"
+        f"  approver: {approver}\n"
+        "---\n"
+    )
+
+
+def _real_hold_snapshot(tmp_path: Path, approver: str, label_name: str = HOLD) -> tuple[dict, str]:
+    db = tmp_path / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: 100.0)
+    config, findings = parse_factory_md(_factory_md_with_hold(approver, label_name))
+    assert config is not None and not findings
+    with sqlite3.connect(db) as connection:
+        ensure_ticket_state_table(connection)
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tracked_tickets (
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                tracker TEXT NOT NULL,
+                tracked_at REAL NOT NULL,
+                PRIMARY KEY (repo, ticket_id)
+            )
+            """
+        )
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {SOURCES_TABLE} (
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                pr_number TEXT,
+                titled_at REAL,
+                PRIMARY KEY (repo, ticket_id)
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, ?, ?)",
+            (REPO, "12", "github", 100.0),
+        )
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)",
+            (REPO, "12", "awaiting-ok"),
+        )
+        connection.execute(
+            f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number, titled_at) VALUES (?, ?, ?, ?, ?)",
+            (REPO, "12", "#12", "34", 100.0),
+        )
+        project_rules.ensure_table(connection)
+        project_rules.record_reads(connection, [FactoryRead(REPO, config, None)], 100.0)
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    orch = OrchConfig(poll_seconds=60, projects=(Project(REPO, factory_ref="main"),))
+    snapshot = collect_snapshot(db, log, now=112.0, orch=orch)
+    return snapshot, snapshot_text(snapshot, "status.json")
+
+
+@pytest.mark.parametrize(
+    "factory_approver",
+    [REDACTED_APPROVER, "Alex-Platform-Engineering-Team-2019"],
+    ids=["exact", "mixed-case"],
+)
+def test_redacted_hold_approver_works_across_state_hold_and_release(
+    serve_actions, fake_github: FakeGitHub, actions_site: Path, audit: Path,
+    tmp_path: Path, monkeypatch, factory_approver: str,
+) -> None:
+    snapshot, raw_status = _real_hold_snapshot(tmp_path, factory_approver)
+    assert snapshot["projects"][0]["hold"]["approver"] == "[redacted]"
+    assert factory_approver.lower() not in raw_status.lower()
+    (actions_site / "status.json").write_text(raw_status, encoding="utf-8")
+
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    monkeypatch.setitem(
+        IDENTITIES, REDACTED_APPROVER_TOKEN, (200, {"login": REDACTED_APPROVER, "type": "User"})
+    )
+    fake_github.repo_labels = {REPO: {HOLD}}
+    fake_github.issues = {(REPO, 34): open_issue(pull=True)}
+    client = serve_actions(approver=REDACTED_APPROVER, audit=audit)
+    assert client.sign_in(fake_github, REDACTED_APPROVER_TOKEN) == "signed-in"
+
+    review_actions = GitHubReviewActions(runner=_gh_runner(fake_github))
+    config = HoldConfig(label=HOLD, approver=factory_approver, paths=())
+
+    def decide_pr():
+        return decide_hold(
+            config,
+            labels=tuple(fake_github.issues[(REPO, 34)]["labels"]),
+            changed_files=(),
+            label_events=review_actions.label_events(REPO, "34"),
+            comments=(),
+            approver_allowed=True,
+            covers=lambda sha: True,
+            factory_md_trust_changed=False,
+        )
+
+    assert not decide_pr().blocks
+    assert label_state(client, f"{REPO}#34") == (200, {"on": False, "label": HOLD})
+
+    assert label(client, f"{REPO}#34", op="hold") == (201, {"result": "labelled", "label": HOLD})
+    assert fake_github.label_writes == [(REPO, 34, [HOLD], REDACTED_APPROVER)]
+    assert label_state(client, f"{REPO}#34") == (200, {"on": True, "label": HOLD})
+    held = decide_pr()
+    assert held.blocks and "label" in held.reasons
+
+    assert label(client, f"{REPO}#34", op="release") == (200, {"result": "removed", "label": HOLD})
+    assert fake_github.label_removals == [(REPO, 34, HOLD, REDACTED_APPROVER)]
+    assert label_state(client, f"{REPO}#34") == (200, {"on": False, "label": HOLD})
+    released = decide_pr()
+    assert not released.blocks and released.cleared == "label-removed"
+
+    assert audit_lines(audit) == [
+        {**audit_line(f"{REPO}#34", HOLD, "labelled", op="hold"), "login": REDACTED_APPROVER},
+        {**audit_line(f"{REPO}#34", HOLD, "removed", op="release"), "login": REDACTED_APPROVER},
+    ]
+
+
+def test_other_approver_refused_against_redacted_hold_approver(
+    serve_actions, fake_github: FakeGitHub, actions_site: Path, audit: Path,
+    tmp_path: Path, monkeypatch,
+) -> None:
+    snapshot, raw_status = _real_hold_snapshot(tmp_path, REDACTED_APPROVER)
+    assert snapshot["projects"][0]["hold"]["approver"] == "[redacted]"
+    (actions_site / "status.json").write_text(raw_status, encoding="utf-8")
+
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    fake_github.repo_labels = {REPO: {HOLD}}
+    fake_github.issues = {(REPO, 34): open_issue(pull=True)}
+    client = serve_actions(approver="maxharris1", audit=audit)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+
+    assert label_state(client, f"{REPO}#34") == (403, {"error": "not-hold-approver"})
+    assert label(client, f"{REPO}#34", op="hold") == (403, {"error": "not-hold-approver"})
+    assert label(client, f"{REPO}#34", op="release") == (403, {"error": "not-hold-approver"})
+    assert fake_github.label_writes == []
+    assert fake_github.label_removals == []
+    assert audit_lines(audit) == [
+        audit_line(f"{REPO}#34", HOLD, "not-hold-approver", op="hold"),
+        audit_line(f"{REPO}#34", HOLD, "not-hold-approver", op="release"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_hold",
+    [
+        {
+            "label": HOLD,
+            "label_hash": hashlib.sha256(HOLD.casefold().encode()).hexdigest()[:16],
+            "approver": "maxharris1",
+        },
+        {
+            "label": HOLD,
+            "label_hash": hashlib.sha256(HOLD.casefold().encode()).hexdigest()[:16],
+            "approver": "maxharris1",
+            "approver_hash": "not-hex",
+        },
+        {
+            "label": HOLD,
+            "label_hash": hashlib.sha256(HOLD.casefold().encode()).hexdigest()[:16],
+            "approver": "maxharris1",
+            "approver_hash": "abcd",
+        },
+        {
+            "label": HOLD,
+            "label_hash": hashlib.sha256(HOLD.casefold().encode()).hexdigest()[:16],
+            "approver": "maxharris1",
+            "approver_hash": None,
+        },
+    ],
+    ids=["missing", "non-hex", "short", "null"],
+)
+def test_hold_missing_or_malformed_approver_hash_is_no_hold_rule(
+    serve_actions, fake_github: FakeGitHub, actions_site: Path, audit: Path,
+    monkeypatch, bad_hold: dict,
+) -> None:
+    bad_snapshot = {
+        **LABEL_SNAPSHOT,
+        "projects": [{"repo": REPO, "tracker": "github", "ready": None, "hold": bad_hold}],
+    }
+    (actions_site / "status.json").write_text(json.dumps(bad_snapshot), encoding="utf-8")
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    fake_github.repo_labels = {REPO: {HOLD}}
+    fake_github.issues = {(REPO, 34): open_issue(pull=True)}
+    client = serve_actions(audit=audit)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+
+    assert label_state(client, f"{REPO}#34") == (409, {"error": "no-hold-rule"})
+    assert label(client, f"{REPO}#34", op="hold") == (409, {"error": "no-hold-rule"})
+    assert label(client, f"{REPO}#34", op="release") == (409, {"error": "no-hold-rule"})
+    assert fake_github.label_writes == []
+    assert fake_github.label_removals == []
+    assert audit_lines(audit) == [
+        audit_line(f"{REPO}#34", None, "no-hold-rule", op="hold"),
+        audit_line(f"{REPO}#34", None, "no-hold-rule", op="release"),
+    ]

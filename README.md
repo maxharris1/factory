@@ -2827,7 +2827,8 @@ The server posts the comment as Max; no bot posts on his behalf.
    adds `urgent` to a waiting GitHub feeder item (`waiting-blocked` or
    `waiting-capacity`; 404 `not-in-snapshot`, 409 `linear-ticket`, 409
    `not-github`). `hold` and `release` add or remove the project's hold label
-   (matched casefolded by `projects[].hold.label_hash`) on an open tracked
+   (matched casefolded by `projects[].hold.label_hash`, with the hold approver
+   matched casefolded by `projects[].hold.approver_hash`) on an open tracked
    GitHub PR named in `status.json`'s `tickets` (404 `not-in-snapshot`, 409
    `linear-ticket`, 409 `not-github`, 409 `no-hold-rule`, 403
    `not-hold-approver`). Every op refuses a Linear key (400 `linear-ref`), a

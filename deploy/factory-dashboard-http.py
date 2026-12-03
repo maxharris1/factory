@@ -131,10 +131,11 @@ for a Linear project, 409 not-github for any other tracker). `hold` and
 named in status.json's `tickets` (404 not-in-snapshot; 409 linear-ticket for a
 Linear ticket or project, 409 not-github otherwise; 409 no-hold-rule without
 `projects[].hold`; 403 not-hold-approver unless the signed-in login matches
-`hold.approver` casefolded). A Linear key ref is 400 linear-ref. Labels are
+`hold.approver_hash` casefolded). A Linear key ref is 400 linear-ref. Labels are
 matched by their 16-hex sha256 `label_hash` (exact for `ready`, casefolded for
-`urgent`, `hold`, `release`) across all repo label pages so labels shown
-redacted in status.json still resolve. With his token the server reads the
+`urgent`, `hold`, `release`) across all repo label pages, and the hold approver
+by its 16-hex casefolded sha256 `approver_hash`, so values shown redacted in
+status.json still resolve. With his token the server reads the
 issue or PR (409 pull-request / 409 not-pull-request, 409 closed), answers 200
 `already` when no change is needed (including a 404 on DELETE after a race),
 201 `labelled` on add (409 no-such-label if the repo lacks it) and 200
@@ -1591,13 +1592,13 @@ class Actions:
         raise ApiError(409, "no-such-label")
 
 
-def label_digest(name: str) -> str:
+def short_digest(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()[:16]
 
 
 def label_named(names: set[str], digest: str, *, exact: bool = True) -> str | None:
     return next(
-        (name for name in names if label_digest(name if exact else name.casefold()) == digest),
+        (name for name in names if short_digest(name if exact else name.casefold()) == digest),
         None,
     )
 
@@ -1930,7 +1931,7 @@ def ticket_row(status: dict, repo: object, ticket_id: object) -> dict:
 
 LABEL_REF = re.compile(rf"({REPO.pattern})#({ISSUE_NUMBER.pattern})")
 LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
-LABEL_HASH = re.compile(r"[0-9a-f]{16}")
+SHORT_HASH = re.compile(r"[0-9a-f]{16}")
 LABEL_PAGE = 100
 URGENT_LABEL = "urgent"
 FEEDER_WAITING = frozenset({"waiting-blocked", "waiting-capacity"})
@@ -2012,7 +2013,7 @@ class HoldRule(NamedTuple):
     repo: str
     label: str
     digest: str
-    approver: str
+    approver_digest: str
 
 
 class LabelPlan(NamedTuple):
@@ -2034,7 +2035,7 @@ def ready_intake(status: dict, repo: str) -> ReadyIntake:
         and isinstance(ready.get("label"), str)
         and ready["label"]
         and isinstance(ready.get("label_hash"), str)
-        and LABEL_HASH.fullmatch(ready["label_hash"])
+        and SHORT_HASH.fullmatch(ready["label_hash"])
         and isinstance(ready.get("trusted"), list)
     ):
         return ReadyIntake(
@@ -2053,11 +2054,13 @@ def hold_rule(status: dict, repo: str) -> HoldRule:
         and isinstance(hold.get("label"), str)
         and hold["label"]
         and isinstance(hold.get("label_hash"), str)
-        and LABEL_HASH.fullmatch(hold["label_hash"])
+        and SHORT_HASH.fullmatch(hold["label_hash"])
         and isinstance(hold.get("approver"), str)
         and hold["approver"]
+        and isinstance(hold.get("approver_hash"), str)
+        and SHORT_HASH.fullmatch(hold["approver_hash"])
     ):
-        return HoldRule(row["repo"], hold["label"], hold["label_hash"], hold["approver"])
+        return HoldRule(row["repo"], hold["label"], hold["label_hash"], hold["approver_hash"])
     raise ApiError(409, "no-hold-rule")
 
 
@@ -2099,7 +2102,7 @@ def resolve_urgent(
         entry["label"] = URGENT_LABEL
     return LabelPlan(
         project["repo"], number, URGENT_LABEL,
-        label_digest(URGENT_LABEL.casefold()), exact=False, kind="issue", add=True,
+        short_digest(URGENT_LABEL.casefold()), exact=False, kind="issue", add=True,
     )
 
 
@@ -2121,7 +2124,7 @@ def resolve_hold(
     hold = hold_rule(status, repo)
     if entry is not None:
         entry["label"] = hold.label
-    if login.casefold() != hold.approver.casefold():
+    if not hmac.compare_digest(short_digest(login.casefold()), hold.approver_digest):
         raise ApiError(403, "not-hold-approver")
     return LabelPlan(hold.repo, number, hold.label, hold.digest, exact=False, kind="pull", add=add)
 
@@ -3179,7 +3182,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if resolver is None:
             raise ApiError(400, "bad-op")
         repo, number = parse_label_ref(payload.get("ref"))
-        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        assert isinstance(self.server, SnapshotServer)
+        status = read_status(self.server.source)
         plan = resolver(status, session.login, repo, number, entry)
         return actions.apply_label(session, plan)
 
